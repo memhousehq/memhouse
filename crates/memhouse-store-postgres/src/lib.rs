@@ -3827,7 +3827,10 @@ impl Store for PgStore {
 
     async fn reembed_pending(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<ReembedRow>> {
         let rows = sqlx::query(
-            "SELECT id, content, alt_hash FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL \
+            // The text a vector is made from: for a round with a long reply, its first
+            // `metadata.vector_chars` characters (`engine::vector_text`).
+            "SELECT id, CASE WHEN metadata ? 'vector_chars' THEN left(content, (metadata->>'vector_chars')::int) ELSE content END AS content, alt_hash \
+             FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL \
              AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2",
         )
         .bind(after)

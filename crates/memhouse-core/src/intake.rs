@@ -1046,7 +1046,8 @@ impl Engine {
             return Ok(());
         }
         let n = todo.len();
-        let mut texts: Vec<String> = todo.iter().map(|i| items[*i].rec.memory.content.clone()).collect();
+        // A round with a long reply is embedded by its first part (`engine::vector_text`).
+        let mut texts: Vec<String> = todo.iter().map(|i| crate::engine::vector_text(&items[*i].rec.memory).to_string()).collect();
         let focus: Vec<(usize, String)> = todo.iter().filter_map(|i| items[*i].focus.clone().map(|f| (*i, f))).collect();
         texts.extend(focus.iter().map(|(_, f)| f.clone()));
         let mut vecs = self.embed_passages(&texts).await?;
