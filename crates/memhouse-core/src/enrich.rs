@@ -310,20 +310,35 @@ fn parse_date(d: &str) -> Option<(DateTime<Utc>, String)> {
     Some((day.and_hms_opt(12, 0, 0)?.and_utc(), d.to_string()))
 }
 
+/// What the date the extractor gave for a fact comes to ([`event_time`]).
+#[derive(Debug, Clone, PartialEq)]
+enum EventTime {
+    /// The event time, and the date as it was given ("2023-07-14", "2023-07", "2023").
+    At(DateTime<Utc>, String),
+    /// No date, or nothing that reads as one: the fact has no event time of its own.
+    Unset,
+    /// A date after the day the fact was said, for something that is not a plan: the model's
+    /// mistake. The fact's text was written with the same date, so the fact is not stored.
+    Refused,
+}
+
 /// The event time of an extracted fact (G38), from the date the extractor gave and the time
-/// the session was held. An event is never dated after the day it was said: a later date is a
-/// mistake of the model and is dropped, not moved. A plan is the exception: its date is the
-/// day it is planned for. Returns the event time and the date as given; `None` when there is
-/// no usable date, and the fact then has no event time of its own.
-fn event_time(date: Option<&str>, said: Option<DateTime<Utc>>, plan: bool) -> Option<(DateTime<Utc>, String)> {
-    let (at, given) = date.and_then(parse_date)?;
+/// it was said. An event is never dated after the day it was said: a later date is a mistake
+/// of the model, and is neither kept nor moved. A plan is the exception: its date is the day
+/// it is planned for.
+fn event_time(date: Option<&str>, said: Option<DateTime<Utc>>, plan: bool) -> EventTime {
+    let Some((at, given)) = date.and_then(parse_date) else { return EventTime::Unset };
     match said {
-        Some(s) if !plan && at.date_naive() > s.date_naive() => {
-            crate::metrics::inc("memhouse_enrich_event_dates_total", &[("outcome", "refused")], 1.0);
-            None
-        }
-        _ => Some((at, given)),
+        Some(s) if !plan && at.date_naive() > s.date_naive() => EventTime::Refused,
+        _ => EventTime::At(at, given),
     }
+}
+
+/// When a fact was said: the time of the round it cites, or of the latest of several (all of
+/// the session's when it cites none), since it was said by then; the session's time when the
+/// rounds carry none. The bound of the fact's event date, and its `observed_at`.
+fn said_at(src: &[&Memory], session_time: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    src.iter().filter_map(|r| r.occurred_at).max().or(session_time)
 }
 
 fn kind_of(k: Option<&str>) -> MemoryKind {
@@ -564,15 +579,26 @@ impl Engine {
             // The event time: the date the extractor resolved, when it could and the date can
             // be right. Without one the fact is dated by when it was said, and carries no
             // event date: an unresolved "a while ago" is not given a guessed day (G38).
+            // A session's rounds may be days apart: the fact is judged against its own.
             let plan = f.kind.as_deref() == Some("plan");
-            let event = event_time(f.date.as_deref(), session_time, plan);
-            let when = event.as_ref().map(|(t, _)| *t).or(session_time);
+            let said = said_at(&src, session_time);
+            let event = match event_time(f.date.as_deref(), said, plan) {
+                // The date is in the fact's text too ("sold the canoe on 18 July"), which an
+                // answer would be given as a fact: dropping the field alone leaves it there.
+                EventTime::Refused => {
+                    crate::metrics::inc("memhouse_enrich_event_dates_total", &[("outcome", "refused")], 1.0);
+                    continue;
+                }
+                EventTime::At(t, given) => Some((t, given)),
+                EventTime::Unset => None,
+            };
+            let when = event.as_ref().map(|(t, _)| *t).or(said);
             let mut metadata = serde_json::json!({
                 "derived": true,
                 "extractor": model,
                 "prompt_version": PROMPT_VERSION,
                 "source_ids": src.iter().map(|r| r.id.to_string()).collect::<Vec<_>>(),
-                "observed_at": session_time,
+                "observed_at": said,
             });
             if let Some((_, given)) = &event {
                 metadata[if plan { "planned_for" } else { "event_date" }] = serde_json::json!(given);
@@ -767,23 +793,50 @@ mod tests {
         assert!(parse_date("null").is_none() && parse_date("soon").is_none() && parse_date("20231").is_none());
     }
 
-    /// G38: an event is never dated after the day it was said, and a date that cannot be right
-    /// or was not given leaves the event time unset instead of guessed.
+    /// G38: an event is never dated after the day it was said (the fact is refused), and a
+    /// date that was not given or is not one leaves the event time unset instead of guessed.
     #[test]
     fn an_event_date_is_never_later_than_the_day_it_was_said() {
         let said = parse_date("2023-07-15").map(|(t, _)| t);
-        let day = |d: &str, plan: bool| event_time(Some(d), said, plan).map(|(t, given)| (t.format("%F").to_string(), given));
-        assert_eq!(day("2023-07-14", false), Some(("2023-07-14".into(), "2023-07-14".into())));
-        assert_eq!(day("2023-07-15", false), Some(("2023-07-15".into(), "2023-07-15".into())));
-        assert_eq!(day("2023-06", false), Some(("2023-06-01".into(), "2023-06".into())));
-        // Later than it was said: dropped, not clamped to the session date.
-        assert_eq!(day("2023-07-16", false), None);
-        assert_eq!(day("2024", false), None);
+        let at = |day: &str, given: &str| EventTime::At(parse_date(day).unwrap().0, given.into());
+        let day = |d: &str, plan: bool| event_time(Some(d), said, plan);
+        assert_eq!(day("2023-07-14", false), at("2023-07-14", "2023-07-14"));
+        assert_eq!(day("2023-07-15", false), at("2023-07-15", "2023-07-15"));
+        assert_eq!(day("2023-06", false), at("2023-06-01", "2023-06"));
+        // Later than it was said: refused, not clamped to the session date.
+        assert_eq!(day("2023-07-16", false), EventTime::Refused);
+        assert_eq!(day("2024", false), EventTime::Refused);
         // A plan is dated by the day it is planned for.
-        assert_eq!(day("2023-08-02", true), Some(("2023-08-02".into(), "2023-08-02".into())));
+        assert_eq!(day("2023-08-02", true), at("2023-08-02", "2023-08-02"));
         // No date, or one that is not a date: no event time.
-        assert_eq!(event_time(None, said, false), None);
-        assert_eq!(day("null", false), None);
-        assert_eq!(day("a while ago", false), None);
+        assert_eq!(event_time(None, said, false), EventTime::Unset);
+        assert_eq!(day("null", false), EventTime::Unset);
+        assert_eq!(day("a while ago", false), EventTime::Unset);
+    }
+
+    /// A fact is said when the round it cites was, not when the session began.
+    #[test]
+    fn a_fact_is_dated_against_the_round_it_cites() {
+        let round = |at: Option<&str>| {
+            let mut m: Memory = serde_json::from_value(serde_json::json!({
+                "id": Uuid::now_v7(), "tenant": "t", "subject": "s", "kind": "episodic", "status": "committed", "content": "user: hi",
+                "valid_from": "2023-07-10T10:00:00Z", "source": "t", "confidence": 1.0, "created_at": "2023-07-10T10:00:00Z"
+            }))
+            .unwrap();
+            m.occurred_at = at.map(|a| a.parse().unwrap());
+            m
+        };
+        let (first, second, undated) = (round(Some("2023-07-10T10:00:00Z")), round(Some("2023-07-15T10:00:00Z")), round(None));
+        let session = first.occurred_at;
+        // "I went hiking yesterday", said in the second round, five days into the session.
+        let said = said_at(&[&second], session);
+        assert_eq!(said, second.occurred_at);
+        assert_eq!(event_time(Some("2023-07-14"), said, false), EventTime::At(parse_date("2023-07-14").unwrap().0, "2023-07-14".into()));
+        // The same date for a fact of the first round is after the day it was said.
+        assert_eq!(event_time(Some("2023-07-14"), said_at(&[&first], session), false), EventTime::Refused);
+        // Several rounds, or none cited (the whole session): said by the latest of them.
+        assert_eq!(said_at(&[&first, &second], session), second.occurred_at);
+        // Rounds without a time of their own: the session's.
+        assert_eq!(said_at(&[&undated], session), session);
     }
 }

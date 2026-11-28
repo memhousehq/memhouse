@@ -244,15 +244,31 @@ impl EventDate {
         (self.start == self.end).then_some(self.start)
     }
 
+    /// What the range is, read from its two days: the stored stamp and the label shown to
+    /// people are both written from this, so neither depends on how the other is spelled.
+    fn span(&self) -> Span {
+        let (s, e) = (self.start, self.end);
+        let month_end = s.with_day(1).and_then(|f| f.checked_add_months(Months::new(1))).map(|n| n - Duration::days(1));
+        if s == e {
+            Span::Day
+        } else if s.day() == 1 && Some(e) == month_end {
+            Span::Month
+        } else if s.ordinal() == 1 && e.month() == 12 && e.day() == 31 && s.year() == e.year() {
+            Span::Year
+        } else {
+            Span::Other
+        }
+    }
+
     /// As stored in `metadata.event_date`: "2023-07-14" for a day, "2023-06" for a calendar
     /// month, "2022" for a year, and "2023-07-03/2023-07-09" for any other span.
     pub fn stamp(&self) -> String {
-        let label = self.label();
-        match (self.day(), label.len()) {
-            (Some(d), _) => d.format("%Y-%m-%d").to_string(),
-            (None, 4) => label,
-            (None, _) if !label.contains(" to ") => self.start.format("%Y-%m").to_string(),
-            _ => format!("{}/{}", self.start.format("%Y-%m-%d"), self.end.format("%Y-%m-%d")),
+        let (s, e) = (self.start, self.end);
+        match self.span() {
+            Span::Day => s.format("%Y-%m-%d").to_string(),
+            Span::Month => s.format("%Y-%m").to_string(),
+            Span::Year => s.format("%Y").to_string(),
+            Span::Other => format!("{}/{}", s.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
         }
     }
 
@@ -260,17 +276,22 @@ impl EventDate {
     /// "June 2023", "2022".
     pub fn label(&self) -> String {
         let (s, e) = (self.start, self.end);
-        let month_end = s.with_day(1).and_then(|f| f.checked_add_months(Months::new(1))).map(|n| n - Duration::days(1));
-        if s == e {
-            s.format("%Y-%m-%d (%a)").to_string()
-        } else if s.day() == 1 && Some(e) == month_end {
-            s.format("%B %Y").to_string()
-        } else if s.ordinal() == 1 && e.month() == 12 && e.day() == 31 && s.year() == e.year() {
-            s.format("%Y").to_string()
-        } else {
-            format!("{} to {}", s.format("%Y-%m-%d"), e.format("%Y-%m-%d"))
+        match self.span() {
+            Span::Day => s.format("%Y-%m-%d (%a)").to_string(),
+            Span::Month => s.format("%B %Y").to_string(),
+            Span::Year => s.format("%Y").to_string(),
+            Span::Other => format!("{} to {}", s.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
         }
     }
+}
+
+/// What an [`EventDate`] covers: one day, a whole calendar month, a whole calendar year, or
+/// any other run of days.
+enum Span {
+    Day,
+    Month,
+    Year,
+    Other,
 }
 
 /// The relative time phrases of a statement that name a time in the past, resolved against
@@ -309,7 +330,15 @@ pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDat
             if !(1..=1200).contains(&n) {
                 continue;
             }
-            let d = back(said, n, unit).date_naive();
+            // Counted exactly: `back` is for search windows and stops at a hundred years, which
+            // would date "101 years ago" a year late, with nothing after it to notice.
+            let d = match unit {
+                Unit::Day => today.checked_sub_signed(Duration::days(n)),
+                Unit::Week => today.checked_sub_signed(Duration::weeks(n)),
+                Unit::Month => today.checked_sub_months(Months::new(n as u32)),
+                Unit::Year => today.checked_sub_months(Months::new(n as u32 * 12)),
+            };
+            let Some(d) = d else { continue };
             let (s, e) = match unit {
                 Unit::Day => (d, d),
                 Unit::Week => week_of(d),
@@ -326,7 +355,9 @@ pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDat
                 continue;
             }
             let Some(unit) = tp.get(&c, 'u').and_then(|s| r.unit(s)) else { continue };
-            // "last week" is the calendar week before; "the past week" the seven days before.
+            // "last week" is the calendar week before; "the past week" the seven days up to
+            // the day it was said, that day included: what happened earlier the same day is
+            // in the past week too.
             let calendar = r.calendar.as_ref().is_some_and(|re| re.is_match(&c[0]));
             let (s, e) = match (unit, calendar) {
                 (Unit::Day, _) => continue,
@@ -524,6 +555,12 @@ mod tests {
             (stamp("yesterday"), stamp("last month"), stamp("last year"), stamp("last week")),
             ("2023-07-14".into(), "2023-06".into(), "2022".into(), "2023-07-03/2023-07-09".into())
         );
+        // Counted exactly, past the hundred years a search window stops at.
+        assert_eq!((d("the house was built 100 years ago")[0].1.as_str(), d("the house was built 101 years ago")[0].1.as_str()), ("1923", "1922"));
+        assert_eq!(d("founded 1200 months ago")[0].1, "July 1923");
+        // The stamp is read from the range, not from how its label is spelled.
+        let year = |y: i32| EventDate { phrase: String::new(), start: NaiveDate::from_ymd_opt(y, 1, 1).unwrap(), end: NaiveDate::from_ymd_opt(y, 12, 31).unwrap() };
+        assert_eq!((year(2022).stamp(), year(10000).stamp()), ("2022".to_string(), "+10000".to_string()));
         // On a Friday, "last Friday" is the one a week before, never the day itself.
         let friday = at("2023-07-14T09:00:00Z");
         assert_eq!(event_dates(&en(), "last Friday", friday)[0].day(), NaiveDate::from_ymd_opt(2023, 7, 7));
