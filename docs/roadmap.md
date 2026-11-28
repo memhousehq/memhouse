@@ -3341,7 +3341,11 @@ hosted checks; what changed:
     framework packages from PyPI for the adapters' tests. `scripts/sdk-conformance.sh` passed:
     the profile scenario gives the same outcome at each of its 13 steps through REST, both
     SDKs and the four adapters. No new Rust dependency (`memhouse-providers` uses `reqwest`
-    and `axum`, which the workspace had).
+    and `axum`, which the workspace had). A second full run, on the final commit, passed every step but the
+    guard: 9 of LoCoMo's 1,540 recalls passed `memory.recall_timeout_ms` on the loaded machine
+    and came back degraded, which the guard refuses to score. The guard run again on its own
+    on the same commit passed with the same values (no degraded recall). The recall path was
+    not changed by this goal.
   - **Differs from the plan.** The id map is on both stores, not Postgres alone. Tickets are
     written as individual episodic records with `remember` (one per message), not as ingested
     sessions: each has its own row in the map, so a deleted ticket takes exactly its own
