@@ -13,6 +13,9 @@ pub struct RunConfig {
     pub memhouse_version: String,
     pub embedder: String,
     pub reranker: Option<String>,
+    /// `[rerank] timeout_ms` of a run that reranks (absent in runs made before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_timeout_ms: Option<u64>,
     pub mode: String,
     pub candidates_per_retriever: usize,
     pub rrf_k: f32,
@@ -70,7 +73,12 @@ pub fn markdown(s: &Summary) -> String {
     let _ = writeln!(o, "| Setting | Value |\n|---|---|");
     let _ = writeln!(o, "| MemHouse | {} |", c.memhouse_version);
     let _ = writeln!(o, "| Embedder | `{}` |", c.embedder);
-    let _ = writeln!(o, "| Reranker | {} |", c.reranker.as_deref().map(|r| format!("`{r}`")).unwrap_or_else(|| "off".into()));
+    let deadline = match c.rerank_timeout_ms {
+        Some(0) => ", no deadline".to_string(),
+        Some(ms) => format!(", deadline {ms} ms"),
+        None => String::new(),
+    };
+    let _ = writeln!(o, "| Reranker | {} |", c.reranker.as_deref().map(|r| format!("`{r}`{deadline}")).unwrap_or_else(|| "off".into()));
     let _ = writeln!(
         o,
         "| Retrieval | {} (RRF k={}, keyword w={}, vector w={}, {} candidates per retriever) |",
@@ -95,44 +103,61 @@ pub fn markdown(s: &Summary) -> String {
         return o;
     }
     if let Some(a) = &s.results {
-        let _ = writeln!(o, "## Retrieval quality\n");
-        let _ = writeln!(o, "{} questions, {} scored against ground-truth evidence (abstention / adversarial questions are not scored for retrieval). Values are percentages with 95% bootstrap confidence intervals.\n", a.questions, a.scored);
+        if let Some(refusal) = a.refused() {
+            let _ = writeln!(o, "## Not scored\n");
+            let _ = writeln!(o, "**{refusal}.**\n");
+        } else if a.degraded_recalls > 0 {
+            let _ = writeln!(
+                o,
+                "**{} of {} recalls were degraded{} and are scored as they came back (`--allow-degraded`): the quality values below are not what retrieval finds when it finishes.**\n",
+                a.degraded_recalls,
+                a.questions,
+                a.degraded_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+            );
+        }
+    }
+    if let Some(a) = &s.results {
         let has_session = a.retrieval.contains_key("session/recall_any@5");
-        if has_session {
-            let _ = writeln!(o, "**Session level** (rounds collapsed to their sessions, LongMemEval definition)\n");
-            let _ = writeln!(o, "| k | recall_any@k | recall_all@k | nDCG@k |\n|---|---|---|---|");
-            for k in [1, 3, 5, 10] {
-                let row = |m: &str| get(a, &format!("session/{m}@{k}")).map(pct).unwrap_or_else(|| "–".into());
-                let _ = writeln!(o, "| {k} | {} | {} | {} |", row("recall_any"), row("recall_all"), row("ndcg"));
+        // A refused run shows its timings and counts, and no quality value.
+        if a.refused().is_none() {
+            let _ = writeln!(o, "## Retrieval quality\n");
+            let _ = writeln!(o, "{} questions, {} scored against ground-truth evidence (abstention / adversarial questions are not scored for retrieval). Values are percentages with 95% bootstrap confidence intervals.\n", a.questions, a.scored);
+            if has_session {
+                let _ = writeln!(o, "**Session level** (rounds collapsed to their sessions, LongMemEval definition)\n");
+                let _ = writeln!(o, "| k | recall_any@k | recall_all@k | nDCG@k |\n|---|---|---|---|");
+                for k in [1, 3, 5, 10] {
+                    let row = |m: &str| get(a, &format!("session/{m}@{k}")).map(pct).unwrap_or_else(|| "–".into());
+                    let _ = writeln!(o, "| {k} | {} | {} | {} |", row("recall_any"), row("recall_all"), row("ndcg"));
+                }
+                let _ = writeln!(o);
+            }
+            if a.retrieval.contains_key("round/recall_any@5") {
+                let _ = writeln!(o, "**Round / turn level** (a round is relevant if it contains an evidence message)\n");
+                let _ = writeln!(o, "| k | recall_any@k | recall_all@k | nDCG@k |\n|---|---|---|---|");
+                for k in [1, 3, 5, 10, 30, 50] {
+                    let row = |m: &str| get(a, &format!("round/{m}@{k}")).map(pct).unwrap_or_else(|| "–".into());
+                    let _ = writeln!(o, "| {k} | {} | {} | {} |", row("recall_any"), row("recall_all"), row("ndcg"));
+                }
+                let _ = writeln!(o);
+            }
+            let _ = writeln!(o, "**By question type**\n");
+            let key = if has_session { "session/recall_all@5" } else { "round/recall_all@10" };
+            let key2 = if has_session { "session/recall_all@10" } else { "round/recall_all@50" };
+            let _ = writeln!(o, "| Type | n | {key} | {key2} | QA accuracy |\n|---|---|---|---|---|");
+            for (t, ms) in &a.by_type {
+                let n = ms.get(key).map(|e| e.n).unwrap_or(0);
+                let qa = a.qa_by_type.get(t).map(pct).unwrap_or_else(|| "–".into());
+                let _ = writeln!(o, "| {t} | {n} | {} | {} | {qa} |", ms.get(key).map(pct).unwrap_or_default(), ms.get(key2).map(pct).unwrap_or_default());
+            }
+            if let Some(e) = a.qa_by_type.get("abstention") {
+                let _ = writeln!(o, "| abstention | {} | – | – | {} |", e.n, pct(e));
             }
             let _ = writeln!(o);
-        }
-        if a.retrieval.contains_key("round/recall_any@5") {
-            let _ = writeln!(o, "**Round / turn level** (a round is relevant if it contains an evidence message)\n");
-            let _ = writeln!(o, "| k | recall_any@k | recall_all@k | nDCG@k |\n|---|---|---|---|");
-            for k in [1, 3, 5, 10, 30, 50] {
-                let row = |m: &str| get(a, &format!("round/{m}@{k}")).map(pct).unwrap_or_else(|| "–".into());
-                let _ = writeln!(o, "| {k} | {} | {} | {} |", row("recall_any"), row("recall_all"), row("ndcg"));
-            }
-            let _ = writeln!(o);
-        }
-        let _ = writeln!(o, "**By question type**\n");
-        let key = if has_session { "session/recall_all@5" } else { "round/recall_all@10" };
-        let key2 = if has_session { "session/recall_all@10" } else { "round/recall_all@50" };
-        let _ = writeln!(o, "| Type | n | {key} | {key2} | QA accuracy |\n|---|---|---|---|---|");
-        for (t, ms) in &a.by_type {
-            let n = ms.get(key).map(|e| e.n).unwrap_or(0);
-            let qa = a.qa_by_type.get(t).map(pct).unwrap_or_else(|| "–".into());
-            let _ = writeln!(o, "| {t} | {n} | {} | {} | {qa} |", ms.get(key).map(pct).unwrap_or_default(), ms.get(key2).map(pct).unwrap_or_default());
-        }
-        if let Some(e) = a.qa_by_type.get("abstention") {
-            let _ = writeln!(o, "| abstention | {} | – | – | {} |", e.n, pct(e));
-        }
-        let _ = writeln!(o);
 
-        if let Some(qa) = &a.qa_accuracy {
-            let _ = writeln!(o, "## Answer accuracy (LLM judge)\n");
-            let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
+            if let Some(qa) = &a.qa_accuracy {
+                let _ = writeln!(o, "## Answer accuracy (LLM judge)\n");
+                let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
+            }
         }
         if let Some(e) = &a.enrich {
             let _ = writeln!(o, "## Background enrichment (async LLM fact extraction)\n");

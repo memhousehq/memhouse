@@ -77,6 +77,7 @@ model = "jina-reranker-v1-turbo-en"
 candidates = 20
 max_length = 256
 fused_weight = 0.15
+timeout_ms = 5000
 
 [memory]
 tenant = "default"
@@ -101,6 +102,7 @@ query_analysis = true
 window_weight = 0.15
 window_top = 3
 window_top_weight = 1.0
+context_whole_rounds = 3
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
 working_cache_sessions = 1000
@@ -262,8 +264,15 @@ override the file.
 ## `[rerank]`
 
 The cross-encoder rescores the top candidates after fusion. It costs about 0.9 s per recall on a
-laptop CPU and helps most when the right answer is in the top 20 but not in the top 3. A single
-request can switch it with `"rerank": true` or `false`.
+laptop CPU (2.6 s at the median and 4.5 s at p95 with four recalls at once) and helps most when
+the right answer is in the top 20 but not in the top 3. A single request can switch it with
+`"rerank": true` or `false`.
+
+Reranking has its own deadline, `timeout_ms`, on top of `[memory] recall_timeout_ms`, which
+covers retrieval alone. A recall that reranks therefore answers within the sum of the two, not
+within 500 ms. When reranking runs out of time or fails, the recall returns what retrieval
+found, in fused order, with `rerank_skipped` set (`deadline` or `failed`) in the answer and in
+its explanation, and `memhouse_rerank_skipped_total` counts it: never an empty result.
 
 | Key | Default | Notes |
 |---|---|---|
@@ -272,6 +281,7 @@ request can switch it with `"rerank": true` or `false`.
 | `candidates` | 20 | how many fused hits are rescored |
 | `max_length` | 256 | |
 | `fused_weight` | 0.15 | how much of the fused rank is blended in with the cross-encoder score |
+| `timeout_ms` | 5000 | milliseconds the reranking step may take; past it the fused results are returned, flagged `rerank_skipped`. The default is above the p95 measured on a laptop CPU with four recalls at once. 0 waits as long as it takes |
 | `revision`, `sha256` | none | as in `[embedding]`: pin a reranker that is not built in, or move a built-in one |
 
 ## `[memory]`
@@ -300,7 +310,7 @@ restart, and can only tighten governance.
 | `recall_dedup` | true | leave near-duplicates out of a recall, keeping the best-ranked of each group (ECON-03) |
 | `recall_dedup_cosine` | 0.97 | two returned memories whose vectors are at least this similar are near-duplicates |
 | `recall_dedup_overlap` | 0.9 | two returned memories that share at least this part of their three-word shingles (Jaccard) are near-duplicates |
-| `assistant_chars` | 1200 | assistant text kept per episodic round |
+| `assistant_chars` | 1200 | characters of a long reply that go into its round's vector; the reply itself is stored and keyword-indexed whole |
 | `query_analysis` | true | date-aware recall (time-window probe) |
 | `window_weight` | 0.15 | fusion weight of every in-window hit |
 | `window_top`, `window_top_weight` | 3, 1.0 | extra weight for the top N in-window hits |
@@ -309,7 +319,8 @@ restart, and can only tighten governance.
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |
 | `working_cache_items` | 50 | working-memory records kept per session, newest first; older ones are found by search |
 | `subquery_weight` | 0.0 | weight of "A or B" sub-query probes (off: added noise on LongMemEval) |
-| `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes |
+| `context_whole_rounds` | 3 | in the `context` block of a recall, the best-ranked excerpts given whole; a long reply in an excerpt below them is cut where its round's vector ends and marked `[…]`. 0 gives every excerpt whole; the hits always carry the whole text |
+| `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes. Reranking, when on, is not part of it: it has [`[rerank] timeout_ms`](#rerank) |
 
 How the weights combine in fusion:
 

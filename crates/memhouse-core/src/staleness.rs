@@ -600,7 +600,7 @@ impl Engine {
         }
         if req.render {
             let hits: Vec<Hit> = result.memories.iter().map(|l| l.memory.clone()).chain(result.related.iter().cloned()).map(unranked).collect();
-            result.rendered = (!hits.is_empty()).then(|| crate::pack::render(&subject, &hits, RenderFormat::Plain));
+            result.rendered = (!hits.is_empty()).then(|| crate::pack::render(&subject, &hits, RenderFormat::Plain, &crate::pack::Rendering::plain()));
         }
         if self.policy_for(&tenant).await?.policy.recall.audit_reads {
             let returned: Vec<Uuid> = result.memories.iter().chain(&result.needs_revalidation).map(|l| l.memory.id).collect();

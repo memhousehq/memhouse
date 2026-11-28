@@ -928,6 +928,19 @@ impl Engine {
                 it.class = Some(c);
             }
             let statement = it.class.as_ref().map(|c| c.statement);
+            // G38, the rules tier of event dating: a statement written directly ("I adopted a
+            // cat last Friday") is given the date its own words resolve to, read with the time
+            // phrases of its language against the time it was said. Only when exactly one
+            // phrase resolves: which of two dates the statement is about would be a guess.
+            // An extracted fact gets its date from the extractor (`enrich`), and a round is a
+            // record of what was said, dated when it is read (`pack::render_context`).
+            if type_gate.judges_statements() && !it.derived && m.metadata.get("event_date").is_none() {
+                let said = m.occurred_at.unwrap_or(m.created_at);
+                if let [d] = crate::query::event_dates(&lang.pack, &m.content, said).as_slice() {
+                    m.metadata["event_date"] = json!(d.stamp());
+                    m.metadata["observed_at"] = json!(said);
+                }
+            }
             // An open item the caller chose to track is a commitment, not a claim about now.
             let open_item = m.kind == MemoryKind::Commitment && !it.derived;
             // "Source verified": an authenticated writer and a source label are on the record.
@@ -1046,7 +1059,8 @@ impl Engine {
             return Ok(());
         }
         let n = todo.len();
-        let mut texts: Vec<String> = todo.iter().map(|i| items[*i].rec.memory.content.clone()).collect();
+        // A round with a long reply is embedded by its first part (`engine::vector_text`).
+        let mut texts: Vec<String> = todo.iter().map(|i| crate::engine::vector_text(&items[*i].rec.memory).to_string()).collect();
         let focus: Vec<(usize, String)> = todo.iter().filter_map(|i| items[*i].focus.clone().map(|f| (*i, f))).collect();
         texts.extend(focus.iter().map(|(_, f)| f.clone()));
         let mut vecs = self.embed_passages(&texts).await?;

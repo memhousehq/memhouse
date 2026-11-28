@@ -1,0 +1,62 @@
+{
+  "run_id": "20261128-062801-57df02",
+  "label": "g38-rerank",
+  "dataset": "longmemeval-s",
+  "created_at": "2026-11-28T06:28:01.619868Z",
+  "wall_seconds": 70.755246833,
+  "config": {
+    "memhouse_version": "2.0.0-rc.2",
+    "embedder": "local:Qdrant/bge-small-en-v1.5-onnx-Q",
+    "reranker": "local:jinaai/jina-reranker-v1-turbo-en",
+    "mode": "hybrid",
+    "candidates_per_retriever": 100,
+    "rrf_k": 60.0,
+    "keyword_weight": 1.0,
+    "vector_weight": 1.0,
+    "query_analysis": "window w=0.15, top 3 +1, sub-query w=0",
+    "concurrency": 4,
+    "selection": "limit=all stride=10 offset=0 types=all",
+    "answer_model": null,
+    "judge_model": null,
+    "answer_k": null,
+    "answer_prompt": null,
+    "enrich_model": null,
+    "host": "macos aarch64 · 8 CPU threads · embeddings on CPU"
+  },
+  "results": {
+    "questions": 50,
+    "scored": 0,
+    "retrieval": {},
+    "by_type": {},
+    "degraded_recalls": 36,
+    "degraded_scored": false,
+    "degraded_reason": "rerank skipped: deadline",
+    "recall_latency": {
+      "n": 50,
+      "mean_ms": 4887.4630574,
+      "p50_ms": 5035.7059580000005,
+      "p95_ms": 5046.060458,
+      "p99_ms": 5059.720625,
+      "max_ms": 5059.720625
+    },
+    "search_latency": {
+      "n": 50,
+      "mean_ms": 10.99679838,
+      "p50_ms": 10.762042,
+      "p95_ms": 15.996125,
+      "p99_ms": 16.837042,
+      "max_ms": 16.837042
+    },
+    "query_embed_latency": {
+      "n": 50,
+      "mean_ms": 22.498547420000005,
+      "p50_ms": 21.726458,
+      "p95_ms": 28.575166999999997,
+      "p99_ms": 39.989583,
+      "max_ms": 39.989583
+    },
+    "ingest_rounds": 12328,
+    "ingest_ms_total": 29449.35029499999,
+    "rounds_per_second": 1674.4681803174572
+  }
+}

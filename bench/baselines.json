@@ -1,13 +1,13 @@
 {
   "note": "Guard baselines for docs/roadmap.md section 3. Change only after a deliberate improvement (memhouse bench guard --update). Latency gates on the SQL search time (what the engine and store control); total recall time includes query embedding, which varies with CPU load, so it only catches large regressions (+100%).",
-  "measured_at": "2026-11-01",
+  "measured_at": "2026-11-28",
   "embedding_model": "bge-small-en-v1.5-onnx-Q",
   "governance": {
-    "min_checks": 97,
+    "min_checks": 100,
     "max_not_applicable": {
       "sqlite": 5
     },
-    "source": "bench-results/guard/20261120-181814-ef8a0b_governance_guard_governance"
+    "source": "bench-results/guard/20261128-153308-e9d5c2_governance_guard_governance"
   },
   "runs": [
     {
@@ -19,7 +19,7 @@
         "--stride",
         "10"
       ],
-      "source": "bench-results/20261101-165053-d64b41_longmemeval-s_guard_base_lme_s50",
+      "source": "bench-results/guard/20261128-153718-da4a6d_longmemeval-s_guard_longmemeval_s_stride_10",
       "checks": [
         {
           "metric": "session/recall_all@5",
@@ -28,12 +28,12 @@
         },
         {
           "metric": "session/ndcg@10",
-          "baseline": 0.9424,
+          "baseline": 0.9543,
           "max_drop": 0.02
         },
         {
           "metric": "round/recall_all@10",
-          "baseline": 0.8478,
+          "baseline": 0.8696,
           "max_drop": 0.022
         },
         {
@@ -56,21 +56,21 @@
         "--dataset",
         "locomo"
       ],
-      "source": "bench-results/20261101-165025-f2ef0c_locomo_guard_base_locomo",
+      "source": "bench-results/guard/20261128-153730-3eafd5_locomo_guard_locomo",
       "checks": [
         {
           "metric": "session/recall_all@5",
-          "baseline": 0.788,
+          "baseline": 0.7884,
           "max_drop": 0.01
         },
         {
           "metric": "session/ndcg@10",
-          "baseline": 0.786,
+          "baseline": 0.7869,
           "max_drop": 0.01
         },
         {
           "metric": "round/recall_all@10",
-          "baseline": 0.592,
+          "baseline": 0.5924,
           "max_drop": 0.01
         },
         {
@@ -93,7 +93,7 @@
         "--suite",
         "bench/suites/personal"
       ],
-      "source": "bench-results/guard/20261120-182136-a4b279_personal_guard_synthetic_personal_starter",
+      "source": "bench-results/guard/20261128-153750-c3c8e4_personal_guard_synthetic_personal_starter",
       "checks": [
         {
           "metric": "eval/storage_f1",
@@ -124,7 +124,7 @@
         "--suite",
         "bench/suites/coding"
       ],
-      "source": "bench-results/guard/20261126-232506-017bdc_coding_guard_synthetic_coding_starter",
+      "source": "bench-results/guard/20261128-153805-141013_coding_guard_synthetic_coding_starter",
       "checks": [
         {
           "metric": "eval/storage_f1",
@@ -166,16 +166,16 @@
         "locomo",
         "--enrich"
       ],
-      "source": "bench-results/20261101-134543-abf8f9_locomo_final_locomo_v3",
+      "source": "bench-results/20261128-151000-4db814_locomo_g38_head_locomo_qa",
       "checks": [
         {
           "metric": "session/recall_all@5",
-          "baseline": 0.796,
+          "baseline": 0.809,
           "max_drop": 0.01
         },
         {
           "metric": "round/recall_all@10",
-          "baseline": 0.66,
+          "baseline": 0.661,
           "max_drop": 0.01
         }
       ]

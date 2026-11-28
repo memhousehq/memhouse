@@ -223,10 +223,24 @@ impl SqliteStore {
         Ok(inserted)
     }
 
-    /// Drop the cached vectors of these contents and second-vector keys, under every model
-    /// (every representation goes, TR-WF-01).
-    pub(crate) fn purge_vectors<'a>(&self, c: &Connection, contents: impl IntoIterator<Item = &'a str>, alt_hashes: impl IntoIterator<Item = &'a str>) -> anyhow::Result<()> {
-        for hash in contents.into_iter().map(|t| self.cache_hash(t)).chain(alt_hashes.into_iter().map(String::from)) {
+    /// The keys the vector of a record's text may be cached under: the key of its content,
+    /// and, for a round with a long reply (`metadata.vector_chars`), the key of the part its
+    /// vector was made from, which is the one the write pipeline, an import and a
+    /// re-embedding cache it under. The part is cut by the function that cut it then.
+    pub(crate) fn vector_keys(&self, content: &str, metadata: &str) -> Vec<String> {
+        let metadata = value(metadata).unwrap_or_default();
+        std::iter::once(content).chain(memhouse_core::engine::cut_vector_part(content, &metadata)).map(|t| self.cache_hash(t)).collect()
+    }
+
+    /// Drop the cached vectors of these records (their content and metadata) and
+    /// second-vector keys, under every model (every representation goes, TR-WF-01).
+    pub(crate) fn purge_vectors<'a>(
+        &self,
+        c: &Connection,
+        records: impl IntoIterator<Item = (&'a str, &'a str)>,
+        alt_hashes: impl IntoIterator<Item = &'a str>,
+    ) -> anyhow::Result<()> {
+        for hash in records.into_iter().flat_map(|(content, metadata)| self.vector_keys(content, metadata)).chain(alt_hashes.into_iter().map(String::from)) {
             exec(c, "DELETE FROM mh_embed_cache WHERE hash = ?1", [hash])?;
         }
         Ok(())
@@ -240,19 +254,19 @@ impl SqliteStore {
         let found = rows(
             c,
             &format!(
-                "SELECT DISTINCT m.id, m.content, m.alt_hash FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id \
+                "SELECT DISTINCT m.id, m.content, m.alt_hash, m.metadata FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id \
                  WHERE r.tenant = ?1 AND m.tenant = ?1 AND r.source_id IN (SELECT value FROM json_each(?2)) \
                    AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted')) AND (NOT ?5 OR NOT {})",
                 memhouse_core::governance::HELD_SQL
             ),
             params![tenant, ids_json(sources), facts, promotions, respect_holds],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
         )?;
         let mut ids = Vec::with_capacity(found.len());
-        for (id, content, alt_hash) in &found {
+        for (id, content, alt_hash, metadata) in &found {
             exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
             // Both cached vectors, as a direct deletion drops them.
-            self.purge_vectors(c, [content.as_str()], alt_hash.as_deref())?;
+            self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
             ids.push(uuid_of(id)?);
         }
         Ok(ids)
@@ -292,13 +306,13 @@ impl SqliteStore {
     /// again and take what the hold kept.
     pub(crate) fn delete_exact_in(&self, c: &Connection, tenant: &str, id: Uuid, purge_cache: bool) -> anyhow::Result<u64> {
         let ids = id.to_string();
-        let row = first(c, "SELECT subject, content, alt_hash FROM mh_memory WHERE tenant = ?1 AND id = ?2", params![tenant, ids], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        let row = first(c, "SELECT subject, content, alt_hash, metadata FROM mh_memory WHERE tenant = ?1 AND id = ?2", params![tenant, ids], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
         })?;
-        let Some((subject, content, alt_hash)) = row else { return Ok(0) };
+        let Some((subject, content, alt_hash, metadata)) = row else { return Ok(0) };
         exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
         if purge_cache {
-            self.purge_vectors(c, [content.as_str()], alt_hash.as_deref())?;
+            self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
         }
         // The jobs that read it go on both paths, as they did when the record was deleted; a
         // reset leaves their cached answers, like the vectors.
@@ -317,18 +331,18 @@ impl SqliteStore {
         let ids = id.to_string();
         let row = first(
             c,
-            &format!("SELECT m.subject, m.content, m.alt_hash, {} FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?2", memhouse_core::governance::HELD_SQL),
+            &format!("SELECT m.subject, m.content, m.alt_hash, {}, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?2", memhouse_core::governance::HELD_SQL),
             params![tenant, ids],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?)),
         )?;
         let mut gone = vec![];
         let mut subject = None;
         match row {
-            Some((_, _, _, true)) if respect_holds => return Ok(None),
-            Some((s, content, alt_hash, _)) => {
+            Some((_, _, _, true, _)) if respect_holds => return Ok(None),
+            Some((s, content, alt_hash, _, metadata)) => {
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).
-                self.purge_vectors(c, [content.as_str()], alt_hash.as_deref())?;
+                self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
                 gone.push(id);
                 subject = Some(s);
             }
@@ -402,15 +416,15 @@ impl SqliteStore {
         if held > 0 {
             let free = rows(
                 c,
-                &format!("SELECT m.id, m.content, m.alt_hash FROM mh_memory m WHERE m.tenant = ?1 AND m.subject = ?2 AND NOT {held_sql}"),
+                &format!("SELECT m.id, m.content, m.alt_hash, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND m.subject = ?2 AND NOT {held_sql}"),
                 params![tenant, subject],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
             )?;
             if purge_cache {
-                self.purge_vectors(c, free.iter().map(|f| f.1.as_str()), free.iter().filter_map(|f| f.2.as_deref()))?;
+                self.purge_vectors(c, free.iter().map(|f| (f.1.as_str(), f.3.as_str())), free.iter().filter_map(|f| f.2.as_deref()))?;
             }
             let at = now();
-            for (id, _, _) in &free {
+            for (id, ..) in &free {
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
                 exec(
                     c,
@@ -447,10 +461,10 @@ impl SqliteStore {
         // Queued writes first: nothing lands after an erasure.
         exec(c, "DELETE FROM mh_intake WHERE tenant = ?1 AND subject = ?2", params![tenant, subject])?;
         if purge_cache {
-            let held = rows(c, "SELECT content, alt_hash FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            let held = rows(c, "SELECT content, alt_hash, metadata FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
             })?;
-            self.purge_vectors(c, held.iter().map(|(t, _)| t.as_str()), held.iter().filter_map(|(_, h)| h.as_deref()))?;
+            self.purge_vectors(c, held.iter().map(|(t, _, m)| (t.as_str(), m.as_str())), held.iter().filter_map(|(_, h, _)| h.as_deref()))?;
         }
         let n = exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject])?;
         // Links held by the subject and links to it from others, and remembered responses.

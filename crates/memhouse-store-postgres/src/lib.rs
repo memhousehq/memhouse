@@ -847,7 +847,11 @@ const SEARCH_FILTERS: &str = r#"    -- As-of recall also sees versions supersede
 /// candidates a recall explanation classifies (why each was excluded).
 fn search_sql_with(filtered: bool, v: Variant, ts: &[String]) -> String {
     let filters = if filtered { search_filters(v) } else { String::new() };
-    let emb = if v.vectors { "m.embedding::real[]" } else { "NULL::real[]" };
+    // The vector in pgvector's wire form (`vector_send`: four bytes a dimension), not as
+    // `real[]`: an array carries a length with every element, so twice the bytes, and both
+    // sides handle it element by element. With the 120 vectors of a recall of 100 and its
+    // reserve that was a fifth of the statement's time on the benchmark machine (G38).
+    let emb = if v.vectors { "vector_send(m.embedding)" } else { "NULL::bytea" };
     let sql = format!(
         r#"
 WITH q AS (
@@ -902,13 +906,17 @@ fused AS (
   ) u GROUP BY id
 ),
 -- Rank first, then fetch only the top rows, each by primary key. The tenant and subject filter
--- keeps this step inside the subject too (TR-RQ-01) without steering the planner off the key.
+-- keeps this step inside the subject too (TR-RQ-01). It is applied outside the fetch by id
+-- (`OFFSET 0` keeps the planner from moving it in): next to the id it offered the planner the
+-- indexes on (tenant, subject) as well, and for a subject the statistics do not know yet (a
+-- new one, until the next ANALYZE) both are estimated at one row. The planner then took such
+-- an index and read the whole subject once for every returned row (G38).
 top AS (
   SELECT * FROM fused ORDER BY score DESC, sim DESC NULLS LAST LIMIT $15
 )
 SELECT {COLS}, f.score, f.krk, f.vrk, f.sim, {emb} AS emb, 0 AS probe
 FROM top f CROSS JOIN LATERAL (
-  SELECT * FROM mh_memory x WHERE x.id = f.id AND x.tenant = $1 AND x.subject = $2 LIMIT 1
+  SELECT y.* FROM (SELECT * FROM mh_memory x WHERE x.id = f.id OFFSET 0) y WHERE y.tenant = $1 AND y.subject = $2
 ) m
 ORDER BY f.score DESC, f.sim DESC NULLS LAST
 "#
@@ -1025,9 +1033,26 @@ fn row_to_hit(r: &PgRow) -> anyhow::Result<Hit> {
         rerank_score: None,
         exact: false,
         working: false,
-        embedding: r.try_get::<Option<Vec<f32>>, _>("emb").unwrap_or(None),
+        // The exact lookup's rows have no vector column; a vector that is there must decode.
+        embedding: match r.try_get::<Option<&[u8]>, _>("emb") {
+            Ok(bytes) => bytes.map(vector_from_wire).transpose()?,
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        },
         features: None,
     })
+}
+
+/// A vector from pgvector's binary form (`vector_send`): the dimension and an unused field,
+/// two bytes each, then one big-endian `float4` per dimension. The values are the stored ones,
+/// bit for bit.
+fn vector_from_wire(b: &[u8]) -> anyhow::Result<Vec<f32>> {
+    match b {
+        [hi, lo, _, _, rest @ ..] if rest.len() == usize::from(u16::from_be_bytes([*hi, *lo])) * 4 => {
+            Ok(rest.chunks_exact(4).map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
+        }
+        _ => anyhow::bail!("a stored vector is not in pgvector's binary form ({} bytes)", b.len()),
+    }
 }
 
 /// Bind one probe's parameters (`SEARCH_PARAMS` of them, in order).
@@ -3802,14 +3827,25 @@ impl Store for PgStore {
 
     async fn reembed_pending(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<ReembedRow>> {
         let rows = sqlx::query(
-            "SELECT id, content, alt_hash FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL \
+            "SELECT id, content, metadata -> 'vector_chars' AS vector_chars, alt_hash \
+             FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL \
              AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2",
         )
         .bind(after)
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(|r| Ok(ReembedRow { id: r.try_get("id")?, content: r.try_get("content")?, alt_hash: r.try_get("alt_hash")? })).collect()
+        rows.iter()
+            .map(|r| {
+                // The text a vector is made from: for a round with a long reply its first
+                // part, cut by the function every other path cuts it with
+                // (`engine::vector_part`), whatever `vector_chars` an import brought.
+                let content: String = r.try_get("content")?;
+                let metadata = serde_json::json!({ "vector_chars": r.try_get::<Option<serde_json::Value>, _>("vector_chars")? });
+                let part = memhouse_core::engine::vector_part(&content, &metadata).to_string();
+                Ok(ReembedRow { id: r.try_get("id")?, content: part, alt_hash: r.try_get("alt_hash")? })
+            })
+            .collect()
     }
 
     async fn reembed_write(&self, target: &EmbeddingIdentity, rows: &[ReembedVectors]) -> anyhow::Result<()> {
@@ -3932,6 +3968,32 @@ mod tests {
         assert_eq!(redact_url("postgres://u:pw@h/d@b#frag@ment"), "postgres://***@h/d@b#frag@ment"); // secret-scan: allow (fake fixture)
         assert_eq!(redact_url("postgres://u:pw@h"), "postgres://***@h"); // secret-scan: allow (fake fixture)
         assert_eq!(redact_url("sqlite:/var/lib/memhouse.db"), "sqlite:/var/lib/memhouse.db");
+    }
+
+    #[test]
+    fn a_vector_is_read_from_its_wire_form_exactly() {
+        let values = [0.25f32, -1.5, f32::MIN_POSITIVE, 3.0e-9];
+        let mut wire = vec![0, 4, 0, 0];
+        wire.extend(values.iter().flat_map(|x| x.to_be_bytes()));
+        assert_eq!(vector_from_wire(&wire).unwrap(), values);
+        assert_eq!(vector_from_wire(&[0, 0, 0, 0]).unwrap(), Vec::<f32>::new());
+        // A length that does not match the dimension is an error, not a shorter vector.
+        assert!(vector_from_wire(&wire[..wire.len() - 1]).is_err());
+        assert!(vector_from_wire(&[0, 4]).is_err());
+    }
+
+    /// G38: the returned rows are fetched by id alone, and the subject filter stays on them.
+    #[test]
+    fn the_top_rows_are_fetched_by_primary_key_inside_the_subject() {
+        for sql in [search_sql(Variant::default(), &[]), search_sql_with(false, Variant::default(), &[]), multi_search_sql(2, Variant { vectors: true, ..Default::default() }, &[])]
+        {
+            let fetches: Vec<&str> = sql.match_indices("FROM mh_memory x WHERE ").map(|(i, _)| sql[i..].lines().next().unwrap()).collect();
+            assert!(!fetches.is_empty());
+            for f in fetches {
+                assert!(f.starts_with("FROM mh_memory x WHERE x.id = f.id OFFSET 0) y WHERE y.tenant = $"), "{f}");
+                assert!(f.contains(" AND y.subject = $"), "{f}");
+            }
+        }
     }
 
     #[test]
