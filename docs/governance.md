@@ -780,7 +780,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-97 checks pass on the current release on Postgres; on the Lite profile 92 apply and pass, and 5
+100 checks pass on the current release on Postgres; on the Lite profile 95 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -830,6 +830,9 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `gate_tiers` | under the tiered classifier (`[intake] classifier = "tiered"`) a statement the rules hold as a plan or a guess stays held when both models call it a fact, and reaches no model; a statement the small model holds stays held when the large model calls it a fact; the small model reads exactly the statements the rules found no marker in; the large model reads no more than the tenant's share of writes; with both models down the rules gate every write (G14) |
 | `extraction_tiers` | with `[enrich] escalate`, a session whose extracted facts are not grounded in its rounds goes to the large model, within 30% of the tenant's sessions; that model's facts pass the same gate (an injected instruction is quarantined); a session past the cap, or whose large model fails, keeps the small model's facts; each fact's `confidence` says how well its rounds support it (G14) |
 | `corrections_supersede` | a statement with a correction marker retires both older wordings of the fact it corrects, each with its own audit event; it leaves a fact about a relative, a fact about another named person and an unrelated fact alone; a recall returns the correction and neither retired version (G14) |
+| `event_dates` | the date of an event is never later than the day it was said: an extracted fact dated after its session loses the date instead of keeping it, an unresolved phrase ("a while ago") leaves the event time unset, a plan keeps the day it is planned for apart from event dates, and the rules give a statement written directly the date its one resolvable phrase names ("last Friday", "three days ago", "last month") and none for "on Monday" or "in June" |
+| `current_value` | a value an extracted fact retired stays stored, superseded, and is neither returned by recall nor rendered in the answer context; a fact that a later one restates without retiring it is marked there as the earlier statement, and a `context` recall carries the answer instructions |
+| `long_reply` | a reply three times the length of `memory.assistant_chars` is stored whole in its round's record, a word at its very end finds that record as one result, and erasing the round deletes one record and leaves nothing to recall by keyword or vector |
 | `ingested_replay` | a suite replayed as ingested conversations scores the facts extracted from it (facts stored, the plan held, a stale version counted when it is still live) and is refused, not scored, when enrichment is off (G14) |
 | `adapter_conformance` | the Postgres store and its intake queue, the configured embedder (and reranker), the default authorizer and a stand-in chat model pass their [conformance kits](conformance.md); the same store on a database where one deletion of an extracted fact silently does nothing fails the store kit, which names the dropped cascade (G15) |
 | `profile_conformance` | the basic scenario (a write, its duplicate, a held plan, a revision, a quarantined injection attempt, an ingested conversation, a deletion) gives the same outcome at each of its 13 steps through REST, MCP and the command line (G15) |
@@ -950,4 +953,4 @@ Short answers for vendor security reviews:
 | PII handling? | Secrets, card numbers, SSNs and IBANs (and optionally email, phone, IP) are redacted, masked or rejected before storage, per category. |
 | Evidence for SOC 2 / ISO 27001? | `memhouse evidence export` writes a bundle mapped to both, read from the running installation. |
 | AI-specific risks? | Instruction-like content is quarantined on every write path, including LLM-extracted facts. |
-| How are controls tested? | 97 automated checks (`memhouse bench run --suite governance`) on every release. |
+| How are controls tested? | 100 automated checks (`memhouse bench run --suite governance`) on every release. |

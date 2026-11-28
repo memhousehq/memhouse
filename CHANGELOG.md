@@ -229,6 +229,23 @@ path from 0.x data other than export and import.
     **monthly partitions** for episodic memory that retention drops whole
     (`[database] episodic_partitions`, converted in place).
   - The governance suite has 97 checks (92 apply on Lite).
+- Event dates (API 1.13.0, extraction prompt `facts-v2`): a fact extracted from "we went hiking
+  last Friday" says "on 14 July 2023" in its text and carries that day as its event time and as
+  `metadata.event_date`, with the day it was said in `observed_at`. An event is never dated
+  after the day it was said, and a time that cannot be worked out leaves the event date unset
+  instead of falling back to the session date. The rules resolve the same phrases without a
+  model, for statements written directly and for the excerpts of a `context` block.
+- Long replies are stored whole: an ingested round keeps every reply in full (before, the text
+  past `[memory] assistant_chars` was stored nowhere), the keyword search reads all of it, and
+  the round's vector is made from the same text as before (`metadata.vector_chars`).
+- `render_format = "context"` on a recall: the answer context (facts with the day they were
+  said and the day of their event, a mark on a fact that a later one restates, the excerpt a
+  fact was read from, excerpts with their relative dates resolved), returned with
+  `instructions`, the recommended answer instructions. MCP clients get the instructions with
+  the server's own. `[memory] context_whole_rounds` (3) sets how many excerpts are whole.
+- `memhouse bench run --qa --answer-prompt 3` answers with that block and those instructions;
+  `--qa-dry-run` writes the prompts without calling a model. The governance suite has 100
+  checks (95 apply on Lite): `event_dates`, `current_value` and `long_reply` are new.
 - Reranking has its own deadline, `[rerank] timeout_ms` (5 s), instead of what was left of
   `[memory] recall_timeout_ms`: with `[rerank] enabled = true` every recall used to pass the
   450 ms of retrieval and answer empty. Out of time or failed, reranking is left out and the
