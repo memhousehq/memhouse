@@ -26,6 +26,7 @@ mod hook;
 mod lang;
 mod policy;
 mod principals;
+mod provider;
 mod up;
 
 use anyhow::Context;
@@ -289,8 +290,31 @@ enum Cmd {
         #[arg(long)]
         tenant: Option<String>,
     },
-    /// Import a Memory Format v1 or v2 file (ids, states, timestamps and provenance are kept; vectors are made with this config's model)
-    Import { file: PathBuf },
+    /// Import a Memory Format v1 or v2 file (ids, states, timestamps and provenance are kept; vectors are made with this config's model),
+    /// or with --format a Mem0 export, a Zep export or a chat log (written through the write gate, with a report of what could not be mapped)
+    Import {
+        file: PathBuf,
+        /// memhouse (default), mem0, zep or chatlog
+        #[arg(long, default_value = "memhouse")]
+        format: String,
+        /// mem0, zep, chatlog: the subject of records that name no owner (a chat log names none)
+        #[arg(long)]
+        subject: Option<String>,
+        /// mem0, zep, chatlog: map and report, write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// mem0, zep, chatlog: print the mapping report as JSON
+        #[arg(long)]
+        json: bool,
+        /// mem0, zep, chatlog: also write the mapping report (JSON, every unmapped record) to this file
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
+    /// Context providers: connectors that keep memory in step with HubSpot, Zendesk, Salesforce or Shopify
+    Provider {
+        #[command(subcommand)]
+        cmd: provider::ProviderCmd,
+    },
     /// Back up a Lite installation: a consistent snapshot of the database, the canonical export and the deletion ledger.
     /// On Postgres (backed up with its own tools), `--ledger-only` writes the deletion ledger to keep beside the backups
     Backup {
@@ -837,7 +861,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             w.flush()?;
             eprintln!("exported {} records, {} links and {} policies (Memory Format v{})", r.records, r.links, r.policies, memhouse_core::format::VERSION);
         }
-        Cmd::Import { file } => {
+        // Needs no database: what this build can connect to.
+        Cmd::Provider { cmd: provider::ProviderCmd::Kinds } => provider::kinds(),
+        Cmd::Provider { cmd } => {
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            provider::run(&eng, cmd).await?;
+        }
+        Cmd::Import { file, format, subject, dry_run, json, report } if format != "memhouse" => {
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            provider::import_foreign(&eng, &format, &file, subject, dry_run, json, report).await?;
+        }
+        Cmd::Import { file, subject, dry_run, json, report, .. } => {
+            anyhow::ensure!(subject.is_none() && !dry_run && !json && report.is_none(), "--subject, --dry-run, --json and --report go with --format mem0, zep or chatlog");
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;
             let f = std::io::BufReader::new(std::fs::File::open(&file).with_context(|| format!("opening {}", file.display()))?);
             let r = memhouse_core::format::import(&eng, f, "cli").await?;

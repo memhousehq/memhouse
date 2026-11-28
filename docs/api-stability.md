@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.13.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.14.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -31,7 +31,8 @@ answer, `refused` on the answer of an ingest (rounds its policy left out; absent
 policy spec and its compiled form; 1.12 added `rerank_skipped` on a recall's answer and in its
 explanation (absent unless reranking was asked for and left out); 1.13 added `context` as a
 value of `render_format` on a recall and `instructions` on its answer (absent unless that format
-was asked for). Its contract is [`api/openapi.json`](../api/openapi.json), served at
+was asked for); 1.14 added, as preview, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
+for [context providers](providers.md). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

@@ -197,6 +197,45 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: false,
     },
+    // Context providers and their external-id map (G23): a provider keeps syncing on the
+    // target from the cursor it had, and a deleted object stays deleted. A lease is not moved:
+    // a sync that was under way is simply started again.
+    Table {
+        name: "provider",
+        cols: &[
+            ("tenant", Text),
+            ("name", Text),
+            ("kind", Text),
+            ("principal_id", Text),
+            ("config", Json),
+            ("enabled", Bool),
+            ("state", Json),
+            ("next_due_at", Time),
+            ("created_at", Time),
+            ("created_by", Text),
+            ("updated_at", Time),
+        ],
+        key: &["tenant", "name"],
+        serial: false,
+    },
+    Table {
+        name: "external_id",
+        cols: &[
+            ("tenant", Text),
+            ("provider", Text),
+            ("object", Text),
+            ("external_id", Text),
+            ("facet", Text),
+            ("subject", Text),
+            ("record_id", Uuid),
+            ("content_hash", Text),
+            ("status", Text),
+            ("external_updated_at", Time),
+            ("synced_at", Time),
+        ],
+        key: &["tenant", "provider", "object", "external_id", "facet"],
+        serial: false,
+    },
     // Queued work moves as it is: a proposal not yet through the pipeline runs on the target.
     Table {
         name: "intake",

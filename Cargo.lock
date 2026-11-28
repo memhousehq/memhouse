@@ -1448,6 +1448,7 @@ dependencies = [
  "memhouse-conformance",
  "memhouse-core",
  "memhouse-models",
+ "memhouse-providers",
  "memhouse-server",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
@@ -1480,6 +1481,7 @@ dependencies = [
  "memhouse-conformance",
  "memhouse-core",
  "memhouse-models",
+ "memhouse-providers",
  "memhouse-server",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
@@ -1576,6 +1578,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "memhouse-providers"
+version = "2.0.0-rc.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "memhouse-conformance",
+ "memhouse-core",
+ "memhouse-store-sqlite",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "memhouse-server"
 version = "2.0.0-rc.3"
 dependencies = [
@@ -1587,6 +1609,7 @@ dependencies = [
  "memhouse-conformance",
  "memhouse-core",
  "memhouse-models",
+ "memhouse-providers",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
  "opentelemetry",

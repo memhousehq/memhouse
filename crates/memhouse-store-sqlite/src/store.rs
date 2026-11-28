@@ -740,6 +740,62 @@ impl Store for SqliteStore {
         self.hold_one(tenant, id)
     }
 
+    async fn provider_put(&self, p: &memhouse_core::provider::ProviderRecord, audit: &AuditEntry) -> anyhow::Result<()> {
+        self.provider_save(p, audit)
+    }
+
+    async fn provider_get(&self, tenant: &str, name: &str) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
+        self.provider_one(tenant, name)
+    }
+
+    async fn providers(&self, tenant: Option<&str>) -> anyhow::Result<Vec<memhouse_core::provider::ProviderRecord>> {
+        self.provider_list(tenant)
+    }
+
+    async fn provider_delete(&self, tenant: &str, name: &str, audit: &AuditEntry) -> anyhow::Result<bool> {
+        self.provider_remove(tenant, name, audit)
+    }
+
+    async fn provider_claim_due(&self, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
+        self.provider_claim(now, lease_secs)
+    }
+
+    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<bool> {
+        self.provider_take(tenant, name, now, lease_secs)
+    }
+
+    async fn provider_progress(
+        &self,
+        tenant: &str,
+        name: &str,
+        state: &memhouse_core::provider::SyncState,
+        next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        release: bool,
+        lease_secs: u64,
+    ) -> anyhow::Result<()> {
+        self.provider_state(tenant, name, state, next_due_at, release, lease_secs)
+    }
+
+    async fn external_ids_put(&self, rows: &[memhouse_core::provider::ExternalId]) -> anyhow::Result<()> {
+        self.external_save(rows)
+    }
+
+    async fn external_ids_of(&self, tenant: &str, provider: &str, object: &str, external_id: &str) -> anyhow::Result<Vec<memhouse_core::provider::ExternalId>> {
+        self.external_of_object(tenant, provider, object, external_id)
+    }
+
+    async fn external_ids_page(&self, tenant: &str, provider: &str, after: Option<(&str, &str, &str)>, limit: usize) -> anyhow::Result<Vec<memhouse_core::provider::ExternalId>> {
+        self.external_page(tenant, provider, after, limit)
+    }
+
+    async fn external_id_counts(&self, tenant: &str, provider: &str) -> anyhow::Result<Vec<(memhouse_core::provider::ExternalStatus, u64)>> {
+        self.external_counts(tenant, provider)
+    }
+
+    async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
+        self.external_live_objects(tenant, provider, object, after, limit)
+    }
+
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {
         self.deletion_add(tenant, id, deleted)
     }

@@ -13,6 +13,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 mod governance;
+mod provider;
 mod transfer;
 
 /// A statement `format!`ted from this file's constants, numbers and fixed column names only;
@@ -1839,6 +1840,8 @@ impl Store for PgStore {
         // v12 (G22): legal holds, deletion requests and job runs; then, where the configuration
         // asks for them, monthly episodic partitions and row-level security.
         self.migrate_v12().await?;
+        // v13 (G23): context providers and the external-id map.
+        sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -2403,6 +2406,62 @@ impl Store for PgStore {
 
     async fn legal_hold_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::governance::LegalHold>> {
         self.hold_one(tenant, id).await
+    }
+
+    async fn provider_put(&self, p: &memhouse_core::provider::ProviderRecord, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<()> {
+        self.provider_save(p, audit).await
+    }
+
+    async fn provider_get(&self, tenant: &str, name: &str) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
+        self.provider_one(tenant, name).await
+    }
+
+    async fn providers(&self, tenant: Option<&str>) -> anyhow::Result<Vec<memhouse_core::provider::ProviderRecord>> {
+        self.provider_list(tenant).await
+    }
+
+    async fn provider_delete(&self, tenant: &str, name: &str, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<bool> {
+        self.provider_remove(tenant, name, audit).await
+    }
+
+    async fn provider_claim_due(&self, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
+        self.provider_claim(now, lease_secs).await
+    }
+
+    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<bool> {
+        self.provider_take(tenant, name, now, lease_secs).await
+    }
+
+    async fn provider_progress(
+        &self,
+        tenant: &str,
+        name: &str,
+        state: &memhouse_core::provider::SyncState,
+        next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        release: bool,
+        lease_secs: u64,
+    ) -> anyhow::Result<()> {
+        self.provider_state(tenant, name, state, next_due_at, release, lease_secs).await
+    }
+
+    async fn external_ids_put(&self, rows: &[memhouse_core::provider::ExternalId]) -> anyhow::Result<()> {
+        self.external_save(rows).await
+    }
+
+    async fn external_ids_of(&self, tenant: &str, provider: &str, object: &str, external_id: &str) -> anyhow::Result<Vec<memhouse_core::provider::ExternalId>> {
+        self.external_of_object(tenant, provider, object, external_id).await
+    }
+
+    async fn external_ids_page(&self, tenant: &str, provider: &str, after: Option<(&str, &str, &str)>, limit: usize) -> anyhow::Result<Vec<memhouse_core::provider::ExternalId>> {
+        self.external_page(tenant, provider, after, limit).await
+    }
+
+    async fn external_id_counts(&self, tenant: &str, provider: &str) -> anyhow::Result<Vec<(memhouse_core::provider::ExternalStatus, u64)>> {
+        self.external_counts(tenant, provider).await
+    }
+
+    async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
+        self.external_live_objects(tenant, provider, object, after, limit).await
     }
 
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {

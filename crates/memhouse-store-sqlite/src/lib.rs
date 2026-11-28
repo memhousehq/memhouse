@@ -8,6 +8,7 @@ pub mod backup;
 mod governance;
 mod intake;
 mod migrate;
+mod provider;
 mod records;
 mod schema;
 mod search;

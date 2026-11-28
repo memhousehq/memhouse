@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.13.0";
+pub const API_VERSION: &str = "1.14.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -170,6 +170,8 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let eval_runs = s(g.subschema_for::<Vec<adm::EvalRunInfo>>());
     let eval_trend = s(g.subschema_for::<adm::EvalTrend>());
     let advisor = s(g.subschema_for::<adm::AdvisorReport>());
+    let provider_list = s(g.subschema_for::<Vec<memhouse_core::provider::ProviderInfo>>());
+    let provider_ids = s(g.subschema_for::<memhouse_core::provider::ExternalIdPage>());
     let principal_param = || path_param("id", "A principal id, e.g. `agent:support-bot` (URL-encoded).");
     let key_param = || path_param("id", "A key's public id.");
     s(g.subschema_for::<ErrorBody>());
@@ -718,6 +720,40 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             params: vec![],
             idempotent: false,
             errors: &[401, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/providers",
+            id: "providers",
+            summary: "List context providers",
+            description: "Preview. The tenant's context providers (connectors to outside systems, added with `memhouse provider add`): each with its configuration, its cursor, the state and counters of its last sync, when it is due next, and the number of rows of its external-id map by status. A configuration names the environment variable that holds the provider's credential, never the credential. Needs `ops:read`.",
+            tag: "operations",
+            stability: Preview,
+            body: None,
+            ok: provider_list,
+            params: vec![],
+            idempotent: false,
+            errors: &[401, 403, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/providers/{name}/ids",
+            id: "providerIds",
+            summary: "A provider's external-id map",
+            description: "Preview. One page of the map between the objects of the outside system and the records that hold their facts: object type, external id, facet, subject, record id, status (`active`, `pending`, `deleted`, `held`, `erased`) and times. Identifiers only, never content. Needs `ops:read`.",
+            tag: "operations",
+            stability: Preview,
+            body: None,
+            ok: provider_ids,
+            params: vec![
+                path_param("name", "A provider's name."),
+                query_param("limit", "Rows per page, 1 to 500 (default 100).", json!({"type": "integer", "minimum": 1, "maximum": 500})),
+                query_param("cursor", "`next_cursor` of the previous page.", json!({"type": "string"})),
+            ],
+            idempotent: false,
+            errors: &[400, 401, 403, 404, 500],
             open: false,
         },
         Op {

@@ -26,7 +26,7 @@ added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipe
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -1200,6 +1200,46 @@ How much the deployment holds against what its profile is measured at (PROF-11,
 a limit) or `over_limit`. With anything but `ok`, on Lite, `recommendation` says which measure
 and `command` is the migrate command to run. A measure without `limit` is reported and not
 judged; on Standard none has one.
+
+### Context providers
+
+`GET /v1/providers` lists the tenant's [context providers](providers.md) (added on the command
+line with `memhouse provider add`) with where each stands. Needs `ops:read`. Since 1.14.
+
+```json
+[{"tenant":"default","name":"hubspot","kind":"hubspot","principal_id":"agent:provider-hubspot",
+  "config":{"secret_env":"HUBSPOT_TOKEN","subject_prefix":"hubspot:","propagate_deletions":true},
+  "enabled":true,
+  "state":{"cursor":"{\"step\":0,…}","status":"ok","started_at":"…","finished_at":"…","last_ok_at":"…","failures":0,
+    "last":{"pages":6,"pulled":1,"created":0,"superseded":1,"unchanged":2,"deleted":0,"erased":0,"held":0,"suppressed":0,"not_committed":0,"denied":0,"skipped":0},
+    "total":{"pages":12,"pulled":5,"created":11,"superseded":1,"unchanged":2,"deleted":0,"erased":0,"held":0,"suppressed":0,"not_committed":0,"denied":0,"skipped":0}},
+  "next_due_at":"…","created_at":"…","created_by":"cli","updated_at":"…",
+  "ids":{"active":11,"deleted":4}}]
+```
+
+`config.secret_env` is the *name* of the environment variable that holds the provider's
+credential; no answer holds the credential. `state.status` is `never`, `ok`, `partial`,
+`rate_limited`, `error`, `unauthorized`, `disabled` or `blocked`
+([providers.md](providers.md#scheduling-rate-limits-and-failures)); `state.error` says why it is
+not `ok`. `lease_until` is present while a sync is under way. `ids` counts the rows of the
+external-id map by status.
+
+`GET /v1/providers/{name}/ids?limit=100&cursor=…` is one page of that map, in key order
+(`limit` 1 to 500; `next_cursor` is absent on the last page). Needs `ops:read`.
+
+```json
+{"items":[{"tenant":"default","provider":"hubspot","object":"contact","external_id":"501","facet":"lifecyclestage",
+   "subject":"hubspot:contact:501","record_id":"01a2…","content_hash":"9f3c…","status":"active",
+   "external_updated_at":"…","synced_at":"…"}],
+ "next_cursor":"5b22…"}
+```
+
+`status` is `active`, `pending`, `deleted`, `held` or `erased`
+([providers.md](providers.md#the-external-id-map)). A tombstone has no `record_id` and no
+`content_hash`; the row of an object itself has an empty `facet`. The map holds identifiers
+and a hash, never content. An unknown provider answers `404`.
+
+Providers are not added, removed or synced through the API.
 
 ### `GET /v1/enrich/status`
 

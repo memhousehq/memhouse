@@ -21,6 +21,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 10, what: "staleness of code references", run: add_staleness },
     Step { to: 11, what: "console sessions", run: add_sessions },
     Step { to: 12, what: "legal holds, deletion requests and job runs", run: add_governance },
+    Step { to: 13, what: "context providers and the external-id map", run: add_providers },
 ];
 
 /// The oldest version the steps start from.
@@ -80,6 +81,12 @@ fn add_sessions(_c: &Connection) -> anyhow::Result<()> {
 /// Version 12 (G22): legal holds, deletion requests and durable job runs. New tables that
 /// start empty: `schema::DDL`, run after the steps, creates them.
 fn add_governance(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Version 13 (G23): context providers and the external-id map. New tables that start empty:
+/// `schema::DDL`, run after the steps, creates them.
+fn add_providers(_c: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 

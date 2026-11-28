@@ -1139,6 +1139,12 @@ pub mod evidence {
         ("siem_export", "GOV-15 (G22)"),
         ("evidence_export", "GOV-16 (G22)"),
         ("pii_actions", "GOV-05 (G22)"),
+        ("provider_principal_gate", "TPL-07 / GOV-02 (G23)"),
+        ("provider_supersede", "TR-TPL-06 / CORE-03 (G23)"),
+        ("provider_deletion_erasure", "TPL-07 / GOV-07 (G23)"),
+        ("provider_deletion_hold", "TPL-07 / GOV-09 (G23)"),
+        ("provider_secret_hygiene", "TPL-07 / GOV-13 (G23)"),
+        ("import_tenant_bound", "PROF-10 / TR-MIG-05 / GOV-02 (G23)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

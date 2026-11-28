@@ -60,6 +60,8 @@ pub enum Operation {
     EvalRead,
     /// Read the profile advisor's report (PROF-11).
     Advisor,
+    /// Read the tenant's context providers, their sync state and their id maps (G23).
+    ProviderRead,
     /// Open, read or close a console session (T3). It needs no particular permission, since
     /// the session only carries those of its key, but a credential that carries none is
     /// refused here as everywhere.
@@ -201,7 +203,7 @@ impl ScopeAuthorizer {
             Operation::Relabel => perm::LABEL,
             Operation::Review => perm::REVIEW,
             Operation::IssueToken => perm::TOKEN,
-            Operation::Stats | Operation::Subjects | Operation::EnrichStatus | Operation::Metrics | Operation::EvalRead | Operation::Advisor => perm::OPS,
+            Operation::Stats | Operation::Subjects | Operation::EnrichStatus | Operation::Metrics | Operation::EvalRead | Operation::Advisor | Operation::ProviderRead => perm::OPS,
             Operation::PrincipalManage => perm::PRINCIPAL,
             Operation::Audit => perm::AUDIT,
             Operation::PolicyRead => perm::POLICY_READ,

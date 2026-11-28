@@ -21,7 +21,9 @@ process still running during a rolling upgrade cannot store another spelling; a 
 opened by one build at a time, and an older build refuses a newer file. Version 11 added the
 [console sessions](#session): one new table, which is not memory and is not exported. Version
 12 added [legal holds, deletion requests and job runs](#legal-hold-deletion-request-job-run):
-three new tables, none of them memory.
+three new tables, none of them memory. Version 13 added
+[context providers and their external-id map](#provider-and-external-id-map): two new tables,
+neither of them memory.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -264,6 +266,36 @@ build, it refuses a database whose stored schema version is newer than its own (
 this build") when it opens it. Upgrade in this order: stop or drain every process of the older
 build, start the new build (it brings the schema to version 12 when it opens the database),
 then start the rest on the new build. To go back, restore the backup taken before the upgrade.
+
+## Provider and external-id map
+
+Added in version 13 (G23). Neither is memory: they hold settings, identifiers, counts and a
+hash, never content and never a credential, and neither is exported in the Memory Format.
+Both move with `memhouse migrate` (a lease does not: a sync that was under way is started
+again), and both go when their tenant is erased.
+
+- **Provider** `{tenant, name, kind, principal_id, config, enabled, state, next_due_at,
+  lease_until, created_at, created_by, updated_at}`: one [context provider](providers.md),
+  unique by tenant and name. `config` is `{base_url, secret_env, account, subject_prefix,
+  objects, interval_secs, propagate_deletions, labels}`: `secret_env` is the *name* of the
+  environment variable that holds the credential. `state` is `{cursor, status, error,
+  started_at, finished_at, last_ok_at, reconciled_at, failures, last, total}`: the provider's
+  own cursor (opaque), how its last sync ended, and the counters of the last run and of all
+  runs. While `lease_until` is in the future a sync of it is under way.
+- **External id** `{tenant, provider, object, external_id, facet, subject, record_id,
+  content_hash, status, external_updated_at, synced_at}`: one fact of one object of the
+  outside system and the record that holds it, unique by tenant, provider, object, external
+  id and facet. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
+  empty on the row that stands for the object itself once it is deleted. `status` is `active`,
+  `pending` (written, not committed by the gate), `deleted` or `held` (deleted outside; a
+  legal hold keeps the record) or `erased` (deleted here). A row with one of the last three
+  is a tombstone: it has no `record_id` and no `content_hash`, and nothing of its object is
+  written again.
+
+Version 13 changes no column of a record and no existing table. The change is expand-only,
+and as with every version an older build refuses a database a newer one has opened: stop or
+drain the older build, start the new one (it brings the schema to version 13), then the
+rest. To go back, restore the backup taken before the upgrade.
 
 ## Postgres mapping
 
