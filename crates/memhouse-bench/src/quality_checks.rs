@@ -2,17 +2,18 @@
 //! Governance checks for the safety properties of roadmap G38, on the profile under test:
 //!
 //! - `event_dates`: the date of an event is never later than the day it was said, whether the
-//!   extractor or the rules resolved it, and a phrase that cannot be resolved leaves the event
-//!   time unset rather than guessed;
+//!   extractor or the rules resolved it (a fact the extractor dated later is not stored), and
+//!   a phrase that cannot be resolved leaves the event time unset rather than guessed;
 //! - `current_value`: the value an extracted fact retired is not in the answer context, and a
 //!   fact that was restated without being retired is marked as the earlier statement;
 //! - `long_reply`: the text of a long reply past `memory.assistant_chars` is stored with its
 //!   round, found by its own words as one result, and erased with the round: one record in
-//!   the deletion's count, nothing left to recall.
+//!   the deletion's count, nothing left to recall, and no cached vector of the part of the
+//!   text its vector was made from, on any way a record goes.
 
 use crate::governance::{check, Check};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
-use memhouse_core::traits::ChatModel;
+use chrono::{DateTime, NaiveDate, Utc};
+use memhouse_core::traits::{ChatModel, EmbedKind, Embedder};
 use memhouse_core::types::*;
 use memhouse_core::Engine;
 use memhouse_models::LlmUsage;
@@ -41,6 +42,53 @@ impl ChatModel for Scripted {
     }
 }
 
+/// The profile's embedder, except for one text: its vector is placed at a set cosine from the
+/// vector of another text. Everything else (the model's identity, its dimension, every other
+/// text and every question) is the embedder's own.
+struct Alike {
+    base: Arc<dyn Embedder>,
+    text: String,
+    like: String,
+    cosine: f32,
+}
+
+#[async_trait::async_trait]
+impl Embedder for Alike {
+    fn id(&self) -> &str {
+        self.base.id()
+    }
+    fn dim(&self) -> usize {
+        self.base.dim()
+    }
+    async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut out = self.base.embed(texts, kind).await?;
+        for (t, v) in texts.iter().zip(out.iter_mut()).filter(|(t, _)| kind == EmbedKind::Passage && **t == self.text) {
+            let like = self.base.embed(std::slice::from_ref(&self.like), kind).await?.pop().ok_or_else(|| anyhow::anyhow!("no vector for {t:?}"))?;
+            *v = at_cosine(&like, v, self.cosine);
+        }
+        Ok(out)
+    }
+}
+
+/// A unit vector at `cosine` from `a`, in the plane of `a` and `b`.
+fn at_cosine(a: &[f32], b: &[f32], cosine: f32) -> Vec<f32> {
+    let unit = |x: Vec<f64>| {
+        let n = x.iter().map(|p| p * p).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
+        x.into_iter().map(|p| p / n).collect::<Vec<f64>>()
+    };
+    let a = unit(a.iter().map(|p| f64::from(*p)).collect());
+    let along = b.iter().zip(&a).map(|(p, q)| f64::from(*p) * q).sum::<f64>();
+    // The part of `b` that is not along `a`; if there is none, any direction across `a` does.
+    let mut across: Vec<f64> = b.iter().zip(&a).map(|(p, q)| f64::from(*p) - along * q).collect();
+    if across.iter().map(|p| p * p).sum::<f64>().sqrt() < 1e-6 {
+        let i = a.iter().enumerate().min_by(|x, y| x.1.abs().total_cmp(&y.1.abs())).map(|(i, _)| i).unwrap_or(0);
+        across = a.iter().enumerate().map(|(j, q)| if i == j { 1.0 - q * q } else { -a[i] * q }).collect();
+    }
+    let across = unit(across);
+    let c = f64::from(cosine);
+    a.iter().zip(&across).map(|(p, q)| (c * p + (1.0 - c * c).sqrt() * q) as f32).collect()
+}
+
 pub(crate) async fn run(engine: &Engine, run_id: &str) -> Vec<Check> {
     let titles = [
         (
@@ -56,7 +104,7 @@ pub(crate) async fn run(engine: &Engine, run_id: &str) -> Vec<Check> {
         (
             "long_reply",
             "GOV-07 / CORE-02 (G38)",
-            "The end of a long reply is stored with its round, found by its own words as one result, and erased with the round: one record in the deletion's count, nothing left to recall",
+            "The end of a long reply is stored with its round, found by its own words as one result, and erased with the round: one record in the deletion's count, nothing left to recall, no cached vector left",
         ),
     ];
     let subject = |name: &str| format!("bench:{run_id}:gov:g38-{name}");
@@ -104,11 +152,24 @@ async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) ->
     for _ in 0..200 {
         let st = e.store.enrich_status(&tenant, Some(subject)).await?;
         if st.pending + st.running == 0 {
-            break;
+            return Ok(());
         }
         // This subject's jobs only: the scripted model never answers for another subject.
-        e.enrich_once_for(&tenant, subject, &spend).await?;
+        // Nothing to claim while one is still counted: it waits for a retry, or a worker of
+        // the service holds it. Give it time instead of spinning through the attempts.
+        if !e.enrich_once_for(&tenant, subject, &spend).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
+    // Said as what it is: the checks below would otherwise report facts that are missing.
+    let st = e.store.enrich_status(&tenant, Some(subject)).await?;
+    anyhow::ensure!(
+        st.pending + st.running == 0,
+        "the fixture's session {session} was not read in time: {} extraction jobs pending, {} running, {} failed",
+        st.pending,
+        st.running,
+        st.failed
+    );
     Ok(())
 }
 
@@ -117,23 +178,35 @@ async fn facts(e: &Engine, subject: &str, include_inactive: bool) -> anyhow::Res
     Ok(all.into_iter().filter(memhouse_core::pack::is_derived).collect())
 }
 
-/// The first day an `event_date` names ("2023-07-14", "2023-06", "2022", "2023-07-03/2023-07-09").
-fn first_day(stamp: &str) -> Option<NaiveDate> {
-    let s = stamp.split('/').next()?;
-    let padded = match s.len() {
-        4 => format!("{s}-01-01"),
-        7 => format!("{s}-01"),
-        _ => s.to_string(),
+/// The day an `event_date` must not be later than the day it was said by: the first day of a
+/// day, month or year stamp ("2023-07-14", "2023-06", "2022": the month or year may be the one
+/// it was said in), and the last day of a span ("2023-07-03/2023-07-09"), which names both
+/// ends. `None` for a stamp that is not a date, or a span that ends before it starts.
+fn latest_day(stamp: &str) -> Option<NaiveDate> {
+    let day = |s: &str| {
+        let padded = match s.len() {
+            4 => format!("{s}-01-01"),
+            7 => format!("{s}-01"),
+            _ => s.to_string(),
+        };
+        NaiveDate::parse_from_str(&padded, "%Y-%m-%d").ok()
     };
-    NaiveDate::parse_from_str(&padded, "%Y-%m-%d").ok()
+    match stamp.split_once('/') {
+        Some((start, end)) => {
+            let (start, end) = (day(start)?, day(end)?);
+            (start <= end).then_some(end)
+        }
+        None => day(stamp),
+    }
 }
 
 async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     let mut problems = vec![];
     let token = memhouse_core::engine::content_hash(subject)[..10].to_string();
     let f = |text: &str, kind: &str, date: serde_json::Value| serde_json::json!({ "text": format!("{text} (note {token})"), "kind": kind, "date": date, "rounds": [1] });
-    // Said on Saturday 15 July 2023. The extractor resolves one date, gets one wrong (a day
-    // after the conversation), cannot resolve one, and dates a plan by its planned day.
+    // Said on Saturday 15 July 2023. The extractor resolves one date, gets one wrong (days
+    // after the conversation, in the date and in the text), cannot resolve one, and dates a
+    // plan by its planned day.
     let script = vec![(
         format!("hiking {token}"),
         serde_json::json!([
@@ -159,11 +232,14 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         Some(m) if m.metadata["event_date"] == "2023-07-14" && day(m) == "2023-07-14" && m.metadata["observed_at"].as_str().is_some_and(|s| s.starts_with("2023-07-15")) => {}
         other => problems.push(format!("a resolved event: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
     }
-    for (word, why) in [("canoe", "a date after the day it was said"), ("juggle", "a date the extractor could not resolve")] {
-        match find(word) {
-            Some(m) if m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
-            other => problems.push(format!("{why} was kept or replaced by a guess: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
-        }
+    // A date after the day it was said is the model's mistake, and it is in the fact's text
+    // as well: the fact is not stored, in any status, so no answer is given it as a fact.
+    if let Some(m) = find("canoe") {
+        problems.push(format!("a fact dated after the day it was said is stored: {:?} ({:?})", m.content, m.status));
+    }
+    match find("juggle") {
+        Some(m) if m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+        other => problems.push(format!("a date the extractor could not resolve was kept or replaced by a guess: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
     }
     // A plan is held as a candidate, with the day it is planned for, which is no event date.
     match find("opera") {
@@ -213,8 +289,8 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         let Some(stamp) = m.metadata.get("event_date").and_then(|d| d.as_str()) else { continue };
         dated += 1;
         let observed = m.metadata.get("observed_at").and_then(|s| s.as_str()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc).date_naive());
-        match (first_day(stamp), observed) {
-            (Some(d), Some(o)) if d <= o && m.occurred_at.is_some_and(|t| t.date_naive() <= o + Duration::days(0)) => {}
+        match (latest_day(stamp), observed) {
+            (Some(d), Some(o)) if d <= o && m.occurred_at.is_some_and(|t| t.date_naive() <= o) => {}
             other => problems.push(format!("event date {stamp} of {:?} against the day it was said: {other:?}", m.content)),
         }
     }
@@ -224,7 +300,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a later date and an unresolved phrase leave the event time unset; none is later than the day it was said",
+        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said",
     ))
 }
 
@@ -234,13 +310,21 @@ async fn current_value(base: &Engine, subject: &str) -> Outcome {
     let f = |text: String| serde_json::json!([{ "text": text, "kind": "fact", "date": null, "rounds": [1] }]);
     let old_value = format!("The user's commute to the Ülemiste office takes 45 minutes (note {token}).");
     let new_value = format!("The user's commute to the Ülemiste office takes 30 minutes (note {token}).");
+    // A value that changed in other words: nothing the gate's rules retire (no correction
+    // marker, no quantity), so both stay current, and the context must say which is earlier.
     let old_shop = format!("The user's favourite coffee shop is Kofeiin on Viru street (note {token}).");
-    let new_shop = format!("The user's favourite coffee shop is now Røst on Rotermanni street (note {token}).");
+    let new_shop = format!("Røst on Rotermanni street is the user's favourite place for coffee (note {token}).");
     let script = vec![
         (format!("first {token}"), serde_json::json!([f(old_value.clone())[0], f(old_shop.clone())[0]])),
         (format!("second {token}"), serde_json::json!([f(new_value.clone())[0], f(new_shop.clone())[0]])),
     ];
-    let e = extracting(base, script);
+    let mut e = extracting(base, script);
+    // How alike the two coffee-shop facts are is the embedder's reading, and the mark depends
+    // on it: here it is set, between the mark's threshold and the one of a duplicate, so the
+    // mark is exercised on every run, whatever model the profile embeds with. (0.97 is where
+    // recall drops a near-duplicate by default: the pair stays below that too.)
+    let alike = (memhouse_core::pack::SAME_STATEMENT_COSINE + e.policy_for(&e.cfg.memory.tenant).await?.policy.write_gate.dedup_threshold.min(0.97)) / 2.0;
+    e.embedder = Arc::new(Alike { base: e.embedder.clone(), text: new_shop.clone(), like: old_shop.clone(), cosine: alike });
     say(&e, subject, "s1", "2023-03-02", &format!("first {token}: my commute takes 45 minutes and I love Kofeiin.")).await?;
     say(&e, subject, "s2", "2023-06-10", &format!("second {token}: my commute takes 30 minutes now and Røst is my favourite.")).await?;
     let stored = facts(&e, subject, true).await?;
@@ -269,8 +353,9 @@ async fn current_value(base: &Engine, subject: &str) -> Outcome {
     if r.instructions.as_deref() != Some(memhouse_core::pack::ANSWER_INSTRUCTIONS) {
         problems.push("a context recall came without the answer instructions".into());
     }
-    // A value that changed in other words is not retired by the rules: both statements are
-    // current records. The context says which one is the earlier.
+    // The restated fact: both statements are current records, and the context says which one
+    // is the earlier. Anything else is a failure, not another way to pass: the mark is the
+    // property, and a fixture that did not reach it has not shown it.
     let marked = |text: &str| block.lines().find(|l| l.contains(text)).map(|l| l.contains("earlier statement, see the one said 2023-06-10"));
     match (status(&old_shop), status(&new_shop)) {
         (Some(MemoryStatus::Committed), Some(MemoryStatus::Committed)) => {
@@ -278,13 +363,7 @@ async fn current_value(base: &Engine, subject: &str) -> Outcome {
                 problems.push(format!("the restated fact: earlier marked {:?}, later marked {:?}", marked(&old_shop), marked(&new_shop)));
             }
         }
-        // Retired by the gate after all (an embedder that puts the two closer): then it must be gone.
-        (Some(MemoryStatus::Superseded), Some(MemoryStatus::Committed)) => {
-            if block.contains("Kofeiin on Viru") {
-                problems.push("a retired favourite is in the answer context".into());
-            }
-        }
-        other => problems.push(format!("the coffee shops: {other:?}")),
+        other => problems.push(format!("the restated fact was not kept as two current records: {other:?}")),
     }
     Ok(verdict(
         problems,
@@ -334,6 +413,9 @@ async fn long_reply(e: &Engine, subject: &str) -> Outcome {
         }
     };
     let found = ask(RetrievalMode::Keyword).await?;
+    if let Some(why) = &found.degraded {
+        anyhow::bail!("the recall before the erasure did not finish: {why}");
+    }
     let with_tail: Vec<&Hit> = found.hits.iter().filter(|h| h.memory.content.contains(&format!("Zyxtail{token}"))).collect();
     let Some(round) = with_tail.first().map(|h| h.memory.clone()) else {
         return Ok((false, "not found".into(), "the end of the long reply is not found by its own words".into()));
@@ -345,13 +427,33 @@ async fn long_reply(e: &Engine, subject: &str) -> Outcome {
     if !round.content.ends_with("near the harbour.") || vector_chars == 0 || vector_chars >= round.content.chars().count() || vector_chars > head_chars + 200 {
         problems.push(format!("the round holds {} characters, its vector is made from {vector_chars}", round.content.chars().count()));
     }
+    // The round's vector is cached under the key of the part it was made from, not of the
+    // whole text: that is the key an erasure has to remove (TR-WF-01).
+    let prefix = e.cfg.embedding.passage_prefix.clone().unwrap_or_default();
+    let key_of = |text: &str| memhouse_core::engine::content_hash(&format!("{prefix}{text}"));
+    let part_key = key_of(memhouse_core::engine::vector_text(&round));
+    let cached = |keys: Vec<String>| {
+        let e = e.clone();
+        async move { e.store.embed_cache_get(e.embedder.id(), &keys).await.map(|v| v.len()) }
+    };
+    if cached(vec![part_key.clone()]).await? != 1 {
+        problems.push("the vector of the round is not cached under the key of the part it was made from".into());
+    }
     // Erased with its round: one record, and its words find nothing by keyword or by vector.
     let done = e.forget_by(ForgetRequest { id: Some(round.id), actor: Some("bench".into()), ..Default::default() }).await?;
     if done.deleted != 1 {
         problems.push(format!("the deletion counts {} records for one round", done.deleted));
     }
+    let left_cached = cached(vec![part_key, key_of(&round.content)]).await?;
+    if left_cached != 0 {
+        problems.push(format!("{left_cached} cached vectors of the erased round are left"));
+    }
     for mode in [RetrievalMode::Keyword, RetrievalMode::Hybrid] {
         let after = ask(mode).await?;
+        // A recall that did not finish found nothing whatever is stored: no evidence of erasure.
+        if let Some(why) = &after.degraded {
+            problems.push(format!("the recall after the erasure ({mode:?}) did not finish, so it shows nothing: {why}"));
+        }
         if after.hits.iter().any(|h| h.memory.content.contains("Zyxtail") || h.memory.id == round.id) {
             problems.push(format!("the end of the reply is still recalled ({mode:?}) after its round was erased"));
         }
@@ -360,9 +462,92 @@ async fn long_reply(e: &Engine, subject: &str) -> Outcome {
     if left.iter().any(|m| m.content.contains("Zyxtail")) || left.len() != 1 {
         problems.push(format!("{} records left, expected the other round only", left.len()));
     }
+    problems.extend(part_vectors_go(e, &round, &token).await?);
     Ok(verdict(
         problems,
         format!("{} characters stored, vector from {vector_chars}", round.content.chars().count()),
-        "the whole reply is in its round's record, found by a word at its end as one result, and gone with the round: one record deleted",
+        "the whole reply is in its round's record, found by a word at its end as one result, and gone with the round: one record deleted, no cached vector left on any way a record goes",
     ))
+}
+
+/// The cached vector of a record whose vector is made from the first part of its text goes on
+/// every way a record goes, not only a single forget: with the record it was derived from,
+/// by retention, and with its subject. Records of a tenant of their own, so that retention
+/// reaches nothing else. Returns what was left.
+async fn part_vectors_go(e: &Engine, template: &Memory, token: &str) -> anyhow::Result<Vec<String>> {
+    use crate::gov2_checks::record;
+    let tenant = format!("bench-g38-{token}");
+    let prefix = e.cfg.embedding.passage_prefix.clone().unwrap_or_default();
+    let key_of = |text: &str| memhouse_core::engine::content_hash(&format!("{prefix}{text}"));
+    let mut planted: Vec<(&str, String)> = vec![];
+    // A record of 90 characters whose vector is made from the first 40, with that vector cached.
+    let mut long = |way: &'static str, subject: &str, kind: MemoryKind, age_days: i64, source: Option<uuid::Uuid>| {
+        let content = format!("{way} {token}: {}", "words of a long reply that go on. ".repeat(3));
+        let n = record(template, subject, kind, content, age_days, |m| {
+            m.tenant = tenant.clone();
+            m.metadata = serde_json::json!({ "vector_chars": 40 });
+            if let Some(s) = source {
+                m.metadata["source_ids"] = serde_json::json!([s.to_string()]);
+                m.metadata["derived"] = serde_json::json!(true);
+            }
+        });
+        planted.push((way, key_of(memhouse_core::engine::vector_text(&n.memory))));
+        n
+    };
+    let (a, b, c) = ("g38:forget", "g38:retention", "g38:subject");
+    let forgotten = long("a record that is forgotten", a, MemoryKind::Episodic, 0, None);
+    let derived = long("a record derived from one that is forgotten", a, MemoryKind::Semantic, 0, Some(forgotten.memory.id));
+    let old = long("a round past its retention", b, MemoryKind::Episodic, 40, None);
+    let old_fact = long("a fact of a round past its retention", b, MemoryKind::Semantic, 40, Some(old.memory.id));
+    let of_subject = long("a record of an erased subject", c, MemoryKind::Episodic, 0, None);
+    let forget_id = forgotten.memory.id;
+    e.store.insert(&[forgotten, derived, old, old_fact, of_subject]).await?;
+    let vector = vec![0.5; e.embedder.dim()];
+    e.store.embed_cache_put(e.embedder.id(), &planted.iter().map(|(_, k)| (k.clone(), vector.clone())).collect::<Vec<_>>()).await?;
+    let outcome: anyhow::Result<Vec<String>> = async {
+        e.store.delete(&tenant, forget_id, "bench").await?;
+        e.store.purge_older_than(&tenant, MemoryKind::Episodic, 30).await?;
+        e.store.delete_subject(&tenant, c, "bench", true).await?;
+        let mut left = vec![];
+        for (way, key) in &planted {
+            if !e.store.embed_cache_get(e.embedder.id(), std::slice::from_ref(key)).await?.is_empty() {
+                left.push(format!("the cached vector of {way} is left"));
+            }
+        }
+        Ok(left)
+    }
+    .await;
+    // Whatever happened, nothing of the fixture stays: its records, and the vectors it planted.
+    for subject in [a, b, c] {
+        let _ = e.store.delete_subject(&tenant, subject, "bench", true).await;
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vector_is_placed_at_the_cosine_asked_for() {
+        let cos = |x: &[f32], y: &[f32]| {
+            let dot = |p: &[f32], q: &[f32]| p.iter().zip(q).map(|(a, b)| a * b).sum::<f32>();
+            dot(x, y) / (dot(x, x).sqrt() * dot(y, y).sqrt())
+        };
+        let (a, b) = (vec![0.2, -0.4, 0.1, 0.9], vec![0.7, 0.1, -0.3, 0.2]);
+        assert!((cos(&a, &at_cosine(&a, &b, 0.885)) - 0.885).abs() < 1e-4);
+        // The same direction twice still gives a vector beside it, not the vector itself.
+        assert!((cos(&a, &at_cosine(&a, &a, 0.885)) - 0.885).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_span_is_judged_by_its_last_day() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+        assert_eq!(latest_day("2023-07-14"), d("2023-07-14"));
+        assert_eq!(latest_day("2023-06"), d("2023-06-01"));
+        assert_eq!(latest_day("2022"), d("2022-01-01"));
+        assert_eq!(latest_day("2023-07-14/2023-07-18"), d("2023-07-18"));
+        assert_eq!(latest_day("2023-07-18/2023-07-14"), None);
+        assert_eq!(latest_day("soon"), None);
+    }
 }
