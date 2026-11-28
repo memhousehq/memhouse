@@ -124,6 +124,28 @@ async fn a_reranker_out_of_time_or_failing_leaves_the_fused_results_marked() {
     assert!(serde_json::to_value(&fused).unwrap().get("rerank_skipped").is_none());
 }
 
+/// With one hit or none there is nothing to order: the reranker is not called, and the recall
+/// does not say it reranked. Nothing was left out either.
+#[tokio::test]
+async fn a_recall_with_nothing_to_order_is_not_called_reranked() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = with(&engine(dir.path(), |_| {}).await, Does::Fails);
+    let one = "user:one";
+    e.remember(RememberRequest { subject: Some(one.into()), content: "The renewal of Acme is in March".into(), wait: true, actor: Some("test".into()), ..Default::default() })
+        .await
+        .unwrap();
+    for (subject, hits) in [(one, 1), ("user:nobody", 0)] {
+        let r = e
+            .recall(RecallRequest { subject: Some(subject.into()), query: "Acme renewal".into(), rerank: Some(true), actor: Some("test".into()), ..Default::default() })
+            .await
+            .unwrap();
+        assert_eq!(r.hits.len(), hits);
+        assert!(!r.reranked && r.rerank_skipped.is_none() && r.degraded.is_none(), "{subject}: reranked {}, skipped {:?}", r.reranked, r.rerank_skipped);
+        let record = e.recall_record(&e.cfg.memory.tenant, r.recall_id.unwrap()).await.unwrap().unwrap();
+        assert!(!record.reranked);
+    }
+}
+
 #[tokio::test]
 async fn no_rerank_deadline_waits_for_the_reranker() {
     let dir = tempfile::tempdir().unwrap();

@@ -283,7 +283,7 @@ pub fn is_derived(m: &Memory) -> bool {
     m.metadata.get("derived").and_then(|d| d.as_bool()).unwrap_or(false)
 }
 
-/// The day a derived fact was said: the time of the session it was extracted from.
+/// The day a derived fact was said: the time of the round it was extracted from.
 pub fn said_date(m: &Memory) -> Option<chrono::NaiveDate> {
     m.metadata.get("observed_at").and_then(|v| v.as_str()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc).date_naive())
 }

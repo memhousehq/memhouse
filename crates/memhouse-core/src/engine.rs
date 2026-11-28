@@ -716,6 +716,7 @@ impl Engine {
                     timestamp: m.timestamp,
                     refs: vec![m.id.clone().unwrap_or_else(|| i.to_string())],
                     vector_chars: None,
+                    cut_text: None,
                 })
                 .collect()
         } else {
@@ -745,19 +746,24 @@ impl Engine {
             };
             // Scoped rounds (an agent-private conversation) are their scope's own records: two
             // agents that ingest the same round each keep theirs.
-            // The vector's part of a round with a long reply, redacted as text of its own: it
-            // is the round as it was stored before replies were kept whole (G38), so the hash
-            // made from it finds a round ingested then, and the same conversation sent again
-            // is not stored twice. If redaction made it differ from the start of the stored
-            // text (a match across the cut), the vector is made from the whole text.
-            let head = match r.vector_chars.filter(|n| *n < text.chars().count()) {
-                Some(n) => match self.redact(policy, truncate_chars(&r.text, n).trim_end()).await {
-                    Ok((h, _)) if text.starts_with(h.as_str()) => Some(h),
-                    _ => None,
-                },
+            // The vector's part of a round with a long reply, redacted as text of its own. If
+            // redaction made it differ from the start of the stored text (a match across the
+            // cut), the vector is made from the whole text.
+            let head_text = r.vector_chars.map(|n| truncate_chars(&r.text, n).trim_end());
+            let head = match head_text.filter(|h| h.chars().count() < text.chars().count()) {
+                Some(h) => self.redact(policy, h).await.ok().map(|(h, _)| h).filter(|h| text.starts_with(h.as_str())),
                 None => None,
             };
-            let hashed = head.as_deref().unwrap_or(text.as_str());
+            // The deduplication key is made from the round as it was stored before replies
+            // were kept whole (G38): every reply cut, redacted as that text was. A round
+            // ingested then has this hash, so the same conversation sent again is not stored
+            // twice. For a round that ends with its long reply that text is the vector's part.
+            let before = match r.cut_text.as_deref() {
+                Some(c) if Some(c) == head_text && head.is_some() => head.clone(),
+                Some(c) => self.redact(policy, truncate_chars(c, policy.policy.write_gate.max_content_chars)).await.ok().map(|(c, _)| c),
+                None => None,
+            };
+            let hashed = before.as_deref().unwrap_or(text.as_str());
             let h = write_hash(format!("episodic\u{1f}{session}\u{1f}{i}\u{1f}{hashed}"), req.scope.as_ref().unwrap_or(&Scope::default()));
             let vector_chars = head.map(|h| h.chars().count());
             gated_rounds.push(Gated(i, text, redactions, h, vector_chars));
@@ -1085,7 +1091,10 @@ impl Engine {
             scope: scope.clone(),
             include_candidates: req.include_candidates,
             shared_agents: ctx.shared_agents.clone(),
-            with_vectors: rank.dedup,
+            // The vectors are read for near-duplicate removal, and for the answer context,
+            // which marks the earlier of two statements by them (`pack::earlier_statements`)
+            // whether duplicates are removed or not.
+            with_vectors: rank.dedup || req.render_format == Some(RenderFormat::Context),
             include_stale,
         };
         // Extra probes: the same query inside the time windows it mentions, and one per sub-query.
@@ -1173,6 +1182,9 @@ impl Engine {
 
         // Set when reranking was asked for and left out: the fused order is the answer then.
         let mut rerank_skipped: Option<&'static str> = None;
+        // Set when the reranker scored the hits: with none or one there is nothing to order,
+        // and it is not called.
+        let mut reranked = false;
         if use_rerank && hits.len() > 1 {
             // Re-score only the head of the fused list; the tail keeps its fused order below it.
             let rr = self.reranker.as_ref().unwrap();
@@ -1201,6 +1213,7 @@ impl Engine {
                         h.score = 2.0 + sigmoid(s) + self.cfg.rerank.fused_weight * fused_prior;
                     }
                     hits[..n].sort_by(|a, b| b.score.total_cmp(&a.score));
+                    reranked = true;
                 }
                 other => {
                     let (e, why) = other.map(|s| (anyhow::anyhow!("the reranker scored {} of {n} documents", s.len()), "failed")).unwrap_or_else(|e| e);
@@ -1213,7 +1226,6 @@ impl Engine {
             // The steps below are retrieval again: they get what retrieval had left.
             deadline = deadline.map(|d| d + t_rerank.elapsed());
         }
-        let reranked = use_rerank && rerank_skipped.is_none();
 
         // HYB-05: the final score combines relevance, recency, confidence and validity with
         // the compiled policy's weights. Recency is measured from the recall's own time.
@@ -1505,7 +1517,7 @@ impl Engine {
         };
         // New content that is itself a structured record replaces the old structured form.
         let structured = if req.structured.is_none() && crate::classify::structured_from_content(&req.content).is_some() { None } else { structured };
-        let inherited_metadata = Some(old.metadata.clone()).filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
+        let inherited_metadata = Some(inherited_metadata(&old.metadata)).filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
         let write = RememberRequest {
             tenant: Some(tenant.clone()),
             subject: Some(old.subject.clone()),
@@ -2090,26 +2102,37 @@ pub struct Round {
     /// How many characters of `text` the round's vector is made from, when that is not all of
     /// it: up to and including the first `assistant_chars` characters of the first long reply.
     pub vector_chars: Option<usize>,
+    /// The round as it was stored before replies were kept whole, when that is not `text`:
+    /// every reply cut to `assistant_chars`. The deduplication key is made from it, so a
+    /// conversation stored then and sent again is found, not stored a second time.
+    pub cut_text: Option<String>,
 }
 
 /// Group messages into rounds: each user message plus the replies that follow it.
 ///
 /// A reply is stored whole, so a detail far down a long answer is kept, found by the keyword
 /// search and returned with its round (G38; before, the text past `assistant_chars` was stored
-/// nowhere). The round's vector is still made from the text up to `assistant_chars` characters
-/// into the first long reply, so a long answer does not drown the user's own words in it.
+/// nowhere). The round's vector is made from the text up to `assistant_chars` characters into
+/// the first long reply, so a long answer does not drown the user's own words in it.
 pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> {
     let mut rounds: Vec<Round> = Vec::new();
     let mut cur: Option<Round> = None;
+    // The current round with every reply cut, as it used to be stored (`Round::cut_text`).
+    let mut cut = String::new();
+    let close = |mut c: Round, cut: &mut String| {
+        let cut = std::mem::take(cut);
+        c.cut_text = (cut != c.text).then_some(cut);
+        c
+    };
     for (i, m) in messages.iter().enumerate() {
         let role = m.role.to_ascii_lowercase();
         let r = m.id.clone().unwrap_or_else(|| i.to_string());
         let is_user = role == "user" || role == "human" || role == "customer";
         if is_user || cur.is_none() {
             if let Some(c) = cur.take() {
-                rounds.push(c);
+                rounds.push(close(c, &mut cut));
             }
-            cur = Some(Round { text: String::new(), focus: None, timestamp: m.timestamp, refs: vec![], vector_chars: None });
+            cur = Some(Round { text: String::new(), focus: None, timestamp: m.timestamp, refs: vec![], vector_chars: None, cut_text: None });
         }
         let c = cur.as_mut().unwrap();
         if is_user && c.text.is_empty() && m.content.trim().chars().count() >= 20 {
@@ -2117,14 +2140,18 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         }
         if !c.text.is_empty() {
             c.text.push('\n');
+            cut.push('\n');
         }
         c.text.push_str(&format!("{}: ", m.role));
-        // The vector's part ends where the stored text used to: the same characters, so the
-        // vectors (and their cache keys) of rounds are what they were.
-        let head = truncate_chars(&m.content, assistant_chars).trim();
-        if !is_user && c.vector_chars.is_none() && head.chars().count() < m.content.trim().chars().count() {
+        cut.push_str(&format!("{}: ", m.role));
+        // The vector's part ends where the first long reply used to be cut: for a round that
+        // ends with that reply, the same characters as were stored, and so the same vector
+        // (and cache key). Replies after it are in the text, not in the vector.
+        let head = if is_user { m.content.trim() } else { truncate_chars(&m.content, assistant_chars).trim() };
+        if c.vector_chars.is_none() && head.chars().count() < m.content.trim().chars().count() {
             c.vector_chars = Some(c.text.chars().count() + head.chars().count());
         }
+        cut.push_str(head);
         c.text.push_str(m.content.trim());
         c.refs.push(r);
         if c.timestamp.is_none() {
@@ -2132,7 +2159,7 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         }
     }
     if let Some(c) = cur {
-        rounds.push(c);
+        rounds.push(close(c, &mut cut));
     }
     // A round that is only the user's message needs no second vector.
     for r in rounds.iter_mut() {
@@ -2141,6 +2168,24 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         }
     }
     rounds
+}
+
+/// The metadata a revision takes from the version it replaces when it names none: all of it
+/// but what was worked out from the old text. `vector_chars` is where the old text's vector
+/// ends, and an `event_date` stored with the `observed_at` it was resolved against is a date
+/// the rules or the extractor read in the old words: the revision's own text is read again
+/// (the write gate dates a statement that has no `event_date`). An `event_date` the caller
+/// gave, which has no `observed_at` beside it, is kept.
+pub fn inherited_metadata(old: &serde_json::Value) -> serde_json::Value {
+    let mut m = old.clone();
+    if let Some(o) = m.as_object_mut() {
+        o.remove("vector_chars");
+        if o.contains_key("event_date") && o.contains_key("observed_at") {
+            o.remove("event_date");
+            o.remove("observed_at");
+        }
+    }
+    m
 }
 
 /// The text a record's vector is made from: all of its content, or, for a round with a long
@@ -2157,6 +2202,14 @@ pub fn vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> &'a st
         Some(n) => truncate_chars(content, n as usize).trim_end(),
         None => content,
     }
+}
+
+/// The vector's part of a record when it is not all of its content. Its vector is cached
+/// under the key of this text, not of the content, so a store that erases a record removes
+/// the cached vector of both (every representation goes, TR-WF-01).
+pub fn cut_vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> Option<&'a str> {
+    let part = vector_part(content, metadata);
+    (part.len() != content.len()).then_some(part)
 }
 
 /// Weighted reciprocal rank fusion of several probes' ranked lists. The first list's hit data
@@ -2198,8 +2251,9 @@ mod tests {
         assert!(r[1].text.starts_with("user: I moved to Lisbon"));
     }
 
-    /// G38: a long reply is stored whole; the round's vector is made from what used to be
-    /// stored, to the character.
+    /// G38: a long reply is stored whole; the round's vector is made from the text up to the
+    /// cut in its first long reply, and the round as it used to be stored (every reply cut)
+    /// is kept for the deduplication key.
     #[test]
     fn a_long_reply_is_kept_whole_and_the_vector_keeps_its_part() {
         let long = format!("  Here are ten ideas. {} The tenth is the Sugar Factory.  ", "More. ".repeat(60));
@@ -2213,15 +2267,38 @@ mod tests {
             }
             vector_part(text, &metadata).to_string()
         };
-        // What the round's text was before: each reply cut to `assistant_chars` and trimmed.
-        let before = format!("user: Any dessert places in Orlando for me?\nassistant: {}", truncate_chars(&long, 100).trim());
-        assert_eq!(m(&r[0].text, r[0].vector_chars), before);
-        // A round whose replies are short is embedded whole, as before.
+        // The vector's part: up to the cut in the long reply, without the reply after it.
+        let head = format!("user: Any dessert places in Orlando for me?\nassistant: {}", truncate_chars(&long, 100).trim());
+        assert_eq!(m(&r[0].text, r[0].vector_chars), head);
+        // What the round's text was before: each reply cut to `assistant_chars` and trimmed,
+        // the later reply included. A second long reply was cut too.
+        assert_eq!(r[0].cut_text.as_deref(), Some(format!("{head}\nassistant: Anything else?").as_str()));
+        let two = build_rounds(&[msg("user", "Two lists, please."), msg("assistant", &long), msg("assistant", &long)], 100);
+        let cut = truncate_chars(&long, 100).trim();
+        assert_eq!(two[0].cut_text.as_deref(), Some(format!("user: Two lists, please.\nassistant: {cut}\nassistant: {cut}").as_str()));
+        // A round that ends with its long reply was stored as the vector's part is now.
+        let last = build_rounds(&[msg("user", "Any dessert places in Orlando for me?"), msg("assistant", &long)], 100);
+        assert_eq!(last[0].cut_text.as_deref(), Some(head.as_str()));
+        assert_eq!(m(&last[0].text, last[0].vector_chars), head);
+        // A round whose replies are short is embedded whole, as before, and was stored as it is.
         let short = build_rounds(&[msg("user", "hi there"), msg("assistant", "hello")], 100);
         assert_eq!((short[0].vector_chars, m(&short[0].text, None)), (None, "user: hi there\nassistant: hello".to_string()));
+        assert_eq!(short[0].cut_text, None);
+        // A long message of the user was never cut, and does not end the vector's part.
+        let wordy = build_rounds(&[msg("user", &"word ".repeat(80)), msg("assistant", "ok")], 100);
+        assert_eq!((wordy[0].vector_chars, wordy[0].cut_text.as_deref()), (None, None));
         // Characters, not bytes: the cut never falls inside a letter.
         let accented = build_rounds(&[msg("user", "où?"), msg("assistant", &"é".repeat(300))], 100);
         assert_eq!(m(&accented[0].text, accented[0].vector_chars).chars().count(), "user: où?\nassistant: ".chars().count() + 100);
+    }
+
+    #[test]
+    fn a_revision_does_not_inherit_what_was_read_in_the_old_text() {
+        let old = serde_json::json!({ "round": 3, "vector_chars": 120, "event_date": "2023-07-14", "observed_at": "2023-07-15T10:00:00Z", "team": "blue" });
+        assert_eq!(inherited_metadata(&old), serde_json::json!({ "round": 3, "team": "blue" }));
+        // A date the caller gave has no `observed_at` beside it: it stays.
+        let given = serde_json::json!({ "event_date": "2023-07-14" });
+        assert_eq!(inherited_metadata(&given), given);
     }
 
     #[test]
