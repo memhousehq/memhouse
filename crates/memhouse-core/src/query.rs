@@ -226,6 +226,177 @@ pub fn time_windows(pack: &Pack, text: &str, now: DateTime<Utc>) -> Vec<TimeWind
     out
 }
 
+/// A relative time phrase in a statement ("last Friday", "two weeks ago"), resolved against
+/// the day the statement was made (G38). Unlike a [`TimeWindow`], which is generous on purpose,
+/// this is what the phrase says: one day, or the calendar week, month or year it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDate {
+    /// The phrase as it was written.
+    pub phrase: String,
+    /// The first and the last day the phrase covers (the same day for "yesterday").
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+}
+
+impl EventDate {
+    /// The day, when the phrase names exactly one.
+    pub fn day(&self) -> Option<NaiveDate> {
+        (self.start == self.end).then_some(self.start)
+    }
+
+    /// What the range is, read from its two days: the stored stamp and the label shown to
+    /// people are both written from this, so neither depends on how the other is spelled.
+    fn span(&self) -> Span {
+        let (s, e) = (self.start, self.end);
+        let month_end = s.with_day(1).and_then(|f| f.checked_add_months(Months::new(1))).map(|n| n - Duration::days(1));
+        if s == e {
+            Span::Day
+        } else if s.day() == 1 && Some(e) == month_end {
+            Span::Month
+        } else if s.ordinal() == 1 && e.month() == 12 && e.day() == 31 && s.year() == e.year() {
+            Span::Year
+        } else {
+            Span::Other
+        }
+    }
+
+    /// As stored in `metadata.event_date`: "2023-07-14" for a day, "2023-06" for a calendar
+    /// month, "2022" for a year, and "2023-07-03/2023-07-09" for any other span.
+    pub fn stamp(&self) -> String {
+        let (s, e) = (self.start, self.end);
+        match self.span() {
+            Span::Day => s.format("%Y-%m-%d").to_string(),
+            Span::Month => s.format("%Y-%m").to_string(),
+            Span::Year => s.format("%Y").to_string(),
+            Span::Other => format!("{}/{}", s.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
+        }
+    }
+
+    /// For people and answer models: "2023-07-14 (Fri)", "2023-07-03 to 2023-07-09",
+    /// "June 2023", "2022".
+    pub fn label(&self) -> String {
+        let (s, e) = (self.start, self.end);
+        match self.span() {
+            Span::Day => s.format("%Y-%m-%d (%a)").to_string(),
+            Span::Month => s.format("%B %Y").to_string(),
+            Span::Year => s.format("%Y").to_string(),
+            Span::Other => format!("{} to {}", s.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
+        }
+    }
+}
+
+/// What an [`EventDate`] covers: one day, a whole calendar month, a whole calendar year, or
+/// any other run of days.
+enum Span {
+    Day,
+    Month,
+    Year,
+    Other,
+}
+
+/// The relative time phrases of a statement that name a time in the past, resolved against
+/// `said`, the time the statement was made: the rules tier of event dating (G38), with the same
+/// phrases of the language pack that questions are read with. Only what can be resolved is
+/// returned, and never a day after `said`: "on Monday" (last or next?), "in June" (which
+/// year, and was it a plan?) and "the past three months" (a span, not an event) are left out
+/// rather than guessed.
+pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDate> {
+    let t = text.to_lowercase();
+    let r = &pack.time;
+    let today = said.date_naive();
+    let mut out: Vec<EventDate> = vec![];
+    let mut push = |phrase: &str, start: NaiveDate, end: NaiveDate| {
+        if start <= end && end <= today && out.len() < 4 && !out.iter().any(|d| d.phrase == phrase) {
+            out.push(EventDate { phrase: phrase.to_string(), start, end });
+        }
+    };
+    let week_of = |d: NaiveDate| {
+        let monday = d - Duration::days(d.weekday().num_days_from_monday() as i64);
+        (monday, (monday + Duration::days(6)).min(today))
+    };
+    let month_of = |d: NaiveDate| {
+        let first = d.with_day(1).unwrap();
+        (first, (first.checked_add_months(Months::new(1)).unwrap() - Duration::days(1)).min(today))
+    };
+    let year_of = |y: i32| (NaiveDate::from_ymd_opt(y, 1, 1).unwrap(), NaiveDate::from_ymd_opt(y, 12, 31).unwrap().min(today));
+    if let Some(tp) = &r.yesterday {
+        for c in tp.re.captures_iter(&t) {
+            push(&c[0], today - Duration::days(1), today - Duration::days(1));
+        }
+    }
+    if let Some(tp) = &r.ago {
+        for c in tp.re.captures_iter(&t) {
+            let (Some(n), Some(unit)) = (tp.get(&c, 'n').and_then(|s| r.num(s)), tp.get(&c, 'u').and_then(|s| r.unit(s))) else { continue };
+            if !(1..=1200).contains(&n) {
+                continue;
+            }
+            // Counted exactly: `back` is for search windows and stops at a hundred years, which
+            // would date "101 years ago" a year late, with nothing after it to notice.
+            let d = match unit {
+                Unit::Day => today.checked_sub_signed(Duration::days(n)),
+                Unit::Week => today.checked_sub_signed(Duration::weeks(n)),
+                Unit::Month => today.checked_sub_months(Months::new(n as u32)),
+                Unit::Year => today.checked_sub_months(Months::new(n as u32 * 12)),
+            };
+            let Some(d) = d else { continue };
+            let (s, e) = match unit {
+                Unit::Day => (d, d),
+                Unit::Week => week_of(d),
+                Unit::Month => month_of(d),
+                Unit::Year => year_of(d.year()),
+            };
+            push(&c[0], s, e);
+        }
+    }
+    if let Some(tp) = &r.past {
+        for c in tp.re.captures_iter(&t) {
+            // "the past three months" is a span of time, not when something happened.
+            if tp.get(&c, 'n').is_some() {
+                continue;
+            }
+            let Some(unit) = tp.get(&c, 'u').and_then(|s| r.unit(s)) else { continue };
+            // "last week" is the calendar week before; "the past week" the seven days up to
+            // the day it was said, that day included: what happened earlier the same day is
+            // in the past week too.
+            let calendar = r.calendar.as_ref().is_some_and(|re| re.is_match(&c[0]));
+            let (s, e) = match (unit, calendar) {
+                (Unit::Day, _) => continue,
+                (Unit::Week, true) => week_of(today - Duration::days(7)),
+                (Unit::Week, false) => (today - Duration::days(7), today),
+                (Unit::Month, true) => month_of(today.with_day(1).unwrap() - Duration::days(1)),
+                (Unit::Month, false) => (today - Duration::days(30), today),
+                (Unit::Year, true) => year_of(today.year() - 1),
+                (Unit::Year, false) => (today - Duration::days(365), today),
+            };
+            push(&c[0], s, e);
+        }
+    }
+    if let Some(tp) = &r.last_weekday {
+        for c in tp.re.captures_iter(&t) {
+            let Some(wd) = tp.get(&c, 'w').and_then(|s| r.weekday(s)) else { continue };
+            // Only "last Friday": "on Friday" and "this Friday" may be the one to come.
+            if !r.strictly_before.as_ref().is_some_and(|re| re.is_match(&c[0])) {
+                continue;
+            }
+            let mut d = today - Duration::days(1);
+            while d.weekday() != wd {
+                d -= Duration::days(1);
+            }
+            push(&c[0], d, d);
+        }
+    }
+    if let Some(tp) = &r.last_weekend {
+        for c in tp.re.captures_iter(&t) {
+            let mut d = today - Duration::days(1);
+            while d.weekday() != Weekday::Sat {
+                d -= Duration::days(1);
+            }
+            push(&c[0], d, (d + Duration::days(1)).min(today));
+        }
+    }
+    out
+}
+
 static QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(?:^|[\s(])['"‘“„«]([^'"‘’“”„«»]{3,80})['"’”“»](?:[\s,.?!:;)]|$)"#).unwrap());
 
 fn clean(pack: &Pack, s: &str) -> String {
@@ -357,6 +528,48 @@ mod tests {
         assert!(covers(&w, "2023-02-14T00:00:00Z"));
         assert!(time_windows("May I ask what my dog's name is?", now).is_empty());
         assert!(time_windows("What is my favourite colour?", now).is_empty());
+    }
+
+    /// G38: the rules tier resolves what a statement says about the past, exactly, and leaves
+    /// out what it would have to guess. Nothing it resolves is later than the day it was said.
+    #[test]
+    fn relative_phrases_of_a_statement_resolve_to_event_dates() {
+        let said = at("2023-07-15T13:38:00Z"); // a Saturday
+        let d = |text: &str| event_dates(&en(), text, said).into_iter().map(|e| (e.phrase.clone(), e.label())).collect::<Vec<_>>();
+        assert_eq!(d("We went hiking last Friday."), [("last friday".to_string(), "2023-07-14 (Fri)".to_string())]);
+        assert_eq!(d("I got back yesterday")[0].1, "2023-07-14 (Fri)");
+        assert_eq!(d("I adopted Miso three days ago")[0].1, "2023-07-12 (Wed)");
+        assert_eq!(d("Last week my place got flooded")[0].1, "2023-07-03 to 2023-07-09");
+        assert_eq!(d("we met two weeks ago")[0].1, "2023-06-26 to 2023-07-02");
+        assert_eq!(d("I changed jobs last month")[0].1, "June 2023");
+        assert_eq!(d("we moved here two years ago")[0].1, "2021");
+        assert_eq!(d("Last year was hard")[0].1, "2022");
+        assert_eq!(d("the race was last weekend")[0].1, "2023-07-08 to 2023-07-09");
+        // Not resolved rather than guessed: a weekday without "last", a month without a year,
+        // a span, a time to come, no time at all.
+        for unclear in ["See you on Monday", "We travel in June", "I ran a lot over the past three months", "I will call tomorrow", "back in college", "I like tea"] {
+            assert!(d(unclear).is_empty(), "{unclear}: {:?}", d(unclear));
+        }
+        let stamp = |text: &str| event_dates(&en(), text, said)[0].stamp();
+        assert_eq!(
+            (stamp("yesterday"), stamp("last month"), stamp("last year"), stamp("last week")),
+            ("2023-07-14".into(), "2023-06".into(), "2022".into(), "2023-07-03/2023-07-09".into())
+        );
+        // Counted exactly, past the hundred years a search window stops at.
+        assert_eq!((d("the house was built 100 years ago")[0].1.as_str(), d("the house was built 101 years ago")[0].1.as_str()), ("1923", "1922"));
+        assert_eq!(d("founded 1200 months ago")[0].1, "July 1923");
+        // The stamp is read from the range, not from how its label is spelled.
+        let year = |y: i32| EventDate { phrase: String::new(), start: NaiveDate::from_ymd_opt(y, 1, 1).unwrap(), end: NaiveDate::from_ymd_opt(y, 12, 31).unwrap() };
+        assert_eq!((year(2022).stamp(), year(10000).stamp()), ("2022".to_string(), "+10000".to_string()));
+        // On a Friday, "last Friday" is the one a week before, never the day itself.
+        let friday = at("2023-07-14T09:00:00Z");
+        assert_eq!(event_dates(&en(), "last Friday", friday)[0].day(), NaiveDate::from_ymd_opt(2023, 7, 7));
+        for text in ["yesterday", "last week", "last month", "this past weekend", "a week ago", "last year", "last sunday"] {
+            for day in 1..=28 {
+                let said = Utc.with_ymd_and_hms(2024, 1, day, 0, 30, 0).unwrap();
+                assert!(event_dates(&en(), text, said).iter().all(|e| e.start <= e.end && e.end <= said.date_naive()), "{text} said on {said}");
+            }
+        }
     }
 
     #[test]

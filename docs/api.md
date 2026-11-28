@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.11.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.13.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -184,7 +184,7 @@ ignored.
 | `valid_from` / `valid_to` | When the memory is true. After `valid_to` it drops out of recall. A superseded version's `valid_to` is when its successor started. |
 | `supersedes` | The id of the version this one replaced. |
 | `source` | Where it came from: the actor by default, `mcp`, or `enrich:<model>` for extracted facts |
-| `metadata` | Free-form JSON. Enrichment facts carry `derived: true`, `source_ids`, `extractor` and `prompt_version`. |
+| `metadata` | Free-form JSON. Enrichment facts carry `derived: true`, `source_ids`, `extractor`, `prompt_version`, `observed_at` (when it was said) and, when the date of the event was resolved, `event_date` (`2023-07-14`, `2023-07` or `2023`; never later than `observed_at`; a plan has `planned_for` instead). A statement written directly gets `event_date` and `observed_at` when exactly one relative time phrase in it resolves by the rules (`2023-07-03/2023-07-09` for a week). A round with a long reply carries `vector_chars`. |
 | `expires_at` | After this the memory is not recalled (working memory always has one). |
 | `scope` | `{org, team, agent, user, session}`, see [Scopes](#conventions). |
 | `provenance` | `agent` (writer), `user` (acting user), `policy_version` (the policy that admitted it), `request_key`, and for extracted facts `extractor` and `extractor_config`. |
@@ -303,7 +303,7 @@ A write the intake queue can't take (the database is down) is refused with `503 
 | `as_of` | time | now | "what did we know then": filters validity and event time, and finds versions superseded since |
 | `token_budget` | int | none | a hard cap, in approximate tokens (4 bytes each), on the content of the returned memories and on the `rendered` block: a memory that doesn't fit is left out and smaller ones below it may still be returned. See [Packing](#packing-duplicates-and-the-token-budget) |
 | `render` | bool | false | also return the hits as a text block for a prompt (`rendered`) |
-| `render_format` | `plain` \| `markdown` \| `xml` | `plain` | the form of the block; naming one also asks for it |
+| `render_format` | `plain` \| `markdown` \| `xml` \| `context` | `plain` | the form of the block; naming one also asks for it. `context` is the answer context, and comes with `instructions` |
 | `reference_time` | time | `as_of`, else now | the "now" used to read "two weeks ago" in the query; filters nothing |
 | `mode` | `hybrid` \| `dense` \| `keyword` | `hybrid` | |
 | `rerank` | bool | config | cross-encoder rerank (+~0.9 s on CPU) |
@@ -374,6 +374,53 @@ date and tags, to paste into any model's prompt as it is; a candidate returned w
 | `plain` (default) | `N memories of <subject> (most relevant first):` then `- [id] (kind, date #tags) text` per memory |
 | `markdown` | a `## Memories of <subject>` heading and a numbered list: `1. **kind** · date · `` `id` `` ` then the text |
 | `xml` | `<memories subject="…" count="N">` with one `<memory id="…" kind="…" date="…" tags="…">text</memory>` per memory; `&`, `<`, `>` and `"` in the text are escaped, so a memory can't close its own element |
+| `context` | the answer context, for a model that answers a question from the block: extracted facts first, then conversation excerpts, both oldest first, without ids (see below) |
+
+#### The answer context and the answer instructions
+
+`render_format: "context"` arranges the hits for answering, and the result then also carries
+`instructions`: the recommended instructions for the answering model, to use as its system prompt
+or inside it. The block and the instructions are what the QA benchmarks answer with
+(`memhouse bench run --qa --answer-prompt 3`). Which wording each published result was measured
+with is in [benchmarks.md](benchmarks.md): the LoCoMo run used this text, the LongMemEval_S run
+the text one change earlier. MCP clients get the same instructions in the server's
+`instructions`.
+
+```text
+Facts extracted from the conversations (oldest first):
+- [said 2023-03-02; earlier statement, see the one said 2023-06-10] The user's commute takes 45 minutes.
+- [said 2023-06-10] The user's commute now takes 30 minutes.
+- [event 2023-07-14; said 2023-07-15] The user went hiking on 14 July 2023. (from excerpt 1)
+- [planned for 2023-08; said 2023-07-15; unconfirmed plan] The user plans to go camping in August 2023.
+
+Conversation excerpts (oldest first):
+
+[excerpt 1] 2023-07-15 09:30 (Sat)
+user: We went hiking last Friday and I got back yesterday.
+(said on 2023-07-15: "yesterday" = 2023-07-14 (Fri); "last friday" = 2023-07-14 (Fri))
+```
+
+- **Dates.** A fact has the day it was said and, when its extraction resolved one, the day of
+  the event it is about (`metadata.event_date`; a plan has `planned for`). An excerpt is dated by
+  its conversation; the relative time phrases in it that can be resolved exactly are resolved
+  under it, by the language pack's rules, without a model.
+- **Earlier statements.** Of extracted facts that say the same thing at different times (cosine
+  0.8 or more, neither a dated event), the earlier ones are marked with the day of the latest.
+  A value the write gate retired is not in the block at all; this mark covers a value that
+  changed in other words and so was not retired.
+- **Sources.** A fact read from an excerpt that is also in the block names it, so one event is
+  not counted twice.
+
+The instructions tell the model to check the question against the memories first (every specific
+thing it names must be mentioned; when one is missing, also one half of "A and B", the answer is
+that the information is not enough, never 0 and never the answer for a similar thing), with
+things of the wider world as the exception (for a city, an author or a holiday it uses what it
+knows); to use the date of the event rather than the date of the conversation; to count from
+the facts and the excerpts together, each event once (a fact and the excerpt it was read from
+are the same event); to take the latest statement as
+current; and to answer what someone would probably do or like as an inference. They are plain
+rules in a list. The text is `memhouse_core::pack::ANSWER_INSTRUCTIONS`; the wordings that were
+tried and not kept are in [benchmarks.md](benchmarks.md).
 
 How to read a hit:
 
@@ -383,6 +430,7 @@ How to read a hit:
 | `keyword_rank`, `vector_rank` | the hit's rank in each retriever; a missing rank means that retriever didn't find it |
 | `similarity` | cosine similarity of the best vector |
 | `rerank_score` | present when reranking ran |
+| `reranked`, `rerank_skipped` | `reranked` is true when the cross-encoder ordered the hits. `rerank_skipped` is set when reranking was asked for and left out: `deadline` (it ran out of [`[rerank] timeout_ms`](configuration.md#rerank)) or `failed`. The hits are then the fused results in the order retrieval ranked them: a real answer, not an empty one. The recall's explanation carries the same field. |
 | `plan.windows` | time phrases the query analysis found, and the window each was read as |
 | `plan.exact` | record identifiers in the query ("A-1001", "#4521") looked up exactly |
 | `exact` | the hit is a structured record matched exactly (HYB-02), not by similarity; exact hits come first |
@@ -536,7 +584,7 @@ new version records `supersedes`.
 |---|---|---|---|
 | `id` | uuid | yes | the current (`committed`) version |
 | `content` | string | yes | the corrected memory |
-| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out |
+| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
 | `occurred_at` | time | | defaults to now |
 | `user`, `source`, `request_key`, `wait`, `tenant`, `actor` | | | as for `remember`; without `wait` the answer is the new version as a `candidate`, and `superseded` is set once the gate has run |
 
@@ -634,7 +682,11 @@ checks that nothing that matched remains in any representation. See
 
 Messages are grouped into *rounds*: a user message plus the replies to it. Each round becomes one
 `episodic` memory with two vectors, one for the whole round and one for the user's words alone.
-Assistant text is cut to `[memory] assistant_chars` (1,200) for indexing.
+A reply is stored whole (up to the policy's `write_gate.max_content_chars`), so a detail far
+down a long answer is kept, found by the keyword search and returned with its round. The round's
+vector is made from the text up to `[memory] assistant_chars` (1,200) characters into the first
+long reply; `metadata.vector_chars` on such a round says how many characters of its content
+that is.
 
 | Field | Type | Notes |
 |---|---|---|

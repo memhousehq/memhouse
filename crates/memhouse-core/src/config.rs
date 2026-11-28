@@ -386,6 +386,11 @@ pub struct RerankConfig {
     pub max_length: usize,
     /// Weight of the fused (keyword + vector) rank blended with the cross-encoder score.
     pub fused_weight: f32,
+    /// Milliseconds the reranking step of a recall may take, on top of
+    /// `[memory] recall_timeout_ms` (which covers retrieval, not this step). When they run out,
+    /// or the reranker fails, the recall returns the fused results as they were ranked before
+    /// reranking, with `rerank_skipped` set; never an empty result. 0 waits as long as it takes.
+    pub timeout_ms: u64,
     /// The commit of the reranker's repository on the hub (see `[embedding] revision`).
     pub revision: Option<String>,
     /// The expected sha256 of the reranker's files, by file name (see `[embedding] sha256`).
@@ -395,7 +400,18 @@ pub struct RerankConfig {
 
 impl Default for RerankConfig {
     fn default() -> Self {
-        RerankConfig { enabled: false, model: "jina-reranker-v1-turbo-en".into(), candidates: 20, max_length: 256, fused_weight: 0.15, revision: None, sha256: Default::default() }
+        RerankConfig {
+            enabled: false,
+            model: "jina-reranker-v1-turbo-en".into(),
+            candidates: 20,
+            max_length: 256,
+            fused_weight: 0.15,
+            // The default cross-encoder on a laptop CPU, four recalls at once: p50 2.6 s,
+            // p95 4.5 s (docs/benchmarks.md).
+            timeout_ms: 5000,
+            revision: None,
+            sha256: Default::default(),
+        }
     }
 }
 
@@ -643,6 +659,12 @@ pub struct MemoryConfig {
     pub subquery_weight: f32,
     /// Active template (support, sales, success, coding, personal).
     pub template: Option<String>,
+    /// In the `context` block of a recall (`render_format = "context"`), this many of the
+    /// best-ranked conversation excerpts are given whole; a long reply in an excerpt ranked
+    /// below them is cut where its round's vector ends (`assistant_chars`) and marked, so the
+    /// block holds more, shorter evidence. 0 gives every excerpt whole. The hits themselves
+    /// always carry the whole text.
+    pub context_whole_rounds: usize,
     /// Retrieval that fails or takes longer than this (milliseconds) answers with an empty
     /// result flagged `degraded` instead of an error (PERF-07). 0 waits as long as it takes.
     pub recall_timeout_ms: u64,
@@ -683,6 +705,7 @@ impl Default for MemoryConfig {
             working_ttl_secs: 86_400,
             subquery_weight: 0.0,
             template: None,
+            context_whole_rounds: 3,
             recall_timeout_ms: 450,
             working_cache_secs: 5,
             working_cache_sessions: 1000,

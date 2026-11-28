@@ -122,9 +122,11 @@ impl SqliteStore {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let batch = rows(
                 &tx,
-                &format!("SELECT m.id, m.subject, m.content, m.alt_hash FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = ?2 AND {filter} AND NOT {HELD_SQL} LIMIT 1000"),
+                &format!(
+                    "SELECT m.id, m.subject, m.content, m.alt_hash, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = ?2 AND {filter} AND NOT {HELD_SQL} LIMIT 1000"
+                ),
                 params_from_iter(bound(&values)),
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?)),
             )?;
             if batch.is_empty() {
                 break;
@@ -132,7 +134,7 @@ impl SqliteStore {
             let ids: Vec<Uuid> = batch.iter().map(|b| uuid_of(&b.0)).collect::<anyhow::Result<_>>()?;
             let id_list = ids_json(&ids);
             exec(&tx, "DELETE FROM mh_memory WHERE tenant = ?1 AND id IN (SELECT value FROM json_each(?2))", [tenant, id_list.as_str()])?;
-            self.purge_vectors(&tx, batch.iter().map(|b| b.2.as_str()), batch.iter().filter_map(|b| b.3.as_deref()))?;
+            self.purge_vectors(&tx, batch.iter().map(|b| (b.2.as_str(), b.4.as_str())), batch.iter().filter_map(|b| b.3.as_deref()))?;
             // Records promoted from them stay; a derived fact under a legal hold stays too, and
             // the ledger then says exactly what went (`record` rows): a `retention` row is
             // re-applied with the cascade, which would take the kept fact on a restore.
@@ -154,7 +156,7 @@ impl SqliteStore {
             }
             let at = now();
             let scope = if kept { "record" } else { "retention" };
-            for (id, subject, _, _) in &batch {
+            for (id, subject, ..) in &batch {
                 exec(
                     &tx,
                     "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, ?5, 'system')",
@@ -327,11 +329,11 @@ impl SqliteStore {
         let cond = scope_condition(scope);
         rows(
             &self.conn(),
-            &format!("SELECT m.id, m.subject, m.content, m.alt_hash FROM mh_memory m WHERE m.tenant = ?1 AND {cond} ORDER BY m.id LIMIT ?3"),
+            &format!("SELECT m.id, m.subject, m.content, m.alt_hash, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND {cond} ORDER BY m.id LIMIT ?3"),
             params![tenant, value, limit.min(i64::MAX as usize) as i64],
             |r| {
-                // The key of the cached vector, never the text it is the key of.
-                let mut vector_hashes = vec![self.cache_hash(&r.get::<_, String>(2)?)];
+                // The keys of the cached vector, never the text they are the keys of.
+                let mut vector_hashes = self.vector_keys(&r.get::<_, String>(2)?, &r.get::<_, String>(4)?);
                 vector_hashes.extend(r.get::<_, Option<String>>(3)?);
                 Ok(Canary { id: uuid_of(&r.get::<_, String>(0)?)?, subject: r.get(1)?, vector_hashes })
             },

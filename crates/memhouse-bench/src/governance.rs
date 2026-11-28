@@ -1118,6 +1118,9 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // Tiered extraction and the correction rule (G14).
     checks.extend(crate::tier_checks::run(engine, run_id).await);
 
+    // Event dates, the current value of an updated fact, long replies kept whole (G38).
+    checks.extend(crate::quality_checks::run(engine, run_id).await);
+
     // The adapter conformance kits against the profile under test (G15).
     checks.extend(crate::conformance_checks::run(engine).await);
 

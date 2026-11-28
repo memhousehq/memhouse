@@ -255,6 +255,15 @@ pub mod local {
         }
     }
 
+    /// Sets its flag when dropped: with the future that owns it, finished or not.
+    struct Abandon(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     #[async_trait]
     impl Reranker for LocalReranker {
         fn id(&self) -> &str {
@@ -266,12 +275,18 @@ pub mod local {
             let d = docs.to_vec();
             let n = d.len();
             let max_len = self.max_length;
+            // A caller that stops waiting (`[rerank] timeout_ms`) drops this future. The work is
+            // on a blocking thread and would go on, holding the model while later recalls wait
+            // for it: the flag stops it before its next batch.
+            let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _on_drop = Abandon(abandoned.clone());
             tokio::task::spawn_blocking(move || {
                 let mut m = model.lock().map_err(|_| anyhow::anyhow!("reranker lock poisoned"))?;
                 // Same length-sorted token-budget batching as the embedder: padding a batch to its
                 // longest pair is what makes cross-encoders slow on mixed-length memories.
                 let mut scores = vec![f32::MIN; n];
                 for batch in plan_batches(&d, 8, max_len) {
+                    anyhow::ensure!(!abandoned.load(std::sync::atomic::Ordering::Relaxed), "reranking was abandoned by its caller");
                     let refs: Vec<&str> = batch.iter().map(|&i| d[i].as_str()).collect();
                     let res = m.rerank(q.as_str(), refs, false, Some(batch.len())).map_err(|e| anyhow::anyhow!("rerank failed: {e}"))?;
                     for r in res {

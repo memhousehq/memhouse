@@ -457,7 +457,8 @@ async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportRe
         return Ok(());
     }
     let prefix = engine.cfg.embedding.passage_prefix.clone().unwrap_or_default();
-    let mut texts: Vec<String> = recs.iter().map(|r| r.content.clone()).collect();
+    // A round with a long reply is embedded by its first part, as when it was first written.
+    let mut texts: Vec<String> = recs.iter().map(|r| crate::engine::vector_part(&r.content, &r.metadata).to_string()).collect();
     let n = texts.len();
     let mut alts = vec![];
     for (i, r) in recs.iter().enumerate() {

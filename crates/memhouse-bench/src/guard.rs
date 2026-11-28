@@ -139,6 +139,7 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     let mut base: Baselines = serde_json::from_str(&text).with_context(|| format!("parsing {}", g.baselines.display()))?;
     let started = std::time::Instant::now();
     let mut rows: Vec<Row> = vec![];
+    let mut degraded_runs = 0;
     let common = |label: &str| -> Vec<String> {
         let mut v =
             vec!["run".into(), "--embedding-model".into(), base.embedding_model.clone(), "--out".into(), g.out.display().to_string(), "--label".into(), format!("guard-{label}")];
@@ -165,6 +166,12 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
         let a = RunArgv::try_parse_from(&argv).with_context(|| format!("arguments of guard run '{}'", rb.name))?.args;
         eprintln!("guard: {} (tier {})", rb.name, rb.tier);
         let (s, dir) = run_to(a.clone(), cfg.clone(), true).await?;
+        // A recall that did not finish in time found nothing, whatever is stored: the run's
+        // quality values would measure the machine. It fails the guard under its own name,
+        // allowed (`--allow-degraded` among the extra arguments) or not.
+        let degraded = degraded_row(&rb.name, &s);
+        degraded_runs += usize::from(degraded.is_some());
+        rows.extend(degraded);
         let mut values: Vec<Option<f64>> = rb.checks.iter().map(|c| metric(&s, &c.metric)).collect();
         // Timings move with machine load; quality metrics are deterministic. If only timings
         // failed, run once more and keep the better timing before deciding.
@@ -173,10 +180,20 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
         if latency_only && !g.skip_latency {
             eprintln!("guard: {} — only timings over their limit; re-running once", rb.name);
             let (s2, _) = run_to(a, cfg.clone(), true).await?;
-            for (c, v) in rb.checks.iter().zip(values.iter_mut()) {
-                if is_latency(&c.metric) {
-                    if let (Some(a), Some(b)) = (*v, metric(&s2, &c.metric)) {
-                        *v = Some(a.min(b));
+            // A degraded second run timed recalls that did not finish: it fails the guard like
+            // the first would have, and its timings are not kept.
+            match degraded_row(&rb.name, &s2) {
+                Some(row) => {
+                    degraded_runs += 1;
+                    rows.push(row);
+                }
+                None => {
+                    for (c, v) in rb.checks.iter().zip(values.iter_mut()) {
+                        if is_latency(&c.metric) {
+                            if let (Some(a), Some(b)) = (*v, metric(&s2, &c.metric)) {
+                                *v = Some(a.min(b));
+                            }
+                        }
                     }
                 }
             }
@@ -210,7 +227,7 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
         if g.extra.is_empty() { String::new() } else { format!(" · extra args: `{}`", g.extra.join(" ")) }
     );
     for r in &rows {
-        let (b, v) = if r.run == "governance" {
+        let (b, v) = if r.run == "governance" || r.metric == "degraded recalls" {
             (format!("{}", r.baseline), r.value.map(|v| format!("{v}")).unwrap_or_default())
         } else {
             (fmt(&r.metric, r.baseline), r.value.map(|v| fmt(&r.metric, v)).unwrap_or_else(|| "–".into()))
@@ -227,6 +244,12 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
             if latency_failed == failed { " Only timings failed: check the machine's load (`uptime`) and rerun; on a busy machine use `--skip-latency`." } else { "" }
         )
     });
+    if degraded_runs > 0 {
+        md.push_str(&format!(
+            "\n**{degraded_runs} run(s) had degraded recalls** (answered empty past the recall deadline or after a failure, or returned without the reranking the run asked for): their quality values are not a measure of \
+             retrieval and the guard fails on them. Check the machine's load, `[memory] recall_timeout_ms` and `[rerank] timeout_ms`, and rerun.\n"
+        ));
+    }
     std::fs::create_dir_all(&g.out)?;
     let report = g.out.join(format!("guard-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
     std::fs::write(&report, &md)?;
@@ -234,6 +257,7 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     eprintln!("Guard report: {}", report.display());
 
     if g.update {
+        anyhow::ensure!(degraded_runs == 0, "baselines not updated: {degraded_runs} run(s) had degraded recalls, so their values are not a measure of retrieval");
         base.measured_at = chrono::Utc::now().format("%Y-%m-%d").to_string();
         std::fs::write(&g.baselines, serde_json::to_string_pretty(&base)? + "\n")?;
         eprintln!("Baselines updated in {}", g.baselines.display());
@@ -267,6 +291,12 @@ fn governance_rows(base: &GovernanceBase, gov: &crate::governance::GovernanceRep
         rows.push(row("checks not applicable", allowed as f64, not_applicable as f64, format!("≤ {allowed}"), not_applicable <= allowed));
     }
     rows
+}
+
+/// The guard's row for a run with degraded recalls: always a failure.
+fn degraded_row(run: &str, s: &Summary) -> Option<Row> {
+    let n = s.results.as_ref().map(|r| r.degraded_recalls).filter(|n| *n > 0)?;
+    Some(Row { run: run.into(), metric: "degraded recalls".into(), baseline: 0.0, value: Some(n as f64), limit: "0 (a degraded recall is not scored)".into(), pass: false })
 }
 
 fn is_latency(metric: &str) -> bool {
@@ -330,6 +360,59 @@ mod tests {
         assert!(!passes(&governance_rows(&base(4, Some(1)), &ok)));
         // A report written before the field existed has no profile: nothing may be left out.
         assert!(!passes(&governance_rows(&base(3, Some(1)), &GovernanceReport { profile: String::new(), ..ok })));
+    }
+
+    fn a_run(degraded: usize, allowed: bool) -> Summary {
+        let question = |d: bool| crate::runner::QuestionResult {
+            id: "q".into(),
+            qtype: "t".into(),
+            abstention: false,
+            metrics: if d && !allowed { Default::default() } else { [("session/recall_all@5".to_string(), if d { 0.0 } else { 1.0 })].into() },
+            recall_ms: 1.0,
+            search_ms: 1.0,
+            embed_ms: 1.0,
+            top_sessions: vec![],
+            qa: None,
+            degraded: d.then(|| "retrieval took longer than memory.recall_timeout_ms".to_string()),
+        };
+        let questions = (0..4).map(|i| question(i < degraded)).collect();
+        let item = crate::runner::ItemResult { conv_id: "c".into(), sessions: 1, rounds: 1, ingest_ms: 1.0, questions, enrich: None };
+        let mut s: Summary = serde_json::from_value(serde_json::json!({
+            "run_id": "r", "label": null, "dataset": "d", "created_at": "2026-11-28T00:00:00Z", "wall_seconds": 1.0,
+            "config": { "memhouse_version": "0", "embedder": "e", "reranker": null, "mode": "hybrid", "candidates_per_retriever": 100, "rrf_k": 60.0,
+                        "keyword_weight": 1.0, "vector_weight": 1.0, "concurrency": 1, "selection": "all", "answer_model": null, "judge_model": null,
+                        "answer_k": null, "host": "h" }
+        }))
+        .unwrap();
+        s.results = Some(crate::runner::aggregate(&[item], 1.0, 1, allowed));
+        s
+    }
+
+    /// G38: a run with degraded recalls fails the guard, with a row that says why. Refused, its
+    /// quality metrics are missing (and fail too); allowed, they are scored and the row still fails.
+    #[test]
+    fn a_run_with_degraded_recalls_fails_the_guard() {
+        let quality = CheckBase { metric: "session/recall_all@5".into(), baseline: 0.2, max_drop: Some(0.1), max_rise_pct: None, min_rise: None };
+        let clean = a_run(0, false);
+        assert!(degraded_row("locomo", &clean).is_none() && judge(&quality, metric(&clean, &quality.metric)).1);
+
+        let refused = a_run(2, false);
+        let row = degraded_row("locomo", &refused).expect("a row");
+        assert!(!row.pass && row.value == Some(2.0) && row.metric == "degraded recalls" && row.limit.starts_with('0'));
+        assert_eq!(metric(&refused, &quality.metric), None);
+        assert!(!judge(&quality, metric(&refused, &quality.metric)).1);
+        // The report of the refused run says so and shows no quality table.
+        let md = crate::report::markdown(&refused);
+        assert!(
+            md.contains("## Not scored") && md.contains("2 of 4 recalls were degraded") && !md.contains("## Retrieval quality") && md.contains("## Latency and throughput"),
+            "{md}"
+        );
+
+        let allowed = a_run(2, true);
+        assert!(judge(&quality, metric(&allowed, &quality.metric)).1, "scored as misses: 0.5 is above the limit");
+        assert!(degraded_row("locomo", &allowed).is_some_and(|r| !r.pass));
+        let md = crate::report::markdown(&allowed);
+        assert!(md.contains("scored as they came back (`--allow-degraded`)") && md.contains("## Retrieval quality"), "{md}");
     }
 
     #[test]

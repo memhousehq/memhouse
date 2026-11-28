@@ -79,6 +79,12 @@ const answer = await mh.recall({ subject: "customer:acme", query: "when does Acm
 console.log(answer.rendered); // a text block ready for a prompt
 ```
 
+For a model that answers a question from the memories, ask for the answer context
+(`render_format: "context"`): `rendered` is then arranged for answering (facts with their event
+dates, excerpts with their relative dates resolved) and `instructions` holds the recommended
+answer instructions for the model's system prompt
+([api.md](api.md#the-answer-context-and-the-answer-instructions)).
+
 ## The client
 
 ```python

@@ -84,8 +84,16 @@ pub fn apply(cfg: &mut Config, t: &Template) {
 pub fn guidance(cfg: &Config) -> String {
     let t = cfg.memory.template.as_deref().and_then(find).unwrap_or(&TEMPLATES[0]);
     let tags = if t.tags.is_empty() { String::new() } else { format!(" Suggested tags: {}.", t.tags.join(", ")) };
+    // The recommended answer instructions go to every MCP client with the server's own
+    // (G38): they are what the QA benchmarks answer with (answer prompt 3). Which wording
+    // each published result was measured with is in docs/benchmarks.md.
     format!(
-        "MemHouse is long-term memory shared across sessions and agents. Template: {} . Subjects look like `{}`; the default subject is `{}`. {}{} Use recall before answering questions that may depend on the past, remember for durable facts (one fact per call, written so it makes sense on its own, with dates when known), revise to correct a fact, forget when asked to forget.",
-        t.title, t.subject_hint, cfg.memory.default_subject, t.guidance, tags
+        "MemHouse is long-term memory shared across sessions and agents. Template: {} . Subjects look like `{}`; the default subject is `{}`. {}{} Use recall before answering questions that may depend on the past, remember for durable facts (one fact per call, written so it makes sense on its own, with dates when known), revise to correct a fact, forget when asked to forget.\n\nAnswering from recalled memories. {}",
+        t.title,
+        t.subject_hint,
+        cfg.memory.default_subject,
+        t.guidance,
+        tags,
+        crate::pack::ANSWER_INSTRUCTIONS
     )
 }

@@ -155,14 +155,17 @@ answer (a write is recallable in tens of milliseconds, PERF-04), or before it wi
 the `JobRunner` workers (`[intake] workers`) pick up anything left. The `intake_restart`,
 `intake_poison` and `intake_freshness` checks cover these paths.
 
-`ingest` groups messages into rounds (a user message plus the replies to it; assistant text
-trimmed to `assistant_chars`), or one record per message for multi-party chats, deduplicates them
+`ingest` groups messages into rounds (a user message plus the replies to it, each stored whole;
+the round's vector is made from the text up to `assistant_chars` into the first long reply), or
+one record per message for multi-party chats, deduplicates them
 by hash against the subject's stored rounds, and queues them as one proposal; each round gets
 both vectors (`embedding_alt`, cache key in `alt_hash` so deletion purges it too).
 
 **Recall degrades, never errs, on a failed dependency** (PERF-07): retrieval that fails or takes
 longer than `recall_timeout_ms` (450 ms) answers, within 500 ms, an empty result with `degraded` set; a refused
-caller still gets `403` and no data.
+caller still gets `403` and no data. Reranking, when on, has a deadline of its own
+(`[rerank] timeout_ms`); past it, or when the reranker fails, the recall returns the fused
+results with `rerank_skipped` set.
 
 ## Enrichment: asynchronous LLM fact extraction (optional)
 
@@ -180,16 +183,34 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    works, including a local Ollama). User text is sent in full and assistant replies are cut to
    `assistant_chars` (300). Sessions with less than `min_user_chars` of user text are skipped
    without a call. The model returns short, self-contained facts (events, facts, preferences,
-   plans) with relative dates resolved to absolute ones and the rounds they came from.
+   plans), each with the rounds it came from. A fact about an event says when in its text, as
+   an absolute date worked out from the time its round was said ("on 14 July 2023", never
+   "last Friday"), and returns that date; when the time cannot be worked out it returns none.
+   The session date is what a round without a time of its own is read against: in a session
+   that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
+   speaker name other than `assistant` is not told from the user's words; such a round is
+   shown no further than the part its vector is made from.
 3. **Cache:** answers are stored in `mh_llm_cache` under
    sha256(prompt version, model, endpoint, prompt), so a repeated session is never paid for twice.
 4. **Same stages as every write:** each fact is redacted, deduplicated per session, then goes
    through the gate (injection screen; the classifier, with the extractor's own reading as a
    hint: extracted plans are held as candidates, corrections supersede the extracted fact they
    correct), routing, embedding and the insert stage, as a `semantic`, `preference` or `commitment` memory with
-   `metadata.derived = true`, `source_ids` (the rounds it came from), `observed_at` (the session
-   date) and `occurred_at` (the event date). Its `session_id` and `turn_ref` are the source
-   rounds', so retrieval metrics and citations still point at the conversation.
+   `metadata.derived = true`, `source_ids` (the rounds it came from) and `observed_at` (when
+   it was said: the time of the round it cites, the latest of them when it cites several or
+   none). A resolved event date becomes the fact's `occurred_at` (what
+   date-window recall filters on) and `metadata.event_date`. It is never later than the day it
+   was said, in the day or in the time of day (noon of the day it names, or the time it was
+   said if that is earlier): a later date is the model's mistake, written into the fact's
+   text as well, so the fact is not stored; in a session without any time there is nothing to
+   judge a date against, and none is kept; a fact without a
+   date is dated by when it was said and carries no `event_date` (the `event_dates` check). A
+   plan keeps the day it is planned for as `planned_for`. Its `session_id` and `turn_ref` are
+   the source rounds', so retrieval metrics and citations still point at the conversation.
+   The rules resolve the same phrases without a model: a statement written directly gets
+   `event_date` when exactly one relative phrase in it resolves ("last Friday", "three days
+   ago", "last month"; `query::event_dates`, with the time phrases of its language pack), and
+   the `context` block of a recall resolves the phrases of each excerpt as it renders it.
 5. **Recall** finds facts and rounds in the same hybrid search. Facts become searchable when
    their job finishes (p50 a few seconds); until then recall serves the raw rounds.
 
