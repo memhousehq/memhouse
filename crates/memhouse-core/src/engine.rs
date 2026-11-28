@@ -140,7 +140,7 @@ fn decode_cursor(c: &str) -> anyhow::Result<(chrono::DateTime<Utc>, Uuid)> {
 /// Recall hits as the plain model-neutral text block (INT-04); [`crate::pack::render`] has the
 /// other forms. MCP returns it as the tool's text content.
 pub fn render(subject: &str, hits: &[Hit]) -> String {
-    crate::pack::render(subject, hits, RenderFormat::Plain)
+    crate::pack::render(subject, hits, RenderFormat::Plain, &crate::pack::Rendering::plain())
 }
 
 pub use crate::pack::approx_tokens;
@@ -1347,7 +1347,14 @@ impl Engine {
         cut.extend(off_task);
         // PERF-06: the token budget is a hard cap on the returned memories and on the block.
         let format = req.render_format.or(req.render.then_some(RenderFormat::Plain));
-        let rendered = crate::pack::pack(&mut hits, req.token_budget, format, &subject, &mut cut);
+        let rendered = crate::pack::pack(
+            &mut hits,
+            req.token_budget,
+            format,
+            &subject,
+            &mut cut,
+            &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds },
+        );
         if policy.policy.recall.audit_reads {
             // Inside the recall's deadline too: an audit that can't be written in time degrades
             // the answer to empty rather than returning unaudited reads late.
@@ -1433,6 +1440,7 @@ impl Engine {
             });
         }
         Ok(RecallResult {
+            instructions: (format == Some(RenderFormat::Context)).then(|| crate::pack::ANSWER_INSTRUCTIONS.to_string()),
             rendered,
             hits,
             took_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -2051,6 +2059,7 @@ fn degraded(e: anyhow::Error, start: Instant, op: &str) -> anyhow::Result<Recall
         rerank_skipped: None,
         plan: None,
         rendered: None,
+        instructions: None,
         recall_id: None,
         degraded: Some(reason),
     })
@@ -2071,6 +2080,7 @@ fn sigmoid(x: f32) -> f32 {
 /// A user/assistant exchange indexed as one episodic record.
 #[derive(Debug, Clone)]
 pub struct Round {
+    /// The whole exchange, every reply in full (G38).
     pub text: String,
     /// The user's own words, when the round also holds replies (embedded as a second vector).
     pub focus: Option<String>,

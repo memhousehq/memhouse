@@ -102,6 +102,7 @@ query_analysis = true
 window_weight = 0.15
 window_top = 3
 window_top_weight = 1.0
+context_whole_rounds = 3
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
 working_cache_sessions = 1000
@@ -309,7 +310,7 @@ restart, and can only tighten governance.
 | `recall_dedup` | true | leave near-duplicates out of a recall, keeping the best-ranked of each group (ECON-03) |
 | `recall_dedup_cosine` | 0.97 | two returned memories whose vectors are at least this similar are near-duplicates |
 | `recall_dedup_overlap` | 0.9 | two returned memories that share at least this part of their three-word shingles (Jaccard) are near-duplicates |
-| `assistant_chars` | 1200 | assistant text kept per episodic round |
+| `assistant_chars` | 1200 | characters of a long reply that go into its round's vector; the reply itself is stored and keyword-indexed whole |
 | `query_analysis` | true | date-aware recall (time-window probe) |
 | `window_weight` | 0.15 | fusion weight of every in-window hit |
 | `window_top`, `window_top_weight` | 3, 1.0 | extra weight for the top N in-window hits |
@@ -318,6 +319,7 @@ restart, and can only tighten governance.
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |
 | `working_cache_items` | 50 | working-memory records kept per session, newest first; older ones are found by search |
 | `subquery_weight` | 0.0 | weight of "A or B" sub-query probes (off: added noise on LongMemEval) |
+| `context_whole_rounds` | 3 | in the `context` block of a recall, the best-ranked excerpts given whole; a long reply in an excerpt below them is cut where its round's vector ends and marked `[…]`. 0 gives every excerpt whole; the hits always carry the whole text |
 | `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes. Reranking, when on, is not part of it: it has [`[rerank] timeout_ms`](#rerank) |
 
 How the weights combine in fusion:

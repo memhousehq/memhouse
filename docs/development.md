@@ -55,7 +55,8 @@ replace the defaults without touching the engine.
 |---|---|
 | `core/src/engine.rs` | `Engine`: remember, ingest, recall, update, forget, erase, retention |
 | `core/src/gate.rs` | redaction rules and injection patterns (deterministic, unit-tested) |
-| `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries |
+| `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries; `event_dates`, the rules that resolve a statement's relative time phrases to the day, week, month or year they name |
+| `core/src/pack.rs` | the last steps of a recall: scoring by policy weights, near-duplicate removal, the token budget, rendering (plain, Markdown, XML, and the `context` block with the answer instructions) |
 | `core/src/enrich.rs` | enrichment workers, prompt, robust JSON parsing, cost tracking |
 | `core/src/templates.rs` | the five use-case templates |
 | `core/src/config.rs` | every config key, its default and its environment override |
@@ -64,7 +65,7 @@ replace the defaults without touching the engine.
 | `core/src/policy.rs` | policy specs, the compiler and its precedence checks, the per-type rules (gate, retention, retrieval, access), versions, diff, approval and rollback |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (97 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (100 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |

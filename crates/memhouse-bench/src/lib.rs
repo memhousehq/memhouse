@@ -217,9 +217,18 @@ pub struct RunArgs {
     pub enrich_large_model: Option<String>,
     #[arg(long, default_value_t = 0.6)]
     pub enrich_escalate_below: f32,
-    /// Answer prompt version (1 = short direct answer, 2 = guidance per question type)
+    /// With --qa: build each question's answer prompt and write it to prompts.jsonl in the run
+    /// directory, without calling the answer or judge model (free; to see what a reader is given)
+    #[arg(long)]
+    pub qa_dry_run: bool,
+    /// Answer prompt version (1 = short direct answer, 2 = guidance per question type, 3 = the
+    /// `context` block of a recall with the recommended answer instructions, as callers get them)
     #[arg(long, default_value_t = 2)]
     pub answer_prompt: u8,
+    /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
+    /// best-ranked excerpts the answer model is given whole (0 = all)
+    #[arg(long)]
+    pub context_whole_rounds: Option<usize>,
     /// Derived facts given to the answer model, besides --answer-k rounds
     #[arg(long, default_value_t = 50)]
     pub answer_facts: usize,
@@ -438,6 +447,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     if args.no_analysis {
         cfg.memory.query_analysis = false;
     }
+    if let Some(n) = args.context_whole_rounds {
+        cfg.memory.context_whole_rounds = n;
+    }
     if let Some(w) = args.window_weight {
         cfg.memory.window_weight = w;
     }
@@ -528,6 +540,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             prompt_version: args.answer_prompt,
             max_cost_usd: args.max_cost_usd,
             spent_micro_usd: Default::default(),
+            dry_run: match args.qa_dry_run {
+                true => Some(std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(out_dir.join("prompts.jsonl"))?))),
+                false => None,
+            },
         })
     } else {
         None

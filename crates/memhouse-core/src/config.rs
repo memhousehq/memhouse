@@ -659,6 +659,12 @@ pub struct MemoryConfig {
     pub subquery_weight: f32,
     /// Active template (support, sales, success, coding, personal).
     pub template: Option<String>,
+    /// In the `context` block of a recall (`render_format = "context"`), this many of the
+    /// best-ranked conversation excerpts are given whole; a long reply in an excerpt ranked
+    /// below them is cut where its round's vector ends (`assistant_chars`) and marked, so the
+    /// block holds more, shorter evidence. 0 gives every excerpt whole. The hits themselves
+    /// always carry the whole text.
+    pub context_whole_rounds: usize,
     /// Retrieval that fails or takes longer than this (milliseconds) answers with an empty
     /// result flagged `degraded` instead of an error (PERF-07). 0 waits as long as it takes.
     pub recall_timeout_ms: u64,
@@ -699,6 +705,7 @@ impl Default for MemoryConfig {
             working_ttl_secs: 86_400,
             subquery_weight: 0.0,
             template: None,
+            context_whole_rounds: 3,
             recall_timeout_ms: 450,
             working_cache_secs: 5,
             working_cache_sessions: 1000,

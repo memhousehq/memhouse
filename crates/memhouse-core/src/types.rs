@@ -1155,7 +1155,8 @@ pub struct RecallRequest {
     /// Also return the memories as a text block ready for a prompt (`rendered`, INT-04).
     #[serde(default)]
     pub render: bool,
-    /// The form of the text block: `plain` (the default), `markdown` or `xml`. Naming one also
+    /// The form of the text block: `plain` (the default), `markdown`, `xml` or `context` (the
+    /// answer context). Naming one also
     /// asks for the block, like `render`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_format: Option<RenderFormat>,
@@ -1206,6 +1207,11 @@ pub enum RenderFormat {
     Markdown,
     /// One `<memory>` element per memory inside `<memories>`, with the text escaped.
     Xml,
+    /// The answer context: extracted facts first (with the day each was said, the day of its
+    /// event when known, and a mark on a fact that a later one restates), then the conversation
+    /// excerpts, oldest first, with their relative dates resolved. For a model that answers
+    /// from the block; without ids (the hits carry them).
+    Context,
 }
 
 impl RenderFormat {
@@ -1214,11 +1220,12 @@ impl RenderFormat {
             RenderFormat::Plain => "plain",
             RenderFormat::Markdown => "markdown",
             RenderFormat::Xml => "xml",
+            RenderFormat::Context => "context",
         }
     }
 
     pub fn parse(s: &str) -> Option<RenderFormat> {
-        [RenderFormat::Plain, RenderFormat::Markdown, RenderFormat::Xml].into_iter().find(|f| f.as_str() == s)
+        [RenderFormat::Plain, RenderFormat::Markdown, RenderFormat::Xml, RenderFormat::Context].into_iter().find(|f| f.as_str() == s)
     }
 }
 
@@ -1291,6 +1298,11 @@ pub struct RecallResult {
     /// The hits as a model-neutral text block, when the request set `render`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<String>,
+    /// With `render_format: "context"`: the recommended instructions for the model that answers
+    /// from the block (how to read its dates and marks, when to refuse, how to count). Give
+    /// them to the model as, or in, its system prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Id of this recall's explanation (`GET /v1/recalls/{id}/explanation`, GOV-04).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_id: Option<Uuid>,

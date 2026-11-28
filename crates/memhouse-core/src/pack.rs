@@ -13,6 +13,7 @@
 //!
 //! Nothing here calls a model or the store.
 
+use crate::lang::Languages;
 use crate::policy::Ranking;
 use crate::types::{ExcludedRecord, ExclusionReason, Hit, Memory, MemoryKind, MemoryStatus, RankFeatures, RenderFormat};
 use chrono::{DateTime, Utc};
@@ -215,9 +216,9 @@ pub fn dedup(hits: Vec<Hit>, reserve: Vec<Hit>, k: usize, rank: &Ranking, cut: &
 /// rendered, the block as a whole stays within the budget too: the lowest-ranked hits are
 /// dropped until it does, and if not even the block for no memories fits, the block is empty.
 /// Returns the rendered block when `format` asks for one.
-pub fn pack(hits: &mut Vec<Hit>, budget: Option<usize>, format: Option<RenderFormat>, subject: &str, cut: &mut Vec<ExcludedRecord>) -> Option<String> {
+pub fn pack(hits: &mut Vec<Hit>, budget: Option<usize>, format: Option<RenderFormat>, subject: &str, cut: &mut Vec<ExcludedRecord>, how: &Rendering) -> Option<String> {
     let Some(budget) = budget else {
-        return format.map(|f| render(subject, hits, f));
+        return format.map(|f| render(subject, hits, f, how));
     };
     let mut used = 0;
     hits.retain(|h| {
@@ -232,7 +233,7 @@ pub fn pack(hits: &mut Vec<Hit>, budget: Option<usize>, format: Option<RenderFor
     });
     let format = format?;
     loop {
-        let block = render(subject, hits, format);
+        let block = render(subject, hits, format, how);
         let t = approx_tokens(&block);
         if t <= budget {
             return Some(block);
@@ -251,13 +252,193 @@ pub fn pack(hits: &mut Vec<Hit>, budget: Option<usize>, format: Option<RenderFor
 /// Recall hits as one model-neutral text block (INT-04), most relevant first, in the form the
 /// request picked. Every form carries each memory's id, kind, date and tags, marks a held plan
 /// or guess as unconfirmed (PR-7) and the session's own notes as such.
-pub fn render(subject: &str, hits: &[Hit], format: RenderFormat) -> String {
+pub fn render(subject: &str, hits: &[Hit], format: RenderFormat, how: &Rendering) -> String {
     match format {
         RenderFormat::Plain => render_plain(subject, hits),
         RenderFormat::Markdown => render_markdown(subject, hits),
         RenderFormat::Xml => render_xml(subject, hits),
+        RenderFormat::Context => render_context(subject, hits, how),
     }
 }
+
+/// What rendering reads besides the hits: the language packs (the time phrases an excerpt's
+/// relative dates are resolved with) and `memory.context_whole_rounds`.
+#[derive(Clone, Copy)]
+pub struct Rendering<'a> {
+    pub langs: &'a Languages,
+    /// How many of the best-ranked excerpts the `context` block gives whole (0: all).
+    pub whole_rounds: usize,
+}
+
+impl Rendering<'static> {
+    /// English, every excerpt whole: for the forms that read neither, and for tests.
+    pub fn plain() -> Rendering<'static> {
+        static ENGLISH: once_cell::sync::Lazy<std::sync::Arc<Languages>> = once_cell::sync::Lazy::new(Languages::english);
+        Rendering { langs: &ENGLISH, whole_rounds: 0 }
+    }
+}
+
+/// A fact that enrichment extracted from stored rounds.
+pub fn is_derived(m: &Memory) -> bool {
+    m.metadata.get("derived").and_then(|d| d.as_bool()).unwrap_or(false)
+}
+
+/// The day a derived fact was said: the time of the session it was extracted from.
+pub fn said_date(m: &Memory) -> Option<chrono::NaiveDate> {
+    m.metadata.get("observed_at").and_then(|v| v.as_str()).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc).date_naive())
+}
+
+/// When the event of a fact happened, if that is known and is not simply the day it was said
+/// (G38): the date its extraction resolved (`metadata.event_date`, a day or a month), or, for a
+/// fact stored before that field existed, its event time when it differs from the day it was
+/// said.
+pub fn event_date(m: &Memory) -> Option<String> {
+    if let Some(d) = m.metadata.get("event_date").and_then(|v| v.as_str()) {
+        return Some(d.to_string());
+    }
+    let (at, said) = (m.occurred_at?.date_naive(), said_date(m)?);
+    (is_derived(m) && at != said).then(|| at.format("%Y-%m-%d").to_string())
+}
+
+/// The rounds a derived fact was read from (`metadata.source_ids`).
+fn sources(m: &Memory) -> Vec<uuid::Uuid> {
+    m.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect()
+}
+
+/// The answer context (G38): the block arranged for a model that answers a question from it,
+/// in the form the recommended answer instructions ([`ANSWER_INSTRUCTIONS`]) describe.
+///
+/// - Extracted facts first, oldest first, each with the day it was said and, when it is known
+///   and differs, the day of the event it is about ("went hiking last Friday", said on a
+///   Saturday, is an event of the Friday).
+/// - Of facts that state the same thing at different times, the earlier ones are marked as
+///   earlier, with the day of the latest statement, so a value that changed is not read as
+///   current ([`earlier_statements`]).
+/// - A fact whose source excerpt is in the block too names it, so the same event is not
+///   counted twice.
+/// - Then the conversation excerpts, oldest first, numbered, each with its date and the dates
+///   its relative time phrases resolve to ("last week" = 2023-05-08 to 2023-05-14).
+///
+/// The first `whole_rounds` excerpts in rank order are given whole. A long reply in an excerpt
+/// ranked below them is cut where its round's vector ends and marked `[…]`: more, shorter
+/// evidence for the same budget (the detail a question asks for is, as a rule, in the rounds
+/// that rank first).
+///
+/// Ids are left out: this block is read by a model, and the hits beside it carry them.
+pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
+    let langs = how.langs;
+    if hits.is_empty() {
+        return format!("No relevant memories found for {subject}.");
+    }
+    let mut facts: Vec<&Hit> = hits.iter().filter(|h| is_derived(&h.memory)).collect();
+    let mut excerpts: Vec<&Hit> = hits.iter().filter(|h| !is_derived(&h.memory)).collect();
+    let when = |m: &Memory| m.occurred_at.unwrap_or(m.created_at);
+    facts.sort_by_key(|h| (when(&h.memory), h.memory.id));
+    // Rank order is the order of `hits`; the excerpts are then shown oldest first.
+    let whole: HashSet<uuid::Uuid> = excerpts.iter().take(if how.whole_rounds == 0 { usize::MAX } else { how.whole_rounds }).map(|h| h.memory.id).collect();
+    excerpts.sort_by_key(|h| (when(&h.memory), h.memory.id));
+    let number: std::collections::HashMap<uuid::Uuid, usize> = excerpts.iter().enumerate().map(|(i, h)| (h.memory.id, i + 1)).collect();
+    let earlier = earlier_statements(&facts);
+    let mut out: Vec<String> = vec![];
+    if !facts.is_empty() {
+        let lines: Vec<String> = facts
+            .iter()
+            .map(|h| {
+                let m = &h.memory;
+                let said = said_date(m).unwrap_or_else(|| when(m).date_naive()).format("%Y-%m-%d").to_string();
+                let planned = m.metadata.get("planned_for").and_then(|v| v.as_str());
+                let dates = match (planned, event_date(m)) {
+                    (Some(p), _) => format!("planned for {p}; said {said}"),
+                    (None, Some(e)) if e != said => format!("event {e}; said {said}"),
+                    _ => format!("said {said}"),
+                };
+                let held = unconfirmed(m).map(|s| format!("; unconfirmed {s}")).unwrap_or_default();
+                let old = earlier.get(&m.id).map(|d| format!("; earlier statement, see the one said {d}")).unwrap_or_default();
+                let mut from: Vec<usize> = sources(m).iter().filter_map(|id| number.get(id).copied()).collect();
+                from.sort();
+                from.dedup();
+                let from = if from.is_empty() { String::new() } else { format!(" (from excerpt {})", from.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")) };
+                format!("- [{dates}{held}{old}] {}{from}", m.content.replace('\n', " "))
+            })
+            .collect();
+        out.push(format!("Facts extracted from the conversations (oldest first):\n{}", lines.join("\n")));
+    }
+    if !excerpts.is_empty() {
+        let blocks: Vec<String> = excerpts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let m = &h.memory;
+                let at = when(m);
+                let held = unconfirmed(m).map(|s| format!(", unconfirmed {s}")).unwrap_or_default();
+                let session = if h.working { ", this session" } else { "" };
+                let pack = m.language.as_deref().and_then(|l| langs.pack(l)).unwrap_or(langs.default_pack());
+                // A round is dated by when it was said; what it says happened "last week" is
+                // resolved here, by the rules, so the reader does not take the one for the other.
+                let resolved: Vec<String> = crate::query::event_dates(pack, &m.content, at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
+                let resolved = if resolved.is_empty() { String::new() } else { format!("\n(said on {}: {})", at.format("%Y-%m-%d"), resolved.join("; ")) };
+                let shown = crate::engine::vector_text(m);
+                let text = if whole.contains(&m.id) || shown.len() == m.content.len() { m.content.clone() } else { format!("{shown} […]") };
+                format!("[excerpt {}] {}{held}{session}\n{text}{resolved}", i + 1, at.format("%Y-%m-%d %H:%M (%a)"))
+            })
+            .collect();
+        out.push(format!("Conversation excerpts (oldest first):\n\n{}", blocks.join("\n\n")));
+    }
+    out.join("\n\n")
+}
+
+/// Facts are compared for [`earlier_statements`] at this cosine similarity of their vectors:
+/// the bar the write gate uses for an unmarked value update (`intake.correction_threshold`).
+pub const SAME_STATEMENT_COSINE: f32 = 0.8;
+
+/// Of the extracted facts of one context, those that an extracted fact said later restates
+/// (G38): the two are about the same thing (cosine of their vectors at
+/// [`SAME_STATEMENT_COSINE`] or above) and were said on different days. Each is given the day
+/// the latest such statement was said. The write gate retires an extracted fact only when the
+/// newer one is a value update by its rules; a changed value in other words ("moved to the
+/// suburbs" after "lives downtown") stays stored, and this is what tells a reader which one
+/// is current. Nothing is removed: the earlier fact is still what was true then.
+///
+/// A dated event is never marked, and never marks: "went camping in June" and "went camping
+/// in August" are two trips, however alike their words.
+pub fn earlier_statements(facts: &[&Hit]) -> std::collections::HashMap<uuid::Uuid, chrono::NaiveDate> {
+    let said = |h: &Hit| said_date(&h.memory).or_else(|| h.memory.occurred_at.map(|t| t.date_naive()));
+    let state = |h: &&&Hit| {
+        let m = &h.memory;
+        event_date(m).is_none() && m.metadata.get("planned_for").is_none() && m.metadata.get("statement").and_then(|s| s.as_str()) != Some("event")
+    };
+    let states: Vec<&&Hit> = facts.iter().filter(state).collect();
+    let mut out = std::collections::HashMap::new();
+    for a in &states {
+        let (Some(va), Some(da)) = (&a.embedding, said(a)) else { continue };
+        let latest = states
+            .iter()
+            .filter(|b| b.memory.id != a.memory.id && b.memory.kind == a.memory.kind)
+            .filter_map(|b| Some((said(b)?, b.embedding.as_ref()?)))
+            .filter(|(db, vb)| *db > da && cosine(va, vb) >= SAME_STATEMENT_COSINE)
+            .map(|(db, _)| db)
+            .max();
+        if let Some(d) = latest {
+            out.insert(a.memory.id, d);
+        }
+    }
+    out
+}
+
+/// The recommended instructions for a model that answers from recalled memories (G38): what
+/// the QA benchmarks run with as answer prompt v3, and what `memhouse` gives MCP clients and
+/// the documentation gives everyone else. Written for the `context` block
+/// ([`render_context`]), and usable with any other form.
+pub const ANSWER_INSTRUCTIONS: &str = "You answer from long-term memory of earlier conversations. The memories below are facts extracted from those conversations and excerpts of them. Each fact has the date it was said and, when it is known, the date of the event it is about; each excerpt has the date of its conversation.
+- Read every memory before answering. The answer is often in an excerpt and not in the facts.
+- Refuse only when the question rests on something of the person's own that the memories never mention: a pet, purchase, trip, job, title, relative, event or plan that is absent, or a different one in its place (Harajuku is not Shinjuku, a train is not a bus). Then do not compute or guess, and never answer 0: say that the information is not enough, which part is missing, and what the memories do say. For a question about two things (A and B, A or B), both must be there.
+- What the question names from the wider world (a city, a state, an author, a film, a company, a holiday) does not have to be in the memories: use what you know about the world to connect it with what the memories say (which state a city is in, what kind of books an author writes).
+- If the question asks what someone would probably do, like, think or choose (would, might, likely, could), or asks for advice, recommendations or ideas, always give the most probable answer from what the memories say about them and their situation, and say that it is an inference. Never refuse such a question.
+- For when something happened, use the date of the event, not the date of the conversation: a fact's \"event\" date, or the date an excerpt's own words resolve to (\"last week\", said on a Tuesday, is the week before). If only the conversation date is known and the words are relative, answer relative to it (\"the week before 16 May 2023\").
+- For how long, how many days ago, or which came first, take the event date of each event and compute from those dates and today's date.
+- For counting and listing (how many, which ones, in total): list each candidate with its date, keep those that match every condition of the question, and count each event once. Take the facts first; add from an excerpt only what no fact covers. A fact marked \"from excerpt N\" and that excerpt are the same event.
+- When something changed over time, the most recent statement is current. A fact marked \"earlier statement\" was restated later: answer with the later one unless the question asks about the past.
+- Answer at the granularity the question implies (\"three months\", not \"3 months and 9 days\"; a place, not a sentence about it).";
 
 fn date(m: &Memory) -> String {
     m.occurred_at.unwrap_or(m.created_at).format("%Y-%m-%d").to_string()
@@ -552,14 +733,14 @@ mod tests {
         let small = hit("short note", 0.5);
         let mut hits = vec![big.clone(), small.clone()];
         let mut cut = vec![];
-        assert_eq!(pack(&mut hits, Some(50), None, "user:1", &mut cut), None);
+        assert_eq!(pack(&mut hits, Some(50), None, "user:1", &mut cut, &Rendering::plain()), None);
         assert_eq!((hits.len(), hits[0].memory.id, cut[0].id, cut[0].reason), (1, small.memory.id, big.memory.id, ExclusionReason::Budget));
         // The block's own overhead counts: three tokens of content fit, the line around them does not.
         let mut hits = vec![small.clone()];
-        let block = pack(&mut hits, Some(5), Some(RenderFormat::Plain), "user:1", &mut cut).unwrap();
+        let block = pack(&mut hits, Some(5), Some(RenderFormat::Plain), "user:1", &mut cut, &Rendering::plain()).unwrap();
         assert!(hits.is_empty() && block.is_empty());
         let mut hits = vec![small];
-        let block = pack(&mut hits, Some(60), Some(RenderFormat::Xml), "user:1", &mut cut).unwrap();
+        let block = pack(&mut hits, Some(60), Some(RenderFormat::Xml), "user:1", &mut cut, &Rendering::plain()).unwrap();
         assert!(hits.len() == 1 && approx_tokens(&block) <= 60 && block.contains("short note"));
     }
 
@@ -574,18 +755,89 @@ mod tests {
         note.working = true;
         let hits = [fact, plan, note];
         for f in [RenderFormat::Plain, RenderFormat::Markdown, RenderFormat::Xml] {
-            let block = render("customer:acme", &hits, f);
+            let block = render("customer:acme", &hits, f, &Rendering::plain());
             assert!(hits.iter().all(|h| block.contains(&h.memory.id.to_string())), "{f:?}");
             assert!(block.contains("unconfirmed") && block.contains("plan") && block.contains("billing") && block.contains("session"), "{f:?}: {block}");
-            assert!(!render("customer:acme", &[], f).is_empty());
+            assert!(!render("customer:acme", &[], f, &Rendering::plain()).is_empty());
         }
-        let xml = render("a\"b<c>", &hits, RenderFormat::Xml);
+        let xml = render("a\"b<c>", &hits, RenderFormat::Xml, &Rendering::plain());
         // Content can't close its element or open another.
         assert_eq!(xml.matches("<memory ").count(), 3);
         assert_eq!(xml.matches("</memory>").count(), 3);
         assert!(xml.starts_with("<memories subject=\"a&quot;b&lt;c&gt;\" count=\"3\">") && xml.contains("&amp; more"));
         assert_eq!(RenderFormat::parse("markdown"), Some(RenderFormat::Markdown));
         assert_eq!(RenderFormat::parse("html"), None);
+    }
+
+    fn fact(content: &str, said: &str, event: Option<&str>, v: [f32; 2]) -> Hit {
+        let mut h = hit(content, 0.5);
+        let at = |d: &str| DateTime::parse_from_rfc3339(&format!("{d}T12:00:00Z")).unwrap().with_timezone(&Utc);
+        h.memory.metadata = serde_json::json!({ "derived": true, "observed_at": at(said) });
+        h.memory.occurred_at = Some(at(event.unwrap_or(said)));
+        if let Some(e) = event {
+            h.memory.metadata["event_date"] = serde_json::json!(e);
+        }
+        h.embedding = Some(v.to_vec());
+        h
+    }
+
+    /// G38: the answer context shows a fact's event date beside the day it was said, resolves
+    /// the relative dates of an excerpt, names the excerpt a fact was read from, and marks a
+    /// fact that a later one restates.
+    #[test]
+    fn the_answer_context_dates_events_and_marks_what_was_restated() {
+        let mut round = hit("user: We went hiking last Friday and I got back yesterday.", 0.9);
+        round.memory.kind = MemoryKind::Episodic;
+        round.memory.occurred_at = Some(DateTime::parse_from_rfc3339("2023-07-15T09:30:00Z").unwrap().with_timezone(&Utc));
+        let mut hike = fact("The user went hiking on 14 July 2023.", "2023-07-15", Some("2023-07-14"), [0.0, 1.0]);
+        hike.memory.metadata["source_ids"] = serde_json::json!([round.memory.id.to_string()]);
+        let old = fact("The user's commute takes 45 minutes.", "2023-03-02", None, [1.0, 0.0]);
+        let new = fact("The user's commute now takes 30 minutes.", "2023-06-10", None, [0.98, 0.2]);
+        let mut plan = fact("The user plans to go camping in August 2023.", "2023-07-15", None, [0.5, -0.8]);
+        plan.memory.metadata["planned_for"] = serde_json::json!("2023-08");
+        let hits = [new.clone(), round, hike, old.clone(), plan];
+        let block = render("user:1", &hits, RenderFormat::Context, &Rendering::plain());
+        assert!(block.contains("- [event 2023-07-14; said 2023-07-15] The user went hiking on 14 July 2023. (from excerpt 1)"), "{block}");
+        assert!(block.contains("- [said 2023-03-02; earlier statement, see the one said 2023-06-10] The user's commute takes 45 minutes."), "{block}");
+        assert!(block.contains("- [said 2023-06-10] The user's commute now takes 30 minutes."), "{block}");
+        assert!(block.contains("- [planned for 2023-08; said 2023-07-15]"), "{block}");
+        assert!(block.contains("[excerpt 1] 2023-07-15 09:30 (Sat)\nuser: We went hiking last Friday"), "{block}");
+        assert!(
+            block.contains("(said on 2023-07-15: \"last friday\" = 2023-07-14 (Fri); \"yesterday\" = 2023-07-14 (Fri))")
+                || block.contains("\"yesterday\" = 2023-07-14 (Fri); \"last friday\" = 2023-07-14 (Fri)"),
+            "{block}"
+        );
+        // Oldest first, facts before excerpts, and no ids: the block is for a model to read.
+        assert!(block.find("45 minutes").unwrap() < block.find("30 minutes").unwrap() && block.find("30 minutes").unwrap() < block.find("[excerpt 1]").unwrap());
+        assert!(hits.iter().all(|h| !block.contains(&h.memory.id.to_string())));
+        // Only a later statement about the same thing marks an earlier one; the same day, or
+        // another subject, marks nothing.
+        let same_day = fact("The user's commute takes about 45 minutes by train.", "2023-03-02", None, [1.0, 0.0]);
+        assert_eq!(earlier_statements(&[&old, &same_day, &new]).keys().copied().collect::<HashSet<_>>(), HashSet::from([old.memory.id, same_day.memory.id]));
+        assert!(earlier_statements(&[&old, &same_day]).is_empty());
+        assert!(earlier_statements(&[&old, &fact("The user adopted a cat.", "2023-06-10", None, [0.0, 1.0])]).is_empty());
+        // Two dated events in the same words are two events: neither is "earlier".
+        let trips = [
+            fact("The user went camping on 10 June 2023.", "2023-07-01", Some("2023-06-10"), [1.0, 0.0]),
+            fact("The user went camping on 20 August 2023.", "2023-09-01", Some("2023-08-20"), [1.0, 0.0]),
+        ];
+        assert!(earlier_statements(&[&trips[0], &trips[1]]).is_empty());
+        // Below the excerpts given whole, a long reply is cut where its vector ends, and marked.
+        let long = |score: f32, minute: u32| {
+            let mut h = hit(&format!("user: dessert places?\nassistant: {}the last is Zyx Bakery.", "Another one. ".repeat(20)), score);
+            h.memory.kind = MemoryKind::Episodic;
+            h.memory.occurred_at = Some(DateTime::parse_from_rfc3339(&format!("2023-07-15T09:{minute}:00Z")).unwrap().with_timezone(&Utc));
+            h.memory.metadata = serde_json::json!({ "vector_chars": 60 });
+            h
+        };
+        let two = [long(0.9, 40), long(0.8, 10)];
+        let cut = render("user:1", &two, RenderFormat::Context, &Rendering { whole_rounds: 1, ..Rendering::plain() });
+        // The better-ranked one is the later of the two: whole, and shown second.
+        assert_eq!((cut.matches("Zyx Bakery").count(), cut.matches(" […]").count()), (1, 1), "{cut}");
+        assert!(cut.find(" […]").unwrap() < cut.find("Zyx Bakery").unwrap(), "{cut}");
+        assert_eq!(render("user:1", &two, RenderFormat::Context, &Rendering::plain()).matches("Zyx Bakery").count(), 2);
+        assert_eq!(RenderFormat::parse("context"), Some(RenderFormat::Context));
+        assert!(!render("user:1", &[], RenderFormat::Context, &Rendering::plain()).is_empty());
     }
 
     proptest! {
@@ -603,7 +855,7 @@ mod tests {
             let n = hits.len();
             let format = [None, Some(RenderFormat::Plain), Some(RenderFormat::Markdown), Some(RenderFormat::Xml)][form];
             let mut cut = vec![];
-            let block = pack(&mut hits, Some(budget), format, &subject, &mut cut);
+            let block = pack(&mut hits, Some(budget), format, &subject, &mut cut, &Rendering::plain());
             let used: usize = hits.iter().map(|h| approx_tokens(&h.memory.content)).sum();
             prop_assert!(used <= budget, "content {used} > {budget}");
             prop_assert_eq!(block.is_some(), format.is_some());

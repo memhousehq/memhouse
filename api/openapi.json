@@ -3935,7 +3935,7 @@
                 "type": "null"
               }
             ],
-            "description": "The form of the text block: `plain` (the default), `markdown` or `xml`. Naming one also\nasks for the block, like `render`."
+            "description": "The form of the text block: `plain` (the default), `markdown`, `xml` or `context` (the\nanswer context). Naming one also\nasks for the block, like `render`."
           },
           "rerank": {
             "default": null,
@@ -4025,6 +4025,13 @@
               "$ref": "#/components/schemas/Hit"
             },
             "type": "array"
+          },
+          "instructions": {
+            "description": "With `render_format: \"context\"`: the recommended instructions for the model that answers\nfrom the block (how to read its dates and marks, when to refuse, how to count). Give\nthem to the model as, or in, its system prompt.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "plan": {
             "anyOf": [
@@ -4455,6 +4462,11 @@
           {
             "const": "xml",
             "description": "One `<memory>` element per memory inside `<memories>`, with the text escaped.",
+            "type": "string"
+          },
+          {
+            "const": "context",
+            "description": "The answer context: extracted facts first (with the day each was said, the day of its\nevent when known, and a mark on a fact that a later one restates), then the conversation\nexcerpts, oldest first, with their relative dates resolved. For a model that answers\nfrom the block; without ids (the hits carry them).",
             "type": "string"
           }
         ]
@@ -5452,7 +5464,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.12.0"
+    "version": "1.13.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",

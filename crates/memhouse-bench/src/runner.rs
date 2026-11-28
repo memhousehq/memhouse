@@ -84,12 +84,15 @@ pub struct QaSetup {
     pub answer_k: usize,
     /// Derived facts given to the answer model, besides the `answer_k` rounds.
     pub answer_facts: usize,
-    /// Answer prompt: 1 = short direct answer, 2 = per-question-type guidance and an "Answer:" line.
+    /// Answer prompt: 1 = short direct answer, 2 = per-question-type guidance and an "Answer:" line,
+    /// 3 = the product's answer context and recommended answer instructions.
     pub prompt_version: u8,
     /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
     pub max_cost_usd: Option<f64>,
     /// Spend so far in micro-dollars, shared by all workers.
     pub spent_micro_usd: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// `--qa-dry-run`: the prompts are written here and no model is called.
+    pub dry_run: Option<Arc<Mutex<std::fs::File>>>,
 }
 
 impl QaSetup {
@@ -180,7 +183,15 @@ const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memor
 - Answer at the granularity the question implies (\"three months\", not \"3 months and 9 days\"; a place, not a sentence about it).
 - Say that you don't know only when no memory bears on the question.";
 
-fn answer_prompt(q: &Question, hits: &[Hit], k: usize, n_facts: usize, version: u8, plan: Option<&memhouse_core::query::QueryPlan>) -> (String, String) {
+fn answer_prompt(
+    q: &Question,
+    hits: &[Hit],
+    k: usize,
+    n_facts: usize,
+    version: u8,
+    plan: Option<&memhouse_core::query::QueryPlan>,
+    how: &memhouse_core::pack::Rendering,
+) -> (String, String) {
     let mut ctx: Vec<&Hit> = hits.iter().filter(|h| !is_fact(h)).take(k).collect();
     ctx.sort_by_key(|h| h.memory.occurred_at);
     let mut facts: Vec<&Hit> = hits.iter().filter(|h| is_fact(h)).take(n_facts).collect();
@@ -203,6 +214,18 @@ fn answer_prompt(q: &Question, hits: &[Hit], k: usize, n_facts: usize, version: 
         lines.push(format!("[{when}]\n{}", h.memory.content));
     }
     let today = q.date.map(|d| d.format("%Y-%m-%d (%a)").to_string()).unwrap_or_else(|| "unknown".into());
+    if version >= 3 {
+        // What a caller of the product gets (G38): the `context` block of a recall and the
+        // recommended answer instructions, with nothing of the benchmark's own in between.
+        let mut shown: Vec<Hit> = hits.iter().filter(|h| is_fact(h)).take(n_facts).cloned().collect();
+        shown.extend(hits.iter().filter(|h| !is_fact(h)).take(k).cloned());
+        let block = memhouse_core::pack::render_context("the user", &shown, how);
+        let times: Vec<String> =
+            plan.map(|p| p.windows.iter().filter(|w| !w.meaning.is_empty()).map(|w| format!("\"{}\" = {}", w.phrase, w.meaning)).collect()).unwrap_or_default();
+        let times = if times.is_empty() { String::new() } else { format!("Time references in the question: {}\n", times.join("; ")) };
+        let user = format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nWork it out briefly, then end with a line \"Answer: <final answer>\".", q.question);
+        return (memhouse_core::pack::ANSWER_INSTRUCTIONS.to_string(), user);
+    }
     let system = "You are a helpful assistant with long-term memory. Answer the user's question using the memories retrieved from earlier conversations. Each memory is dated; when facts changed over time, the most recent one is current. Work out dates and durations carefully. If the memories do not contain the answer, say that you don't know.".to_string();
     if version >= 2 {
         // The dates recall resolved for the question's time phrases ("last Saturday", "three
@@ -369,13 +392,28 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     hits.retain(|h| !is_fact(h));
                     hits.extend(f.hits);
                 }
-                let (sys, user) = answer_prompt(q, &hits, setup.answer_k, setup.answer_facts, setup.prompt_version, r.plan.as_ref());
-                let a = setup.answer.complete_with_usage(&sys, &user).await?;
-                setup.charge(&a.usage)?;
-                let j = setup.judge.complete_with_usage("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
-                setup.charge(&j.usage)?;
-                let correct = parse_judgement(&spec.dataset, &j.text);
-                Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage })
+                let (sys, user) = answer_prompt(
+                    q,
+                    &hits,
+                    setup.answer_k,
+                    setup.answer_facts,
+                    setup.prompt_version,
+                    r.plan.as_ref(),
+                    &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
+                );
+                if let Some(out) = &setup.dry_run {
+                    use std::io::Write;
+                    let line = serde_json::json!({ "id": q.id, "qtype": q.qtype, "abstention": q.abstention, "gold": q.answer, "system": sys, "user": user });
+                    writeln!(out.lock().unwrap(), "{line}")?;
+                    None
+                } else {
+                    let a = setup.answer.complete_with_usage(&sys, &user).await?;
+                    setup.charge(&a.usage)?;
+                    let j = setup.judge.complete_with_usage("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
+                    setup.charge(&j.usage)?;
+                    let correct = parse_judgement(&spec.dataset, &j.text);
+                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage })
+                }
             }
         };
         out.push(QuestionResult {

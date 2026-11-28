@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.12.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.13.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -29,7 +29,9 @@ third security scheme, and `session` as a value of `via` in `/v1/whoami`; 1.11 a
 Governance II, `untrusted` on a forget and as a forget scope, `held` and `deletion_id` on its
 answer, `refused` on the answer of an ingest (rounds its policy left out; absent when none), and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a
 policy spec and its compiled form; 1.12 added `rerank_skipped` on a recall's answer and in its
-explanation (absent unless reranking was asked for and left out). Its contract is [`api/openapi.json`](../api/openapi.json), served at
+explanation (absent unless reranking was asked for and left out); 1.13 added `context` as a
+value of `render_format` on a recall and `instructions` on its answer (absent unless that format
+was asked for). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions
@@ -111,6 +113,8 @@ names a recorded exception, and they are written here so clients are ready for t
 | G22 (1.11) | A write whose `source` an operator listed in `[governance] untrusted_sources` answers `candidate` and waits for a reviewer when it would otherwise have been admitted; the injection screen still comes first, so such a write can also answer `quarantined`. Nothing is listed by default. | Nothing, unless your source is listed: then the write is admitted by a reviewer (`POST /v1/review`). |
 | G22 (1.11) | A write that holds a category the operator set to `reject` (`[governance] actions`) is refused with `400 invalid_request`. No category is rejected by default. | Remove the value and write again. |
 | G22 (1.11) | Working memory past its TTL is purged by the retention pass; before, it stayed readable by id with status `expired` ([recorded exception](#recorded-exception-expired-working-memory-is-purged-111)). | Recall is not affected: it never returned such a record. A client that reads a working note by id after its expiry gets `404` once the pass has run, and should treat it as gone. |
+| G38 (1.13) | An ingested round keeps each reply whole; before, a reply was cut to `[memory] assistant_chars` (1,200 characters) and the rest was stored nowhere. The `content` of a returned round can therefore be longer, and the keyword search reads all of it. The round's vector, its place in the vector search and its deduplication hash are unchanged: a conversation ingested before is not stored again. | Send a `token_budget` if your prompt has a size limit. Rounds stored before keep their cut text; ingest the conversation into a new subject to store it whole. |
+| G38 (1.13) | Facts extracted by enrichment carry `metadata.event_date` only when the extractor resolved the date of the event, and never a date later than the day it was said; before, an unresolved date fell back to the session date without a way to tell. A statement written directly gets `metadata.event_date` and `observed_at` when exactly one relative time phrase in it resolves. | Nothing. |
 | G30 | A gRPC binding of the same operations ([ADR 0008](adr/0008-grpc.md)). | Nothing. |
 
 ### Recorded exception: session working memory (1.5)
