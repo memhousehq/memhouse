@@ -1033,7 +1033,12 @@ fn row_to_hit(r: &PgRow) -> anyhow::Result<Hit> {
         rerank_score: None,
         exact: false,
         working: false,
-        embedding: r.try_get::<Option<&[u8]>, _>("emb")?.map(vector_from_wire).transpose()?,
+        // The exact lookup's rows have no vector column; a vector that is there must decode.
+        embedding: match r.try_get::<Option<&[u8]>, _>("emb") {
+            Ok(bytes) => bytes.map(vector_from_wire).transpose()?,
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        },
         features: None,
     })
 }
