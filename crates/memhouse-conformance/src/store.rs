@@ -852,6 +852,116 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         }
         .await,
     );
+    r.outcome(
+        "providers_and_the_external_id_map",
+        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved, the external-id map is upserted by its key and read by object, by page and by status, and removing a provider removes its map",
+        async {
+            use memhouse_core::intake::AuditEntry;
+            use memhouse_core::provider::*;
+            let now = chrono::Utc::now();
+            let audit = |action: &str| AuditEntry { actor: "conformance".into(), action: action.into(), subject: None, memory_id: None, detail: serde_json::json!({ "provider": "kit-crm" }) };
+            let mut p = ProviderRecord {
+                tenant: tenant.clone(),
+                name: "kit-crm".into(),
+                kind: "hubspot".into(),
+                principal_id: "agent:provider-kit-crm".into(),
+                config: ProviderConfig { secret_env: "KIT_TOKEN".into(), subject_prefix: "kit-crm:".into(), objects: vec!["contact".into()], labels: vec!["crm ☂".into()], ..Default::default() },
+                enabled: true,
+                state: SyncState { status: "never".into(), ..Default::default() },
+                next_due_at: Some(now - chrono::Duration::seconds(5)),
+                lease_until: None,
+                created_at: now,
+                created_by: "conformance".into(),
+                updated_at: now,
+            };
+            store.provider_put(&p, &audit("provider.add")).await?;
+            let read = store.provider_get(t, "kit-crm").await?;
+            let roundtrip = read.as_ref().is_some_and(|r| r.config == p.config && r.kind == p.kind && r.enabled && r.state.status == "never" && r.lease_until.is_none())
+                && store.providers(Some(t)).await?.len() == 1
+                && store.providers(Some("kit-someone-else")).await?.is_empty()
+                && store.audit_find(t, "provider.add", "provider", "kit-crm").await?;
+            // Due and free: claimed once; while leased, neither claimed again nor leased by hand.
+            let claimed = store.provider_claim_due(now, 300).await?;
+            let again = store.provider_claim_due(now, 300).await?;
+            let by_hand = store.provider_lease(t, "kit-crm", now, 300).await?;
+            let leased = claimed.as_ref().is_some_and(|c| c.name == "kit-crm" && c.lease_until.is_some()) && again.is_none() && !by_hand;
+            // Progress keeps the lease; the end of a run releases it and sets the next time.
+            p.state = SyncState { cursor: Some("{\"step\":1}".into()), status: "ok".into(), last: SyncCounts { pulled: 3, created: 3, ..Default::default() }, ..Default::default() };
+            store.provider_progress(t, "kit-crm", &p.state, p.next_due_at, false, 300).await?;
+            let mid = store.provider_get(t, "kit-crm").await?;
+            let later = now + chrono::Duration::seconds(900);
+            store.provider_progress(t, "kit-crm", &p.state, Some(later), true, 300).await?;
+            let done = store.provider_get(t, "kit-crm").await?;
+            let progressed = mid.as_ref().is_some_and(|m| m.lease_until.is_some() && m.state.cursor == p.state.cursor)
+                && done.as_ref().is_some_and(|d| d.lease_until.is_none() && d.state.last.created == 3 && d.next_due_at.is_some_and(|n| (n - later).num_milliseconds().abs() < 5))
+                && store.provider_claim_due(now, 300).await?.is_none()
+                && store.provider_lease(t, "kit-crm", now, 1).await?;
+            // The map.
+            let row = |object: &str, id: &str, facet: &str, status: ExternalStatus| ExternalId {
+                tenant: tenant.clone(),
+                provider: "kit-crm".into(),
+                object: object.into(),
+                external_id: id.into(),
+                facet: facet.into(),
+                subject: format!("kit-crm:{object}:{id}"),
+                record_id: (!status.is_tombstone()).then(Uuid::new_v4),
+                content_hash: (!status.is_tombstone()).then(|| "ab".repeat(32)),
+                status,
+                external_updated_at: Some(now),
+                synced_at: now,
+            };
+            let mut rows = vec![
+                row("contact", "10", "name", ExternalStatus::Active),
+                row("contact", "10", "stage", ExternalStatus::Pending),
+                row("contact", "9", "name", ExternalStatus::Active),
+                row("contact", "B", "", ExternalStatus::Deleted),
+                row("ticket", "7", "status", ExternalStatus::Held),
+            ];
+            store.external_ids_put(&rows).await?;
+            // The same key again replaces the row.
+            rows[1].status = ExternalStatus::Active;
+            store.external_ids_put(&rows[1..2]).await?;
+            let of = store.external_ids_of(t, "kit-crm", "contact", "10").await?;
+            let all = store.external_ids_page(t, "kit-crm", None, 10).await?;
+            let first = store.external_ids_page(t, "kit-crm", None, 2).await?;
+            let rest = match first.last() {
+                Some(l) => store.external_ids_page(t, "kit-crm", Some((&l.object, &l.external_id, &l.facet)), 10).await?,
+                None => vec![],
+            };
+            let keys = |v: &[ExternalId]| v.iter().map(|e| format!("{}/{}/{}", e.object, e.external_id, e.facet)).collect::<Vec<_>>();
+            let counts: std::collections::HashMap<ExternalStatus, u64> = store.external_id_counts(t, "kit-crm").await?.into_iter().collect();
+            let live = store.external_objects(t, "kit-crm", "contact", None, 10).await?;
+            let live_after = store.external_objects(t, "kit-crm", "contact", Some("10"), 10).await?;
+            let mapped = of.len() == 2
+                && of.iter().all(|e| e.status == ExternalStatus::Active && e.record_id.is_some())
+                && keys(&all) == ["contact/10/name", "contact/10/stage", "contact/9/name", "contact/B/", "ticket/7/status"]
+                && keys(&first) == ["contact/10/name", "contact/10/stage"]
+                && keys(&rest) == ["contact/9/name", "contact/B/", "ticket/7/status"]
+                && all[3].record_id.is_none()
+                && all[3].content_hash.is_none()
+                && counts.get(&ExternalStatus::Active) == Some(&3)
+                && counts.get(&ExternalStatus::Deleted) == Some(&1)
+                && counts.get(&ExternalStatus::Held) == Some(&1)
+                && live == ["10", "9"]
+                && live_after == ["9"]
+                && store.external_ids_page("kit-someone-else", "kit-crm", None, 10).await?.is_empty();
+            let removed = store.provider_delete(t, "kit-crm", &audit("provider.remove")).await?
+                && !store.provider_delete(t, "kit-crm", &audit("provider.remove")).await?
+                && store.provider_get(t, "kit-crm").await?.is_none()
+                && store.external_ids_page(t, "kit-crm", None, 10).await?.is_empty();
+            Ok(unless(roundtrip && leased && progressed && mapped && removed, || {
+                format!(
+                    "row read back with its audit event: {roundtrip}; leased to one claimant: {leased} (claimed {:?}, again {:?}, by hand {by_hand}); state saved and lease released: {progressed}; map: {mapped} (all {:?}, first {:?}, rest {:?}, live {live:?} then {live_after:?}, counts {counts:?}); removed with its map: {removed}",
+                    claimed.map(|c| c.name),
+                    again.map(|c| c.name),
+                    keys(&all),
+                    keys(&first),
+                    keys(&rest)
+                )
+            }))
+        }
+        .await,
+    );
     // Leave the store as it was found, apart from its audit log.
     let _ = e.forget_by(ForgetRequest { tenant: Some(tenant.clone()), all: true, confirm: Some(tenant.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
     r

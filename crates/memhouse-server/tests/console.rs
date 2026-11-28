@@ -328,6 +328,8 @@ async fn every_browser_action_works_is_audited_and_is_refused_without_the_permis
         ("GET", "/v1/policies".to_string(), None),
         ("GET", "/v1/eval/runs".to_string(), None),
         ("GET", "/v1/advisor".to_string(), None),
+        ("GET", "/v1/providers".to_string(), None),
+        ("GET", "/v1/providers/hubspot/ids".to_string(), None),
         ("GET", "/v1/audit".to_string(), None),
     ];
     for (method, path, body) in &refused {

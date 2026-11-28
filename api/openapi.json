@@ -769,6 +769,125 @@
           }
         ]
       },
+      "ExternalId": {
+        "description": "One row of the external-id map (`mh_external_id`): one fact of one outside object, and the\nrecord that holds it. Identifiers and a hash only, never content.",
+        "properties": {
+          "content_hash": {
+            "description": "Hash of the fact as it was last written: an unchanged fact is not written again.\nCleared on a tombstone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external_id": {
+            "description": "The object's id in the outside system.",
+            "type": "string"
+          },
+          "external_updated_at": {
+            "description": "When the object last changed outside, as the provider reported it.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "facet": {
+            "description": "Which fact of the object (`lifecyclestage`, `status`, `comment:812`); empty for the\nrow that stands for the object itself once it is deleted.",
+            "type": "string"
+          },
+          "object": {
+            "description": "The object type (`contact`, `ticket`).",
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "record_id": {
+            "description": "The current record; absent on a tombstone.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExternalStatus"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "synced_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant",
+          "provider",
+          "object",
+          "external_id",
+          "facet",
+          "subject",
+          "status",
+          "synced_at"
+        ],
+        "type": "object"
+      },
+      "ExternalIdPage": {
+        "description": "A page of the id map for the console and the API.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ExternalId"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass back as `cursor` for the next page; absent on the last.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ExternalStatus": {
+        "description": "The state of one row of the external-id map.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "Its record is the committed, current fact.",
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Its record was written but the gate did not commit it (quarantined, a candidate).",
+            "type": "string"
+          },
+          {
+            "const": "deleted",
+            "description": "The object or the fact was deleted outside, and its record here with it. The row stays\nso that a replayed page or a restored cursor cannot bring it back.",
+            "type": "string"
+          },
+          {
+            "const": "held",
+            "description": "Deleted outside, but a legal hold keeps the record here until it is released.",
+            "type": "string"
+          },
+          {
+            "const": "erased",
+            "description": "The record was deleted here (a forget, retention) while the object still exists\noutside: a sync does not write it again.",
+            "type": "string"
+          }
+        ]
+      },
       "FileEvent": {
         "description": "Which hook reported a file (TPL-05).",
         "enum": [
@@ -3573,6 +3692,146 @@
         },
         "type": "object"
       },
+      "ProviderConfig": {
+        "description": "What `memhouse provider add` stores for a provider. Nothing here is secret.",
+        "properties": {
+          "account": {
+            "description": "The account the credential belongs to, where the API asks for one beside it (the\ne-mail address of a Zendesk API token). Not a secret.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_url": {
+            "description": "The API's base URL (`https://api.hubapi.com`, `https://acme.zendesk.com`); the\nprovider's public default when absent.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "interval_secs": {
+            "description": "Seconds between scheduled syncs; `[providers] interval_secs` when absent.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "labels": {
+            "description": "Sensitivity labels put on every record the provider writes.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "objects": {
+            "description": "The object types to pull; empty is every type the provider knows.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "propagate_deletions": {
+            "default": true,
+            "description": "Whether an object deleted in the outside system is erased here (TPL-07). On by default.",
+            "type": "boolean"
+          },
+          "secret_env": {
+            "description": "The NAME of the environment variable that holds the credential.",
+            "type": "string"
+          },
+          "subject_prefix": {
+            "description": "Subjects are `<subject_prefix><object>:<id>` (`hubspot:contact:123`); the provider's\nprincipal may use no other.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "secret_env",
+          "subject_prefix"
+        ],
+        "type": "object"
+      },
+      "ProviderInfo": {
+        "description": "A provider as `GET /v1/providers` shows it: the row, and how many id-map rows it has in\neach state.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/ProviderConfig"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "enabled": {
+            "description": "A disabled provider is not scheduled and refuses a manual sync.",
+            "type": "boolean"
+          },
+          "ids": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Rows of the id map by status (`active`, `pending`, `deleted`, `held`, `erased`).",
+            "type": "object"
+          },
+          "kind": {
+            "description": "`hubspot`, `zendesk`, `salesforce`, `shopify`, or another registered kind.",
+            "type": "string"
+          },
+          "lease_until": {
+            "description": "While set and in the future, a sync of it is under way somewhere.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Unique within the tenant.",
+            "type": "string"
+          },
+          "next_due_at": {
+            "description": "When the scheduler runs it next.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "description": "The principal its writes are made as.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SyncState"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant",
+          "name",
+          "kind",
+          "principal_id",
+          "config",
+          "enabled",
+          "state",
+          "created_at",
+          "created_by",
+          "updated_at",
+          "ids"
+        ],
+        "type": "object"
+      },
       "QueryPlan": {
         "properties": {
           "exact": {
@@ -5190,6 +5449,196 @@
         ],
         "type": "object"
       },
+      "SyncCounts": {
+        "description": "Counters of one sync run (and, summed, of all runs).",
+        "properties": {
+          "created": {
+            "description": "Facts written for the first time.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "deleted": {
+            "description": "Records deleted because their fact or object is gone outside.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "denied": {
+            "description": "Writes or deletions the authorizer refused.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "erased": {
+            "description": "Subjects erased because their object was deleted outside.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "held": {
+            "description": "Records a legal hold kept back from such a deletion.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_committed": {
+            "description": "Facts the write gate did not commit (quarantined, held as candidates or rejected).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pages": {
+            "description": "Pages pulled.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pulled": {
+            "description": "Changes the provider handed over.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "default": 0,
+            "description": "Changes left out because they cannot be mapped (an object type the provider did not\ndeclare, an id that cannot be part of a subject).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded": {
+            "description": "Facts whose new value superseded the stored one.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suppressed": {
+            "description": "Facts not written because their object was deleted or erased here before.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unchanged": {
+            "description": "Facts already stored with this value: nothing written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pages",
+          "pulled",
+          "created",
+          "superseded",
+          "unchanged",
+          "deleted",
+          "erased",
+          "held",
+          "suppressed",
+          "not_committed",
+          "denied"
+        ],
+        "type": "object"
+      },
+      "SyncState": {
+        "description": "Where a provider stands: its cursor and the outcome of its last sync.",
+        "properties": {
+          "cursor": {
+            "description": "The provider's own cursor; opaque here. Absent before the first page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "Why the last sync did not end `ok`. Never holds a credential.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failures": {
+            "default": 0,
+            "description": "Syncs that failed in a row; the wait before the next one grows with it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last": {
+            "$ref": "#/components/schemas/SyncCounts",
+            "default": {
+              "created": 0,
+              "deleted": 0,
+              "denied": 0,
+              "erased": 0,
+              "held": 0,
+              "not_committed": 0,
+              "pages": 0,
+              "pulled": 0,
+              "skipped": 0,
+              "superseded": 0,
+              "suppressed": 0,
+              "unchanged": 0
+            },
+            "description": "The last run."
+          },
+          "last_ok_at": {
+            "description": "The last sync that ended `ok`.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reconciled_at": {
+            "description": "When the ids outside were last compared with the id map (providers that learn of\ndeletions that way).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "default": "",
+            "description": "`never`, `ok`, `partial` (more pages are waiting), `rate_limited`, `error`,\n`unauthorized`, `disabled` (its principal is disabled or gone) or `blocked` (a\ncomparison of ids would have deleted more than `[providers] max_delete_fraction`).",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/SyncCounts",
+            "default": {
+              "created": 0,
+              "deleted": 0,
+              "denied": 0,
+              "erased": 0,
+              "held": 0,
+              "not_committed": 0,
+              "pages": 0,
+              "pulled": 0,
+              "skipped": 0,
+              "superseded": 0,
+              "suppressed": 0,
+              "unchanged": 0
+            },
+            "description": "Every run."
+          }
+        },
+        "type": "object"
+      },
       "TimeWindow": {
         "properties": {
           "end": {
@@ -5464,7 +5913,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.13.0"
+    "version": "1.14.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -9287,6 +9736,212 @@
           "memory"
         ],
         "x-stability": "stable"
+      }
+    },
+    "/v1/providers": {
+      "get": {
+        "description": "Preview. The tenant's context providers (connectors to outside systems, added with `memhouse provider add`): each with its configuration, its cursor, the state and counters of its last sync, when it is due next, and the number of rows of its external-id map by status. A configuration names the environment variable that holds the provider's credential, never the credential. Needs `ops:read`.",
+        "operationId": "providers",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ProviderInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List context providers",
+        "tags": [
+          "operations"
+        ],
+        "x-stability": "preview"
+      }
+    },
+    "/v1/providers/{name}/ids": {
+      "get": {
+        "description": "Preview. One page of the map between the objects of the outside system and the records that hold their facts: object type, external id, facet, subject, record id, status (`active`, `pending`, `deleted`, `held`, `erased`) and times. Identifiers only, never content. Needs `ops:read`.",
+        "operationId": "providerIds",
+        "parameters": [
+          {
+            "description": "A provider's name.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 500 (default 100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalIdPage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "A provider's external-id map",
+        "tags": [
+          "operations"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/recall": {

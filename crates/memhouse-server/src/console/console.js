@@ -14,7 +14,7 @@
 // an earlier one is dropped, so nothing of one principal's session reaches the next one's page.
 // `listing` counts requests for the memory list, so a late answer for another subject or
 // filter does not replace the list on screen.
-const state = { csrf: '', session: null, subject: null, cursor: null, queueCursor: null, epoch: 0, listing: 0, loggingIn: false };
+const state = { csrf: '', session: null, subject: null, cursor: null, queueCursor: null, provider: null, providerCursor: null, epoch: 0, listing: 0, loggingIn: false };
 
 // Thrown for an answer that arrived after its session ended; nothing is shown for it.
 class Stale extends Error {}
@@ -137,7 +137,7 @@ function table(head, rows) {
 // tables, an issued key, form values, the selected subject, cursors. Cleared at every login
 // and logout, so the next principal starts with an empty page and sees only what the server
 // answers to it.
-const VIEWS = ['subjects', 'memories', 'explanation', 'queue', 'principals', 'keys', 'policy-specs', 'policy-history', 'eval-trend', 'eval-suites', 'eval-runs', 'advisor', 'stats', 'session', 'audit'];
+const VIEWS = ['subjects', 'memories', 'explanation', 'queue', 'principals', 'keys', 'policy-specs', 'policy-history', 'eval-trend', 'eval-suites', 'eval-runs', 'providers', 'provider-ids', 'advisor', 'stats', 'session', 'audit'];
 const TEXTS = ['memories-summary', 'queue-summary', 'policy-running', 'policy-warning', 'policy-output', 'new-key-value', 'notice'];
 
 function clearSessionData() {
@@ -148,6 +148,10 @@ function clearSessionData() {
   state.subject = null;
   state.cursor = null;
   state.queueCursor = null;
+  state.provider = null;
+  state.providerCursor = null;
+  $('provider-ids-title').hidden = true;
+  $('provider-ids-more').hidden = true;
   for (const id of VIEWS) fill(id);
   for (const id of TEXTS) $(id).textContent = '';
   $('new-key').hidden = true;
@@ -236,6 +240,7 @@ const loaders = {
   principals: loadPrincipals,
   policies: loadPolicies,
   evaluation: loadEvaluation,
+  providers: loadProviders,
   status: loadStatus,
   audit: loadAudit,
 };
@@ -645,6 +650,57 @@ async function loadEvaluation() {
   );
 }
 
+// ---- context providers (G23): cursor, last sync and the id map ----
+
+const SYNC_COUNTS = [['created', 'created'], ['superseded', 'superseded'], ['unchanged', 'unchanged'], ['deleted', 'deleted'], ['erased', 'subjects erased'], ['held', 'held'], ['suppressed', 'suppressed'], ['not_committed', 'not committed'], ['denied', 'denied'], ['skipped', 'skipped']];
+const countsText = (c) => `${c.pulled} changes in ${c.pages} pages` + SYNC_COUNTS.filter(([k]) => c[k] > 0).map(([k, label]) => `, ${c[k]} ${label}`).join('');
+const syncClass = (status) => (status === 'ok' || status === 'partial' ? 'ok' : status === 'never' || !status ? 'muted' : 'bad');
+
+async function loadProviders() {
+  const providers = await api('GET', '/v1/providers');
+  fill(
+    'providers',
+    providers.length
+      ? table(
+          ['Provider', 'Kind', 'Writes as', 'Subjects', 'Credential', 'Last sync', 'Last ok', 'Next due', 'Last run', 'Cursor', 'Id map', ''],
+          providers.map((p) => [
+            h('strong', {}, p.name),
+            p.kind,
+            h('span', { class: 'mono' }, p.principal_id),
+            h('span', { class: 'mono' }, `${p.config.subject_prefix}*`),
+            h('span', { class: 'mono' }, `$${p.config.secret_env}`),
+            h('span', {}, h('strong', { class: syncClass(p.state.status) }, (p.state.status || 'never').replace('_', ' ')), p.state.finished_at ? ` ${stamp(p.state.finished_at)}` : '', p.enabled ? '' : ' (schedule off)', p.state.error ? h('div', { class: 'bad' }, p.state.error) : null),
+            stamp(p.state.last_ok_at),
+            p.enabled ? stamp(p.next_due_at) : '',
+            countsText(p.state.last),
+            h('span', { class: 'mono' }, p.state.cursor || ''),
+            Object.entries(p.ids).map(([k, n]) => `${n} ${k}`).join(', ') || 'empty',
+            h('button', { type: 'button', class: 'small', onclick: () => act('', () => loadProviderIds(p.name, true)) }, 'Id map'),
+          ]),
+        )
+      : h('p', { class: 'muted' }, 'No providers. Add one on the command line: memhouse provider add <kind> --token-env <VARIABLE>'),
+  );
+}
+
+async function loadProviderIds(name, fresh) {
+  if (fresh) {
+    state.provider = name;
+    state.providerCursor = null;
+    fill('provider-ids');
+  }
+  const q = state.providerCursor ? `&cursor=${encodeURIComponent(state.providerCursor)}` : '';
+  const page = await api('GET', `/v1/providers/${encodeURIComponent(state.provider)}/ids?limit=100${q}`);
+  const rows = page.items.map((e) => [e.object, h('span', { class: 'mono' }, e.external_id), e.facet || '(the object)', e.subject, chip(e.status, e.status === 'active' ? 'ok' : ''), e.record_id ? h('span', { class: 'mono' }, e.record_id) : '', stamp(e.external_updated_at), stamp(e.synced_at)]);
+  const el = $('provider-ids');
+  const title = $('provider-ids-title');
+  title.textContent = `Id map of ${state.provider}`;
+  title.hidden = false;
+  if (fresh || !el.querySelector('tbody')) fill(el, table(['Object', 'External id', 'Fact', 'Subject', 'Status', 'Record', 'Changed outside', 'Synced'], rows));
+  else el.querySelector('tbody').append(...rows.map((r) => h('tr', {}, r.map((c) => h('td', {}, c)))));
+  state.providerCursor = page.next_cursor || null;
+  $('provider-ids-more').hidden = !state.providerCursor;
+}
+
 // ---- status and the profile advisor (PROF-11) ----
 
 async function loadStatus() {
@@ -708,6 +764,7 @@ function wire() {
     act('', () => loadQueue(true));
   });
   $('queue-more').addEventListener('click', () => act('', () => loadQueue(false)));
+  $('provider-ids-more').addEventListener('click', () => act('', () => loadProviderIds(state.provider, false)));
   $('principal-form').addEventListener('submit', savePrincipal);
   $('key-form').addEventListener('submit', createKey);
   $('new-key-dismiss').addEventListener('click', () => {

@@ -244,7 +244,7 @@ impl Syncer {
 
     /// A tenant's providers, each with the size of its id map by status.
     pub async fn list(&self, tenant: Option<String>) -> anyhow::Result<Vec<ProviderInfo>> {
-        provider_infos(&self.engine, &self.tenant(&tenant)).await
+        self.engine.provider_infos(&self.tenant(&tenant)).await
     }
 
     /// The connector of a stored provider, with its credential read from the environment.
@@ -800,16 +800,6 @@ impl Syncer {
         }
         Ok(None)
     }
-}
-
-/// A tenant's providers with the size of their id maps, for the CLI, the API and the console.
-pub async fn provider_infos(engine: &Engine, tenant: &str) -> anyhow::Result<Vec<ProviderInfo>> {
-    let mut out = vec![];
-    for provider in engine.store.providers(Some(tenant)).await? {
-        let ids = engine.store.external_id_counts(tenant, &provider.name).await?.into_iter().map(|(s, n)| (s.as_str().to_string(), n)).collect();
-        out.push(ProviderInfo { provider, ids });
-    }
-    Ok(out)
 }
 
 /// Scheduled syncs as a job of the [`memhouse_core::intake::JobRunner`]: each unit of work

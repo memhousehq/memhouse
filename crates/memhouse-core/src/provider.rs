@@ -545,6 +545,40 @@ pub trait HttpClient: Send + Sync {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, String>;
 }
 
+// ---- reading providers (the console, the API, the command line) ---------------------------
+
+fn page_cursor(e: &ExternalId) -> String {
+    hex::encode(serde_json::to_vec(&(&e.object, &e.external_id, &e.facet)).expect("a key serializes"))
+}
+
+impl crate::Engine {
+    /// A tenant's providers, each with the size of its id map by status.
+    pub async fn provider_infos(&self, tenant: &str) -> anyhow::Result<Vec<ProviderInfo>> {
+        let mut out = vec![];
+        for provider in self.store.providers(Some(tenant)).await? {
+            let ids = self.store.external_id_counts(tenant, &provider.name).await?.into_iter().map(|(s, n)| (s.as_str().to_string(), n)).collect();
+            out.push(ProviderInfo { provider, ids });
+        }
+        Ok(out)
+    }
+
+    /// One page of a provider's id map, in key order.
+    pub async fn provider_ids(&self, tenant: &str, name: &str, cursor: Option<&str>, limit: usize) -> anyhow::Result<ExternalIdPage> {
+        if self.store.provider_get(tenant, name).await?.is_none() {
+            return Err(error::not_found(format!("provider {name} not found")));
+        }
+        let after: Option<(String, String, String)> = match cursor {
+            None => None,
+            Some(c) => Some(hex::decode(c).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| error::invalid("cursor is not one this list returned"))?),
+        };
+        let limit = limit.clamp(1, 500);
+        let mut items = self.store.external_ids_page(tenant, name, after.as_ref().map(|(o, e, f)| (o.as_str(), e.as_str(), f.as_str())), limit + 1).await?;
+        let more = items.len() > limit;
+        items.truncate(limit);
+        Ok(ExternalIdPage { next_cursor: items.last().filter(|_| more).map(page_cursor), items })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
