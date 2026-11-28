@@ -5,7 +5,7 @@
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
 | Date | 13 November 2026 |
-| Progress | 21 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -39,10 +39,10 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 100 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 106 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
-- Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18);
+- Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
 - the coding template (G19, API 1.9, schema v10): memories linked to files by content hash,
   left out of recall when a file changes until they are revalidated or revised; file-touched
   recall through `memhouse hook` adapters for Claude Code and Gemini CLI and a git
@@ -70,6 +70,15 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   audit head; SIEM export as CEF over syslog and OTLP logs; a compliance evidence bundle
   mapped to SOC 2 and ISO 27001; and, on Postgres and off by default, row-level security as a
   second line and monthly partitions for episodic memory;
+- context providers and importers (G23, API 1.14, schema v13): a `ContextProvider` seam with
+  cursor-based pull, an external-id map on both stores, and a sync engine that writes what a
+  connector pulled through the normal pipeline as the provider's own principal, on the job
+  runner's schedule: a changed value supersedes the stored fact, an object deleted outside has
+  its subject erased through the deletion workflow; connectors for HubSpot and Zendesk and
+  thinner ones for Salesforce and Shopify, tested against mock accounts only;
+  `memhouse provider`, credentials by environment-variable name, the console's Providers
+  page; importers for Mem0 and Zep exports and chat logs with a mapping report
+  (`memhouse import --format`); a provider conformance kit;
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -171,7 +180,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 100 / 100 (28 November 2026, G38) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 106 / 106 (28 November 2026, G23) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -393,7 +402,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 
 - [x] [G22 — Governance II](#g22--governance-ii) (27 November 2026)
 - [x] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (28 November 2026; added that day, ahead of G23)
-- [ ] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers)
+- [x] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers) (28 November 2026)
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
@@ -3200,7 +3209,9 @@ hosted checks; what changed:
 
 #### G23 — Context-provider plugin system, connectors and importers
 
-- [ ] **Done**
+- [x] **Done** (28 November 2026; built and verified against mock accounts, to be reviewed. No
+  provider was run against a real account, and the reference exports are constructed: see the
+  result)
 
 > `/goal Build the context-provider plugin system: a ContextProvider trait with cursor-based pull, an external-id map in Postgres, scheduling on the JobRunner, supersede-on-change and deletion propagation, writing through the normal pipeline as a principal; ship HubSpot and Zendesk providers first, then Salesforce and Shopify; add importers for Mem0 and Zep exports and chat logs that report unmapped items; add the remaining framework adapters. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3209,12 +3220,156 @@ hosted checks; what changed:
 - **Scope:** the plugin system (a project goal not in the v1 plan), **TPL-07**, **TR-TPL-06**,
   **PROF-10**, **TR-MIG-05**, **INT-05** (four or more adapters in total).
 - **Deliverables:**
-  - [ ] `memhouse-providers` crate; `memhouse provider add hubspot …`; per-provider config and secrets by env var name
-  - [ ] id map with cursor and last-sync status in the console
-  - [ ] importers and their mapping reports
-  - [ ] provider conformance kit (added to G15's crate)
+  - [x] `memhouse-providers` crate; `memhouse provider add hubspot …`; per-provider config and secrets by env var name
+  - [x] id map with cursor and last-sync status in the console
+  - [x] importers and their mapping reports
+  - [x] provider conformance kit (added to G15's crate)
+  - [x] the remaining framework adapters: Pydantic AI and LlamaIndex, four in all (INT-05; in the goal line, not listed here before)
+  - [x] the HubSpot and Zendesk providers, and thinner Salesforce and Shopify ones (in the goal line, not listed here before)
+  - [x] added: six governance checks, the provider rows and the id map in the store kit and the migration, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
 - **Done when:** a mocked HubSpot account change supersedes the old fact; a deleted contact erases the subject; 99% of reference Mem0/Zep records map.
 - **Guard:** T1. **Depends on:** G22, G38.
+- **Result (2026-11-28):** built in one session; schema version 13, API 1.14.0.
+  - **The seam and the sync engine (TPL-07, TR-TPL-06).** `memhouse_core::provider` has the
+    `ContextProvider` trait (`descriptor`, `pull(cursor, limit)`, `snapshot` for systems that do
+    not report deletions), the HTTP seam (`HttpClient`), and a `Secret` that does not print. A
+    provider only reads. The new crate `memhouse-providers` has the sync engine (`sync::Syncer`):
+    every write and deletion is a call on `Caller` as the provider's principal
+    `agent:provider-<name>`, created by `memhouse provider add` as an agent that commits its
+    writes and may use only the subjects under the provider's prefix. A new fact is
+    `remember`ed, a changed one `revise`d (the new record supersedes the old), a fact that is
+    gone is forgotten by id. A property is written as a structured record
+    (`<kind>_<object>` with the object's id and the fact's name), so the gate tells two
+    objects' facts apart by attributes, not by wording. [providers.md](providers.md).
+  - **The external-id map and schema 13.** Two tables on both stores, expand-only:
+    `mh_provider` (settings, cursor, the state and counters of the last sync, when it is due,
+    a lease) and `mh_external_id` (object, external id, facet, subject, record, a hash, a
+    status: `active`, `pending`, `deleted`, `held`, `erased`). They move with
+    `memhouse migrate`, go with a tenant's erasure, and are covered by a new check of the store
+    kit (21 checks on both stores) and by the migration seed. [schema.md](schema.md#provider-and-external-id-map).
+  - **Scheduling.** `sync::SyncJob` is a `Job` of the `JobRunner`: `memhouse serve` and the
+    embedded library start `[providers] workers` workers (1) that take the provider that is due
+    first under a lease, run it for at most `max_pages_per_run` pages and save the cursor after
+    every page. A 429 waits for its `Retry-After`, other failures back off (a quarter of the
+    interval, doubling, up to `max_backoff_secs`); a refused credential, a disabled principal
+    and a blocked comparison wait the longest. Nine keys in
+    [`[providers]`](configuration.md#providers).
+  - **Deletion propagation.** An object deleted outside that has a subject of its own (a
+    contact, a company, a user, an account, a customer) has that subject erased with the same
+    `forget` an administrator calls: a deletion request with canaries, a certificate and
+    ledger rows, by the provider's principal. An object that lives in another's subject (a
+    ticket, a case) has its own records deleted. What a legal hold keeps stays, the sync
+    reports `held`, and the release carries the deletion out. A tombstone stays in the map, so
+    a replay, a full resync or a later change to something in the erased subject writes
+    nothing back; a record deleted here is not written again either. For this the sync
+    engine's in-process identity carries `memory:erase`, which no agent key can, confined to
+    the provider's subjects by the authorizer.
+  - **Providers.** HubSpot (CRM v3: contacts, companies and tickets by the search API and the
+    recycle-bin listing; a ticket lives with its first associated contact) and Zendesk
+    (cursor-based incremental exports of end users and tickets, each ticket's public comments
+    as episodic memory at their times): pull, change and deletion. Thinner: Salesforce
+    (`queryAll` over accounts, contacts and cases; the access token is used as given, with no
+    OAuth flow or refresh; no case comments) and Shopify (customers only, from the REST Admin
+    API; deletions by comparing the listed ids with the map, and a comparison that would
+    delete more than `max_delete_fraction` of the mapped customers deletes nothing and ends
+    the sync `blocked`). All four pass the provider kit.
+  - **Credentials.** `--token-env NAME`: the settings hold the variable's name; a value that
+    is not a variable name is refused without being repeated; the value is read when a sync
+    starts, sent only to the provider's base URL (no redirect, a next-page URL only on the same
+    host), and cut from every error text, also in its Base64 form. A missing variable is the
+    error `the environment variable NAME is not set`.
+  - **Commands, routes, console.** `memhouse provider add | list | status | sync | enable |
+    disable | remove | kinds`. `GET /v1/providers` and `GET /v1/providers/{name}/ids` (preview,
+    `ops:read`) and the console's Providers page show each provider's cursor, last-sync status
+    and error, counts, next run and the id map. Adding, removing and syncing are command-line
+    operations only.
+  - **Importers (PROF-10, TR-MIG-05).** `memhouse import --format mem0 | zep | chatlog
+    [--subject] [--dry-run] [--json] [--report file]`: Mem0's "get all" output (formats v1.0 and
+    v1.1, with graph relations), Zep's API objects saved as one file (sessions with messages,
+    facts, edges, nodes), and chat logs as JSON Lines, a list of conversations, a ChatGPT data
+    export or plain `speaker: text` lines. Items are written through `Caller` as the operator
+    of the configured tenant, with the source label `import:<format>`; the report lists every
+    unmapped record with its kind, position, id and reason. [importers.md](importers.md).
+  - **Provider conformance kit.** `memhouse_conformance::run_provider_kit(&fixture)`, 11 checks
+    over a `ProviderFixture` (an account the kit creates, changes and deletes objects in):
+    paging, replay of a page, changes and deletions after a cursor, 429 and server errors as
+    the errors a sync acts on, a foreign cursor refused, a credential never shown.
+    [conformance.md](conformance.md#the-provider-kit).
+  - **Framework adapters (INT-05: four of four).** `memhouse.adapters.pydantic_ai` (a
+    capability: the four memory tools as a toolset, recall before each model request, turns
+    and tool results through `MemoryHooks`) and `memhouse.adapters.llamaindex` (the tools as
+    `FunctionTool`s, a memory block and a `Memory`), as extras of the Python SDK beside the
+    OpenAI Agents SDK and LangGraph ones. Tested with `pydantic-ai-slim` 2.77.0 and
+    `llama-index-core` 0.14.26 on Python 3.12; both need Python 3.11 or newer. Each has a
+    conformance driver. [sdk.md](sdk.md#framework-adapters).
+  - **Done when.**
+    - *A mocked HubSpot account change supersedes the old fact:*
+      `a_hubspot_change_supersedes_the_old_fact` (`crates/memhouse-providers/tests/sync.rs`):
+      a contact's lifecycle stage goes from lead to customer in the mock account; after the
+      sync the new record is committed with `supersedes` naming the old one, the old one is
+      `superseded`, recall returns the new one only, and a full resync writes nothing. The
+      governance check `provider_supersede` repeats it on both profiles.
+    - *A deleted contact erases the subject:* `a_deleted_hubspot_contact_erases_the_subject`:
+      5 records of the subject (the contact's facts, its ticket, and a note an agent wrote)
+      are gone, one completed deletion request by `agent:provider-hubspot` with a verified
+      certificate, a ledger row, bare tombstones in the map, and nothing written back when the
+      ticket changes later. `provider_deletion_erasure` and `provider_deletion_hold` repeat it
+      on both profiles.
+    - *99% of reference Mem0/Zep records map:* 409 of 412 (99.27%) and 616 of 620 (99.35%);
+      chat logs 200 of 201 (99.50%) and 24 of 24. Every unmapped record is reported with a
+      reason (`the_reference_mem0_export_maps_99_percent`,
+      `the_reference_zep_export_maps_99_percent`, `the_reference_chat_logs_map`,
+      `import_tenant_bound`). **The reference exports were constructed for this**, from the
+      public documentation of Mem0's API output formats v1.0 and v1.1 and of Zep's API
+      objects; none is a real export. They hold a few records an importer cannot map (an
+      empty memory, a tool message, a system message, a fact without a user). An export with a
+      system prompt in every conversation or many tool messages maps a lower share, each record
+      reported.
+  - **Governance: 106 checks** (Lite 101 applicable), six new, on both profiles:
+    `provider_principal_gate`, `provider_supersede`, `provider_deletion_erasure`,
+    `provider_deletion_hold`, `provider_secret_hygiene`, `import_tenant_bound`. Postgres 106
+    of 106; SQLite 101 of 101 applicable, 5 not applicable. `api_contract` exercises the two
+    new routes.
+  - **Guard.** T1 inside `MEMHOUSE_CI_SKIP_LATENCY=1 cargo xtask ci`: every step passed (fmt, SPDX, links,
+    versions, secret scan, generated clients, dependency policy with no new exception, clippy,
+    unit tests, release build, the end-to-end script with the governance suite on SQLite, the
+    guard). The guard passed with every quality metric equal to its baseline: LongMemEval_S
+    stride 10 91.3 / 95.4 / 87.0, LoCoMo 78.8 / 78.7 / 59.2, the two synthetic suites
+    unchanged, governance 106 of 106. Timings were reported and not gated. `min_checks` in
+    `bench/baselines.json` is 106; no other baseline changed. No paid run, no model call, and
+    no call to any outside service: the only network use was the download of the two
+    framework packages from PyPI for the adapters' tests. `scripts/sdk-conformance.sh` passed:
+    the profile scenario gives the same outcome at each of its 13 steps through REST, both
+    SDKs and the four adapters. No new Rust dependency (`memhouse-providers` uses `reqwest`
+    and `axum`, which the workspace had).
+  - **Differs from the plan.** The id map is on both stores, not Postgres alone. Tickets are
+    written as individual episodic records with `remember` (one per message), not as ingested
+    sessions: each has its own row in the map, so a deleted ticket takes exactly its own
+    records; enrichment, which works on ingested sessions, does not run on them. The read
+    routes and the mock-account example (`cargo run -p memhouse-providers --example
+    mock_account`) were not in the plan.
+  - **Known limits.**
+    - **No provider was run against a real account.** All tests use
+      `memhouse_providers::testing::MockAccount`, a local server written from the vendors'
+      public API documentation as it was understood here. Request shapes, field names, paging
+      and limits of the real APIs (and of API versions that have moved on) are unverified.
+    - Polling only: no webhooks. Fixed properties: no custom objects or fields, and no
+      configurable mapping. E-mail addresses and phone numbers are not made facts, and the
+      same person in two systems is two subjects.
+    - Salesforce: no OAuth flow, no token refresh. Shopify: the REST Admin API (which Shopify
+      calls legacy), customers only, deletions noticed within `reconcile_interval_secs`.
+      HubSpot: no deals or timeline. Zendesk: one request more per changed ticket, threads
+      over 1,000 comments imported up to there, no internal notes.
+    - An object restored outside is not written again while its tombstone is in the map.
+      Removing a provider removes its tombstones.
+    - What was said is plain episodic text: the gate does not store a near-duplicate twice
+      within a subject, so the same sentence on two tickets of one requester is stored once.
+    - Providers cannot be added, removed or synced through the API or the console.
+    - A provider's credential is as safe as the environment of `memhouse serve`.
+    - Zep has no export file of its own: the layout the importer reads is this project's.
+      Mem0's export jobs with a custom schema are not read. Imports are read whole, without
+      resumption.
+    - The adapters were run on Python 3.12 only, and with stand-in models only.
 
 #### G24 — Templates as packages; policies II
 

@@ -24,7 +24,7 @@ has to be set up once before the first. Users who want to check a release:
 ## Versioning
 
 - **One product version**, [Semantic Versioning](https://semver.org/), carried in lockstep by
-  everything a release publishes: the eight crates, the Python and TypeScript SDKs, the
+  everything a release publishes: the nine crates, the Python and TypeScript SDKs, the
   embedded bindings, the container image and the Helm chart (its `version` and `appVersion`).
   The source of truth is `[workspace.package] version` in the root `Cargo.toml`.
 - **`cargo xtask version`** checks every place that states it (the workspace's internal
@@ -169,10 +169,10 @@ credential, so none of it involves giving it one. Do it in this order.
       `ghcr.io/memhousehq/memhouse` and `ghcr.io/memhousehq/charts/memhouse`. Afterwards set
       each to public and connect it to this repository (organisation settings, Packages), and
       check that the organisation lets this repository's workflows create packages.
-- [ ] **crates.io.** Trusted publishing cannot make a crate's first release, so the eight
+- [ ] **crates.io.** Trusted publishing cannot make a crate's first release, so the nine
       names (`memhouse-core`, `memhouse-store-postgres`, `memhouse-store-sqlite`,
-      `memhouse-models`, `memhouse-conformance`, `memhouse-server`, `memhouse-bench`,
-      `memhouse-cli`) must first exist: check that they are free, publish each once by hand
+      `memhouse-models`, `memhouse-conformance`, `memhouse-providers`, `memhouse-server`,
+      `memhouse-bench`, `memhouse-cli`) must first exist: check that they are free, publish each once by hand
       with a short-lived token from your account (the first version, or a placeholder), then
       on each crate's Settings page add a Trusted Publisher: owner `memhousehq`, repository
       `memhouse`, workflow `release.yml`, environment `release`. Revoke the token. Consider
@@ -216,7 +216,7 @@ permissions listed; the workflow's default is none.
 | `verify` | Linux | the tag is annotated, signed by a listed key, on `main`, and names the version; one version in every place; `cargo deny check` | contents: read |
 | `binaries` (three) | each target | `cargo build --release --locked`, the glibc floor on Linux, `scripts/release/package.sh` | contents: read |
 | `bindings` (three) | each target | the abi3 wheel (maturin) and the Node.js addon; each is loaded once | contents: read |
-| `packages` | Linux | `cargo package` of the eight crates (each built from its packed form), the SDK packages, the chart (`scripts/helm-check.sh`), the site, `install.sh` and its tests, the release notes | contents: read |
+| `packages` | Linux | `cargo package` of the nine crates (each built from its packed form), the SDK packages, the chart (`scripts/helm-check.sh`), the site, `install.sh` and its tests, the release notes | contents: read |
 | `image` | Linux | the two-architecture image from the archives' binaries (no compilation, no emulation), as an OCI archive; `scripts/container-test.sh` on it | contents: read |
 | `assemble` | Linux | the npm package of the binding with its three addons, both SBOMs, the Homebrew formula, `SHA256SUMS`, and `scripts/release/complete.sh`: nothing is missing | contents: read |
 | `sign` | Linux | Sigstore signatures (`scripts/release/sign.sh`), provenance and SBOM attestations (`actions/attest`), then verifies its own signatures | id-token: write, attestations: write, contents: read |

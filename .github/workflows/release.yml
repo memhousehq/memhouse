@@ -265,7 +265,7 @@ jobs:
           npm install --global "pnpm@$PNPM_VERSION"
           scripts/release/tools.sh "$RUNNER_TEMP/tools" helm shellcheck
           echo "$RUNNER_TEMP/tools" >>"$GITHUB_PATH"
-      # Packs the eight crates and builds each from its packed form, the later ones against
+      # Packs the nine crates and builds each from its packed form, the later ones against
       # the earlier ones' packages: what `cargo publish` uploads, in its order.
       - name: crates
         env:
@@ -672,7 +672,7 @@ jobs:
           echo "::add-mask::$token"
           revoke() { curl -sS -X DELETE https://crates.io/api/v1/trusted_publishing/tokens -H "Authorization: Bearer $token" -H "User-Agent: $agent" >/dev/null || true; }
           trap revoke EXIT
-          for crate in memhouse-core memhouse-store-postgres memhouse-store-sqlite memhouse-models memhouse-conformance memhouse-server memhouse-bench memhouse-cli; do
+          for crate in memhouse-core memhouse-store-postgres memhouse-store-sqlite memhouse-models memhouse-conformance memhouse-providers memhouse-server memhouse-bench memhouse-cli; do
             if curl -sf -H "User-Agent: $agent" "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null; then
               echo "$crate $VERSION is already published"
               continue

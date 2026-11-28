@@ -20,11 +20,12 @@ what the adapter did.
 
 | Adapter | Interface | Kit | What it checks |
 |---|---|---|---|
-| Store | `memhouse_core::Store` | `run_store_kit(store)` | migration is repeatable; a write reads back; an exact duplicate is not stored twice; of several records with one content hash the lookup by hash gives the committed one, else the candidate, however the rows were written and updated; keyword and vector search; subjects and tenants are isolated; a revision keeps the old version, superseded and linked; held candidates are hidden; denied labels are filtered inside the store; **deleting a round deletes the facts extracted from it**; erasing a subject removes its records, derived facts and queued extraction jobs; the audit chain verifies; the embedding cache and idempotency keys round-trip; a file seen changed, deleted or renamed marks the code references to it stale, and their records with them, in its tenant and subject only, and the stored hash seen again clears it; a stale record is left out of search unless the query asks for it; revalidation gives a reference its new hash, and the marks are exported and imported with their record |
+| Store | `memhouse_core::Store` | `run_store_kit(store)` | migration is repeatable; a write reads back; an exact duplicate is not stored twice; of several records with one content hash the lookup by hash gives the committed one, else the candidate, however the rows were written and updated; keyword and vector search; subjects and tenants are isolated; a revision keeps the old version, superseded and linked; held candidates are hidden; denied labels are filtered inside the store; **deleting a round deletes the facts extracted from it**; erasing a subject removes its records, derived facts and queued extraction jobs; the audit chain verifies; the embedding cache and idempotency keys round-trip; a file seen changed, deleted or renamed marks the code references to it stale, and their records with them, in its tenant and subject only, and the stored hash seen again clears it; a stale record is left out of search unless the query asks for it; revalidation gives a reference its new hash, and the marks are exported and imported with their record; a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, and the external-id map is upserted by its key and read by object, by page and by status |
 | Intake queue | `memhouse_core::traits::IntakeQueue` | `run_intake_queue_kit(queue)` | a queued record reads back as a candidate, in its tenant only; a subject's proposals are handed out one at a time and in order; leased work is not handed out twice, and other subjects are not blocked; a failed attempt is retried; a finished proposal keeps its outcome; an expired lease is taken over, and the stale worker's report changes nothing; a poison proposal is set aside; erasure drops queued writes; pruning removes only finished proposals |
 | Embedder | `memhouse_core::Embedder` | `run_embedder_kit(&embedder)` | vectors of the declared size, finite and not zero; one per text, in order; the same text gives the same vector, alone or in a batch; a paraphrase is closer than an unrelated text; a question is closer to the passage that answers it; no text gives no vectors |
 | Reranker | `memhouse_core::Reranker` | `run_reranker_kit(&reranker)` | one finite score per document, following the documents' order; the document that answers the query scores highest; the same input gives the same scores; no documents give no scores |
 | Chat model | `memhouse_core::ChatModel` | `run_chat_kit(&model)` | a stable id; an answer to a plain instruction, in the JSON format asked for; consistent usage (a cost is never negative) |
+| Context provider | `memhouse_core::provider::ContextProvider` | `run_provider_kit(&fixture)` | see [the provider kit](#the-provider-kit): pulls in pages, replays, changes and deletions after a cursor, rate limits and server errors as the errors a sync acts on, and a credential that is never shown |
 | Authorizer | `memhouse_core::access::Authorizer` | `run_authorizer_kit(&authorizer)` | fail closed: a request with no operation, a credential with no permission, another tenant, a subject outside the principal's, and a write with a denied label are all refused; a read-only credential cannot write; a decision always runs in the principal's own tenant; denied labels reach the decision; a request cannot widen the caller's scope; the same request gets the same decision; a denial says why |
 
 ```rust
@@ -134,14 +135,17 @@ talks to the deployment at `MEMHOUSE_URL` with `MEMHOUSE_API_KEY`, or, with
 `MEMHOUSE_EMBEDDED=<database file>`, to the embedded Lite engine through the SDK's embedded
 transport.
 
-The two [framework adapters](sdk.md#framework-adapters) of the Python SDK are ways of their
-own, `openai-agents-adapter` and `langgraph-adapter`. Their drivers carry out each operation
-through the adapter, the way the framework invokes it, with no model in the loop:
+The four [framework adapters](sdk.md#framework-adapters) of the Python SDK are ways of their
+own: `openai-agents-adapter`, `langgraph-adapter`, `pydantic-ai-adapter` and
+`llamaindex-adapter`. Their drivers carry out each operation through the adapter, the way the
+framework invokes it, with no model in the loop:
 
-| Operation | [`driver_openai_agents.py`](../sdk/python/conformance/driver_openai_agents.py) | [`driver_langgraph.py`](../sdk/python/conformance/driver_langgraph.py) |
+| Driver | `remember`, `recall`, `revise`, `forget` | `ingest` |
 |---|---|---|
-| `remember`, `recall`, `revise`, `forget` | the function tool's `on_invoke_tool`, with a tool context and the arguments as JSON text, as the runner calls it for a model's tool call | a compiled graph of one `ToolNode` with the adapter's tools, given an assistant message that carries the tool call |
-| `ingest` | the run hook `on_agent_end`, with the user message as the run's input and the reply as the final output | a compiled graph of the adapter's propose node, given the user message and the reply, with the session as the run's thread |
+| [`driver_openai_agents.py`](../sdk/python/conformance/driver_openai_agents.py) | the function tool's `on_invoke_tool`, with a tool context and the arguments as JSON text, as the runner calls it for a model's tool call | the run hook `on_agent_end`, with the user message as the run's input and the reply as the final output |
+| [`driver_langgraph.py`](../sdk/python/conformance/driver_langgraph.py) | a compiled graph of one `ToolNode` with the adapter's tools, given an assistant message that carries the tool call | a compiled graph of the adapter's propose node, given the user message and the reply, with the session as the run's thread |
+| [`driver_pydantic_ai.py`](../sdk/python/conformance/driver_pydantic_ai.py) | the toolset's `call_tool`, with a run context and the arguments validated by the tool's own validator, as the agent calls it for a model's tool call | the capability's `after_run` hook, with the user message as the run's prompt and the reply as the run's output |
+| [`driver_llamaindex.py`](../sdk/python/conformance/driver_llamaindex.py) | the function tool's `acall` with the arguments, as an agent calls it for a model's tool call | the adapter's memory is put the user message and then the reply, as an agent does at the start and at the end of a run |
 
 The request's `subject`, `session_id` and `wait` are what the adapter's memory object is built
 with; the rest are the tool call's arguments. The result is the API's answer as the adapter
@@ -152,7 +156,7 @@ is the suite's cleanup after a run (`forget` of the whole subject), which is not
 scenario: the adapters give an agent no tool that erases a subject.
 
 The test `sdk_profile` of `memhouse-conformance` runs the basic scenario through `Rest`, the
-Python driver, the TypeScript driver and the two adapter drivers, prints each way's outcomes
+Python driver, the TypeScript driver and the four adapter drivers, prints each way's outcomes
 step by step, and fails on any unmet expectation or any difference between the ways. It is
 ignored by default, since it needs a running deployment, Python, `uv` and Node:
 
@@ -168,14 +172,62 @@ MEMHOUSE_URL=http://127.0.0.1:7077 MEMHOUSE_API_KEY=$(memhouse key) \
 | Variable | Meaning |
 |---|---|
 | `MEMHOUSE_SDK_PYTHON`, `MEMHOUSE_SDK_NODE` | the interpreters to run the drivers with (default `python3`, `node`) |
-| `MEMHOUSE_SDK_ADAPTER_PYTHON` | the Python the adapter drivers run on, a version or an interpreter (default `3.12`; the frameworks need 3.10 or newer) |
+| `MEMHOUSE_SDK_ADAPTER_PYTHON` | the Python the adapter drivers run on, a version or an interpreter (default `3.12`; the frameworks need 3.10 or newer, Pydantic AI and LlamaIndex 3.11) |
 | `MEMHOUSE_SDK_EMBEDDED` | a directory: run both SDKs over their embedded transport, each on a database file of its own there. No server is used, so the two SDKs are compared with each other; the interpreters must be able to import the bindings. The adapters are not part of this run |
 
 The Python driver runs from the source tree (the SDK has no dependencies); the TypeScript one
 needs the SDK built (`pnpm install && pnpm build` in `sdk/typescript`, which the script does).
 The adapter drivers are started with `uv run --project sdk/python --extra openai-agents --extra
-langgraph --locked`, in an environment of their own (`target/sdk-adapters-venv`) that `uv`
-builds from the SDK's lock file; the first run downloads the two frameworks.
+langgraph --extra pydantic-ai --extra llamaindex --locked`, in an environment of their own
+(`target/sdk-adapters-venv`) that `uv` builds from the SDK's lock file; the first run downloads
+the four frameworks.
+
+## The provider kit
+
+A [context provider](providers.md#writing-a-provider) reads an outside system, so its kit
+needs that system to act on. You give it a `ProviderFixture`: an account of the system that
+your tests control (a local mock server, or recorded answers), in which the kit creates,
+changes and deletes objects and which it can make answer with a rate limit or a server
+error. The kit calls only the provider and the fixture: no store, no network of its own.
+
+```rust
+#[async_trait]
+impl ProviderFixture for MyAccount {
+    fn provider(&self) -> Arc<dyn ContextProvider> { /* a connector with the valid credential */ }
+    fn provider_with(&self, credential: &str) -> Arc<dyn ContextProvider> { /* one the account refuses */ }
+    fn credential(&self) -> String { /* the valid one, to look for it in what the provider returns */ }
+    fn object(&self) -> &'static str { "contact" }   // a type with a subject of its own
+    async fn create(&self, n: usize) -> Vec<String> { /* n objects; their ids */ }
+    async fn change(&self, id: &str) { /* at least one fact reads differently */ }
+    async fn delete(&self, id: &str) { /* the way the system deletes */ }
+    async fn throttle(&self, requests: usize, retry_after_secs: u64) { /* 429 */ }
+    async fn fail(&self, requests: usize) { /* a server error */ }
+}
+
+#[tokio::test]
+async fn my_provider_conforms() {
+    memhouse_conformance::run_provider_kit(&MyAccount::start().await).await.assert_passed();
+}
+```
+
+| Check | What it asks |
+|---|---|
+| `descriptor_is_consistent` | a lower-case kind, object types named once, the fixture's type among them with a subject of its own |
+| `first_pull_hands_over_every_object` | from the beginning, in pages of 3, each of 7 objects is handed over; no page holds more than the limit; every item has an id and facts with a facet and text each |
+| `a_page_can_be_replayed` | pulling twice from the same cursor gives the same changes and the same next cursor |
+| `nothing_new_after_the_cursor` | with nothing changed, the last cursor hands over no deletion and no object in another state |
+| `a_rate_limit_names_the_wait_and_loses_nothing` | a 429 with `Retry-After: 7` is `RateLimited` with 7 seconds, retryable, and the same pull succeeds afterwards from the same cursor |
+| `a_server_error_is_retryable` | a server error is `Unavailable` |
+| `a_change_is_handed_over_after_its_cursor` | the changed object comes with other facts, and no other object does |
+| `a_deletion_is_learned` | the deletion is reported, and no other; for a provider that compares ids, the snapshot lists every other object and not the deleted one |
+| `a_foreign_cursor_is_refused` | a cursor the provider did not give is `Invalid`, not a pull from somewhere |
+| `a_refused_credential_is_final_and_not_shown` | a refused credential is `Unauthorized`, not retryable, and neither the error's text nor its debug form shows it, even when the system echoes it |
+| `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error holds the valid credential |
+
+The four shipped providers run it against `memhouse_providers::testing::MockAccount`
+(`crates/memhouse-providers/tests/kit.rs`). What the kit does not cover is the sync engine's
+side (principal, gate, id map, erasure): that is the same for every provider and is tested
+once, in `crates/memhouse-providers/tests/sync.rs` and in the governance suite.
 
 ## Where they run
 

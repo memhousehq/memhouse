@@ -19,6 +19,7 @@ memhouse key            # a bootstrap key to log in with on a new installation
 - [Review and the quarantine](#review-and-the-quarantine)
 - [Principals and keys](#principals-and-keys)
 - [Evaluation](#evaluation)
+- [Providers](#providers)
 - [The profile advisor](#the-profile-advisor)
 - [Security](#security): [the session](#the-session), [the pages](#the-pages), [other origins](#other-origins), [behind a proxy](#behind-a-proxy)
 - [What is checked](#what-is-checked)
@@ -82,6 +83,7 @@ bootstrap key acts as `admin:bootstrap` for everyone who holds it.
 | | propose | `POST /v1/policies` | `policy:propose` |
 | | approve, activate an earlier version, roll back | `POST /v1/policies/{version}/approve`, `/rollback` | `policy:approve` |
 | Evaluation | suites, replays, quality by policy version | `GET /v1/eval/suites`, `/runs`, `/trend` | `ops:read` |
+| Providers | each context provider's cursor, last sync and next run; its id map | `GET /v1/providers`, `GET /v1/providers/{name}/ids` | `ops:read` |
 | Status and advisor | the profile advisor, counts | `GET /v1/advisor`, `GET /v1/stats` | `ops:read` |
 | Audit | the newest audit events | `GET /v1/audit` | `audit:read` |
 
@@ -163,6 +165,27 @@ change from the version before ([evaluation.md](evaluation.md)).
 Suites are added and replayed from the command line (`memhouse eval add`, `memhouse eval
 run`), and replayed by the regression gate before a policy is approved. The console reads the
 results; it does not start a replay.
+
+## Providers
+
+The **Providers** page shows where each [context provider](providers.md) stands. One row per
+provider: its name and kind, the principal it writes as, the subjects it may use, the *name*
+of the environment variable that holds its credential (the credential itself is stored
+nowhere, so there is none to show), the status and time of its last sync with the error when
+it failed, the last sync that ended `ok`, when it is due next, what the last run did (changes
+pulled, facts created and superseded, records deleted, subjects erased, records a legal hold
+kept, writes the gate did not commit or the authorizer refused), its cursor, and the size of
+its external-id map by status.
+
+**Id map** opens the map of one provider, 100 rows at a time: the outside object and fact,
+the subject, the status (`active`, `pending`, `deleted`, `held`, `erased`), the record that
+holds the fact, and when it changed outside and was synced. Identifiers only: to read a
+record, open its subject on the Memories page.
+
+The page changes nothing. Providers are added, removed, enabled, disabled and synced with
+`memhouse provider` by whoever operates the deployment; to stop one from the console,
+disable its principal on the Principals page, and its next sync ends `disabled` before
+anything is pulled.
 
 ## The profile advisor
 

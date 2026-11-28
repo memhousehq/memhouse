@@ -14,8 +14,10 @@
 | [Memory types, scopes, promotion and sharing](memory-types.md) | use working memory in a session, scope memories and preferences, promote a note to a fact, or share one agent's memory with another |
 | [The coding template](coding.md) | give a coding agent memory of a repository: memories linked to files, hooks for Claude Code and Gemini CLI, staleness when a file changes, revalidation, procedures learned from corrections |
 | [The admin console](console.md) | look at memories, review candidates and quarantined records, manage principals and keys, see policy versions, evaluation results and the profile advisor; and know how its session, CSP and CORS allow-list work |
+| [Context providers](providers.md) | keep memory in step with HubSpot, Zendesk, Salesforce or Shopify: how a sync works, the provider's principal, credentials by environment-variable name, changes that supersede, deletions that erase, what each provider covers, writing your own |
+| [Importers](importers.md) | bring memory over from a Mem0 or Zep export or a chat log, with a report of every record that could not be mapped |
 | [The Lite profile](lite.md) | run MemHouse without a database server: one SQLite file, `memhouse up --lite`, backup and restore, what Lite does not do |
-| [Conformance kits](conformance.md) | write a store, model or authorizer adapter and prove it conforms; check that REST, MCP and the CLI behave the same |
+| [Conformance kits](conformance.md) | write a store, model, authorizer or context-provider adapter and prove it conforms; check that REST, MCP and the CLI behave the same |
 | [Languages](languages.md) | enable more languages than English, see each language's support level, or write and test your own language pack |
 | [Logical schema](schema.md) and [Memory Format](memory-format.md) | see what a record holds, its lifecycle, how upgrades work, and the export format with its conformance vectors |
 | [Benchmarks](benchmarks.md) | see the results and reproduce them |
