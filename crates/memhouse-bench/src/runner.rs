@@ -386,6 +386,8 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                             kinds: Some(vec![MemoryKind::Semantic, MemoryKind::Preference, MemoryKind::Commitment]),
                             reference_time: q.date,
                             mode: Some(spec.mode),
+                            // The run's setting, as for the first recall: not the configuration's.
+                            rerank: Some(spec.rerank),
                             render_format: context,
                             actor: Some("bench".into()),
                             ..Default::default()

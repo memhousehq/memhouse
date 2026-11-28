@@ -340,7 +340,7 @@ async fn current_value(base: &Engine, subject: &str) -> Outcome {
     let (mark, duplicate) = (memhouse_core::pack::SAME_STATEMENT_COSINE, e.policy_for(&e.cfg.memory.tenant).await?.policy.write_gate.dedup_threshold.min(0.97));
     anyhow::ensure!(
         duplicate - mark >= 0.02,
-        "the fixture needs a write deduplication threshold above {:.2} (it is {duplicate}): two restated facts at the cosine the context marks ({mark}) would be stored as one",
+        "the fixture needs a margin of 0.02 between the cosine the context marks ({mark}) and the write deduplication threshold (it is {duplicate}, so at least {:.2}): it places its two restated facts in the middle of that band, clear of both ends for any embedder's rounding",
         mark + 0.02
     );
     let alike = (mark + duplicate) / 2.0;

@@ -1288,8 +1288,10 @@ impl Engine {
             let top = hits.first().map(|h| h.score).unwrap_or(0.0);
             let ids: std::collections::HashSet<Uuid> = exact_hits.iter().map(|h| h.memory.id).collect();
             // The exact lookup reads no vectors. A hit it replaces keeps the vector the search
-            // read: near-duplicate removal and the answer context's marks compare by it.
-            let mut vectors: HashMap<Uuid, Vec<f32>> = hits.iter().filter(|h| ids.contains(&h.memory.id)).filter_map(|h| Some((h.memory.id, h.embedding.clone()?))).collect();
+            // read (in the list or in its reserve, which is dropped for these ids below):
+            // near-duplicate removal and the answer context's marks compare by it.
+            let mut vectors: HashMap<Uuid, Vec<f32>> =
+                hits.iter().chain(&reserve).filter(|h| ids.contains(&h.memory.id)).filter_map(|h| Some((h.memory.id, h.embedding.clone()?))).collect();
             hits.retain(|h| !ids.contains(&h.memory.id));
             let n = exact_hits.len();
             let exact: Vec<Hit> = exact_hits
