@@ -9,6 +9,7 @@
 
 use crate::{PgStore, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use memhouse_core::engine::{content_hash, cut_vector_part};
 use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, JobRun, LedgerEntry, LegalHold, PurgeAge, PurgeOutcome, PurgeSpec, Reapplied, ScopeMatch, HELD_SQL,
 };
@@ -488,7 +489,8 @@ impl PgStore {
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         let mut removed: Vec<Uuid> = vec![];
         if found.is_some() {
-            let row = sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+            let row =
+                sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
             if let Some(row) = row {
                 removed.push(id);
                 let content: String = row.try_get("content")?;
@@ -500,6 +502,7 @@ impl PgStore {
                     .bind(alt_hash)
                     .execute(&mut *tx)
                     .await?;
+                self.purge_part_vectors(tx, &[(content, row.try_get("metadata")?)]).await?;
             }
         }
         // Facts derived from this record and records promoted from it (MEM-05) go with it, and
@@ -525,16 +528,16 @@ impl PgStore {
             vec![]
         };
         let kept_held = !held_below.is_empty();
-        let dependents: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
-             DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash"
+             DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata"
         )))
         .bind(tenant)
         .bind(&ids)
         .bind(&kept)
         .fetch_all(&mut *tx)
         .await?;
-        removed.extend(dependents.iter().map(|(d, _, _)| *d));
+        removed.extend(dependents.iter().map(|(d, ..)| *d));
         // What a hold still keeps below this record stays within reach of the next attempt,
         // whatever went between it and the record; once nothing is kept, the note goes.
         if kept_held {
@@ -549,10 +552,11 @@ impl PgStore {
         if removed.is_empty() {
             return Ok(None);
         }
-        let contents: Vec<&str> = dependents.iter().map(|(_, c, _)| c.as_str()).collect();
-        // Both cached vectors of each dependent that went: the one of its text and the
-        // alternative one, which only the deleted row named.
-        let alt_hashes: Vec<&str> = dependents.iter().filter_map(|(_, _, a)| a.as_deref()).collect();
+        // The cached vectors of each dependent that went: the one of its text (or of the part
+        // of it its vector was made from) and the alternative one, which only the deleted row
+        // named.
+        let contents: Vec<&str> = dependents.iter().flat_map(|(_, c, _, m)| std::iter::once(c.as_str()).chain(cut_vector_part(c, m))).collect();
+        let alt_hashes: Vec<&str> = dependents.iter().filter_map(|(_, _, a, _)| a.as_deref()).collect();
         sqlx::query("DELETE FROM mh_embed_cache WHERE hash IN (SELECT encode(sha256(convert_to($1 || c, 'UTF8')), 'hex') FROM unnest($2::text[]) c) OR hash = ANY($3)")
             .bind(&self.passage_prefix)
             .bind(&contents)
@@ -563,7 +567,7 @@ impl PgStore {
             // Promotions of this record, or of anything that went with it, that are still queued
             // (or set aside with their payload): gone with it on every erasure path, single or
             // bulk, so none is readable by its id or written later.
-            let gone: Vec<String> = std::iter::once(id).chain(dependents.iter().map(|(d, _, _)| *d)).map(|u| u.to_string()).collect();
+            let gone: Vec<String> = std::iter::once(id).chain(dependents.iter().map(|(d, ..)| *d)).map(|u| u.to_string()).collect();
             sqlx::query(
                 "DELETE FROM mh_intake q WHERE q.tenant = $1 AND q.payload IS NOT NULL AND EXISTS ( \
                    SELECT 1 FROM jsonb_array_elements(q.payload -> 'records') r, \
@@ -598,15 +602,17 @@ impl PgStore {
     /// the deletion's own cascade was cut short by a legal hold, so a replay must not run the
     /// cascade again and take what the hold kept.
     pub(crate) async fn delete_exact_in(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, purge_cache: bool) -> anyhow::Result<u64> {
-        let row = sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+        let row = sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
         let Some(row) = row else { return Ok(0) };
         if purge_cache {
+            let content: String = row.try_get("content")?;
             sqlx::query("DELETE FROM mh_embed_cache WHERE hash = encode(sha256(convert_to($1 || $2, 'UTF8')), 'hex') OR hash = $3")
                 .bind(&self.passage_prefix)
-                .bind(row.try_get::<String, _>("content")?)
+                .bind(&content)
                 .bind(row.try_get::<Option<String>, _>("alt_hash")?)
                 .execute(&mut *tx)
                 .await?;
+            self.purge_part_vectors(tx, &[(content, row.try_get("metadata")?)]).await?;
         }
         // The jobs that read it go on both paths, as they did when the record was deleted; a
         // reset leaves their cached answers, like the vectors.
@@ -682,6 +688,7 @@ impl PgStore {
                 .bind(&self.passage_prefix)
                 .execute(&mut *tx)
                 .await?;
+                self.purge_subject_part_vectors(tx, tenant, subject, &format!("AND NOT {HELD_SQL}")).await?;
             }
             let ids: Vec<Uuid> =
                 sqlx::query_scalar(sqlx::AssertSqlSafe(format!("DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.subject = $2 AND NOT {HELD_SQL} RETURNING m.id")))
@@ -718,6 +725,7 @@ impl PgStore {
             .bind(&self.passage_prefix)
             .execute(&mut *tx)
             .await?;
+            self.purge_subject_part_vectors(tx, tenant, subject, &keep).await?;
         }
         let gone: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.subject = $2 {keep} RETURNING m.id")))
             .bind(tenant)
@@ -785,6 +793,37 @@ impl PgStore {
         Ok(sqlx::query_scalar("SELECT count(*) FROM mh_legal_hold WHERE tenant = $1 AND released_at IS NULL").bind(tenant).fetch_one(&self.pool).await?)
     }
 
+    /// The key a text's vector is cached under (`Engine::embed_passages`).
+    fn cache_key(&self, text: &str) -> String {
+        content_hash(&format!("{}{text}", self.passage_prefix))
+    }
+
+    /// Drop the cached vectors of records whose vector was made from the first part of their
+    /// text (a round with a long reply, `metadata.vector_chars`): that vector is cached under
+    /// the key of the part, which the deletes by the key of the content do not reach. The
+    /// part is cut by the function that cut it when it was embedded, not by an SQL
+    /// expression that would have to agree with it to the character.
+    async fn purge_part_vectors(&self, tx: &mut PgConnection, records: &[(String, serde_json::Value)]) -> anyhow::Result<()> {
+        let keys: Vec<String> = records.iter().filter_map(|(content, metadata)| cut_vector_part(content, metadata)).map(|part| self.cache_key(part)).collect();
+        if !keys.is_empty() {
+            sqlx::query("DELETE FROM mh_embed_cache WHERE hash = ANY($1)").bind(&keys).execute(&mut *tx).await?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::purge_part_vectors`] for the records of a subject that are about to go
+    /// (`keep` is the condition that leaves out what a hold keeps).
+    async fn purge_subject_part_vectors(&self, tx: &mut PgConnection, tenant: &str, subject: &str, keep: &str) -> anyhow::Result<()> {
+        let records: Vec<(String, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT m.content, m.metadata FROM mh_memory m WHERE m.tenant = $1 AND m.subject = $2 AND m.metadata ? 'vector_chars' {keep}"
+        )))
+        .bind(tenant)
+        .bind(subject)
+        .fetch_all(&mut *tx)
+        .await?;
+        self.purge_part_vectors(tx, &records).await
+    }
+
     /// The cascade of a batch of purged records, inside the batch's transaction: their cached
     /// vectors, the facts derived from them (kept when a hold matches them), the jobs that read
     /// them with their cached extractions, and a `retention` ledger row for each. Returns the
@@ -810,16 +849,20 @@ impl PgStore {
         .bind(&id_strs)
         .fetch_one(&mut *tx)
         .await?;
-        let fact_rows: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "WITH d AS (DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.metadata -> 'source_ids' ?| $2::text[] AND NOT {HELD_SQL} RETURNING m.id, m.subject, m.content, m.alt_hash), \
+        let fact_rows: Vec<(Uuid, String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH d AS (DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.metadata -> 'source_ids' ?| $2::text[] AND NOT {HELD_SQL} \
+                        RETURNING m.id, m.subject, m.content, m.alt_hash, m.metadata), \
              c AS (DELETE FROM mh_embed_cache c USING d WHERE c.hash = encode(sha256(convert_to($3 || d.content, 'UTF8')), 'hex') OR c.hash = d.alt_hash) \
-             SELECT id, subject FROM d"
+             SELECT id, subject, CASE WHEN metadata ? 'vector_chars' THEN content END, CASE WHEN metadata ? 'vector_chars' THEN metadata END FROM d"
         )))
         .bind(tenant)
         .bind(&id_strs)
         .bind(&self.passage_prefix)
         .fetch_all(&mut *tx)
         .await?;
+        let parts: Vec<(String, serde_json::Value)> = fact_rows.iter().filter_map(|(_, _, c, m)| c.clone().zip(m.clone())).collect();
+        self.purge_part_vectors(tx, &parts).await?;
+        let fact_rows: Vec<(Uuid, String)> = fact_rows.into_iter().map(|(id, subject, ..)| (id, subject)).collect();
         let facts = fact_rows.len() as i64;
         sqlx::query(
             "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND round_ids && $2::uuid[] RETURNING cache_key) \
@@ -909,11 +952,12 @@ impl PgStore {
             let mut after: Option<Uuid> = None;
             let mut n = 0u64;
             loop {
-                let batch =
-                    sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id, subject, content, alt_hash FROM {name} WHERE ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 1000")))
-                        .bind(after)
-                        .fetch_all(&mut *tx)
-                        .await?;
+                let batch = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT id, subject, content, alt_hash, metadata FROM {name} WHERE ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT 1000"
+                )))
+                .bind(after)
+                .fetch_all(&mut *tx)
+                .await?;
                 let Some(last) = batch.last() else { break };
                 after = Some(last.try_get("id")?);
                 let mut ids = Vec::with_capacity(batch.len());
@@ -923,7 +967,10 @@ impl PgStore {
                 for r in &batch {
                     ids.push(r.try_get::<Uuid, _>("id")?);
                     subjects.push(r.try_get::<String, _>("subject")?);
-                    contents.push(r.try_get::<String, _>("content")?);
+                    let content: String = r.try_get("content")?;
+                    // A round with a long reply: the text its vector is cached under goes too.
+                    contents.extend(cut_vector_part(&content, &r.try_get("metadata")?).map(String::from));
+                    contents.push(content);
                     if let Some(h) = r.try_get::<Option<String>, _>("alt_hash")? {
                         alt_hashes.push(h);
                     }
@@ -957,7 +1004,7 @@ impl PgStore {
         // Same cascade as `delete`, in batches so a large purge never holds one huge transaction.
         let sql = format!(
             "DELETE FROM mh_memory WHERE tenant = $1 AND id IN (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.kind = $2 AND {filter} AND NOT {HELD_SQL} LIMIT 1000) \
-             RETURNING id, subject, content, alt_hash"
+             RETURNING id, subject, content, alt_hash, metadata"
         );
         let mut batches = 0usize;
         loop {
@@ -984,7 +1031,10 @@ impl PgStore {
             for r in &rows {
                 ids.push(r.try_get::<Uuid, _>("id")?);
                 subjects.push(r.try_get::<String, _>("subject")?);
-                contents.push(r.try_get::<String, _>("content")?);
+                let content: String = r.try_get("content")?;
+                // A round with a long reply: the text its vector is cached under goes too.
+                contents.extend(cut_vector_part(&content, &r.try_get("metadata")?).map(String::from));
+                contents.push(content);
                 if let Some(h) = r.try_get::<Option<String>, _>("alt_hash")? {
                     alt_hashes.push(h);
                 }
@@ -1166,7 +1216,8 @@ impl PgStore {
     pub(crate) async fn canaries_of(&self, tenant: &str, scope: ForgetScope, value: &str, limit: usize) -> anyhow::Result<Vec<Canary>> {
         let cond = scope_condition(scope);
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT m.id, m.subject, encode(sha256(convert_to($3 || m.content, 'UTF8')), 'hex') AS vec_hash, m.alt_hash \
+            "SELECT m.id, m.subject, encode(sha256(convert_to($3 || m.content, 'UTF8')), 'hex') AS vec_hash, m.alt_hash, \
+                    CASE WHEN m.metadata ? 'vector_chars' THEN m.content END AS cut_content, m.metadata -> 'vector_chars' AS vector_chars \
              FROM mh_memory m WHERE m.tenant = $1 AND {cond} ORDER BY m.id LIMIT $4"
         )))
         .bind(tenant)
@@ -1179,6 +1230,11 @@ impl PgStore {
             .map(|r| {
                 let mut vector_hashes = vec![r.try_get::<String, _>("vec_hash")?];
                 vector_hashes.extend(r.try_get::<Option<String>, _>("alt_hash")?);
+                // A round with a long reply: the key its vector is cached under.
+                if let Some(content) = r.try_get::<Option<String>, _>("cut_content")? {
+                    let metadata = serde_json::json!({ "vector_chars": r.try_get::<Option<serde_json::Value>, _>("vector_chars")? });
+                    vector_hashes.extend(cut_vector_part(&content, &metadata).map(|p| self.cache_key(p)));
+                }
                 Ok(Canary { id: r.try_get("id")?, subject: r.try_get("subject")?, vector_hashes })
             })
             .collect()

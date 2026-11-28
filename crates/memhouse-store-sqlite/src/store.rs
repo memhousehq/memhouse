@@ -1841,12 +1841,17 @@ impl Store for SqliteStore {
     async fn reembed_pending(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<ReembedRow>> {
         rows(
             &self.conn(),
-            // The text a vector is made from: for a round with a long reply, its first
-            // `metadata.vector_chars` characters (`engine::vector_text`).
-            "SELECT id, CASE WHEN json_extract(metadata, '$.vector_chars') IS NOT NULL THEN substr(content, 1, json_extract(metadata, '$.vector_chars')) ELSE content END, alt_hash \
+            "SELECT id, content, metadata, alt_hash \
              FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
             params![after.map(|u| u.to_string()), lim(limit)],
-            |r| Ok(ReembedRow { id: uuid_of(&r.get::<_, String>(0)?)?, content: r.get(1)?, alt_hash: r.get(2)? }),
+            |r| {
+                // The text a vector is made from: for a round with a long reply its first
+                // part, cut by the function every other path cuts it with
+                // (`engine::vector_part`), whatever `vector_chars` an import brought.
+                let content: String = r.get(1)?;
+                let part = memhouse_core::engine::vector_part(&content, &value(&r.get::<_, String>(2)?)?).to_string();
+                Ok(ReembedRow { id: uuid_of(&r.get::<_, String>(0)?)?, content: part, alt_hash: r.get(3)? })
+            },
         )
     }
 

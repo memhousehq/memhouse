@@ -423,6 +423,89 @@ async fn deletion_cascades() {
     assert_eq!(orphans, 0);
 }
 
+/// A round with a long reply has its vector made from the first part of its text
+/// (`metadata.vector_chars`) and cached under that part's key: every way a record goes removes
+/// that cached vector too (TR-WF-01), and the canaries of an erasure name its key.
+#[tokio::test]
+async fn the_cached_vector_of_a_long_reply_goes_on_every_deletion_path() {
+    let (_dir, s) = store().await;
+    let key = |text: &str| memhouse_core::engine::content_hash(&format!("passage: {text}"));
+    let long = |subject: &str, what: &str, source: Option<Uuid>| {
+        let mut m = memory(subject, &format!("user: {what}?\nassistant: A short start.   {}", "And a long tail of the reply. ".repeat(4)));
+        // The cut falls in the spaces after "start.": the part is trimmed, as `vector_part` cuts it.
+        m.metadata = json!({ "vector_chars": format!("user: {what}?\nassistant: A short start.  ").chars().count() });
+        if let Some(src) = source {
+            m.metadata["source_ids"] = json!([src.to_string()]);
+        }
+        m
+    };
+    let part = |m: &Memory| memhouse_core::engine::vector_text(m).to_string();
+    let cached = |keys: Vec<String>| {
+        let s = s.clone();
+        async move { s.embed_cache_get("test:model", &keys).await.unwrap().len() }
+    };
+    let plant = |ms: Vec<Memory>| {
+        let s = s.clone();
+        async move {
+            for m in &ms {
+                assert!(part(m).ends_with("A short start.") && part(m).len() < m.content.len());
+                s.embed_cache_put("test:model", &[(key(&part(m)), axis(0, 0.0))]).await.unwrap();
+            }
+            s.insert(&ms.into_iter().map(|m| new(m, Some(axis(0, 0.0)))).collect::<Vec<_>>()).await.unwrap();
+        }
+    };
+    let stays = long("user:bob", "what stays", None);
+    plant(vec![stays.clone()]).await;
+
+    // Forgotten, with what was derived from it.
+    let round = long(S, "the forgotten one", None);
+    let fact = long(S, "derived from the forgotten one", Some(round.id));
+    plant(vec![round.clone(), fact.clone()]).await;
+    let canaries = s.canaries(T, ForgetScope::Subject, S, 10).await.unwrap();
+    assert!(canaries.iter().any(|c| c.id == round.id && c.vector_hashes.contains(&key(&part(&round)))), "the canary of a long reply names the key of its vector");
+    assert!(s.delete(T, round.id, "tester").await.unwrap());
+    assert_eq!(cached(vec![key(&part(&round)), key(&part(&fact))]).await, 0);
+
+    // Past its retention, with its fact.
+    let mut old = long(S, "the old one", None);
+    old.kind = MemoryKind::Episodic;
+    old.created_at = Utc::now() - Duration::days(40);
+    let old_fact = long(S, "a fact of the old one", Some(old.id));
+    plant(vec![old.clone(), old_fact.clone()]).await;
+    assert_eq!(s.purge_older_than(T, MemoryKind::Episodic, 30).await.unwrap(), 2);
+    assert_eq!(cached(vec![key(&part(&old)), key(&part(&old_fact))]).await, 0);
+
+    // With its subject.
+    let of_subject = long(S, "the subject's", None);
+    plant(vec![of_subject.clone()]).await;
+    assert_eq!(s.delete_subject(T, S, "tester", true).await.unwrap(), 1);
+    assert_eq!(cached(vec![key(&part(&of_subject))]).await, 0);
+
+    // Another subject's vector was not touched, and a reset (`purge_cache = false`) keeps it.
+    assert_eq!(cached(vec![key(&part(&stays))]).await, 1);
+    assert_eq!(s.delete_subject(T, "user:bob", "tester", false).await.unwrap(), 1);
+    assert_eq!(cached(vec![key(&part(&stays))]).await, 1);
+}
+
+/// Re-embedding reads the vector's part with the function that cut it, whatever
+/// `vector_chars` a record carries: a count that is not one leaves the whole text.
+#[tokio::test]
+async fn re_embedding_reads_the_vectors_part_as_it_was_cut() {
+    let (_dir, s) = store().await;
+    let with = |content: &str, chars: serde_json::Value| {
+        let mut m = memory(S, content);
+        m.metadata = json!({ "vector_chars": chars });
+        new(m, Some(axis(0, 0.0)))
+    };
+    let rows = [with("abc  def", json!(5)), with("abc one", json!(-1)), with("abc two", json!(2147483648u64)), with("abc three", json!("3")), with("abc four", json!(3))];
+    s.insert(&rows).await.unwrap();
+    let target = EmbeddingIdentity { embedder: "test:other".into(), dim: DIM, passage_prefix: String::new() };
+    s.reembed_begin(&target).await.unwrap();
+    let mut texts: Vec<String> = s.reembed_pending(None, 10).await.unwrap().into_iter().map(|r| r.content).collect();
+    texts.sort();
+    assert_eq!(texts, ["abc", "abc", "abc one", "abc three", "abc two"]);
+}
+
 #[tokio::test]
 async fn write_stage_and_queues() {
     let (_dir, s) = store().await;

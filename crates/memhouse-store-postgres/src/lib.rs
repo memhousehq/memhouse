@@ -3827,9 +3827,7 @@ impl Store for PgStore {
 
     async fn reembed_pending(&self, after: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<ReembedRow>> {
         let rows = sqlx::query(
-            // The text a vector is made from: for a round with a long reply, its first
-            // `metadata.vector_chars` characters (`engine::vector_text`).
-            "SELECT id, CASE WHEN metadata ? 'vector_chars' THEN left(content, (metadata->>'vector_chars')::int) ELSE content END AS content, alt_hash \
+            "SELECT id, content, metadata -> 'vector_chars' AS vector_chars, alt_hash \
              FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL \
              AND ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2",
         )
@@ -3837,7 +3835,17 @@ impl Store for PgStore {
         .bind(limit as i64)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(|r| Ok(ReembedRow { id: r.try_get("id")?, content: r.try_get("content")?, alt_hash: r.try_get("alt_hash")? })).collect()
+        rows.iter()
+            .map(|r| {
+                // The text a vector is made from: for a round with a long reply its first
+                // part, cut by the function every other path cuts it with
+                // (`engine::vector_part`), whatever `vector_chars` an import brought.
+                let content: String = r.try_get("content")?;
+                let metadata = serde_json::json!({ "vector_chars": r.try_get::<Option<serde_json::Value>, _>("vector_chars")? });
+                let part = memhouse_core::engine::vector_part(&content, &metadata).to_string();
+                Ok(ReembedRow { id: r.try_get("id")?, content: part, alt_hash: r.try_get("alt_hash")? })
+            })
+            .collect()
     }
 
     async fn reembed_write(&self, target: &EmbeddingIdentity, rows: &[ReembedVectors]) -> anyhow::Result<()> {
