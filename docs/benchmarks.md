@@ -11,6 +11,10 @@ All numbers below are from one MacBook (Apple M2, 8 CPU threads, 24 GB), everyth
 Postgres 17 + pgvector in Docker, the quantized `bge-small-en-v1.5` embedding model on CPU,
 no GPU, no network calls, no LLM anywhere in the write or read path.
 
+The page was re-measured in full on 28 November 2026 (version 2.0.0-rc.2, roadmap goal
+[G38](roadmap.md#g38--benchmark-quality-honest-measurement-event-dates-complete-answers)).
+A number that is older says so.
+
 ## Headline results (retrieval)
 
 Default configuration: hybrid BM25 + vector search, two vectors per round, date-aware query
@@ -18,16 +22,18 @@ analysis (time-window probe: weight 0.15 for every in-window hit, +1.0 for the t
 
 | Dataset | Questions scored | session recall_any@5 | session recall_all@5 | session recall_all@10 | session nDCG@10 | round recall_all@10 | recall p50 / p95 |
 |---|---|---|---|---|---|---|---|
-| LongMemEval_S (500 q, ~50 sessions each) | 470 | 98.9 | **91.3** | **96.2** | **94.1** | 84.5 | 26 / 37 ms |
-| LoCoMo (10 conversations, 1,540 q) | 1,536 | 90.1 | **78.8** | **87.5** | **78.6** | 59.2 | 35 / 42 ms |
+| LongMemEval_S (500 q, ~50 sessions each) | 470 | 99.1 | **91.7** | **97.2** | **94.6** | 84.7 | 37 / 50 ms |
+| LoCoMo (10 conversations, 1,540 q) | 1,536 | 90.1 | **78.8** | **87.6** | **78.7** | 59.2 | 40 / 55 ms |
 
-Latency here is with cached vectors (no concurrent embedding); recall during a cold ingest,
-with four workers embedding on the same CPU, is 64 / 91 ms on LongMemEval_S.
+Latency here is with cached vectors (no concurrent embedding), on a machine that was not
+idle; recall during a cold ingest, with four workers embedding on the same CPU, was 64 / 91 ms
+on LongMemEval_S on 1 November and has not been measured again.
 
 LongMemEval abstention questions (`_abs`) and LoCoMo adversarial questions (category 5) have no
 evidence and are not scored for retrieval. *recall_all@k* is the stricter definition: every
 evidence session must be in the top k. Every report in `bench-results/` carries 95% bootstrap
-confidence intervals; on LongMemEval_S the interval for recall_all@5 is about ±2.7 points.
+confidence intervals; on LongMemEval_S the interval for recall_all@5 is 89.1 to 94.3.
+A run in which any recall was cut off by its deadline is refused, not scored.
 
 ### By question type
 
@@ -35,16 +41,16 @@ confidence intervals; on LongMemEval_S the interval for recall_all@5 is about ±
 |---|---|---|---|
 | single-session-user | 64 | 100.0 | 100.0 |
 | single-session-assistant | 56 | 100.0 | 100.0 |
-| single-session-preference | 30 | 93.3 | 100.0 |
-| knowledge-update | 72 | 98.6 | 100.0 |
-| multi-session | 121 | 86.0 | 94.2 |
-| temporal-reasoning | 127 | 83.5 | 91.3 |
+| single-session-preference | 30 | 96.7 | 100.0 |
+| knowledge-update | 72 | 100.0 | 100.0 |
+| multi-session | 121 | 86.0 | 96.7 |
+| temporal-reasoning | 127 | 83.5 | 92.9 |
 
 | LoCoMo | n | recall_all@5 | recall_all@10 |
 |---|---|---|---|
-| single-hop | 841 | 93.6 | 97.6 |
-| temporal | 321 | 87.2 | 94.7 |
-| open-domain | 92 | 46.7 | 63.0 |
+| single-hop | 841 | 93.6 | 97.7 |
+| temporal | 321 | 87.2 | 95.3 |
+| open-domain | 92 | 46.7 | 62.0 |
 | multi-hop | 282 | 35.8 | 57.1 |
 
 ### Against published retrieval baselines
@@ -55,19 +61,24 @@ all 500 M questions (470 scored) with the default retrieval, no LLM anywhere:
 
 | System | Split | session R@5 | session R@10 | session nDCG@10 | round R@5 | round R@10 |
 |---|---|---|---|---|---|---|
-| **MemHouse default (bge-small Q, no LLM)** | **M**, 470 q | 74.5 [70.4–78.3] | 84.7 [81.3–87.9] | **80.2** | 55.1 | 69.1 |
+| **MemHouse default (bge-small Q, no LLM)** | **M**, 470 q | 73.6 [69.8–77.7] | 84.3 [80.9–87.4] | **80.4** | 54.0 | 70.0 |
 | Contriever + LLM-extracted fact keys (paper's best) | M | **76.2** | **86.2** | 65.8 | – | – |
 | Stella V5 1.5B | M | 72.0 | 79.4 | 61.5 | **66.0** | **78.4** |
 | Contriever | M | 72.3 | 82.3 | 66.3 | 58.9 | 74.7 |
 | BM25 | M | 63.4 | 71.0 | 54.0 | 47.2 | 53.8 |
-| MemHouse default | S, 470 q | 91.3 | 96.2 | 94.1 | 84.5 ⁴ | |
+| MemHouse default | S, 470 q | 91.7 | 97.2 | 94.6 | 84.7 ⁴ | |
 
-On the like-for-like split MemHouse's session recall is on par with the paper's best retriever
-(1.5 points lower, inside the confidence interval) without its LLM key-extraction pass, and its
-ranking is much better (nDCG@10 +14). At round level it trails the 1.5B-parameter Stella model
-by 9–11 points; MemHouse uses a 33M-parameter quantized embedder on CPU. (An earlier 48-question
-sample read 79.2 / 89.6 and overstated this.) M recall is p50 234 / p95 342 ms with about 5,000
-vectors per subject, exact search.
+On the like-for-like split MemHouse's session recall is close to the paper's best retriever
+(2.6 points lower at rank 5, inside the confidence interval) without its LLM key-extraction
+pass, and its ranking is much better (nDCG@10 +14). At round level it trails the
+1.5B-parameter Stella model by 8 to 12 points; MemHouse uses a 33M-parameter quantized embedder
+on CPU. M recall is p50 91 / p95 147 ms with about 5,000 vectors per subject, exact search.
+Before whole assistant replies were stored (below) the same run read 74.5 / 84.7 session and
+55.1 / 69.4 round, at 72 / 115 ms: on a subject of 500 sessions the longer text costs a few
+questions at rank 5 and about 20 ms.
+
+With the optional cross-encoder reranker, on every tenth M question: session recall_all@5
+77.1 → 79.2, nDCG@10 82.3 → 87.9, round recall_all@5 58.3 → 62.5, at 1.7 s a recall.
 
 ⁴ round recall_all@10.
 
@@ -79,9 +90,10 @@ so there is no direct retrieval number to compare against; see [Answer accuracy]
 | | LongMemEval_S R_all@5 / @10 / nDCG@10 | LoCoMo R_all@5 / @10 / nDCG@10 |
 |---|---|---|
 | First full run (`full-q-hybrid`) | 81.1 / 86.4 / 85.8 | 73.6 / 84.4 / 71.7 |
-| Current default (`full-v7`) | **91.3 / 96.2 / 94.1** | **78.8 / 87.5 / 78.6** |
+| Default on 1 November (`full-v7`) | 91.3 / 96.2 / 94.1 | 78.8 / 87.5 / 78.6 |
+| Current default (28 November, `g38-final`) | **91.7 / 97.2 / 94.6** | **78.8 / 87.6 / 78.7** |
 
-Four changes, in order of impact:
+Four changes up to 1 November, in order of impact, and a fifth on 28 November:
 
 1. **Benchmark protocol fix.** The runner used to pass the question date as `as_of`, which is a
    *state filter*: it hid evidence stamped later on the same day as the question (40 of 127
@@ -94,6 +106,11 @@ Four changes, in order of impact:
    takes the closer of the two, so long assistant replies no longer drown out what the user said
    (temporal subset round recall_all@10: 47.2 → 51.2 before the protocol fix).
 4. **Date-aware query analysis** (below).
+5. **Whole assistant replies** (28 November). A round used to keep the first 1,200 characters
+   of an assistant reply; it now keeps all of it. The vector is still made from the first
+   part, the rest is found by keyword. LongMemEval_S session recall_all@10 96.2 → 97.2;
+   round recall_all@10 on preference questions 63.3 → 80.0, and on multi-session questions
+   69.4 → 66.1.
 
 ### Date-aware recall
 
@@ -109,17 +126,20 @@ Effect on the full datasets (default vs `--no-analysis`):
 
 | | R_any@5 | R_all@5 | R_all@10 | nDCG@10 | round R_all@10 |
 |---|---|---|---|---|---|
-| LongMemEval_S, default | **98.9** | **91.3** | **96.2** | **94.1** | **84.5** |
-| LongMemEval_S, off | 98.3 | **91.3** | 96.0 | 94.0 | 84.0 |
-| LongMemEval_S temporal, default / off | 98.4 / 96.1 | 83.5 / 83.5 | **91.3** / 90.6 | **90.7** / 89.8 | **82.7** / 79.5 |
-| LoCoMo, default | **90.1** | **78.8** | **87.5** | **78.6** | **59.2** |
+| LongMemEval_S, default | **99.1** | **91.7** | **97.2** | **94.6** | 84.7 |
+| LongMemEval_S, off | 98.7 | **91.7** | 97.0 | 94.4 | **85.1** |
+| LongMemEval_S temporal, default / off | **97.6** / 96.1 | 83.5 / 83.5 | **92.9** / 92.1 | **90.4** / 89.1 | 82.7 / 82.7 |
+| LoCoMo, default | **90.1** | **78.8** | **87.6** | **78.7** | **59.2** |
 | LoCoMo, off | 88.2 | 76.8 | 86.5 | 76.0 | 58.3 |
-| LoCoMo temporal, default / off | | **87.2** / 84.4 | **94.7** / 92.5 | | |
-| LongMemEval_M sample, default / off | 93.8 / 93.8 | 79.2 / **81.2** | 89.6 / 89.6 | 82.6 / 82.9 | 77.1 / 77.1 |
+| LoCoMo temporal, default / off | **90.0** / 87.5 | **87.2** / 84.4 | **95.3** / 92.8 | **81.4** / 78.4 | **71.7** / 71.3 |
+| LongMemEval_M sample (1 November), default / off | 93.8 / 93.8 | 79.2 / **81.2** | 89.6 / 89.6 | 82.6 / 82.9 | 77.1 / 77.1 |
 
-On LongMemEval_S and LoCoMo the default is equal or better on every metric; on LoCoMo temporal
-questions +2.8 R_all@5, on LongMemEval temporal questions +3.2 exact-turn recall (the turns the
-agent needs to answer). The M sample is within one question either way.
+On LoCoMo the default is better on every metric (temporal questions +2.8 R_all@5). On
+LongMemEval_S it is equal or better at session level (temporal questions +0.8 R_all@10, +1.3
+nDCG@10) and 0.4 lower on exact-turn recall over all questions; before whole replies were
+stored it was 0.5 higher there. The M sample is within one question either way, and on all
+127 temporal questions of M the probe changes nothing (64.6 / 75.6 with and without): a
+window that holds five sessions on S holds fifty on M.
 
 How the weights were chosen, on the 127 LongMemEval temporal-reasoning questions (LoCoMo and M
 were not used for tuning and serve as the check):
@@ -133,6 +153,12 @@ were not used for tuning and serve as the check):
 | **0.15 all + 1.0 top 3 (default)** | **98.4** | **83.5** | **91.3** | 90.7 | 82.7 | 69.6 |
 | 0.3 all + 1.0 top 3 | **98.4** | 81.9 | 89.8 | 90.1 | 83.5 | 70.0 |
 | sub-queries only (split "X or Y" comparisons) | 96.1 | 81.9 | 91.3 | 88.5 | 70.9 | 62.6 |
+
+This table is from 1 November; its rows reproduced on 28 November before whole replies were
+stored. Two notes for a re-run: `--window-weight 0` now switches the probe off, so the "only
+top 3" row needs `--window-weight 0.0001`; and the sub-query weight of the last row was not
+recorded. Scaling the boost by the number of sessions in the window was tried on 28 November
+and changed no metric on any of the three datasets, so it was not kept.
 
 Why a uniform window weight lowered strict recall_all: for questions such as "what sports event
 did I do two weeks ago", LongMemEval also lists same-topic sessions from *other* dates as
@@ -148,51 +174,68 @@ fusion, validity and governance filters, for every probe of the query together.
 
 | | p50 | p95 | p99 |
 |---|---|---|---|
-| End-to-end recall, LongMemEval_S, during ingest | 64 ms | 91 ms | 102 ms |
-| — SQL hybrid search in Postgres | 26 ms | 37 ms | 45 ms |
-| — query embedding on CPU | 38 ms | 59 ms | – |
-| End-to-end recall, LongMemEval_S, idle CPU | 26 ms | 37 ms | – |
-| End-to-end recall, LoCoMo, idle CPU | 35 ms | 42 ms | – |
-| Recall with cross-encoder rerank (top 20, 4 concurrent queries) | 2.6 s | 4.5 s | – |
+| End-to-end recall, LongMemEval_S, cached vectors | 37 ms | 50 ms | 57 ms |
+| — SQL hybrid search in Postgres | 12.3 ms | 20.7 ms | 26.5 ms |
+| — query embedding on CPU | 18.9 ms | 27.6 ms | 35.1 ms |
+| End-to-end recall, LoCoMo, cached vectors | 40 ms | 55 ms | 67 ms |
+| — SQL hybrid search in Postgres | 12.1 ms | 21.3 ms | 26.8 ms |
+| End-to-end recall, LongMemEval_M (about 5,000 vectors a subject) | 91 ms | 147 ms | 168 ms |
+| End-to-end recall, LongMemEval_S, during a cold ingest (1 November) | 64 ms | 91 ms | 102 ms |
+| Recall with cross-encoder rerank (top 20), one at a time | 1.6 s | 1.6 s | – |
+| Recall with cross-encoder rerank (top 20), four at once | 5.8 s | 5.9 s | 6.1 s |
+
+The machine was not idle for these runs; on 1 November, on a quiet one and with less text in
+each row, the search took 7 ms. Between 13 and 27 November the search had drifted to 15 ms on LoCoMo:
+the last step fetched each returned row through the wrong index when the planner had no
+statistics for the subject, and the candidates' vectors travelled as text arrays. Both were
+fixed on 28 November (20.5 → 11.7 ms in the same session). About 2.5 ms of what remains is
+the vectors returned for near-duplicate removal at the benchmark's k = 100.
 
 For orientation, the Mem0 paper measured search latency on LoCoMo for hosted services
 (network included): Mem0 148 / 200 ms, Zep 513 / 778 ms, LangMem 18 s / 60 s (p50 / p95).
 
 Ingest ran at about 30 rounds/s on LongMemEval_S (124k rounds, two vectors each) with
-4 workers on CPU; ingest never calls an LLM.
+4 workers on CPU (1 November); with the vectors cached it is about 1,170 rounds/s on
+LongMemEval_S and 2,470 on LoCoMo through the intake queue and the write gate. Ingest never
+calls an LLM.
 
 ## Ablations (50 LongMemEval_S questions, `--stride 10`)
 
-These ran before the protocol fix and before dual vectors, so absolute numbers are lower than
-the headline; they compare retrieval modes against each other.
+28 November 2026, on the current code.
 
-| Mode | session R_any@5 | session R_all@5 | session nDCG@10 | round nDCG@10 | recall p50 |
-|---|---|---|---|---|---|
-| keyword only, `ts_rank` | 95.7 | 63.0 | 75.3 | 53.4 | 9 ms |
-| keyword only, BM25 | 97.8 | 80.4 | 88.1 | 72.2 | 12 ms |
-| dense only | 95.7 | 80.4 | 85.9 | 62.0 | 57 ms |
-| hybrid | 95.7 | 80.4 | 86.8 | 66.1 | 60 ms |
-| hybrid + rerank, bge-reranker-base top 40 | 95.7 | 78.3 | 89.3 | 73.7 | 221 s ² |
-| hybrid + rerank, jina-reranker-v1-turbo-en top 20 | 97.8 | 80.4 | 90.6 | 73.9 | 2.6 s |
+| Mode | session R_any@5 | session R_all@5 | session nDCG@10 | round R_all@10 | round nDCG@10 | recall p50 |
+|---|---|---|---|---|---|---|
+| keyword only (BM25) | 97.8 | 87.0 | 92.2 | 78.3 | 71.2 | 14 ms |
+| dense only | 95.7 | 89.1 | 92.2 | 80.4 | 71.2 | 32 ms |
+| hybrid (default) | 100.0 | 91.3 | 95.4 | 87.0 | 74.5 | 40 ms |
+| hybrid + rerank, jina-reranker-v1-turbo-en top 20 ² | 100.0 | 91.3 | 95.9 | 87.0 | 80.5 | 1.6 s |
 
-² Before length-batched reranking; unusable on CPU, kept for the record.
+² Measured a few hours earlier, before whole replies were stored, when hybrid alone read
+94.2 / 84.8 / 73.3 on the last three quality columns; one recall at a time.
 
-The cross-encoder mainly improves *ordering* (round nDCG +8 points). It is opt-in
-(`[rerank] enabled = true`) because it costs about a second per recall on CPU. It runs under
-its own deadline (`[rerank] timeout_ms`, 5 s), not under the 450 ms of retrieval; a run in which
-a recall came back without reranking is counted and refused by `memhouse bench run`.
+The cross-encoder mainly improves *ordering* (round nDCG +7 points). It is opt-in
+(`[rerank] enabled = true`) because it costs more than a second per recall on CPU, and recalls
+queue for the one model. It runs under its own deadline (`[rerank] timeout_ms`, 5 s), not
+under the 450 ms of retrieval; past the deadline a recall returns the un-reranked results and
+says so. `memhouse bench run` counts such recalls and refuses to score the run, which is why
+the ablation command below lifts the deadline. The earlier `ts_rank` keyword mode is gone, and
+`bge-reranker-base` was unusable on CPU (221 s a recall).
 
 ## Where it is weak
 
-| Slice | session R_all@5 / @10 | Why |
-|---|---|---|
-| LoCoMo multi-hop | 35.8 / 57.1 | Raw-round retrieval; with enrichment, QA on these is 80.9 (facts carry the links). |
-| LoCoMo open-domain | 46.7 / 63.0 | Answers depend on world knowledge plus a hint in the dialogue (QA 69.8 with enrichment). |
-| LongMemEval_M round level | 55.1 / 69.1 | 33M-parameter embedder vs 1.5B for the best published retriever. |
-| LongMemEval temporal-reasoning | 83.5 / 91.3 | Mostly the labelling effect described above; the remaining misses need event-relative dates ("two weeks before the trip"), which the parser does not resolve. |
+A per-question reading of the 28 November runs, not a guess:
 
-Next steps on these slices: event-anchored dates (find the anchor event, then window around
-it) and entity-linked expansion for multi-hop questions.
+| Slice | session R_all@5 / @10 | What the failures are |
+|---|---|---|
+| LoCoMo multi-hop | 35.8 / 57.1 | The question names a category ("which cities"), the evidence names instances, spread over 2 to 15 sessions. 144 of the 181 failures found part of the evidence; 60% of the missed evidence turns share no content word with the question. With extraction, answers on these are 81.2. |
+| LoCoMo open-domain | 46.7 / 62.0 | Inference questions ("would she enjoy…"). For answers the reader is the limit, not retrieval: accuracy is the same with and without the evidence in context. |
+| LongMemEval_M round level | 54.0 / 70.0 | Ten times the history adds same-topic sessions. Of 144 failures, 90 had every evidence round in the top 50 (a ranking problem, which the reranker addresses) and 54 did not (a candidate problem, where a larger embedder would help). |
+| LongMemEval temporal-reasoning | 83.5 / 92.9 | Of the 21 failures at rank 5: 9 have the session of the asked period in the top 5 and miss other sessions the dataset lists; 7 order or total 3 to 6 events (3 need six sessions, so cannot pass at rank 5); 4 are true misses; 1 needs a date relative to another event. An earlier version of this page blamed event-relative dates for most of them; that was wrong. |
+| LongMemEval multi-session answers | 73.6 accuracy | Counts across sessions, mostly off by one. This slice fell on 28 November (below) and is the first thing to repair. |
+
+Next steps on these slices ([roadmap G26](roadmap.md#g26--quality-iteration-ii)): complete
+evidence for list and count questions, and entity and category tags on extracted facts for
+the multi-hop questions.
 
 ## Answer accuracy (QA)
 
@@ -201,31 +244,43 @@ the answer with each benchmark's published judging prompt. Models are called thr
 tokens and cost are the provider's own figures, recorded per call in `items.jsonl` and totalled
 in `report.md`.
 
-### Current results: async enrichment + answer prompt v2
+### Current results: async enrichment + answer prompt 3
+
+28 November 2026.
 
 | Dataset | Answer / judge model | Questions | **Accuracy** | Enrichment cost | QA cost |
 |---|---|---|---|---|---|
-| LongMemEval_S | gpt-4o / gpt-4o | 500 | **86.0** [83.0–88.8] | **$1.54** (21,002 sessions) | $7.33 |
-| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.7** [81.8–85.5] | **$0.03** (272 sessions) | $0.70 |
+| LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2] | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
+| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7] | about $0.03 (272 sessions) | $0.77 |
 
-Both rows use the same final configuration. Enrichment cost is paid once: the reruns read every
-extraction from the cache (LongMemEval_S rerun: 9 new LLM calls, $0.001).
+Enrichment cost is paid once per extraction prompt: a rerun reads every extraction from the
+cache. The LoCoMo run is on the shipped answer instructions; the LongMemEval_S run was made
+one commit earlier, before their counting rule was changed back to "read the facts and the
+excerpts together" (measured on half of the multi-session questions only: 46 of 61 against 43).
 
-What changed against the first QA runs (77.0 and 68.4):
+The same code and models scored 85.2 and 82.1 at the start of that day, and 86.0 and 83.7 on
+1 November (answer prompt 2): the answer models as served drift by a point or so, and two
+identical LoCoMo runs differ on 65 of 1,540 verdicts but only 0.2 points in total.
+
+What the configuration is:
 
 1. **Asynchronous enrichment** ([architecture](architecture.md#enrichment-asynchronous-llm-fact-extraction-optional)):
    every ingested session is queued; `qwen/qwen3.7-flash` extracts short, dated facts in the
-   background (**$0.000073 per session**, 2,341 ms p50 per call, facts searchable p50 18 s after
-   ingest). 110k facts for LongMemEval_S. Recall never waits: 500 recalls made while 23,768 jobs
-   were still queued took 42 ms p50.
-2. **Answer context:** the 10 best conversation rounds plus the 50 best facts (a facts-only
-   recall), and the dates recall resolved for the question's time phrases ("last Saturday" =
-   2023-04-15).
-3. **Answer prompt v2:** guidance for time arithmetic, counting across sessions, personalised
-   advice, and a premise check: every specific thing the question names (item, place, employer,
-   job title, second item in "A and B") must be in the memories, otherwise the answer is "not
-   enough information". That check took abstention from 53.3 to 83.3 (run `final-lme-s-v3`;
-   the run before it, without the check, scored 83.2 overall).
+   background (about **$0.00008 per session**, 1.9 s p50 per call). 100k facts for
+   LongMemEval_S. Recall never waits for it.
+2. **Event dates** (28 November). A fact about something that happened states the resolved
+   date in its text and carries it as its event time, so "last Friday" is stored as that
+   Friday's date. Until then a reader often gave the date of the conversation.
+3. **Whole assistant replies** (28 November): a detail far down a long reply used to be
+   stored nowhere.
+4. **Answer context:** the 10 best conversation rounds plus the 50 best facts, the dates
+   recall resolved for the question's time phrases, each fact naming the excerpt it was read
+   from, and an extracted fact that a later one restates marked as the earlier statement.
+5. **Answer instructions** (answer prompt 3, the text the product gives callers in
+   `instructions` and in the MCP server instructions): time arithmetic from event dates,
+   counting each event once, personalised advice, inference questions answered as inference,
+   and the premise check of prompt 2 (every specific thing the question names must be in the
+   memories, otherwise "not enough information").
 
 Published results with the same answer model (vendor-reported unless noted):
 
@@ -238,7 +293,7 @@ Published results with the same answer model (vendor-reported unless noted):
 | Supermemory | 81.6 |
 | Hindsight (GPT-OSS-20B answer, -120B judge) | 83.6 |
 | Mastra Observational Memory (Redis reproduced) | 84.2 |
-| **MemHouse** | **86.0** |
+| **MemHouse** | **88.6** |
 
 | LoCoMo, GPT-4o-mini | Accuracy |
 |---|---|
@@ -248,37 +303,49 @@ Published results with the same answer model (vendor-reported unless noted):
 | Zep (vendor; Mem0 measured 66.0) | 75.1 |
 | MemOS | 75.8 |
 | Hindsight (GPT-OSS-20B / -120B) | 83.2 |
-| **MemHouse** | **83.7** |
+| **MemHouse** | **83.9** |
 | EverMemOS (GPT-4.1-mini) | 92.3 |
 
-On LongMemEval_S MemHouse scores above every published GPT-4o result we know of, including
-Mastra (84.2, inside our 95% interval of 83.0–88.8) and Supermemory (81.6, below it). On LoCoMo
-it is ahead of every published GPT-4o-mini result; Hindsight's 83.2 used other models, and
-EverMemOS reports 92.3 with the stronger GPT-4.1-mini. All vendor numbers are self-reported
-except where a re-run is noted.
+On LongMemEval_S MemHouse scores above every published GPT-4o result we know of; Mastra's
+84.2 is below our 95% interval of 85.8–91.2. On LoCoMo it is ahead of every published
+GPT-4o-mini result; Hindsight's 83.2 used other models, and EverMemOS reports 92.3 with the
+stronger GPT-4.1-mini. All vendor numbers are self-reported except where a re-run is noted,
+and were collected on 1 November.
 
-By question type, first run → current:
+By question type:
 
-| LongMemEval_S | n | first run | **now** |
-|---|---|---|---|
-| single-session-user | 64 | 96.9 | 96.9 |
-| knowledge-update | 72 | 87.5 | 90.3 |
-| single-session-assistant | 56 | 85.7 | 89.3 |
-| **temporal-reasoning** | 127 | 80.3 | **89.0** |
-| abstention | 30 | 76.7 | 83.3 |
-| multi-session | 121 | 62.0 | 78.5 |
-| single-session-preference | 30 | 40.0 | 66.7 |
+| LongMemEval_S | n | first run | 1 November | 28 November, before | **now** |
+|---|---|---|---|---|---|
+| knowledge-update | 72 | 87.5 | 90.3 | 88.9 | **100.0** |
+| single-session-assistant | 56 | 85.7 | 89.3 | 89.3 | **100.0** |
+| temporal-reasoning | 127 | 80.3 | 89.0 | 85.8 | **92.1** |
+| single-session-user | 64 | 96.9 | 96.9 | 93.8 | 92.2 |
+| single-session-preference | 30 | 40.0 | 66.7 | 63.3 | **83.3** |
+| abstention | 30 | 76.7 | 83.3 | 86.7 | 83.3 |
+| multi-session | 121 | 62.0 | 78.5 | 81.0 | 73.6 |
 
-| LoCoMo | n | first run | **now** |
-|---|---|---|---|
-| single-hop | 841 | 77.1 | 90.2 |
-| multi-hop | 282 | 59.6 | 79.8 |
-| **temporal** | 321 | 60.7 | 75.1 |
-| open-domain | 92 | 43.8 | 66.7 |
+| LoCoMo | n | first run | 1 November | 28 November, before | **now** |
+|---|---|---|---|---|---|
+| single-hop | 841 | 77.1 | 90.2 | 89.2 | 88.2 |
+| multi-hop | 282 | 59.6 | 79.8 | 75.9 | **81.2** |
+| temporal | 321 | 60.7 | 75.1 | 73.5 | **79.8** |
+| open-domain | 96 | 43.8 | 66.7 | 67.7 | 67.7 |
 
-Temporal questions, the original weak spot, are now the third-best LongMemEval type. The
-weakest remaining slices are personalised advice (preference, 66.7; it was 80.0 before the
-premise check made the model more cautious) and LoCoMo temporal and open-domain questions.
+What this shows, and what it does not:
+
+- **Three causes found by reading the wrong answers are fixed.** Knowledge updates (both the
+  old and the new value were in the context), questions about what the assistant said (the
+  reply was cut), and dates (the day it was said, not the day it happened).
+- **Multi-session counting got worse: nine questions.** Undercounts among the wrong answers
+  went from 10 to 19; with the facts-first counting rule the reader stopped at the facts. The
+  rule was changed back after the full run, which recovers part of it on a half sample; the
+  rest is not explained yet. It is the open item of this page.
+- **The two datasets disagree about a near-miss premise.** A wording of the refusal rule
+  that lets the reader answer from a near match scored 85.4 on LoCoMo and failed half of a
+  sample of LongMemEval's abstention questions. The shipped instructions keep the strict
+  check, which costs LoCoMo about a point and a half, mostly single-hop refusals.
+- **Open-domain questions did not move**: they need an inference the reader declines to make
+  under the strict check.
 
 ### Tiered extraction: what is measured and what is not
 
@@ -310,24 +377,24 @@ results above are from before them.
 
 | p50 / p95 | LongMemEval_S | LoCoMo |
 |---|---|---|
-| Memory recall only (local) | 27 / 40 ms | 109 / 127 ms ³ |
-| Answer-model call alone (OpenRouter) | 1,260 / 2,317 ms | 1,494 / 2,653 ms |
-| Recall + answer (what an agent waits for) | 1,289 / 2,345 ms | 1,595 / 2,736 ms |
+| Memory recall only (local) | 43 / 70 ms | 52 / 68 ms ³ |
+| Answer-model call alone (OpenRouter) | 1,111 / 2,154 ms | 1,541 / 3,545 ms |
+| Recall + answer (what an agent waits for) | about 1,150 / 2,220 ms | about 1,590 / 3,610 ms |
 
-Memory is about 3–8% of what an agent waits for; the rest is the LLM provider. The judge call is
+Memory is about 3–4% of what an agent waits for; the rest is the LLM provider. The judge call is
 benchmark-only and not included. Enrichment runs in the background and adds nothing here.
 
-³ Recall during the QA run shares the CPU with ingest, fact embedding and 16 enrichment workers;
-on an idle machine LoCoMo recall is 35 ms.
+³ Recall in a QA run searches rounds and facts; a retrieval-only run is 40 ms. The recall +
+answer row is the sum of the two rows above it.
 
 Reproduce (needs an OpenAI-compatible key, given for the run as shown in
 [where benchmarks run](#where-benchmarks-run); `--max-cost-usd` stops a run that overspends):
 
 ```bash
 memhouse bench run --dataset longmemeval-s --qa --enrich --llm-base-url https://openrouter.ai/api/v1 \
-  --answer-model openai/gpt-4o --judge-model openai/gpt-4o --enrich-max-cost-usd 2.5 --max-cost-usd 12
+  --answer-model openai/gpt-4o --judge-model openai/gpt-4o --answer-prompt 3 --enrich-max-cost-usd 2.5 --max-cost-usd 12
 memhouse bench run --dataset locomo --qa --enrich --llm-base-url https://openrouter.ai/api/v1 \
-  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --enrich-max-cost-usd 0.3 --max-cost-usd 2
+  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.3 --max-cost-usd 2
 ```
 
 ## Synthetic timeline suites
@@ -419,8 +486,9 @@ memhouse bench run --suite reference.yaml --embedding-model bge-small-en-v1.5-on
 
 ## Lite profile
 
-The same engine on one SQLite file ([lite.md](lite.md)). 21 November 2026, a laptop busy with
-other work.
+The same engine on one SQLite file ([lite.md](lite.md)). Quality table: 21 November 2026,
+reproduced on 28 November before whole replies were stored (with them, LongMemEval_S stride 10
+reads round R_all@10 87.0 on Lite as on Postgres). Footprint: 28 November 2026.
 
 **Retrieval quality** is that of Postgres within the guard's limits (`bge-small-en-v1.5-onnx-Q`,
 the same runs as the guard's free tier, `--database-url sqlite:<file>`):
@@ -440,14 +508,14 @@ fusion) with a stand-in embedder, so the numbers are the engine's and the store'
 
 | Requirement | Target | Measured |
 |---|---|---|
-| Binary, without models | ≤ 100 MB | 60.5 MB |
-| Resident memory with the store loaded | ≤ 256 MB | 52 MB |
-| Recall p95, on a 10,000-memory subject | ≤ 50 ms | 35.5 ms (p50 34.7) |
-| Write acknowledgement p95 | ≤ 20 ms | 3.8 ms (p50 3.2), one write at a time |
+| Binary, without models | ≤ 100 MB | 68.1 MB |
+| Resident memory with the store loaded | ≤ 256 MB | 53 MB |
+| Recall p95, on a 10,000-memory subject | ≤ 50 ms | 34.7 ms (p50 34.1) |
+| Write acknowledgement p95 | ≤ 20 ms | 5.0 ms (p50 3.1), one write at a time |
 | A gated memory is recallable | ≤ 2 s | 97 ms p95 |
 
 - **A burst is slower to acknowledge.** 200 writes sent back to back on a 10,000-memory
-  subject were acknowledged in 123 ms at p95 (p50 34 ms): each acknowledgement then waits for
+  subject were acknowledged in 94 ms at p95 (p50 33 ms): each acknowledgement then waits for
   the pipeline work of the writes before it, on the store's single writer. Nothing is lost or
   reordered; it is the reason to choose Standard for write-heavy use.
 - **Recall time is the vector scan.** Lite scores every vector of the subject exactly: about
@@ -458,8 +526,8 @@ fusion) with a stand-in embedder, so the numbers are the engine's and the store'
   about 850 MB of resident memory with one session on this machine (1.6 GB with the automatic
   four sessions), against 394 MB in the technology spike; the difference is not explained yet.
   With a remote embedding API no model is loaded.
-- The database file is 649 MB for 100,000 memories (6.6 KB each: text, the full-text index,
-  half-precision and bit vectors); the load ran at 818 rounds per second.
+- The database file is 653 MB for 100,000 memories (6.6 KB each: text, the full-text index,
+  half-precision and bit vectors); the load ran at 806 rounds per second.
 
 ```bash
 memhouse bench footprint --memories 100000 --per-subject 10000
@@ -473,26 +541,26 @@ beside the configured database (`memhouse_bench_<model>.db`), never on the datab
 ### Migration at size
 
 `memhouse migrate` ([operations.md](operations.md#moving-between-profiles)) measured by
-`memhouse bench migrate`, Lite to Postgres, on 25 November 2026: one run, on a laptop that was
-also running a CI job. The source is synthetic: 1,000,000 records with 384-dimension vectors
+`memhouse bench migrate`, Lite to Postgres, on 28 November 2026: one run. The source is synthetic: 1,000,000 records with 384-dimension vectors
 and 1,000,000 audit events in a 2.7 GB file.
 
 | | |
 |---|---|
-| Dry run | 21.3 s |
-| Copy: records with their vectors, every other table, the audit log | 63.4 s |
-| Verification: every record read back and compared by hash, tables row for row, the audit chain | 45.7 s |
-| The whole migration, which is the downtime | 120.1 s (8,327 records a second) |
-| PROF-03: downtime per million records | 2.0 min (target ≤ 5) |
+| Dry run | 8.0 s |
+| Copy: records with their vectors, every other table, the audit log | 57.3 s |
+| Verification: every record read back and compared by hash, tables row for row, the audit chain | 28.0 s |
+| The whole migration, which is the downtime | 92.3 s (10,833 records a second) |
+| PROF-03: downtime per million records | 1.5 min (target ≤ 5) |
 | Records differing after the copy | 0 of 1,000,000 |
 | Vectors compared on a sample | 50,000, identical |
 
-At 100,000 records: Lite to Postgres 11.0 s, Lite to Lite 14.9 s. Postgres to Lite and Lite to
+At 100,000 records (25 November): Lite to Postgres 11.0 s, Lite to Lite 14.9 s. Postgres to Lite and Lite to
 Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 18 checks; all pass:
+`memhouse bench run --suite governance` runs 100 checks on Postgres (95 apply to Lite); all
+pass, and [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),
 PII canaries in storage (0 of 5), subject and tenant isolation (0 cross hits), deletion and
 subject erasure (0 remaining, including both cached vectors per round), stale facts (0%),
@@ -512,7 +580,7 @@ memhouse bench download longmemeval-s
 memhouse bench run --dataset longmemeval-s --embedding-model bge-small-en-v1.5-onnx-Q --label full-v7
 memhouse bench run --dataset locomo --embedding-model bge-small-en-v1.5-onnx-Q --label full-v7
 memhouse bench run --dataset longmemeval-s --embedding-model bge-small-en-v1.5-onnx-Q --no-analysis --label full-v7-noanalysis
-memhouse bench download longmemeval-m && memhouse bench run --dataset longmemeval-m --stride 10 --embedding-model bge-small-en-v1.5-onnx-Q --label m50-v7
+memhouse bench download longmemeval-m && memhouse bench run --dataset longmemeval-m --embedding-model bge-small-en-v1.5-onnx-Q --label m-full   # all 500 questions, about 75 minutes with vectors to compute; --stride 10 for a sample
 memhouse bench run --dataset longmemeval-s --types temporal-reasoning --window-weight 0.15 --window-top 3 --window-top-weight 1.0 --label tr-sweep
 memhouse bench run --dataset longmemeval-s --stride 10 --mode dense --label s50-dense   # ablations
 memhouse bench run --dataset longmemeval-s --stride 10 --rerank --rerank-timeout-ms 0 --label s50-rerank   # no rerank deadline: four recalls at once queue for one model

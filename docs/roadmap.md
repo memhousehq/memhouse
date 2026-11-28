@@ -5,7 +5,7 @@
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
 | Date | 13 November 2026 |
-| Progress | 20 of 38 goals done; G38 (benchmark quality) in progress; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Progress | 21 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 97 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 100 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18);
@@ -171,10 +171,10 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 97 / 97 (27 November 2026, G22) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 100 / 100 (28 November 2026, G38) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
-| | session nDCG@10 | 94.2 | drops by more than 2.0 |
-| | round recall_all@10 | 84.8 | drops by more than 2.2 |
+| | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
+| | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
 | | SQL search p50 | 9.7 ms | rises by more than 50% and 5 ms |
 | | recall p95 | 63 ms | doubles |
 | LoCoMo (1,536 scored) | session recall_all@5 | 78.8 | drops by more than 1.0 |
@@ -192,10 +192,10 @@ including the governance suite.
 | | plans and guesses not committed | 100.0 | drops by more than 1.0 |
 | | file-touched questions answered with the linked memory | 100.0 | drops at all |
 | | memories about a changed file withheld | 100.0 | drops at all |
-| LoCoMo + enrich (T2) | round recall_all@10 | 66.0 | drops by more than 1.0 |
-| | session recall_all@5 | 79.6 | drops by more than 1.0 |
-| LoCoMo QA (T3) | accuracy, GPT-4o-mini | 83.7 (81.8–85.5) | drops by more than 1.5 |
-| LongMemEval_S QA (T4) | accuracy, GPT-4o | 86.0 (83.0–88.8) | drops by more than 2.0 |
+| LoCoMo + enrich (T2) | round recall_all@10 | 66.1 (28 November 2026, G38) | drops by more than 1.0 |
+| | session recall_all@5 | 80.9 (28 November 2026, G38) | drops by more than 1.0 |
+| LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38) | drops by more than 1.5 |
+| LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38) | drops by more than 2.0 |
 
 The values and thresholds live in `bench/baselines.json`; `memhouse bench guard` applies them.
 
@@ -392,7 +392,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 **E. Governance, connectors, templates**
 
 - [x] [G22 — Governance II](#g22--governance-ii) (27 November 2026)
-- [ ] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (added 28 November 2026; runs before G23)
+- [x] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (28 November 2026; added that day, ahead of G23)
 - [ ] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers)
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
@@ -1493,7 +1493,7 @@ which is named.
   (development guide, "Benchmark a change").
 - **Deliverables:**
   - [x] confidence score on extracted facts; escalation path to a larger model with a per-tenant cap (20 November 2026; not yet run with a real large model)
-  - [ ] preference-aware fact extraction and recall (the cause of the 80.0 → 66.7 drop after the premise check)
+  - [x] preference-aware fact extraction and recall (the cause of the 80.0 → 66.7 drop after the premise check). Done in G38, 28 November 2026: 83.3 with the whole reply stored and answer prompt 3
   - [ ] multi-session aggregation (counting, dedup across sessions) at fact level
   - [ ] results added to `docs/benchmarks.md`
   - [ ] corrections supersede what they correct: the stale-fact rate on the synthetic suites (76% on the 500-conversation reference suite, found by G13) brought down, and the suites replayed as ingested conversations with enrichment (added from G13, 13 November 2026). Half done, 20 November 2026: the rate is 14.0% on the reference suite; the ingested replay is built (`memhouse bench run --suite … --enrich`) and has not been run with a real extractor
@@ -2954,7 +2954,7 @@ hosted checks; what changed:
 
 #### G38 — Benchmark quality: honest measurement, event dates, complete answers
 
-- [ ] **Done**
+- [x] **Done** (28 November 2026; two targets missed, recorded in the last Result)
 
 > `/goal Make the benchmark numbers trustworthy again and raise the weak slices where a user would notice: find and fix the Postgres search-time drift that fails the T1 guard; stop scoring a timed-out recall as a miss and give the reranker a deadline it can meet; resolve relative dates to event dates at extraction; keep the whole of a long assistant reply; return complete evidence for list and count questions; keep only the current value of an updated fact in the answer context; publish the recommended answer instructions. Measure each change on a sample, confirm on the full sets, keep paid runs inside the approved budget. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -2970,20 +2970,20 @@ hosted checks; what changed:
   where this goal's changes cover them; QUAL-11 reporting. No requirement ID moves.
 - **Deliverables:**
   - **Measurement**
-    - [ ] the Postgres search-time drift (LoCoMo SQL search p50 7.5 ms on 1 November, 15.3 ms now) traced to the change that caused it, with query plans before and after; fixed, or the cost accepted with its reason and the baseline moved
-    - [ ] `memhouse bench run` counts recalls degraded by the deadline, reports them, and refuses to score a run that has any (a slow machine must not lower a quality number silently)
-    - [ ] the reranker has its own deadline, so `[rerank] enabled = true` under the default configuration returns reranked results and not an empty recall; documented with its latency
-    - [ ] `docs/benchmarks.md` re-measured in full and corrected where it no longer matches the code (97 governance checks, the removed `ts_rank` mode, `--window-weight 0`, the cause of the remaining temporal misses)
+    - [x] the Postgres search-time drift (LoCoMo SQL search p50 7.5 ms on 1 November, 15.3 ms now) traced to the change that caused it, with query plans before and after; fixed, or the cost accepted with its reason and the baseline moved
+    - [x] `memhouse bench run` counts recalls degraded by the deadline, reports them, and refuses to score a run that has any (a slow machine must not lower a quality number silently)
+    - [x] the reranker has its own deadline, so `[rerank] enabled = true` under the default configuration returns reranked results and not an empty recall; documented with its latency
+    - [x] `docs/benchmarks.md` re-measured in full and corrected where it no longer matches the code (97 governance checks, the removed `ts_rank` mode, `--window-weight 0`, the cause of the remaining temporal misses)
   - **Quality a user would notice**
-    - [ ] event dates: an extracted fact about something that happened "last Friday" carries the resolved date in its text and as its event time, with the date it was said kept as the observation time; the rules tier resolves the same phrases without a model
-    - [ ] long assistant replies are stored whole: the text past `memory.assistant_chars` is kept and can be recalled, without more than one result per round in a recall
-    - [ ] complete evidence for list and count questions ("how many", "which", "all the"): more, shorter evidence from the sessions already found, within the caller's token budget, and no fact counted twice with its source excerpt
-    - [ ] an extracted fact that updates a value retires the older one, or the answer context marks which is current (G14's open half of "corrections supersede what they correct", for extracted facts)
-    - [ ] the recommended answer instructions (refuse on an unknown named entity, answer inference questions, count from facts once) shipped where callers get them, and used by the QA runs as answer prompt v3
+    - [x] event dates: an extracted fact about something that happened "last Friday" carries the resolved date in its text and as its event time, with the date it was said kept as the observation time; the rules tier resolves the same phrases without a model
+    - [x] long assistant replies are stored whole: the text past `memory.assistant_chars` is kept and can be recalled, without more than one result per round in a recall
+    - [ ] ~~complete evidence for list and count questions ("how many", "which", "all the"): more, shorter evidence from the sessions already found, within the caller's token budget,~~ and no fact counted twice with its source excerpt. Half done, 28 November 2026: a fact in the answer context names the excerpt it was read from, and the instructions say to count an event once. The evidence expansion was not built and moved to G26 with the multi-session regression it has to repair
+    - [x] an extracted fact that updates a value retires the older one, or the answer context marks which is current (G14's open half of "corrections supersede what they correct", for extracted facts)
+    - [x] the recommended answer instructions (refuse on an unknown named entity, answer inference questions, count from facts once) shipped where callers get them, and used by the QA runs as answer prompt v3
   - **Evaluated, kept only if it holds on all three sets**
-    - [ ] the date-window boost scaled by how many sessions the window holds (free to evaluate; tuned on LongMemEval_S, so judged on LoCoMo and LongMemEval_M only)
-    - [ ] the reranker on LongMemEval_M, stride 10, once it can run (90 of the 144 round-level failures have all their evidence in the top 50)
-  - [ ] governance checks for the new safety properties: an event date is never later than the date it was said; a retired fact value is not in the answer context; the tail of a long reply is erased with its round
+    - [x] the date-window boost scaled by how many sessions the window holds (free to evaluate; tuned on LongMemEval_S, so judged on LoCoMo and LongMemEval_M only)
+    - [x] the reranker on LongMemEval_M, stride 10, once it can run (90 of the 144 round-level failures have all their evidence in the top 50)
+  - [x] governance checks for the new safety properties: an event date is never later than the date it was said; a retired fact value is not in the answer context; the tail of a long reply is erased with its round
 - **Not in this goal, and why:** entity and category tags on facts (the largest lever on LoCoMo
   multi-hop retrieval, 35.8 / 57.1, but it needs a tag vocabulary in all 24 language packs:
   planned in G26); a larger optional embedder (G26, measured only); event-anchored date
@@ -3047,6 +3047,121 @@ hosted checks; what changed:
     - *LongMemEval_M round level (55.1 / 69.4).* Ten times the haystack adds same-topic
       sessions. Of 144 failures, 90 have every evidence round in the top 50 (ranking) and
       54 do not (candidates).
+- **Result (2026-11-28), measurement.**
+  - **The search-time drift had two causes, each about half** (query plans and per-part
+    timings on the benchmark database). (1) The last step of the recall statement fetched each
+    returned row with `id`, tenant and subject in one filter; for a subject the planner has no
+    statistics on (every new subject), the primary key and the content-hash index cost the
+    same, and the planner took the hash index and filtered about 340 rows per returned row
+    (41,524 buffer hits a recall). The fetch is now by primary key, with the subject filter
+    applied outside it; the plan check `recall_plan_scoped` holds. (2) Since G12 a recall
+    returns the vectors of its candidates for near-duplicate removal, as `real[]`: 427 kB a
+    result at k = 100. They now travel in pgvector's binary form (245 kB), the same values bit
+    for bit. LoCoMo search p50 in one busy session: 20.5 ms before, 15.6 with either fix, 11.7
+    with both, 9.3 with no vectors returned (which prices ECON-03's near-duplicate removal at
+    about 2.5 ms at k = 100). Not undone: G19's per-call planning (about 1.4 ms), because kept
+    statements were far slower. Every LoCoMo question has the same metrics before and after.
+    The tier 1 guard passes without `--skip-latency`: search p50 11.9 ms on LoCoMo (limit
+    14.0) and 13.2 on LongMemEval_S stride 10 (limit 14.7), on a machine that was not idle.
+    The latency baselines (9.0 and 9.7 ms) are kept.
+  - **A run with a recall degraded by the deadline is refused**, not scored: `bench run` counts
+    them (`degraded_recalls` in `summary.json`), exits non-zero and writes no quality values
+    unless `--allow-degraded` is given; the guard fails on such a run and will not take
+    baselines from it.
+  - **Reranking has its own deadline**, `[rerank] timeout_ms` (5 s). Past it, or when the
+    reranker fails, the recall returns the fused results in fused order with `rerank_skipped`
+    set, in the answer, the explanation and the trace (API 1.12.0); never an empty result. The
+    `degradation` governance check covers a hanging, failing and slow reranker. Measured: one
+    rerank of the top 20 takes about 1.6 s alone on this machine, and recalls queue for the one
+    model, so four at once exceed 5 s: the ablation runs with `--rerank-timeout-ms 0`.
+- **Result (2026-11-28), quality.**
+  - **Event dates.** Extraction prompt `facts-v2`: a fact about something that happened
+    states the resolved date in its text and carries it as `occurred_at` and
+    `metadata.event_date`; `observed_at` keeps the day it was said; a date later than the
+    session is dropped, not clamped; a phrase that cannot be resolved leaves the event time
+    unset. The rules tier (`query::event_dates`) resolves "yesterday", "N days/weeks/months/
+    years ago", "last Friday", "last week/month/year" and "last weekend" from the language
+    packs' existing time phrases, for the extractor, for directly written statements (in
+    metadata only: moving `occurred_at` would change supersession order) and under each
+    excerpt of the answer context. Tested in English only.
+  - **A long reply is stored whole**, in its round's own record (no continuation chunks: 70%
+    of LongMemEval's assistant replies are over 1,200 characters, and chunks would have
+    doubled the records). The vector and the deduplication hash are made from the former
+    head (`metadata.vector_chars`), so a conversation ingested before is not stored twice;
+    the rest is keyword-indexed. Erasure, retention, holds and export are unchanged, because
+    it is one record; no schema change. Rounds stored before keep their cut text.
+  - **The current value.** The retirement bar for extracted facts is not lowered (G14 found
+    that costs recall). The answer context marks an extracted fact that a later one restates
+    as an earlier statement (`pack::earlier_statements`: cosine 0.8 or more, said on
+    different days, neither a dated event).
+  - **The answer context and instructions are part of the product**: `render_format =
+    "context"`, `RecallResult.instructions` and the MCP server instructions carry the
+    recommended answer instructions (API 1.13.0; `[memory] context_whole_rounds`, default 3).
+    The QA runner uses the same text as `--answer-prompt 3`.
+  - **Governance: 100 checks** (Lite 95 applicable): `event_dates`, `current_value`,
+    `long_reply`.
+  - **Evaluated and not kept:** scaling the date-window boost by the sessions in the window
+    changed no metric on LongMemEval_S, LoCoMo or LongMemEval_M stride 10, and a minimum
+    topical score cost 0.1 on two of them. **Evaluated, no default changed:** the reranker on
+    LongMemEval_M stride 10 (no deadline, one recall at a time): session recall_all@5 77.1 →
+    79.2, nDCG@10 82.3 → 87.9, round recall_all@5 58.3 → 62.5, recall_all@10 unchanged, 1.7 s
+    a recall.
+  - **Answer accuracy** (answer prompt 3; the starting point is the first Result above):
+
+    | LongMemEval_S, GPT-4o | n | 28 November, before | after |
+    |---|---|---|---|
+    | all | 500 | 85.2 | **88.6** [85.8–91.2] |
+    | knowledge-update | 72 | 88.9 | 100.0 |
+    | single-session-assistant | 56 | 89.3 | 100.0 |
+    | temporal-reasoning | 127 | 85.8 | 92.1 |
+    | single-session-preference | 30 | 63.3 | 83.3 |
+    | single-session-user | 64 | 93.8 | 92.2 |
+    | abstention | 30 | 86.7 | 83.3 |
+    | multi-session | 121 | 81.0 | **73.6** |
+
+    | LoCoMo, GPT-4o-mini | n | 28 November, before | after |
+    |---|---|---|---|
+    | all | 1,540 | 82.1 | **83.9** [82.1–85.7] |
+    | single-hop | 841 | 89.2 | 88.2 |
+    | multi-hop | 282 | 75.9 | 81.2 |
+    | temporal | 321 | 73.5 | 79.8 |
+    | open-domain | 96 | 67.7 | 67.7 |
+
+    The LongMemEval_S run was made one commit before the last change to the instructions
+    (counting from facts and excerpts together, not facts first); the LoCoMo run is on the
+    final text. The budget did not allow a second full LongMemEval_S run.
+  - **Retrieval** (no model): LongMemEval_S session recall_all@5 / @10 / nDCG@10 91.7 / 97.2 /
+    94.6 (was 91.3 / 96.2 / 94.1), round recall_all@10 84.7; LoCoMo unchanged (78.8 / 87.6 /
+    78.7; 59.2). LongMemEval_M, all 500 questions: session 73.6 / 84.3 (was 74.5 / 84.7; four
+    and two questions), nDCG@10 80.4 (80.2), round 54.0 / 70.0 (55.1 / 69.4); recall p50 91 ms
+    (was 72): the whole replies make the keyword index of a 500-session subject larger.
+    Baselines moved up for LongMemEval_S stride 10 (nDCG@10 95.4, round recall_all@10 87.0)
+    and LoCoMo with extraction (80.9 / 66.1).
+  - **Targets.** Met: the guard without `--skip-latency`; LongMemEval_S at least 87.0 (88.6)
+    with single-session-assistant at least 94 (100.0); LoCoMo temporal at least 78 (79.8).
+    **Missed:**
+    - *LoCoMo at least 84.5: 83.9.* A first wording of the refusal rule ("refuse only
+      when…") scored 85.4, and failed half of a sample of LongMemEval's abstention questions.
+      The two datasets want opposite behaviour when a question's premise nearly matches a
+      memory: LoCoMo's reference answers accept the near match, LongMemEval's abstention
+      questions punish it. The shipped instructions keep the stricter check.
+    - *No type more than one question down: multi-session lost nine* (81.0 → 73.6), and
+      abstention and single-session-user one each. Undercounts among the wrong multi-session
+      answers went from 10 to 19: the reader stopped at the facts. The last change to the
+      instructions restores reading both; on every second multi-session question it gave 46
+      of 61 correct, against 43 before it and 49 on the starting code, so it explains part of
+      the fall. The rest is not diagnosed (the new extraction wording or the context format).
+      Repairing it, with the evidence expansion this goal did not build, is a deliverable of
+      G26.
+  - **Not done:** the question-shape rule and evidence expansion for list and count questions
+    (moved to G26); `occurred_at` of a directly written statement stays the day it was said;
+    the instructions and the event-date tests are English only; a round redacted again under
+    a changed policy keeps its old `vector_chars`, untested.
+  - **Paid spend for the goal: $28.37 at most** of the $30 approved ($8.83 for the starting
+    point; $19.54 for the changes, of which $0.27 is an upper estimate for two extraction dry
+    runs stopped before they reported).
+  - **Guard:** `cargo xtask ci` in full on the final code; tier 2 passed; T3 and T4 are the
+    two tables above.
 
 #### G23 — Context-provider plugin system, connectors and importers
 
@@ -3112,6 +3227,7 @@ hosted checks; what changed:
   - [ ] storage and retrieval F1 reported on the synthetic and template suites
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
+  - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
   - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.

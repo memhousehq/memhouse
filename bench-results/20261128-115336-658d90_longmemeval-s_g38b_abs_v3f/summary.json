@@ -1,0 +1,177 @@
+{
+  "run_id": "20261128-115336-658d90",
+  "label": "g38b-abs-v3f",
+  "dataset": "longmemeval-s",
+  "created_at": "2026-11-28T11:53:36.519706Z",
+  "wall_seconds": 19.462640208,
+  "config": {
+    "memhouse_version": "2.0.0-rc.2",
+    "embedder": "local:Qdrant/bge-small-en-v1.5-onnx-Q",
+    "reranker": null,
+    "mode": "hybrid",
+    "candidates_per_retriever": 100,
+    "rrf_k": 60.0,
+    "keyword_weight": 1.0,
+    "vector_weight": 1.0,
+    "query_analysis": "window w=0.15, top 3 +1, sub-query w=0",
+    "concurrency": 6,
+    "selection": "limit=all stride=1 offset=0 types=all",
+    "answer_model": "openai:openai/gpt-4o",
+    "judge_model": "openai:openai/gpt-4o",
+    "answer_k": 10,
+    "answer_prompt": 3,
+    "enrich_model": "qwen/qwen3.7-flash",
+    "host": "macos aarch64 · 8 CPU threads · embeddings on CPU"
+  },
+  "results": {
+    "questions": 30,
+    "scored": 0,
+    "retrieval": {},
+    "by_type": {},
+    "qa_accuracy": {
+      "mean": 0.7333333333333333,
+      "lo": 0.5666666666666667,
+      "hi": 0.9,
+      "n": 30
+    },
+    "qa_by_type": {
+      "abstention": {
+        "mean": 0.7333333333333333,
+        "lo": 0.5666666666666667,
+        "hi": 0.8666666666666667,
+        "n": 30
+      }
+    },
+    "degraded_recalls": 0,
+    "degraded_scored": false,
+    "recall_latency": {
+      "n": 30,
+      "mean_ms": 40.28068319999999,
+      "p50_ms": 37.614833,
+      "p95_ms": 52.389792,
+      "p99_ms": 76.37783300000001,
+      "max_ms": 76.37783300000001
+    },
+    "search_latency": {
+      "n": 30,
+      "mean_ms": 15.159175033333334,
+      "p50_ms": 14.420708000000001,
+      "p95_ms": 28.469875,
+      "p99_ms": 40.025292,
+      "max_ms": 40.025292
+    },
+    "query_embed_latency": {
+      "n": 30,
+      "mean_ms": 19.81473056666666,
+      "p50_ms": 19.062084,
+      "p95_ms": 26.51425,
+      "p99_ms": 27.248833,
+      "max_ms": 27.248833
+    },
+    "ingest_rounds": 7624,
+    "ingest_ms_total": 42112.822497,
+    "rounds_per_second": 1086.2249853535386,
+    "enrich": {
+      "model": "openai:qwen/qwen3.7-flash@openrouter.ai",
+      "jobs": 1447,
+      "llm_calls": 0,
+      "cached": 1432,
+      "skipped": 15,
+      "failed": 0,
+      "facts": 6073,
+      "calls": {
+        "calls": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": -0.0,
+        "cost_reported_calls": 0,
+        "cost_unknown_calls": 0,
+        "retries": 0,
+        "latency": {
+          "n": 0,
+          "mean_ms": 0.0,
+          "p50_ms": 0.0,
+          "p95_ms": 0.0,
+          "p99_ms": 0.0,
+          "max_ms": 0.0
+        }
+      },
+      "lag": {
+        "n": 1447,
+        "mean_ms": 228.02834346924683,
+        "p50_ms": 191.319,
+        "p95_ms": 481.855,
+        "p99_ms": 685.086,
+        "max_ms": 782.004
+      },
+      "recall_during": {
+        "n": 30,
+        "mean_ms": 43.15411113333333,
+        "p50_ms": 41.711083,
+        "p95_ms": 55.725125,
+        "p99_ms": 56.000458,
+        "max_ms": 56.000458
+      },
+      "recall_during_pending_jobs": 319,
+      "tiers": {
+        "rules": 15,
+        "small": 1432,
+        "large": 0,
+        "capped": 0,
+        "rounds": 7621,
+        "calls": 0,
+        "mean_confidence": 0.7258731880168009,
+        "below": [
+          415,
+          418,
+          435
+        ]
+      }
+    },
+    "llm": {
+      "answer": {
+        "calls": 30,
+        "prompt_tokens": 182692,
+        "completion_tokens": 2723,
+        "cost_usd": 0.48395999999999983,
+        "cost_reported_calls": 30,
+        "cost_unknown_calls": 0,
+        "retries": 0,
+        "latency": {
+          "n": 30,
+          "mean_ms": 1197.6381499999998,
+          "p50_ms": 1138.498708,
+          "p95_ms": 1766.955792,
+          "p99_ms": 1790.1395,
+          "max_ms": 1790.1395
+        }
+      },
+      "judge": {
+        "calls": 30,
+        "prompt_tokens": 6284,
+        "completion_tokens": 58,
+        "cost_usd": 0.01629,
+        "cost_reported_calls": 30,
+        "cost_unknown_calls": 0,
+        "retries": 0,
+        "latency": {
+          "n": 30,
+          "mean_ms": 543.0087389333333,
+          "p50_ms": 525.641959,
+          "p95_ms": 742.1527500000001,
+          "p99_ms": 817.576833,
+          "max_ms": 817.576833
+        }
+      },
+      "total_cost_usd": 0.5002499999999999,
+      "recall_plus_answer_latency": {
+        "n": 30,
+        "mean_ms": 1237.9188332000003,
+        "p50_ms": 1188.220833,
+        "p95_ms": 1803.091042,
+        "p99_ms": 1842.283,
+        "max_ms": 1842.283
+      }
+    }
+  }
+}
