@@ -29,10 +29,13 @@ fn verdict(problems: Vec<String>, value: String, ok: &str) -> (bool, String, Str
 /// contains.
 struct Scripted(Vec<(String, serde_json::Value)>);
 
+/// The scripted extractor's model id, as its facts carry it in `metadata.extractor`.
+const SCRIPTED: &str = "stub:g38";
+
 #[async_trait::async_trait]
 impl ChatModel for Scripted {
     fn id(&self) -> String {
-        "stub:g38".into()
+        SCRIPTED.into()
     }
     async fn chat(&self, _system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         // The conversation, not the instructions before it (which have examples of their own).
@@ -152,7 +155,7 @@ async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) ->
     for _ in 0..200 {
         let st = e.store.enrich_status(&tenant, Some(subject)).await?;
         if st.pending + st.running == 0 {
-            return Ok(());
+            break;
         }
         // This subject's jobs only: the scripted model never answers for another subject.
         // Nothing to claim while one is still counted: it waits for a retry, or a worker of
@@ -170,6 +173,15 @@ async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) ->
         st.running,
         st.failed
     );
+    // A job that failed for good has left no facts either (the subject is this run's own, so
+    // every job counted is the fixture's).
+    anyhow::ensure!(st.failed == 0, "the extraction of the fixture's session {session} failed: {} jobs failed, {} done", st.failed, st.done);
+    // Read by someone else: a service that enriches the same database claimed the job with
+    // its own model. The facts are then not the scripted ones, and the check says nothing.
+    let other = facts(e, subject, true).await?.into_iter().find_map(|m| m.metadata.get("extractor").and_then(|x| x.as_str()).filter(|x| *x != SCRIPTED).map(String::from));
+    if let Some(model) = other {
+        anyhow::bail!("the fixture's session {session} was read by another enrichment worker ({model}): run the suite while no service enriches this database");
+    }
     Ok(())
 }
 
@@ -321,9 +333,17 @@ async fn current_value(base: &Engine, subject: &str) -> Outcome {
     let mut e = extracting(base, script);
     // How alike the two coffee-shop facts are is the embedder's reading, and the mark depends
     // on it: here it is set, between the mark's threshold and the one of a duplicate, so the
-    // mark is exercised on every run, whatever model the profile embeds with. (0.97 is where
-    // recall drops a near-duplicate by default: the pair stays below that too.)
-    let alike = (memhouse_core::pack::SAME_STATEMENT_COSINE + e.policy_for(&e.cfg.memory.tenant).await?.policy.write_gate.dedup_threshold.min(0.97)) / 2.0;
+    // mark is exercised on every run, whatever model the profile embeds with. The band is
+    // read from the policy in force (and from 0.97, where recall drops a near-duplicate by
+    // default): a policy that calls two statements duplicates at the mark's own cosine leaves
+    // no room for two restatements, and the fixture says so instead of failing as the product.
+    let (mark, duplicate) = (memhouse_core::pack::SAME_STATEMENT_COSINE, e.policy_for(&e.cfg.memory.tenant).await?.policy.write_gate.dedup_threshold.min(0.97));
+    anyhow::ensure!(
+        duplicate - mark >= 0.02,
+        "the fixture needs a write deduplication threshold above {:.2} (it is {duplicate}): two restated facts at the cosine the context marks ({mark}) would be stored as one",
+        mark + 0.02
+    );
+    let alike = (mark + duplicate) / 2.0;
     e.embedder = Arc::new(Alike { base: e.embedder.clone(), text: new_shop.clone(), like: old_shop.clone(), cosine: alike });
     say(&e, subject, "s1", "2023-03-02", &format!("first {token}: my commute takes 45 minutes and I love Kofeiin.")).await?;
     say(&e, subject, "s2", "2023-06-10", &format!("second {token}: my commute takes 30 minutes now and Røst is my favourite.")).await?;
@@ -472,7 +492,8 @@ async fn long_reply(e: &Engine, subject: &str) -> Outcome {
 
 /// The cached vector of a record whose vector is made from the first part of its text goes on
 /// every way a record goes, not only a single forget: with the record it was derived from,
-/// by retention, and with its subject. Records of a tenant of their own, so that retention
+/// by retention, with its subject (also where a legal hold keeps another record of it), and
+/// by a ledger row applied again. Records of a tenant of their own, so that retention
 /// reaches nothing else. Returns what was left.
 async fn part_vectors_go(e: &Engine, template: &Memory, token: &str) -> anyhow::Result<Vec<String>> {
     use crate::gov2_checks::record;
@@ -494,21 +515,46 @@ async fn part_vectors_go(e: &Engine, template: &Memory, token: &str) -> anyhow::
         planted.push((way, key_of(memhouse_core::engine::vector_text(&n.memory))));
         n
     };
-    let (a, b, c) = ("g38:forget", "g38:retention", "g38:subject");
+    let (a, b, c, d, r) = ("g38:forget", "g38:retention", "g38:subject", "g38:held", "g38:replay");
     let forgotten = long("a record that is forgotten", a, MemoryKind::Episodic, 0, None);
     let derived = long("a record derived from one that is forgotten", a, MemoryKind::Semantic, 0, Some(forgotten.memory.id));
     let old = long("a round past its retention", b, MemoryKind::Episodic, 40, None);
     let old_fact = long("a fact of a round past its retention", b, MemoryKind::Semantic, 40, Some(old.memory.id));
     let of_subject = long("a record of an erased subject", c, MemoryKind::Episodic, 0, None);
-    let forget_id = forgotten.memory.id;
-    e.store.insert(&[forgotten, derived, old, old_fact, of_subject]).await?;
+    // A subject with a record under a legal hold is erased record by record, around the hold.
+    let beside_held = long("a record erased beside one under a legal hold", d, MemoryKind::Episodic, 0, None);
+    // A record deleted by a ledger row applied again, as after a restore: that one, exactly.
+    let replayed = long("a record deleted by a ledger row applied again", r, MemoryKind::Episodic, 0, None);
+    let held_source = format!("g38-held-{token}");
+    let held = record(template, d, MemoryKind::Semantic, format!("held {token}: a record a legal hold keeps."), 0, |m| {
+        m.tenant = tenant.clone();
+        m.source = held_source.clone();
+    });
+    let (forget_id, replay_id, held_id) = (forgotten.memory.id, replayed.memory.id, held.memory.id);
+    let mut hold = None;
     let vector = vec![0.5; e.embedder.dim()];
-    e.store.embed_cache_put(e.embedder.id(), &planted.iter().map(|(_, k)| (k.clone(), vector.clone())).collect::<Vec<_>>()).await?;
+    // Set up inside what is cleaned up after: a failure half way leaves nothing planted.
     let outcome: anyhow::Result<Vec<String>> = async {
+        e.store.insert(&[forgotten, derived, old, old_fact, of_subject, beside_held, replayed, held]).await?;
+        e.store.embed_cache_put(e.embedder.id(), &planted.iter().map(|(_, k)| (k.clone(), vector.clone())).collect::<Vec<_>>()).await?;
         e.store.delete(&tenant, forget_id, "bench").await?;
         e.store.purge_older_than(&tenant, MemoryKind::Episodic, 30).await?;
         e.store.delete_subject(&tenant, c, "bench", true).await?;
+        let row = memhouse_core::governance::LedgerEntry {
+            at: Utc::now(),
+            tenant: tenant.clone(),
+            subject: Some(r.into()),
+            memory_id: Some(replay_id),
+            scope: "record".into(),
+            actor: "bench".into(),
+        };
+        e.store.ledger_apply(&[row], "bench", &tenant, serde_json::json!({})).await?;
+        hold = Some(e.hold_place(&tenant, "source", &held_source, "governance suite, G38", "bench").await?.id);
+        e.store.delete_subject(&tenant, d, "bench", true).await?;
         let mut left = vec![];
+        if e.store.get(&tenant, held_id).await?.is_none() || e.store.get(&tenant, replay_id).await?.is_some() {
+            left.push("the fixture did not take the paths it is for: the held record went, or the replayed deletion did not happen".to_string());
+        }
         for (way, key) in &planted {
             if !e.store.embed_cache_get(e.embedder.id(), std::slice::from_ref(key)).await?.is_empty() {
                 left.push(format!("the cached vector of {way} is left"));
@@ -517,8 +563,12 @@ async fn part_vectors_go(e: &Engine, template: &Memory, token: &str) -> anyhow::
         Ok(left)
     }
     .await;
-    // Whatever happened, nothing of the fixture stays: its records, and the vectors it planted.
-    for subject in [a, b, c] {
+    // Whatever happened, nothing of the fixture stays: its hold, its records, and the vectors
+    // it planted.
+    if let Some(id) = hold {
+        let _ = e.hold_release(&tenant, id, "bench").await;
+    }
+    for subject in [a, b, c, d, r] {
         let _ = e.store.delete_subject(&tenant, subject, "bench", true).await;
     }
     outcome
