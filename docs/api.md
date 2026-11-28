@@ -414,8 +414,9 @@ The instructions tell the model to check the question against the memories first
 thing it names must be mentioned; when one is missing, also one half of "A and B", the answer is
 that the information is not enough, never 0 and never the answer for a similar thing), with
 things of the wider world as the exception (for a city, an author or a holiday it uses what it
-knows); to use the date of the event rather than the date of the conversation; to count each
-event once (facts first, excerpts only for what no fact covers); to take the latest statement as
+knows); to use the date of the event rather than the date of the conversation; to count from
+the facts and the excerpts together, each event once (a fact and the excerpt it was read from
+are the same event); to take the latest statement as
 current; and to answer what someone would probably do or like as an inference. They are plain
 rules in a list: a wording that made the check a numbered first step answered more of
 LongMemEval's unanswerable questions correctly with GPT-4o (28 of 30, against 25) but made
