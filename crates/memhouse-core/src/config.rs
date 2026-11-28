@@ -386,6 +386,11 @@ pub struct RerankConfig {
     pub max_length: usize,
     /// Weight of the fused (keyword + vector) rank blended with the cross-encoder score.
     pub fused_weight: f32,
+    /// Milliseconds the reranking step of a recall may take, on top of
+    /// `[memory] recall_timeout_ms` (which covers retrieval, not this step). When they run out,
+    /// or the reranker fails, the recall returns the fused results as they were ranked before
+    /// reranking, with `rerank_skipped` set; never an empty result. 0 waits as long as it takes.
+    pub timeout_ms: u64,
     /// The commit of the reranker's repository on the hub (see `[embedding] revision`).
     pub revision: Option<String>,
     /// The expected sha256 of the reranker's files, by file name (see `[embedding] sha256`).
@@ -395,7 +400,18 @@ pub struct RerankConfig {
 
 impl Default for RerankConfig {
     fn default() -> Self {
-        RerankConfig { enabled: false, model: "jina-reranker-v1-turbo-en".into(), candidates: 20, max_length: 256, fused_weight: 0.15, revision: None, sha256: Default::default() }
+        RerankConfig {
+            enabled: false,
+            model: "jina-reranker-v1-turbo-en".into(),
+            candidates: 20,
+            max_length: 256,
+            fused_weight: 0.15,
+            // The default cross-encoder on a laptop CPU, four recalls at once: p50 2.6 s,
+            // p95 4.5 s (docs/benchmarks.md).
+            timeout_ms: 5000,
+            revision: None,
+            sha256: Default::default(),
+        }
     }
 }
 

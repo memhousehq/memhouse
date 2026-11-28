@@ -887,6 +887,7 @@ impl Engine {
             memhouse.subject = tracing::field::Empty,
             memhouse.returned = tracing::field::Empty,
             memhouse.record_ids = tracing::field::Empty,
+            memhouse.rerank_skipped = tracing::field::Empty,
             db.statements = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
@@ -917,7 +918,7 @@ impl Engine {
         ctx: RecallContext,
         recall_id: Uuid,
         policy: &CompiledPolicy,
-        deadline: Option<tokio::time::Instant>,
+        mut deadline: Option<tokio::time::Instant>,
     ) -> anyhow::Result<RecallResult> {
         let rank = &policy.policy.ranking;
         let denied_labels = ctx.denied_labels.clone();
@@ -1149,20 +1150,49 @@ impl Engine {
         let t_rerank = Instant::now();
         let candidates = hits.len();
 
+        // Set when reranking was asked for and left out: the fused order is the answer then.
+        let mut rerank_skipped: Option<&'static str> = None;
         if use_rerank && hits.len() > 1 {
             // Re-score only the head of the fused list; the tail keeps its fused order below it.
             let rr = self.reranker.as_ref().unwrap();
             let n = hits.len().min(rerank_n);
             let docs: Vec<String> = hits[..n].iter().map(|h| h.memory.content.clone()).collect();
-            let scores = within(deadline, rr.rerank(&req.query, &docs).instrument(tracing::info_span!("recall.rerank", docs = n))).await?;
-            // Blend the cross-encoder with the fused rank so a good keyword/vector agreement still counts.
-            for (i, (h, s)) in hits[..n].iter_mut().zip(scores).enumerate() {
-                let fused_prior = 1.0 - i as f32 / n as f32;
-                h.rerank_score = Some(s);
-                h.score = 2.0 + sigmoid(s) + self.cfg.rerank.fused_weight * fused_prior;
+            // Reranking has a budget of its own (`[rerank] timeout_ms`), not what retrieval
+            // left of its deadline: a cross-encoder on a CPU takes seconds, retrieval
+            // milliseconds, and under one deadline every reranked recall came back empty (G38).
+            // Out of time or failed, the recall keeps what retrieval found (PERF-07).
+            let budget = self.cfg.rerank.timeout_ms;
+            let run = rr.rerank(&req.query, &docs).instrument(tracing::info_span!("recall.rerank", docs = n));
+            let scores = if budget == 0 {
+                run.await.map_err(|e| (e, "failed"))
+            } else {
+                match tokio::time::timeout(std::time::Duration::from_millis(budget), run).await {
+                    Ok(r) => r.map_err(|e| (e, "failed")),
+                    Err(_) => Err((anyhow::anyhow!("reranking took longer than rerank.timeout_ms"), "deadline")),
+                }
+            };
+            match scores {
+                Ok(scores) if scores.len() == n => {
+                    // Blend the cross-encoder with the fused rank so a good keyword/vector agreement still counts.
+                    for (i, (h, s)) in hits[..n].iter_mut().zip(scores).enumerate() {
+                        let fused_prior = 1.0 - i as f32 / n as f32;
+                        h.rerank_score = Some(s);
+                        h.score = 2.0 + sigmoid(s) + self.cfg.rerank.fused_weight * fused_prior;
+                    }
+                    hits[..n].sort_by(|a, b| b.score.total_cmp(&a.score));
+                }
+                other => {
+                    let (e, why) = other.map(|s| (anyhow::anyhow!("the reranker scored {} of {n} documents", s.len()), "failed")).unwrap_or_else(|e| e);
+                    tracing::warn!("rerank skipped ({why}), fused results returned: {e:#}");
+                    metrics::inc("memhouse_rerank_skipped_total", &[("reason", why)], 1.0);
+                    tracing::Span::current().record("memhouse.rerank_skipped", why);
+                    rerank_skipped = Some(why);
+                }
             }
-            hits[..n].sort_by(|a, b| b.score.total_cmp(&a.score));
+            // The steps below are retrieval again: they get what retrieval had left.
+            deadline = deadline.map(|d| d + t_rerank.elapsed());
         }
+        let reranked = use_rerank && rerank_skipped.is_none();
 
         // HYB-05: the final score combines relevance, recency, confidence and validity with
         // the compiled policy's weights. Recency is measured from the recall's own time.
@@ -1349,7 +1379,8 @@ impl Engine {
                 include_stale,
                 mode,
                 token_budget: req.token_budget,
-                reranked: use_rerank,
+                reranked,
+                rerank_skipped: rerank_skipped.map(String::from),
                 windows: plan.as_ref().map(|p| p.windows.clone()).unwrap_or_default(),
                 returned: hits
                     .iter()
@@ -1388,7 +1419,8 @@ impl Engine {
             search_ms,
             rerank_ms,
             candidates,
-            reranked: use_rerank,
+            reranked,
+            rerank_skipped: rerank_skipped.map(String::from),
             recall_id: self.explain_recalls.then_some(recall_id),
             plan,
             degraded: None,
@@ -1995,6 +2027,7 @@ fn degraded(e: anyhow::Error, start: Instant, op: &str) -> anyhow::Result<Recall
         rerank_ms: 0.0,
         candidates: 0,
         reranked: false,
+        rerank_skipped: None,
         plan: None,
         rendered: None,
         recall_id: None,

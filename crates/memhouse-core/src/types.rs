@@ -1280,6 +1280,11 @@ pub struct RecallResult {
     pub rerank_ms: f64,
     pub candidates: usize,
     pub reranked: bool,
+    /// Set when reranking was asked for and left out: `deadline` (it ran out of
+    /// `[rerank] timeout_ms`) or `failed`. `hits` are then the fused results in the order they
+    /// had before reranking: a real answer, ranked without the cross-encoder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_skipped: Option<String>,
     /// How the query was read: time windows and sub-queries that got their own retrieval probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<crate::query::QueryPlan>,
@@ -1695,6 +1700,10 @@ pub struct RecallRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<usize>,
     pub reranked: bool,
+    /// Reranking was asked for and left out (`deadline` or `failed`): the returned records are
+    /// in fused order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_skipped: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<crate::query::TimeWindow>,
     pub returned: Vec<ReturnedRecord>,

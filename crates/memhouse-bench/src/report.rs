@@ -13,6 +13,9 @@ pub struct RunConfig {
     pub memhouse_version: String,
     pub embedder: String,
     pub reranker: Option<String>,
+    /// `[rerank] timeout_ms` of a run that reranks (absent in runs made before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_timeout_ms: Option<u64>,
     pub mode: String,
     pub candidates_per_retriever: usize,
     pub rrf_k: f32,
@@ -70,7 +73,12 @@ pub fn markdown(s: &Summary) -> String {
     let _ = writeln!(o, "| Setting | Value |\n|---|---|");
     let _ = writeln!(o, "| MemHouse | {} |", c.memhouse_version);
     let _ = writeln!(o, "| Embedder | `{}` |", c.embedder);
-    let _ = writeln!(o, "| Reranker | {} |", c.reranker.as_deref().map(|r| format!("`{r}`")).unwrap_or_else(|| "off".into()));
+    let deadline = match c.rerank_timeout_ms {
+        Some(0) => ", no deadline".to_string(),
+        Some(ms) => format!(", deadline {ms} ms"),
+        None => String::new(),
+    };
+    let _ = writeln!(o, "| Reranker | {} |", c.reranker.as_deref().map(|r| format!("`{r}`{deadline}")).unwrap_or_else(|| "off".into()));
     let _ = writeln!(
         o,
         "| Retrieval | {} (RRF k={}, keyword w={}, vector w={}, {} candidates per retriever) |",
@@ -101,7 +109,7 @@ pub fn markdown(s: &Summary) -> String {
         } else if a.degraded_recalls > 0 {
             let _ = writeln!(
                 o,
-                "**{} of {} recalls were degraded to an empty result{} and are scored as misses (`--allow-degraded`): the quality values below are lower than what retrieval finds when it finishes.**\n",
+                "**{} of {} recalls were degraded{} and are scored as they came back (`--allow-degraded`): the quality values below are not what retrieval finds when it finishes.**\n",
                 a.degraded_recalls,
                 a.questions,
                 a.degraded_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()

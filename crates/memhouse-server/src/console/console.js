@@ -336,7 +336,7 @@ async function search(ev) {
     if (request !== state.listing || subject !== state.subject) return;
     state.cursor = null;
     $('memories-more').hidden = true;
-    $('memories-summary').textContent = `${r.hits.length} results in ${r.took_ms.toFixed(1)} ms${r.reranked ? ' (reranked)' : ''}${r.degraded ? ` · degraded: ${r.degraded}` : ''}`;
+    $('memories-summary').textContent = `${r.hits.length} results in ${r.took_ms.toFixed(1)} ms${r.reranked ? ' (reranked)' : ''}${r.rerank_skipped ? ` · rerank skipped: ${r.rerank_skipped}` : ''}${r.degraded ? ` · degraded: ${r.degraded}` : ''}`;
     fill(
       'memories',
       r.recall_id ? h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => explain(r.recall_id) }, 'Explain this recall'), h('span', { class: 'muted mono' }, r.recall_id)) : null,

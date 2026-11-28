@@ -162,7 +162,9 @@ both vectors (`embedding_alt`, cache key in `alt_hash` so deletion purges it too
 
 **Recall degrades, never errs, on a failed dependency** (PERF-07): retrieval that fails or takes
 longer than `recall_timeout_ms` (450 ms) answers, within 500 ms, an empty result with `degraded` set; a refused
-caller still gets `403` and no data.
+caller still gets `403` and no data. Reranking, when on, has a deadline of its own
+(`[rerank] timeout_ms`); past it, or when the reranker fails, the recall returns the fused
+results with `rerank_skipped` set.
 
 ## Enrichment: asynchronous LLM fact extraction (optional)
 

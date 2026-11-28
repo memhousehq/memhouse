@@ -229,5 +229,14 @@ path from 0.x data other than export and import.
     **monthly partitions** for episodic memory that retention drops whole
     (`[database] episodic_partitions`, converted in place).
   - The governance suite has 97 checks (92 apply on Lite).
+- Reranking has its own deadline, `[rerank] timeout_ms` (5 s), instead of what was left of
+  `[memory] recall_timeout_ms`: with `[rerank] enabled = true` every recall used to pass the
+  450 ms of retrieval and answer empty. Out of time or failed, reranking is left out and the
+  recall returns the fused results with `rerank_skipped` set (API 1.12.0).
+- Recall on Postgres fetches the returned rows by primary key whatever the planner's statistics
+  say about the subject, and the vectors for near-duplicate removal in pgvector's binary form.
+- `memhouse bench run` counts recalls that were degraded, reports them, and refuses to score a
+  run that has any (`--allow-degraded` scores them as they came back); the benchmark guard
+  fails on such a run.
 - The Helm chart writes whole numbers of a values file as integers, and documents
   `sslmode=verify-full`: without an `sslmode` the connection to Postgres is not verified.

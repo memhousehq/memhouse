@@ -148,6 +148,10 @@ pub struct RunArgs {
     /// Reranker model (local)
     #[arg(long)]
     pub rerank_model: Option<String>,
+    /// `[rerank] timeout_ms` for this run: what the reranking step of a recall may take (0 waits as long as it takes).
+    /// A recall that passes it comes back without reranking, and the run is refused unless --allow-degraded
+    #[arg(long)]
+    pub rerank_timeout_ms: Option<u64>,
     /// Local embedding model for this run (a separate benchmark database is used per model)
     #[arg(long)]
     pub embedding_model: Option<String>,
@@ -156,8 +160,8 @@ pub struct RunArgs {
     /// Keep benchmark memories after the run
     #[arg(long)]
     pub keep: bool,
-    /// Score recalls that were degraded to an empty result (deadline passed, or retrieval failed) as misses.
-    /// Without it such a run is counted, reported and refused: it exits non-zero and holds no quality values
+    /// Score degraded recalls as they came back: empty ones (deadline passed, or retrieval failed) as misses, and with --rerank those returned without reranking.
+    /// Without it a run that has any is counted, reported and refused: it exits non-zero and holds no quality values
     #[arg(long)]
     pub allow_degraded: bool,
     /// Results directory (default ./bench-results)
@@ -418,6 +422,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         if let Some(m) = &args.rerank_model {
             cfg.rerank.model = m.clone();
         }
+        if let Some(t) = args.rerank_timeout_ms {
+            cfg.rerank.timeout_ms = t;
+        }
     }
     if let Some(c) = args.candidates {
         cfg.memory.candidates = c;
@@ -537,6 +544,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             memhouse_version: env!("CARGO_PKG_VERSION").into(),
             embedder: engine.embedder.id().into(),
             reranker: if args.rerank { engine.reranker.as_ref().map(|r| r.id().to_string()) } else { None },
+            rerank_timeout_ms: args.rerank.then_some(cfg.rerank.timeout_ms),
             mode: args.mode.clone(),
             candidates_per_retriever: cfg.memory.candidates,
             rrf_k: cfg.memory.rrf_k,
@@ -666,10 +674,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         let a = runner::aggregate(&results, started.elapsed().as_secs_f64(), args.concurrency, args.allow_degraded);
         if a.degraded_recalls > 0 {
             eprintln!(
-                "{} of {} recalls were degraded to an empty result{}",
+                "{} of {} recalls were degraded{}",
                 a.degraded_recalls,
                 a.questions,
-                if a.degraded_scored { " and scored as misses (--allow-degraded)" } else { ": the run is not scored" }
+                if a.degraded_scored { " and scored as they came back (--allow-degraded)" } else { ": the run is not scored" }
             );
         }
         summary.results = Some(a);

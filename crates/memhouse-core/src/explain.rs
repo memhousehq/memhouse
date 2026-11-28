@@ -151,6 +151,7 @@ mod tests {
             mode: RetrievalMode::Hybrid,
             token_budget: None,
             reranked: false,
+            rerank_skipped: None,
             windows: vec![],
             returned: vec![],
             cut: vec![],

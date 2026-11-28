@@ -194,11 +194,13 @@ report is also written to `bench-results/guard/`.
   fail is repeated once. On a machine you know is busy, `--skip-latency` reports timings without
   failing on them.
 - **A recall that did not finish is not a miss.** A recall that passes its deadline answers an
-  empty result flagged `degraded` ([configuration](configuration.md#memory)). `memhouse bench run`
-  counts those, writes the count to `summary.json` and `report.md`, and refuses the run: no
-  quality values, a non-zero exit. A slow machine therefore cannot lower a quality number
-  unnoticed. `--allow-degraded` scores them as misses and says so in the report; the guard fails
-  on a run with degraded recalls either way, in a row of its own.
+  empty result flagged `degraded` ([configuration](configuration.md#memory)), and one whose
+  reranking ran out of time returns the fused results flagged `rerank_skipped`
+  ([configuration](configuration.md#rerank)). `memhouse bench run` counts both (the second in a
+  run with `--rerank`), writes the count to `summary.json` and `report.md`, and refuses the run:
+  no quality values, a non-zero exit. A slow machine therefore cannot lower a quality number
+  unnoticed. `--allow-degraded` scores them as they came back and says so in the report; the
+  guard fails on a run with degraded recalls either way, in a row of its own.
 - **Check that the guard can fail** by passing a bad setting to every run:
   `memhouse bench guard -- --vector-weight 0` fails on nDCG and round recall.
 - **After a deliberate improvement**, record the new values with `memhouse bench guard --update`

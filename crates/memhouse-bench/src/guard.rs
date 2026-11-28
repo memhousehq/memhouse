@@ -236,7 +236,7 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     });
     if degraded_runs > 0 {
         md.push_str(&format!(
-            "\n**{degraded_runs} run(s) had recalls degraded to an empty result** (the recall deadline passed, or retrieval failed): their quality values are not a measure of \
+            "\n**{degraded_runs} run(s) had degraded recalls** (answered empty past the recall deadline or after a failure, or returned without the reranking the run asked for): their quality values are not a measure of \
              retrieval and the guard fails on them. Check the machine's load, `[memory] recall_timeout_ms` and `[rerank] timeout_ms`, and rerun.\n"
         ));
     }
@@ -402,7 +402,7 @@ mod tests {
         assert!(judge(&quality, metric(&allowed, &quality.metric)).1, "scored as misses: 0.5 is above the limit");
         assert!(degraded_row("locomo", &allowed).is_some_and(|r| !r.pass));
         let md = crate::report::markdown(&allowed);
-        assert!(md.contains("scored as misses (`--allow-degraded`)") && md.contains("## Retrieval quality"), "{md}");
+        assert!(md.contains("scored as they came back (`--allow-degraded`)") && md.contains("## Retrieval quality"), "{md}");
     }
 
     #[test]

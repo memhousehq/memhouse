@@ -990,6 +990,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_gate_tier_total` | tier: rules, small, large | the tiered classifier: which tier decided each statement (ECON-04) |
 | `memhouse_gate_tier_capped_total` | | large-model reads refused by the tenant's cap |
 | `memhouse_recall_degraded_total` | | recalls answered empty and flagged after a failure or timeout (PERF-07) |
+| `memhouse_rerank_skipped_total` | reason: deadline, failed | recalls that asked for reranking and returned the fused results without it (`[rerank] timeout_ms` passed, or the reranker failed) |
 | `memhouse_refused_total` | kind: auth, access; reason | 401s by reason, 403s by rule |
 | `memhouse_enrich_jobs`, `memhouse_enrich_queue_lag_seconds` | state | queue depth and the age of the oldest pending job |
 | `memhouse_enrich_cost_usd_total`, `memhouse_enrich_tokens_total` | type | LLM spend |

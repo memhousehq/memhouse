@@ -44,8 +44,9 @@ pub struct QuestionResult {
     pub top_sessions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qa: Option<QaResult>,
-    /// Why the recall was degraded to an empty result (its deadline passed, or retrieval
-    /// failed): it found nothing because it did not finish, not because nothing matched.
+    /// Why the recall was degraded: answered empty (its deadline passed, or retrieval failed),
+    /// or, in a run that asked for reranking, returned without it. What it returned is then
+    /// not what retrieval finds when it finishes.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub degraded: Option<String>,
 }
@@ -332,13 +333,13 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 ..Default::default()
             })
             .await?;
-        let mut degraded = r.degraded.clone();
+        // With --rerank, a recall returned without reranking is not what the run measures either.
+        let mut degraded = r.degraded.clone().or_else(|| r.rerank_skipped.as_ref().filter(|_| spec.rerank).map(|why| format!("rerank skipped: {why}")));
         if degraded.is_some() {
             spec.degraded.fetch_add(1, Ordering::Relaxed);
         }
-        // A degraded recall is empty because it did not finish. Unless the run allows it, it
-        // is not scored, and once one is seen the run will be refused: no more is spent on
-        // answers for it.
+        // A degraded recall did not finish. Unless the run allows it, it is not scored, and
+        // once one is seen the run will be refused: no more is spent on answers for it.
         let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
         let metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
         let qa = match &spec.qa {
@@ -483,7 +484,8 @@ pub struct Aggregate {
     pub qa_accuracy: Option<Estimate>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub qa_by_type: BTreeMap<String, Estimate>,
-    /// Questions whose recall was degraded to an empty result (deadline or failure).
+    /// Questions whose recall was degraded: answered empty (deadline or failure), or returned
+    /// without the reranking the run asked for.
     #[serde(default)]
     pub degraded_recalls: usize,
     /// Whether those were scored as misses (`--allow-degraded`). When there are degraded
@@ -592,8 +594,8 @@ impl Aggregate {
     pub fn refused(&self) -> Option<String> {
         (self.degraded_recalls > 0 && !self.degraded_scored).then(|| {
             format!(
-                "{} of {} recalls were degraded to an empty result{}; the run is not scored. Give recall the time it needs \
-                 (`[memory] recall_timeout_ms`, `[rerank] timeout_ms`) or run on a quieter machine; `--allow-degraded` scores them as misses",
+                "{} of {} recalls were degraded{}; the run is not scored. Give recall the time it needs \
+                 (`[memory] recall_timeout_ms`, `[rerank] timeout_ms`) or run on a quieter machine; `--allow-degraded` scores them as they came back",
                 self.degraded_recalls,
                 self.questions,
                 self.degraded_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()

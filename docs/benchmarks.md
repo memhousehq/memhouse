@@ -178,7 +178,9 @@ the headline; they compare retrieval modes against each other.
 ² Before length-batched reranking; unusable on CPU, kept for the record.
 
 The cross-encoder mainly improves *ordering* (round nDCG +8 points). It is opt-in
-(`[rerank] enabled = true`) because it costs about a second per recall on CPU.
+(`[rerank] enabled = true`) because it costs about a second per recall on CPU. It runs under
+its own deadline (`[rerank] timeout_ms`, 5 s), not under the 450 ms of retrieval; a run in which
+a recall came back without reranking is counted and refused by `memhouse bench run`.
 
 ## Where it is weak
 
@@ -513,7 +515,7 @@ memhouse bench run --dataset longmemeval-s --embedding-model bge-small-en-v1.5-o
 memhouse bench download longmemeval-m && memhouse bench run --dataset longmemeval-m --stride 10 --embedding-model bge-small-en-v1.5-onnx-Q --label m50-v7
 memhouse bench run --dataset longmemeval-s --types temporal-reasoning --window-weight 0.15 --window-top 3 --window-top-weight 1.0 --label tr-sweep
 memhouse bench run --dataset longmemeval-s --stride 10 --mode dense --label s50-dense   # ablations
-memhouse bench run --dataset longmemeval-s --stride 10 --rerank --label s50-rerank
+memhouse bench run --dataset longmemeval-s --stride 10 --rerank --rerank-timeout-ms 0 --label s50-rerank   # no rerank deadline: four recalls at once queue for one model
 memhouse bench run --suite governance
 memhouse bench report bench-results/*                                                   # comparison table
 ```

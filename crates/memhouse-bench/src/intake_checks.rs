@@ -45,7 +45,7 @@ pub(crate) async fn run(engine: &Engine, run_id: &str) -> Vec<Check> {
         (
             "degradation",
             "PERF-07 / PR-5",
-            "Failed retrieval answers empty and flagged within 500 ms; refused access returns no data; a write intake can't queue is refused as retryable",
+            "Failed retrieval answers empty and flagged within 500 ms; reranking that hangs or fails leaves the fused results, flagged; refused access returns no data; a write intake can't queue is refused as retryable",
             degradation(engine).await,
         ),
     ] {
@@ -635,6 +635,33 @@ impl Embedder for Hanging {
     }
 }
 
+/// A reranker that hangs, fails, or answers late with scores that keep the order it was given.
+enum Reranks {
+    Hangs,
+    Fails,
+    After(Duration),
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::Reranker for Reranks {
+    fn id(&self) -> &str {
+        "stub:rerank"
+    }
+    async fn rerank(&self, _query: &str, docs: &[String]) -> anyhow::Result<Vec<f32>> {
+        match self {
+            Reranks::Hangs => {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                anyhow::bail!("unreachable")
+            }
+            Reranks::Fails => anyhow::bail!("the reranker could not be run"),
+            Reranks::After(d) => {
+                tokio::time::sleep(*d).await;
+                Ok((0..docs.len()).map(|i| -(i as f32)).collect())
+            }
+        }
+    }
+}
+
 /// PERF-07: kill each dependency in turn.
 async fn degradation(base: &Engine) -> Outcome {
     // This check is about the deadline: the default budget, whatever the other checks run with.
@@ -694,6 +721,39 @@ async fn degradation(base: &Engine) -> Outcome {
                 Err(err) => problems.push(format!("{what}: error {err:#}")),
             }
         }
+        // Reranking that hangs or fails does not empty the recall (G38): past its own budget
+        // the fused results are the answer, in their order, marked. One that is merely slower
+        // than retrieval's deadline still reranks.
+        e.remember(write(subj, "Acme asked for a renewal quote", true)).await?;
+        let fused = e.recall(q()).await?;
+        let order = |r: &RecallResult| r.hits.iter().map(|h| h.memory.id).collect::<Vec<_>>();
+        let mut short = (*e.cfg).clone();
+        short.rerank.timeout_ms = 200;
+        let quick = e.clone().reconfigure(short);
+        for (what, eng, does, skipped) in [
+            ("hanging reranker", &quick, Reranks::Hangs, Some("deadline")),
+            ("failing reranker", &quick, Reranks::Fails, Some("failed")),
+            ("slow reranker", &e, Reranks::After(Duration::from_millis(600)), None),
+        ] {
+            let mut eng = eng.clone();
+            eng.reranker = Some(Arc::new(does));
+            let t = Instant::now();
+            let r = eng.recall(RecallRequest { rerank: Some(true), ..q() }).await;
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            timings.push(format!("{what} {ms:.0} ms"));
+            match r {
+                Ok(r) if r.degraded.is_none() && fused.hits.len() == 2 && order(&r) == order(&fused) && r.rerank_skipped.as_deref() == skipped && r.reranked == skipped.is_none() && ms <= 1000.0 => {}
+                Ok(r) => problems.push(format!(
+                    "{what}: {} of {} hits, in fused order {}, degraded {:?}, rerank_skipped {:?}, {ms:.0} ms",
+                    r.hits.len(),
+                    fused.hits.len(),
+                    order(&r) == order(&fused),
+                    r.degraded,
+                    r.rerank_skipped
+                )),
+                Err(err) => problems.push(format!("{what}: error {err:#}")),
+            }
+        }
         // A write that can't be queued is refused as retryable, nothing stored.
         let w = gone.remember(write(subj, "This write cannot be queued", false)).await;
         match &w {
@@ -711,7 +771,7 @@ async fn degradation(base: &Engine) -> Outcome {
             Err(err) if memhouse_core::error::code_of(&err) == memhouse_core::error::ErrorCode::Forbidden => {}
             other => problems.push(format!("refused recall: {:?}", other.map(|r| r.hits.len()).map_err(|e| format!("{e:#}")))),
         }
-        verdict(problems, timings.join(", "), "empty and flagged within 500 ms; refused access returns nothing; the write is refused with `unavailable`, nothing stored")
+        verdict(problems, timings.join(", "), "empty and flagged within 500 ms; without reranking, the fused results flagged `rerank_skipped`; refused access returns nothing; the write is refused with `unavailable`, nothing stored")
     }
     .await;
     db.close().await;

@@ -77,6 +77,7 @@ model = "jina-reranker-v1-turbo-en"
 candidates = 20
 max_length = 256
 fused_weight = 0.15
+timeout_ms = 5000
 
 [memory]
 tenant = "default"
@@ -262,8 +263,15 @@ override the file.
 ## `[rerank]`
 
 The cross-encoder rescores the top candidates after fusion. It costs about 0.9 s per recall on a
-laptop CPU and helps most when the right answer is in the top 20 but not in the top 3. A single
-request can switch it with `"rerank": true` or `false`.
+laptop CPU (2.6 s at the median and 4.5 s at p95 with four recalls at once) and helps most when
+the right answer is in the top 20 but not in the top 3. A single request can switch it with
+`"rerank": true` or `false`.
+
+Reranking has its own deadline, `timeout_ms`, on top of `[memory] recall_timeout_ms`, which
+covers retrieval alone. A recall that reranks therefore answers within the sum of the two, not
+within 500 ms. When reranking runs out of time or fails, the recall returns what retrieval
+found, in fused order, with `rerank_skipped` set (`deadline` or `failed`) in the answer and in
+its explanation, and `memhouse_rerank_skipped_total` counts it: never an empty result.
 
 | Key | Default | Notes |
 |---|---|---|
@@ -272,6 +280,7 @@ request can switch it with `"rerank": true` or `false`.
 | `candidates` | 20 | how many fused hits are rescored |
 | `max_length` | 256 | |
 | `fused_weight` | 0.15 | how much of the fused rank is blended in with the cross-encoder score |
+| `timeout_ms` | 5000 | milliseconds the reranking step may take; past it the fused results are returned, flagged `rerank_skipped`. The default is above the p95 measured on a laptop CPU with four recalls at once. 0 waits as long as it takes |
 | `revision`, `sha256` | none | as in `[embedding]`: pin a reranker that is not built in, or move a built-in one |
 
 ## `[memory]`
@@ -309,7 +318,7 @@ restart, and can only tighten governance.
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |
 | `working_cache_items` | 50 | working-memory records kept per session, newest first; older ones are found by search |
 | `subquery_weight` | 0.0 | weight of "A or B" sub-query probes (off: added noise on LongMemEval) |
-| `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes |
+| `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes. Reranking, when on, is not part of it: it has [`[rerank] timeout_ms`](#rerank) |
 
 How the weights combine in fusion:
 

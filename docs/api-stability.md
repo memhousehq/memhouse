@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.11.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.12.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -28,7 +28,8 @@ exclusion reasons; 1.10 added the admin console's routes (`/v1/session`,
 third security scheme, and `session` as a value of `via` in `/v1/whoami`; 1.11 added, for
 Governance II, `untrusted` on a forget and as a forget scope, `held` and `deletion_id` on its
 answer, `refused` on the answer of an ingest (rounds its policy left out; absent when none), and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a
-policy spec and its compiled form. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+policy spec and its compiled form; 1.12 added `rerank_skipped` on a recall's answer and in its
+explanation (absent unless reranking was asked for and left out). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions
