@@ -340,6 +340,10 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     };
 
     let mut out = vec![];
+    // Answer prompt 3 is the product's answer context, which marks earlier statements by the
+    // hits' vectors: its recalls ask for the context format, so the vectors come with the
+    // hits whatever `memory.recall_dedup` says. A retrieval-only run asks as before.
+    let context = spec.qa.as_ref().filter(|s| s.prompt_version >= 3).map(|_| RenderFormat::Context);
     for q in &item.questions {
         let r = engine
             .recall(RecallRequest {
@@ -352,6 +356,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 reference_time: q.date,
                 mode: Some(spec.mode),
                 rerank: Some(spec.rerank),
+                render_format: context,
                 actor: Some("bench".into()),
                 ..Default::default()
             })
@@ -381,6 +386,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                             kinds: Some(vec![MemoryKind::Semantic, MemoryKind::Preference, MemoryKind::Commitment]),
                             reference_time: q.date,
                             mode: Some(spec.mode),
+                            render_format: context,
                             actor: Some("bench".into()),
                             ..Default::default()
                         })
