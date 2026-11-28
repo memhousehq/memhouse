@@ -5,7 +5,7 @@
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
 | Date | 13 November 2026 |
-| Progress | 20 of 36 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Progress | 20 of 38 goals done; G38 (benchmark quality) in progress; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -324,7 +324,7 @@ flowchart LR
         G15[G15 conformance kits] --> G16[G16 Lite store] --> G17[G17 migrate] --> G18[G18 SDKs] --> G19[G19 coding template] --> G20[G20 browser + console] --> G21[G21 release v1]
     end
     subgraph E[Stage E · governance, connectors, templates]
-        G22[G22 governance II] --> G23[G23 context providers] --> G24[G24 templates + policies II] --> G25[G25 economics] --> G26[G26 quality II]
+        G22[G22 governance II] --> G38[G38 benchmark quality] --> G23[G23 context providers] --> G24[G24 templates + policies II] --> G25[G25 economics] --> G26[G26 quality II] --> G39[G39 erasure follow-up]
     end
     subgraph F[Stage F · regulated]
         G27[G27 ReBAC] --> G28[G28 decision register] --> G29[G29 enterprise security] --> G30[G30 production readiness]
@@ -342,7 +342,7 @@ flowchart LR
 | B. Contracts | G04–G07, G09 | schema, API, identity and tracing frozen (old v1 gate G1); **open repository public** (G09) | T1 |
 | C. Engine | G08, G10–G13, G36, G14 | policy engine; every engine Must on Postgres; the 24 EU languages | T3 |
 | D. Lite + developer launch | G15–G21 | **developer launch**: Lite + Standard, SDKs, coding template, release pipeline (old G2 + G3) | T3, plus T4 with approval |
-| E. Governance, connectors, templates | G22–G26 | regulated-ready Standard; plugin system; template packages | T3 |
+| E. Governance, connectors, templates | G22, G38, G23–G26, G39 | regulated-ready Standard; plugin system; template packages | T3 |
 | F. Regulated | G27–G30 | **pilot-ready**: ReBAC, decision register, enterprise security, load-tested (old G4/P0) | T3, plus T4 with approval |
 | G. Scale | G31–G33 | **general availability**: Scale profile (old G5) | T3 |
 | H. Extensions | G35, G37 | Could requirements (old G6); strict session scopes in the next major API | T1 |
@@ -392,10 +392,12 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 **E. Governance, connectors, templates**
 
 - [x] [G22 — Governance II](#g22--governance-ii) (27 November 2026)
+- [ ] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (added 28 November 2026; runs before G23)
 - [ ] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers)
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
+- [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
 
 **F. Regulated**
 
@@ -2950,6 +2952,102 @@ hosted checks; what changed:
     - a working record under a legal hold is still marked `expired` at its TTL (the hold
       keeps the data, not its lifecycle state).
 
+#### G38 — Benchmark quality: honest measurement, event dates, complete answers
+
+- [ ] **Done**
+
+> `/goal Make the benchmark numbers trustworthy again and raise the weak slices where a user would notice: find and fix the Postgres search-time drift that fails the T1 guard; stop scoring a timed-out recall as a miss and give the reranker a deadline it can meet; resolve relative dates to event dates at extraction; keep the whole of a long assistant reply; return complete evidence for list and count questions; keep only the current value of an updated fact in the answer context; publish the recommended answer instructions. Measure each change on a sample, confirm on the full sets, keep paid runs inside the approved budget. Log progress and results in docs/roadmap.md as its section 5 describes.`
+
+- **Why now:** added on 28 November 2026 at the maintainer's request, ahead of G23. The full
+  re-run of the benchmarks page on the merged G22 code (the Result below)
+  shows retrieval quality unchanged since 1 November, the tier 1 guard red on search time, the
+  reranker returning nothing under the default deadline, and the same weak slices as before.
+  A per-question analysis of those slices found causes that are product defects, not
+  benchmark artefacts; those are this goal. Changes that would only move a published number
+  are left out, and listed as such.
+- **Scope:** the benchmark guard ([section 3](#3-the-benchmark-guard)); PERF targets on
+  recall; the two open quality deliverables of G14 (preference, multi-session aggregation)
+  where this goal's changes cover them; QUAL-11 reporting. No requirement ID moves.
+- **Deliverables:**
+  - **Measurement**
+    - [ ] the Postgres search-time drift (LoCoMo SQL search p50 7.5 ms on 1 November, 15.3 ms now) traced to the change that caused it, with query plans before and after; fixed, or the cost accepted with its reason and the baseline moved
+    - [ ] `memhouse bench run` counts recalls degraded by the deadline, reports them, and refuses to score a run that has any (a slow machine must not lower a quality number silently)
+    - [ ] the reranker has its own deadline, so `[rerank] enabled = true` under the default configuration returns reranked results and not an empty recall; documented with its latency
+    - [ ] `docs/benchmarks.md` re-measured in full and corrected where it no longer matches the code (97 governance checks, the removed `ts_rank` mode, `--window-weight 0`, the cause of the remaining temporal misses)
+  - **Quality a user would notice**
+    - [ ] event dates: an extracted fact about something that happened "last Friday" carries the resolved date in its text and as its event time, with the date it was said kept as the observation time; the rules tier resolves the same phrases without a model
+    - [ ] long assistant replies are stored whole: the text past `memory.assistant_chars` is kept and can be recalled, without more than one result per round in a recall
+    - [ ] complete evidence for list and count questions ("how many", "which", "all the"): more, shorter evidence from the sessions already found, within the caller's token budget, and no fact counted twice with its source excerpt
+    - [ ] an extracted fact that updates a value retires the older one, or the answer context marks which is current (G14's open half of "corrections supersede what they correct", for extracted facts)
+    - [ ] the recommended answer instructions (refuse on an unknown named entity, answer inference questions, count from facts once) shipped where callers get them, and used by the QA runs as answer prompt v3
+  - **Evaluated, kept only if it holds on all three sets**
+    - [ ] the date-window boost scaled by how many sessions the window holds (free to evaluate; tuned on LongMemEval_S, so judged on LoCoMo and LongMemEval_M only)
+    - [ ] the reranker on LongMemEval_M, stride 10, once it can run (90 of the 144 round-level failures have all their evidence in the top 50)
+  - [ ] governance checks for the new safety properties: an event date is never later than the date it was said; a retired fact value is not in the answer context; the tail of a long reply is erased with its round
+- **Not in this goal, and why:** entity and category tags on facts (the largest lever on LoCoMo
+  multi-hop retrieval, 35.8 / 57.1, but it needs a tag vocabulary in all 24 language packs:
+  planned in G26); a larger optional embedder (G26, measured only); event-anchored date
+  windows (the per-question analysis attributes 1 to 3 of the 21 temporal misses to them, not
+  the majority the benchmarks page claimed).
+- **Done when:** the tier 1 guard passes without `--skip-latency` on a quiet machine; no
+  retrieval baseline drops; LoCoMo QA (T3) is at least 84.5 with temporal at least 78;
+  LongMemEval_S QA (T4, inside the approved budget) is at least 87.0 with
+  single-session-assistant at least 94 and no type more than one question below its value
+  today; or the Result records, per target, why it was not reached. Paid spend reported.
+- **Guard:** T2 per change, T3 and T4 at the end. **Depends on:** G22.
+- **Result (2026-11-28), starting point: the full re-run on `584a45a` (version 2.0.0-rc.2).**
+  Same machine, embedder (`bge-small-en-v1.5-onnx-Q`), datasets and settings as the published
+  page; 34 runs; paid spend $8.83 (LongMemEval_S QA $7.43, LoCoMo QA twice $1.40).
+  - **Retrieval quality: unchanged.** LongMemEval_S session recall_all@5 / @10 / nDCG@10
+    91.3 / 96.2 / 94.1; LoCoMo 78.8 / 87.6 / 78.7; LongMemEval_M (all 500 questions) session
+    74.5 / 84.7, round 55.1 / 69.4. Every by-type, date-aware, Lite and synthetic-suite value
+    is the published one or differs by one or two questions beyond rank 5.
+  - **Answer accuracy: slightly lower, inside the published intervals.** LongMemEval_S 85.2
+    [82.0–88.0] (published 86.0); LoCoMo 82.1 [80.2–84.0], and 82.3 on an identical repeat
+    (published 83.7). Two identical LoCoMo runs differ on 65 verdicts but only 0.2 points, so
+    the 1.5-point shift is probably real; the cause (the answer model as served today, or a
+    0.1% difference in the context) is not isolated.
+  - **Latency: SQL search slower on Postgres, guard red.** Search p50 12.4–12.7 ms on
+    LongMemEval_S (published 7.1) and 15.3–15.5 ms on LoCoMo (published 7.5; guard limit
+    14.0). Query embedding is unchanged at 18.7 ms, so it is not machine load. The daily
+    lowest in the guard history: 7.5 ms on 1 November, 13.3 on the 13th, 14.3 on the 27th.
+    Ingest with cached vectors is about half the published rate (the intake queue and gate
+    of G10 are part of that). LongMemEval_M recall is three times faster (p50 72 ms, was 234).
+  - **Reranker: unusable under the default deadline.** All 50 recalls of the ablation took
+    longer than `memory.recall_timeout_ms` (450 ms), were degraded to an empty result, and
+    were scored as misses.
+  - **Governance 97 of 97** (Lite 92 of 92 applicable); **Lite footprint** inside its targets
+    (binary 68.1 MB, resident 53 MB, recall p95 34.7 ms); **migration** of a million records
+    92 s (was 120 s), no record differing.
+  - **What the weak slices are made of** (per-question analysis of the run files):
+    - *LoCoMo multi-hop retrieval (35.8 / 57.1).* Questions name a category ("which
+      cities"), evidence names instances, spread over 2 to 15 sessions. 144 of 181 failures
+      found part of the evidence; 60% of missed evidence turns share no content word with
+      the question.
+    - *LoCoMo open-domain (46.7 / 62.0; QA 67.7).* Inference questions ("would she
+      enjoy…"). For QA the reader is the limit: accuracy is the same with and without the
+      evidence in context (66.7 and 66.2), and 25 of 31 wrong answers are refusals caused by
+      the premise check of answer prompt v2.
+    - *LoCoMo temporal QA (73.5).* 239 of 321 evidence turns state the time relatively; the
+      reader gives the date of the conversation for the event. Accuracy 81.8 with all
+      evidence in context, 42.6 without.
+    - *LongMemEval_S temporal retrieval (83.5 / 91.3).* Of 21 failures at rank 5: 9 have the
+      session of the asked period in the top 5 and miss other listed sessions; 7 order or
+      total 3 to 6 events (3 cannot pass at rank 5); 4 are true misses; 1 needs an
+      event-relative date.
+    - *LongMemEval_S multi-session QA (81.0).* 18 of 23 wrong answers are wrong counts,
+      mostly off by one: an instance missing from the context (accuracy 88.2 with all
+      evidence, 63.9 without) or a fact counted again from its source excerpt.
+    - *LongMemEval_S single-session-assistant QA (89.3).* 5 of 6 wrong answers are refusals
+      with the right session retrieved: a stored round keeps the first 1,200 characters of
+      an assistant reply, so a detail further down is stored nowhere.
+    - *LongMemEval_S knowledge-update QA (88.9).* All 8 wrong answers had the evidence: both
+      the old and the new value are in the context, because extracted facts do not retire
+      each other.
+    - *LongMemEval_M round level (55.1 / 69.4).* Ten times the haystack adds same-topic
+      sessions. Of 144 failures, 90 have every evidence round in the top 50 (ranking) and
+      54 do not (candidates).
+
 #### G23 — Context-provider plugin system, connectors and importers
 
 - [ ] **Done**
@@ -2966,7 +3064,7 @@ hosted checks; what changed:
   - [ ] importers and their mapping reports
   - [ ] provider conformance kit (added to G15's crate)
 - **Done when:** a mocked HubSpot account change supersedes the old fact; a deleted contact erases the subject; 99% of reference Mem0/Zep records map.
-- **Guard:** T1. **Depends on:** G22.
+- **Guard:** T1. **Depends on:** G22, G38.
 
 #### G24 — Templates as packages; policies II
 
@@ -3013,8 +3111,35 @@ hosted checks; what changed:
   - [ ] each change measured on a sample (T2), then confirmed on the full set
   - [ ] storage and retrieval F1 reported on the synthetic and template suites
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
+  - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
+  - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
-- **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25. **Milestone:** regulated-ready Standard.
+- **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
+
+#### G39 — Erasure that survives holds, restores and migration
+
+- [ ] **Done**
+
+> `/goal Close the erasure gaps G22 recorded as known limits: persist a continuation on each deletion request so that records held at the time are erased when their hold is released, extend the erasure ledger so a restore or a profile migration replays it (including a forget of a record that was only queued), and write the certificate's count in the erasure transaction. Log progress and results in docs/roadmap.md as its section 5 describes.`
+
+- **Why:** added on 28 November 2026 from the review of G22. Three limits listed in
+  [G22's result](#g22--governance-ii) share one fix and are real gaps for a regulated
+  deployment: a record derived or promoted from deleted data can outlive the request when a
+  legal hold delayed it; a restore of an older backup or a `memhouse migrate` can lose the
+  note of held descendants, and brings back a record that was forgotten while still queued;
+  a crash just after an erasure commits leaves a certificate that undercounts.
+- **Scope:** the deletion-request and ledger parts of G22 (no new requirement ID); the other
+  known limits of G22 that this design settles on the way (lease fencing inside store
+  deletes, a completion result for tenant clean-up, row-level security together with monthly
+  partitions).
+- **Deliverables:**
+  - [ ] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
+  - [ ] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
+  - [ ] certificate count written in the erasure transaction
+  - [ ] row-level security and monthly partitions tested together
+  - [ ] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
+- **Done when:** the new checks pass on both profiles and the limits are struck from G22's list.
+- **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
 
 ### Stage F — Regulated
 
