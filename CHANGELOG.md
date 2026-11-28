@@ -231,13 +231,18 @@ path from 0.x data other than export and import.
   - The governance suite has 97 checks (92 apply on Lite).
 - Event dates (API 1.13.0, extraction prompt `facts-v2`): a fact extracted from "we went hiking
   last Friday" says "on 14 July 2023" in its text and carries that day as its event time and as
-  `metadata.event_date`, with the day it was said in `observed_at`. An event is never dated
-  after the day it was said, and a time that cannot be worked out leaves the event date unset
-  instead of falling back to the session date. The rules resolve the same phrases without a
-  model, for statements written directly and for the excerpts of a `context` block.
+  `metadata.event_date`, with the time it was said (its round's) in `observed_at`. An event is
+  never dated after the day it was said: a fact the extractor dates later is not stored. A
+  time that cannot be worked out leaves `metadata.event_date` absent; `occurred_at` is then
+  the time the fact was said, as before, so it is `metadata.event_date`, not `occurred_at`,
+  that says a date was resolved. The rules resolve the same phrases without a model, for
+  statements written directly and for the excerpts of a `context` block. A revision that names
+  no metadata is dated by its own text, not by the text it replaces.
 - Long replies are stored whole: an ingested round keeps every reply in full (before, the text
   past `[memory] assistant_chars` was stored nowhere), the keyword search reads all of it, and
-  the round's vector is made from the same text as before (`metadata.vector_chars`).
+  the round's vector is made from the text up to that many characters into its first long
+  reply (`metadata.vector_chars`). A conversation stored before is not stored again, and the
+  cached vector of such a round is erased with it.
 - `render_format = "context"` on a recall: the answer context (facts with the day they were
   said and the day of their event, a mark on a fact that a later one restates, the excerpt a
   fact was read from, excerpts with their relative dates resolved), returned with

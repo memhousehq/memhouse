@@ -380,9 +380,10 @@ date and tags, to paste into any model's prompt as it is; a candidate returned w
 
 `render_format: "context"` arranges the hits for answering, and the result then also carries
 `instructions`: the recommended instructions for the answering model, to use as its system prompt
-or inside it. The block and the instructions are what the QA benchmarks run with
-(`memhouse bench run --qa --answer-prompt 3`), so an agent that uses both reads memories the way
-the published numbers were measured. MCP clients get the same instructions in the server's
+or inside it. The block and the instructions are what the QA benchmarks answer with
+(`memhouse bench run --qa --answer-prompt 3`). Which wording each published result was measured
+with is in [benchmarks.md](benchmarks.md): the LoCoMo run used this text, the LongMemEval_S run
+the text one change earlier. MCP clients get the same instructions in the server's
 `instructions`.
 
 ```text
@@ -418,9 +419,8 @@ knows); to use the date of the event rather than the date of the conversation; t
 the facts and the excerpts together, each event once (a fact and the excerpt it was read from
 are the same event); to take the latest statement as
 current; and to answer what someone would probably do or like as an inference. They are plain
-rules in a list: a wording that made the check a numbered first step answered more of
-LongMemEval's unanswerable questions correctly with GPT-4o (28 of 30, against 25) but made
-GPT-4o-mini refuse a quarter of LoCoMo, so it was not kept. The text is `memhouse_core::pack::ANSWER_INSTRUCTIONS`.
+rules in a list. The text is `memhouse_core::pack::ANSWER_INSTRUCTIONS`; the wordings that were
+tried and not kept are in [benchmarks.md](benchmarks.md).
 
 How to read a hit:
 
@@ -584,7 +584,7 @@ new version records `supersedes`.
 |---|---|---|---|
 | `id` | uuid | yes | the current (`committed`) version |
 | `content` | string | yes | the corrected memory |
-| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out |
+| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` stored with its `observed_at` (a date resolved from the old words; the new text is read again). An `event_date` the caller gave stays |
 | `occurred_at` | time | | defaults to now |
 | `user`, `source`, `request_key`, `wait`, `tenant`, `actor` | | | as for `remember`; without `wait` the answer is the new version as a `candidate`, and `superseded` is set once the gate has run |
 

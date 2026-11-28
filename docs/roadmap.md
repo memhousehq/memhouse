@@ -3078,7 +3078,7 @@ hosted checks; what changed:
   - **Event dates.** Extraction prompt `facts-v2`: a fact about something that happened
     states the resolved date in its text and carries it as `occurred_at` and
     `metadata.event_date`; `observed_at` keeps the day it was said; a date later than the
-    session is dropped, not clamped; a phrase that cannot be resolved leaves the event time
+    session is dropped, not clamped (after review, below: the fact is not stored); a phrase that cannot be resolved leaves the event time
     unset. The rules tier (`query::event_dates`) resolves "yesterday", "N days/weeks/months/
     years ago", "last Friday", "last week/month/year" and "last weekend" from the language
     packs' existing time phrases, for the extractor, for directly written statements (in
@@ -3086,8 +3086,9 @@ hosted checks; what changed:
     excerpt of the answer context. Tested in English only.
   - **A long reply is stored whole**, in its round's own record (no continuation chunks: 70%
     of LongMemEval's assistant replies are over 1,200 characters, and chunks would have
-    doubled the records). The vector and the deduplication hash are made from the former
-    head (`metadata.vector_chars`), so a conversation ingested before is not stored twice;
+    doubled the records). The vector is made from the former head (`metadata.vector_chars`)
+    and the deduplication hash from the round as it was stored before (corrected after review,
+    below), so a conversation ingested before is not stored twice;
     the rest is keyword-indexed. Erasure, retention, holds and export are unchanged, because
     it is one record; no schema change. Rounds stored before keep their cut text.
   - **The current value.** The retirement bar for extracted facts is not lowered (G14 found
@@ -3162,6 +3163,30 @@ hosted checks; what changed:
     runs stopped before they reported).
   - **Guard:** `cargo xtask ci` in full on the final code; tier 2 passed; T3 and T4 are the
     two tables above.
+- **Result (2026-11-28), after review.** Corrections to the two entries above, made after the
+  full runs; no paid run was repeated, and the retrieval values of the guard are unchanged.
+  - **Erasure:** the vector of a round with a long reply is cached under the key of the part
+    of the text it was made from, which no deletion removed. Every deletion path of both
+    stores now removes it (a forget, the cascade to derived records, retention, a subject's
+    erasure, a replayed ledger row), the canaries of an erasure name its key, and the
+    `long_reply` check plants such vectors and finds none left.
+  - **Deduplication:** the hash of a round is made from the round as it was stored before
+    (every reply cut), not from the vector's part: a round with a reply after its long one
+    was stored a second time when its conversation was sent again.
+  - **Event dates:** a fact is judged against the time of the round it cites (the latest of
+    several), which is also its `observed_at`, not against the first round of the session; a
+    fact the extractor dates after that day is not stored, since its text carries the same
+    date (before, only the field was dropped). "N years ago" is counted exactly past 100
+    years. A revision that names no metadata does not keep the date, or the `vector_chars`,
+    read in the text it replaces. The effect of not storing such facts on the two QA tables
+    was not measured.
+  - **Recall:** `reranked` is true only when the reranker scored the hits; the answer context
+    asks for vectors also where the policy removes no near-duplicates, so earlier statements
+    are marked there too.
+  - **Benchmarks:** the guard does not take timings from a degraded second run; a QA run
+    stops paying for answers when the facts recall is the degraded one; the `current_value`
+    check sets how alike its two restated facts are, so the mark is exercised with any
+    embedder.
 
 #### G23 — Context-provider plugin system, connectors and importers
 

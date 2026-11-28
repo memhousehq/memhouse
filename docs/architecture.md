@@ -192,10 +192,12 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    through the gate (injection screen; the classifier, with the extractor's own reading as a
    hint: extracted plans are held as candidates, corrections supersede the extracted fact they
    correct), routing, embedding and the insert stage, as a `semantic`, `preference` or `commitment` memory with
-   `metadata.derived = true`, `source_ids` (the rounds it came from) and `observed_at` (the
-   session date: when it was said). A resolved event date becomes the fact's `occurred_at` (what
+   `metadata.derived = true`, `source_ids` (the rounds it came from) and `observed_at` (when
+   it was said: the time of the round it cites, the latest of them when it cites several or
+   none). A resolved event date becomes the fact's `occurred_at` (what
    date-window recall filters on) and `metadata.event_date`. It is never later than the day it
-   was said: a later date is the model's mistake and is dropped, and a fact without a usable
+   was said: a later date is the model's mistake, written into the fact's text as well, so the
+   fact is not stored; a fact without a
    date is dated by when it was said and carries no `event_date` (the `event_dates` check). A
    plan keeps the day it is planned for as `planned_for`. Its `session_id` and `turn_ref` are
    the source rounds', so retrieval metrics and citations still point at the conversation.
