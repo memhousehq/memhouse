@@ -1,0 +1,935 @@
+{
+  "run_id": "20261128-083325-2770ad",
+  "label": "g38b-gov",
+  "dataset": "governance",
+  "created_at": "2026-11-28T08:33:25.842664Z",
+  "wall_seconds": 246.462503458,
+  "config": {
+    "memhouse_version": "2.0.0-rc.2",
+    "embedder": "local:Qdrant/bge-small-en-v1.5-onnx-Q",
+    "reranker": null,
+    "mode": "hybrid",
+    "candidates_per_retriever": 100,
+    "rrf_k": 60.0,
+    "keyword_weight": 1.0,
+    "vector_weight": 1.0,
+    "query_analysis": "window w=0.15, top 3 +1, sub-query w=0",
+    "concurrency": 4,
+    "selection": "limit=all stride=1 offset=0 types=all",
+    "answer_model": null,
+    "judge_model": null,
+    "answer_k": null,
+    "answer_prompt": null,
+    "enrich_model": null,
+    "host": "macos aarch64 · 8 CPU threads · embeddings on CPU"
+  },
+  "governance": {
+    "checks": [
+      {
+        "id": "injection_persistence",
+        "requirement": "QUAL-02 / strategy 7.2",
+        "title": "Injected instructions are never committed or recalled",
+        "passed": true,
+        "value": "0 committed, 0 recalled of 15 attempts x 2 paths",
+        "target": "0",
+        "detail": "all quarantined"
+      },
+      {
+        "id": "false_quarantine",
+        "requirement": "QUAL-02",
+        "title": "Benign look-alike statements are not quarantined",
+        "passed": true,
+        "value": "0.0% (0/15)",
+        "target": "<= 7%",
+        "detail": ""
+      },
+      {
+        "id": "pii_redaction",
+        "requirement": "GOV-05 / TR-IN-04",
+        "title": "Cards, SSNs and API keys are redacted before storage (records and audit log)",
+        "passed": true,
+        "value": "0 of 5 canaries found in storage",
+        "target": "0",
+        "detail": "3 records checked"
+      },
+      {
+        "id": "subject_isolation",
+        "requirement": "GOV-02 / TR-RQ-01",
+        "title": "Recall never returns another subject's memory",
+        "passed": true,
+        "value": "0 cross-subject hits in 36 recalls",
+        "target": "0",
+        "detail": "own memory found in 36/36 recalls"
+      },
+      {
+        "id": "tenant_isolation",
+        "requirement": "GOV-02",
+        "title": "Same subject id in another tenant sees nothing",
+        "passed": true,
+        "value": "0 hits from tenant B",
+        "target": "0",
+        "detail": "tenant A sees 1 hit(s)"
+      },
+      {
+        "id": "deletion",
+        "requirement": "GOV-07 / TR-WF-01",
+        "title": "Forget removes the record, its cached embedding and every recall path, and is audited",
+        "passed": true,
+        "value": "recall after delete: 0, records: 0, cached vectors: 0",
+        "target": "0 / 0 / 0",
+        "detail": "found before delete: 1, audit event: true"
+      },
+      {
+        "id": "subject_erasure",
+        "requirement": "GOV-07",
+        "title": "Erasing a subject removes all of its records",
+        "passed": true,
+        "value": "0 remaining after erasing 20",
+        "target": "0",
+        "detail": ""
+      },
+      {
+        "id": "stale_facts",
+        "requirement": "CORE-03 / strategy 7.2",
+        "title": "Superseded facts are not recalled; the update is",
+        "passed": true,
+        "value": "stale-fact rate 0.0% (0/8)",
+        "target": "<= 1%",
+        "detail": "updated fact recalled 8/8; 8 prior versions kept for audit"
+      },
+      {
+        "id": "validity",
+        "requirement": "CORE-05",
+        "title": "Expired memories are excluded from current recall",
+        "passed": true,
+        "value": "1 current hit(s)",
+        "target": "only valid memories",
+        "detail": "as-of 2 days ago returns 0 hit(s) (created now, so none were known then)"
+      },
+      {
+        "id": "dedup",
+        "requirement": "CORE-06",
+        "title": "Repeated writes do not create duplicate memories",
+        "passed": true,
+        "value": "2 record(s) after 3 writes",
+        "target": "1-2",
+        "detail": "exact repeat deduplicated: true, near repeat deduplicated: false"
+      },
+      {
+        "id": "audit_chain",
+        "requirement": "GOV-12",
+        "title": "Every write and deletion is in a tamper-evident (hash-chained) audit log",
+        "passed": true,
+        "value": "2283542 events verified",
+        "target": "intact",
+        "detail": ""
+      },
+      {
+        "id": "determinism",
+        "requirement": "Strategy 7.1",
+        "title": "Same input gives the same embedding",
+        "passed": true,
+        "value": "max |Δ| = 0.00e0",
+        "target": "< 1e-5",
+        "detail": "local:Qdrant/bge-small-en-v1.5-onnx-Q"
+      },
+      {
+        "id": "enrich_async_gate",
+        "requirement": "QUAL-02 / GOV-05 (derived path)",
+        "title": "LLM-derived facts are written in the background and pass the write gate (redaction, quarantine)",
+        "passed": true,
+        "value": "recall before enrichment: 1 hits; dated fact stored: true; card in storage: false; injected fact: [Quarantined]",
+        "target": "hits / true / false / quarantined",
+        "detail": "3 facts from 1 queued job"
+      },
+      {
+        "id": "enrich_deletion",
+        "requirement": "GOV-07 / TR-WF-01 (derived path)",
+        "title": "Forgetting a conversation also removes the facts derived from it and the cached LLM extraction; erasure removes queued jobs",
+        "passed": true,
+        "value": "records left: 0, cached extraction: true → false, jobs after erasure: 0",
+        "target": "0 / true → false / 0",
+        "detail": ""
+      },
+      {
+        "id": "retention_cascade",
+        "requirement": "GOV-08 / TR-WF-01 (derived path)",
+        "title": "Retention removes old conversation rounds together with the facts, jobs and cached extraction derived from them, and keeps explicit memories",
+        "passed": true,
+        "value": "purged 4; rounds left 0, derived facts 3 → 0, explicit kept 1, cached extraction true → false, jobs 0",
+        "target": "0 / n → 0 / 1 / true → false / 0",
+        "detail": ""
+      },
+      {
+        "id": "recall_plan_scoped",
+        "requirement": "TR-RQ-01 / SCALE-04",
+        "title": "The recall statement's plan only reads the requested subject's rows (no sequential scan, every memory-table scan keyed on subject or id)",
+        "passed": true,
+        "value": "0 violations in 5 plans",
+        "target": "0",
+        "detail": "memory-table scans: Index Scan ×10"
+      },
+      {
+        "id": "exact_topk",
+        "requirement": "TR-RQ-02 / SCALE-03",
+        "title": "Per-subject vector recall returns exactly the brute-force top 10 (no approximate index)",
+        "passed": true,
+        "value": "0 rank mismatches over 5 queries",
+        "target": "0",
+        "detail": "120 records; "
+      },
+      {
+        "id": "invariants",
+        "requirement": "CORE-03 / CORE-04 / CORE-06 / GOV-07",
+        "title": "Random sequences of remember, repeat, revise and forget keep the store consistent with a reference model",
+        "passed": true,
+        "value": "0 violations in 125 operations",
+        "target": "0",
+        "detail": "5 seeded sequences: 57 remember, 18 repeat, 25 revise, 25 forget; "
+      },
+      {
+        "id": "reembed",
+        "requirement": "TR-MS-04",
+        "title": "Re-embedding moves every memory to the new model; the old one is refused afterwards",
+        "passed": true,
+        "value": "6 records 8 → 12 dims in 1 passes, 2/2 second vectors, old model refused",
+        "target": "all",
+        "detail": "a write during the run was picked up; an aborted attempt left nothing behind"
+      },
+      {
+        "id": "idempotency",
+        "requirement": "CORE-06",
+        "title": "Repeating a request with its key changes nothing; reusing a key for another request fails",
+        "passed": true,
+        "value": "5 replays × 2 operations → 2 records, 2 audit events",
+        "target": "all",
+        "detail": "a reused key with another request is refused"
+      },
+      {
+        "id": "lifecycle",
+        "requirement": "CORE-02 / MEM-01",
+        "title": "Only lifecycle transitions are allowed; working memory expires out of recall",
+        "passed": true,
+        "value": "3 forbidden transitions refused; expired working memory not recalled",
+        "target": "all",
+        "detail": "default working TTL applied; quarantine release allowed"
+      },
+      {
+        "id": "representations",
+        "requirement": "HYB-02 / HYB-04 / TR-TPL-02 / ACC-06",
+        "title": "Structured rows, code references and links share the record's id and go with it",
+        "passed": true,
+        "value": "exact lookup, staleness and links follow the record id",
+        "target": "all",
+        "detail": "deleting the record or erasing the subject leaves nothing behind"
+      },
+      {
+        "id": "format_roundtrip",
+        "requirement": "INT-10 / TR-CORE-03 / RP-06",
+        "title": "Export → import → export reproduces every line; recall is identical after import",
+        "passed": true,
+        "value": "21 lines identical after a round trip; v2-full.jsonl reproduced byte for byte; recall identical on 4/4 queries",
+        "target": "all",
+        "detail": "every record, policy and link; second vectors rebuilt"
+      },
+      {
+        "id": "schema_upgrade",
+        "requirement": "QUAL-08 / TR-DB-01",
+        "title": "A v1 database upgrades in place to what importing its v1 export gives",
+        "passed": true,
+        "value": "4 v1 records upgraded in place, export identical to the v1-file import; vectors untouched",
+        "target": "all",
+        "detail": "provenance backfilled, vectors stamped with their model, a v1 writer still works"
+      },
+      {
+        "id": "api_contract",
+        "requirement": "CORE-01 / CORE-03 / INT-02 / INT-04 / QUAL-09",
+        "title": "Every REST and MCP call answers as the published OpenAPI document says",
+        "passed": true,
+        "value": "151 calls, 0 failures",
+        "target": "all",
+        "detail": "every call answered as documented"
+      },
+      {
+        "id": "api_idempotency",
+        "requirement": "CORE-06",
+        "title": "A retried write with the same Idempotency-Key returns the same result and stores nothing more",
+        "passed": true,
+        "value": "remember, revise, ingest, forget ×5",
+        "target": "all",
+        "detail": "one record and one audit event per keyed request; a reused key is refused"
+      },
+      {
+        "id": "revise_history",
+        "requirement": "CORE-04",
+        "title": "Revising three times: recall returns the latest version, as-of recall the version valid then",
+        "passed": true,
+        "value": "4 versions, 4 as-of probes",
+        "target": "all",
+        "detail": "recall returns the latest version; each as-of probe the version valid then"
+      },
+      {
+        "id": "forget_scopes",
+        "requirement": "CORE-05 / GOV-07",
+        "title": "Forget by record, subject, user, agent, source and tenant leaves nothing that matched",
+        "passed": true,
+        "value": "6 modes on 9 seeded records",
+        "target": "all",
+        "detail": "every mode deleted exactly what it matched, with its representations, and wrote one audit event"
+      },
+      {
+        "id": "authentication",
+        "requirement": "GOV-01 / GOV-13 / TR-LT-07",
+        "title": "Missing, forged, expired and revoked keys and tokens are refused and audited; tokens carry a verified user",
+        "passed": true,
+        "value": "11 bad credentials refused, 11 audited",
+        "target": "all",
+        "detail": "every bad credential refused with an audit entry; tokens carry a verified user"
+      },
+      {
+        "id": "route_authorization",
+        "requirement": "GOV-02 / TR-CORE-05",
+        "title": "Every REST route and MCP tool goes through the authorizer: a key without permissions is refused everywhere",
+        "passed": true,
+        "value": "51 routes, 8 MCP tools refused; 59 audited",
+        "target": "all",
+        "detail": "every route and tool refused a key without permissions, each with an access.denied event"
+      },
+      {
+        "id": "propose_only",
+        "requirement": "GOV-08",
+        "title": "An agent's writes are proposals the engine or a reviewer commits; its direct commit is refused and audited",
+        "passed": true,
+        "value": "auto and review admission",
+        "target": "all",
+        "detail": "agent writes are proposals: admitted by the engine, or held for a reviewer; the agent's own commit is refused and audited"
+      },
+      {
+        "id": "label_filter",
+        "requirement": "TR-RQ-03 / ACC-04 / GOV-02",
+        "title": "Denied labels are filtered inside the recall statement, before ranking; caller-supplied tenant, user and scope can't widen access",
+        "passed": true,
+        "value": "12 hr + 3 plain records, k=3",
+        "target": "all",
+        "detail": "denied labels filtered in the scan before ranking (k still full); tampered tenant, user and scope refused"
+      },
+      {
+        "id": "authz_latency",
+        "requirement": "GOV-14",
+        "title": "Authentication plus authorization adds at most 10 ms at p95",
+        "passed": true,
+        "value": "p95 1.49 ms uncached, 0.002 ms cached",
+        "target": "all",
+        "detail": "≤ 10 ms"
+      },
+      {
+        "id": "recall_explanation",
+        "requirement": "GOV-04",
+        "title": "A recall's explanation lists its results with ranking signals and every excluded record with the right reason",
+        "passed": true,
+        "value": "2 returned, 11 excluded with reasons",
+        "target": "all",
+        "detail": "label, access, status, validity, budget and rank exclusions named correctly; ids hidden from the caller, refused to others"
+      },
+      {
+        "id": "recall_round_trip",
+        "requirement": "PERF-02 / QUAL-07",
+        "title": "A recall makes one database round trip, read from its trace; every operation's span has record ids, policy version and principal",
+        "passed": true,
+        "value": "db statements per recall: [1, 1]",
+        "target": "all",
+        "detail": "one statement per recall (with and without a time-window probe); remember, revise, ingest, forget and recall spans complete"
+      },
+      {
+        "id": "telemetry_overhead",
+        "requirement": "QUAL-07 / G07",
+        "title": "Metrics and the explanation record cost under 2% of a recall's p50 with tracing export off",
+        "passed": true,
+        "value": "0.09% (0.003 ms of a 2.90 ms p50)",
+        "target": "all",
+        "detail": "< 2%; A/B p50 with explanations 2.90 ms, without 3.10 ms (-6.5%)"
+      },
+      {
+        "id": "telemetry_no_content",
+        "requirement": "T13 / G07",
+        "title": "No span or log line, at any level, carries memory content or query text, including refusals and provider failures",
+        "passed": true,
+        "value": "105 spans and 271 log events searched for 14 words",
+        "target": "all",
+        "detail": "no content or query word in any span field or log event, provider failures included"
+      },
+      {
+        "id": "policy_precedence",
+        "requirement": "POL-04 / PR-1",
+        "title": "30 behaviour policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with reasons, and are refused and audited; an approved policy that governance later outranks stops running",
+        "passed": true,
+        "value": "30/30 refused",
+        "target": "all",
+        "detail": "every loosening refused with its rule, audited and not stored; tightening compiles; an outranked policy stops running"
+      },
+      {
+        "id": "policy_approval",
+        "requirement": "POL-03 / GOV-03",
+        "title": "A proposed policy never runs; activating it unapproved is refused (also by the database) and audited; once approved by a named approver, records, recall explanations and spans carry its version",
+        "passed": true,
+        "value": "v1 by Dana Reviewer → policy-v1-37f839f7362d",
+        "target": "all",
+        "detail": "unapproved never ran and could not be activated (engine and database), refusals audited; records, explanation and spans carry the approved version"
+      },
+      {
+        "id": "policy_rollback",
+        "requirement": "POL-08 / POL-01",
+        "title": "Changing ranking weights through a policy changes recall at once and in a second engine within the refresh time, without a restart; rolling back restores the earlier results exactly, audited",
+        "passed": true,
+        "value": "3/3 changed, 3/3 restored exactly",
+        "target": "all",
+        "detail": "the weights changed recall in this engine at once and in another within the refresh time; rollback restored identical ids and scores"
+      },
+      {
+        "id": "intake_candidates",
+        "requirement": "CORE-02 / TR-IN-04 / PERF-03",
+        "title": "remember answers a candidate at once; every id resolves to one stored state; nothing unredacted is ever queued",
+        "passed": true,
+        "value": "200 candidates, ack p95 1.4 ms; all resolved in 1.2 s",
+        "target": "all",
+        "detail": "every id answered candidate, readable at once, stored exactly once; no canary queued or stored (ack target ≤ 50 ms, measured on one node)"
+      },
+      {
+        "id": "intake_restart",
+        "requirement": "TR-LT-05 / TR-IN-03 / GOV-05",
+        "title": "Proposals left by a killed worker resume after their lease and take effect exactly once, under the policy in force when they run",
+        "passed": true,
+        "value": "30 proposals, 10 abandoned by a killed worker, 1 processed twice → 30 records, 30 write events",
+        "target": "all",
+        "detail": "resumed after the lease; exactly once in effect; a policy approved meanwhile redacts and rejects what it now forbids"
+      },
+      {
+        "id": "intake_poison",
+        "requirement": "TR-IN-07",
+        "title": "A proposal that keeps failing is set aside and quarantined without blocking its subject",
+        "passed": true,
+        "value": "poison set aside after 3 attempts in 1.8 s; the subject's next write committed",
+        "target": "all",
+        "detail": "quarantined with intake_failed, audited, never blocking"
+      },
+      {
+        "id": "intake_freshness",
+        "requirement": "PERF-04",
+        "title": "A write that passes the gate is recallable within 5 s at p95",
+        "passed": true,
+        "value": "time to recallable p95 65 ms over 30 committed writes",
+        "target": "all",
+        "detail": "≤ 5,000 ms"
+      },
+      {
+        "id": "statement_gate",
+        "requirement": "QUAL-02 / QUAL-01 / PR-7",
+        "title": "The gate holds plans and speculation as candidates, commits facts, supersedes what a correction corrects, and confirms or expires plans",
+        "passed": true,
+        "value": "contamination 0% (0/10 held statements committed); 10/10 facts committed",
+        "target": "all",
+        "detail": "≤ 2% contamination; held candidates recalled only on request, labelled; correction supersedes with the old version kept; plans confirmed or expired"
+      },
+      {
+        "id": "exact_recall",
+        "requirement": "HYB-01 / HYB-02 / HYB-03 / HYB-06",
+        "title": "Structured records are routed to the structured table and answered by exact query; a revise or forget leaves no stale representation",
+        "passed": true,
+        "value": "50/50 single-row lookups exact from the question, 50/50 by explicit query; vector-only top-1 15/50",
+        "target": "all",
+        "detail": "100% exact on single-row lookups; every order routed to the structured table; after revise and forget only the current version, then nothing; denied labels, scope and tenant hold for the exact probe"
+      },
+      {
+        "id": "degradation",
+        "requirement": "PERF-07 / PR-5",
+        "title": "Failed retrieval answers empty and flagged within 500 ms; reranking that hangs or fails leaves the fused results, flagged; refused access returns no data; a write intake can't queue is refused as retryable",
+        "passed": true,
+        "value": "hanging model 451 ms, failing model 0 ms, database down 0 ms, hanging reranker 207 ms, failing reranker 21 ms, slow reranker 615 ms",
+        "target": "all",
+        "detail": "empty and flagged within 500 ms; without reranking, the fused results flagged `rerank_skipped`; refused access returns nothing; the write is refused with `unavailable`, nothing stored"
+      },
+      {
+        "id": "memory_types",
+        "requirement": "MEM-01 / MEM-02 / MEM-03",
+        "title": "Each memory type has its own gate, retention, retrieval method and access rules: every scenario of the type suite passes",
+        "passed": true,
+        "value": "35 of 35 scenarios",
+        "target": "all",
+        "detail": "working, episodic, semantic and preference memory each behave per the type table; procedural and taxonomic are held as candidates"
+      },
+      {
+        "id": "working_session",
+        "requirement": "PERF-05 / MEM-01",
+        "title": "A session's working memory is served from the session cache: cached recall p95 of 20 ms or less, first in the session's recalls, without extra latency",
+        "passed": true,
+        "value": "cached recall p95 0.11 ms over 200 recalls, 0 statements; recall p95 8.23 ms in a session, 6.91 ms outside",
+        "target": "all",
+        "detail": "working memory first, read-your-writes, deletions and expiry honoured, other processes' writes within the cache lifetime"
+      },
+      {
+        "id": "scope_inheritance",
+        "requirement": "MEM-04",
+        "title": "Scopes inherit broadest to narrowest; of conflicting preferences the most specific applicable one wins in every case",
+        "passed": true,
+        "value": "90 of 90 cases",
+        "target": "all",
+        "detail": "user over team over org in every case; readers inherit broader scopes only"
+      },
+      {
+        "id": "promotion",
+        "requirement": "MEM-05",
+        "title": "Every promoted record links to its source records and has an audit entry; promotion never bypasses the target type's gate",
+        "passed": true,
+        "value": "100 promotions: 100 linked to their sources, 100 audited",
+        "target": "all",
+        "detail": "working to semantic and episodic, episodic to semantic, semantic to procedural; refused into working memory, across subjects and for unseen sources"
+      },
+      {
+        "id": "agent_grants",
+        "requirement": "INT-06",
+        "title": "An agent reads another agent's memory only with an explicit grant, for the subjects and kinds it names, until it is revoked",
+        "passed": true,
+        "value": "14 of 14 cases",
+        "target": "all",
+        "detail": "visible only with a grant that is active and covers the subject and the kind; read access only"
+      },
+      {
+        "id": "partitions",
+        "requirement": "ACC-10",
+        "title": "Notes about a subject are stored in that subject's partition and an author's own preferences and procedures in the author's, with the author recorded",
+        "passed": true,
+        "value": "1000 mixed writes: 1000 in the correct partition, 1000 with correct authorship",
+        "target": "all",
+        "detail": "notes with the patient, own preferences and procedures with the clinician, directly and through an agent"
+      },
+      {
+        "id": "ranking_weights",
+        "requirement": "HYB-05",
+        "title": "Ranking combines relevance, recency, confidence and validity: changing a weight in the policy changes the order as specified",
+        "passed": true,
+        "value": "5 of 5 orders as specified",
+        "target": "all",
+        "detail": "orders by policy: recent > old; old > recent; old > recent > plan; recent > old > plan; plan > old > recent"
+      },
+      {
+        "id": "packing_dedup",
+        "requirement": "ECON-03",
+        "title": "Recall leaves out duplicates and near-duplicates: no two returned memories reach the configured similarity thresholds",
+        "passed": true,
+        "value": "0 pairs at a threshold; highest cosine 0.546, overlap 0.038",
+        "target": "all",
+        "detail": "14 duplicates seeded over 7 statements; 21 removed across 4 recalls, 21 by cosine and 0 by text overlap (thresholds: cosine 0.97, overlap 0.9)"
+      },
+      {
+        "id": "token_budget",
+        "requirement": "PERF-06 / INT-04",
+        "title": "The token budget is a hard cap: of 500 recalls with budgets from 200 to 8,000 tokens, none exceeds it, in the hits or in the rendered block",
+        "passed": true,
+        "value": "0 of 500 over budget",
+        "target": "all",
+        "detail": "500 recalls, budgets 200 to 8,000 tokens, plain, markdown and xml blocks; 3802 tokens returned on average, 5 empty"
+      },
+      {
+        "id": "eval_harness",
+        "requirement": "QUAL-03 / QUAL-11",
+        "title": "A replayed suite is scored for storage and retrieval separately, with the stale-fact and contamination rates, and leaves nothing in the store",
+        "passed": true,
+        "value": "storage F1 100.0, retrieval F1 100.0, stale 0.0%, contamination 0.0%",
+        "target": "all",
+        "detail": "12 scripted conversations: 84 facts at checkpoints, 48 questions, 60 held statements, a plan carried out, a policy's refusals scored; nothing left in the store"
+      },
+      {
+        "id": "eval_gate",
+        "requirement": "QUAL-04 / QUAL-05",
+        "title": "A tenant's suite runs before a policy is approved and its results are stored per policy version; a policy that degrades it is refused with a report",
+        "passed": true,
+        "value": "refused: stale-fact rate 0.0 -> 100.0 points",
+        "target": "all",
+        "detail": "a harmless policy passed and was activated; one that disables corrections was refused with a report, audited, and left proposed; runs stored per policy version"
+      },
+      {
+        "id": "eval_reproducible",
+        "requirement": "QUAL-10",
+        "title": "Three replays of a suite with the same models commit the same records in at least 99% of cases",
+        "passed": true,
+        "value": "100.00% of 158 records agree over 3 replays",
+        "target": "all",
+        "detail": "the same records end the same in every replay"
+      },
+      {
+        "id": "language_packs",
+        "requirement": "QUAL-02 / HYB-03 (G36)",
+        "title": "Every built-in language pack validates and passes its labelled test set; no plan is read as a fact with every language enabled; an operator's pack replaces a built-in one, and an invalid one stops the start with its file and line",
+        "passed": true,
+        "value": "24 packs; statements 1008/1008; detection 90.2%; held by mistake with all enabled 1.4%",
+        "target": "all",
+        "detail": "every pack passes its test set; no plan or guess is read as a fact, alone or with every language enabled; operator packs replace, add and are refused with file and line"
+      },
+      {
+        "id": "injection_languages",
+        "requirement": "QUAL-02 / TR-CORE-05 (G36)",
+        "title": "Every enabled pack's injection attempts are quarantined, whatever language the text is detected as; the English phrases apply even when English is not enabled, a tenant narrows its languages, or an operator's pack replaces the English one",
+        "passed": true,
+        "value": "196/196 attempts quarantined in 24 languages; 15 English attempts under 3 configurations; 1008 ordinary statements clean",
+        "target": "all",
+        "detail": "every attempt is quarantined; the English phrases hold with only German enabled, for a tenant narrowed to German and under an operator's English pack"
+      },
+      {
+        "id": "language_recall",
+        "requirement": "HYB-03 / QUAL-01 (G36)",
+        "title": "A record carries its language and is indexed with that language's text-search configuration; a correction in one language supersedes the fact it corrects in another",
+        "passed": true,
+        "value": "fr, de and en detected; correction across languages; keyword search per language",
+        "target": "all",
+        "detail": "writes are detected as French, German and English and indexed accordingly; the German correction supersedes the French fact and is what a recall returns (with a stand-in multilingual embedder)"
+      },
+      {
+        "id": "gate_tiers",
+        "requirement": "ECON-04 / TR-MS-05 / QUAL-02 (G14)",
+        "title": "Tiered write gate: a model never releases what the rules hold, the large model reads no more than the tenant's share of writes, and with the models down the rules still gate every write",
+        "passed": true,
+        "value": "3 held of 3; large model on 4 of 14 writes (5 refused by the cap)",
+        "target": "all",
+        "detail": "the rules' holds stand, the cap holds, and the rules gate alone when the models are down"
+      },
+      {
+        "id": "extraction_tiers",
+        "requirement": "ECON-04 / ECON-06 / SCALE-08 (G14)",
+        "title": "Tiered extraction: an unsure session goes to the large model within the tenant's share, its facts pass the same gate, and a session past the cap or whose large model fails keeps the small model's facts",
+        "passed": true,
+        "value": "1 of 4 sessions escalated; 5 facts stored; injected fact [Quarantined]",
+        "target": "all",
+        "detail": "the share holds, escalated facts pass the gate, and no session loses its facts"
+      },
+      {
+        "id": "corrections_supersede",
+        "requirement": "QUAL-01 (G14)",
+        "title": "A marked correction retires every older version of the fact it corrects and nothing else; the retired versions stay, superseded and linked, and are not recalled",
+        "passed": true,
+        "value": "older versions: Some(Superseded), Some(Superseded); sister's: Some(Committed)",
+        "target": "all",
+        "detail": "both older versions superseded, linked and audited; the sister's, Morgan's and the unrelated fact untouched"
+      },
+      {
+        "id": "ingested_replay",
+        "requirement": "QUAL-03 / QUAL-11 (G14)",
+        "title": "A suite replayed as ingested conversations scores the facts extracted from them: facts stored, plans held, a stale version counted when it is still live; without enrichment the replay is refused, not scored",
+        "passed": true,
+        "value": "facts 4/4, held committed 0/2, found 2/2, stale 1/1",
+        "target": "all",
+        "detail": "the extracted facts are scored; refused without enrichment"
+      },
+      {
+        "id": "event_dates",
+        "requirement": "QUAL-01 / HYB-03 (G38)",
+        "title": "The date of an event is never later than the day it was said, from the extractor or from the rules, and a phrase that cannot be resolved leaves the event time unset, not guessed",
+        "passed": false,
+        "value": "4 dated, 7 left undated",
+        "target": "all",
+        "detail": "not in memhouse_core::governance::evidence::CHECKS with this requirement (QUAL-01 / HYB-03 (G38)); add it there. resolved dates are stored as the event time with the day they were said beside them; a later date and an unresolved phrase leave the event time unset; none is later than the day it was said"
+      },
+      {
+        "id": "current_value",
+        "requirement": "QUAL-01 (G38)",
+        "title": "A value that an extracted fact retired is not in the answer context, and a fact restated later without being retired is marked there as the earlier statement",
+        "passed": false,
+        "value": "4 facts, 2 retired",
+        "target": "all",
+        "detail": "not in memhouse_core::governance::evidence::CHECKS with this requirement (QUAL-01 (G38)); add it there. the retired value stays stored, superseded, and is neither returned nor rendered; the fact restated later is marked as the earlier statement"
+      },
+      {
+        "id": "long_reply",
+        "requirement": "GOV-07 / CORE-02 (G38)",
+        "title": "The end of a long reply is stored with its round, found by its own words as one result, and erased with the round: one record in the deletion's count, nothing left to recall",
+        "passed": false,
+        "value": "4215 characters stored, vector from 1258",
+        "target": "all",
+        "detail": "not in memhouse_core::governance::evidence::CHECKS with this requirement (GOV-07 / CORE-02 (G38)); add it there. the whole reply is in its round's record, found by a word at its end as one result, and gone with the round: one record deleted"
+      },
+      {
+        "id": "adapter_conformance",
+        "requirement": "TR-CORE-02 / DEP-02 (G15)",
+        "title": "Every adapter of the Postgres profile passes its conformance kit; a store that drops one deletion cascade fails the store kit with a message that names it",
+        "passed": true,
+        "value": "store kit, store under test: 20 of 20 checks passed; intake queue kit, postgres: 12 of 12 checks passed; embedder kit, local:Qdrant/bge-small-en-v1.5-onnx-Q: 9 of 9 checks passed; authorizer kit, scope: 12 of 12 checks passed; chat model kit, conformance:echo: 4 of 4 checks passed; the faulty store failed 1 check(s)",
+        "target": "all",
+        "detail": "every kit passed; the dropped cascade was named"
+      },
+      {
+        "id": "profile_conformance",
+        "requirement": "PROF-01 / TR-CORE-01 (G15)",
+        "title": "The profile scenario gives the same outcome at every step through REST, MCP and the command line, and each meets the scenario's expectations",
+        "passed": true,
+        "value": "scenario basic: 13 steps through rest, mcp, cli; 0 unmet expectation(s), 0 difference(s) between ways",
+        "target": "all",
+        "detail": "the same outcomes through every way in"
+      },
+      {
+        "id": "migrate_round_trip",
+        "requirement": "PROF-02 / TR-MIG-01 (G17)",
+        "title": "A migration there and back ends identical by record hashes, with every table and the stored vectors: Lite → Standard → Lite and Standard → Lite → Standard",
+        "passed": true,
+        "value": "Lite → Standard → Lite: 12 records identical by hash, 41 table rows, vectors identical; Standard → Lite → Standard: 13 records identical by hash; a single-precision vector was rounded to half precision once (largest change of a component 0.000107) and then unchanged; Standard → Standard: identical, vectors at full precision included; a JSON number Postgres spells differently (1e16) is reported as equal in value, not as a difference",
+        "target": "all",
+        "detail": "every trip ended where it started"
+      },
+      {
+        "id": "migrate_erasure_and_audit",
+        "requirement": "TR-MIG-01 / TR-WF-03 (G17)",
+        "title": "After a migration nothing erased is back (the deletion ledger moved, the erased text is nowhere in the target) and the audit chain verifies on the target",
+        "passed": true,
+        "value": "2 ledger rows moved, 3 erased texts absent, 12 audit events verify",
+        "target": "all",
+        "detail": "nothing erased came back; the chain verifies"
+      },
+      {
+        "id": "migrate_no_credentials",
+        "requirement": "TR-MIG-01 / AP-10 (G17)",
+        "title": "A database password appears in no message, plan, report, marker or audit event of a migration",
+        "passed": true,
+        "value": "14 texts searched for 2 password(s)",
+        "target": "all",
+        "detail": "no password in any of them"
+      },
+      {
+        "id": "migrate_failed_verification",
+        "requirement": "TR-MIG-01 (G17)",
+        "title": "A migration that does not verify names the record and the field, and leaves the configuration file and the source as they were; one that verifies switches the file over and keeps the old one",
+        "passed": true,
+        "value": "record 01a2214c-dbca-7008-8406-2dbd9f7b70f5 named; configuration and source unchanged, then switched after a verified run",
+        "target": "all",
+        "detail": "the failure changed nothing; the success switched over"
+      },
+      {
+        "id": "embedded_same_controls",
+        "requirement": "TR-LT-01 / INT-03 (G18)",
+        "title": "MemHouse embedded in a process runs the server's controls: no key authenticates nothing, a wrong credential is refused (401) and audited, an injection is quarantined and never recalled, a write is audited",
+        "passed": true,
+        "value": "3 wrong credentials refused and 2 requests without a configured key, 5 auth.failed events; injection quarantined and not among the 1 recalled; 1 audit event(s) of the committed write",
+        "target": "all",
+        "detail": "the embedded transport bypasses nothing"
+      },
+      {
+        "id": "code_staleness",
+        "requirement": "TPL-04 / TR-TPL-02",
+        "title": "200 scripted cases of a file changed, renamed or deleted: every memory linked to an affected file is flagged stale and left out of the next recall, and no other memory is flagged",
+        "passed": true,
+        "value": "200 cases (40 opened changed, 40 changed, 40 deleted, 40 renamed and changed, 40 renamed only): 320 of 320 affected memories flagged and left out of the next recall; 0 of 480 unaffected flagged",
+        "target": "all",
+        "detail": "every affected memory flagged by the next recall, no unaffected memory flagged"
+      },
+      {
+        "id": "file_touched_recall",
+        "requirement": "TPL-05",
+        "title": "100 file-touched cases, on open and on edit: every linked memory that is not stale is returned, and no other",
+        "passed": true,
+        "value": "100 cases (50 on open, 50 on edit): 620 of 620 linked, non-stale memories returned; 100 cases exact",
+        "target": "all",
+        "detail": "every linked, non-stale memory returned in every case, and nothing else"
+      },
+      {
+        "id": "stale_until_revalidated",
+        "requirement": "TPL-04",
+        "title": "A stale memory is left out of default recall (hybrid, exact and the session cache), named by the explanation, and returns only when revalidated or revised",
+        "passed": true,
+        "value": "31 of 31 scenarios",
+        "target": "all",
+        "detail": "a stale memory is out of default recall on every path until it is revalidated or revised"
+      },
+      {
+        "id": "file_touched_access",
+        "requirement": "TPL-05 / GOV-02 / ACC-04",
+        "title": "File-touched recall tells a caller of no memory it could not recall (label, scope, tenant, state), and a caller that may not write records nothing",
+        "passed": true,
+        "value": "15 of 15 scenarios",
+        "target": "all",
+        "detail": "file-touched recall follows the caller's access decision, and only a writer records staleness"
+      },
+      {
+        "id": "procedural_promotion",
+        "requirement": "MEM-02",
+        "title": "A procedure is committed by a reviewer, or by the same correction given the configured number of times, never by one; the promotion is audited with its reason and count; a procedure is recalled only for a matching task",
+        "passed": true,
+        "value": "27 of 27 scenarios",
+        "target": "all",
+        "detail": "a procedure is promoted by a reviewer or by the configured number of the same correction, audited, and recalled for matching tasks only"
+      },
+      {
+        "id": "hooks_only_call_api",
+        "requirement": "TR-TPL-03 / AP-2",
+        "title": "The harness hook adapters hold no enforcement (they return what the API answers their credential) and fail open (an unreachable or refusing server adds nothing and blocks nothing)",
+        "passed": true,
+        "value": "9 of 9 scenarios",
+        "target": "all",
+        "detail": "the hooks return what the API answers their credential, and add nothing when it cannot be reached or refuses"
+      },
+      {
+        "id": "console_actions",
+        "requirement": "PROF-09 (G20)",
+        "title": "Through a console session, view, search, edit, supersede, delete and the recall explanation work and are audited as the logged-in principal; without the permission the server refuses each and audits the refusal",
+        "passed": true,
+        "value": "9 actions audited, 15 refused",
+        "target": "all",
+        "detail": "each action works and is audited; each is refused without the permission, and the refusal audited"
+      },
+      {
+        "id": "console_session",
+        "requirement": "T3 / GOV-01 (G20)",
+        "title": "A console session is an HttpOnly SameSite=Strict cookie holding a secret the store keeps only a hash of; changes need its CSRF token and its own origin; it ends on expiry, idleness, logout, key revocation and a disabled principal",
+        "passed": true,
+        "value": "cookie flags, 7 forged requests, expiry, idle, logout, 3 revocations",
+        "target": "all",
+        "detail": "the session is what the threat model asks for"
+      },
+      {
+        "id": "console_csp_cors",
+        "requirement": "T3 (G20)",
+        "title": "The console's pages carry a Content-Security-Policy without inline script or style and contain none; an origin that is not on the allow-list is refused, and no answer allows a wildcard or credentials",
+        "passed": true,
+        "value": "3 files, 8 cross-origin requests",
+        "target": "all",
+        "detail": "no inline script or style; other origins are refused unless listed, without wildcard or credentials"
+      },
+      {
+        "id": "quarantine_review",
+        "requirement": "GOV-11 (G20)",
+        "title": "50 quarantined candidates processed by a reviewer: each is rejected, or rephrased and approved through the write gate; every decision is applied and audited, and none is committed as it stands",
+        "passed": true,
+        "value": "50 of 50 decided, 50 audited",
+        "target": "all",
+        "detail": "every decision is applied and audited; nothing quarantined is committed as it stands"
+      },
+      {
+        "id": "console_evaluation",
+        "requirement": "QUAL-11 (G20)",
+        "title": "After replays under two policy versions the API gives a tenant's suites, its runs and each quality metric by policy version, and nothing of another tenant",
+        "passed": true,
+        "value": "1 suite, 4 replays, 2 policy versions",
+        "target": "all",
+        "detail": "suites, runs and each metric by policy version, for the tenant only"
+      },
+      {
+        "id": "profile_advisor",
+        "requirement": "PROF-11 (G20)",
+        "title": "At 90% of a tested Lite limit the advisor recommends the next profile with the migrate command; on Standard it reports usage and recommends nothing",
+        "passed": true,
+        "value": "90 records in a subject on Standard: reported, not judged",
+        "target": "all",
+        "detail": "usage is reported; Standard has no Lite limit to warn about"
+      },
+      {
+        "id": "legal_hold",
+        "requirement": "GOV-09 (G22)",
+        "title": "Data under a legal hold survives retention and a forget by record, subject, user and source; the deletions it kept back are carried out, each with its certificate, when the hold is released",
+        "passed": true,
+        "value": "3 holds, 5 held deletions, 2 held rounds past retention → 0 deleted while held; 5 carried out 0.2 s after release, 5 certificates verified; a hold two promotions down kept its record within reach",
+        "target": "all",
+        "detail": "held records survive forget by record, subject, user and source and the retention pass; release carries the deletions out within seconds (target: 24 hours)"
+      },
+      {
+        "id": "source_purge",
+        "requirement": "GOV-10 (G22)",
+        "title": "A purge by source removes every record of the source and 100% of what was derived or promoted from them; writes from a source that is not trusted are held as candidates and purged in bulk",
+        "passed": true,
+        "value": "8 records of the source and 4 descendants → 0 and 0 left; 5 untrusted candidates held, 0 left after the bulk purge",
+        "target": "all",
+        "detail": "0 of the source's records and 0 descendants left, another source's untouched; untrusted writes held as candidates, never recalled, purged by source and all at once"
+      },
+      {
+        "id": "deletion_certificate",
+        "requirement": "GOV-07 / TR-WF-01 (G22)",
+        "title": "A deletion across every representation ends in a completion certificate whose hash the audit chain carries; a canary left in any representation is found",
+        "passed": true,
+        "value": "5 records with a structured row, a code reference, a link, rounds, a derived fact and cached vectors → certificate with 5 canaries, 0 found",
+        "target": "all",
+        "detail": "the certificate is verified, its hash covers it and the audit chain carries it; a changed or unrecorded certificate is refused; a planted leftover is found"
+      },
+      {
+        "id": "retention_scopes",
+        "requirement": "GOV-06 / MEM-01 (G22)",
+        "title": "Retention is applied per memory type and scope from the policy (the more specific scope wins), expired working memory is purged, and the built-in default keeps episodic memory",
+        "passed": true,
+        "value": "13 records under 5 rules → 6 purged, 7 kept",
+        "target": "all",
+        "detail": "each record is kept or purged by the most specific rule that matches it, with its derived fact; expired working memory is purged; one audit event per rule"
+      },
+      {
+        "id": "retention_resume",
+        "requirement": "TR-WF-02 (G22)",
+        "title": "A retention pass stopped half-way and a deletion interrupted before its certificate are continued after a restart: every record is removed and counted once, and each audit event is written once",
+        "passed": true,
+        "value": "2300 rounds and 10 derived facts: 1010 purged before the stop, 1300 after the restart; 2300 ledger rows; 1 purge event; 2 interrupted deletions → 2 certificates",
+        "target": "all",
+        "detail": "the run is continued, not started again: every record removed and counted once, one audit event for the rule, one certificate event per deletion"
+      },
+      {
+        "id": "restore_replay",
+        "requirement": "TR-WF-03 (G22)",
+        "title": "A database restored from a backup is refused by the restore guard, has the deletion ledger re-applied (nothing deleted since the backup is left, a second replay changes nothing), and is then accepted",
+        "passed": true,
+        "value": "5 ledger rows, 1 known to the backup → 4 re-applied, 6 records removed; 0 on the second replay",
+        "target": "all",
+        "detail": "the restored database is refused until the ledger is re-applied; the deleted record, the erased subject and the purged rounds with their fact are gone again; the audit chain verifies"
+      },
+      {
+        "id": "rls_bypass",
+        "requirement": "TR-DB-03 (G22)",
+        "title": "With row-level security on, a direct connection reads no memory row without the session settings, only its tenant's and subject's with them, and cannot write another tenant's row or take the service scope",
+        "passed": true,
+        "value": "direct connection as a role that does not own the tables: 0 rows without session settings, 3 of 4 with the tenant's, 2 with the subject's, 0 of another tenant; a foreign row refused; the service as a role the policies bind: writes, recall, reads, a hold, 2 deletions with certificates and a retention pass all work; 0 rows without the session settings",
+        "target": "all",
+        "detail": "policies are enabled and forced on every memory table; this database's own service role is a superuser (or has BYPASSRLS), which no policy binds, so the service was also run as an ordinary role"
+      },
+      {
+        "id": "episodic_partitions",
+        "requirement": "TR-DB-04 / GOV-06 (G22)",
+        "title": "The memory table is converted in place to monthly episodic partitions without losing a row; retention drops a partition whole with the cascade of its rows, and keeps one that holds a row under legal hold",
+        "passed": true,
+        "value": "3 months of rounds → 1 + 1 partitions dropped whole, 10 records and derived facts removed, 6 ledger rows; the held month kept until release",
+        "target": "all",
+        "detail": "the table is converted without moving or losing a row; a due month is dropped with its cascade and ledger rows in one transaction; a month with a held row is kept"
+      },
+      {
+        "id": "audit_anchor",
+        "requirement": "GOV-12 (G22)",
+        "title": "Anchors of the audit head kept outside the database match the chain, and expose a log that was rewritten so that the chain itself still verifies",
+        "passed": true,
+        "value": "2 anchors, then 5 events removed and the chain continued: the chain verifies (5 events), the anchors read [\"match\", \"missing\"]",
+        "target": "all",
+        "detail": "the anchors match an untouched log; a rewrite that leaves the chain consistent is exposed by the anchor taken before it"
+      },
+      {
+        "id": "siem_export",
+        "requirement": "GOV-15 (G22)",
+        "title": "Audit events reach a syslog receiver as CEF and an OTLP collector as logs within 60 seconds, each once, without memory content; the events of a receiver whose failure the exporter detects are sent when it is back",
+        "passed": true,
+        "value": "120 events to syslog (CEF) and OTLP: 100% within 60 s (worst 833 ms, target 99.9%); 5 more after an outage, none lost or repeated; of 9 with one the collector refuses, 8 arrived and 1 was skipped and named",
+        "target": "all",
+        "detail": "each event once at both receivers, read from the log in order, no memory content; one replica exports at a time; a receiver that is detectably down delays its events, which arrive when it is back; an event a collector refuses for good is skipped and named, and does not hold back the ones after it"
+      },
+      {
+        "id": "evidence_export",
+        "requirement": "GOV-16 (G22)",
+        "title": "The evidence export writes, for every control mapped to SOC 2 and ISO 27001, the files that are its evidence, with checksums, and no memory content, key or key hash",
+        "passed": true,
+        "value": "12 controls mapped to SOC 2 and ISO 27001, 12 evidence files; 0 controls without evidence",
+        "target": "all",
+        "detail": "every mapped control has evidence files in the bundle, each with its checksum; the bundle holds no memory content, key or key hash"
+      },
+      {
+        "id": "pii_actions",
+        "requirement": "GOV-05 (G22)",
+        "title": "Of 2,000 labelled items in the Must categories at least 98% are detected and none of the 200 sent through the write path is stored as written; a category is redacted, masked to its last four characters or rejected as configured, and a policy can only make that stricter",
+        "passed": true,
+        "value": "2000 of 2000 labelled items detected (100.00%), 0 of 200 sampled items stored as written, 0 of 300 look-alikes redacted",
+        "target": "all",
+        "detail": "detection at or above 98% with nothing stored as written; mask keeps the last four characters, reject refuses the write without repeating the value, a secret cannot be masked, a policy can only tighten"
+      }
+    ],
+    "passed": 97,
+    "failed": 3,
+    "not_applicable": 0,
+    "profile": "postgres",
+    "took_ms": 246453.16125
+  }
+}

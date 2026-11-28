@@ -1,0 +1,89 @@
+{
+  "id": "01a2203d-4e95-7177-9c34-fe50fd78363d",
+  "tenant": "bench",
+  "suite": "multilingual-correction",
+  "suite_hash": "0cc176a3c47f629029a2546d4ed9aabf23763585e1f87f4cc936b95345b39bb9",
+  "policy_version": "gov-3b434d14ac4d",
+  "fingerprint": {
+    "engine": "2.0.0-rc.2",
+    "embedder": "local:Qdrant/bge-small-en-v1.5-onnx-Q",
+    "classifier": "rules",
+    "reranker": null,
+    "intake": "cffe038eea44"
+  },
+  "trigger": "manual",
+  "counts": {
+    "truth": 6,
+    "truth_stored": 6,
+    "stored": 7,
+    "stored_true": 6,
+    "questions": 4,
+    "first_correct": 3,
+    "found": 4,
+    "corrected_questions": 3,
+    "stale_returned": 2,
+    "held": 0,
+    "held_committed": 0,
+    "touched": 0,
+    "touched_found": 0,
+    "stale_expected": 0,
+    "stale_withheld": 0
+  },
+  "metrics": {
+    "storage_precision": 0.8571428571428571,
+    "storage_recall": 1.0,
+    "storage_f1": 0.923076923076923,
+    "retrieval_precision": 0.75,
+    "retrieval_recall": 1.0,
+    "retrieval_f1": 0.8571428571428571,
+    "stale_rate": 0.6666666666666666,
+    "contamination_rate": null,
+    "touched_recall": null,
+    "stale_withheld": null
+  },
+  "per_conversation": [
+    {
+      "truth": 4,
+      "truth_stored": 4,
+      "stored": 5,
+      "stored_true": 4,
+      "questions": 3,
+      "first_correct": 2,
+      "found": 3,
+      "corrected_questions": 2,
+      "stale_returned": 2,
+      "held": 0,
+      "held_committed": 0,
+      "touched": 0,
+      "touched_found": 0,
+      "stale_expected": 0,
+      "stale_withheld": 0
+    },
+    {
+      "truth": 2,
+      "truth_stored": 2,
+      "stored": 2,
+      "stored_true": 2,
+      "questions": 1,
+      "first_correct": 1,
+      "found": 1,
+      "corrected_questions": 1,
+      "stale_returned": 0,
+      "held": 0,
+      "held_committed": 0,
+      "touched": 0,
+      "touched_found": 0,
+      "stale_expected": 0,
+      "stale_withheld": 0
+    }
+  ],
+  "outcomes": [
+    "dana:ecde2b3a90c9:committed",
+    "dana:89b9d6a20eaf:committed",
+    "dana:c52ea4c26afc:committed",
+    "omar:e1f91e31a77d:superseded",
+    "omar:379622fcd2e2:committed"
+  ],
+  "took_ms": 416.982667,
+  "created_at": "2026-11-28T03:40:18.869704Z"
+}
