@@ -1142,6 +1142,10 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // the evidence bundle and the detection set (G22).
     checks.extend(crate::gov2_checks::run(engine).await);
 
+    // Context providers and importers: writes as the provider's principal within its scope,
+    // supersede on change, deletion as an erasure, legal hold, credentials, imports (G23).
+    checks.extend(crate::provider_checks::run(engine).await);
+
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
         engine.forget_subject(None, &s(name), Some("bench".into())).await?;

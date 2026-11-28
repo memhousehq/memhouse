@@ -418,10 +418,35 @@ async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses
     assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_some());
     // Added again, it takes its own records back instead of writing them twice.
     w.add("salesforce").await;
-    w.engine.principal_set_disabled(T, &principal_id("salesforce"), false, "admin:test").await.unwrap();
+    assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_none(), "added anew, its principal is enabled again");
     let again = w.sync("salesforce").await;
     assert_eq!(again.state.status, "ok", "{:?}", again.state.error);
     assert_eq!(w.records("salesforce:contact:003000000000000001").await.len(), 2);
     let row = w.engine.store.external_ids_of(T, "salesforce", "contact", "003000000000000001").await.unwrap();
     assert!(row.iter().all(|r| r.record_id.is_some()));
+}
+
+#[tokio::test]
+async fn a_deleted_owner_takes_its_subject_even_when_only_its_tickets_were_written() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    // A contact without a single property that becomes a fact, and a ticket of it.
+    let bare = w.account.create("contact", json!({}));
+    let ticket = w.account.create("ticket", json!({ "subject": "Login loop", "content": "I am sent back to the login page.", "hs_pipeline_stage": "1" }));
+    w.account.set_owner("ticket", &ticket, &bare);
+    let subject = format!("hubspot:contact:{bare}");
+    w.sync("hubspot").await;
+    assert_eq!(w.records(&subject).await.len(), 2);
+    assert!(w.engine.store.external_ids_of(T, "hubspot", "contact", &bare).await.unwrap().is_empty());
+    w.account.delete("contact", &bare);
+    let r = w.sync("hubspot").await;
+    assert_eq!((r.state.last.erased, r.state.last.deleted), (1, 2), "{:?}", r.state.last);
+    assert!(w.records(&subject).await.is_empty());
+    // A contact that was never seen and holds nothing leaves no row and no deletion request.
+    let unseen = w.account.create("contact", json!({}));
+    w.account.delete("contact", &unseen);
+    let before = w.engine.store.deletions(T, None, 50).await.unwrap().len();
+    w.sync("hubspot").await;
+    assert_eq!(w.engine.store.deletions(T, None, 50).await.unwrap().len(), before);
+    assert!(w.engine.store.external_ids_of(T, "hubspot", "contact", &unseen).await.unwrap().is_empty());
 }

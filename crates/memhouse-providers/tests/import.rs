@@ -13,10 +13,7 @@ use memhouse_providers::import::{self, Format, Item, Options};
 use memhouse_store_sqlite::SqliteStore;
 use std::sync::Arc;
 
-const MEM0: &str = include_str!("../fixtures/mem0_export.json");
-const ZEP: &str = include_str!("../fixtures/zep_export.json");
-const CHATLOG: &str = include_str!("../fixtures/chatlog.jsonl");
-const CONVERSATIONS: &str = include_str!("../fixtures/chatlog_conversations.json");
+use memhouse_providers::import::reference::{CHATLOG, CONVERSATIONS, MEM0, ZEP};
 const T: &str = "acme";
 
 async fn engine() -> (Engine, tempfile::TempDir) {
@@ -64,7 +61,8 @@ fn the_reference_zep_export_maps_99_percent() {
 #[test]
 fn the_reference_chat_logs_map() {
     let lines = import::map(Format::Chatlog, CHATLOG, &Options::default()).unwrap();
-    assert_eq!((lines.total, lines.unmapped.len(), lines.items.len()), (81, 1, 8));
+    assert_eq!((lines.total, lines.unmapped.len(), lines.items.len()), (201, 1, 20));
+    assert!((lines.total - lines.unmapped.len()) as f64 / lines.total as f64 >= 0.99);
     assert!(lines.unmapped[0].reason.starts_with("a system message"));
     let conversations = import::map(Format::Chatlog, CONVERSATIONS, &Options::default()).unwrap();
     assert_eq!((conversations.total, conversations.unmapped.len(), conversations.items.len()), (24, 0, 4));

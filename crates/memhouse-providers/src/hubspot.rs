@@ -7,7 +7,8 @@
 //!   again from the newest change seen.
 //! - **Deletions** come from `GET /crm/v3/objects/<type>?archived=true`, which lists what is in
 //!   the recycle bin (HubSpot keeps it there for 90 days).
-//! - A **ticket** lives in the subject of the first contact it is associated with
+//! - A **ticket** lives in the subject of the contact it is associated with (the one with the
+//!   lowest id when there are several)
 //!   (`POST /crm/v4/associations/tickets/contacts/batch/read`), or in its own when it has none.
 //!
 //! Authentication is a private-app access token sent as a bearer token. Not covered: deals,
@@ -187,7 +188,7 @@ pub fn item_of(kind: &str, o: &Value, owner: Option<String>) -> Option<ExternalI
 }
 
 impl HubSpot {
-    /// The first contact each ticket is associated with.
+    /// The contact each ticket is associated with: the one with the lowest id of several.
     async fn ticket_contacts(&self, tickets: &[String]) -> Result<BTreeMap<String, String>, ProviderError> {
         if tickets.is_empty() {
             return Ok(BTreeMap::new());
@@ -196,7 +197,11 @@ impl HubSpot {
         let (v, _) = self.api.post("/crm/v4/associations/tickets/contacts/batch/read", json!({ "inputs": inputs })).await?;
         let mut out = BTreeMap::new();
         for r in v["results"].as_array().into_iter().flatten() {
-            let (Some(from), Some(to)) = (id_of(&r["from"], "id"), r["to"].as_array().and_then(|t| t.iter().filter_map(|x| id_of(x, "toObjectId")).min())) else { continue };
+            let (Some(from), Some(to)) =
+                (id_of(&r["from"], "id"), r["to"].as_array().and_then(|t| t.iter().filter_map(|x| id_of(x, "toObjectId")).min_by(|a, b| (a.len(), a).cmp(&(b.len(), b)))))
+            else {
+                continue;
+            };
             out.insert(from, to);
         }
         Ok(out)

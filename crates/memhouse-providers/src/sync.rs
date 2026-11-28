@@ -175,7 +175,12 @@ impl Syncer {
             can_commit: true,
             ..Default::default()
         };
-        self.engine.principal_put(&tenant, &principal, &grant, by).await?;
+        let p = self.engine.principal_put(&tenant, &principal, &grant, by).await?;
+        // Removing a provider disables its principal: adding it anew enables it again. One
+        // that an administrator disabled while the provider exists stays disabled.
+        if existing.is_none() && p.disabled_at.is_some() {
+            self.engine.principal_set_disabled(&tenant, &principal, false, by).await?;
+        }
         let now = Utc::now();
         let rec = match existing {
             Some(mut e) => {
@@ -703,11 +708,17 @@ impl Syncer {
         }
         let tenant = run.rec.tenant.clone();
         let rows = self.engine.store.external_ids_of(&tenant, &run.rec.name, &o.object, &o.id).await?;
-        // Never seen here: there is nothing to delete, and no row is kept for it.
-        if rows.is_empty() {
+        let subject = match rows.first() {
+            _ if kind.owns_subject => Self::subject(run.rec, o),
+            Some(r) => r.subject.clone(),
+            // Never seen here: there is nothing to delete, and no row is kept for it.
+            None => return Ok(()),
+        };
+        // Never seen here, and nothing is held in its subject either (a ticket of it could
+        // have been written there before the object itself came by).
+        if rows.is_empty() && self.engine.store.forget_count(&tenant, ForgetScope::Subject, &subject).await? == 0 {
             return Ok(());
         }
-        let subject = if kind.owns_subject { Self::subject(run.rec, o) } else { rows[0].subject.clone() };
         if let Some(t) = rows.iter().find(|r| r.facet.is_empty() && r.status.is_tombstone()) {
             // Kept back by a legal hold last time: once the hold is released the deletion
             // request is carried out (GOV-09), and the map follows.

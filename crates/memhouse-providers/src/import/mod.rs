@@ -17,6 +17,21 @@ mod chatlog;
 mod mem0;
 mod zep;
 
+/// The reference exports the importers are measured on (PROF-10: at least 99% of the records
+/// of each map). They were constructed for this purpose from the formats' public
+/// documentation; none is a real export, and every name in them is invented. See
+/// `docs/importers.md`.
+pub mod reference {
+    /// Mem0, output format v1.1: 400 memories and 12 graph relations of 20 users.
+    pub const MEM0: &str = include_str!("../../fixtures/mem0_export.json");
+    /// Zep: 30 sessions of 12 messages, 200 facts and 60 entity nodes of 15 users.
+    pub const ZEP: &str = include_str!("../../fixtures/zep_export.json");
+    /// A chat log as JSON Lines: 20 conversations, 201 messages.
+    pub const CHATLOG: &str = include_str!("../../fixtures/chatlog.jsonl");
+    /// A chat log as a list of conversations: 4 conversations, 24 messages.
+    pub const CONVERSATIONS: &str = include_str!("../../fixtures/chatlog_conversations.json");
+}
+
 use chrono::{DateTime, NaiveDate, Utc};
 use memhouse_core::caller::Caller;
 use memhouse_core::error;
