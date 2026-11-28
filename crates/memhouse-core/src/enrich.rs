@@ -18,7 +18,11 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 /// Bump when the prompt or output format changes: it is part of the cache key.
-pub const PROMPT_VERSION: &str = "facts-v1";
+///
+/// `facts-v2` (G38): the date of an event is written into the fact's text as an absolute date
+/// and returned as `date` only when it can be worked out; a changed value is stated as the new
+/// value; things that are counted later are one fact each.
+pub const PROMPT_VERSION: &str = "facts-v2";
 
 const SYSTEM: &str = "You extract long-term memories from a conversation so an assistant can answer questions about it months later. Output JSON only.";
 
@@ -26,14 +30,24 @@ const INSTRUCTIONS: &str = r#"Extract every durable piece of information about t
 
 Rules:
 - One fact per item, self-contained and specific: keep names, titles, brands, amounts and counts. Write "the user" for the user, real names for named people.
-- Resolve relative time ("yesterday", "last week", "two months ago") to an absolute date using the session date, and put that date in "date" (YYYY-MM-DD, or YYYY-MM if only the month is known). Use the session date for things that happened at the time of the conversation.
-- Include preferences and opinions as facts ("the user prefers ..."), and plans with their target dates.
+- One fact per event or item, so they can be counted later: three trips are three facts, not one.
+- Time: every fact about something that happened or is planned says when, in its text, as an absolute date worked out from the session date: "on 14 July 2023" for a day, "in the week of 3 July 2023" for a week, "in June 2023" for a month, "in 2021" for a year. Never leave "yesterday", "last week", "recently", "next month" or "the session date" in a fact. Something that happened during the conversation itself has the session date.
+- A line "(dates: ...)" under a round gives the dates that the relative phrases of that round stand for: use them as they are.
+- "date" is the date of the event the fact is about: YYYY-MM-DD, or YYYY-MM when only the month is known, or YYYY when only the year is known (for a week, its Monday). It is never later than the session date, except for a plan, where it is the planned date. Use null when the fact has no time of its own (a preference, a trait, a relationship) or when the time cannot be worked out ("a while ago", "when I was younger"): never guess a date.
+- Examples, for a session dated 2023-05-16 (Tuesday):
+  "I had an incident last week where my place got flooded" -> {"text": "The user's place got flooded in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "date": "2023-05-08"}
+  "We got back from Rio yesterday" -> {"text": "The user got back from Rio on 15 May 2023.", "kind": "event", "date": "2023-05-15"}
+  "I just signed up for a pottery class" -> {"text": "The user signed up for a pottery class on 16 May 2023.", "kind": "event", "date": "2023-05-16"}
+  "We're thinking about going camping next month" -> {"text": "The user is thinking about going camping in June 2023.", "kind": "plan", "date": "2023-06"}
+  "I ran a marathon a few years ago" -> {"text": "The user ran a marathon a few years before 2023.", "kind": "event", "date": null}
+- When the user changes or updates something (a new address, job, count, record, routine), state the new value as a fact and say what it replaces: "The user's commute now takes 30 minutes (it was 45 minutes before)."
+- Include preferences and opinions as facts ("the user prefers ..."), and plans with the date they are planned for.
 - Include what the assistant recommended or provided only when the user asked for something specific about themselves.
 - Skip generic knowledge, small talk and assistant boilerplate. If nothing is worth remembering, return {"facts": []}.
 - "rounds" lists the round numbers the fact comes from.
 
 Output format:
-{"facts": [{"text": "...", "kind": "event|fact|preference|plan", "date": "YYYY-MM-DD or null", "rounds": [1]}]}"#;
+{"facts": [{"text": "...", "kind": "event|fact|preference|plan", "date": "YYYY-MM-DD, YYYY-MM, YYYY or null", "rounds": [1]}]}"#;
 
 /// Added for a server with more than one language (G36): facts stay in the language they were
 /// stated in, so the statement gate and the keyword search read them with the right pack.
@@ -122,7 +136,11 @@ impl Spend {
 
 /// Render a session for the extractor: rounds numbered from 1, user text in full, assistant
 /// replies cut to `assistant_chars`. Returns the text and the total user characters.
-fn render(rounds: &[Memory], assistant_chars: usize) -> (String, usize) {
+///
+/// Under a round, `dates` lists what the rules resolve its relative time phrases to ("last
+/// Thursday" = 2023-12-14), so the calendar arithmetic is done by the rules and the model
+/// only has to use the result (G38: small models miscount weekdays).
+fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &str) -> Vec<crate::query::EventDate>) -> (String, usize) {
     let mut out = String::new();
     let mut user_chars = 0;
     for (i, r) in rounds.iter().enumerate() {
@@ -132,6 +150,7 @@ fn render(rounds: &[Memory], assistant_chars: usize) -> (String, usize) {
             None => (r.content.as_str(), None),
         };
         user_chars += user.chars().count();
+        let from = out.len();
         out.push_str(user.trim());
         out.push('\n');
         if let Some(a) = assistant {
@@ -141,6 +160,10 @@ fn render(rounds: &[Memory], assistant_chars: usize) -> (String, usize) {
                 out.push_str(" …");
             }
             out.push('\n');
+        }
+        let resolved: Vec<String> = dates(r, &out[from..]).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
+        if !resolved.is_empty() {
+            out.push_str(&format!("(dates: {})\n", resolved.join("; ")));
         }
     }
     (out, user_chars)
@@ -274,10 +297,33 @@ pub fn cache_key(model: &str, prompt: &str) -> String {
     content_hash(&format!("{PROMPT_VERSION}\u{1f}{model}\u{1f}{prompt}"))
 }
 
-fn parse_date(d: &str) -> Option<DateTime<Utc>> {
+/// The date of a fact as the extractor gave it: a day, a month or a year. Returns the time it
+/// stands for (noon of the day, or of the first day of the month or year) and the date as
+/// precisely as it was given ("2023-07-14", "2023-07", "2023").
+fn parse_date(d: &str) -> Option<(DateTime<Utc>, String)> {
     let d = d.trim();
-    let day = NaiveDate::parse_from_str(d, "%Y-%m-%d").ok().or_else(|| NaiveDate::parse_from_str(&format!("{d}-01"), "%Y-%m-%d").ok())?;
-    Some(day.and_hms_opt(12, 0, 0)?.and_utc())
+    let year = d.len() == 4 && d.chars().all(|c| c.is_ascii_digit());
+    let day = NaiveDate::parse_from_str(d, "%Y-%m-%d")
+        .ok()
+        .or_else(|| NaiveDate::parse_from_str(&format!("{d}-01"), "%Y-%m-%d").ok())
+        .or_else(|| year.then(|| NaiveDate::parse_from_str(&format!("{d}-01-01"), "%Y-%m-%d").ok()).flatten())?;
+    Some((day.and_hms_opt(12, 0, 0)?.and_utc(), d.to_string()))
+}
+
+/// The event time of an extracted fact (G38), from the date the extractor gave and the time
+/// the session was held. An event is never dated after the day it was said: a later date is a
+/// mistake of the model and is dropped, not moved. A plan is the exception: its date is the
+/// day it is planned for. Returns the event time and the date as given; `None` when there is
+/// no usable date, and the fact then has no event time of its own.
+fn event_time(date: Option<&str>, said: Option<DateTime<Utc>>, plan: bool) -> Option<(DateTime<Utc>, String)> {
+    let (at, given) = date.and_then(parse_date)?;
+    match said {
+        Some(s) if !plan && at.date_naive() > s.date_naive() => {
+            crate::metrics::inc("memhouse_enrich_event_dates_total", &[("outcome", "refused")], 1.0);
+            None
+        }
+        _ => Some((at, given)),
+    }
 }
 
 fn kind_of(k: Option<&str>) -> MemoryKind {
@@ -360,7 +406,17 @@ impl Engine {
             outcome.tier = "rules".into();
             return Ok((None, outcome));
         }
-        let (text, user_chars) = render(&rounds, cfg.assistant_chars);
+        let session_time = rounds.iter().find_map(|r| r.occurred_at);
+        // The relative time phrases of each round, resolved by the rules of its language
+        // against the time it was said.
+        let resolve = |r: &Memory, shown: &str| match r.occurred_at.or(session_time) {
+            Some(said) => {
+                let pack = r.language.as_deref().and_then(|l| self.languages.pack(l)).unwrap_or(self.languages.default_pack());
+                crate::query::event_dates(pack, shown, said)
+            }
+            None => vec![],
+        };
+        let (text, user_chars) = render(&rounds, cfg.assistant_chars, resolve);
         if user_chars < cfg.min_user_chars {
             // The rules tier: nothing in the session is worth a model call.
             outcome.skipped = true;
@@ -369,7 +425,6 @@ impl Engine {
             crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", "rules")], 1.0);
             return Ok((None, outcome));
         }
-        let session_time = rounds.iter().find_map(|r| r.occurred_at);
         let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
@@ -506,7 +561,12 @@ impl Engine {
                 src = rounds.iter().collect();
             }
             let refs: Vec<String> = src.iter().filter_map(|r| r.turn_ref.clone()).collect();
-            let when = f.date.as_deref().and_then(parse_date).or(session_time);
+            // The event time: the date the extractor resolved, when it could and the date can
+            // be right. Without one the fact is dated by when it was said, and carries no
+            // event date: an unresolved "a while ago" is not given a guessed day (G38).
+            let plan = f.kind.as_deref() == Some("plan");
+            let event = event_time(f.date.as_deref(), session_time, plan);
+            let when = event.as_ref().map(|(t, _)| *t).or(session_time);
             let mut metadata = serde_json::json!({
                 "derived": true,
                 "extractor": model,
@@ -514,6 +574,9 @@ impl Engine {
                 "source_ids": src.iter().map(|r| r.id.to_string()).collect::<Vec<_>>(),
                 "observed_at": session_time,
             });
+            if let Some((_, given)) = &event {
+                metadata[if plan { "planned_for" } else { "event_date" }] = serde_json::json!(given);
+            }
             if !redactions.is_empty() {
                 metadata["redactions"] = serde_json::json!(redactions);
             }
@@ -664,6 +727,27 @@ mod tests {
     }
 
     #[test]
+    fn the_extractor_is_shown_the_dates_the_rules_resolve() {
+        let round = |text: &str| {
+            let mut m: Memory = serde_json::from_value(serde_json::json!({
+                "id": Uuid::now_v7(), "tenant": "t", "subject": "s", "kind": "episodic", "status": "committed", "content": text,
+                "valid_from": "2023-12-17T10:00:00Z", "source": "t", "confidence": 1.0, "created_at": "2023-12-17T10:00:00Z"
+            }))
+            .unwrap();
+            m.occurred_at = Some("2023-12-17T10:00:00Z".parse().unwrap());
+            m
+        };
+        let langs = crate::lang::Languages::english();
+        let resolve = |r: &Memory, shown: &str| crate::query::event_dates(langs.default_pack(), shown, r.occurred_at.unwrap());
+        let (text, user_chars) = render(&[round("user: My son fell off his bike last Thursday.\nassistant: Oh no!"), round("user: I like tea.")], 300, resolve);
+        assert_eq!(
+            text,
+            "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
+        );
+        assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+    }
+
+    #[test]
     fn salvages_truncated_output() {
         let f = parse("{\"facts\": [{\"text\": \"The user sold a bike {red}\", \"rounds\": [1]}, {\"text\": \"The user moved to Lis").unwrap();
         assert_eq!(f.len(), 1);
@@ -677,8 +761,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(f.len(), 1);
-        assert_eq!(parse_date("2023-03-15").unwrap().format("%F").to_string(), "2023-03-15");
-        assert_eq!(parse_date("2023-03").unwrap().format("%F").to_string(), "2023-03-01");
-        assert!(parse_date("null").is_none());
+        assert_eq!(parse_date("2023-03-15").unwrap().0.format("%F").to_string(), "2023-03-15");
+        assert_eq!(parse_date("2023-03").unwrap().0.format("%F").to_string(), "2023-03-01");
+        assert_eq!(parse_date("2021").unwrap(), (parse_date("2021-01-01").unwrap().0, "2021".to_string()));
+        assert!(parse_date("null").is_none() && parse_date("soon").is_none() && parse_date("20231").is_none());
+    }
+
+    /// G38: an event is never dated after the day it was said, and a date that cannot be right
+    /// or was not given leaves the event time unset instead of guessed.
+    #[test]
+    fn an_event_date_is_never_later_than_the_day_it_was_said() {
+        let said = parse_date("2023-07-15").map(|(t, _)| t);
+        let day = |d: &str, plan: bool| event_time(Some(d), said, plan).map(|(t, given)| (t.format("%F").to_string(), given));
+        assert_eq!(day("2023-07-14", false), Some(("2023-07-14".into(), "2023-07-14".into())));
+        assert_eq!(day("2023-07-15", false), Some(("2023-07-15".into(), "2023-07-15".into())));
+        assert_eq!(day("2023-06", false), Some(("2023-06-01".into(), "2023-06".into())));
+        // Later than it was said: dropped, not clamped to the session date.
+        assert_eq!(day("2023-07-16", false), None);
+        assert_eq!(day("2024", false), None);
+        // A plan is dated by the day it is planned for.
+        assert_eq!(day("2023-08-02", true), Some(("2023-08-02".into(), "2023-08-02".into())));
+        // No date, or one that is not a date: no event time.
+        assert_eq!(event_time(None, said, false), None);
+        assert_eq!(day("null", false), None);
+        assert_eq!(day("a while ago", false), None);
     }
 }
