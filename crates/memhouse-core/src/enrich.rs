@@ -137,6 +137,15 @@ impl Spend {
 /// Render a session for the extractor: rounds numbered from 1, user text in full, assistant
 /// replies cut to `assistant_chars`. Returns the text and the total user characters.
 ///
+/// A reply is told from the user's words by the `assistant:` line it starts with. A round
+/// whose reply has another speaker's name has no such line, and where a reply starts in it
+/// cannot be read back from the text: a message stored on its own ("Caroline: …", how a
+/// conversation between people is ingested) starts with a name too, and is all user text.
+/// Such a round is shown whole, as it always was, but no further than the part its vector is
+/// made from (`metadata.vector_chars`, set when a reply in it is long): that is the text the
+/// round was stored with before replies were kept whole (G38), so a long reply under another
+/// name is not sent to the extractor in full.
+///
 /// Under a round, `dates` lists what the rules resolve its relative time phrases to ("last
 /// Thursday" = 2023-12-14), so the calendar arithmetic is done by the rules and the model
 /// only has to use the result (G38: small models miscount weekdays).
@@ -147,11 +156,18 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
         out.push_str(&format!("[round {}]\n", i + 1));
         let (user, assistant) = match r.content.find("\nassistant:") {
             Some(p) => (&r.content[..p], Some(&r.content[p + 1..])),
-            None => (r.content.as_str(), None),
+            // A round that is one `assistant:` message (a session that opens with a reply) is
+            // left as it has been shown since replies were kept whole: the extractions of
+            // the published benchmark runs are cached under those prompts.
+            None if r.content.starts_with("assistant:") => (r.content.as_str(), None),
+            None => (crate::engine::vector_text(r), None),
         };
         user_chars += user.chars().count();
         let from = out.len();
         out.push_str(user.trim());
+        if assistant.is_none() && user.len() < r.content.len() {
+            out.push_str(" …");
+        }
         out.push('\n');
         if let Some(a) = assistant {
             let cut: String = a.chars().take(assistant_chars).collect();
@@ -326,11 +342,19 @@ enum EventTime {
 /// it was said. An event is never dated after the day it was said: a later date is a mistake
 /// of the model, and is neither kept nor moved. A plan is the exception: its date is the day
 /// it is planned for.
+///
+/// The time is noon of the day the date names (of its first day, for a month or a year), but
+/// never after the time it was said: a fact dated on the day it was said in the morning is
+/// not placed in that day's afternoon, where a recall as of the time in between would miss
+/// it. Without a time it was said there is nothing to judge an event's date against (it
+/// could be any year): the fact then has no event time, like one with no date.
 fn event_time(date: Option<&str>, said: Option<DateTime<Utc>>, plan: bool) -> EventTime {
     let Some((at, given)) = date.and_then(parse_date) else { return EventTime::Unset };
     match said {
-        Some(s) if !plan && at.date_naive() > s.date_naive() => EventTime::Refused,
-        _ => EventTime::At(at, given),
+        _ if plan => EventTime::At(at, given),
+        Some(s) if at.date_naive() > s.date_naive() => EventTime::Refused,
+        Some(s) => EventTime::At(at.min(s), given),
+        None => EventTime::Unset,
     }
 }
 
@@ -567,7 +591,7 @@ impl Engine {
             }
             let Ok((content, redactions)) = self.redact(&policy, f.text.trim()).await else { continue };
             let hash = content_hash(&format!("fact\u{1f}{}\u{1f}{}", job.session_id, content));
-            if !seen.insert(hash.clone()) {
+            if seen.contains(&hash) {
                 continue;
             }
             // Cited rounds (1-based); none or out of range means the whole session.
@@ -592,6 +616,9 @@ impl Engine {
                 EventTime::At(t, given) => Some((t, given)),
                 EventTime::Unset => None,
             };
+            // Only now is the text taken: the same text again with a date that can be right
+            // is not passed over because a copy with a wrong one came first.
+            seen.insert(hash.clone());
             let when = event.as_ref().map(|(t, _)| *t).or(said);
             let mut metadata = serde_json::json!({
                 "derived": true,
@@ -771,6 +798,16 @@ mod tests {
             "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
         );
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+        // A message stored on its own under a speaker's name is user text, in full.
+        let named = round("Caroline: I went to the pride parade last week, it was wonderful.");
+        assert_eq!(render(std::slice::from_ref(&named), 10, resolve).0, format!("[round 1]\n{}\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", named.content));
+        // A long reply under another name: shown as far as the round's vector reads, the
+        // text such a round was stored with before, not the whole reply.
+        let head = "user: Where is my order?\nsupport: It left the warehouse.";
+        let mut long = round(&format!("{head} {}", "And more about it. ".repeat(40)));
+        long.metadata = serde_json::json!({ "vector_chars": head.chars().count() });
+        let (text, user_chars) = render(&[long], 10, resolve);
+        assert_eq!((text.as_str(), user_chars), (format!("[round 1]\n{head} …\n").as_str(), head.chars().count()));
     }
 
     #[test]
@@ -808,6 +845,16 @@ mod tests {
         assert_eq!(day("2024", false), EventTime::Refused);
         // A plan is dated by the day it is planned for.
         assert_eq!(day("2023-08-02", true), at("2023-08-02", "2023-08-02"));
+        // Noon of the day, but not after the time it was said (10:00 on 1 January for "2023").
+        let morning: DateTime<Utc> = "2023-01-01T10:00:00Z".parse().unwrap();
+        assert_eq!(event_time(Some("2023"), Some(morning), false), EventTime::At(morning, "2023".into()));
+        assert_eq!(event_time(Some("2023-01-01"), Some(morning), false), EventTime::At(morning, "2023-01-01".into()));
+        assert_eq!(event_time(Some("2022-12-31"), Some(morning), false), at("2022-12-31", "2022-12-31"));
+        // Nothing to judge it against (a session without a time): no event time for an
+        // event, whatever the year; a plan keeps its day.
+        assert_eq!(event_time(Some("2099-01-01"), None, false), EventTime::Unset);
+        assert_eq!(event_time(Some("2023-07-14"), None, false), EventTime::Unset);
+        assert_eq!(event_time(Some("2099-01-01"), None, true), EventTime::At(parse_date("2099-01-01").unwrap().0, "2099-01-01".into()));
         // No date, or one that is not a date: no event time.
         assert_eq!(event_time(None, said, false), EventTime::Unset);
         assert_eq!(day("null", false), EventTime::Unset);
