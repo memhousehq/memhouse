@@ -237,9 +237,12 @@ path from 0.x data other than export and import.
   the time the fact was said, as before, so it is `metadata.event_date`, not `occurred_at`,
   that says a date was resolved. The rules resolve the same phrases without a model, for
   statements written directly and for the excerpts of a `context` block. A revision that names
-  no metadata is dated by its own text, not by the text it replaces.
+  no metadata is dated by its own text, not by the text it replaces. A fact from a session
+  that carries no time at all gets no event date.
 - Long replies are stored whole: an ingested round keeps every reply in full (before, the text
-  past `[memory] assistant_chars` was stored nowhere), the keyword search reads all of it, and
+  past `[memory] assistant_chars` was stored nowhere), up to the policy's limit for one record
+  (`write_gate.max_content_chars`: a round longer than that is still cut there, and what is
+  cut is neither stored nor searched). The keyword search reads all that is stored, and
   the round's vector is made from the text up to that many characters into its first long
   reply (`metadata.vector_chars`). A conversation stored before is not stored again, and the
   cached vector of such a round is erased with it.

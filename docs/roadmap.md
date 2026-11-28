@@ -3187,6 +3187,16 @@ hosted checks; what changed:
     stops paying for answers when the facts recall is the degraded one; the `current_value`
     check sets how alike its two restated facts are, so the mark is exercised with any
     embedder.
+  - **Second review round:** an event's time is never after the time it was said (noon of
+    its day was, for a fact said that morning), and a session without any time gives no
+    event date; the same fact text twice is kept when the second copy's date is the valid
+    one; a revision also drops an inferred `planned_for`; a hit replaced by an exact match
+    keeps its vector; QA runs with answer prompt 3 ask for the context format, so their hits
+    carry vectors also with `recall_dedup = false`. For the extractor, a round with a long
+    reply under a speaker name other than `assistant` is shown as far as its vector reads;
+    rounds as LongMemEval and LoCoMo are ingested render as before (their roles are `user`
+    and `assistant`, or one message per record), so the cached extractions still apply.
+    Tier 2 was not run again.
 
 #### G23 — Context-provider plugin system, connectors and importers
 

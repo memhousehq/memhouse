@@ -184,8 +184,12 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    `assistant_chars` (300). Sessions with less than `min_user_chars` of user text are skipped
    without a call. The model returns short, self-contained facts (events, facts, preferences,
    plans), each with the rounds it came from. A fact about an event says when in its text, as
-   an absolute date worked out from the session date ("on 14 July 2023", never "last Friday"),
-   and returns that date; when the time cannot be worked out it returns none.
+   an absolute date worked out from the time its round was said ("on 14 July 2023", never
+   "last Friday"), and returns that date; when the time cannot be worked out it returns none.
+   The session date is what a round without a time of its own is read against: in a session
+   that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
+   speaker name other than `assistant` is not told from the user's words; such a round is
+   shown no further than the part its vector is made from.
 3. **Cache:** answers are stored in `mh_llm_cache` under
    sha256(prompt version, model, endpoint, prompt), so a repeated session is never paid for twice.
 4. **Same stages as every write:** each fact is redacted, deduplicated per session, then goes
@@ -196,8 +200,10 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    it was said: the time of the round it cites, the latest of them when it cites several or
    none). A resolved event date becomes the fact's `occurred_at` (what
    date-window recall filters on) and `metadata.event_date`. It is never later than the day it
-   was said: a later date is the model's mistake, written into the fact's text as well, so the
-   fact is not stored; a fact without a
+   was said, in the day or in the time of day (noon of the day it names, or the time it was
+   said if that is earlier): a later date is the model's mistake, written into the fact's
+   text as well, so the fact is not stored; in a session without any time there is nothing to
+   judge a date against, and none is kept; a fact without a
    date is dated by when it was said and carries no `event_date` (the `event_dates` check). A
    plan keeps the day it is planned for as `planned_for`. Its `session_id` and `turn_ref` are
    the source rounds', so retrieval metrics and citations still point at the conversation.

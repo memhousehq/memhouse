@@ -584,7 +584,7 @@ new version records `supersedes`.
 |---|---|---|---|
 | `id` | uuid | yes | the current (`committed`) version |
 | `content` | string | yes | the corrected memory |
-| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` stored with its `observed_at` (a date resolved from the old words; the new text is read again). An `event_date` the caller gave stays |
+| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
 | `occurred_at` | time | | defaults to now |
 | `user`, `source`, `request_key`, `wait`, `tenant`, `actor` | | | as for `remember`; without `wait` the answer is the new version as a `candidate`, and `superseded` is set once the gate has run |
 
