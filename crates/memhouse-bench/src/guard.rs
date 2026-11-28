@@ -180,10 +180,20 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
         if latency_only && !g.skip_latency {
             eprintln!("guard: {} — only timings over their limit; re-running once", rb.name);
             let (s2, _) = run_to(a, cfg.clone(), true).await?;
-            for (c, v) in rb.checks.iter().zip(values.iter_mut()) {
-                if is_latency(&c.metric) {
-                    if let (Some(a), Some(b)) = (*v, metric(&s2, &c.metric)) {
-                        *v = Some(a.min(b));
+            // A degraded second run timed recalls that did not finish: it fails the guard like
+            // the first would have, and its timings are not kept.
+            match degraded_row(&rb.name, &s2) {
+                Some(row) => {
+                    degraded_runs += 1;
+                    rows.push(row);
+                }
+                None => {
+                    for (c, v) in rb.checks.iter().zip(values.iter_mut()) {
+                        if is_latency(&c.metric) {
+                            if let (Some(a), Some(b)) = (*v, metric(&s2, &c.metric)) {
+                                *v = Some(a.min(b));
+                            }
+                        }
                     }
                 }
             }

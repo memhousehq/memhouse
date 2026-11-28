@@ -385,13 +385,19 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                             ..Default::default()
                         })
                         .await?;
-                    if f.degraded.is_some() && degraded.is_none() {
+                    // The facts recall is reranked when the run is (it takes the run's setting):
+                    // returned without it, it is degraded like the first recall.
+                    let facts_degraded = f.degraded.clone().or_else(|| f.rerank_skipped.as_ref().filter(|_| spec.rerank).map(|why| format!("rerank skipped: {why}")));
+                    if facts_degraded.is_some() && degraded.is_none() {
                         spec.degraded.fetch_add(1, Ordering::Relaxed);
-                        degraded = f.degraded.clone();
+                        degraded = facts_degraded;
                     }
                     hits.retain(|h| !is_fact(h));
                     hits.extend(f.hits);
                 }
+                // Asked again after the facts recall: if that was the degraded one, the run
+                // will be refused, and this question's answer and judgement are not paid for.
+                let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
                 let (sys, user) = answer_prompt(
                     q,
                     &hits,
@@ -401,7 +407,9 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     r.plan.as_ref(),
                     &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
                 );
-                if let Some(out) = &setup.dry_run {
+                if refused {
+                    None
+                } else if let Some(out) = &setup.dry_run {
                     use std::io::Write;
                     let line = serde_json::json!({ "id": q.id, "qtype": q.qtype, "abstention": q.abstention, "gold": q.answer, "system": sys, "user": user });
                     writeln!(out.lock().unwrap(), "{line}")?;
