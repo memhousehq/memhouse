@@ -1,0 +1,9 @@
+{
+  "ticket": { "id": 3301, "subject": "Invoice shows the wrong plan", "description": "My invoice lists the Team plan but we are on Starter.", "status": "open", "priority": "normal", "type": "question", "requester_id": 7001, "created_at": "2026-10-02T09:00:00Z", "updated_at": "2026-10-02T11:30:00Z" },
+  "comments": [
+    { "id": 9101, "author_id": 7001, "body": "My invoice lists the Team plan but we are on Starter.", "public": true, "created_at": "2026-10-02T09:00:00Z" },
+    { "id": 9102, "author_id": 7002, "body": "Thanks for the report. The invoice was generated before the downgrade took effect; a corrected one is on its way.", "public": true, "created_at": "2026-10-02T11:30:00Z" },
+    { "id": 9103, "author_id": 7002, "body": "Internal: billing run 44 is affected.", "public": false, "created_at": "2026-10-02T11:31:00Z" }
+  ],
+  "next_page": null
+}

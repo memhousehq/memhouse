@@ -1,0 +1,31 @@
+[package]
+name = "memhouse-providers"
+description = "Context providers for MemHouse: the sync engine that writes what a connector pulls through the normal pipeline as its own principal, connectors for HubSpot, Zendesk, Salesforce and Shopify, and importers for Mem0 and Zep exports and chat logs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+memhouse-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+# The mock accounts of `testing` are local HTTP servers: provider tests never leave the machine.
+axum.workspace = true
+
+[dev-dependencies]
+memhouse-conformance.workspace = true
+memhouse-store-sqlite.workspace = true
+tempfile = "3"

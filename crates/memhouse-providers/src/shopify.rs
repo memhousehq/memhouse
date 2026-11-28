@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Shopify (TR-TPL-06), a thinner provider: customers from the REST Admin API.
+//!
+//! - **Changes**: `GET /admin/api/<version>/customers.json?updated_at_min=…`, paged with the
+//!   `Link` header's `page_info`.
+//! - **Deletions**: the API does not list deleted customers, so the provider offers a
+//!   snapshot of the ids that exist (`customers.json?fields=id&since_id=…`) and the sync engine
+//!   compares it with its id map. A comparison that would delete more than
+//!   `[providers] max_delete_fraction` of the mapped customers is refused.
+//!
+//! Authentication is an Admin API access token in `X-Shopify-Access-Token`; the base URL is
+//! the shop's (`https://<shop>.myshopify.com`). What is thinner than HubSpot and Zendesk:
+//! customers only (no orders, products or conversations as objects: the number and total of a
+//! customer's orders are facts of the customer); deletions are found by comparison, not
+//! reported; webhooks (`customers/delete`, `customers/redact`) are not received. The REST Admin
+//! API is the one Shopify calls legacy; the GraphQL Admin API is not used.
+
+use crate::http::{enc, id_of, read_cursor, text, time, write_cursor, Api};
+use async_trait::async_trait;
+use memhouse_core::provider::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const KIND: &str = "shopify";
+/// A request for a version Shopify no longer serves is answered with the oldest it does.
+const API: &str = "2025-01";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cursor {
+    /// Customers changed up to here were handed over (RFC 3339).
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    page_info: Option<String>,
+    /// The newest change seen in the listing under way.
+    #[serde(default)]
+    seen: Option<String>,
+}
+
+pub struct Shopify {
+    api: Api,
+}
+
+impl Shopify {
+    pub fn new(api: Api, objects: &[String]) -> anyhow::Result<Shopify> {
+        if let Some(unknown) = objects.iter().find(|o| o.as_str() != "customer") {
+            anyhow::bail!("shopify has no object type {unknown:?} (known: customer)");
+        }
+        Ok(Shopify { api })
+    }
+}
+
+pub fn descriptor() -> Descriptor {
+    Descriptor { kind: KIND, objects: vec![ObjectType { name: "customer", owns_subject: true, deletions: Deletions::Snapshot }], default_base_url: None }
+}
+
+/// `page_info` of the `rel="next"` entry of a `Link` header.
+pub fn next_page(link: Option<&str>) -> Option<String> {
+    link?.split(',').find(|part| part.contains("rel=\"next\"")).and_then(|part| {
+        let url = part.split('>').next()?.trim().trim_start_matches('<');
+        url.split(['?', '&']).find_map(|kv| kv.strip_prefix("page_info=")).map(String::from)
+    })
+}
+
+pub fn item_of(c: &Value) -> Option<ExternalItem> {
+    let id = id_of(c, "id")?;
+    let name = [text(c, "first_name"), text(c, "last_name")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let who = if name.is_empty() { format!("Shopify customer {id}") } else { format!("{name} (Shopify customer {id})") };
+    let mut facts = vec![];
+    if !name.is_empty() {
+        facts.push(ExternalFact::semantic("name", format!("Shopify customer {id} is {name}.")));
+    }
+    if let Some(v) = text(c, "state") {
+        facts.push(ExternalFact::semantic("state", format!("{who} has a customer account in the state {v}.")));
+    }
+    if let Some(n) = text(c, "orders_count") {
+        let total = match (text(c, "total_spent"), text(c, "currency")) {
+            (Some(t), Some(cur)) => format!(" totalling {t} {cur}"),
+            (Some(t), None) => format!(" totalling {t}"),
+            _ => String::new(),
+        };
+        facts.push(ExternalFact::semantic("orders", format!("{who} has placed {n} orders{total}.")));
+    }
+    if let Some(v) = text(c, "tags") {
+        facts.push(ExternalFact::semantic("tags", format!("{who} is tagged {v} in Shopify.")));
+    }
+    if let Some(v) = text(&c["email_marketing_consent"], "state") {
+        facts.push(ExternalFact::semantic("email_marketing", format!("{who} has the e-mail marketing consent state {v}.")));
+    }
+    let a = &c["default_address"];
+    if let Some(v) = match (text(a, "city"), text(a, "country")) {
+        (Some(city), Some(country)) => Some(format!("{city}, {country}")),
+        (x, y) => x.or(y),
+    } {
+        facts.push(ExternalFact::semantic("location", format!("{who} is located in {v}.")));
+    }
+    Some(ExternalItem { object: ObjectRef::new("customer", id), owner: None, updated_at: time(c, "updated_at"), facts, partial: false })
+}
+
+#[async_trait]
+impl ContextProvider for Shopify {
+    fn descriptor(&self) -> Descriptor {
+        descriptor()
+    }
+
+    async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
+        let mut c: Cursor = read_cursor(cursor)?;
+        let limit = limit.clamp(1, 250);
+        // With `page_info` the API takes no other filter: the page continues the listing it began.
+        let query = match (&c.page_info, &c.since) {
+            (Some(p), _) => format!("&page_info={}", enc(p)),
+            (None, Some(s)) => format!("&updated_at_min={}", enc(s)),
+            (None, None) => String::new(),
+        };
+        let (v, resp) = self.api.get(&format!("/admin/api/{API}/customers.json?limit={limit}{query}")).await?;
+        let mut changes = vec![];
+        let mut seen = c.seen.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&chrono::Utc));
+        for customer in v["customers"].as_array().into_iter().flatten() {
+            let Some(item) = item_of(customer) else { continue };
+            seen = seen.max(item.updated_at);
+            changes.push(Change::Upsert(item));
+        }
+        c.seen = seen.map(|t| t.to_rfc3339());
+        c.page_info = next_page(resp.header("link"));
+        let done = c.page_info.is_none();
+        if done {
+            // Inclusive: the newest customer is handed over again next time, unchanged.
+            c.since = c.seen.take().or(c.since);
+        }
+        Ok(Page { changes, next_cursor: write_cursor(&c), done })
+    }
+
+    async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<IdPage, ProviderError> {
+        if object != "customer" {
+            return Err(ProviderError::Unsupported(format!("no snapshot of {object}")));
+        }
+        let since = cursor.unwrap_or("0");
+        if !since.chars().all(|ch| ch.is_ascii_digit()) {
+            return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
+        }
+        let (v, _) = self.api.get(&format!("/admin/api/{API}/customers.json?fields=id&limit=250&since_id={since}")).await?;
+        let ids: Vec<String> = v["customers"].as_array().into_iter().flatten().filter_map(|c| id_of(c, "id")).collect();
+        let next_cursor = (ids.len() == 250).then(|| ids.last().cloned()).flatten();
+        Ok(IdPage { ids, next_cursor })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_customer_becomes_facts() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/shopify_customers.json")).unwrap();
+        let item = item_of(&v["customers"][0]).unwrap();
+        assert_eq!(item.object, ObjectRef::new("customer", "6101"));
+        assert_eq!(item.facts.iter().map(|f| f.facet.as_str()).collect::<Vec<_>>(), ["name", "state", "orders", "tags", "email_marketing", "location"]);
+        assert_eq!(item.facts[2].content, "Noor Haddad (Shopify customer 6101) has placed 4 orders totalling 318.40 EUR.");
+    }
+
+    #[test]
+    fn the_next_page_is_read_from_the_link_header() {
+        let link = "<https://shop.example/admin/api/2025-01/customers.json?limit=2&page_info=prevtok>; rel=\"previous\", <https://shop.example/admin/api/2025-01/customers.json?limit=2&page_info=nexttok>; rel=\"next\"";
+        assert_eq!(next_page(Some(link)).as_deref(), Some("nexttok"));
+        assert_eq!(next_page(Some("<https://shop.example/x?page_info=p>; rel=\"previous\"")), None);
+        assert_eq!(next_page(None), None);
+    }
+}
