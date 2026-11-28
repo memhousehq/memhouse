@@ -156,6 +156,10 @@ pub struct RunArgs {
     /// Keep benchmark memories after the run
     #[arg(long)]
     pub keep: bool,
+    /// Score recalls that were degraded to an empty result (deadline passed, or retrieval failed) as misses.
+    /// Without it such a run is counted, reported and refused: it exits non-zero and holds no quality values
+    #[arg(long)]
+    pub allow_degraded: bool,
     /// Results directory (default ./bench-results)
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -313,6 +317,10 @@ pub async fn main(cmd: BenchCmd, cfg: Config) -> anyhow::Result<()> {
                 if g.failed > 0 {
                     anyhow::bail!("{} governance gate(s) failed", g.failed);
                 }
+            }
+            // The summary and report are written, with the count and without quality values.
+            if let Some(refusal) = summary.results.as_ref().and_then(|a| a.refused()) {
+                anyhow::bail!(refusal);
             }
             Ok(())
         }
@@ -638,6 +646,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             run_id: run_id.clone(),
             qa,
             enrich: args.enrich,
+            allow_degraded: args.allow_degraded,
+            degraded: Default::default(),
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let workers = if args.enrich { engine.spawn_enrichment(args.enrich_workers, stop.clone(), Default::default()) } else { vec![] };
@@ -653,7 +663,16 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         }
         let results = results?;
         items_file.flush()?;
-        summary.results = Some(runner::aggregate(&results, started.elapsed().as_secs_f64(), args.concurrency));
+        let a = runner::aggregate(&results, started.elapsed().as_secs_f64(), args.concurrency, args.allow_degraded);
+        if a.degraded_recalls > 0 {
+            eprintln!(
+                "{} of {} recalls were degraded to an empty result{}",
+                a.degraded_recalls,
+                a.questions,
+                if a.degraded_scored { " and scored as misses (--allow-degraded)" } else { ": the run is not scored" }
+            );
+        }
+        summary.results = Some(a);
     }
 
     summary.wall_seconds = started.elapsed().as_secs_f64();

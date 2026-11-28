@@ -44,6 +44,10 @@ pub struct QuestionResult {
     pub top_sessions: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qa: Option<QaResult>,
+    /// Why the recall was degraded to an empty result (its deadline passed, or retrieval
+    /// failed): it found nothing because it did not finish, not because nothing matched.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub degraded: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +116,10 @@ pub struct RunSpec {
     pub qa: Option<QaSetup>,
     /// Wait for background enrichment of each item before asking its questions.
     pub enrich: bool,
+    /// Score a degraded recall as a miss (`--allow-degraded`) instead of leaving it unscored.
+    pub allow_degraded: bool,
+    /// Degraded recalls so far, shared by all workers.
+    pub degraded: Arc<AtomicUsize>,
 }
 
 fn round_relevant(refs: &[String], evidence: &HashSet<String>) -> bool {
@@ -324,9 +332,18 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 ..Default::default()
             })
             .await?;
-        let metrics = if q.abstention { BTreeMap::new() } else { score(q, &r.hits) };
+        let mut degraded = r.degraded.clone();
+        if degraded.is_some() {
+            spec.degraded.fetch_add(1, Ordering::Relaxed);
+        }
+        // A degraded recall is empty because it did not finish. Unless the run allows it, it
+        // is not scored, and once one is seen the run will be refused: no more is spent on
+        // answers for it.
+        let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
+        let metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
         let qa = match &spec.qa {
             None => None,
+            Some(_) if refused => None,
             Some(setup) => {
                 // Facts are short, so the answer model gets many of them from a facts-only
                 // recall (close to the subject's whole fact log), next to the top rounds.
@@ -344,6 +361,10 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                             ..Default::default()
                         })
                         .await?;
+                    if f.degraded.is_some() && degraded.is_none() {
+                        spec.degraded.fetch_add(1, Ordering::Relaxed);
+                        degraded = f.degraded.clone();
+                    }
                     hits.retain(|h| !is_fact(h));
                     hits.extend(f.hits);
                 }
@@ -366,6 +387,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
             embed_ms: r.embed_ms,
             top_sessions: unique_in_order(r.hits.iter().filter_map(|h| h.memory.session_id.clone())).into_iter().take(10).collect(),
             qa,
+            degraded,
         });
     }
     if !spec.keep {
@@ -461,6 +483,16 @@ pub struct Aggregate {
     pub qa_accuracy: Option<Estimate>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub qa_by_type: BTreeMap<String, Estimate>,
+    /// Questions whose recall was degraded to an empty result (deadline or failure).
+    #[serde(default)]
+    pub degraded_recalls: usize,
+    /// Whether those were scored as misses (`--allow-degraded`). When there are degraded
+    /// recalls and this is false, the run is refused and holds no quality values.
+    #[serde(default)]
+    pub degraded_scored: bool,
+    /// One of the reasons, as the engine reported it.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub degraded_reason: Option<String>,
     pub recall_latency: Latency,
     #[serde(default)]
     pub search_latency: Latency,
@@ -553,13 +585,33 @@ fn role_tally<'a>(us: impl Iterator<Item = &'a LlmUsage>) -> RoleTally {
     }
 }
 
-pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize) -> Aggregate {
+impl Aggregate {
+    /// Why the run holds no quality values, if it does not: a recall that ran out of time
+    /// returns nothing, and scoring that as a miss would let a slow machine lower a quality
+    /// number without anyone seeing why.
+    pub fn refused(&self) -> Option<String> {
+        (self.degraded_recalls > 0 && !self.degraded_scored).then(|| {
+            format!(
+                "{} of {} recalls were degraded to an empty result{}; the run is not scored. Give recall the time it needs \
+                 (`[memory] recall_timeout_ms`, `[rerank] timeout_ms`) or run on a quieter machine; `--allow-degraded` scores them as misses",
+                self.degraded_recalls,
+                self.questions,
+                self.degraded_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+            )
+        })
+    }
+}
+
+pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, allow_degraded: bool) -> Aggregate {
     let qs: Vec<&QuestionResult> = results.iter().flat_map(|r| r.questions.iter()).collect();
+    let degraded_recalls = qs.iter().filter(|q| q.degraded.is_some()).count();
+    // A refused run keeps its timings and counts, and no quality value.
+    let refused = degraded_recalls > 0 && !allow_degraded;
     let mut per_metric: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut per_type: BTreeMap<String, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
     let mut qa_all = vec![];
     let mut qa_type: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for q in &qs {
+    for q in qs.iter().filter(|_| !refused) {
         for (k, v) in &q.metrics {
             per_metric.entry(k.clone()).or_default().push(*v);
             per_type.entry(q.qtype.clone()).or_default().entry(k.clone()).or_default().push(*v);
@@ -620,7 +672,10 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize) -> 
     let _ = wall_secs;
     Aggregate {
         questions: qs.len(),
-        scored: qs.iter().filter(|q| !q.metrics.is_empty()).count(),
+        scored: if refused { 0 } else { qs.iter().filter(|q| !q.metrics.is_empty()).count() },
+        degraded_recalls,
+        degraded_scored: allow_degraded && degraded_recalls > 0,
+        degraded_reason: qs.iter().find_map(|q| q.degraded.clone()),
         retrieval: per_metric.iter().map(|(k, v)| (k.clone(), metrics::bootstrap(v, 2000))).collect(),
         by_type: per_type.iter().map(|(t, ms)| (t.clone(), ms.iter().map(|(k, v)| (k.clone(), metrics::bootstrap(v, 1000))).collect())).collect(),
         qa_accuracy: if qa_all.is_empty() { None } else { Some(metrics::bootstrap(&qa_all, 2000)) },
@@ -634,5 +689,67 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize) -> 
         rounds_per_second: if ingest_ms > 0.0 { rounds as f64 / (ingest_ms / 1000.0 / concurrency.max(1) as f64) } else { 0.0 },
         llm,
         enrich,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(id: &str, hit: f64, degraded: Option<&str>, scored: bool) -> QuestionResult {
+        QuestionResult {
+            id: id.into(),
+            qtype: "single-hop".into(),
+            abstention: false,
+            metrics: if scored { [("session/recall_all@5".to_string(), hit)].into() } else { BTreeMap::new() },
+            recall_ms: 10.0,
+            search_ms: 5.0,
+            embed_ms: 4.0,
+            top_sessions: vec![],
+            qa: None,
+            degraded: degraded.map(String::from),
+        }
+    }
+
+    fn item(questions: Vec<QuestionResult>) -> ItemResult {
+        ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None }
+    }
+
+    #[test]
+    fn a_run_without_degraded_recalls_is_scored() {
+        let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, None, true)])], 1.0, 1, false);
+        assert_eq!((a.degraded_recalls, a.scored, a.refused()), (0, 2, None));
+        assert_eq!(a.retrieval["session/recall_all@5"].mean, 0.5);
+    }
+
+    /// G38: a recall that ran out of time is not a miss. The run counts it and holds no
+    /// quality value, whatever the other questions scored.
+    #[test]
+    fn a_run_with_a_degraded_recall_is_refused_and_holds_no_quality_value() {
+        let why = "retrieval took longer than memory.recall_timeout_ms";
+        let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, Some(why), false)])], 1.0, 1, false);
+        assert_eq!((a.degraded_recalls, a.degraded_scored, a.scored, a.questions), (1, false, 0, 2));
+        assert!(a.retrieval.is_empty() && a.by_type.is_empty() && a.qa_accuracy.is_none());
+        let refusal = a.refused().expect("refused");
+        assert!(refusal.contains("1 of 2 recalls were degraded") && refusal.contains(why) && refusal.contains("--allow-degraded"), "{refusal}");
+        // The timings stay: they are what shows the deadline was the cause.
+        assert_eq!(a.recall_latency.n, 2);
+    }
+
+    #[test]
+    fn allowed_degraded_recalls_are_scored_as_misses_and_still_counted() {
+        let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, Some("late"), true)])], 1.0, 1, true);
+        assert_eq!((a.degraded_recalls, a.degraded_scored, a.scored, a.refused()), (1, true, 2, None));
+        assert_eq!(a.retrieval["session/recall_all@5"].mean, 0.5);
+    }
+
+    #[test]
+    fn a_summary_written_before_the_count_existed_still_reads() {
+        let mut v = serde_json::to_value(aggregate(&[item(vec![question("a", 1.0, None, true)])], 1.0, 1, false)).unwrap();
+        for k in ["degraded_recalls", "degraded_scored"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let a: Aggregate = serde_json::from_value(v).unwrap();
+        assert_eq!((a.degraded_recalls, a.refused()), (0, None));
     }
 }
