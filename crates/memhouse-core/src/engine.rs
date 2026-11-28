@@ -1287,6 +1287,9 @@ impl Engine {
         if !exact_hits.is_empty() {
             let top = hits.first().map(|h| h.score).unwrap_or(0.0);
             let ids: std::collections::HashSet<Uuid> = exact_hits.iter().map(|h| h.memory.id).collect();
+            // The exact lookup reads no vectors. A hit it replaces keeps the vector the search
+            // read: near-duplicate removal and the answer context's marks compare by it.
+            let mut vectors: HashMap<Uuid, Vec<f32>> = hits.iter().filter(|h| ids.contains(&h.memory.id)).filter_map(|h| Some((h.memory.id, h.embedding.clone()?))).collect();
             hits.retain(|h| !ids.contains(&h.memory.id));
             let n = exact_hits.len();
             let exact: Vec<Hit> = exact_hits
@@ -1294,6 +1297,7 @@ impl Engine {
                 .enumerate()
                 .map(|(i, mut h)| {
                     h.exact = true;
+                    h.embedding = h.embedding.take().or_else(|| vectors.remove(&h.memory.id));
                     h.score = top + 1.0 + (n - i) as f32;
                     h
                 })
@@ -2172,16 +2176,17 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
 
 /// The metadata a revision takes from the version it replaces when it names none: all of it
 /// but what was worked out from the old text. `vector_chars` is where the old text's vector
-/// ends, and an `event_date` stored with the `observed_at` it was resolved against is a date
-/// the rules or the extractor read in the old words: the revision's own text is read again
-/// (the write gate dates a statement that has no `event_date`). An `event_date` the caller
-/// gave, which has no `observed_at` beside it, is kept.
+/// ends, and an `event_date` or a `planned_for` stored with the `observed_at` it was resolved
+/// against is a date the rules or the extractor read in the old words: the revision's own
+/// text is read again (the write gate dates a statement that has no `event_date`). A date the
+/// caller gave, which has no `observed_at` beside it, is kept.
 pub fn inherited_metadata(old: &serde_json::Value) -> serde_json::Value {
     let mut m = old.clone();
     if let Some(o) = m.as_object_mut() {
         o.remove("vector_chars");
-        if o.contains_key("event_date") && o.contains_key("observed_at") {
+        if o.contains_key("observed_at") && (o.contains_key("event_date") || o.contains_key("planned_for")) {
             o.remove("event_date");
+            o.remove("planned_for");
             o.remove("observed_at");
         }
     }
@@ -2296,9 +2301,13 @@ mod tests {
     fn a_revision_does_not_inherit_what_was_read_in_the_old_text() {
         let old = serde_json::json!({ "round": 3, "vector_chars": 120, "event_date": "2023-07-14", "observed_at": "2023-07-15T10:00:00Z", "team": "blue" });
         assert_eq!(inherited_metadata(&old), serde_json::json!({ "round": 3, "team": "blue" }));
+        // The day an extracted plan was planned for goes the same way.
+        let plan = serde_json::json!({ "derived": true, "planned_for": "2023-08-02", "observed_at": "2023-07-15T10:00:00Z" });
+        assert_eq!(inherited_metadata(&plan), serde_json::json!({ "derived": true }));
         // A date the caller gave has no `observed_at` beside it: it stays.
-        let given = serde_json::json!({ "event_date": "2023-07-14" });
-        assert_eq!(inherited_metadata(&given), given);
+        for given in [serde_json::json!({ "event_date": "2023-07-14" }), serde_json::json!({ "planned_for": "2023-08-02" })] {
+            assert_eq!(inherited_metadata(&given), given);
+        }
     }
 
     #[test]
