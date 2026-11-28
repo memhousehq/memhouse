@@ -410,11 +410,12 @@ user: We went hiking last Friday and I got back yesterday.
 - **Sources.** A fact read from an excerpt that is also in the block names it, so one event is
   not counted twice.
 
-The instructions tell the model to refuse only when the question rests on something the memories
-never mention, to answer questions about what someone would probably do or like as an inference,
-to use the date of the event rather than the date of the conversation, to count each event once
-(facts first, excerpts only for what no fact covers), and to take the latest statement as
-current. The text is `memhouse_core::pack::ANSWER_INSTRUCTIONS`.
+The instructions give the model an order of work. First the premise: name everything of the
+person's own life that the question asks about, check that the memories mention it, and refuse
+when a part is missing (also for one half of "A and B"). Then the evidence: to use what it knows about the wider world for public things the question names; to
+answer questions about what someone would probably do or like as an inference; to use the date
+of the event rather than the date of the conversation; to count each event once (facts first,
+excerpts only for what no fact covers); and to take the latest statement as current. The text is `memhouse_core::pack::ANSWER_INSTRUCTIONS`.
 
 How to read a hit:
 
