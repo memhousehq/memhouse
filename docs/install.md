@@ -5,8 +5,14 @@ Every way to get MemHouse: the install script, Homebrew, the container image, th
 Cargo, and a build from source. How to check what you downloaded is in
 [supply chain](security/supply-chain.md); how releases are made is in [release.md](release.md).
 
-> **Status.** Packages are published from version 2.0.0 on. Until that release is out, the
-> commands below that download something have nothing to download: build from source
+> **Status (30 November 2026).** Version 2.0.0 is not released yet; the commands below are
+> written for it. Its release candidate 2.0.0-rc.3 is published as a pre-release: a GitHub
+> pre-release with the binary archives, `install.sh`, the Homebrew formula and the signed
+> checksums; the crates on crates.io; `memhouse` and `memhouse-lite` on PyPI; `@memhouse/sdk`
+> and `@memhouse/lite` on npm under the `next` tag; and the container image and the Helm chart
+> tagged `2.0.0-rc.3`. The install script's `releases/latest` link and the image's `latest`
+> tag follow stable releases only, so until 2.0.0 is out they have nothing to install, and the
+> Homebrew tap does not exist yet. To run MemHouse before then, build from source
 > ([below](#from-source)), or build the image yourself (`docker build -t memhouse .`).
 
 ## Contents

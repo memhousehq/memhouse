@@ -280,10 +280,11 @@ override the file.
 
 ## `[rerank]`
 
-The cross-encoder rescores the top candidates after fusion. It costs about 0.9 s per recall on a
-laptop CPU (2.6 s at the median and 4.5 s at p95 with four recalls at once) and helps most when
-the right answer is in the top 20 but not in the top 3. A single request can switch it with
-`"rerank": true` or `false`.
+The cross-encoder rescores the top candidates after fusion. It costs about 1.6 s per recall on a
+laptop CPU, one recall at a time; with four at once they queue for the one model and take 5.8 s
+at the median and 5.9 s at p95 without a deadline ([benchmarks](benchmarks.md#latency)). It
+helps most when the right answer is in the top 20 but not in the top 3. A single request can
+switch it with `"rerank": true` or `false`.
 
 Reranking has its own deadline, `timeout_ms`, on top of `[memory] recall_timeout_ms`, which
 covers retrieval alone. A recall that reranks therefore answers within the sum of the two, not
@@ -298,7 +299,7 @@ its explanation, and `memhouse_rerank_skipped_total` counts it: never an empty r
 | `candidates` | 20 | how many fused hits are rescored |
 | `max_length` | 256 | |
 | `fused_weight` | 0.15 | how much of the fused rank is blended in with the cross-encoder score |
-| `timeout_ms` | 5000 | milliseconds the reranking step may take; past it the fused results are returned, flagged `rerank_skipped`. The default is above the p95 measured on a laptop CPU with four recalls at once. 0 waits as long as it takes |
+| `timeout_ms` | 5000 | milliseconds the reranking step may take; past it the fused results are returned, flagged `rerank_skipped`. It covers one recall at a time on a laptop CPU (1.6 s), not four at once: in that measurement 36 of 50 recalls passed the 5 s and came back with `rerank_skipped`. 0 waits as long as it takes |
 | `revision`, `sha256` | none | as in `[embedding]`: pin a reranker that is not built in, or move a built-in one |
 
 ## `[memory]`
@@ -495,7 +496,7 @@ job's outcome records its tier, confidence, rounds and calls.
 |---|---|---|
 | `provider` | `openai` | OpenAI-compatible chat completions; `anthropic` is also accepted |
 | `base_url` | `https://openrouter.ai/api/v1` | OpenRouter, OpenAI, vLLM, LM Studio, Ollama (`http://localhost:11434/v1`) |
-| `model` | `qwen/qwen3.7-flash` | about $0.00007 per session at $0.03 / $0.13 per million tokens |
+| `model` | `qwen/qwen3.7-flash` | about $0.00008 per session at $0.03 / $0.13 per million tokens |
 | `api_key_env` | `OPENAI_API_KEY` | the name of the variable |
 | `max_tokens` | 3000 | long sessions produce many facts; truncated output is salvaged |
 | `temperature` | 0 | |

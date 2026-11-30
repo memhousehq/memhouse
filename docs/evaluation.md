@@ -191,7 +191,7 @@ the enrichment model extracts its facts, and the facts are what is scored (a tur
 stored when a fact extracted from it is current; questions recall facts only). This measures
 extraction together with the gate, where the default replay, which writes each turn with
 `remember`, measures the gate alone. It needs a model key, and **every replay pays for its
-extractions** (about $0.00007 per session with the default model): a replay runs in a scratch
+extractions** (about $0.00008 per session with the default model): a replay runs in a scratch
 tenant that is erased afterwards, and erasure removes the cached extractions with it.
 `--enrich-max-cost-usd` holds for the whole invocation, across suites and repeats. A fact counts
 for a turn when it cites the turn and restates it (its names and numbers, and half of its other
