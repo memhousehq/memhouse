@@ -281,7 +281,9 @@ again), and both go when their tenant is erased.
   environment variable that holds the credential. `state` is `{cursor, status, error,
   started_at, finished_at, last_ok_at, reconciled_at, failures, last, total}`: the provider's
   own cursor (opaque), how its last sync ended, and the counters of the last run and of all
-  runs. While `lease_until` is in the future a sync of it is under way.
+  runs. While `lease_until` is in the future a sync of it is under way, and only the sync
+  that was given that lease writes the state; the store also keeps the last lease it gave
+  (`lease_last`), so that no lease value is given twice.
 - **External id** `{tenant, provider, object, external_id, facet, subject, record_id,
   content_hash, status, external_updated_at, synced_at}`: one fact of one object of the
   outside system and the record that holds it, unique by tenant, provider, object, external
