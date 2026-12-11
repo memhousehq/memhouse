@@ -103,22 +103,28 @@ impl SqliteStore {
             provider_of,
         )?;
         let Some(mut p) = due else { return Ok(None) };
-        // As stored (microseconds): the holder presents this value again with its progress.
-        let until = at(us(now + chrono::Duration::seconds(lease_secs as i64)));
-        exec(&tx, "UPDATE mh_provider SET lease_until = ?3 WHERE tenant = ?1 AND name = ?2", params![p.tenant, p.name, us(until)])?;
+        // As stored (microseconds): the holder presents this value again with its progress. It
+        // is later than every lease this provider has had (`lease_last`), so the value of a
+        // lease that was released is never given out again.
+        let until = first(
+            &tx,
+            "UPDATE mh_provider SET lease_until = MAX(?3, COALESCE(lease_last, 0) + 1), lease_last = MAX(?3, COALESCE(lease_last, 0) + 1) WHERE tenant = ?1 AND name = ?2 RETURNING lease_until",
+            params![p.tenant, p.name, us(now + chrono::Duration::seconds(lease_secs as i64))],
+            |r| Ok(at(r.get(0)?)),
+        )?;
         tx.commit()?;
-        p.lease_until = Some(until);
+        p.lease_until = until;
         Ok(Some(p))
     }
 
     pub(crate) fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<Option<DateTime<Utc>>> {
-        let until = at(us(now + chrono::Duration::seconds(lease_secs as i64)));
-        let taken = exec(
+        first(
             &self.conn(),
-            "UPDATE mh_provider SET lease_until = ?4 WHERE tenant = ?1 AND name = ?2 AND (lease_until IS NULL OR lease_until < ?3)",
-            params![tenant, name, us(now), us(until)],
-        )? > 0;
-        Ok(taken.then_some(until))
+            "UPDATE mh_provider SET lease_until = MAX(?4, COALESCE(lease_last, 0) + 1), lease_last = MAX(?4, COALESCE(lease_last, 0) + 1) \
+             WHERE tenant = ?1 AND name = ?2 AND (lease_until IS NULL OR lease_until < ?3) RETURNING lease_until",
+            params![tenant, name, us(now), us(now + chrono::Duration::seconds(lease_secs as i64))],
+            |r| Ok(at(r.get(0)?)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -138,7 +144,7 @@ impl SqliteStore {
         // Only the holder writes: the row must still carry the lease the caller was given.
         let n = exec(
             &self.conn(),
-            "UPDATE mh_provider SET state = ?3, next_due_at = ?4, lease_until = ?5, updated_at = ?6 WHERE tenant = ?1 AND name = ?2 AND lease_until = ?7",
+            "UPDATE mh_provider SET state = ?3, next_due_at = ?4, lease_until = ?5, lease_last = COALESCE(?5, lease_last), updated_at = ?6 WHERE tenant = ?1 AND name = ?2 AND lease_until = ?7",
             params![tenant, name, json(state)?, next_due_at.map(us), lease.map(us), us(now), us(held)],
         )?;
         if n == 0 {

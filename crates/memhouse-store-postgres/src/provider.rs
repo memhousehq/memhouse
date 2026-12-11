@@ -23,11 +23,13 @@ CREATE TABLE IF NOT EXISTS mh_provider (
   state        jsonb NOT NULL DEFAULT '{}',
   next_due_at  timestamptz,
   lease_until  timestamptz,
+  lease_last   timestamptz,
   created_at   timestamptz NOT NULL,
   created_by   text NOT NULL,
   updated_at   timestamptz NOT NULL,
   PRIMARY KEY (tenant, name)
 );
+ALTER TABLE mh_provider ADD COLUMN IF NOT EXISTS lease_last timestamptz;
 CREATE TABLE IF NOT EXISTS mh_external_id (
   tenant              text NOT NULL,
   provider            text NOT NULL,
@@ -131,7 +133,8 @@ impl PgStore {
     pub(crate) async fn provider_claim(&self, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<Option<ProviderRecord>> {
         // One statement: of two schedulers, the second skips the row the first has locked.
         let row = sqlx::query(
-            "UPDATE mh_provider p SET lease_until = $1 + make_interval(secs => $2) \
+            "UPDATE mh_provider p SET lease_until = GREATEST($1 + make_interval(secs => $2), p.lease_last + interval '1 microsecond'), \
+               lease_last = GREATEST($1 + make_interval(secs => $2), p.lease_last + interval '1 microsecond') \
              FROM (SELECT tenant, name FROM mh_provider WHERE enabled AND next_due_at IS NOT NULL AND next_due_at <= $1 AND (lease_until IS NULL OR lease_until < $1) \
                    ORDER BY next_due_at, tenant, name LIMIT 1 FOR UPDATE SKIP LOCKED) d \
              WHERE p.tenant = d.tenant AND p.name = d.name RETURNING p.*",
@@ -144,9 +147,13 @@ impl PgStore {
     }
 
     pub(crate) async fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<Option<DateTime<Utc>>> {
-        // The lease as stored: the holder presents this value again with its progress.
+        // The lease as stored: the holder presents this value again with its progress. It is
+        // later than every lease this provider has had (`lease_last`), so the value of a lease
+        // that was released is never given out again.
         let row = sqlx::query(
-            "UPDATE mh_provider SET lease_until = $3 + make_interval(secs => $4) WHERE tenant = $1 AND name = $2 AND (lease_until IS NULL OR lease_until < $3) RETURNING lease_until",
+            "UPDATE mh_provider SET lease_until = GREATEST($3 + make_interval(secs => $4), lease_last + interval '1 microsecond'), \
+               lease_last = GREATEST($3 + make_interval(secs => $4), lease_last + interval '1 microsecond') \
+             WHERE tenant = $1 AND name = $2 AND (lease_until IS NULL OR lease_until < $3) RETURNING lease_until",
         )
         .bind(tenant)
         .bind(name)
@@ -172,7 +179,8 @@ impl PgStore {
         let lease = (!release).then(|| (Utc::now() + chrono::Duration::seconds(lease_secs as i64)).max(held + chrono::Duration::microseconds(1)));
         // Only the holder writes: the row must still carry the lease the caller was given.
         let row = sqlx::query(
-            "UPDATE mh_provider SET state = $3, next_due_at = $4, lease_until = $5, updated_at = now() WHERE tenant = $1 AND name = $2 AND lease_until = $6 RETURNING lease_until",
+            "UPDATE mh_provider SET state = $3, next_due_at = $4, lease_until = $5, lease_last = COALESCE($5, lease_last), updated_at = now() \
+             WHERE tenant = $1 AND name = $2 AND lease_until = $6 RETURNING lease_until",
         )
         .bind(tenant)
         .bind(name)
