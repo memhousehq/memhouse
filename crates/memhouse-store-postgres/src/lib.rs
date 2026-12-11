@@ -2428,7 +2428,7 @@ impl Store for PgStore {
         self.provider_claim(now, lease_secs).await
     }
 
-    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<bool> {
+    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
         self.provider_take(tenant, name, now, lease_secs).await
     }
 
@@ -2438,10 +2438,11 @@ impl Store for PgStore {
         name: &str,
         state: &memhouse_core::provider::SyncState,
         next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        held: chrono::DateTime<chrono::Utc>,
         release: bool,
         lease_secs: u64,
-    ) -> anyhow::Result<()> {
-        self.provider_state(tenant, name, state, next_due_at, release, lease_secs).await
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        self.provider_state(tenant, name, state, next_due_at, held, release, lease_secs).await
     }
 
     async fn external_ids_put(&self, rows: &[memhouse_core::provider::ExternalId]) -> anyhow::Result<()> {
