@@ -46,9 +46,10 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// `text` without any occurrence of the secret (or of its Base64 form, as HTTP Basic sends
-/// it): what an outside system echoes back must not reach a log, the audit log or the sync
-/// status.
+/// `text` without any literal occurrence of the given secrets: what an outside system echoes
+/// back must not reach a log, the audit log or the sync status. Only the strings given are
+/// cut, so a caller that sends a credential in another form passes that form too (HTTP Basic
+/// sends Base64 of `user:secret`, which the Base64 of the secret alone would not match).
 pub fn scrub(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for s in secrets.iter().filter(|s| s.len() >= 4) {
@@ -588,6 +589,8 @@ mod tests {
         let s = Secret::new("pat-na1-abcdef");
         assert_eq!(format!("{s:?}"), "Secret(…)");
         assert_eq!(scrub("401 for token pat-na1-abcdef, again pat-na1-abcdef", &[s.expose()]), "401 for token [secret], again [secret]");
+        // Every form given is cut; a form that was not given is not guessed.
+        assert_eq!(scrub("Basic dXNlcjpwYXNz for user:pass", &["user:pass", "dXNlcjpwYXNz"]), "Basic [secret] for [secret]");
         // Too short to be a credential: cutting it would garble ordinary text.
         assert_eq!(scrub("abc", &["ab"]), "abc");
     }
