@@ -2412,6 +2412,25 @@ impl Store for PgStore {
         self.provider_save(p, audit).await
     }
 
+    async fn provider_configure(
+        &self,
+        p: &memhouse_core::provider::ProviderRecord,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
+        self.provider_change(p, audit).await
+    }
+
+    async fn provider_set_enabled(
+        &self,
+        tenant: &str,
+        name: &str,
+        enabled: bool,
+        now: chrono::DateTime<chrono::Utc>,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
+        self.provider_enable(tenant, name, enabled, now, audit).await
+    }
+
     async fn provider_get(&self, tenant: &str, name: &str) -> anyhow::Result<Option<memhouse_core::provider::ProviderRecord>> {
         self.provider_one(tenant, name).await
     }
@@ -2446,7 +2465,11 @@ impl Store for PgStore {
     }
 
     async fn external_ids_put(&self, rows: &[memhouse_core::provider::ExternalId]) -> anyhow::Result<()> {
-        self.external_save(rows).await
+        self.external_save(rows, None).await
+    }
+
+    async fn external_ids_put_leased(&self, rows: &[memhouse_core::provider::ExternalId], held: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+        self.external_save(rows, Some(held)).await
     }
 
     async fn external_ids_of(&self, tenant: &str, provider: &str, object: &str, external_id: &str) -> anyhow::Result<Vec<memhouse_core::provider::ExternalId>> {

@@ -5,7 +5,13 @@
 //!
 //! Each pull is one SOQL query ordered by `SystemModstamp, Id` that continues after the last
 //! row handed over, so a page can be asked for again and gives the same rows. A case lives in
-//! the subject of its contact, else of its account, else in its own.
+//! the subject of its contact, else of its account, else in its own. When cases are pulled
+//! and contacts or accounts are not, those stay types of the provider and their rows are
+//! still read for deletions only: a case is written into its owner's subject, and an owner
+//! deleted in Salesforce still erases that subject.
+//!
+//! When the reading of a type has caught up, its mark is put [`MODSTAMP_LAG_MS`] back: the
+//! next pull reads that stretch again, and what was already written is left as it is.
 //!
 //! Authentication is an access token sent as a bearer token to the instance URL
 //! (`https://<my-domain>.my.salesforce.com`). What is thinner than HubSpot and Zendesk: the
@@ -24,6 +30,15 @@ use std::collections::BTreeMap;
 
 pub const KIND: &str = "salesforce";
 const API: &str = "v61.0";
+/// How far behind the newest row seen the mark of a type stays once its reading has caught
+/// up (milliseconds). `SystemModstamp` is set when a row is written; the row is returned by a
+/// query only once its transaction has committed, which can be after rows with a later stamp
+/// were already read. A mark right after the newest row would leave such a row out for good.
+/// The margin is defensive: one minute covers ordinary transactions, not every long one (a
+/// full sync reads everything again).
+pub const MODSTAMP_LAG_MS: i64 = 60_000;
+/// The lowest id there is: a mark of a time alone continues with every row of that time.
+const FIRST_ID: &str = "000000000000000";
 
 struct Kind {
     object: &'static str,
@@ -44,11 +59,17 @@ struct Cursor {
     /// Per object: the `SystemModstamp` (milliseconds) and `Id` of the last row handed over.
     #[serde(default)]
     marks: BTreeMap<String, (i64, String)>,
+    /// What the provider read, in order, when it gave this cursor. `step` counts through it,
+    /// so under another selection of object types it would name another query.
+    #[serde(default)]
+    plan: Vec<String>,
 }
 
 pub struct Salesforce {
     api: Api,
-    kinds: Vec<&'static Kind>,
+    /// What one round reads, in order: each type, and whether its rows are pulled (`true`)
+    /// or only its deletions are learned (`false`: an owner of cases that was not selected).
+    plan: Vec<(&'static Kind, bool)>,
 }
 
 impl Salesforce {
@@ -56,7 +77,13 @@ impl Salesforce {
         if let Some(unknown) = objects.iter().find(|o| !KINDS.iter().any(|k| k.object == o.as_str())) {
             anyhow::bail!("salesforce has no object type {unknown:?} (known: account, contact, case)");
         }
-        Ok(Salesforce { api, kinds: KINDS.iter().filter(|k| objects.is_empty() || objects.iter().any(|o| o == k.object)).collect() })
+        let selected = |name: &str| objects.is_empty() || objects.iter().any(|o| o == name);
+        // A case is written into the subject of its contact or account. With those left out
+        // of the selection the subject is still theirs: the types stay known to the sync
+        // engine, and their deletions are still learned, so that an owner deleted in
+        // Salesforce takes its cases with it (TPL-07).
+        let plan = KINDS.iter().filter(|k| selected(k.object) || (k.object != "case" && selected("case"))).map(|k| (k, selected(k.object))).collect();
+        Ok(Salesforce { api, plan })
     }
 }
 
@@ -159,8 +186,8 @@ pub fn change_of(kind: &str, r: &Value) -> Option<Change> {
     Some(Change::Upsert(ExternalItem { object, owner, updated_at: stamp(r, "SystemModstamp"), facts, partial: false }))
 }
 
-/// The query of one pull.
-fn soql(k: &Kind, mark: Option<&(i64, String)>, limit: usize) -> String {
+/// The query of one pull. `fields` is `k.fields`, or `Id` alone where only deletions are learned.
+fn soql(k: &Kind, fields: &str, mark: Option<&(i64, String)>, limit: usize) -> String {
     let after = match mark {
         Some((ms, id)) if sf_id(id) => {
             let t = DateTime::<Utc>::from_timestamp_millis(*ms).unwrap_or(DateTime::UNIX_EPOCH).format("%Y-%m-%dT%H:%M:%S%.3fZ");
@@ -168,34 +195,51 @@ fn soql(k: &Kind, mark: Option<&(i64, String)>, limit: usize) -> String {
         }
         _ => String::new(),
     };
-    format!("SELECT {}, IsDeleted, SystemModstamp FROM {}{after} ORDER BY SystemModstamp, Id LIMIT {limit}", k.fields, k.sobject)
+    format!("SELECT {fields}, IsDeleted, SystemModstamp FROM {}{after} ORDER BY SystemModstamp, Id LIMIT {limit}", k.sobject)
 }
 
 #[async_trait]
 impl ContextProvider for Salesforce {
     fn descriptor(&self) -> Descriptor {
         let mut d = descriptor();
-        d.objects.retain(|o| self.kinds.iter().any(|k| k.object == o.name));
+        // The types pulled, and the types a pulled case's owner has.
+        d.objects.retain(|o| self.plan.iter().any(|(k, _)| k.object == o.name));
         d
     }
 
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
         let mut c: Cursor = read_cursor(cursor)?;
-        if c.step >= self.kinds.len() || c.marks.values().any(|(_, id)| !sf_id(id)) {
+        // A type read for deletions only has a mark of its own: when it is selected later,
+        // its rows are pulled from the beginning, not from where the deletions were read to.
+        let key = |(k, full): &(&Kind, bool)| if *full { k.object.to_string() } else { format!("{}:deleted", k.object) };
+        let plan: Vec<String> = self.plan.iter().map(key).collect();
+        if c.plan != plan {
+            // Given under another selection of object types (the provider's configuration was
+            // changed): its position names a query of that selection. The marks are kept per
+            // type and still hold, so the round starts again from them.
+            c = Cursor { marks: std::mem::take(&mut c.marks), plan, ..Default::default() };
+        }
+        if c.step >= self.plan.len() || c.marks.values().any(|(_, id)| !sf_id(id)) {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
         }
         let limit = limit.clamp(1, 2000);
-        let k = self.kinds[c.step];
-        let (v, _) = self.api.get(&format!("/services/data/{API}/queryAll?q={}", enc(&soql(k, c.marks.get(k.object), limit)))).await?;
+        let (k, full) = self.plan[c.step];
+        let mark = key(&(k, full));
+        let (v, _) = self.api.get(&format!("/services/data/{API}/queryAll?q={}", enc(&soql(k, if full { k.fields } else { "Id" }, c.marks.get(&mark), limit)))).await?;
         let rows = v["records"].as_array().cloned().unwrap_or_default();
-        let changes = rows.iter().filter_map(|r| change_of(k.object, r)).collect();
+        let changes = rows.iter().filter_map(|r| change_of(k.object, r)).filter(|c| full || matches!(c, Change::Delete(_))).collect();
         if let Some((Some(t), Some(id))) = rows.last().map(|r| (stamp(r, "SystemModstamp"), id_of(r, "Id"))) {
-            c.marks.insert(k.object.into(), (t.timestamp_millis(), id));
+            c.marks.insert(mark.clone(), (t.timestamp_millis(), id));
         }
         let mut done = false;
         if rows.len() < limit {
+            // Caught up: not right after the newest row seen (see MODSTAMP_LAG_MS). A mark
+            // that names a row is put back once; one that was put back already stays.
+            if let Some((t, _)) = c.marks.get(&mark).filter(|(_, id)| id != FIRST_ID).cloned() {
+                c.marks.insert(mark, (t - MODSTAMP_LAG_MS, FIRST_ID.into()));
+            }
             c.step += 1;
-            if c.step == self.kinds.len() {
+            if c.step == self.plan.len() {
                 c.step = 0;
                 done = true;
             }
@@ -227,11 +271,26 @@ mod tests {
     fn the_query_continues_after_the_last_row_and_takes_no_text_from_a_cursor() {
         let k = &KINDS[0];
         assert_eq!(
-            soql(k, None, 50),
+            soql(k, k.fields, None, 50),
             "SELECT Id, Name, Industry, Type, BillingCity, BillingCountry, NumberOfEmployees, IsDeleted, SystemModstamp FROM Account ORDER BY SystemModstamp, Id LIMIT 50"
         );
-        let q = soql(k, Some(&(1_790_848_800_000, "001Aa00000A1bCdEFG".into())), 50);
+        let q = soql(k, k.fields, Some(&(1_790_848_800_000, "001Aa00000A1bCdEFG".into())), 50);
         assert!(q.contains("WHERE SystemModstamp > 2026-10-01T10:00:00.000Z OR (SystemModstamp = 2026-10-01T10:00:00.000Z AND Id > '001Aa00000A1bCdEFG')"), "{q}");
         assert!(!sf_id("x' OR Name != '") && sf_id("001Aa00000A1bCdEFG") && sf_id("001Aa00000A1bCd"));
+        assert!(sf_id(FIRST_ID));
+        assert_eq!(soql(&KINDS[1], "Id", None, 5), "SELECT Id, IsDeleted, SystemModstamp FROM Contact ORDER BY SystemModstamp, Id LIMIT 5");
+    }
+
+    #[test]
+    fn cases_alone_keep_the_owners_they_live_with() {
+        let api = Api::bearer(std::sync::Arc::new(crate::testing::NoNetwork), "https://acme.my.salesforce.com", &Secret::new("x"));
+        let names = |objects: &[&str]| -> Vec<&'static str> {
+            let objects: Vec<String> = objects.iter().map(|o| o.to_string()).collect();
+            Salesforce::new(api.clone(), &objects).unwrap().descriptor().objects.iter().map(|o| o.name).collect()
+        };
+        assert_eq!(names(&["case"]), ["account", "contact", "case"]);
+        assert_eq!(names(&["contact", "case"]), ["account", "contact", "case"]);
+        assert_eq!(names(&["contact"]), ["contact"]);
+        assert_eq!(names(&[]), ["account", "contact", "case"]);
     }
 }

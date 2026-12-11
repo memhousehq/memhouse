@@ -308,6 +308,21 @@ only through `http::Api` (the `HttpClient` seam), register the kind in `build` a
 [provider kit](conformance.md#the-provider-kit) on it in `tests/kit.rs`. No test may call a
 real service.
 
+Three things the kit cannot see are the connector's to get right (the HubSpot connector
+shows each):
+
+- **Owners.** When an object lives in the subject of another (`ExternalItem::owner`), the
+  owner's type stays in `descriptor()` also when the configuration leaves it out of the
+  object types to pull, and its deletions are still handed over. Otherwise the sync engine
+  skips the object, or the owner's deletion never erases the subject.
+- **The cursor under another configuration.** A provider's stored cursor is kept when its
+  configuration changes. A cursor that counts through the selected object types says which
+  selection it was made for, and starts its round again (with its per-type watermarks) when
+  it is read under another.
+- **Watermarks.** Where the API's listing of changes trails the system (a search index), the
+  watermark stays behind the newest change seen; and a set of objects with one timestamp
+  that is larger than the API pages through needs a second key to page by.
+
 ### Add an embedding or rerank provider
 
 Implement `Embedder` (`id`, `dim`, `embed(texts, kind)`) or `Reranker` (`id`, `rerank(query, docs)`)

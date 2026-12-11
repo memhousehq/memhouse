@@ -24,6 +24,12 @@ use serde_json::Value;
 pub const KIND: &str = "shopify";
 /// A request for a version Shopify no longer serves is answered with the oldest it does.
 const API: &str = "2025-01";
+/// How far behind the newest change seen `since` stays when a listing is through (seconds).
+/// The margin is defensive: nothing here knows how soon after a change the listing by
+/// `updated_at_min` returns a customer, and a `since` right at the newest change seen would
+/// leave out for good one that changed just before it and was returned late. The price is
+/// that each pull reads the last minute of changes again; they are left as they are.
+pub const UPDATED_LAG_SECS: i64 = 60;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Cursor {
@@ -124,8 +130,10 @@ impl ContextProvider for Shopify {
         c.page_info = next_page(resp.header("link"));
         let done = c.page_info.is_none();
         if done {
-            // Inclusive: the newest customer is handed over again next time, unchanged.
-            c.since = c.seen.take().or(c.since);
+            // Behind the newest change seen (see UPDATED_LAG_SECS): the customers of that
+            // last stretch are handed over again next time, unchanged.
+            c.seen = None;
+            c.since = seen.map(|t| (t - chrono::Duration::seconds(UPDATED_LAG_SECS)).to_rfc3339()).or(c.since);
         }
         Ok(Page { changes, next_cursor: write_cursor(&c), done })
     }
