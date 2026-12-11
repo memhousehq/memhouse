@@ -905,8 +905,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && fenced
                 && released.is_none()
                 && done.as_ref().is_some_and(|d| d.lease_until.is_none() && d.state.last.created == 3 && d.next_due_at.is_some_and(|n| (n - later).num_milliseconds().abs() < 5))
-                && store.provider_claim_due(now, 300).await?.is_none()
-                && store.provider_lease(t, "kit-crm", now, 1).await?.is_some();
+                && store.provider_claim_due(now, 300).await?.is_none();
+            // A lease that would end at the moment a released one did is still a different
+            // lease: the holder of the released one does not write under it.
+            let spent = renewed.unwrap_or(held);
+            let anew = store.provider_lease(t, "kit-crm", spent - chrono::Duration::seconds(1), 1).await?;
+            let progressed = progressed
+                && anew.is_some_and(|a| a > spent)
+                && store.provider_progress(t, "kit-crm", &late_state, None, spent, true, 300).await.is_err()
+                && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.lease_until == anew && m.state.cursor == p.state.cursor);
             // The map.
             let row = |object: &str, id: &str, facet: &str, status: ExternalStatus| ExternalId {
                 tenant: tenant.clone(),

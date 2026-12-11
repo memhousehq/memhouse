@@ -450,6 +450,7 @@ CREATE TABLE IF NOT EXISTS mh_provider (
   state        TEXT NOT NULL DEFAULT '{}',
   next_due_at  INTEGER,
   lease_until  INTEGER,
+  lease_last   INTEGER,
   created_at   INTEGER NOT NULL,
   created_by   TEXT NOT NULL,
   updated_at   INTEGER NOT NULL,
