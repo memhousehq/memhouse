@@ -292,6 +292,71 @@ async fn a_rate_limit_backs_off_keeps_the_cursor_and_resumes() {
 }
 
 #[tokio::test]
+async fn the_job_runs_what_is_due_and_two_syncs_of_one_provider_exclude_each_other() {
+    let w = world(|_| {}).await;
+    w.add("zendesk").await;
+    let user = w.account.create("user", json!({ "name": "Ira Voss", "role": "end-user", "time_zone": "Berlin" }));
+    let job = SyncJob::new(w.syncer.clone()).with_poll(std::time::Duration::ZERO);
+    assert!(job.run_once().await.unwrap(), "a new provider is due at once");
+    assert_eq!(w.committed(&format!("zendesk:user:{user}")).await.len(), 2);
+    assert!(!job.run_once().await.unwrap(), "and then not before its interval");
+    let rec = w.engine.store.provider_get(T, "zendesk").await.unwrap().unwrap();
+    assert!(rec.lease_until.is_none() && rec.next_due_at.unwrap() > chrono::Utc::now() + chrono::Duration::seconds(800));
+    // While a sync holds the lease, another is refused.
+    assert!(w.engine.store.provider_lease(T, "zendesk", chrono::Utc::now(), 300).await.unwrap());
+    let e = w.syncer.sync(None, "zendesk", RunOptions::of(&w.engine.cfg.providers)).await.unwrap_err();
+    assert_eq!(memhouse_core::error::code_of(&e), memhouse_core::error::ErrorCode::Conflict);
+    // Disabled: not scheduled.
+    w.engine.store.provider_progress(T, "zendesk", &rec.state, Some(chrono::Utc::now()), true, 0).await.unwrap();
+    w.syncer.set_enabled(None, "zendesk", false, "admin:test").await.unwrap();
+    assert!(!job.run_once().await.unwrap());
+}
+
+#[tokio::test]
+async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
+    let w = world(|_| {}).await;
+    w.add("zendesk").await;
+    let user = w.account.create("user", json!({ "name": "Jo Marsh", "role": "end-user" }));
+    let agent = w.account.create("user", json!({ "name": "Support Agent", "role": "agent" }));
+    let comments = json!([
+        { "id": 1, "author_id": user.parse::<u64>().unwrap(), "body": "My invoice lists the Team plan but we are on Starter.", "public": true, "created_at": "2026-10-02T09:00:00Z" },
+        { "id": 2, "author_id": agent.parse::<u64>().unwrap(), "body": "A corrected invoice is on its way.", "public": true, "created_at": "2026-10-02T11:30:00Z" },
+        { "id": 3, "author_id": agent.parse::<u64>().unwrap(), "body": "Internal: billing run 44 is affected.", "public": false, "created_at": "2026-10-02T11:31:00Z" }
+    ]);
+    let ticket = w.account.create("ticket", json!({ "subject": "Invoice shows the wrong plan", "description": "My invoice lists the Team plan but we are on Starter.", "status": "open", "priority": "normal", "comments": comments }));
+    w.account.set_owner("ticket", &ticket, &user);
+    let subject = format!("zendesk:user:{user}");
+    let r = w.sync("zendesk").await;
+    assert_eq!(r.state.status, "ok", "{:?}", r.state.error);
+    let records = w.records(&subject).await;
+    let episodic: Vec<&Memory> = records.iter().filter(|m| m.kind == MemoryKind::Episodic).collect();
+    assert_eq!(episodic.len(), 2, "the description and the agent's public reply: {:?}", records.iter().map(|m| &m.content).collect::<Vec<_>>());
+    assert!(episodic
+        .iter()
+        .any(|m| m.content.contains("a support agent wrote: A corrected invoice is on its way.") && m.occurred_at.unwrap().to_rfc3339().starts_with("2026-10-02T11:30:00")));
+    assert!(records.iter().all(|m| !m.content.contains("billing run 44")), "an internal note is not imported");
+    assert!(w.records(&format!("zendesk:user:{agent}")).await.is_empty(), "staff are not subjects");
+
+    // The ticket is solved: its status fact is superseded; what was said stays as it is.
+    w.account.update("ticket", &ticket, json!({ "status": "solved" }));
+    let solved = w.sync("zendesk").await;
+    assert_eq!((solved.state.last.superseded, solved.state.last.created), (1, 0), "{:?}", solved.state.last);
+    assert!(w.committed(&subject).await.iter().any(|c| c.ends_with("has the status solved.")));
+
+    // The ticket is deleted: its records go, the person's own stay.
+    w.account.delete("ticket", &ticket);
+    let deleted = w.sync("zendesk").await;
+    assert_eq!((deleted.state.last.deleted, deleted.state.last.erased), (4, 0), "{:?}", deleted.state.last);
+    assert_eq!(w.committed(&subject).await, vec![format!("Zendesk user {user} is Jo Marsh.")]);
+
+    // The user is deleted in Zendesk: the subject is erased.
+    w.account.delete("user", &user);
+    let erased = w.sync("zendesk").await;
+    assert_eq!(erased.state.last.erased, 1);
+    assert!(w.records(&subject).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_deleted_owner_takes_its_subject_even_when_only_its_tickets_were_written() {
     let w = world(|_| {}).await;
     w.add("hubspot").await;

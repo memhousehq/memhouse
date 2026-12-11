@@ -1,0 +1,10 @@
+{
+  "users": [
+    { "id": 7001, "name": "Mika Sato", "email": "mika.sato@customer.example", "role": "end-user", "active": true, "organization_id": 880, "time_zone": "Tokyo", "locale": "ja", "tags": ["vip", "beta"], "suspended": false, "created_at": "2026-08-01T10:00:00Z", "updated_at": "2026-10-01T10:00:00Z" },
+    { "id": 7002, "name": "Support Agent", "email": "agent@support.example", "role": "agent", "active": true, "updated_at": "2026-10-01T10:00:01Z" },
+    { "id": 7003, "name": "Permanently Deleted User", "email": null, "role": "end-user", "active": false, "updated_at": "2026-10-01T10:00:02Z" }
+  ],
+  "after_cursor": "MTU3NjYxMzUzOS4wfHw0NTF8",
+  "after_url": "https://example.zendesk.com/api/v2/incremental/users/cursor.json?cursor=MTU3NjYxMzUzOS4wfHw0NTF8",
+  "end_of_stream": true
+}
