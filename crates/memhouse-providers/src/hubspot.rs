@@ -4,12 +4,18 @@
 //! - **Changes** come from `POST /crm/v3/objects/<type>/search`, filtered and sorted by the
 //!   last-modified property, so a pull returns what changed since the cursor's watermark. The
 //!   search API serves at most 10,000 results per query: before that the query is started
-//!   again from the newest change seen.
+//!   again from the newest change seen, and a set of more than 10,000 objects changed in the
+//!   same millisecond is read by object id instead. The search index trails the CRM by a few
+//!   moments, so the watermark is kept [`SEARCH_LAG_MS`] behind the newest change seen: the
+//!   next pull asks for that stretch again, and what was already written is left as it is.
 //! - **Deletions** come from `GET /crm/v3/objects/<type>?archived=true`, which lists what is in
 //!   the recycle bin (HubSpot keeps it there for 90 days).
 //! - A **ticket** lives in the subject of the contact it is associated with (the one with the
 //!   lowest id when there are several)
 //!   (`POST /crm/v4/associations/tickets/contacts/batch/read`), or in its own when it has none.
+//!   When tickets are pulled and contacts are not, contacts stay a type of the provider and
+//!   their recycle bin is still read: a ticket is written into its contact's subject, and a
+//!   deleted contact still erases that subject.
 //!
 //! Authentication is a private-app access token sent as a bearer token. Not covered: deals,
 //! notes, e-mails and calls on the timeline, custom objects and custom properties.
@@ -26,6 +32,12 @@ pub const KIND: &str = "hubspot";
 pub const DEFAULT_BASE_URL: &str = "https://api.hubapi.com";
 /// The search API's cap on `after` + `limit`.
 const SEARCH_WINDOW: usize = 10_000;
+/// How far behind the newest change seen the watermark of a search stays (milliseconds).
+/// HubSpot's search index is updated a few moments after the CRM: an object changed just
+/// before the newest one that was visible may not be in the index yet, and a watermark put
+/// right after the newest would leave it out for good. One minute is far more than the delay
+/// HubSpot describes; the price is that each pull reads the last minute of changes again.
+pub const SEARCH_LAG_MS: i64 = 60_000;
 
 struct Kind {
     object: &'static str,
@@ -68,11 +80,31 @@ struct Cursor {
     /// Per object: archived objects up to this time were handed over.
     #[serde(default)]
     archived: BTreeMap<String, i64>,
+    /// The object types the provider pulled when it gave this cursor. `step` counts through
+    /// them, so under another selection it would name another query.
+    #[serde(default)]
+    kinds: Vec<String>,
+    /// Set while more objects than the search window holds share one last-modified time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bucket: Option<Bucket>,
+}
+
+/// The objects last modified at exactly `at`, read in the order of their ids: those after
+/// `last` are still to come. A query by time alone cannot get past such a set, because every
+/// restart from the newest change seen begins at the same objects.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Bucket {
+    at: i64,
+    last: String,
 }
 
 pub struct HubSpot {
     api: Api,
+    /// The types whose changes are pulled.
     kinds: Vec<&'static Kind>,
+    /// The types whose recycle bin is read: those, and the contacts that tickets live with.
+    archives: Vec<&'static Kind>,
+    window: usize,
 }
 
 impl HubSpot {
@@ -81,7 +113,20 @@ impl HubSpot {
         if let Some(unknown) = objects.iter().find(|o| !KINDS.iter().any(|k| k.object == o.as_str())) {
             anyhow::bail!("hubspot has no object type {unknown:?} (known: contact, company, ticket)");
         }
-        Ok(HubSpot { api, kinds })
+        // A ticket is written into the subject of its contact. With contacts left out of the
+        // selection that subject is still a contact's: the type stays known to the sync
+        // engine, and its deletions are still learned, so that a contact deleted in HubSpot
+        // takes its tickets with it (TPL-07).
+        let selected = |name: &str| kinds.iter().any(|k| k.object == name);
+        let archives = KINDS.iter().filter(|k| selected(k.object) || (k.object == "contact" && selected("ticket"))).collect();
+        Ok(HubSpot { api, kinds, archives, window: SEARCH_WINDOW })
+    }
+
+    /// Another cap on `after` + `limit` than HubSpot's 10,000, for tests of what happens at
+    /// the cap against an account that enforces a small one.
+    pub fn with_search_window(mut self, window: usize) -> HubSpot {
+        self.window = window.max(2);
+        self
     }
 }
 
@@ -212,24 +257,40 @@ impl HubSpot {
 impl ContextProvider for HubSpot {
     fn descriptor(&self) -> Descriptor {
         let mut d = descriptor();
-        d.objects.retain(|o| self.kinds.iter().any(|k| k.object == o.name));
+        // The types pulled, and the type a pulled ticket's owner has.
+        d.objects.retain(|o| self.kinds.iter().chain(&self.archives).any(|k| k.object == o.name));
         d
     }
 
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
         let mut c: Cursor = read_cursor(cursor)?;
+        let selection: Vec<String> = self.kinds.iter().map(|k| k.object.to_string()).collect();
+        if c.kinds != selection {
+            // Given under another selection of object types (the provider's configuration was
+            // changed): its position names a query of that selection, not of this one. The
+            // watermarks are kept per type and still hold, so the round starts again from
+            // them; a type that is new to the selection is pulled from its beginning.
+            c = Cursor { since: std::mem::take(&mut c.since), archived: std::mem::take(&mut c.archived), kinds: selection, ..Default::default() };
+        }
         let n = self.kinds.len();
-        let limit = limit.clamp(1, 100);
-        if c.step >= 2 * n {
+        let limit = limit.clamp(1, 100).min(self.window);
+        if c.step >= n + self.archives.len() {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
         }
         let mut changes = vec![];
         if c.step < n {
             let k = self.kinds[c.step];
             let since = c.since.get(k.object).copied().unwrap_or(0);
+            let (filters, sort) = match &c.bucket {
+                Some(b) => (
+                    json!([{ "propertyName": k.modified, "operator": "EQ", "value": b.at.to_string() }, { "propertyName": "hs_object_id", "operator": "GT", "value": b.last }]),
+                    "hs_object_id",
+                ),
+                None => (json!([{ "propertyName": k.modified, "operator": "GTE", "value": since.to_string() }]), k.modified),
+            };
             let mut body = json!({
-                "filterGroups": [{ "filters": [{ "propertyName": k.modified, "operator": "GTE", "value": since.to_string() }] }],
-                "sorts": [{ "propertyName": k.modified, "direction": "ASCENDING" }],
+                "filterGroups": [{ "filters": filters }],
+                "sorts": [{ "propertyName": sort, "direction": "ASCENDING" }],
                 "properties": k.properties,
                 "limit": limit,
             });
@@ -239,6 +300,7 @@ impl ContextProvider for HubSpot {
             let (v, _) = self.api.post(&format!("/crm/v3/objects/{}/search", k.plural), body).await?;
             let results = v["results"].as_array().cloned().unwrap_or_default();
             let owners = if k.object == "ticket" { self.ticket_contacts(&results.iter().filter_map(|o| id_of(o, "id")).collect::<Vec<_>>()).await? } else { BTreeMap::new() };
+            let mut last_id = None;
             for o in &results {
                 let Some(id) = id_of(o, "id") else { continue };
                 if let Some(t) = time(o, "updatedAt") {
@@ -247,17 +309,45 @@ impl ContextProvider for HubSpot {
                 if let Some(item) = item_of(k.object, o, owners.get(&id).cloned()) {
                     changes.push(Change::Upsert(item));
                 }
+                last_id = Some(id);
             }
-            match id_of(&v["paging"]["next"], "after") {
-                // Near the search window's end: the same query again from the newest change seen.
-                Some(a) if a.parse::<usize>().is_ok_and(|a| a + limit > SEARCH_WINDOW) && c.seen > since => {
+            let next = id_of(&v["paging"]["next"], "after");
+            // Near the search window's end the query cannot be paged further.
+            let window_ends = next.as_deref().is_some_and(|a| a.parse::<usize>().is_ok_and(|a| a + limit > self.window));
+            match (next, c.bucket.take()) {
+                // Within a set of one timestamp: the same query again, after the last id seen.
+                (Some(_), Some(b)) if window_ends => {
+                    c.bucket = Some(Bucket { last: last_id.unwrap_or(b.last), ..b });
+                    c.after = None;
+                }
+                // The same query again from the newest change seen.
+                (Some(_), None) if window_ends && c.seen > since => {
                     c.since.insert(k.object.into(), c.seen);
                     c.after = None;
                 }
-                Some(a) => c.after = Some(a),
-                None => {
+                // Everything in the window was changed at `since`: starting again from the
+                // newest change seen would return the same window for ever, and paging on is
+                // refused by the API. The objects of that one timestamp are read by id.
+                (Some(_), None) if window_ends => {
+                    c.bucket = Some(Bucket { at: since, last: "0".into() });
+                    c.after = None;
+                }
+                (Some(a), bucket) => {
+                    c.bucket = bucket;
+                    c.after = Some(a);
+                }
+                // The set is through: the query by time goes on after its timestamp.
+                (None, Some(b)) => {
+                    c.since.insert(k.object.into(), b.at + 1);
+                    c.seen = c.seen.max(b.at);
+                    c.after = None;
+                }
+                (None, None) => {
                     if c.seen > 0 {
-                        c.since.insert(k.object.into(), c.seen.max(since) + 1);
+                        // Not right after the newest change seen: the index may still be
+                        // missing an older one (see SEARCH_LAG_MS). Never back before this
+                        // query's own start, which is already behind everything it was owed.
+                        c.since.insert(k.object.into(), since.max(c.seen + 1 - SEARCH_LAG_MS));
                     }
                     c.after = None;
                     c.seen = 0;
@@ -267,7 +357,7 @@ impl ContextProvider for HubSpot {
             return Ok(Page { changes, next_cursor: write_cursor(&c), done: false });
         }
         // The recycle bin of one object type.
-        let k = self.kinds[c.step - n];
+        let k = self.archives[c.step - n];
         let from = c.archived.get(k.object).copied().unwrap_or(0);
         let after = c.after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
         let (v, _) = self.api.get(&format!("/crm/v3/objects/{}?archived=true&limit={limit}{after}", k.plural)).await?;
@@ -291,7 +381,7 @@ impl ContextProvider for HubSpot {
                 c.after = None;
                 c.seen = 0;
                 c.step += 1;
-                if c.step == 2 * n {
+                if c.step == n + self.archives.len() {
                     c.step = 0;
                     done = true;
                 }
@@ -334,5 +424,18 @@ mod tests {
         let api = Api::bearer(std::sync::Arc::new(crate::testing::NoNetwork), DEFAULT_BASE_URL, &Secret::new("x"));
         assert!(HubSpot::new(api.clone(), &["deal".into()]).is_err());
         assert_eq!(HubSpot::new(api, &["contact".into()]).unwrap().descriptor().objects.len(), 1);
+    }
+
+    #[test]
+    fn tickets_alone_keep_the_contact_they_live_with() {
+        let api = Api::bearer(std::sync::Arc::new(crate::testing::NoNetwork), DEFAULT_BASE_URL, &Secret::new("x"));
+        let names = |objects: &[&str]| -> Vec<&'static str> {
+            let objects: Vec<String> = objects.iter().map(|o| o.to_string()).collect();
+            HubSpot::new(api.clone(), &objects).unwrap().descriptor().objects.iter().map(|o| o.name).collect()
+        };
+        assert_eq!(names(&["ticket"]), ["contact", "ticket"]);
+        assert_eq!(names(&["company", "ticket"]), ["contact", "company", "ticket"]);
+        assert_eq!(names(&["company"]), ["company"]);
+        assert_eq!(names(&[]), ["contact", "company", "ticket"]);
     }
 }

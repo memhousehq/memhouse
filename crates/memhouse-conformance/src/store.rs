@@ -854,7 +854,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "providers_and_the_external_id_map",
-        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved by the holder of the lease only, the external-id map is upserted by its key and read by object, by page and by status, and removing a provider removes its map",
+        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved by the holder of the lease only, a change of its configuration or of `enabled` leaves the state, the schedule and the lease as stored, the external-id map is upserted by its key and read by object, by page and by status, a map write under a lease is refused once that lease is no longer held or the provider is gone, and removing a provider removes its map",
         async {
             use memhouse_core::intake::AuditEntry;
             use memhouse_core::provider::*;
@@ -914,6 +914,38 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && anew.is_some_and(|a| a > spent)
                 && store.provider_progress(t, "kit-crm", &late_state, None, spent, true, 300).await.is_err()
                 && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.lease_until == anew && m.state.cursor == p.state.cursor);
+            // An administrator's change while the lease is held, made from a copy of the row
+            // read before the sync wrote: only the configuration and the principal are taken
+            // from it. The cursor, the schedule, the lease and `enabled` stay as stored.
+            let before = store.provider_get(t, "kit-crm").await?;
+            let stale = ProviderRecord {
+                config: ProviderConfig { interval_secs: Some(60), ..p.config.clone() },
+                principal_id: "agent:provider-kit-crm-2".into(),
+                enabled: false,
+                state: SyncState { cursor: Some("{\"step\":\"stale\"}".into()), status: "never".into(), ..Default::default() },
+                next_due_at: None,
+                lease_until: None,
+                ..p.clone()
+            };
+            let configured = store.provider_configure(&stale, &audit("provider.add")).await?;
+            let untouched = |m: &ProviderRecord| before.as_ref().is_some_and(|b| m.state == b.state && m.lease_until == b.lease_until && m.lease_until == anew && m.next_due_at == b.next_due_at);
+            let off = store.provider_set_enabled(t, "kit-crm", false, now, &audit("provider.disable")).await?;
+            let not_due = store.provider_claim_due(now + chrono::Duration::days(1), 300).await?.is_none();
+            let on = store.provider_set_enabled(t, "kit-crm", true, now, &audit("provider.enable")).await?;
+            let admin = configured.config.interval_secs == Some(60)
+                && configured.principal_id == "agent:provider-kit-crm-2"
+                && configured.enabled
+                && untouched(&configured)
+                && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m == configured)
+                && off.as_ref().is_some_and(|m| !m.enabled && untouched(m) && m.config == configured.config)
+                && not_due
+                && on.as_ref().is_some_and(|m| m.enabled && untouched(m))
+                && store.provider_set_enabled(t, "kit-no-such", true, now, &audit("provider.enable")).await?.is_none()
+                && store.provider_get(t, "kit-no-such").await?.is_none()
+                && store.audit_find(t, "provider.disable", "provider", "kit-crm").await?;
+            // The lease still works for its holder after those changes.
+            let admin = admin && store.provider_progress(t, "kit-crm", &p.state, Some(later), anew.unwrap_or(spent), false, 300).await.is_ok_and(|l| l.is_some());
+            let current = store.provider_get(t, "kit-crm").await?.and_then(|m| m.lease_until).unwrap_or(spent);
             // The map.
             let row = |object: &str, id: &str, facet: &str, status: ExternalStatus| ExternalId {
                 tenant: tenant.clone(),
@@ -963,13 +995,32 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && live == ["10", "9"]
                 && live_after == ["9"]
                 && store.external_ids_page("kit-someone-else", "kit-crm", None, 10).await?.is_empty();
+            // A sync's map write: taken from the holder of the lease, refused from a worker
+            // whose lease is spent (the row keeps what the holder wrote) and for rows of
+            // another provider than the one whose lease is presented.
+            let mut by_holder = rows[2].clone();
+            by_holder.content_hash = Some("cd".repeat(32));
+            store.external_ids_put_leased(std::slice::from_ref(&by_holder), current).await?;
+            let mut by_late = rows[2].clone();
+            by_late.content_hash = Some("ef".repeat(32));
+            let late_map = store.external_ids_put_leased(std::slice::from_ref(&by_late), spent).await;
+            let mut foreign = rows[2].clone();
+            foreign.provider = "kit-other".into();
+            let mixed = store.external_ids_put_leased(&[by_late.clone(), foreign], current).await;
+            let fenced_map = late_map.is_err()
+                && mixed.is_err()
+                && store.external_ids_put_leased(&[], spent).await.is_ok()
+                && store.external_ids_of(t, "kit-crm", "contact", "9").await?.first().is_some_and(|e| e.content_hash == by_holder.content_hash)
+                && store.external_ids_page(t, "kit-other", None, 10).await?.is_empty();
             let removed = store.provider_delete(t, "kit-crm", &audit("provider.remove")).await?
                 && !store.provider_delete(t, "kit-crm", &audit("provider.remove")).await?
                 && store.provider_get(t, "kit-crm").await?.is_none()
                 && store.external_ids_page(t, "kit-crm", None, 10).await?.is_empty();
-            Ok(unless(roundtrip && leased && progressed && mapped && removed, || {
+            // A sync that outlives its provider leaves no row behind.
+            let removed = removed && store.external_ids_put_leased(std::slice::from_ref(&by_holder), current).await.is_err() && store.external_ids_page(t, "kit-crm", None, 10).await?.is_empty();
+            Ok(unless(roundtrip && leased && progressed && admin && mapped && fenced_map && removed, || {
                 format!(
-                    "row read back with its audit event: {roundtrip}; leased to one claimant: {leased} (claimed {:?}, again {:?}, by hand {by_hand:?}); state saved, a late writer refused and the lease released: {progressed}; map: {mapped} (all {:?}, first {:?}, rest {:?}, live {live:?} then {live_after:?}, counts {counts:?}); removed with its map: {removed}",
+                    "row read back with its audit event: {roundtrip}; leased to one claimant: {leased} (claimed {:?}, again {:?}, by hand {by_hand:?}); state saved, a late writer refused and the lease released: {progressed}; a change of the configuration or of enabled leaves state, schedule and lease: {admin}; a map write under a lease that is not held is refused: {fenced_map}; map: {mapped} (all {:?}, first {:?}, rest {:?}, live {live:?} then {live_after:?}, counts {counts:?}); removed with its map: {removed}",
                     claimed.map(|c| c.name),
                     again.map(|c| c.name),
                     keys(&all),
