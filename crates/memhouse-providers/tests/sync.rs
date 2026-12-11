@@ -35,6 +35,7 @@ async fn world(tweak: impl FnOnce(&mut Config)) -> World {
     let mut cfg = Config::default();
     cfg.memory.tenant = T.into();
     cfg.enrich.enabled = false;
+    cfg.providers.reconcile_interval_secs = 0;
     tweak(&mut cfg);
     let engine = Engine::new(store, embedder, None, cfg);
     let account = MockAccount::start(TOKEN).await;
@@ -354,6 +355,41 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
     let erased = w.sync("zendesk").await;
     assert_eq!(erased.state.last.erased, 1);
     assert!(w.records(&subject).await.is_empty());
+}
+
+#[tokio::test]
+async fn shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_erases_nothing() {
+    let w = world(|_| {}).await;
+    w.add("shopify").await;
+    let ids: Vec<String> = (0..10)
+        .map(|i| {
+            w.account
+                .create("customer", json!({ "first_name": format!("C{i}"), "last_name": "Roe", "state": "enabled", "orders_count": i, "total_spent": "10.00", "currency": "EUR" }))
+        })
+        .collect();
+    let first = w.sync("shopify").await;
+    assert_eq!((first.state.status.as_str(), first.state.last.created), ("ok", 30), "{:?}", first.state.error);
+
+    // An order is placed: the fact about the customer's orders is superseded.
+    w.account.update("customer", &ids[0], json!({ "orders_count": 7 }));
+    assert_eq!(w.sync("shopify").await.state.last.superseded, 1);
+
+    // One customer is deleted in the shop: the comparison of ids finds it.
+    w.account.delete("customer", &ids[1]);
+    let one = w.sync("shopify").await;
+    assert_eq!((one.state.status.as_str(), one.state.last.erased), ("ok", 1), "{:?}", one.state);
+    assert!(w.records(&format!("shopify:customer:{}", ids[1])).await.is_empty());
+
+    // The shop's listing comes back cut short: 6 of 9 customers would be erased. Refused.
+    w.account.cap_listing(Some(3));
+    let blocked = w.sync("shopify").await;
+    assert_eq!((blocked.state.status.as_str(), blocked.state.last.erased), ("blocked", 0));
+    assert!(blocked.state.error.as_deref().is_some_and(|e| e.contains("6 of 9") && e.contains("--allow-deletions")), "{:?}", blocked.state.error);
+    assert_eq!(w.committed(&format!("shopify:customer:{}", ids[9])).await.len(), 3);
+    assert!(w.engine.store.audit_log(T, 500).await.unwrap().iter().any(|e| e.action == "provider.reconcile_refused"));
+    // Said to be real by the operator: carried out.
+    let allowed = w.syncer.sync(None, "shopify", RunOptions { allow_mass_delete: true, ..RunOptions::of(&w.engine.cfg.providers) }).await.unwrap();
+    assert_eq!((allowed.state.status.as_str(), allowed.state.last.erased), ("ok", 6));
 }
 
 #[tokio::test]

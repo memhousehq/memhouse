@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mock accounts for provider tests and the provider conformance kit:
-//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk and
-//! Salesforce APIs do, for the calls the providers make, over an in-memory account a test
+//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk, Salesforce
+//! and Shopify APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
 //! credential exists: the token is whatever the test made up.
 //!
@@ -47,6 +47,8 @@ struct State {
     throttle: (usize, u64),
     fail: usize,
     requests: usize,
+    /// Shopify's id listing returns only this many customers (an incomplete answer).
+    listing_cap: Option<usize>,
 }
 
 impl State {
@@ -128,16 +130,16 @@ fn id_value(id: &str) -> Value {
 }
 
 impl MockAccount {
-    /// Start an account that accepts `token` (as a bearer token, or as the password of HTTP
-    /// Basic with any user).
+    /// Start an account that accepts `token` (as a bearer token, as the password of HTTP
+    /// Basic with any user, or as `X-Shopify-Access-Token`).
     pub async fn start(token: &str) -> MockAccount {
         let state = Arc::new(Mutex::new(State { token: token.to_string(), clock: 1_790_812_800_000, next_id: 1000, ..Default::default() }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
         let url = format!("http://{}", listener.local_addr().expect("the bound address"));
-        let st = state.clone();
+        let (st, base) = (state.clone(), url.clone());
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
-            let st = st.clone();
-            async move { serve(&st, method, uri, headers, body) }
+            let (st, base) = (st.clone(), base.clone());
+            async move { serve(&st, &base, method, uri, headers, body) }
         });
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -215,9 +217,14 @@ impl MockAccount {
     pub fn requests(&self) -> usize {
         self.lock().requests
     }
+
+    /// Make the listing of existing ids incomplete: only the first `n` are returned.
+    pub fn cap_listing(&self, n: Option<usize>) {
+        self.lock().listing_cap = n;
+    }
 }
 
-fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let mut s = state.lock().expect("the mock account's state");
     s.requests += 1;
     if s.fail > 0 {
@@ -237,9 +244,11 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
         let expect_suffix = format!(":{}", s.token);
         decode_base64(b).is_some_and(|d| d.ends_with(&expect_suffix))
     });
-    if authorization != format!("Bearer {}", s.token) && !basic_ok {
+    let ok = authorization == format!("Bearer {}", s.token) || basic_ok || header("x-shopify-access-token") == s.token;
+    if !ok {
         // What a careless API does: it repeats what it was sent. A provider's error must not.
-        return answer(401, json!({ "error": format!("invalid credentials: {authorization}") }));
+        let presented = if authorization.is_empty() { header("x-shopify-access-token") } else { authorization };
+        return answer(401, json!({ "error": format!("invalid credentials: {presented}") }));
     }
     let path = uri.path().to_string();
     let q = query(&uri);
@@ -363,6 +372,43 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
                 })
                 .collect();
             answer(200, json!({ "totalSize": records.len(), "done": true, "records": records }))
+        }
+        // ---- Shopify REST Admin ----
+        ("GET", ["admin", "api", version, "customers.json"]) => {
+            if let Some(since_id) = q.get("since_id").and_then(|v| v.parse::<u64>().ok()) {
+                let mut ids: Vec<u64> = s.objects.iter().filter(|((o, _), obj)| o == "customer" && obj.deleted.is_none()).filter_map(|((_, id), _)| id.parse().ok()).collect();
+                ids.sort_unstable();
+                if let Some(cap) = s.listing_cap {
+                    ids.truncate(cap);
+                }
+                let page: Vec<Value> = ids.into_iter().filter(|id| *id > since_id).take(limit("limit", 50)).map(|id| json!({ "id": id })).collect();
+                return answer(200, json!({ "customers": page }));
+            }
+            // `page_info` is "<offset>:<changed since>" of the listing it continues.
+            let (offset, since) = match q.get("page_info").and_then(|p| p.split_once(':')) {
+                Some((o, t)) => (o.parse::<usize>().unwrap_or(0), t.parse::<i64>().unwrap_or(0)),
+                None => (0, q.get("updated_at_min").and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp_millis()).unwrap_or(0)),
+            };
+            let limit = limit("limit", 50);
+            let all: Vec<_> = s.sorted("customer").into_iter().filter(|(_, o)| o.deleted.is_none() && o.updated >= since).collect();
+            let customers: Vec<Value> = all
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(id, o)| {
+                    let mut v = Value::Object(o.props.clone());
+                    v["id"] = id_value(id);
+                    v["created_at"] = json!(iso(o.created).replace('Z', "+00:00"));
+                    v["updated_at"] = json!(iso(o.updated).replace('Z', "+00:00"));
+                    v
+                })
+                .collect();
+            let mut r = answer(200, json!({ "customers": customers }));
+            if offset + limit < all.len() {
+                let link = format!("<{base}/admin/api/{version}/customers.json?limit={limit}&page_info={}:{since}>; rel=\"next\"", offset + limit);
+                r.headers_mut().insert("link", link.parse().expect("a link header"));
+            }
+            r
         }
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }

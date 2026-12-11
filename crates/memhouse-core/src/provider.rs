@@ -235,7 +235,7 @@ pub struct ProviderRecord {
     pub tenant: String,
     /// Unique within the tenant.
     pub name: String,
-    /// `hubspot`, `zendesk`, `salesforce`, or another registered kind.
+    /// `hubspot`, `zendesk`, `salesforce`, `shopify`, or another registered kind.
     pub kind: String,
     /// The principal its writes are made as.
     pub principal_id: String,

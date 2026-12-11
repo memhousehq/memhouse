@@ -36,6 +36,8 @@ use uuid::Uuid;
 
 /// How long a sync holds its provider; renewed with every page.
 pub const LEASE_SECS: u64 = 300;
+/// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
+const SNAPSHOT_PAGES: usize = 20_000;
 
 /// Reads an environment variable; tests give a map instead of changing the process's own.
 pub type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -67,11 +69,15 @@ pub struct RunOptions {
     /// Start again from the beginning. The id map is kept, so nothing is written twice and
     /// nothing deleted comes back.
     pub full: bool,
+    /// Let a comparison of ids delete more than `[providers] max_delete_fraction`.
+    pub allow_mass_delete: bool,
+    /// Compare ids now, whatever `[providers] reconcile_interval_secs` says.
+    pub reconcile: bool,
 }
 
 impl RunOptions {
     pub fn of(cfg: &memhouse_core::config::ProvidersConfig) -> RunOptions {
-        RunOptions { max_pages: cfg.max_pages_per_run, page_size: cfg.page_size, full: false }
+        RunOptions { max_pages: cfg.max_pages_per_run, page_size: cfg.page_size, full: false, allow_mass_delete: false, reconcile: false }
     }
 }
 
@@ -364,10 +370,33 @@ impl Syncer {
                 break;
             }
         }
+        let mut blocked = None;
+        if failure.is_none() && done && rec.config.propagate_deletions {
+            let due = opts.reconcile
+                || self.engine.cfg.providers.reconcile_interval_secs == 0
+                || rec.state.reconciled_at.is_none_or(|t| (started - t).num_seconds() >= self.engine.cfg.providers.reconcile_interval_secs as i64);
+            let compared: Vec<&ObjectType> = d.objects.iter().filter(|o| o.deletions == Deletions::Snapshot).collect();
+            if due && !compared.is_empty() {
+                for o in compared {
+                    match self.reconcile(&mut run, provider, o, opts.allow_mass_delete).await {
+                        Ok(None) => {}
+                        Ok(Some(why)) => blocked = Some(why),
+                        Err(e) => {
+                            failure = Some(("error", format!("comparing the ids of {}: {e:#}", o.name), None));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() && blocked.is_none() {
+                    rec.state.reconciled_at = Some(started);
+                }
+            }
+        }
         let counts = run.counts;
-        match failure {
-            Some((status, why, retry)) => self.finish(rec, status, Some(why), retry, counts).await,
-            None => self.finish(rec, if done { "ok" } else { "partial" }, None, None, counts).await,
+        match (failure, blocked) {
+            (Some((status, why, retry)), _) => self.finish(rec, status, Some(why), retry, counts).await,
+            (None, Some(why)) => self.finish(rec, "blocked", Some(why), None, counts).await,
+            (None, None) => self.finish(rec, if done { "ok" } else { "partial" }, None, None, counts).await,
         }
     }
 
@@ -399,7 +428,7 @@ impl Syncer {
             // More pages are waiting: go on at once, other providers first.
             "partial" => 1,
             // A wrong credential or a disabled principal does not get better by itself.
-            "unauthorized" | "disabled" => cfg.max_backoff_secs.max(interval),
+            "unauthorized" | "disabled" | "blocked" => cfg.max_backoff_secs.max(interval),
             _ => {
                 let backoff = (interval / 4).max(10).saturating_mul(1u64 << st.failures.saturating_sub(1).min(16));
                 retry_after.unwrap_or(0).max(backoff).min(cfg.max_backoff_secs.max(10))
@@ -733,6 +762,54 @@ impl Syncer {
         out.push(Self::row(run, o, "", &subject, (None, None, status), None));
         self.engine.store.external_ids_put(&out).await?;
         Ok(())
+    }
+
+    /// Deletions the API does not report: every mapped object whose id is no longer listed
+    /// outside is deleted. `Some(reason)` when the comparison was refused because it would
+    /// delete too large a share (an incomplete listing must not erase an account).
+    async fn reconcile(&self, run: &mut Run<'_>, provider: &dyn ContextProvider, o: &ObjectType, allow_mass_delete: bool) -> anyhow::Result<Option<String>> {
+        let mut outside: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut complete = false;
+        for _ in 0..SNAPSHOT_PAGES {
+            let page = provider.snapshot(o.name, cursor.as_deref()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            outside.extend(page.ids);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => {
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        anyhow::ensure!(complete, "the listing did not end within {SNAPSHOT_PAGES} pages; nothing was deleted");
+        let (tenant, name) = (run.rec.tenant.clone(), run.rec.name.clone());
+        let mut mapped: Vec<String> = vec![];
+        loop {
+            let page = self.engine.store.external_objects(&tenant, &name, o.name, mapped.last().map(String::as_str), 1000).await?;
+            if page.is_empty() {
+                break;
+            }
+            mapped.extend(page);
+        }
+        let missing: Vec<&String> = mapped.iter().filter(|id| !outside.contains(*id)).collect();
+        let allowed = ((mapped.len() as f32 * self.engine.cfg.providers.max_delete_fraction).ceil() as usize).max(1);
+        if missing.len() > allowed && !allow_mass_delete {
+            let why = format!(
+                "{} of {} mapped {} objects are no longer listed by the outside system, more than the {} that [providers] max_delete_fraction allows in one comparison: nothing was deleted. If the deletions are real, run `memhouse provider sync {name} --allow-deletions`",
+                missing.len(),
+                mapped.len(),
+                o.name,
+                allowed
+            );
+            let detail = json!({ "provider": name, "object": o.name, "missing": missing.len(), "mapped": mapped.len(), "allowed": allowed });
+            self.engine.store.audit(&run.rec.principal_id, "provider.reconcile_refused", &tenant, None, None, detail).await?;
+            return Ok(Some(why));
+        }
+        for id in missing {
+            self.delete(run, &ObjectRef::new(o.name, id.clone())).await?;
+        }
+        Ok(None)
     }
 }
 
