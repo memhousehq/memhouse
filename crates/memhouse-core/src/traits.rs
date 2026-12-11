@@ -768,22 +768,29 @@ pub trait Store: Send + Sync {
     async fn provider_claim_due(&self, _now: chrono::DateTime<chrono::Utc>, _lease_secs: u64) -> anyhow::Result<Option<crate::provider::ProviderRecord>> {
         Ok(None)
     }
-    /// Lease one provider by name for a sync started by hand. False while another sync of it
-    /// holds the lease.
-    async fn provider_lease(&self, _tenant: &str, _name: &str, _now: chrono::DateTime<chrono::Utc>, _lease_secs: u64) -> anyhow::Result<bool> {
-        Ok(false)
+    /// Lease one provider by name for a sync started by hand: the lease taken (its
+    /// `lease_until`), or `None` while another sync of it holds one.
+    async fn provider_lease(&self, _tenant: &str, _name: &str, _now: chrono::DateTime<chrono::Utc>, _lease_secs: u64) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
     }
-    /// Write a provider's state (cursor, status, counters) and when it is due next. With
-    /// `release` the lease ends; without, it is extended by `lease_secs` from now.
+    /// Write a provider's state (cursor, status, counters) and when it is due next, as the
+    /// holder of the lease `held` (the `lease_until` that the claim, the lease or the last
+    /// call of this returned). With `release` the lease ends and `None` is returned; without,
+    /// it is extended by `lease_secs` from now and the new `lease_until` is returned.
+    ///
+    /// A caller whose lease ran out and was taken by another sync is refused with a conflict
+    /// and writes nothing: a late worker must not move the new holder's cursor or end its lease.
+    #[allow(clippy::too_many_arguments)]
     async fn provider_progress(
         &self,
         _tenant: &str,
         _name: &str,
         _state: &crate::provider::SyncState,
         _next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        _held: chrono::DateTime<chrono::Utc>,
         _release: bool,
         _lease_secs: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
         anyhow::bail!("this store keeps no context providers")
     }
     /// Insert or replace rows of the external-id map, by (tenant, provider, object,

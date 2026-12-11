@@ -143,37 +143,49 @@ impl PgStore {
         row.as_ref().map(provider_of).transpose()
     }
 
-    pub(crate) async fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<bool> {
-        let n = sqlx::query("UPDATE mh_provider SET lease_until = $3 + make_interval(secs => $4) WHERE tenant = $1 AND name = $2 AND (lease_until IS NULL OR lease_until < $3)")
-            .bind(tenant)
-            .bind(name)
-            .bind(now)
-            .bind(lease_secs as f64)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
-        Ok(n > 0)
+    pub(crate) async fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<Option<DateTime<Utc>>> {
+        // The lease as stored: the holder presents this value again with its progress.
+        let row = sqlx::query(
+            "UPDATE mh_provider SET lease_until = $3 + make_interval(secs => $4) WHERE tenant = $1 AND name = $2 AND (lease_until IS NULL OR lease_until < $3) RETURNING lease_until",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(now)
+        .bind(lease_secs as f64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.try_get("lease_until")).transpose()?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn provider_state(
         &self,
         tenant: &str,
         name: &str,
         state: &SyncState,
         next_due_at: Option<DateTime<Utc>>,
+        held: DateTime<Utc>,
         release: bool,
         lease_secs: u64,
-    ) -> anyhow::Result<()> {
-        let lease = (!release).then(|| Utc::now() + chrono::Duration::seconds(lease_secs as i64));
-        sqlx::query("UPDATE mh_provider SET state = $3, next_due_at = $4, lease_until = $5, updated_at = now() WHERE tenant = $1 AND name = $2")
-            .bind(tenant)
-            .bind(name)
-            .bind(serde_json::to_value(state)?)
-            .bind(next_due_at)
-            .bind(lease)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    ) -> anyhow::Result<Option<DateTime<Utc>>> {
+        // Never the value held: a renewal within the same microsecond still changes the lease.
+        let lease = (!release).then(|| (Utc::now() + chrono::Duration::seconds(lease_secs as i64)).max(held + chrono::Duration::microseconds(1)));
+        // Only the holder writes: the row must still carry the lease the caller was given.
+        let row = sqlx::query(
+            "UPDATE mh_provider SET state = $3, next_due_at = $4, lease_until = $5, updated_at = now() WHERE tenant = $1 AND name = $2 AND lease_until = $6 RETURNING lease_until",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(serde_json::to_value(state)?)
+        .bind(next_due_at)
+        .bind(lease)
+        .bind(held)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Err(memhouse_core::error::conflict(format!("the lease on provider {name} is no longer held: nothing was written")));
+        };
+        Ok(row.try_get("lease_until")?)
     }
 
     pub(crate) async fn external_save(&self, items: &[ExternalId]) -> anyhow::Result<()> {

@@ -854,7 +854,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "providers_and_the_external_id_map",
-        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved, the external-id map is upserted by its key and read by object, by page and by status, and removing a provider removes its map",
+        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved by the holder of the lease only, the external-id map is upserted by its key and read by object, by page and by status, and removing a provider removes its map",
         async {
             use memhouse_core::intake::AuditEntry;
             use memhouse_core::provider::*;
@@ -884,18 +884,29 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let claimed = store.provider_claim_due(now, 300).await?;
             let again = store.provider_claim_due(now, 300).await?;
             let by_hand = store.provider_lease(t, "kit-crm", now, 300).await?;
-            let leased = claimed.as_ref().is_some_and(|c| c.name == "kit-crm" && c.lease_until.is_some()) && again.is_none() && !by_hand;
+            let held = claimed.as_ref().and_then(|c| c.lease_until);
+            let leased = claimed.as_ref().is_some_and(|c| c.name == "kit-crm") && held.is_some() && again.is_none() && by_hand.is_none();
+            let held = held.unwrap_or(now);
             // Progress keeps the lease; the end of a run releases it and sets the next time.
             p.state = SyncState { cursor: Some("{\"step\":1}".into()), status: "ok".into(), last: SyncCounts { pulled: 3, created: 3, ..Default::default() }, ..Default::default() };
-            store.provider_progress(t, "kit-crm", &p.state, p.next_due_at, false, 300).await?;
+            let renewed = store.provider_progress(t, "kit-crm", &p.state, p.next_due_at, held, false, 300).await?;
             let mid = store.provider_get(t, "kit-crm").await?;
+            // The lease given at the claim is spent once it is renewed: whoever still presents
+            // it is a late worker, and writes nothing.
+            let late_state = SyncState { cursor: Some("{\"step\":\"late\"}".into()), ..p.state.clone() };
+            let late = store.provider_progress(t, "kit-crm", &late_state, None, held, true, 300).await;
+            let fenced = late.is_err()
+                && renewed.is_some_and(|r| r != held)
+                && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.lease_until == renewed && m.state.cursor == p.state.cursor && m.next_due_at == mid.as_ref().and_then(|m| m.next_due_at));
             let later = now + chrono::Duration::seconds(900);
-            store.provider_progress(t, "kit-crm", &p.state, Some(later), true, 300).await?;
+            let released = store.provider_progress(t, "kit-crm", &p.state, Some(later), renewed.unwrap_or(held), true, 300).await?;
             let done = store.provider_get(t, "kit-crm").await?;
-            let progressed = mid.as_ref().is_some_and(|m| m.lease_until.is_some() && m.state.cursor == p.state.cursor)
+            let progressed = mid.as_ref().is_some_and(|m| m.lease_until.is_some() && m.lease_until == renewed && m.state.cursor == p.state.cursor)
+                && fenced
+                && released.is_none()
                 && done.as_ref().is_some_and(|d| d.lease_until.is_none() && d.state.last.created == 3 && d.next_due_at.is_some_and(|n| (n - later).num_milliseconds().abs() < 5))
                 && store.provider_claim_due(now, 300).await?.is_none()
-                && store.provider_lease(t, "kit-crm", now, 1).await?;
+                && store.provider_lease(t, "kit-crm", now, 1).await?.is_some();
             // The map.
             let row = |object: &str, id: &str, facet: &str, status: ExternalStatus| ExternalId {
                 tenant: tenant.clone(),
@@ -951,7 +962,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.external_ids_page(t, "kit-crm", None, 10).await?.is_empty();
             Ok(unless(roundtrip && leased && progressed && mapped && removed, || {
                 format!(
-                    "row read back with its audit event: {roundtrip}; leased to one claimant: {leased} (claimed {:?}, again {:?}, by hand {by_hand}); state saved and lease released: {progressed}; map: {mapped} (all {:?}, first {:?}, rest {:?}, live {live:?} then {live_after:?}, counts {counts:?}); removed with its map: {removed}",
+                    "row read back with its audit event: {roundtrip}; leased to one claimant: {leased} (claimed {:?}, again {:?}, by hand {by_hand:?}); state saved, a late writer refused and the lease released: {progressed}; map: {mapped} (all {:?}, first {:?}, rest {:?}, live {live:?} then {live_after:?}, counts {counts:?}); removed with its map: {removed}",
                     claimed.map(|c| c.name),
                     again.map(|c| c.name),
                     keys(&all),
