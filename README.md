@@ -268,6 +268,7 @@ memhouse down                    # stop the container; data stays in the Docker 
 | `memhouse-core` | Engine: types, config, write gate, ranking, templates, adapter traits |
 | `memhouse-store-postgres` | Postgres adapter: schema, single-statement hybrid recall, audit chain, deletion ledger |
 | `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat client for the benchmark |
+| `memhouse-providers` | Context providers: the sync engine and a connector for HubSpot |
 | `memhouse-server` | REST API, MCP (stdio + HTTP), the [admin console](docs/console.md) |
 | `memhouse-bench` | Datasets, runner, metrics, governance suite, reports |
 | `memhouse-cli` | The `memhouse` binary |

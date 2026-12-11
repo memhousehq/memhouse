@@ -235,7 +235,7 @@ pub struct ProviderRecord {
     pub tenant: String,
     /// Unique within the tenant.
     pub name: String,
-    /// The kind of connector, as its implementation names it.
+    /// `hubspot`, or another registered kind.
     pub kind: String,
     /// The principal its writes are made as.
     pub principal_id: String,

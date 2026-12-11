@@ -39,6 +39,8 @@ flowchart BT
     server --> lite
     kit[memhouse-conformance<br/>adapter kits · profile suite]
     kit --> core
+    prov[memhouse-providers<br/>sync engine · HubSpot · mock accounts]
+    prov --> core
     bench --> kit
     pg --> core
     models --> core
@@ -290,6 +292,19 @@ check that applies to it must pass (a check of something only another store has 
 reported not applicable). The [store conformance kit](conformance.md) covers the obligations up
 to G21; those of Governance II above are checked by the suite's `legal_hold`, `source_purge`,
 `deletion_certificate`, `retention_scopes`, `retention_resume` and `restore_replay`.
+
+### Add a context provider
+
+A connector to an outside system implements `ContextProvider`
+([`core/src/provider.rs`](../crates/memhouse-core/src/provider.rs)): `descriptor`, `pull(cursor,
+limit)` and, when the system does not report deletions, `snapshot`. It only reads; the sync
+engine in [`memhouse-providers`](../crates/memhouse-providers/src/sync.rs) writes what it
+returns through `Caller` as the provider's principal, so a new provider adds no write path
+and needs no governance check of its own. Put it in `memhouse-providers`, reach the network
+only through `http::Api` (the `HttpClient` seam), register the kind in `build` and
+`descriptor`, add its API's routes to `testing::MockAccount`, and run the
+[provider kit](conformance.md#the-provider-kit) on it in `tests/kit.rs`. No test may call a
+real service.
 
 ### Add an embedding or rerank provider
 

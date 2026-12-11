@@ -25,6 +25,7 @@ what the adapter did.
 | Embedder | `memhouse_core::Embedder` | `run_embedder_kit(&embedder)` | vectors of the declared size, finite and not zero; one per text, in order; the same text gives the same vector, alone or in a batch; a paraphrase is closer than an unrelated text; a question is closer to the passage that answers it; no text gives no vectors |
 | Reranker | `memhouse_core::Reranker` | `run_reranker_kit(&reranker)` | one finite score per document, following the documents' order; the document that answers the query scores highest; the same input gives the same scores; no documents give no scores |
 | Chat model | `memhouse_core::ChatModel` | `run_chat_kit(&model)` | a stable id; an answer to a plain instruction, in the JSON format asked for; consistent usage (a cost is never negative) |
+| Context provider | `memhouse_core::provider::ContextProvider` | `run_provider_kit(&fixture)` | see [the provider kit](#the-provider-kit): pulls in pages, replays, changes and deletions after a cursor, rate limits and server errors as the errors a sync acts on, and a credential that is never shown |
 | Authorizer | `memhouse_core::access::Authorizer` | `run_authorizer_kit(&authorizer)` | fail closed: a request with no operation, a credential with no permission, another tenant, a subject outside the principal's, and a write with a denied label are all refused; a read-only credential cannot write; a decision always runs in the principal's own tenant; denied labels reach the decision; a request cannot widen the caller's scope; the same request gets the same decision; a denial says why |
 
 ```rust
@@ -176,6 +177,53 @@ needs the SDK built (`pnpm install && pnpm build` in `sdk/typescript`, which the
 The adapter drivers are started with `uv run --project sdk/python --extra openai-agents --extra
 langgraph --locked`, in an environment of their own (`target/sdk-adapters-venv`) that `uv`
 builds from the SDK's lock file; the first run downloads the two frameworks.
+
+## The provider kit
+
+A context provider reads an outside system, so its kit
+needs that system to act on. You give it a `ProviderFixture`: an account of the system that
+your tests control (a local mock server, or recorded answers), in which the kit creates,
+changes and deletes objects and which it can make answer with a rate limit or a server
+error. The kit calls only the provider and the fixture: no store, no network of its own.
+
+```rust
+#[async_trait]
+impl ProviderFixture for MyAccount {
+    fn provider(&self) -> Arc<dyn ContextProvider> { /* a connector with the valid credential */ }
+    fn provider_with(&self, credential: &str) -> Arc<dyn ContextProvider> { /* one the account refuses */ }
+    fn credential(&self) -> String { /* the valid one, to look for it in what the provider returns */ }
+    fn object(&self) -> &'static str { "contact" }   // a type with a subject of its own
+    async fn create(&self, n: usize) -> Vec<String> { /* n objects; their ids */ }
+    async fn change(&self, id: &str) { /* at least one fact reads differently */ }
+    async fn delete(&self, id: &str) { /* the way the system deletes */ }
+    async fn throttle(&self, requests: usize, retry_after_secs: u64) { /* 429 */ }
+    async fn fail(&self, requests: usize) { /* a server error */ }
+}
+
+#[tokio::test]
+async fn my_provider_conforms() {
+    memhouse_conformance::run_provider_kit(&MyAccount::start().await).await.assert_passed();
+}
+```
+
+| Check | What it asks |
+|---|---|
+| `descriptor_is_consistent` | a lower-case kind, object types named once, the fixture's type among them with a subject of its own |
+| `first_pull_hands_over_every_object` | from the beginning, in pages of 3, each of 7 objects is handed over; no page holds more than the limit; every item has an id and facts with a facet and text each |
+| `a_page_can_be_replayed` | pulling twice from the same cursor gives the same changes and the same next cursor |
+| `nothing_new_after_the_cursor` | with nothing changed, the last cursor hands over no deletion and no object in another state |
+| `a_rate_limit_names_the_wait_and_loses_nothing` | a 429 with `Retry-After: 7` is `RateLimited` with 7 seconds, retryable, and the same pull succeeds afterwards from the same cursor |
+| `a_server_error_is_retryable` | a server error is `Unavailable` |
+| `a_change_is_handed_over_after_its_cursor` | the changed object comes with other facts, and no other object does |
+| `a_deletion_is_learned` | the deletion is reported, and no other; for a provider that compares ids, the snapshot lists every other object and not the deleted one |
+| `a_foreign_cursor_is_refused` | a cursor the provider did not give is `Invalid`, not a pull from somewhere |
+| `a_refused_credential_is_final_and_not_shown` | a refused credential is `Unauthorized`, not retryable, and neither the error's text nor its debug form shows it, even when the system echoes it |
+| `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error holds the valid credential |
+
+The shipped HubSpot provider runs it against `memhouse_providers::testing::MockAccount`
+(`crates/memhouse-providers/tests/kit.rs`). What the kit does not cover is the sync engine's
+side (principal, gate, id map, erasure): that is the same for every provider and is tested
+once, in `crates/memhouse-providers/tests/sync.rs`.
 
 ## Where they run
 

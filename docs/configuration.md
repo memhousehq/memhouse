@@ -612,7 +612,7 @@ changes of roadmap goal G23), nothing in a deployment reads this section.*
 | `enabled` | `true` | whether `memhouse serve` runs scheduled syncs. `memhouse provider sync` works either way |
 | `workers` | 1 | sync workers of `memhouse serve`; each runs one provider at a time. 0: no scheduled syncs |
 | `interval_secs` | 900 | seconds between two syncs of a provider that sets no interval of its own (`--interval`); at least 10 |
-| `page_size` | 100 | changes asked of the outside system per request, 1 to 1000; each provider caps it where its API does |
+| `page_size` | 100 | changes asked of the outside system per request, 1 to 1000; each provider caps it where its API does (HubSpot 100) |
 | `max_pages_per_run` | 50 | pages one scheduled run pulls before it yields; the provider is due again at once and continues from its cursor |
 | `http_timeout_secs` | 30 | seconds one request to an outside system may take |
 | `max_backoff_secs` | 3600 | the longest wait after failures in a row (the wait starts at a quarter of the interval and doubles), the cap on a `Retry-After` the system sends, and the wait after a refused credential, a disabled principal or a blocked comparison |

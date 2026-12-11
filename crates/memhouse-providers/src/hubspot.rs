@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: Apache-2.0
+//! HubSpot (TPL-07, TR-TPL-06): contacts, companies and tickets from the CRM API v3.
+//!
+//! - **Changes** come from `POST /crm/v3/objects/<type>/search`, filtered and sorted by the
+//!   last-modified property, so a pull returns what changed since the cursor's watermark. The
+//!   search API serves at most 10,000 results per query: before that the query is started
+//!   again from the newest change seen.
+//! - **Deletions** come from `GET /crm/v3/objects/<type>?archived=true`, which lists what is in
+//!   the recycle bin (HubSpot keeps it there for 90 days).
+//! - A **ticket** lives in the subject of the contact it is associated with (the one with the
+//!   lowest id when there are several)
+//!   (`POST /crm/v4/associations/tickets/contacts/batch/read`), or in its own when it has none.
+//!
+//! Authentication is a private-app access token sent as a bearer token. Not covered: deals,
+//! notes, e-mails and calls on the timeline, custom objects and custom properties.
+
+use crate::http::{enc, id_of, read_cursor, text, time, write_cursor, Api};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use memhouse_core::provider::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub const KIND: &str = "hubspot";
+pub const DEFAULT_BASE_URL: &str = "https://api.hubapi.com";
+/// The search API's cap on `after` + `limit`.
+const SEARCH_WINDOW: usize = 10_000;
+
+struct Kind {
+    object: &'static str,
+    plural: &'static str,
+    modified: &'static str,
+    properties: &'static [&'static str],
+}
+
+const KINDS: [Kind; 3] = [
+    Kind {
+        object: "contact",
+        plural: "contacts",
+        modified: "lastmodifieddate",
+        properties: &["firstname", "lastname", "jobtitle", "company", "lifecyclestage", "hs_lead_status", "city", "country"],
+    },
+    Kind {
+        object: "company",
+        plural: "companies",
+        modified: "hs_lastmodifieddate",
+        properties: &["name", "domain", "industry", "lifecyclestage", "numberofemployees", "city", "country"],
+    },
+    Kind { object: "ticket", plural: "tickets", modified: "hs_lastmodifieddate", properties: &["subject", "content", "hs_pipeline_stage", "hs_ticket_priority", "createdate"] },
+];
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cursor {
+    /// Which query is under way: the changes of object `step`, then the archive of object
+    /// `step - n`.
+    #[serde(default)]
+    step: usize,
+    /// Per object: changes up to this time (milliseconds) were handed over.
+    #[serde(default)]
+    since: BTreeMap<String, i64>,
+    /// Paging within the query under way.
+    #[serde(default)]
+    after: Option<String>,
+    /// The newest change seen in the query under way.
+    #[serde(default)]
+    seen: i64,
+    /// Per object: archived objects up to this time were handed over.
+    #[serde(default)]
+    archived: BTreeMap<String, i64>,
+}
+
+pub struct HubSpot {
+    api: Api,
+    kinds: Vec<&'static Kind>,
+}
+
+impl HubSpot {
+    pub fn new(api: Api, objects: &[String]) -> anyhow::Result<HubSpot> {
+        let kinds: Vec<&Kind> = if objects.is_empty() { KINDS.iter().collect() } else { KINDS.iter().filter(|k| objects.iter().any(|o| o == k.object)).collect() };
+        if let Some(unknown) = objects.iter().find(|o| !KINDS.iter().any(|k| k.object == o.as_str())) {
+            anyhow::bail!("hubspot has no object type {unknown:?} (known: contact, company, ticket)");
+        }
+        Ok(HubSpot { api, kinds })
+    }
+}
+
+pub fn descriptor() -> Descriptor {
+    Descriptor {
+        kind: KIND,
+        objects: vec![
+            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported },
+            ObjectType { name: "company", owns_subject: true, deletions: Deletions::Reported },
+            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported },
+        ],
+        default_base_url: Some(DEFAULT_BASE_URL),
+    }
+}
+
+fn ms(t: DateTime<Utc>) -> i64 {
+    t.timestamp_millis()
+}
+
+fn place(p: &Value) -> Option<String> {
+    match (text(p, "city"), text(p, "country")) {
+        (Some(c), Some(n)) => Some(format!("{c}, {n}")),
+        (c, n) => c.or(n),
+    }
+}
+
+/// The facts of one CRM object as the search API returns it. `owner` is the contact a ticket
+/// is associated with.
+pub fn item_of(kind: &str, o: &Value, owner: Option<String>) -> Option<ExternalItem> {
+    let id = id_of(o, "id")?;
+    let p = o.get("properties").cloned().unwrap_or_else(|| json!({}));
+    let mut facts = vec![];
+    match kind {
+        "contact" => {
+            let name = [text(&p, "firstname"), text(&p, "lastname")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+            let who = if name.is_empty() { format!("HubSpot contact {id}") } else { format!("{name} (HubSpot contact {id})") };
+            if !name.is_empty() {
+                facts.push(ExternalFact::semantic("name", format!("HubSpot contact {id} is {name}.")));
+            }
+            if let Some(v) = text(&p, "jobtitle") {
+                facts.push(ExternalFact::semantic("jobtitle", format!("{who} has the job title {v}.")));
+            }
+            if let Some(v) = text(&p, "company") {
+                facts.push(ExternalFact::semantic("company", format!("{who} works at {v}.")));
+            }
+            if let Some(v) = text(&p, "lifecyclestage") {
+                facts.push(ExternalFact::semantic("lifecyclestage", format!("{who} is at the lifecycle stage {v}.")));
+            }
+            if let Some(v) = text(&p, "hs_lead_status") {
+                facts.push(ExternalFact::semantic("hs_lead_status", format!("{who} has the lead status {v}.")));
+            }
+            if let Some(v) = place(&p) {
+                facts.push(ExternalFact::semantic("location", format!("{who} is located in {v}.")));
+            }
+        }
+        "company" => {
+            let name = text(&p, "name");
+            let who = match &name {
+                Some(n) => format!("{n} (HubSpot company {id})"),
+                None => format!("HubSpot company {id}"),
+            };
+            if let Some(n) = &name {
+                facts.push(ExternalFact::semantic("name", format!("HubSpot company {id} is {n}.")));
+            }
+            if let Some(v) = text(&p, "domain") {
+                facts.push(ExternalFact::semantic("domain", format!("{who} has the website {v}.")));
+            }
+            if let Some(v) = text(&p, "industry") {
+                facts.push(ExternalFact::semantic("industry", format!("{who} is in the industry {v}.")));
+            }
+            if let Some(v) = text(&p, "lifecyclestage") {
+                facts.push(ExternalFact::semantic("lifecyclestage", format!("{who} is at the lifecycle stage {v}.")));
+            }
+            if let Some(v) = text(&p, "numberofemployees") {
+                facts.push(ExternalFact::semantic("numberofemployees", format!("{who} has {v} employees.")));
+            }
+            if let Some(v) = place(&p) {
+                facts.push(ExternalFact::semantic("location", format!("{who} is located in {v}.")));
+            }
+        }
+        "ticket" => {
+            let subject = text(&p, "subject");
+            let what = match &subject {
+                Some(s) => format!("HubSpot ticket {id} (\"{s}\")"),
+                None => format!("HubSpot ticket {id}"),
+            };
+            let opened = time(&p, "createdate").or_else(|| time(o, "createdAt"));
+            // What the customer wrote is something said at a time: episodic memory (TPL-07).
+            if let Some(body) = text(&p, "content") {
+                facts.push(ExternalFact::episodic("description", format!("{what} was opened with the message: {body}"), opened));
+            } else if subject.is_some() {
+                facts.push(ExternalFact::episodic("description", format!("{what} was opened."), opened));
+            }
+            if let Some(v) = text(&p, "hs_pipeline_stage") {
+                facts.push(ExternalFact::semantic("status", format!("{what} is at the pipeline stage {v}.")));
+            }
+            if let Some(v) = text(&p, "hs_ticket_priority") {
+                facts.push(ExternalFact::semantic("priority", format!("{what} has the priority {v}.")));
+            }
+        }
+        _ => return None,
+    }
+    Some(ExternalItem { object: ObjectRef::new(kind, id), owner: owner.map(|c| ObjectRef::new("contact", c)), updated_at: time(o, "updatedAt"), facts, partial: false })
+}
+
+impl HubSpot {
+    /// The contact each ticket is associated with: the one with the lowest id of several.
+    async fn ticket_contacts(&self, tickets: &[String]) -> Result<BTreeMap<String, String>, ProviderError> {
+        if tickets.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let inputs: Vec<Value> = tickets.iter().map(|id| json!({ "id": id })).collect();
+        let (v, _) = self.api.post("/crm/v4/associations/tickets/contacts/batch/read", json!({ "inputs": inputs })).await?;
+        let mut out = BTreeMap::new();
+        for r in v["results"].as_array().into_iter().flatten() {
+            let (Some(from), Some(to)) =
+                (id_of(&r["from"], "id"), r["to"].as_array().and_then(|t| t.iter().filter_map(|x| id_of(x, "toObjectId")).min_by(|a, b| (a.len(), a).cmp(&(b.len(), b)))))
+            else {
+                continue;
+            };
+            out.insert(from, to);
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl ContextProvider for HubSpot {
+    fn descriptor(&self) -> Descriptor {
+        let mut d = descriptor();
+        d.objects.retain(|o| self.kinds.iter().any(|k| k.object == o.name));
+        d
+    }
+
+    async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
+        let mut c: Cursor = read_cursor(cursor)?;
+        let n = self.kinds.len();
+        let limit = limit.clamp(1, 100);
+        if c.step >= 2 * n {
+            return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
+        }
+        let mut changes = vec![];
+        if c.step < n {
+            let k = self.kinds[c.step];
+            let since = c.since.get(k.object).copied().unwrap_or(0);
+            let mut body = json!({
+                "filterGroups": [{ "filters": [{ "propertyName": k.modified, "operator": "GTE", "value": since.to_string() }] }],
+                "sorts": [{ "propertyName": k.modified, "direction": "ASCENDING" }],
+                "properties": k.properties,
+                "limit": limit,
+            });
+            if let Some(a) = &c.after {
+                body["after"] = json!(a);
+            }
+            let (v, _) = self.api.post(&format!("/crm/v3/objects/{}/search", k.plural), body).await?;
+            let results = v["results"].as_array().cloned().unwrap_or_default();
+            let owners = if k.object == "ticket" { self.ticket_contacts(&results.iter().filter_map(|o| id_of(o, "id")).collect::<Vec<_>>()).await? } else { BTreeMap::new() };
+            for o in &results {
+                let Some(id) = id_of(o, "id") else { continue };
+                if let Some(t) = time(o, "updatedAt") {
+                    c.seen = c.seen.max(ms(t));
+                }
+                if let Some(item) = item_of(k.object, o, owners.get(&id).cloned()) {
+                    changes.push(Change::Upsert(item));
+                }
+            }
+            match id_of(&v["paging"]["next"], "after") {
+                // Near the search window's end: the same query again from the newest change seen.
+                Some(a) if a.parse::<usize>().is_ok_and(|a| a + limit > SEARCH_WINDOW) && c.seen > since => {
+                    c.since.insert(k.object.into(), c.seen);
+                    c.after = None;
+                }
+                Some(a) => c.after = Some(a),
+                None => {
+                    if c.seen > 0 {
+                        c.since.insert(k.object.into(), c.seen.max(since) + 1);
+                    }
+                    c.after = None;
+                    c.seen = 0;
+                    c.step += 1;
+                }
+            }
+            return Ok(Page { changes, next_cursor: write_cursor(&c), done: false });
+        }
+        // The recycle bin of one object type.
+        let k = self.kinds[c.step - n];
+        let from = c.archived.get(k.object).copied().unwrap_or(0);
+        let after = c.after.as_deref().map(|a| format!("&after={}", enc(a))).unwrap_or_default();
+        let (v, _) = self.api.get(&format!("/crm/v3/objects/{}?archived=true&limit={limit}{after}", k.plural)).await?;
+        for o in v["results"].as_array().into_iter().flatten() {
+            let Some(id) = id_of(o, "id") else { continue };
+            let at = time(o, "archivedAt").map(ms).unwrap_or(i64::MAX);
+            if at >= from {
+                changes.push(Change::Delete(ObjectRef::new(k.object, id)));
+            }
+            if at != i64::MAX {
+                c.seen = c.seen.max(at);
+            }
+        }
+        let mut done = false;
+        match id_of(&v["paging"]["next"], "after") {
+            Some(a) => c.after = Some(a),
+            None => {
+                if c.seen > 0 {
+                    c.archived.insert(k.object.into(), c.seen.max(from));
+                }
+                c.after = None;
+                c.seen = 0;
+                c.step += 1;
+                if c.step == 2 * n {
+                    c.step = 0;
+                    done = true;
+                }
+            }
+        }
+        Ok(Page { changes, next_cursor: write_cursor(&c), done })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contact_becomes_one_fact_per_property() {
+        let o: Value = serde_json::from_str(include_str!("../fixtures/hubspot_contact.json")).unwrap();
+        let item = item_of("contact", &o, None).unwrap();
+        assert_eq!(item.object, ObjectRef::new("contact", "501"));
+        let facets: Vec<&str> = item.facts.iter().map(|f| f.facet.as_str()).collect();
+        assert_eq!(facets, ["name", "jobtitle", "company", "lifecyclestage", "location"]);
+        assert_eq!(item.facts[3].content, "Ana Lima (HubSpot contact 501) is at the lifecycle stage lead.");
+        assert_eq!(item.updated_at.unwrap().to_rfc3339(), "2026-10-02T09:15:00+00:00");
+        // A property that is null or blank is no fact.
+        assert!(!facets.contains(&"hs_lead_status"));
+    }
+
+    #[test]
+    fn a_ticket_is_episodic_and_lives_with_its_contact() {
+        let o: Value = serde_json::from_str(include_str!("../fixtures/hubspot_ticket.json")).unwrap();
+        let item = item_of("ticket", &o, Some("501".into())).unwrap();
+        assert_eq!(item.owner, Some(ObjectRef::new("contact", "501")));
+        assert_eq!(item.facts[0].kind, memhouse_core::MemoryKind::Episodic);
+        assert!(item.facts[0].content.starts_with("HubSpot ticket 9001 (\"Export fails\") was opened with the message: "));
+        assert_eq!(item.facts[0].occurred_at.unwrap().to_rfc3339(), "2026-10-03T08:00:00+00:00");
+        assert_eq!(item.facts[1].facet, "status");
+    }
+
+    #[test]
+    fn an_unknown_object_type_is_refused_when_the_provider_is_built() {
+        let api = Api::bearer(std::sync::Arc::new(crate::testing::NoNetwork), DEFAULT_BASE_URL, &Secret::new("x"));
+        assert!(HubSpot::new(api.clone(), &["deal".into()]).is_err());
+        assert_eq!(HubSpot::new(api, &["contact".into()]).unwrap().descriptor().objects.len(), 1);
+    }
+}
