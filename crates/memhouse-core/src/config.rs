@@ -31,6 +31,54 @@ pub struct Config {
     pub advisor: AdvisorConfig,
     /// Export of audit events to a SIEM (GOV-15).
     pub siem: SiemConfig,
+    /// Context providers: scheduling and limits of their syncs (G23).
+    pub providers: ProvidersConfig,
+}
+
+/// Context providers (G23; TPL-07, TR-TPL-06): how `memhouse serve` schedules the connectors
+/// added with `memhouse provider add`, and the limits of one sync. A provider's own settings
+/// (its base URL, the name of its credential's environment variable) are stored with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProvidersConfig {
+    /// Whether `memhouse serve` runs scheduled syncs. `memhouse provider sync` works either way.
+    pub enabled: bool,
+    /// Sync workers of `memhouse serve`; each runs one provider at a time.
+    pub workers: usize,
+    /// Seconds between two syncs of a provider that does not set its own interval.
+    pub interval_secs: u64,
+    /// Changes asked of the outside system per request (each API caps it lower where it must).
+    pub page_size: usize,
+    /// Pages one scheduled run pulls before it yields; the next run continues from the cursor.
+    pub max_pages_per_run: usize,
+    /// Seconds one HTTP request to an outside system may take.
+    pub http_timeout_secs: u64,
+    /// The longest wait after failures in a row (the wait doubles from `interval_secs / 4`,
+    /// and a `Retry-After` the system sends is honoured up to this).
+    pub max_backoff_secs: u64,
+    /// For providers that learn of deletions by comparing ids: the largest share of a
+    /// provider's mapped objects one comparison may delete. A larger share is refused and
+    /// reported (an incomplete listing must not erase an account). A fraction from 0 to 1.
+    pub max_delete_fraction: f32,
+    /// Seconds between two such comparisons for one provider (each lists every id outside);
+    /// 0 compares at the end of every sync.
+    pub reconcile_interval_secs: u64,
+}
+
+impl Default for ProvidersConfig {
+    fn default() -> Self {
+        ProvidersConfig {
+            enabled: true,
+            workers: 1,
+            interval_secs: 900,
+            page_size: 100,
+            max_pages_per_run: 50,
+            http_timeout_secs: 30,
+            max_backoff_secs: 3600,
+            max_delete_fraction: 0.2,
+            reconcile_interval_secs: 3600,
+        }
+    }
 }
 
 /// SIEM export (GOV-15): `memhouse serve` sends every audit event, in order, to a syslog
@@ -897,9 +945,14 @@ impl Config {
             ("enrich.large_max_share", self.enrich.large_max_share),
             ("enrich.escalate_below", self.enrich.escalate_below),
             ("advisor.warn_at", self.advisor.warn_at as f32),
+            ("providers.max_delete_fraction", self.providers.max_delete_fraction),
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        let p = &self.providers;
+        anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
+        anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");
+        anyhow::ensure!(p.max_pages_per_run >= 1 && p.http_timeout_secs >= 1, "providers.max_pages_per_run and providers.http_timeout_secs are at least 1");
         // T3: a wildcard would let any page call the API from a visitor's browser.
         for o in &self.server.cors_origins {
             let rest = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://"));

@@ -436,4 +436,42 @@ CREATE TABLE IF NOT EXISTS mh_job_run (
   finished_at INTEGER
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS mh_job_run_open_idx ON mh_job_run (tenant, job) WHERE finished_at IS NULL;
+
+-- Schema 13 (G23). Context providers: one row per connector, with its configuration (which
+-- names the environment variable of its credential, never the credential), its cursor and
+-- the state of its last sync.
+CREATE TABLE IF NOT EXISTS mh_provider (
+  tenant       TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  kind         TEXT NOT NULL,
+  principal_id TEXT NOT NULL,
+  config       TEXT NOT NULL DEFAULT '{}',
+  enabled      INTEGER NOT NULL DEFAULT 1,
+  state        TEXT NOT NULL DEFAULT '{}',
+  next_due_at  INTEGER,
+  lease_until  INTEGER,
+  lease_last   INTEGER,
+  created_at   INTEGER NOT NULL,
+  created_by   TEXT NOT NULL,
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (tenant, name)
+) WITHOUT ROWID;
+
+-- The external-id map: which record holds which fact of which outside object. Identifiers
+-- and a hash only. A row outlives its record as a tombstone (status deleted, held or erased).
+CREATE TABLE IF NOT EXISTS mh_external_id (
+  tenant              TEXT NOT NULL,
+  provider            TEXT NOT NULL,
+  object              TEXT NOT NULL,
+  external_id         TEXT NOT NULL,
+  facet               TEXT NOT NULL DEFAULT '',
+  subject             TEXT NOT NULL,
+  record_id           TEXT,
+  content_hash        TEXT,
+  status              TEXT NOT NULL CHECK (status IN ('active', 'pending', 'deleted', 'held', 'erased')),
+  external_updated_at INTEGER,
+  synced_at           INTEGER NOT NULL,
+  PRIMARY KEY (tenant, provider, object, external_id, facet)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_external_id_record_idx ON mh_external_id (record_id) WHERE record_id IS NOT NULL;
 "#;

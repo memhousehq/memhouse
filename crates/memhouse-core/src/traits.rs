@@ -743,4 +743,79 @@ pub trait Store: Send + Sync {
     async fn set_migration_marker(&self, _marker: &serde_json::Value) -> anyhow::Result<()> {
         anyhow::bail!("this store cannot be migrated to")
     }
+
+    // ---- context providers (G23, schema v13) ----
+
+    /// Store a provider's row, new or changed (its configuration, principal, state and
+    /// schedule), with the audit event of the change in the same transaction.
+    async fn provider_put(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no context providers")
+    }
+    async fn provider_get(&self, _tenant: &str, _name: &str) -> anyhow::Result<Option<crate::provider::ProviderRecord>> {
+        Ok(None)
+    }
+    /// A tenant's providers by name, or every tenant's.
+    async fn providers(&self, _tenant: Option<&str>) -> anyhow::Result<Vec<crate::provider::ProviderRecord>> {
+        Ok(vec![])
+    }
+    /// Remove a provider's row and its id map (not the records it wrote), with the audit event.
+    /// False when there was none.
+    async fn provider_delete(&self, _tenant: &str, _name: &str, _audit: &crate::intake::AuditEntry) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Take the enabled provider that is due first and that nobody is syncing, and lease it
+    /// for `lease_secs`: two schedulers never run one provider at once.
+    async fn provider_claim_due(&self, _now: chrono::DateTime<chrono::Utc>, _lease_secs: u64) -> anyhow::Result<Option<crate::provider::ProviderRecord>> {
+        Ok(None)
+    }
+    /// Lease one provider by name for a sync started by hand: the lease taken (its
+    /// `lease_until`), or `None` while another sync of it holds one.
+    async fn provider_lease(&self, _tenant: &str, _name: &str, _now: chrono::DateTime<chrono::Utc>, _lease_secs: u64) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        Ok(None)
+    }
+    /// Write a provider's state (cursor, status, counters) and when it is due next, as the
+    /// holder of the lease `held` (the `lease_until` that the claim, the lease or the last
+    /// call of this returned). With `release` the lease ends and `None` is returned; without,
+    /// it is extended by `lease_secs` from now and the new `lease_until` is returned.
+    ///
+    /// A lease is its `lease_until`, and a store never gives the same value twice for one
+    /// provider, also after a release: each is later than every one before it.
+    ///
+    /// A caller whose lease ran out and was taken by another sync is refused with a conflict
+    /// and writes nothing: a late worker must not move the new holder's cursor or end its lease.
+    #[allow(clippy::too_many_arguments)]
+    async fn provider_progress(
+        &self,
+        _tenant: &str,
+        _name: &str,
+        _state: &crate::provider::SyncState,
+        _next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        _held: chrono::DateTime<chrono::Utc>,
+        _release: bool,
+        _lease_secs: u64,
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        anyhow::bail!("this store keeps no context providers")
+    }
+    /// Insert or replace rows of the external-id map, by (tenant, provider, object,
+    /// external id, facet).
+    async fn external_ids_put(&self, _rows: &[crate::provider::ExternalId]) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no external-id map")
+    }
+    /// Every row of one outside object, by facet.
+    async fn external_ids_of(&self, _tenant: &str, _provider: &str, _object: &str, _external_id: &str) -> anyhow::Result<Vec<crate::provider::ExternalId>> {
+        Ok(vec![])
+    }
+    /// A page of a provider's map in key order, after the key `after` (object, external id, facet).
+    async fn external_ids_page(&self, _tenant: &str, _provider: &str, _after: Option<(&str, &str, &str)>, _limit: usize) -> anyhow::Result<Vec<crate::provider::ExternalId>> {
+        Ok(vec![])
+    }
+    /// How many rows a provider's map has in each status.
+    async fn external_id_counts(&self, _tenant: &str, _provider: &str) -> anyhow::Result<Vec<(crate::provider::ExternalStatus, u64)>> {
+        Ok(vec![])
+    }
+    /// The distinct external ids of one object type that have a row that is not a tombstone,
+    /// in order, after `after`: what a snapshot of the outside system is compared with.
+    async fn external_objects(&self, _tenant: &str, _provider: &str, _object: &str, _after: Option<&str>, _limit: usize) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
 }

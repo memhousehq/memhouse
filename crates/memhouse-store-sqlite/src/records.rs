@@ -499,7 +499,8 @@ impl SqliteStore {
             return Ok((total, false));
         }
         // What is left without a record: links, remembered responses, queued jobs and writes.
-        for table in ["mh_intake", "mh_link", "mh_grant", "mh_eval_suite", "mh_eval_run", "mh_request_key", "mh_recall", "mh_session"] {
+        // (A provider left behind would pull the tenant's data in again at its next sync.)
+        for table in ["mh_intake", "mh_link", "mh_grant", "mh_eval_suite", "mh_eval_run", "mh_request_key", "mh_recall", "mh_session", "mh_external_id", "mh_provider"] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }
         let jobs = rows(c, "SELECT id, cache_key FROM mh_enrich_job WHERE tenant = ?1", params![tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;

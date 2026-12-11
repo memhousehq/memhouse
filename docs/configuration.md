@@ -40,6 +40,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[access]`](#access): admission of agent proposals, token lifetime, labels per role
 - [`[telemetry]`](#telemetry): OTLP trace export, recall explanation retention
 - [`[siem]`](#siem): export of audit events to a SIEM
+- [`[providers]`](#providers): scheduling and limits of context-provider syncs
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -159,6 +160,17 @@ lite_max_records = 100000
 lite_max_subject_records = 10000
 lite_max_file_mb = 0                 # 0 = reported, not judged
 lite_max_writes_per_hour = 0         # 0 = reported, not judged
+
+[providers]
+enabled = true                       # memhouse serve syncs context providers on their schedule
+workers = 1
+interval_secs = 900                  # 15 minutes, unless a provider sets its own
+page_size = 100
+max_pages_per_run = 50
+http_timeout_secs = 30
+max_backoff_secs = 3600
+max_delete_fraction = 0.2            # a comparison of ids deletes at most 20% of what is mapped
+reconcile_interval_secs = 3600
 ```
 
 ---
@@ -584,6 +596,28 @@ and IBAN redaction, the injection screen and the audit log are all on (PROF-12).
 
 See [operations.md](operations.md#traces-metrics-and-recall-explanations) for the spans, the
 metrics and setting up a backend.
+
+## `[providers]`
+
+How `memhouse serve` schedules context providers and what one sync may do
+(TPL-07, TR-TPL-06). A provider's own settings (its base URL, the *name* of the environment
+variable that holds its credential, its interval) are stored with it by `memhouse provider add`,
+not here. No key of this section, and no setting of a provider, holds a credential.
+
+*Until the `memhouse provider` commands and the scheduler of `memhouse serve` are added (later
+changes of roadmap goal G23), nothing in a deployment reads this section.*
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `true` | whether `memhouse serve` runs scheduled syncs. `memhouse provider sync` works either way |
+| `workers` | 1 | sync workers of `memhouse serve`; each runs one provider at a time. 0: no scheduled syncs |
+| `interval_secs` | 900 | seconds between two syncs of a provider that sets no interval of its own (`--interval`); at least 10 |
+| `page_size` | 100 | changes asked of the outside system per request, 1 to 1000; each provider caps it where its API does |
+| `max_pages_per_run` | 50 | pages one scheduled run pulls before it yields; the provider is due again at once and continues from its cursor |
+| `http_timeout_secs` | 30 | seconds one request to an outside system may take |
+| `max_backoff_secs` | 3600 | the longest wait after failures in a row (the wait starts at a quarter of the interval and doubles), the cap on a `Retry-After` the system sends, and the wait after a refused credential, a disabled principal or a blocked comparison |
+| `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids: the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked`. A fraction from 0 to 1; one object is always allowed |
+| `reconcile_interval_secs` | 3600 | seconds between two such comparisons for one provider (each lists every id in the outside system); 0 compares at the end of every sync |
 
 ## `[siem]`
 
