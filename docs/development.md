@@ -39,8 +39,9 @@ flowchart BT
     server --> lite
     kit[memhouse-conformance<br/>adapter kits · profile suite]
     kit --> core
-    prov[memhouse-providers<br/>sync engine · HubSpot, Zendesk, Salesforce, Shopify · mock accounts]
+    prov[memhouse-providers<br/>sync engine · HubSpot, Zendesk, Salesforce, Shopify · importers · mock accounts]
     prov --> core
+    cli --> prov
     bench --> kit
     pg --> core
     models --> core
