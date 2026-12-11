@@ -39,6 +39,12 @@ pub const LEASE_SECS: u64 = 300;
 /// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
 const SNAPSHOT_PAGES: usize = 20_000;
 
+/// The lease a run holds, as the store gave it. A record without one (never leased) gets a
+/// value that no row carries, so the store refuses its writes.
+fn held(rec: &ProviderRecord) -> chrono::DateTime<Utc> {
+    rec.lease_until.unwrap_or(chrono::DateTime::UNIX_EPOCH)
+}
+
 /// Reads an environment variable; tests give a map instead of changing the process's own.
 pub type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -271,10 +277,11 @@ impl Syncer {
         if store.provider_get(&tenant, name).await?.is_none() {
             return Err(error::not_found(format!("provider {name} not found")));
         }
-        if !store.provider_lease(&tenant, name, Utc::now(), LEASE_SECS).await? {
+        let Some(lease) = store.provider_lease(&tenant, name, Utc::now(), LEASE_SECS).await? else {
             return Err(error::conflict(format!("a sync of provider {name} is under way; try again when it has finished")));
-        }
+        };
         let mut rec = store.provider_get(&tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} not found")))?;
+        rec.lease_until = Some(lease);
         self.run_leased(&mut rec, opts).await;
         Ok(rec)
     }
@@ -361,9 +368,15 @@ impl Syncer {
             cursor = Some(page.next_cursor);
             rec.state.cursor = cursor.clone();
             // Saved page by page, with the lease renewed: a crash loses at most one page's work.
-            if let Err(e) = self.engine.store.provider_progress(&rec.tenant, &rec.name, &rec.state, rec.next_due_at, false, LEASE_SECS).await {
-                failure = Some(("error", format!("the cursor could not be saved: {e:#}"), None));
-                break;
+            // The store writes only for the holder of the lease: a run that lost its lease to
+            // another stops here, and the page it applied is applied again by the other without
+            // writing anything twice.
+            match self.engine.store.provider_progress(&rec.tenant, &rec.name, &rec.state, rec.next_due_at, held(rec), false, LEASE_SECS).await {
+                Ok(lease) => rec.lease_until = lease,
+                Err(e) => {
+                    failure = Some(("error", format!("the cursor could not be saved: {e:#}"), None));
+                    break;
+                }
             }
             if page.done {
                 done = true;
@@ -435,8 +448,9 @@ impl Syncer {
             }
         };
         rec.next_due_at = Some(now + chrono::Duration::seconds(wait as i64));
+        let lease = held(rec);
         rec.lease_until = None;
-        if let Err(e) = self.engine.store.provider_progress(&rec.tenant, &rec.name, &rec.state, rec.next_due_at, true, LEASE_SECS).await {
+        if let Err(e) = self.engine.store.provider_progress(&rec.tenant, &rec.name, &rec.state, rec.next_due_at, lease, true, LEASE_SECS).await {
             tracing::error!(provider = %rec.name, "the state of a sync could not be saved: {e:#}");
         }
         memhouse_core::metrics::inc("memhouse_provider_syncs_total", &[("kind", rec.kind.as_str()), ("status", status)], 1.0);

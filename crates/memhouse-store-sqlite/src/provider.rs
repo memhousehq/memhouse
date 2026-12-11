@@ -103,31 +103,48 @@ impl SqliteStore {
             provider_of,
         )?;
         let Some(mut p) = due else { return Ok(None) };
-        let until = now + chrono::Duration::seconds(lease_secs as i64);
+        // As stored (microseconds): the holder presents this value again with its progress.
+        let until = at(us(now + chrono::Duration::seconds(lease_secs as i64)));
         exec(&tx, "UPDATE mh_provider SET lease_until = ?3 WHERE tenant = ?1 AND name = ?2", params![p.tenant, p.name, us(until)])?;
         tx.commit()?;
         p.lease_until = Some(until);
         Ok(Some(p))
     }
 
-    pub(crate) fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<bool> {
-        let until = now + chrono::Duration::seconds(lease_secs as i64);
-        Ok(exec(
+    pub(crate) fn provider_take(&self, tenant: &str, name: &str, now: DateTime<Utc>, lease_secs: u64) -> anyhow::Result<Option<DateTime<Utc>>> {
+        let until = at(us(now + chrono::Duration::seconds(lease_secs as i64)));
+        let taken = exec(
             &self.conn(),
             "UPDATE mh_provider SET lease_until = ?4 WHERE tenant = ?1 AND name = ?2 AND (lease_until IS NULL OR lease_until < ?3)",
             params![tenant, name, us(now), us(until)],
-        )? > 0)
+        )? > 0;
+        Ok(taken.then_some(until))
     }
 
-    pub(crate) fn provider_state(&self, tenant: &str, name: &str, state: &SyncState, next_due_at: Option<DateTime<Utc>>, release: bool, lease_secs: u64) -> anyhow::Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn provider_state(
+        &self,
+        tenant: &str,
+        name: &str,
+        state: &SyncState,
+        next_due_at: Option<DateTime<Utc>>,
+        held: DateTime<Utc>,
+        release: bool,
+        lease_secs: u64,
+    ) -> anyhow::Result<Option<DateTime<Utc>>> {
         let now = Utc::now();
-        let lease = (!release).then(|| us(now + chrono::Duration::seconds(lease_secs as i64)));
-        exec(
+        // Never the value held: a renewal within the same microsecond still changes the lease.
+        let lease = (!release).then(|| at(us(now + chrono::Duration::seconds(lease_secs as i64)).max(us(held) + 1)));
+        // Only the holder writes: the row must still carry the lease the caller was given.
+        let n = exec(
             &self.conn(),
-            "UPDATE mh_provider SET state = ?3, next_due_at = ?4, lease_until = ?5, updated_at = ?6 WHERE tenant = ?1 AND name = ?2",
-            params![tenant, name, json(state)?, next_due_at.map(us), lease, us(now)],
+            "UPDATE mh_provider SET state = ?3, next_due_at = ?4, lease_until = ?5, updated_at = ?6 WHERE tenant = ?1 AND name = ?2 AND lease_until = ?7",
+            params![tenant, name, json(state)?, next_due_at.map(us), lease.map(us), us(now), us(held)],
         )?;
-        Ok(())
+        if n == 0 {
+            return Err(memhouse_core::error::conflict(format!("the lease on provider {name} is no longer held: nothing was written")));
+        }
+        Ok(lease)
     }
 
     pub(crate) fn external_save(&self, items: &[ExternalId]) -> anyhow::Result<()> {
