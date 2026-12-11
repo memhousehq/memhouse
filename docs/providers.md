@@ -81,13 +81,24 @@ flowchart LR
    instruction to the agent in a ticket is quarantined), follows the tenant's policy and is
    audited under the principal's name. A provider has no way around any of it.
 4. The cursor is saved after every page. A sync that is interrupted continues from the last
-   saved page, and a page that is applied twice changes nothing.
+   saved page, and a page that is applied twice changes nothing: each row of the id map is
+   written right after the record it stands for, and a record carries the hash of the fact
+   it was written from, so a write whose map row was lost is found again, not made again.
+5. A sync holds its provider's lease. Before each change it applies, it looks whether the
+   provider still exists, the lease is still its own and the principal is still enabled, and
+   the store refuses a write to the id map once the lease is not held. A provider that is
+   removed, or whose principal is disabled, while a request is on its way has nothing more
+   written for it.
 
 A property of an object (a stage, a status, a name) becomes a `semantic` record that is also a
 [structured record](api.md#exact-structured-recall) `<kind>_<object>` with the object's id and the
 property's name, so the gate tells "ticket 41 has the status open" from the same sentence about
 ticket 42 by those attributes and not by its wording. Something that was said (a ticket's
 description, a comment) becomes an `episodic` record at the time it was said.
+
+Every record a provider writes has the source `provider:<name>` and, in its metadata,
+`provider: {name, kind, object, id, facet, hash}`: which fact of which outside object it is,
+and `hash`, the hash of that fact as it was written (identifiers and a hash, not content).
 
 ## The provider's principal
 
@@ -125,6 +136,11 @@ A provider's settings hold the **name of an environment variable**, never a cred
   before the text is kept.
 - A provider follows no redirect, and follows a "next page" URL only on its own base URL's
   host.
+- The base URL is `https://`. Plain `http://` is accepted only for this machine itself
+  (`localhost`, a name under `.localhost`, a loopback address such as `127.0.0.1`), which is
+  where a mock account listens: anywhere else the credential would cross a network
+  unencrypted. The rule is applied when a provider is added and again each time its connector
+  is built, so a row that holds another URL sends nothing.
 
 To rotate a credential, change the variable where `memhouse serve` runs and restart it. Nothing
 in MemHouse changes. See [security/secrets.md](security/secrets.md).
@@ -134,7 +150,7 @@ in MemHouse changes. See [security/secrets.md](security/secrets.md).
 | Command | What it does |
 |---|---|
 | `memhouse provider kinds` | the kinds this build knows, with their object types |
-| `memhouse provider add <kind> --token-env <VAR> [--name N] [--base-url U] [--account A] [--subject-prefix P] [--object O]… [--interval 15m] [--keep-deleted] [--label L]…` | add a provider, or change the settings of one (its cursor and id map are kept) |
+| `memhouse provider add <kind> --token-env <VAR> [--name N] [--base-url U] [--account A] [--subject-prefix P] [--object O]… [--interval 15m] [--keep-deleted] [--label L]…` | add a provider, or change the settings of one (its cursor, schedule and id map are kept, also while a sync of it is under way) |
 | `memhouse provider list [--json]` | every provider with its last sync |
 | `memhouse provider status <name> [--ids N] [--json]` | settings, cursor, last sync, totals, and N rows of the id map |
 | `memhouse provider sync <name> [--full] [--reconcile] [--allow-deletions] [--max-pages N] [--json]` | sync now, until nothing is waiting. `--full` starts from the beginning again; the id map is kept, so nothing is written twice |
@@ -147,10 +163,10 @@ Options of `add`:
 |---|---|---|
 | `--token-env` | required | the name of the variable that holds the credential |
 | `--name` | the kind | lower-case letters, digits and `-`. Two HubSpot accounts are two providers with two names |
-| `--base-url` | the kind's public URL, where it has one (HubSpot) | `https://` or `http://`, a host and an optional path; no credentials, query or fragment |
+| `--base-url` | the kind's public URL, where it has one (HubSpot) | `https://`, a host and an optional path; no credentials, query or fragment. `http://` only for `localhost` and loopback addresses ([Credentials](#credentials)) |
 | `--account` | none | Zendesk: the e-mail address an API token belongs to. Without it the credential is sent as an OAuth bearer token |
 | `--subject-prefix` | `<name>:` | subjects are `<prefix><object>:<id>`. It cannot be changed while the provider's id map exists |
-| `--object` | every type of the kind | repeatable: `--object contact --object ticket` |
+| `--object` | every type of the kind | repeatable: `--object contact --object ticket`. An object that lives in another's subject keeps that owner: with tickets alone, the owner's type is not pulled, but its deletions are still learned ([the providers](#the-providers)). Changing the selection keeps the cursor; the provider starts its round again from its per-type marks |
 | `--interval` | `[providers] interval_secs` (15 minutes) | at least 10 seconds |
 | `--keep-deleted` | off | do not erase here what is deleted outside |
 | `--label` | none | a [sensitivity label](governance.md#access-control) on every record it writes; repeatable |
@@ -180,6 +196,12 @@ again at once, after the others.
 The cursor only moves past a page once the page is applied and saved. A failure in the middle
 of a page leaves the cursor before it.
 
+A sync whose outcome cannot be saved **fails**: when the last write of its state is refused or
+does not reach the database (the provider was removed meanwhile, another sync took the lease
+over after it ran out, the store is down), `memhouse provider sync` ends with an error that
+says how the run ended, and the scheduler logs it. The stored state and lease are then the
+ones from before; a lease that was not released runs out by itself after five minutes.
+
 Every run that did or failed anything writes one `provider.sync` audit event with its status
 and counts, besides the events of the records it wrote. The metric
 `memhouse_provider_syncs_total{kind,status}` counts runs.
@@ -197,6 +219,10 @@ Recall returns the new one.
 - If the gate does not commit the new version (quarantined, or held for a reviewer), the old
   fact stays current and the map row shows `pending`.
 - A property that is cleared outside takes its fact with it: the record is deleted.
+- An object that is given to **another owner** (a ticket associated with another contact)
+  moves: its facts are written in the new owner's subject and forgotten in the old one, also
+  when none of them reads differently. Erasing the new owner then takes them, and erasing the
+  old one does not.
 
 ## Deletions
 
@@ -212,7 +238,8 @@ An object deleted in the outside system is deleted here, unless the provider was
   deleted, one by one. The subject stays.
 - What a **[legal hold](governance.md#legal-hold)** keeps is not deleted. The sync reports
   `held`, the map rows show `held`, the deletion request waits, and the deletion is carried out
-  when the hold is released.
+  when the hold is released. The rows of the object and of its facts become `deleted` the
+  next time the object's deletion comes by.
 - A **tombstone** stays in the id map: the object's key with the status `deleted`, without a
   record id or a hash. A replayed page, a full resync or a restored cursor cannot bring the
   object back, and neither can a later change to something that lived in its subject.
@@ -263,8 +290,22 @@ CRM API v3, with a private-app access token as a bearer token. Default base URL
 | `ticket` | the contact it is associated with (`POST /crm/v4/associations/tickets/contacts/batch/read`; the one with the lowest id of several), else its own | the opening message (episodic), pipeline stage, priority | reported, the same way |
 
 Changes come from `POST /crm/v3/objects/<type>/search`, filtered and sorted by the
-last-modified property. The search API serves at most 10,000 results per query; before that
-the query starts again from the newest change seen. Not covered: deals, the timeline (notes,
+last-modified property.
+
+- **The 10,000-result window.** The search API serves at most 10,000 results per query;
+  before that the query starts again from the newest change seen. When more than a window of
+  objects carry the same last-modified time (a bulk change), starting again would return the
+  same window for ever: that one timestamp is then read by object id (`hs_object_id`), and
+  the query by time goes on after it.
+- **The search index trails the CRM** by a few moments. A finished search leaves its
+  watermark one minute behind the newest change it saw, so an object that the index shows
+  late is still handed over. Each sync therefore reads the last minute of changes again; they
+  are left as they are (`unchanged`).
+- **Tickets without contacts** (`--object ticket`): contacts are not pulled, but `contact`
+  stays a type of the provider and the contacts' recycle bin is still read, so a ticket is
+  written into its contact's subject and a contact deleted in HubSpot still erases it.
+
+Not covered: deals, the timeline (notes,
 e-mails, calls), custom objects and custom properties, e-mail addresses and phone numbers
 (not made facts), and objects purged from the recycle bin (after 90 days) before a sync saw
 them deleted.
@@ -281,7 +322,10 @@ address (`--account`, HTTP Basic), or an OAuth access token.
 
 `GET /api/v2/incremental/users/cursor.json`, `GET /api/v2/incremental/tickets/cursor.json`, and
 `GET /api/v2/tickets/<id>/comments.json` for each changed ticket (one more request per
-ticket). Agents and administrators are staff, not subjects, and are left out. Not covered:
+ticket). Agents and administrators are staff, not subjects, and are left out. With tickets
+alone (`--object ticket`), users are not pulled but the users' export is still read for
+deletions, so a ticket lives in its requester's subject and a deleted user still erases it.
+Not covered:
 organizations as subjects, internal notes (private comments are not imported), attachments,
 satisfaction ratings, the help centre, and threads over 1,000 comments (the first 1,000 are
 imported and nothing of the thread is taken for removed).
@@ -296,6 +340,13 @@ access token as a bearer token, sent to the instance URL.
 | `account` | its own | name, industry, type, number of employees, billing city and country | reported: `IsDeleted` rows of the recycle bin |
 | `contact` | its own | name, title, department, account id, mailing city and country | reported |
 | `case` | its contact, else its account, else its own | the description (episodic), status, priority | reported |
+
+With cases alone (`--object case`), contacts and accounts are not pulled but their rows are
+still read for deletions, so a case lives in its owner's subject and a deleted owner still
+erases it. When the reading of a type has caught up, its mark is put one minute back: a row
+whose transaction commits after later-stamped rows were read is still handed over, and each
+sync reads that last minute again. The margin is defensive, not a guarantee for every long
+transaction.
 
 What is thinner: the token is used as given. There is no OAuth flow and no refresh: when the
 token expires the sync ends `unauthorized` until the variable holds a new one. Case comments,
@@ -317,7 +368,9 @@ number and total of a customer's orders are facts of the customer). Deletions ar
 comparison, not reported, so they are noticed within `reconcile_interval_secs`, and each
 comparison lists every customer id. Webhooks (`customers/delete`, `customers/redact`) are not
 received. The REST Admin API is the one Shopify calls legacy; the GraphQL Admin API is not
-used.
+used. When a listing of changes is through, `updated_at_min` for the next one is put one
+minute behind the newest change seen (a defensive margin for a customer the listing returns
+late), so each sync reads that last minute again.
 
 ## In the console and the API
 
@@ -362,6 +415,13 @@ The shipped implementation is `reqwest`; a test gives recorded answers or a loca
 header, JSON, and the mapping of HTTP statuses to the errors above with the credential
 scrubbed.
 
+Three things the kit cannot see are the provider's own to get right
+([development.md](development.md#add-a-context-provider)): the type of an object's owner
+stays in `descriptor()` and its deletions are still handed over when the configuration
+leaves that type out; a cursor that counts through the selected object types says which
+selection it was made for; and a watermark stays behind the newest change seen where the
+API's listing of changes trails the system.
+
 Prove it with the **provider conformance kit**
 ([conformance.md](conformance.md#the-provider-kit)): implement `ProviderFixture` over an
 account of the system your tests control (a mock server, as `memhouse_providers::testing`
@@ -398,6 +458,13 @@ test talks to.
 | rate limits, back-off, resumption, leases, scheduling | `a_rate_limit_backs_off_keeps_the_cursor_and_resumes`, `the_job_runs_what_is_due_and_two_syncs_of_one_provider_exclude_each_other` |
 | Zendesk tickets as episodic memory of their requester | `zendesk_tickets_become_episodic_memory_of_their_requester` |
 | Shopify deletions by comparison, and the refusal of an incomplete listing | `shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_erases_nothing` |
+| a provider removed, a principal disabled or a lease lost while a request is on its way writes nothing more; a sync whose outcome cannot be saved fails | `a_provider_removed_while_it_pulls_writes_nothing_and_the_sync_fails`, `a_principal_disabled_while_the_provider_pulls_stops_the_sync_before_it_writes`, `a_sync_that_lost_its_lease_writes_nothing_to_the_map`, `a_principal_disabled_while_the_ids_are_compared_deletes_nothing` |
+| an object given to another owner moves to that owner's subject | `a_ticket_given_to_another_contact_moves_to_that_contacts_subject` |
+| a revision whose map row was lost is not made again | `a_revision_whose_map_row_was_lost_is_not_made_again` |
+| a selection without the owner's type keeps the owner and its deletions | `tickets_pulled_without_contacts_still_live_and_die_with_their_contact`, `zendesk_tickets_pulled_without_users_still_live_and_die_with_their_requester`, `salesforce_cases_pulled_without_their_owners_still_live_and_die_with_them` |
+| a cursor survives a change of the object types | `a_cursor_survives_a_change_of_the_object_types`, `crates/memhouse-providers/tests/hubspot.rs`, `tests/salesforce.rs` |
+| HubSpot's search window with one timestamp, and objects a listing shows late | `crates/memhouse-providers/tests/hubspot.rs`, `tests/salesforce.rs`, `tests/shopify.rs` |
+| a credential is not sent over plain HTTP to another machine | `a_credential_is_not_sent_to_a_remote_host_over_plain_http` |
 | each of the four providers keeps the provider contract | `crates/memhouse-providers/tests/kit.rs`: 11 checks each |
 | the store's provider rows and id map, on both stores | `providers_and_the_external_id_map` in the store kit |
 
@@ -410,6 +477,12 @@ The governance checks run on Postgres and on the Lite profile
   Zendesk, Salesforce or Shopify account. The mocks follow the public API documentation as it
   was understood when they were written; a real account may answer differently (other field
   names in an edition, limits, API versions that have moved on).
+- **A margin, not a guarantee, for late changes.** The one-minute margins above cover a
+  change that a listing shows up to a minute late while a listing is read in one go. A single
+  listing that takes longer than that between reading a position and finishing (a first sync
+  of a large account, a HubSpot query restarted at its 10,000-result window) can still miss
+  an object that was shown late, until that object changes again or
+  `memhouse provider sync <name> --full` is run.
 - **Polling.** Providers pull on a schedule. Nothing is received by webhook, so a change is
   seen within the interval, not at once.
 - **Fixed properties.** Each provider maps the properties listed above. Custom properties and

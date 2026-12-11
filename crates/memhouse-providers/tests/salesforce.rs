@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The Salesforce connector against its mock account, without the sync engine: what a change
+//! of the selected object types and a row that becomes visible late ask of the cursor.
+
+use memhouse_core::provider::{Change, ContextProvider, ProviderError, Secret};
+use memhouse_providers::http::{Api, ReqwestClient};
+use memhouse_providers::salesforce::{Salesforce, MODSTAMP_LAG_MS};
+use memhouse_providers::testing::MockAccount;
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+const TOKEN: &str = "salesforce-credential-77a1c0de42";
+
+fn provider(account: &MockAccount, objects: &[&str]) -> Salesforce {
+    let api = Api::bearer(Arc::new(ReqwestClient::new(10).unwrap()), &account.url, &Secret::new(TOKEN));
+    Salesforce::new(api, &objects.iter().map(|o| o.to_string()).collect::<Vec<_>>()).unwrap()
+}
+
+/// Pull until the provider says it is done: the ids handed over, and the cursor at the end.
+async fn drain(p: &Salesforce, from: Option<String>, limit: usize) -> Result<(Vec<String>, Option<String>), ProviderError> {
+    let (mut ids, mut cursor) = (vec![], from);
+    for _ in 0..200 {
+        let page = p.pull(cursor.as_deref(), limit).await?;
+        ids.extend(page.changes.iter().filter_map(|c| match c {
+            Change::Upsert(i) => Some(i.object.id.clone()),
+            Change::Delete(_) => None,
+        }));
+        cursor = Some(page.next_cursor);
+        if page.done {
+            return Ok((ids, cursor));
+        }
+    }
+    panic!("200 pulls and the provider is not done: the cursor does not move ({cursor:?})");
+}
+
+fn set(ids: &[String]) -> BTreeSet<&str> {
+    ids.iter().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn a_cursor_of_another_selection_starts_its_round_again_with_the_marks_kept() {
+    let account = MockAccount::start(TOKEN).await;
+    account.create_as("account", "001000000000000001", json!({ "Name": "Firm" }));
+    account.create_as("contact", "003000000000000001", json!({ "FirstName": "Vera", "LastName": "Stahl" }));
+    account.create_as("case", "500000000000000001", json!({ "Subject": "Refund", "Status": "New" }));
+    let all = provider(&account, &[]);
+    // Two pulls in: accounts and contacts are through, the cursor is at the cases.
+    let one = all.pull(None, 10).await.unwrap();
+    let two = all.pull(Some(&one.next_cursor), 10).await.unwrap();
+    assert!(two.next_cursor.contains("\"step\":2"), "{}", two.next_cursor);
+    // The same cursor read by a provider that pulls contacts only: with one query in its
+    // round, a position of 2 names none.
+    let contacts = provider(&account, &["contact"]);
+    let (ids, cursor) = drain(&contacts, Some(two.next_cursor.clone()), 10).await.expect("the round starts again");
+    assert_eq!(ids, ["003000000000000001"]);
+    // And by one that pulls everything again: the round starts over, and reaches the cases.
+    let (ids, _) = drain(&all, cursor, 10).await.unwrap();
+    assert!(ids.iter().any(|id| id == "500000000000000001"), "{ids:?}");
+    // A cursor of its own selection that names no query is still refused.
+    let foreign = two.next_cursor.replace("\"step\":2", "\"step\":9");
+    assert!(matches!(all.pull(Some(&foreign), 10).await, Err(ProviderError::Invalid(_))));
+}
+
+#[tokio::test]
+async fn a_row_that_becomes_visible_late_is_still_handed_over() {
+    let account = MockAccount::start(TOKEN).await;
+    account.create_as("account", "001000000000000001", json!({ "Name": "Slow" }));
+    account.create_as("account", "001000000000000002", json!({ "Name": "Fast" }));
+    // Stamped before `Fast`, in a transaction that has not committed when the query runs.
+    account.index("account", "001000000000000001", false);
+    let p = provider(&account, &["account"]);
+    let (first, cursor) = drain(&p, None, 10).await.unwrap();
+    assert_eq!(first, ["001000000000000002"]);
+    account.index("account", "001000000000000001", true);
+    let (second, cursor) = drain(&p, cursor, 10).await.unwrap();
+    assert!(second.iter().any(|id| id == "001000000000000001"), "handed over once it is visible: {second:?}");
+    // The mark does move on: once the newest row is far enough back, an old one is not read again.
+    for _ in 0..(MODSTAMP_LAG_MS / 1000 + 1) {
+        account.update("account", "001000000000000002", json!({ "Industry": "Retail" }));
+    }
+    let (_, cursor) = drain(&p, cursor, 10).await.unwrap();
+    let (later, _) = drain(&p, cursor, 10).await.unwrap();
+    assert_eq!(set(&later), set(&["001000000000000002".to_string()]), "only what lies within the margin is read again");
+}

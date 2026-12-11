@@ -283,11 +283,15 @@ again), and both go when their tenant is erased.
   own cursor (opaque), how its last sync ended, and the counters of the last run and of all
   runs. While `lease_until` is in the future a sync of it is under way, and only the sync
   that was given that lease writes the state; the store also keeps the last lease it gave
-  (`lease_last`), so that no lease value is given twice.
+  (`lease_last`), so that no lease value is given twice. A change of the configuration or of
+  `enabled` writes those columns only, never `state`, `next_due_at` of a provider that has
+  one, or the lease. `config.base_url` is `https://`; plain `http://` is accepted for
+  `localhost` and loopback addresses only, because the credential is sent to that URL.
 - **External id** `{tenant, provider, object, external_id, facet, subject, record_id,
   content_hash, status, external_updated_at, synced_at}`: one fact of one object of the
   outside system and the record that holds it, unique by tenant, provider, object, external
-  id and facet. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
+  id and facet. A sync writes its rows only while it holds the provider's lease, looked at in
+  the transaction that writes them. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
   empty on the row that stands for the object itself once it is deleted. `status` is `active`,
   `pending` (written, not committed by the gate), `deleted` or `held` (deleted outside; a
   legal hold keeps the record) or `erased` (deleted here). A row with one of the last three

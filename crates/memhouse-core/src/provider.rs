@@ -66,6 +66,36 @@ pub fn env_name_ok(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') && name.len() <= 64 && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// Whether `url` can be a provider's base URL: `https://`, a host and an optional path, without
+/// credentials, query or fragment. The credential is sent to it in a header, so plain `http://`
+/// is accepted only for this machine itself (`localhost`, a name under `.localhost`, a loopback
+/// address), which is where mock accounts and local test doubles listen: anywhere else the
+/// credential would cross a network unencrypted.
+pub fn base_url_ok(url: &str) -> Result<(), &'static str> {
+    let (rest, tls) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(r), _) => (r, true),
+        (_, Some(r)) => (r, false),
+        _ => return Err("base_url must start with https:// (http:// only for localhost)"),
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') || url.contains('?') || url.contains('#') {
+        return Err("base_url is a scheme, a host and an optional path: no credentials, query or fragment");
+    }
+    if tls {
+        return Ok(());
+    }
+    // `[::1]:9000`, `127.0.0.1:9000`, `localhost`: the host without its port.
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    let local = host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !local {
+        return Err("base_url must use https://: the credential is sent to it, and http:// is accepted only for localhost and loopback addresses");
+    }
+    Ok(())
+}
+
 /// A provider's name: lower-case letters, digits and `-`, as it appears in its principal's id
 /// (`agent:provider-<name>`) and in subjects.
 pub fn name_ok(name: &str) -> bool {
@@ -130,11 +160,7 @@ impl ProviderConfig {
             ));
         }
         if let Some(u) = &self.base_url {
-            let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).ok_or_else(|| error::invalid("base_url must start with https:// or http://"))?;
-            let host = rest.split('/').next().unwrap_or_default();
-            if host.is_empty() || host.contains('@') || u.contains('?') || u.contains('#') {
-                return Err(error::invalid("base_url is a scheme, a host and an optional path: no credentials, query or fragment"));
-            }
+            base_url_ok(u).map_err(error::invalid)?;
         }
         if self.subject_prefix.is_empty() || self.subject_prefix.len() > 80 || self.subject_prefix.contains('*') || self.subject_prefix.chars().any(char::is_control) {
             return Err(error::invalid("subject_prefix is 1 to 80 characters without * or control characters"));
@@ -241,7 +267,7 @@ pub struct ProviderRecord {
     /// The principal its writes are made as.
     pub principal_id: String,
     pub config: ProviderConfig,
-    /// A disabled provider is not scheduled and refuses a manual sync.
+    /// A disabled provider is not scheduled; a sync started by hand still runs.
     pub enabled: bool,
     pub state: SyncState,
     /// When the scheduler runs it next.
@@ -612,9 +638,27 @@ mod tests {
     fn a_base_url_carries_no_credentials() {
         let cfg = |u: &str| ProviderConfig { secret_env: "T".into(), subject_prefix: "p:".into(), base_url: Some(u.into()), ..Default::default() };
         assert!(cfg("https://acme.zendesk.com").check().is_ok());
-        assert!(cfg("http://127.0.0.1:9000/mock").check().is_ok());
         for bad in ["acme.zendesk.com", "https://user:pw@host", "https://host/x?token=1", "ftp://host", "https://"] {
             assert!(cfg(bad).check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_credential_is_not_sent_over_plain_http_except_to_this_machine() {
+        let cfg = |u: &str| ProviderConfig { secret_env: "T".into(), subject_prefix: "p:".into(), base_url: Some(u.into()), ..Default::default() };
+        for local in ["http://127.0.0.1:9000/mock", "http://localhost:8080", "http://LOCALHOST", "http://crm.localhost:9000/x", "http://[::1]:9000", "http://127.8.0.1"] {
+            assert!(cfg(local).check().is_ok(), "{local}");
+        }
+        for remote in [
+            "http://crm.example.test",
+            "http://acme.zendesk.com/api",
+            "http://localhost.example.test",
+            "http://127.0.0.1.example.test:9000",
+            "http://10.0.0.5:9000",
+            "http://[2001:db8::1]:9000",
+            "http://localhost:9000@example.test",
+        ] {
+            assert!(cfg(remote).check().is_err(), "{remote}");
         }
     }
 

@@ -10,6 +10,9 @@
 //!   from `GET /api/v2/tickets/<id>/comments.json`) as episodic memory, its status, priority
 //!   and type as facts that are superseded when they change. A ticket with the status
 //!   `deleted` is a deletion.
+//! - When tickets are pulled and users are not, users stay a type of the provider and their
+//!   export is still read for deletions only: a ticket is written into its requester's
+//!   subject, and a user deleted in Zendesk still erases that subject.
 //!
 //! Authentication is an API token with the account's e-mail address (HTTP Basic,
 //! `<email>/token:<token>`), or an OAuth access token (bearer) when no account is configured.
@@ -35,6 +38,11 @@ struct Cursor {
     users: Option<String>,
     #[serde(default)]
     tickets: Option<String>,
+    /// Where the users' export stands when it is read for deletions only (users are not
+    /// pulled). Kept apart from `users`: users whose facts were passed over here are still
+    /// ahead of that cursor when the configuration asks for users later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_deletions: Option<String>,
 }
 
 pub struct Zendesk {
@@ -170,7 +178,9 @@ impl Zendesk {
 impl ContextProvider for Zendesk {
     fn descriptor(&self) -> Descriptor {
         let mut d = descriptor();
-        d.objects.retain(|o| (o.name == "user" && self.users) || (o.name == "ticket" && self.tickets));
+        // Users also when only tickets are pulled: a ticket's owner is a user, and the sync
+        // engine leaves out an object whose owner's type the provider does not name.
+        d.objects.retain(|o| o.name == "user" || self.tickets);
         d
     }
 
@@ -179,16 +189,16 @@ impl ContextProvider for Zendesk {
         if c.phase > 1 {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
         }
-        if c.phase == 0 && !self.users {
-            c.phase = 1;
-        }
         let mut changes = vec![];
         let end = |v: &Value| v.get("end_of_stream").and_then(Value::as_bool).unwrap_or(true);
         if c.phase == 0 {
-            let v = self.export("users", &c.users, limit).await?;
-            changes.extend(v["users"].as_array().into_iter().flatten().filter_map(user_change));
+            // Without users in the selection the export is read all the same, for the users
+            // who are gone: their subjects hold the tickets that are pulled (TPL-07).
+            let at = if self.users { &mut c.users } else { &mut c.user_deletions };
+            let v = self.export("users", at, limit).await?;
+            changes.extend(v["users"].as_array().into_iter().flatten().filter_map(user_change).filter(|c| self.users || matches!(c, Change::Delete(_))));
             if let Some(next) = text(&v, "after_cursor") {
-                c.users = Some(next);
+                *at = Some(next);
             }
             let mut done = false;
             if end(&v) {
@@ -252,5 +262,17 @@ mod tests {
         assert!(item.facts[4].content.starts_with("On Zendesk ticket 3301 (\"Invoice shows the wrong plan\"), a support agent wrote: "));
         assert!(!item.partial);
         assert!(matches!(ticket_change(&serde_json::json!({ "id": 5, "status": "deleted" }), &[], true), Some(Change::Delete(_))));
+    }
+
+    #[test]
+    fn tickets_alone_keep_the_user_they_live_with() {
+        let api = Api::bearer(std::sync::Arc::new(crate::testing::NoNetwork), "https://acme.zendesk.com", &Secret::new("x"));
+        let names = |objects: &[&str]| -> Vec<&'static str> {
+            let objects: Vec<String> = objects.iter().map(|o| o.to_string()).collect();
+            Zendesk::new(api.clone(), &objects).unwrap().descriptor().objects.iter().map(|o| o.name).collect()
+        };
+        assert_eq!(names(&["ticket"]), ["user", "ticket"]);
+        assert_eq!(names(&["user"]), ["user"]);
+        assert_eq!(names(&[]), ["user", "ticket"]);
     }
 }

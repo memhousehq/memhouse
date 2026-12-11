@@ -3766,7 +3766,7 @@
             "type": "string"
           },
           "enabled": {
-            "description": "A disabled provider is not scheduled and refuses a manual sync.",
+            "description": "A disabled provider is not scheduled; a sync started by hand still runs.",
             "type": "boolean"
           },
           "ids": {

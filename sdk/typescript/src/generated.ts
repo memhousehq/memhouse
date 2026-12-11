@@ -1668,7 +1668,7 @@ export interface ProviderInfo {
   created_at: string;
   created_by: string;
   /**
-   * A disabled provider is not scheduled and refuses a manual sync.
+   * A disabled provider is not scheduled; a sync started by hand still runs.
    */
   enabled: boolean;
   /**

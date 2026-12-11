@@ -1421,7 +1421,7 @@ class _ProviderInfoRequired(TypedDict):
     created_at: str
     created_by: str
 
-    # A disabled provider is not scheduled and refuses a manual sync.
+    # A disabled provider is not scheduled; a sync started by hand still runs.
     enabled: bool
 
     # Rows of the id map by status (`active`, `pending`, `deleted`, `held`, `erased`).
