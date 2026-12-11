@@ -7,7 +7,7 @@
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::governance::DeletionStatus;
 use memhouse_core::intake::Job;
-use memhouse_core::provider::{ExternalStatus, ProviderConfig, ProviderRecord};
+use memhouse_core::provider::{ContextProvider, Descriptor, ExternalStatus, Page, ProviderConfig, ProviderError, ProviderRecord};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
 use memhouse_providers::sync::{principal_id, source_label, AddProvider, RunOptions, SyncJob, Syncer};
@@ -42,10 +42,45 @@ async fn world(tweak: impl FnOnce(&mut Config)) -> World {
     World { engine, account, syncer, _dir: dir }
 }
 
+type Hook = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// A connector that does something after each pull has its answer and before the sync
+/// engine gets it: what happens to a provider while one of its requests is on its way.
+struct AfterPull {
+    inner: Arc<dyn ContextProvider>,
+    then: Hook,
+}
+
+#[async_trait::async_trait]
+impl ContextProvider for AfterPull {
+    fn descriptor(&self) -> Descriptor {
+        self.inner.descriptor()
+    }
+
+    async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
+        let page = self.inner.pull(cursor, limit).await;
+        (self.then)().await;
+        page
+    }
+}
+
 impl World {
     async fn add(&self, kind: &str) -> ProviderRecord {
-        let config = ProviderConfig { base_url: Some(self.account.url.clone()), secret_env: "CRM_TOKEN".into(), subject_prefix: format!("{kind}:"), ..Default::default() };
+        self.add_with(kind, |_| {}).await
+    }
+
+    async fn add_with(&self, kind: &str, tweak: impl FnOnce(&mut ProviderConfig)) -> ProviderRecord {
+        let mut config = ProviderConfig { base_url: Some(self.account.url.clone()), secret_env: "CRM_TOKEN".into(), subject_prefix: format!("{kind}:"), ..Default::default() };
+        tweak(&mut config);
         self.syncer.add(AddProvider { tenant: None, name: kind.into(), kind: kind.into(), config }, "admin:test").await.unwrap()
+    }
+
+    /// A sync with its lease taken as `Syncer::sync` takes it, and a connector of the test's.
+    async fn leased(&self, name: &str) -> ProviderRecord {
+        let lease = self.engine.store.provider_lease(T, name, chrono::Utc::now(), 300).await.unwrap().expect("the provider is free");
+        let mut rec = self.engine.store.provider_get(T, name).await.unwrap().unwrap();
+        rec.lease_until = Some(lease);
+        rec
     }
 
     async fn sync(&self, name: &str) -> ProviderRecord {
@@ -186,6 +221,10 @@ async fn a_held_subject_survives_a_provider_deletion_until_the_hold_is_released(
     w.sync("hubspot").await;
     let rows = w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap();
     assert_eq!(rows.iter().find(|r| r.facet.is_empty()).unwrap().status, ExternalStatus::Deleted);
+    // The rows of its facts were kept back with it, and are not reported as held for ever.
+    assert!(rows.len() == 3 && rows.iter().all(|r| r.status == ExternalStatus::Deleted), "{:?}", rows.iter().map(|r| (&r.facet, r.status)).collect::<Vec<_>>());
+    let counts: HashMap<ExternalStatus, u64> = w.engine.store.external_id_counts(T, "hubspot").await.unwrap().into_iter().collect();
+    assert_eq!((counts.get(&ExternalStatus::Held), counts.get(&ExternalStatus::Deleted)), (None, Some(&3)));
 }
 
 #[tokio::test]
@@ -267,7 +306,13 @@ async fn a_credential_never_reaches_the_state_the_audit_log_or_the_stored_row() 
 
 #[tokio::test]
 async fn a_rate_limit_backs_off_keeps_the_cursor_and_resumes() {
-    let w = world(|c| c.providers.page_size = 2).await;
+    // A short interval, so that the wait after one failure (a quarter of it) is far below the
+    // Retry-After: only the header can explain a wait of two minutes.
+    let w = world(|c| {
+        c.providers.page_size = 2;
+        c.providers.interval_secs = 60;
+    })
+    .await;
     w.add("hubspot").await;
     for i in 0..5 {
         w.account.create("contact", json!({ "firstname": format!("N{i}"), "lastname": "Roe" }));
@@ -281,7 +326,7 @@ async fn a_rate_limit_backs_off_keeps_the_cursor_and_resumes() {
     assert_eq!((limited.state.status.as_str(), limited.state.failures), ("rate_limited", 1));
     assert_eq!(limited.state.cursor, partial.state.cursor, "the cursor is where the last good page left it");
     let wait = (limited.next_due_at.unwrap() - chrono::Utc::now()).num_seconds();
-    assert!((115..=3600).contains(&wait), "waits at least the Retry-After: {wait}");
+    assert!((115..=125).contains(&wait), "waits the Retry-After, not its own backoff of 15 s: {wait}");
     // The scheduler does not pick it up while it waits.
     let job = SyncJob::new(w.syncer.clone()).with_poll(std::time::Duration::ZERO);
     assert!(!job.run_once().await.unwrap());
@@ -379,4 +424,277 @@ async fn a_deleted_owner_takes_its_subject_even_when_only_its_tickets_were_writt
     w.sync("hubspot").await;
     assert_eq!(w.engine.store.deletions(T, None, 50).await.unwrap().len(), before);
     assert!(w.engine.store.external_ids_of(T, "hubspot", "contact", &unseen).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tickets_pulled_without_contacts_still_live_and_die_with_their_contact() {
+    let w = world(|_| {}).await;
+    w.add_with("hubspot", |c| c.objects = vec!["ticket".into()]).await;
+    let contact = w.account.create("contact", json!({ "firstname": "Kim", "lastname": "Sato" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "No invoice", "content": "The invoice for May never came.", "hs_pipeline_stage": "1" }));
+    let alone = w.account.create("ticket", json!({ "subject": "Feature wish", "hs_pipeline_stage": "1" }));
+    w.account.set_owner("ticket", &ticket, &contact);
+    let subject = format!("hubspot:contact:{contact}");
+    let r = w.sync("hubspot").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.skipped), ("ok", 0), "{:?}", r.state);
+    // The ticket is in its contact's subject; the contact's own facts were not asked for.
+    let held: Vec<String> = w.committed(&subject).await;
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.iter().all(|c| c.contains("HubSpot ticket")));
+    assert_eq!(w.committed(&format!("hubspot:ticket:{alone}")).await.len(), 2);
+    // The contact is deleted in HubSpot: its subject goes, though contacts are not pulled.
+    w.account.delete("contact", &contact);
+    let r = w.sync("hubspot").await;
+    assert_eq!((r.state.last.erased, r.state.last.deleted), (1, 2), "{:?}", r.state.last);
+    assert!(w.records(&subject).await.is_empty());
+    assert_eq!(w.committed(&format!("hubspot:ticket:{alone}")).await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_cursor_survives_a_change_of_the_object_types() {
+    let w = world(|c| c.providers.page_size = 2).await;
+    w.add("hubspot").await;
+    for i in 0..3 {
+        w.account.create("contact", json!({ "firstname": format!("C{i}"), "lastname": "Lund" }));
+    }
+    w.account.create("company", json!({ "name": "Lund & Co" }));
+    let tickets: Vec<String> = (0..3).map(|i| w.account.create("ticket", json!({ "subject": format!("Question {i}"), "hs_pipeline_stage": "1" }))).collect();
+    // Two pages: the contacts, and the cursor is at the companies (the second query of six).
+    let two = RunOptions { max_pages: 2, ..RunOptions::of(&w.engine.cfg.providers) };
+    let partial = w.syncer.sync(None, "hubspot", two).await.unwrap();
+    assert_eq!(partial.state.status, "partial");
+    assert!(partial.state.cursor.as_deref().is_some_and(|c| c.contains("\"step\":1")), "{:?}", partial.state.cursor);
+    // Now only tickets are asked for. The stored cursor is kept, and counts queries of the old
+    // selection: read as one of the new, its second query is the tickets' recycle bin, and
+    // the tickets themselves would never be asked for.
+    let changed = w.add_with("hubspot", |c| c.objects = vec!["ticket".into()]).await;
+    assert_eq!(changed.state.cursor, partial.state.cursor, "changing the configuration does not write the state");
+    let r = w.sync("hubspot").await;
+    assert_eq!(r.state.status, "ok", "{:?}", r.state.error);
+    for t in &tickets {
+        assert_eq!(w.committed(&format!("hubspot:ticket:{t}")).await.len(), 2, "ticket {t}");
+    }
+    // And back to everything: the contacts' watermark was kept, so they are not pulled anew
+    // from the beginning, and the companies, never reached before, are pulled now.
+    w.add("hubspot").await;
+    let r = w.sync("hubspot").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.created), ("ok", 1), "{:?}", r.state);
+}
+
+#[tokio::test]
+async fn a_disabled_provider_is_not_scheduled_and_still_syncs_by_hand() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let id = w.account.create("contact", json!({ "firstname": "Lea", "lastname": "Winter" }));
+    let off = w.syncer.set_enabled(None, "hubspot", false, "admin:test").await.unwrap();
+    assert!(!off.enabled);
+    let job = SyncJob::new(w.syncer.clone()).with_poll(std::time::Duration::ZERO);
+    assert!(!job.run_once().await.unwrap(), "due, but its scheduled syncs are off");
+    let r = w.sync("hubspot").await;
+    assert_eq!((r.state.status.as_str(), r.enabled), ("ok", false));
+    assert_eq!(w.committed(&format!("hubspot:contact:{id}")).await.len(), 1);
+    assert!(w.syncer.set_enabled(None, "no-such", true, "admin:test").await.is_err());
+}
+
+#[tokio::test]
+async fn a_provider_removed_while_it_pulls_writes_nothing_and_the_sync_fails() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let id = w.account.create("contact", json!({ "firstname": "Max", "lastname": "Field", "lifecyclestage": "lead" }));
+    let mut rec = w.leased("hubspot").await;
+    let inner = w.syncer.build(&rec).unwrap();
+    // The answer of the first request is on its way when an administrator removes the provider.
+    let syncer = w.syncer.clone();
+    let then: Hook = Box::new(move || {
+        let syncer = syncer.clone();
+        Box::pin(async move {
+            syncer.remove(None, "hubspot", "admin:test").await.unwrap();
+        })
+    });
+    let out = w.syncer.run_with(&mut rec, &AfterPull { inner, then }, RunOptions::of(&w.engine.cfg.providers)).await;
+    // Nothing of the page was written: no record as the removed provider, no row of its map.
+    assert!(w.records(&format!("hubspot:contact:{id}")).await.is_empty());
+    assert!(w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap().is_empty());
+    let log = w.engine.store.audit_log(T, 500).await.unwrap();
+    assert!(!log.iter().any(|e| e.action.starts_with("memory.")), "{:?}", log.iter().map(|e| &e.action).collect::<Vec<_>>());
+    // And the caller is not handed a record as if its outcome had been saved.
+    let e = out.unwrap_err();
+    assert!(format!("{e:#}").contains("could not be saved"), "{e:#}");
+    assert_eq!(rec.state.status, "error");
+    assert!(rec.state.error.as_deref().is_some_and(|w| w.contains("was removed")), "{:?}", rec.state.error);
+}
+
+#[tokio::test]
+async fn a_principal_disabled_while_the_provider_pulls_stops_the_sync_before_it_writes() {
+    let w = world(|_| {}).await;
+    let added = w.add("hubspot").await;
+    let id = w.account.create("contact", json!({ "firstname": "Nia", "lastname": "Brook" }));
+    let mut rec = w.leased("hubspot").await;
+    let inner = w.syncer.build(&rec).unwrap();
+    let (engine, principal) = (w.engine.clone(), added.principal_id.clone());
+    let then: Hook = Box::new(move || {
+        let (engine, principal) = (engine.clone(), principal.clone());
+        Box::pin(async move {
+            engine.principal_set_disabled(T, &principal, true, "admin:test").await.unwrap();
+        })
+    });
+    w.syncer.run_with(&mut rec, &AfterPull { inner, then }, RunOptions::of(&w.engine.cfg.providers)).await.unwrap();
+    assert_eq!(rec.state.status, "disabled");
+    assert!(w.records(&format!("hubspot:contact:{id}")).await.is_empty());
+    // The outcome was saved and the lease released: the provider is there, with that status.
+    let stored = w.engine.store.provider_get(T, "hubspot").await.unwrap().unwrap();
+    assert_eq!((stored.state.status.as_str(), stored.lease_until, stored.state.cursor), ("disabled", None, None));
+}
+
+#[tokio::test]
+async fn a_sync_that_lost_its_lease_writes_nothing_to_the_map() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let id = w.account.create("contact", json!({ "firstname": "Oda", "lastname": "Lind" }));
+    let mut rec = w.leased("hubspot").await;
+    let inner = w.syncer.build(&rec).unwrap();
+    // While the first request is on its way, the lease runs out and another sync takes the
+    // provider: it holds a later lease when the first one's page arrives.
+    let (store, mine) = (w.engine.store.clone(), rec.lease_until.unwrap());
+    let then: Hook = Box::new(move || {
+        let store = store.clone();
+        Box::pin(async move {
+            let taken = store.provider_lease(T, "hubspot", mine + chrono::Duration::seconds(1), 300).await.unwrap();
+            assert!(taken.is_some_and(|l| l > mine));
+        })
+    });
+    let out = w.syncer.run_with(&mut rec, &AfterPull { inner, then }, RunOptions::of(&w.engine.cfg.providers)).await;
+    assert!(out.is_err(), "the late sync's outcome is not saved over the holder's");
+    assert!(w.records(&format!("hubspot:contact:{id}")).await.is_empty());
+    assert!(w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap().is_empty());
+    let stored = w.engine.store.provider_get(T, "hubspot").await.unwrap().unwrap();
+    assert!(stored.lease_until.is_some_and(|l| l > mine) && stored.state.status == "never", "the holder's row is untouched: {stored:?}");
+}
+
+#[tokio::test]
+async fn a_ticket_given_to_another_contact_moves_to_that_contacts_subject() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let a = w.account.create("contact", json!({ "firstname": "Pia", "lastname": "Holm" }));
+    let b = w.account.create("contact", json!({ "firstname": "Rui", "lastname": "Costa" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Wrong address", "content": "My parcel went to the old address.", "hs_pipeline_stage": "1" }));
+    w.account.set_owner("ticket", &ticket, &a);
+    let (of_a, of_b) = (format!("hubspot:contact:{a}"), format!("hubspot:contact:{b}"));
+    w.sync("hubspot").await;
+    assert_eq!((w.committed(&of_a).await.len(), w.committed(&of_b).await.len()), (3, 1));
+
+    // The ticket is associated with the other contact; none of its facts reads differently.
+    w.account.set_owner("ticket", &ticket, &b);
+    let moved = w.sync("hubspot").await;
+    assert_eq!(moved.state.status, "ok", "{:?}", moved.state.error);
+    assert_eq!((moved.state.last.created, moved.state.last.deleted, moved.state.last.superseded), (2, 2, 0), "{:?}", moved.state.last);
+    let (in_a, in_b) = (w.records(&of_a).await, w.committed(&of_b).await);
+    assert!(
+        in_a.len() == 1 && !in_a[0].content.contains("ticket"),
+        "nothing of the ticket is left with the first contact: {:?}",
+        in_a.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+    assert_eq!(in_b.iter().filter(|c| c.contains(&format!("HubSpot ticket {ticket}"))).count(), 2, "{in_b:?}");
+    // The map and the records agree on the subject.
+    let rows = w.engine.store.external_ids_of(T, "hubspot", "ticket", &ticket).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        assert_eq!((r.subject.as_str(), r.status), (of_b.as_str(), ExternalStatus::Active));
+        assert_eq!(w.engine.get_record(T, r.record_id.unwrap()).await.unwrap().unwrap().subject, of_b);
+    }
+    // Nothing more to do next time.
+    let idle = w.sync("hubspot").await;
+    assert_eq!((idle.state.last.created, idle.state.last.deleted), (0, 0));
+
+    // A change of the ticket is a revision in the new subject.
+    w.account.update("ticket", &ticket, json!({ "hs_pipeline_stage": "4" }));
+    let changed = w.sync("hubspot").await;
+    assert_eq!(changed.state.last.superseded, 1, "{:?}", changed.state.last);
+    assert!(w.committed(&of_b).await.iter().any(|c| c.contains("pipeline stage 4")));
+
+    // Deleting the first contact does not take the ticket; deleting the second does.
+    w.account.delete("contact", &a);
+    w.sync("hubspot").await;
+    assert_eq!(w.committed(&of_b).await.len(), 3);
+    w.account.delete("contact", &b);
+    w.sync("hubspot").await;
+    assert!(w.records(&of_b).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_revision_whose_map_row_was_lost_is_not_made_again() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let id = w.account.create("contact", json!({ "firstname": "Sam", "lastname": "Okoye", "lifecyclestage": "lead" }));
+    let subject = format!("hubspot:contact:{id}");
+    w.sync("hubspot").await;
+    let row = |rows: Vec<memhouse_core::provider::ExternalId>| rows.into_iter().find(|r| r.facet == "lifecyclestage").unwrap();
+    let before = row(w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap());
+    w.account.update("contact", &id, json!({ "lifecyclestage": "customer" }));
+    let second = w.sync("hubspot").await;
+    assert_eq!(second.state.last.superseded, 1);
+    let after = row(w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap());
+    assert_ne!(after.record_id, before.record_id);
+    let versions = w.records(&subject).await.len();
+    // What a sync leaves when it stops between the revision and the map: the new record is
+    // committed, and the map still names the old record with the old hash. (A later fact of
+    // the same object failing, or the process ending, does this; here the row is put back.)
+    w.engine.store.external_ids_put(std::slice::from_ref(&before)).await.unwrap();
+    let replay = w.syncer.sync(None, "hubspot", RunOptions { full: true, ..RunOptions::of(&w.engine.cfg.providers) }).await.unwrap();
+    assert_eq!((replay.state.last.superseded, replay.state.last.created), (0, 0), "{:?}", replay.state.last);
+    assert_eq!(w.records(&subject).await.len(), versions, "no second, identical version");
+    let repaired = row(w.engine.store.external_ids_of(T, "hubspot", "contact", &id).await.unwrap());
+    assert_eq!((repaired.record_id, repaired.content_hash, repaired.status), (after.record_id, after.content_hash, ExternalStatus::Active));
+    // A real change after that revises the current record, once.
+    w.account.update("contact", &id, json!({ "lifecyclestage": "evangelist" }));
+    let third = w.sync("hubspot").await;
+    assert_eq!(third.state.last.superseded, 1);
+    assert_eq!(w.records(&subject).await.len(), versions + 1);
+}
+
+#[tokio::test]
+async fn a_credential_is_not_sent_to_a_remote_host_over_plain_http() {
+    let w = world(|_| {}).await;
+    let remote = ProviderConfig { base_url: Some("http://crm.example.test".into()), secret_env: "CRM_TOKEN".into(), subject_prefix: "hubspot:".into(), ..Default::default() };
+    let e = w.syncer.add(AddProvider { tenant: None, name: "hubspot".into(), kind: "hubspot".into(), config: remote.clone() }, "admin:test").await.unwrap_err();
+    assert!(format!("{e:#}").contains("https://"), "{e:#}");
+    assert!(w.engine.store.provider_get(T, "hubspot").await.unwrap().is_none());
+    // A row that holds such a URL anyway (stored by another build, copied in) is not built
+    // into a connector: no request carries the credential.
+    let http = Arc::new(memhouse_providers::http::ReqwestClient::new(5).unwrap());
+    let e = memhouse_providers::build("hubspot", &remote, memhouse_core::provider::Secret::new(TOKEN), http).err().expect("refused");
+    assert!(e.to_string().contains("https://") && !e.to_string().contains(TOKEN), "{e}");
+}
+
+#[tokio::test]
+async fn zendesk_tickets_pulled_without_users_still_live_and_die_with_their_requester() {
+    let w = world(|_| {}).await;
+    w.add_with("zendesk", |c| c.objects = vec!["ticket".into()]).await;
+    let user = w.account.create("user", json!({ "name": "Tess Arden", "role": "end-user", "time_zone": "Oslo" }));
+    let other = w.account.create("user", json!({ "name": "Uwe Brandt", "role": "end-user" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Cannot log in", "description": "The login page sends me back.", "status": "open" }));
+    w.account.set_owner("ticket", &ticket, &user);
+    let subject = format!("zendesk:user:{user}");
+    let r = w.sync("zendesk").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.skipped), ("ok", 0), "{:?}", r.state);
+    // The ticket is in its requester's subject; the users' own facts were not asked for.
+    let held = w.committed(&subject).await;
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.iter().all(|c| c.contains("Zendesk ticket")));
+    assert!(w.records(&format!("zendesk:user:{other}")).await.is_empty());
+
+    // Users are asked for as well from now on: those passed over before are still pulled.
+    w.add("zendesk").await;
+    let r = w.sync("zendesk").await;
+    assert_eq!(r.state.status, "ok", "{:?}", r.state.error);
+    assert_eq!(w.committed(&subject).await.len(), 4);
+    assert_eq!(w.committed(&format!("zendesk:user:{other}")).await.len(), 1);
+
+    // Back to tickets alone, and the requester is deleted in Zendesk: the subject goes.
+    w.add_with("zendesk", |c| c.objects = vec!["ticket".into()]).await;
+    w.account.delete("user", &user);
+    let r = w.sync("zendesk").await;
+    assert_eq!(r.state.last.erased, 1, "{:?}", r.state.last);
+    assert!(w.records(&subject).await.is_empty());
+    assert_eq!(w.committed(&format!("zendesk:user:{other}")).await.len(), 1);
 }
