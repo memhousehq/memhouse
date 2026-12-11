@@ -41,6 +41,7 @@ flowchart BT
     kit --> core
     prov[memhouse-providers<br/>sync engine · HubSpot, Zendesk, Salesforce, Shopify · importers · mock accounts]
     prov --> core
+    server --> prov
     cli --> prov
     bench --> kit
     pg --> core

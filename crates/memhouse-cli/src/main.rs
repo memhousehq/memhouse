@@ -310,6 +310,11 @@ enum Cmd {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// Context providers: connectors that keep memory in step with HubSpot, Zendesk, Salesforce or Shopify
+    Provider {
+        #[command(subcommand)]
+        cmd: provider::ProviderCmd,
+    },
     /// Back up a Lite installation: a consistent snapshot of the database, the canonical export and the deletion ledger.
     /// On Postgres (backed up with its own tools), `--ledger-only` writes the deletion ledger to keep beside the backups
     Backup {
@@ -855,6 +860,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let r = memhouse_core::format::export(&eng, &mut *w, &tenant, subject.as_deref()).await?;
             w.flush()?;
             eprintln!("exported {} records, {} links and {} policies (Memory Format v{})", r.records, r.links, r.policies, memhouse_core::format::VERSION);
+        }
+        // Needs no database: what this build can connect to.
+        Cmd::Provider { cmd: provider::ProviderCmd::Kinds } => provider::kinds(),
+        Cmd::Provider { cmd } => {
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            provider::run(&eng, cmd).await?;
         }
         Cmd::Import { file, format, subject, dry_run, json, report } if format != "memhouse" => {
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;
