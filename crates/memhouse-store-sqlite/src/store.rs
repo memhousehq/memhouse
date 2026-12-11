@@ -760,7 +760,7 @@ impl Store for SqliteStore {
         self.provider_claim(now, lease_secs)
     }
 
-    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<bool> {
+    async fn provider_lease(&self, tenant: &str, name: &str, now: chrono::DateTime<chrono::Utc>, lease_secs: u64) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
         self.provider_take(tenant, name, now, lease_secs)
     }
 
@@ -770,10 +770,11 @@ impl Store for SqliteStore {
         name: &str,
         state: &memhouse_core::provider::SyncState,
         next_due_at: Option<chrono::DateTime<chrono::Utc>>,
+        held: chrono::DateTime<chrono::Utc>,
         release: bool,
         lease_secs: u64,
-    ) -> anyhow::Result<()> {
-        self.provider_state(tenant, name, state, next_due_at, release, lease_secs)
+    ) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        self.provider_state(tenant, name, state, next_due_at, held, release, lease_secs)
     }
 
     async fn external_ids_put(&self, rows: &[memhouse_core::provider::ExternalId]) -> anyhow::Result<()> {

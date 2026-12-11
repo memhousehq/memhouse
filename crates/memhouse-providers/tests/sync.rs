@@ -304,11 +304,11 @@ async fn the_job_runs_what_is_due_and_two_syncs_of_one_provider_exclude_each_oth
     let rec = w.engine.store.provider_get(T, "zendesk").await.unwrap().unwrap();
     assert!(rec.lease_until.is_none() && rec.next_due_at.unwrap() > chrono::Utc::now() + chrono::Duration::seconds(800));
     // While a sync holds the lease, another is refused.
-    assert!(w.engine.store.provider_lease(T, "zendesk", chrono::Utc::now(), 300).await.unwrap());
+    let lease = w.engine.store.provider_lease(T, "zendesk", chrono::Utc::now(), 300).await.unwrap().expect("the provider is free");
     let e = w.syncer.sync(None, "zendesk", RunOptions::of(&w.engine.cfg.providers)).await.unwrap_err();
     assert_eq!(memhouse_core::error::code_of(&e), memhouse_core::error::ErrorCode::Conflict);
     // Disabled: not scheduled.
-    w.engine.store.provider_progress(T, "zendesk", &rec.state, Some(chrono::Utc::now()), true, 0).await.unwrap();
+    w.engine.store.provider_progress(T, "zendesk", &rec.state, Some(chrono::Utc::now()), lease, true, 0).await.unwrap();
     w.syncer.set_enabled(None, "zendesk", false, "admin:test").await.unwrap();
     assert!(!job.run_once().await.unwrap());
 }
