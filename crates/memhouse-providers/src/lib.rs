@@ -44,6 +44,10 @@ pub fn descriptor(kind: &str) -> Option<Descriptor> {
 pub fn build(kind: &str, cfg: &ProviderConfig, secret: Secret, http: Arc<dyn HttpClient>) -> anyhow::Result<Arc<dyn ContextProvider>> {
     let d = descriptor(kind).ok_or_else(|| anyhow::anyhow!("unknown provider kind {kind:?} (known: {})", KINDS.join(", ")))?;
     let base = cfg.base_url.as_deref().or(d.default_base_url).ok_or_else(|| anyhow::anyhow!("{kind} needs a base URL"))?;
+    // Looked at again where the credential meets the URL, not only when the provider was
+    // added: a row stored by an earlier build, or copied in, never sends its credential over
+    // plain HTTP to another machine.
+    memhouse_core::provider::base_url_ok(base).map_err(|why| anyhow::anyhow!(why))?;
     Ok(match kind {
         hubspot::KIND => Arc::new(hubspot::HubSpot::new(Api::bearer(http, base, &secret), &cfg.objects)?),
         zendesk::KIND => {
