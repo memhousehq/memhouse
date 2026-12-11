@@ -144,8 +144,8 @@ framework invokes it, with no model in the loop:
 |---|---|---|
 | [`driver_openai_agents.py`](../sdk/python/conformance/driver_openai_agents.py) | the function tool's `on_invoke_tool`, with a tool context and the arguments as JSON text, as the runner calls it for a model's tool call | the run hook `on_agent_end`, with the user message as the run's input and the reply as the final output |
 | [`driver_langgraph.py`](../sdk/python/conformance/driver_langgraph.py) | a compiled graph of one `ToolNode` with the adapter's tools, given an assistant message that carries the tool call | a compiled graph of the adapter's propose node, given the user message and the reply, with the session as the run's thread |
-| `driver_pydantic_ai.py` | the toolset's `call_tool`, with a run context and the arguments validated by the tool's own validator, as the agent calls it for a model's tool call | the capability's `after_run` hook, with the user message as the run's prompt and the reply as the run's output |
-| `driver_llamaindex.py` | the function tool's `acall` with the arguments, as an agent calls it for a model's tool call | the adapter's memory is put the user message and then the reply, as an agent does at the start and at the end of a run |
+| [`driver_pydantic_ai.py`](../sdk/python/conformance/driver_pydantic_ai.py) | the toolset's `call_tool`, with a run context and the arguments validated by the tool's own validator, as the agent calls it for a model's tool call | the capability's `after_run` hook, with the user message as the run's prompt and the reply as the run's output |
+| [`driver_llamaindex.py`](../sdk/python/conformance/driver_llamaindex.py) | the function tool's `acall` with the arguments, as an agent calls it for a model's tool call | the adapter's memory is put the user message and then the reply, as an agent does at the start and at the end of a run |
 
 The request's `subject`, `session_id` and `wait` are what the adapter's memory object is built
 with; the rest are the tool call's arguments. The result is the API's answer as the adapter

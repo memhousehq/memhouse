@@ -260,23 +260,28 @@ releases the file.
 
 ## Framework adapters
 
-The Python SDK has adapters for two agent frameworks. An adapter gives the memory tools and the
+The Python SDK has adapters for four agent frameworks. An adapter gives the memory tools and the
 lifecycle hooks the form its framework expects, so that an agent built with it gets MemHouse
-memory without writing the glue. More adapters are planned in roadmap goal G23.
+memory without writing the glue.
 
 | Framework | Module | Extra | Tested with |
 |---|---|---|---|
 | [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/) | `memhouse.adapters.openai_agents` | `memhouse[openai-agents]` | `openai-agents` 0.26.0 |
 | [LangGraph](https://langchain-ai.github.io/langgraph/) | `memhouse.adapters.langgraph` | `memhouse[langgraph]` | `langgraph` 1.2.24 (`langchain-core` 1.8.4) |
+| [Pydantic AI](https://ai.pydantic.dev/) | `memhouse.adapters.pydantic_ai` | `memhouse[pydantic-ai]` | `pydantic-ai-slim` 2.77.0 (`pydantic` 2.14.4) |
+| [LlamaIndex](https://docs.llamaindex.ai/) | `memhouse.adapters.llamaindex` | `memhouse[llamaindex]` | `llama-index-core` 0.14.26 (`llama-index-workflows` 2.26.1) |
 
 ```bash
-uv add "./sdk/python[openai-agents]"      # or [langgraph], or both
+uv add "./sdk/python[openai-agents]"      # or [langgraph], [pydantic-ai], [llamaindex], or several
 ```
 
-The frameworks need **Python 3.10 or newer**, and so do the adapters; the rest of the SDK keeps
-working on 3.9 and still has no dependencies. Importing an adapter without its framework raises
-an `ImportError` that names the extra. The versions in the table are the ones the adapters were
-tested with (on Python 3.12), and the lowest the extras accept.
+The frameworks need **Python 3.10 or newer**, and so do the adapters; the tested versions of
+Pydantic AI and LlamaIndex need **3.11 or newer**, so their extras install nothing on 3.10. The
+rest of the SDK keeps working on 3.9 and still has no dependencies. Importing an adapter
+without its framework raises an `ImportError` that names the extra. The versions in the table
+are the ones the adapters were tested with (on Python 3.12), and the lowest the extras accept.
+The extras `pydantic-ai` and `llamaindex` depend on `pydantic-ai-slim` and `llama-index-core`,
+the frameworks without any model provider's package: add the one for your model yourself.
 
 **Adapters hold no enforcement.** An adapter only calls the SDK's client and `MemoryHooks`: it
 builds a request from what the framework hands it and returns the API's answer. It has no
@@ -286,7 +291,7 @@ API directly ([the hooks hold no enforcement](#the-hooks-hold-no-enforcement)). 
 [conformance run](#tests-and-the-conformance-run) shows it: the profile scenario gives the same
 outcome at every step through each adapter as through plain REST.
 
-Both adapters offer the same four **memory tools** to the model: `remember(content, kind?)`,
+All adapters offer the same four **memory tools** to the model: `remember(content, kind?)`,
 `recall(query, k?)`, `revise(id, content)` and `forget(id)`. Each is one API call of the same
 name on the subject the tools are bound to, and returns the API's answer as JSON. With
 `wait=True` the answer of `remember` and `revise` carries the write gate's decision, so the
@@ -422,6 +427,112 @@ run unchanged on this one.
 
 Example: [`sdk/python/examples/langgraph_example.py`](../sdk/python/examples/langgraph_example.py).
 
+### Pydantic AI
+
+`MemHouseMemory(client, subject, session_id=None, *, wait=False, source=None,
+buffer_turns=False, recall_options=None, tool_results=True)` is the memory of one conversation
+about one subject, as a Pydantic AI capability:
+
+| Part | What it is in Pydantic AI | What it does |
+|---|---|---|
+| `memory` itself | a capability (`AbstractCapability`), for `Agent(..., capabilities=[memory])` or `agent.run(..., capabilities=[memory])` | gives the agent the toolset and the three hooks below |
+| `memory.toolset` | a `FunctionToolset` | the four memory tools. Also `memory_toolset(client, subject, wait=False)` on its own, for `Agent(..., toolsets=[...])` |
+| `before_model_request` | capability hook | before each model request: `recall` for the latest user message; the rendered memories are added to the instructions of that request |
+| `after_run` | capability hook | `ingest` of the turn (the run's user prompt and its output) |
+| `after_tool_execute` | capability hook | `remember` of a tool's result |
+| `await memory.end_session()` | called by you: the framework has no such event | `ingest` of the turns buffered with `buffer_turns` |
+
+```python
+from pydantic_ai import Agent
+from memhouse import MemHouse
+from memhouse.adapters.pydantic_ai import MemHouseMemory
+
+memory = MemHouseMemory(MemHouse(), "customer:acme", session_id="ticket-8812")
+agent = Agent("<model>", instructions="You are a support agent.", tools=[crm_lookup], capabilities=[memory])
+
+result = await agent.run("When does Acme renew?")
+await memory.end_session()
+```
+
+- A `MemHouseMemory` belongs to one conversation. An agent that serves many is built without
+  it and given one per run: `agent.run(prompt, capabilities=[memory])`.
+- `tool_results`, `recall_options`, `memory.hooks` and `memory.last_turn` are as for the
+  [OpenAI Agents SDK](#openai-agents-sdk) adapter. An output or a tool result that is not text
+  is proposed as JSON.
+- The recall runs before every model request of a run, so a run with tool calls recalls more
+  than once, with the same query. The query is the run's user prompt (its text parts), or, in a
+  run without one that continues a message history, the latest user prompt of the history.
+- The memories are added to the instructions of that request only, after the agent's own. The
+  framework records the instructions it sent with each request in the message history, these
+  included. They are text from memory in the place where the framework puts instructions; what
+  may be in them is decided by the engine, not here.
+- An error answer of the API in a tool (an unknown id, say) is raised as the framework's
+  `ModelRetry`, with the API's error code and message: the model gets that text and may call the
+  tool again, within the framework's retry limit. Any other failure is raised as it is.
+- There is **no message-history store**. A run's `message_history` has to come back exactly as
+  the framework wrote it, tool calls included. MemHouse stores turns as governed memory, which
+  is something else. Keep the messages where you keep them now, and use the adapter for memory.
+- Tested with `agent.run`, `agent.run_sync`, `agent.run_stream` and `agent.iter`.
+
+Example: [`sdk/python/examples/pydantic_ai_example.py`](../sdk/python/examples/pydantic_ai_example.py).
+
+### LlamaIndex
+
+`MemHouseMemory.from_client(client, subject, session_id=None, *, wait=False, source=None,
+recall_options=None, tool_results=True, **memory_options)` is the memory of one conversation
+about one subject, as a LlamaIndex `Memory`:
+
+| Part | What it is in LlamaIndex | What it does |
+|---|---|---|
+| `memory` itself | a `Memory`, for `agent.run(..., memory=memory)` | keeps the chat history as the framework does (its chat store). When the assistant's reply to the latest user message is put: `ingest` of that round. When a tool message is put: `remember` of the tool's result |
+| `memory.tools` | `FunctionTool`s | the four memory tools. Also `memory_tools(client, subject, wait=False)` on its own |
+| `MemHouseMemoryBlock(client, subject, session_id=None, *, wait=False, source=None, recall_options=None, **block_fields)` | a `BaseMemoryBlock`; the first block of `memory`, or a block of a `Memory` of your own | read (before a model call): `recall` for the latest user message; the `Memory` puts the rendered memories into the prompt. Put (messages that leave a `Memory`'s short-term history): `ingest` of each round among them |
+
+```python
+from llama_index.core.agent.workflow import FunctionAgent
+from memhouse import MemHouse
+from memhouse.adapters.llamaindex import MemHouseMemory
+
+memory = MemHouseMemory.from_client(MemHouse(), "customer:acme", session_id="ticket-8812")
+agent = FunctionAgent(llm=llm, system_prompt="You are a support agent.", tools=[*memory.tools, crm_lookup])
+
+response = await agent.run(user_msg="When does Acme renew?", memory=memory)
+```
+
+- `memory_options` are further arguments of `Memory.from_defaults` (`token_limit`, `chat_store`,
+  `insert_method`, more `memory_blocks`, ...). `tool_results`, `recall_options`, `memory.hooks`
+  and `memory.last_turn` are as for the [OpenAI Agents SDK](#openai-agents-sdk) adapter. Turns
+  are never buffered, so there is nothing to send at the end of a session.
+- **Two ways to write turns; use one.** `MemHouseMemory` proposes a round as soon as its reply
+  is put, which an agent does at the end of each run. A `MemHouseMemoryBlock` in a `Memory` of
+  your own gets a round only when it leaves the short-term history, which with the framework's
+  default token limit is many turns later: until then MemHouse has not seen it. Inside
+  `MemHouseMemory` the block only recalls (`accept_short_term_memory=False`), so no round is
+  proposed twice.
+- The recall runs each time the agent reads the memory before a model call, so a run with tool
+  calls recalls more than once, with the same query. Nothing is recalled when the latest
+  message is not the user's (the agent also reads the memory after the reply).
+- The `Memory` puts the block's text into a system message, inside `<memory><memhouse>` tags
+  (its template), or into the user message with `insert_method`. The block has priority 0, which
+  a `Memory` never truncates: size it with `recall_options={"token_budget": ...}`. At another
+  priority a `Memory` over its token limit drops the block whole.
+- A tool's result is proposed when the agent puts the run's messages, at the end of the run,
+  not when the tool returns. Its tool name is read from the tool call the framework recorded
+  in the assistant message; a result without one goes under the name `tool`.
+- A round is the latest user message and the next assistant message that has text and calls no
+  tool. Tested with `FunctionAgent`; an agent that puts other assistant messages before its
+  reply (reasoning steps, say) would have the first of them proposed as the reply.
+- A failed tool call is raised; a LlamaIndex agent gives the model the error's text as the
+  tool's output, which for an error answer of the API has its status, code and message.
+- **MemHouse is not the chat history.** A `Memory` has to give back the messages exactly as
+  they were put and replace or drop them on request. MemHouse stores turns as governed memory,
+  which is something else. So `set` and `reset` change the chat history only: a history given
+  from outside (`chat_history=`) is not proposed, and nothing is deleted from MemHouse (use the
+  client's `forget`). The chat history is in the `Memory`'s own chat store, by default an
+  in-memory SQLite database of this process.
+
+Example: [`sdk/python/examples/llamaindex_example.py`](../sdk/python/examples/llamaindex_example.py).
+
 ### The examples
 
 Each example is two short conversations about one customer: the agent is told something and
@@ -433,12 +544,17 @@ erase their subject when done:
 cd sdk/python
 uv run --python 3.12 --extra openai-agents python examples/openai_agents_example.py
 uv run --python 3.12 --extra langgraph python examples/langgraph_example.py
+uv run --python 3.12 --extra pydantic-ai python examples/pydantic_ai_example.py
+uv run --python 3.12 --extra llamaindex python examples/llamaindex_example.py
 ```
 
 The model is a stand-in that follows a script, so no model provider is called and no key is
 needed. The model call is one function in each example. To use a real model, name it in
-`EXAMPLE_MODEL`; the framework reads your key from `OPENAI_API_KEY` (the LangGraph example
-then also needs the package `langchain-openai`: add `--with langchain-openai`).
+`EXAMPLE_MODEL`; the framework reads your key from `OPENAI_API_KEY`. Three of the examples then
+need the model provider's package, which the extras leave out: add `--with langchain-openai`
+for LangGraph, `--with "pydantic-ai-slim[openai]"` for Pydantic AI (and name the model as
+`openai:<model>`), and `--with llama-index-llms-openai` for LlamaIndex. Only the stand-in runs
+were tested.
 
 ## How the clients are generated
 
@@ -477,15 +593,16 @@ not installed. To run them, and to type-check the package with the frameworks in
 
 ```bash
 cd sdk/python
-uv run --python 3.12 --extra openai-agents --extra langgraph pytest
-uv run --python 3.12 --extra openai-agents --extra langgraph --with mypy mypy src tests conformance examples
+uv run --python 3.12 --extra openai-agents --extra langgraph --extra pydantic-ai --extra llamaindex pytest
+uv run --python 3.12 --extra openai-agents --extra langgraph --extra pydantic-ai --extra llamaindex --with mypy mypy src tests conformance examples
 ```
 
-Offline they check, with a recording transport, the API calls each tool, hook, node and store
-operation makes, and that a whole run or graph with a stand-in model makes those and no other.
-With a deployment they also run the two examples and the LangGraph store against it.
+Offline they check, with a recording transport, the API calls each tool, hook, node, store
+operation and memory put or read makes, and that a whole run or graph with a stand-in model
+makes those and no other. With a deployment they also run the four examples and the LangGraph
+store against it.
 
-The **conformance run** puts both SDKs and both framework adapters through the
+The **conformance run** puts both SDKs and the four framework adapters through the
 [profile scenario](conformance.md#the-profile-suite) against a live deployment, next to plain
 REST:
 
@@ -495,11 +612,11 @@ scripts/sdk-conformance.sh
 ```
 
 The script starts a throwaway Lite deployment (a temporary `MEMHOUSE_HOME`; your own deployment
-is not touched), runs the scenario through REST, the Python SDK, the TypeScript SDK, the OpenAI
-Agents SDK adapter and the LangGraph adapter, then each SDK's tests with the live ones (the
-Python ones a second time with the framework extras). It needs `python3`, `uv`, `node` and
-`pnpm`; `uv` builds the adapters' environment from `sdk/python/uv.lock` on Python 3.12, which
-downloads the two frameworks the first time. It fails on any unmet expectation, any difference
+is not touched), runs the scenario through REST, the Python SDK, the TypeScript SDK and the
+four adapters (OpenAI Agents SDK, LangGraph, Pydantic AI, LlamaIndex), then each SDK's tests
+with the live ones (the Python ones a second time with the framework extras). It needs
+`python3`, `uv`, `node` and `pnpm`; `uv` builds the adapters' environment from
+`sdk/python/uv.lock` on Python 3.12, which downloads the four frameworks the first time. It fails on any unmet expectation, any difference
 between the ways, and any failed test. With
 `MEMHOUSE_URL` and `MEMHOUSE_API_KEY` set it uses that deployment instead; `--embedded` adds a
 run of the scenario through both SDKs over the embedded bindings, which must be built.
