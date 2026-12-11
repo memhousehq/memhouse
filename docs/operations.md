@@ -20,6 +20,7 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 - [Row-level security](#row-level-security)
 - [Monthly partitions for episodic memory](#monthly-partitions-for-episodic-memory)
 - [SIEM export](#siem-export)
+- [Context providers](#context-providers)
 - [Moving between profiles](#moving-between-profiles)
 - [Upgrades](#upgrades)
 - [Changing the embedding model](#changing-the-embedding-model)
@@ -709,6 +710,52 @@ otlp_headers_env = { authorization = "SIEM_TOKEN" }
   the SIEM holds the head hashes a later verification must reproduce.
 
 `memhouse evidence export` reports the cursors and the last pass (`siem-export.json`).
+
+## Context providers
+
+[Context providers](providers.md) keep memory in step with HubSpot, Zendesk, Salesforce or
+Shopify. What to know when you run them:
+
+- **Where they run.** `memhouse serve` syncs every enabled provider on its schedule, with
+  `[providers] workers` workers (one by default), on both profiles. With several servers on
+  one database, a lease in the provider's row keeps two of them from syncing the same
+  provider at once. `[providers] enabled = false` turns scheduled syncs off for a server;
+  `memhouse provider sync <name>` still works from the command line.
+- **Credentials.** Set the variable a provider names (`memhouse provider status <name>` shows
+  its name) in the environment of `memhouse serve`: an `EnvironmentFile` of the systemd unit, a
+  secret of the container. MemHouse stores the name only. To rotate, change the variable and
+  restart the server.
+- **Outbound network.** The server calls each provider's base URL over HTTPS and nothing
+  else for it; an egress allow-list needs those hosts (`api.hubapi.com`, your Zendesk,
+  Salesforce and Shopify hosts).
+- **Watching them.** `memhouse provider list`, the console's Providers page and
+  `GET /v1/providers` show each provider's last status, error, counts and next run. The
+  audit log has one `provider.sync` event per run that did or failed anything, and
+  `memhouse_provider_syncs_total{kind,status}` counts runs: alert on `status` other than
+  `ok` and `partial`.
+- **The first sync** of a large account takes as long as the outside system's rate limit
+  allows. Run it by hand (`memhouse provider sync <name>`) and let it finish, or let the
+  server work through it in runs of `max_pages_per_run` pages.
+- **Backups and restores.** The provider rows and the id map are in the database, so they are
+  backed up with it. After a restore the cursor is the backup's: the next sync pulls again
+  what changed since, and the id map keeps it from writing anything twice. Deletions that a
+  provider carried out after the backup are in the deletion ledger and are
+  [re-applied](#re-applying-deletions-after-a-restore) like any other; the id map's rows for
+  them are as the backup had them (still `active`), and the next sync marks them `erased`
+  when their objects come by, or `deleted` when the outside system still reports the deletion.
+- **Migration between profiles** moves the provider rows and the id map with everything else
+  ([Moving between profiles](#moving-between-profiles)); a sync that was under way is
+  simply started again on the target.
+
+| A provider shows | Do |
+|---|---|
+| `error`: the environment variable … is not set | set it where the server runs, restart |
+| `unauthorized` | the credential was refused: check its scopes and that it has not expired (a Salesforce access token does), put a new one in the variable, then `memhouse provider sync <name>` |
+| `rate_limited` | nothing: it waits as long as the system asked and continues from its cursor |
+| `disabled` | its principal `agent:provider-<name>` was disabled or removed: `memhouse principal enable …`, or remove the provider |
+| `blocked` | a comparison of ids would have deleted more than `max_delete_fraction`: find out whether the deletions are real, then `memhouse provider sync <name> --allow-deletions` |
+| `denied` counts above 0 | the provider's principal may not use the subjects its objects map to: someone narrowed its subjects; `memhouse principal list` |
+| `not committed` counts above 0 | the write gate quarantined or held what it pulled: see the console's Review page |
 
 ## Moving between profiles
 

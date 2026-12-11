@@ -24,6 +24,7 @@ hosting, access management, contracts and process.
 - [SIEM export](#siem-export)
 - [Evidence for SOC 2 and ISO 27001](#evidence-for-soc-2-and-iso-27001)
 - [Access control](#access-control)
+- [Context providers and imports](#context-providers-and-imports)
 - [Policies](#policies)
 - [LLM enrichment and data processors](#llm-enrichment-and-data-processors)
 - [Proving it: the governance suite](#proving-it-the-governance-suite)
@@ -741,6 +742,35 @@ refuses a configuration that tries (TR-CORE-05).
   [operations.md](operations.md#reverse-proxy-and-tls)). Browser pages of other origins are
   refused unless listed in `[server] cors_origins`.
 
+## Context providers and imports
+
+A [context provider](providers.md) pulls data from an outside system (HubSpot, Zendesk,
+Salesforce, Shopify), and an [importer](importers.md) reads a Mem0 or Zep export or a chat
+log. Both bring in text MemHouse did not see being written, so neither gets a way around the
+controls above:
+
+| Control | For a provider | For an import |
+|---|---|---|
+| Identity | its own principal, `agent:provider-<name>`, created when it is added; disabling it stops the provider before anything is pulled | the operator who runs the command, `admin:cli` |
+| Authorization | every write, revision and deletion is decided by the authorizer; the principal may use only the subjects under the provider's prefix | writes into the configured tenant only; a file cannot name another |
+| Write gate | redaction and the injection screen on every fact pulled; a quarantined fact is not committed and waits for review | the same, on every imported record |
+| Policy | the tenant's policy, as for any write | the same |
+| Audit | each record's own events under the principal, and one `provider.sync` event per run; `provider.add`, `provider.remove`, `provider.enable`, `provider.disable`, `provider.reconcile_refused` | each record's own events, and one `import.complete` event with the totals |
+| Deletion | an object deleted outside is a `forget`: a [deletion request](#deletion-and-the-right-to-erasure) with a certificate and ledger rows; a [legal hold](#legal-hold) keeps what it holds, and the sync reports it | `memhouse forget --source import:<format>` takes an import back |
+| Credentials | named by environment variable; never stored, logged or shown | none are involved |
+
+A provider's principal commits its writes (`can_commit`): what a system of record says is
+taken as a fact. That is a grant like any other, visible in the principal list and in the
+`principal.put` audit event, and the gate still holds or quarantines what it would for anyone.
+The sync engine's identity also carries `memory:erase`, confined to the provider's subjects,
+so that a deletion outside can erase the subject here; no API key of an agent can carry it
+([providers.md](providers.md#the-providers-principal)).
+
+The external-id map that ties outside objects to records holds identifiers and a hash, never
+content. It keeps a tombstone for a deleted object (its type and outside id, with no record
+and no hash) so that the object cannot be imported again; erasing the tenant removes the
+providers and their maps with everything else.
+
 ## Policies
 
 A tenant's behaviour (allowed memory kinds, write gate, retention, redaction, denied labels,
@@ -780,7 +810,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-100 checks pass on the current release on Postgres; on the Lite profile 95 apply and pass, and 5
+106 checks pass on the current release on Postgres; on the Lite profile 101 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -865,6 +895,12 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `siem_export` | the events of 120 writes reach a syslog receiver as CEF and an OTLP collector as logs, each once, all within 60 seconds, without memory content; a second replica stands by; with the syslog receiver down its events wait and arrive when it is back; an event the collector refuses for good is skipped and named, and the events around it arrive (GOV-15) |
 | `evidence_export` | every one of the twelve controls has its evidence files in the bundle with matching checksums and both mappings; the bundle shows the installation's state and holds no memory content, key or key hash; the export is audited (GOV-16) |
 | `pii_actions` | 2,000 labelled items in the Must categories: at least 98% detected, none of a sample of 200 stored as written in records, audit log or queue; a masked card keeps its last four digits, a rejected category refuses the write without repeating the value, a secret cannot be masked, a policy can only make an action stricter (GOV-05) |
+| `provider_principal_gate` | what a context provider pulls from a mock account is written as the provider's own principal through the gate: an instruction in a CRM field is quarantined and never recalled, a card number is redacted, every write event is the principal's; with its subjects narrowed it writes nothing and erases nothing, each refusal audited; with its principal disabled nothing is pulled (TPL-07, GOV-02) |
+| `provider_supersede` | a changed value supersedes the stored fact and recall returns the new one only; a sync with nothing new, a full resync from the beginning and a sync interrupted after every page write nothing twice (TR-TPL-06) |
+| `provider_deletion_erasure` | a contact deleted in the mock account has its subject erased, with what an agent had written there too: one completed deletion request by the provider's principal, its certificate verified and in the audit chain, a ledger row, a bare tombstone in the id map; a later change, a full resync and the same id appearing again write nothing back (TPL-07, GOV-07) |
+| `provider_deletion_hold` | under a legal hold on the subject the same deletion deletes nothing, the sync reports the records as held and asks once; the release carries the deletion out and the id map follows (GOV-09) |
+| `provider_secret_hygiene` | a credential given in place of its variable's name is refused without being repeated; with the variable unset the error names it; a refused credential the account echoes back, a rate limit and a good run leave neither credential in the provider rows, the id map, the audit log, the API's answer, the sync results or the records (GOV-13) |
+| `import_tenant_bound` | the reference Mem0 and Zep exports and chat logs map at 99% or more, every other record with a reason; a file that names another tenant at every level is written into the configured tenant only, its card number redacted and its instruction quarantined (PROF-10, TR-MIG-05) |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 
@@ -896,6 +932,12 @@ reviewers don't have to find them:
 - **Access is by role and attributes, not relationships.** A principal may use the subjects its
   patterns match. Relationship-based access (who is this clinician's patient, ACC-01..ACC-06,
   D-01..D-07) arrives in G27, behind the same `Authorizer` seam.
+- **Context providers are tested against mock accounts only.** The connectors for HubSpot,
+  Zendesk, Salesforce and Shopify were written from the vendors' public API documentation and
+  have not been run against real accounts. The controls around them (principal, gate, erasure,
+  credentials) do not depend on the vendor and are checked by the suite; that a connector
+  reads a real account correctly is not. Within its own subjects a compromised outside system
+  can supersede facts and erase subjects ([threat model](threat-model.md), T23).
 - **No SSO or SCIM yet** (GOV-13 for people). Users are principals with keys; OIDC and SAML arrive
   in G29.
 - **Legal holds, deletion certificates, anchors and the evidence export are command-line

@@ -135,14 +135,17 @@ talks to the deployment at `MEMHOUSE_URL` with `MEMHOUSE_API_KEY`, or, with
 `MEMHOUSE_EMBEDDED=<database file>`, to the embedded Lite engine through the SDK's embedded
 transport.
 
-The two [framework adapters](sdk.md#framework-adapters) of the Python SDK are ways of their
-own, `openai-agents-adapter` and `langgraph-adapter`. Their drivers carry out each operation
-through the adapter, the way the framework invokes it, with no model in the loop:
+The four [framework adapters](sdk.md#framework-adapters) of the Python SDK are ways of their
+own: `openai-agents-adapter`, `langgraph-adapter`, `pydantic-ai-adapter` and
+`llamaindex-adapter`. Their drivers carry out each operation through the adapter, the way the
+framework invokes it, with no model in the loop:
 
-| Operation | [`driver_openai_agents.py`](../sdk/python/conformance/driver_openai_agents.py) | [`driver_langgraph.py`](../sdk/python/conformance/driver_langgraph.py) |
+| Driver | `remember`, `recall`, `revise`, `forget` | `ingest` |
 |---|---|---|
-| `remember`, `recall`, `revise`, `forget` | the function tool's `on_invoke_tool`, with a tool context and the arguments as JSON text, as the runner calls it for a model's tool call | a compiled graph of one `ToolNode` with the adapter's tools, given an assistant message that carries the tool call |
-| `ingest` | the run hook `on_agent_end`, with the user message as the run's input and the reply as the final output | a compiled graph of the adapter's propose node, given the user message and the reply, with the session as the run's thread |
+| [`driver_openai_agents.py`](../sdk/python/conformance/driver_openai_agents.py) | the function tool's `on_invoke_tool`, with a tool context and the arguments as JSON text, as the runner calls it for a model's tool call | the run hook `on_agent_end`, with the user message as the run's input and the reply as the final output |
+| [`driver_langgraph.py`](../sdk/python/conformance/driver_langgraph.py) | a compiled graph of one `ToolNode` with the adapter's tools, given an assistant message that carries the tool call | a compiled graph of the adapter's propose node, given the user message and the reply, with the session as the run's thread |
+| `driver_pydantic_ai.py` | the toolset's `call_tool`, with a run context and the arguments validated by the tool's own validator, as the agent calls it for a model's tool call | the capability's `after_run` hook, with the user message as the run's prompt and the reply as the run's output |
+| `driver_llamaindex.py` | the function tool's `acall` with the arguments, as an agent calls it for a model's tool call | the adapter's memory is put the user message and then the reply, as an agent does at the start and at the end of a run |
 
 The request's `subject`, `session_id` and `wait` are what the adapter's memory object is built
 with; the rest are the tool call's arguments. The result is the API's answer as the adapter
@@ -153,7 +156,7 @@ is the suite's cleanup after a run (`forget` of the whole subject), which is not
 scenario: the adapters give an agent no tool that erases a subject.
 
 The test `sdk_profile` of `memhouse-conformance` runs the basic scenario through `Rest`, the
-Python driver, the TypeScript driver and the two adapter drivers, prints each way's outcomes
+Python driver, the TypeScript driver and the four adapter drivers, prints each way's outcomes
 step by step, and fails on any unmet expectation or any difference between the ways. It is
 ignored by default, since it needs a running deployment, Python, `uv` and Node:
 
@@ -169,18 +172,19 @@ MEMHOUSE_URL=http://127.0.0.1:7077 MEMHOUSE_API_KEY=$(memhouse key) \
 | Variable | Meaning |
 |---|---|
 | `MEMHOUSE_SDK_PYTHON`, `MEMHOUSE_SDK_NODE` | the interpreters to run the drivers with (default `python3`, `node`) |
-| `MEMHOUSE_SDK_ADAPTER_PYTHON` | the Python the adapter drivers run on, a version or an interpreter (default `3.12`; the frameworks need 3.10 or newer) |
+| `MEMHOUSE_SDK_ADAPTER_PYTHON` | the Python the adapter drivers run on, a version or an interpreter (default `3.12`; the frameworks need 3.10 or newer, Pydantic AI and LlamaIndex 3.11) |
 | `MEMHOUSE_SDK_EMBEDDED` | a directory: run both SDKs over their embedded transport, each on a database file of its own there. No server is used, so the two SDKs are compared with each other; the interpreters must be able to import the bindings. The adapters are not part of this run |
 
 The Python driver runs from the source tree (the SDK has no dependencies); the TypeScript one
 needs the SDK built (`pnpm install && pnpm build` in `sdk/typescript`, which the script does).
 The adapter drivers are started with `uv run --project sdk/python --extra openai-agents --extra
-langgraph --locked`, in an environment of their own (`target/sdk-adapters-venv`) that `uv`
-builds from the SDK's lock file; the first run downloads the two frameworks.
+langgraph --extra pydantic-ai --extra llamaindex --locked`, in an environment of their own
+(`target/sdk-adapters-venv`) that `uv` builds from the SDK's lock file; the first run downloads
+the four frameworks.
 
 ## The provider kit
 
-A context provider reads an outside system, so its kit
+A [context provider](providers.md#writing-a-provider) reads an outside system, so its kit
 needs that system to act on. You give it a `ProviderFixture`: an account of the system that
 your tests control (a local mock server, or recorded answers), in which the kit creates,
 changes and deletes objects and which it can make answer with a rate limit or a server
@@ -223,7 +227,7 @@ async fn my_provider_conforms() {
 The four shipped providers run it against `memhouse_providers::testing::MockAccount`
 (`crates/memhouse-providers/tests/kit.rs`). What the kit does not cover is the sync engine's
 side (principal, gate, id map, erasure): that is the same for every provider and is tested
-once, in `crates/memhouse-providers/tests/sync.rs`.
+once, in `crates/memhouse-providers/tests/sync.rs` and in the governance suite.
 
 ## Where they run
 

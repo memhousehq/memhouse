@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mock accounts for provider tests and the provider conformance kit:
+//! Mock accounts for provider tests, the provider conformance kit and the governance suite:
 //! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk, Salesforce
 //! and Shopify APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real

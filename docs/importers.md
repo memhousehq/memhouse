@@ -16,6 +16,9 @@ memhouse import chat.jsonl  --format chatlog --subject customer:42
 [Memory Format](memory-format.md), which is a different operation: that one restores records
 as they were (ids, states, timestamps), this one writes new records through the write gate.
 
+To keep memory in step with a system that keeps changing, use a
+[context provider](providers.md) instead.
+
 ## Contents
 
 - [What an import does](#what-an-import-does)
@@ -211,7 +214,9 @@ than these, each reported.
 
 The tests are `the_reference_mem0_export_maps_99_percent`,
 `the_reference_zep_export_maps_99_percent` and `the_reference_chat_logs_map`
-(`crates/memhouse-providers/tests/import.rs`).
+(`crates/memhouse-providers/tests/import.rs`), and the governance check `import_tenant_bound`,
+which also imports a file that names another tenant at every level and finds nothing written
+there.
 
 ## Taking an import back
 

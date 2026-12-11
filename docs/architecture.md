@@ -220,6 +220,28 @@ removes its jobs and cached extractions too. Two governance checks (`enrich_asyn
 `enrich_deletion`) verify this with a deterministic stub model. `max_cost_usd` stops LLM calls
 once a process has spent that much; `GET /v1/enrich/status` shows the queue.
 
+## Context providers
+
+A [context provider](providers.md) is a connector to an outside system (HubSpot, Zendesk,
+Salesforce, Shopify). It is one more *reader*, not one more write path:
+
+- the provider (`ContextProvider` in `memhouse-core`, implementations in
+  `memhouse-providers`) only pulls: changes after its cursor, through the `HttpClient` seam;
+- the sync engine turns each change into the calls an agent would make (`remember`,
+  `revise`, `forget`) on `Caller`, as the provider's own principal, so everything on the
+  [write path](#write-path) above applies: authorization, redaction, the injection screen,
+  the policy, the audit log;
+- the external-id map (`mh_external_id`) remembers which record holds which fact of which
+  outside object. It is what makes a changed value a revision (the new record supersedes the
+  old) and a deletion outside an erasure of the right subject, and its tombstones keep a
+  deleted object from being written again;
+- scheduled syncs are a job of the same `JobRunner` as the pipeline's workers: a worker
+  leases the provider that is due first, pulls a bounded number of pages and saves the
+  cursor after each.
+
+[Importers](importers.md) for Mem0 and Zep exports and chat logs use the same route once:
+they map a file to `remember` and `ingest` calls and report what they could not map.
+
 ## Governance defaults
 
 | Control | Default |
@@ -234,7 +256,6 @@ once a process has spent that much; `GET /v1/enrich/status` shows the queue.
 
 - Relationship-based authorizer and access-policy decision register (ACC, D-01..D-07)
 - Plain-language policy compiler
-- Plugin system for context providers (HubSpot, Salesforce, Shopify, Zendesk)
 - Embedded store for the Lite profile
 - Sharded Scale profile and Temporal workflows
 

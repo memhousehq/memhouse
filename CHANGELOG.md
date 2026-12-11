@@ -265,3 +265,31 @@ path from 0.x data other than export and import.
   fails on such a run.
 - The Helm chart writes whole numbers of a values file as integers, and documents
   `sslmode=verify-full`: without an `sslmode` the connection to Postgres is not verified.
+- Context providers (API 1.14.0, schema version 13; `docs/providers.md`): connectors that keep
+  memory in step with an outside system. `memhouse provider add | list | status | sync |
+  enable | disable | remove | kinds`, and `memhouse serve` syncs them on a schedule. What a
+  provider pulls is written through the normal pipeline as its own principal
+  (`agent:provider-<name>`, confined to the subjects under its prefix): a changed value
+  supersedes the stored fact, and an object deleted outside has its subject erased through
+  the deletion workflow, with a certificate; a legal hold outlasts it. Providers for HubSpot
+  (contacts, companies, tickets) and Zendesk (end users, tickets with their public
+  comments), and thinner ones for Salesforce (accounts, contacts, cases) and Shopify
+  (customers). A credential is given as the name of an environment variable
+  (`--token-env`) and is never stored or logged. The external-id map, with each provider's
+  cursor and last sync, is on the console's new Providers page and at `GET /v1/providers`
+  and `GET /v1/providers/{name}/ids` (preview). `[providers]` sets the schedule and limits.
+  The providers are tested against mock accounts only, not against real ones.
+- Importers (`docs/importers.md`): `memhouse import --format mem0 | zep | chatlog` writes a
+  Mem0 export, a Zep export or a chat log (JSON Lines, a list of conversations, a ChatGPT
+  data export, or plain `speaker: text` lines) through the write gate into the configured
+  tenant, and reports every record it could not map with the reason (`--dry-run`,
+  `--report`). On the constructed reference exports 99.27% (Mem0), 99.35% (Zep) and 99.50%
+  (chat log) of the records map.
+- A provider conformance kit (`memhouse_conformance::run_provider_kit`), which the four
+  providers pass, and a new crate, `memhouse-providers`. The governance suite has 106 checks
+  (101 apply on Lite): `provider_principal_gate`, `provider_supersede`,
+  `provider_deletion_erasure`, `provider_deletion_hold`, `provider_secret_hygiene` and
+  `import_tenant_bound` are new.
+- Adapters for two more agent frameworks in the Python SDK, Pydantic AI
+  (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
+  Agents SDK and LangGraph ones (`docs/sdk.md`).

@@ -599,7 +599,7 @@ metrics and setting up a backend.
 
 ## `[providers]`
 
-How `memhouse serve` schedules context providers and what one sync may do
+How `memhouse serve` schedules [context providers](providers.md) and what one sync may do
 (TPL-07, TR-TPL-06). A provider's own settings (its base URL, the *name* of the environment
 variable that holds its credential, its interval) are stored with it by `memhouse provider add`,
 not here. No key of this section, and no setting of a provider, holds a credential.
@@ -613,7 +613,7 @@ not here. No key of this section, and no setting of a provider, holds a credenti
 | `max_pages_per_run` | 50 | pages one scheduled run pulls before it yields; the provider is due again at once and continues from its cursor |
 | `http_timeout_secs` | 30 | seconds one request to an outside system may take |
 | `max_backoff_secs` | 3600 | the longest wait after failures in a row (the wait starts at a quarter of the interval and doubles), the cap on a `Retry-After` the system sends, and the wait after a refused credential, a disabled principal or a blocked comparison |
-| `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids (Shopify): the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked`. A fraction from 0 to 1; one object is always allowed |
+| `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids (Shopify): the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked` ([providers.md](providers.md#deletions)). A fraction from 0 to 1; one object is always allowed |
 | `reconcile_interval_secs` | 3600 | seconds between two such comparisons for one provider (each lists every id in the outside system); 0 compares at the end of every sync |
 
 ## `[siem]`

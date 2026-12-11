@@ -1203,7 +1203,7 @@ judged; on Standard none has one.
 
 ### Context providers
 
-`GET /v1/providers` lists the tenant's context providers (added on the command
+`GET /v1/providers` lists the tenant's [context providers](providers.md) (added on the command
 line with `memhouse provider add`) with where each stands. Needs `ops:read`. Since 1.14.
 
 ```json
@@ -1219,7 +1219,8 @@ line with `memhouse provider add`) with where each stands. Needs `ops:read`. Sin
 
 `config.secret_env` is the *name* of the environment variable that holds the provider's
 credential; no answer holds the credential. `state.status` is `never`, `ok`, `partial`,
-`rate_limited`, `error`, `unauthorized`, `disabled` or `blocked`; `state.error` says why it is
+`rate_limited`, `error`, `unauthorized`, `disabled` or `blocked`
+([providers.md](providers.md#scheduling-rate-limits-and-failures)); `state.error` says why it is
 not `ok`. `lease_until` is present while a sync is under way. `ids` counts the rows of the
 external-id map by status.
 
@@ -1233,7 +1234,8 @@ external-id map by status.
  "next_cursor":"5b22…"}
 ```
 
-`status` is `active`, `pending`, `deleted`, `held` or `erased`. A tombstone has no `record_id` and no
+`status` is `active`, `pending`, `deleted`, `held` or `erased`
+([providers.md](providers.md#the-external-id-map)). A tombstone has no `record_id` and no
 `content_hash`; the row of an object itself has an empty `facet`. The map holds identifiers
 and a hash, never content. An unknown provider answers `404`.
 

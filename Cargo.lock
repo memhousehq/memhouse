@@ -1448,6 +1448,7 @@ dependencies = [
  "memhouse-conformance",
  "memhouse-core",
  "memhouse-models",
+ "memhouse-providers",
  "memhouse-server",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
