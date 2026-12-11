@@ -415,6 +415,51 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.deletion_record(&done, &event).await?;
     }
 
+    // A context provider and its external-id map (G23): the cursor it had, a live row, and
+    // the tombstone of an object deleted outside.
+    {
+        use memhouse_core::provider::*;
+        let p = ProviderRecord {
+            tenant: TENANT.into(),
+            name: "crm".into(),
+            kind: "hubspot".into(),
+            principal_id: "agent:provider-crm".into(),
+            config: ProviderConfig {
+                secret_env: "CRM_TOKEN".into(), subject_prefix: "crm:".into(), labels: vec!["crm ☂".into()], interval_secs: Some(600), ..Default::default()
+            },
+            enabled: true,
+            state: SyncState {
+                cursor: Some("{\"step\":2}".into()),
+                status: "ok".into(),
+                last_ok_at: Some(t(12)),
+                total: SyncCounts { pulled: 5, created: 4, erased: 1, ..Default::default() },
+                ..Default::default()
+            },
+            next_due_at: Some(t(11)),
+            lease_until: None,
+            created_at: t(40),
+            created_by: "ops".into(),
+            updated_at: t(12),
+        };
+        let event =
+            AuditEntry { actor: "ops".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: json!({ "provider": "crm", "secret_env": "CRM_TOKEN" }) };
+        store.provider_put(&p, &event).await?;
+        let row = |id: &str, facet: &str, record: Option<Uuid>, status: ExternalStatus| ExternalId {
+            tenant: TENANT.into(),
+            provider: "crm".into(),
+            object: "contact".into(),
+            external_id: id.into(),
+            facet: facet.into(),
+            subject: format!("crm:contact:{id}"),
+            record_id: record,
+            content_hash: record.map(|_| "cd".repeat(32)),
+            status,
+            external_updated_at: Some(t(13)),
+            synced_at: t(12),
+        };
+        store.external_ids_put(&[row("501", "lifecyclestage", Some(successor), ExternalStatus::Active), row("502", "", None, ExternalStatus::Deleted)]).await?;
+    }
+
     // Audit events of several shapes (the grants above wrote three more).
     store.audit("agent-1", "memory.admit", TENANT, Some("user:ada"), Some(successor), json!({ "kind": "preference", "note": "tea ☕" })).await?;
     store.audit("ada", "memory.forget", TENANT, Some("user:ada"), Some(deleted), json!({ "scope": "record" })).await?;
