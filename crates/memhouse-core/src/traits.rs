@@ -778,6 +778,9 @@ pub trait Store: Send + Sync {
     /// call of this returned). With `release` the lease ends and `None` is returned; without,
     /// it is extended by `lease_secs` from now and the new `lease_until` is returned.
     ///
+    /// A lease is its `lease_until`, and a store never gives the same value twice for one
+    /// provider, also after a release: each is later than every one before it.
+    ///
     /// A caller whose lease ran out and was taken by another sync is refused with a conflict
     /// and writes nothing: a late worker must not move the new holder's cursor or end its lease.
     #[allow(clippy::too_many_arguments)]
