@@ -36,6 +36,8 @@ struct Obj {
     deleted: Option<i64>,
     /// The object it belongs to (a ticket's contact or requester).
     owner: Option<String>,
+    /// Not in the search index yet: the object exists, a search does not return it.
+    unindexed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -47,13 +49,27 @@ struct State {
     throttle: (usize, u64),
     fail: usize,
     requests: usize,
+    /// While set, changes do not move the clock: they all carry one timestamp.
+    clock_held: bool,
+    /// The largest `after` + `limit` a search accepts (HubSpot: 10,000).
+    search_window: usize,
 }
 
 impl State {
     fn tick(&mut self) -> i64 {
         // Whole seconds: the APIs that write timestamps without fractions lose nothing.
-        self.clock += 1000;
+        if !self.clock_held {
+            self.clock += 1000;
+        }
         self.clock
+    }
+
+    fn insert(&mut self, object: &str, id: &str, props: Value) {
+        let at = self.tick();
+        self.objects.insert(
+            (object.into(), id.into()),
+            Obj { props: props.as_object().cloned().unwrap_or_default(), created: at, updated: at, deleted: None, owner: None, unindexed: false },
+        );
     }
 
     /// Objects of a type in the order every export uses: by change, then id.
@@ -130,7 +146,7 @@ fn id_value(id: &str) -> Value {
 impl MockAccount {
     /// Start an account that accepts `token` as a bearer token.
     pub async fn start(token: &str) -> MockAccount {
-        let state = Arc::new(Mutex::new(State { token: token.to_string(), clock: 1_790_812_800_000, next_id: 1000, ..Default::default() }));
+        let state = Arc::new(Mutex::new(State { token: token.to_string(), clock: 1_790_812_800_000, next_id: 1000, search_window: 10_000, ..Default::default() }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
         let url = format!("http://{}", listener.local_addr().expect("the bound address"));
         let st = state.clone();
@@ -148,22 +164,42 @@ impl MockAccount {
         self.state.lock().expect("the mock account's state")
     }
 
-    /// Create an object with a new numeric id.
+    /// Create an object with a new numeric id: one that no object of the account has, also
+    /// not one a test chose itself with [`MockAccount::create_as`].
     pub fn create(&self, object: &str, props: Value) -> String {
-        let id = {
-            let mut s = self.lock();
+        // Chosen and taken under one lock: two callers never get the same id.
+        let mut s = self.lock();
+        let id = loop {
             s.next_id += 1;
-            s.next_id.to_string()
+            let id = s.next_id.to_string();
+            if !s.objects.keys().any(|(_, taken)| *taken == id) {
+                break id;
+            }
         };
-        self.create_as(object, &id, props);
+        s.insert(object, &id, props);
         id
     }
 
     /// Create an object under an id of the test's choosing.
     pub fn create_as(&self, object: &str, id: &str, props: Value) {
-        let mut s = self.lock();
-        let at = s.tick();
-        s.objects.insert((object.into(), id.into()), Obj { props: props.as_object().cloned().unwrap_or_default(), created: at, updated: at, deleted: None, owner: None });
+        self.lock().insert(object, id, props);
+    }
+
+    /// While held, every change carries the same timestamp (a bulk change).
+    pub fn hold_clock(&self, held: bool) {
+        self.lock().clock_held = held;
+    }
+
+    /// The largest `after` + `limit` a search accepts; a search beyond it is refused with 400,
+    /// as HubSpot refuses one beyond 10,000.
+    pub fn search_window(&self, window: usize) {
+        self.lock().search_window = window;
+    }
+
+    /// Keep an object out of search results, or let it in again: the search index trails the
+    /// account, so an object can exist and change before a search returns it.
+    pub fn index(&self, object: &str, id: &str, indexed: bool) {
+        self.lock().objects.get_mut(&(object.to_string(), id.to_string())).expect("the object exists").unindexed = !indexed;
     }
 
     /// Change properties of an object: the given ones replace the old, `null` removes one.
@@ -243,10 +279,29 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
     match (method.as_str(), parts.as_slice()) {
         // ---- HubSpot CRM v3 ----
         ("POST", ["crm", "v3", "objects", plural, "search"]) => {
-            let since: i64 = body["filterGroups"][0]["filters"][0]["value"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
             let limit = body["limit"].as_u64().unwrap_or(10) as usize;
             let after: usize = body["after"].as_str().and_then(|a| a.parse().ok()).unwrap_or(0);
-            let all: Vec<_> = s.sorted(singular(plural)).into_iter().filter(|(_, o)| o.deleted.is_none() && o.updated >= since).collect();
+            if after + limit > s.search_window {
+                return answer(400, json!({ "status": "error", "message": format!("a search serves at most {} results: page further with a narrower filter", s.search_window) }));
+            }
+            // Every filter of the one group holds: on the object's id, or on its last change.
+            let number = |f: &Value| f["value"].as_str().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            let filters: Vec<Value> = body["filterGroups"][0]["filters"].as_array().cloned().unwrap_or_default();
+            let matches = |id: &str, o: &Obj| {
+                filters.iter().all(|f| {
+                    let have = if f["propertyName"] == "hs_object_id" { id.parse::<i64>().unwrap_or(0) } else { o.updated };
+                    match f["operator"].as_str().unwrap_or("") {
+                        "GTE" => have >= number(f),
+                        "GT" => have > number(f),
+                        "EQ" => have == number(f),
+                        _ => false,
+                    }
+                })
+            };
+            let mut all: Vec<_> = s.sorted(singular(plural)).into_iter().filter(|(id, o)| o.deleted.is_none() && !o.unindexed && matches(id.as_str(), o)).collect();
+            if body["sorts"][0]["propertyName"] == "hs_object_id" {
+                all.sort_by_key(|(id, _)| id.parse::<i64>().unwrap_or(0));
+            }
             let results: Vec<Value> = all
                 .iter()
                 .skip(after)
@@ -295,6 +350,18 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_generated_id_is_never_one_a_test_chose() {
+        let account = MockAccount::start("t").await;
+        account.create_as("contact", "1001", json!({ "firstname": "Chosen" }));
+        account.create_as("company", "1002", json!({ "name": "Chosen too" }));
+        let made = account.create("contact", json!({ "firstname": "Made" }));
+        assert_eq!(made, "1003", "1001 and 1002 are taken");
+        let s = account.lock();
+        assert_eq!(s.objects.len(), 3);
+        assert_eq!(s.objects[&("contact".to_string(), "1001".to_string())].props["firstname"], "Chosen");
+    }
 
     #[test]
     fn query_values_are_decoded() {
