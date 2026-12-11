@@ -1,0 +1,8 @@
+{
+  "totalSize": 2,
+  "done": true,
+  "records": [
+    { "attributes": { "type": "Account", "url": "/services/data/v61.0/sobjects/Account/001Aa00000A1bCdEFG" }, "Id": "001Aa00000A1bCdEFG", "Name": "Brightline Freight", "Industry": "Transportation", "Type": "Customer - Direct", "BillingCity": "Rotterdam", "BillingCountry": "Netherlands", "NumberOfEmployees": 240, "IsDeleted": false, "SystemModstamp": "2026-10-01T10:00:00.000+0000" },
+    { "attributes": { "type": "Account", "url": "/services/data/v61.0/sobjects/Account/001Aa00000B2cDeFGH" }, "Id": "001Aa00000B2cDeFGH", "Name": "Old Account", "Industry": null, "Type": null, "BillingCity": null, "BillingCountry": null, "NumberOfEmployees": null, "IsDeleted": true, "SystemModstamp": "2026-10-01T10:05:00.000+0000" }
+  ]
+}

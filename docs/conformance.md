@@ -220,7 +220,7 @@ async fn my_provider_conforms() {
 | `a_refused_credential_is_final_and_not_shown` | a refused credential is `Unauthorized`, not retryable, and neither the error's text nor its debug form shows it, even when the system echoes it |
 | `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error holds the valid credential |
 
-The two shipped providers run it against `memhouse_providers::testing::MockAccount`
+The three shipped providers run it against `memhouse_providers::testing::MockAccount`
 (`crates/memhouse-providers/tests/kit.rs`). What the kit does not cover is the sync engine's
 side (principal, gate, id map, erasure): that is the same for every provider and is tested
 once, in `crates/memhouse-providers/tests/sync.rs`.

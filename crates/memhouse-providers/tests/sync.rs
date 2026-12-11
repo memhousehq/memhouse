@@ -357,6 +357,40 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
 }
 
 #[tokio::test]
+async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses_its_principal() {
+    let w = world(|c| c.providers.page_size = 2).await;
+    w.add("salesforce").await;
+    for i in 0..3 {
+        w.account.create_as("account", &format!("001{i:015}"), json!({ "Name": format!("Firm {i}"), "Industry": "Retail" }));
+    }
+    w.account.create_as("contact", "003000000000000001", json!({ "FirstName": "Kai", "LastName": "Lund", "Title": "Buyer" }));
+    let r = w.sync("salesforce").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.created), ("ok", 8), "{:?}", r.state);
+    w.account.update("account", "001000000000000000", json!({ "Industry": "Energy" }));
+    w.account.delete("account", "001000000000000002");
+    let r = w.sync("salesforce").await;
+    assert_eq!((r.state.last.superseded, r.state.last.erased), (1, 1), "{:?}", r.state.last);
+    assert!(w.committed("salesforce:account:001000000000000000").await.iter().any(|c| c.contains("is in the industry Energy")));
+
+    // Re-adding with another prefix is refused while the map exists; removing keeps the memory.
+    let moved = ProviderConfig { base_url: Some(w.account.url.clone()), secret_env: "CRM_TOKEN".into(), subject_prefix: "sf:".into(), ..Default::default() };
+    assert!(w.syncer.add(AddProvider { tenant: None, name: "salesforce".into(), kind: "salesforce".into(), config: moved }, "admin:test").await.is_err());
+    assert!(w.syncer.remove(None, "salesforce", "admin:test").await.unwrap());
+    assert!(w.engine.store.provider_get(T, "salesforce").await.unwrap().is_none());
+    assert!(w.engine.store.external_ids_page(T, "salesforce", None, 10).await.unwrap().is_empty());
+    assert_eq!(w.committed("salesforce:contact:003000000000000001").await.len(), 2);
+    assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_some());
+    // Added again, it takes its own records back instead of writing them twice.
+    w.add("salesforce").await;
+    assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_none(), "added anew, its principal is enabled again");
+    let again = w.sync("salesforce").await;
+    assert_eq!(again.state.status, "ok", "{:?}", again.state.error);
+    assert_eq!(w.records("salesforce:contact:003000000000000001").await.len(), 2);
+    let row = w.engine.store.external_ids_of(T, "salesforce", "contact", "003000000000000001").await.unwrap();
+    assert!(row.iter().all(|r| r.record_id.is_some()));
+}
+
+#[tokio::test]
 async fn a_deleted_owner_takes_its_subject_even_when_only_its_tickets_were_written() {
     let w = world(|_| {}).await;
     w.add("hubspot").await;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mock accounts for provider tests and the provider conformance kit:
-//! a local HTTP server on a loopback port that answers as the HubSpot and Zendesk APIs do,
-//! for the calls the providers make, over an in-memory account a test
+//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk and
+//! Salesforce APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
 //! credential exists: the token is whatever the test made up.
 //!
@@ -160,7 +160,7 @@ impl MockAccount {
         id
     }
 
-    /// Create an object under an id of the test's choosing.
+    /// Create an object under an id of the test's choosing (Salesforce ids are not numbers).
     pub fn create_as(&self, object: &str, id: &str, props: Value) {
         let mut s = self.lock();
         let at = s.tick();
@@ -335,6 +335,35 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
             Some(o) => answer(200, json!({ "comments": o.props.get("comments").cloned().unwrap_or_else(|| json!([])), "next_page": null, "count": 0 })),
             None => answer(404, json!({ "error": "RecordNotFound" })),
         },
+        // ---- Salesforce REST ----
+        ("GET", ["services", "data", _version, "queryAll"]) => {
+            let soql = q.get("q").cloned().unwrap_or_default();
+            let word_after = |key: &str| soql.split(key).nth(1).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+            let Some(sobject) = word_after(" FROM ") else { return answer(400, json!([{ "errorCode": "MALFORMED_QUERY" }])) };
+            let limit = word_after(" LIMIT ").and_then(|l| l.parse::<usize>().ok()).unwrap_or(2000);
+            let mark = word_after("SystemModstamp > ").and_then(|t| DateTime::parse_from_rfc3339(&t).ok()).map(|t| t.timestamp_millis());
+            let mark_id = soql.split("Id > '").nth(1).and_then(|r| r.split('\'').next()).unwrap_or("").to_string();
+            let object = sobject.to_ascii_lowercase();
+            let records: Vec<Value> = s
+                .sorted(&object)
+                .into_iter()
+                .filter(|(id, o)| mark.is_none_or(|t| (o.updated, id.as_str()) > (t, mark_id.as_str())))
+                .take(limit)
+                .map(|(id, o)| {
+                    let mut v = Value::Object(o.props.clone());
+                    v["attributes"] = json!({ "type": sobject, "url": format!("/services/data/v61.0/sobjects/{sobject}/{id}") });
+                    v["Id"] = json!(id);
+                    v["IsDeleted"] = json!(o.deleted.is_some());
+                    v["CreatedDate"] = json!(iso(o.created).replace('Z', ".000+0000"));
+                    v["SystemModstamp"] = json!(iso(o.updated).replace('Z', ".000+0000"));
+                    if let Some(owner) = &o.owner {
+                        v["ContactId"] = json!(owner);
+                    }
+                    v
+                })
+                .collect();
+            answer(200, json!({ "totalSize": records.len(), "done": true, "records": records }))
+        }
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }
 }
