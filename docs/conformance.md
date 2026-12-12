@@ -213,16 +213,16 @@ async fn my_provider_conforms() {
 | Check | What it asks |
 |---|---|
 | `descriptor_is_consistent` | a lower-case kind, object types named once, the fixture's type among them with a subject of its own |
-| `first_pull_hands_over_every_object` | from the beginning, in pages of 3, each of 7 objects is handed over; no page holds more than the limit; every item has an id and facts with a facet and text each |
+| `first_pull_hands_over_every_object` | from the beginning, in pages of 3, each of 7 objects is handed over, and no deletion; no page holds more than the limit; every item has an id and facts with a facet and text each |
 | `a_page_can_be_replayed` | pulling twice from the same cursor gives the same changes and the same next cursor |
 | `nothing_new_after_the_cursor` | with nothing changed, the last cursor hands over no deletion and no object in another state |
 | `a_rate_limit_names_the_wait_and_loses_nothing` | a 429 with `Retry-After: 7` is `RateLimited` with 7 seconds, retryable, and pulling again from the same cursor hands over the change that was waiting when the limit came, and no deletion (nothing was deleted) |
 | `a_server_error_is_retryable` | a server error is `Unavailable` |
-| `a_change_is_handed_over_after_its_cursor` | the changed object comes with other facts, and no other object does |
+| `a_change_is_handed_over_after_its_cursor` | the changed object comes with other facts, no other object does, and no deletion comes with it |
 | `a_deletion_is_learned` | the deletion is reported with the object's type and id, and no other; for a provider that compares ids, the snapshot lists every other object and not the deleted one |
 | `a_foreign_cursor_is_refused` | a cursor the provider did not give is `Invalid`, not a pull from somewhere |
 | `a_refused_credential_is_final_and_not_shown` | a refused credential is `Unauthorized`, not retryable, and neither the error's text nor its debug form shows it, even when the system echoes it |
-| `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error the provider returned to any pull or snapshot of the kit holds the valid credential, and neither does its kind |
+| `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error the provider returned to any pull or snapshot of the kit holds the valid credential (also not the error for a refused credential, and also when an earlier check could not go on), and neither does its kind |
 
 A failed check quotes what the provider returned. The report holds neither the fixture's
 credential nor the one the kit makes up: both are replaced by `[credential]`, in what was

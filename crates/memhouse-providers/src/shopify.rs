@@ -41,8 +41,9 @@ struct Cursor {
     /// The newest change seen in the listing under way.
     #[serde(default)]
     seen: Option<String>,
-    /// When (this machine's clock, milliseconds) the listing under way first got a page with
-    /// a change from the last [`UPDATED_LAG_SECS`] before that reading; 0 while it got none.
+    /// The newest change seen (milliseconds) when the listing under way first got a page with
+    /// a change from the last [`UPDATED_LAG_SECS`] before that reading (by this machine's
+    /// clock); 0 while it got none. It is no later than that reading.
     #[serde(default, skip_serializing_if = "is_zero")]
     recent: i64,
 }
@@ -145,9 +146,11 @@ impl ContextProvider for Shopify {
             seen = seen.max(item.updated_at);
             changes.push(Change::Upsert(item));
         }
+        // What is kept is the newest change seen, not the clock's reading: it is no later than
+        // this reading, and the same page pulled again gives the same cursor.
         let now = (self.now)();
-        if c.recent == 0 && seen.is_some_and(|t| t.timestamp_millis() > now - UPDATED_LAG_SECS * 1000) {
-            c.recent = now;
+        if let Some(t) = seen.map(|t| t.timestamp_millis()).filter(|t| c.recent == 0 && *t > now - UPDATED_LAG_SECS * 1000) {
+            c.recent = t;
         }
         c.seen = seen.map(|t| t.to_rfc3339());
         c.page_info = next_page(resp.header("link"));
