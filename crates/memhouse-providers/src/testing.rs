@@ -53,6 +53,9 @@ struct State {
     clock_held: bool,
     /// The largest `after` + `limit` a search accepts (HubSpot: 10,000).
     search_window: usize,
+    /// Salesforce: the most rows one answer of a query holds (0: all of them). A query with
+    /// more is answered in part, with `done: false`.
+    query_batch: usize,
 }
 
 impl State {
@@ -195,6 +198,12 @@ impl MockAccount {
     /// as HubSpot refuses one beyond 10,000.
     pub fn search_window(&self, window: usize) {
         self.lock().search_window = window;
+    }
+
+    /// Salesforce answers a query in batches of at most `rows` (it chooses the size; large
+    /// fields make it small): the rest is not in the answer, which says `done: false`.
+    pub fn query_batch(&self, rows: usize) {
+        self.lock().query_batch = rows;
     }
 
     /// Keep an object out of search results and queries, or let it in again: a search index
@@ -436,7 +445,17 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
                     v
                 })
                 .collect();
-            answer(200, json!({ "totalSize": records.len(), "done": true, "records": records }))
+            let total = records.len();
+            let mut records = records;
+            let done = s.query_batch == 0 || total <= s.query_batch;
+            if !done {
+                records.truncate(s.query_batch);
+            }
+            let mut body = json!({ "totalSize": total, "done": done, "records": records });
+            if !done {
+                body["nextRecordsUrl"] = json!("/services/data/v61.0/query/01gMOCK-2000");
+            }
+            answer(200, body)
         }
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }

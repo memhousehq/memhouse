@@ -506,7 +506,7 @@ async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses
     assert_eq!(again.state.status, "ok", "{:?}", again.state.error);
     assert_eq!(w.records("salesforce:contact:003000000000000001").await.len(), 2);
     let row = w.engine.store.external_ids_of(T, "salesforce", "contact", "003000000000000001").await.unwrap();
-    assert!(row.iter().all(|r| r.record_id.is_some()));
+    assert!(row.len() == 2 && row.iter().all(|r| r.record_id.is_some()), "both facts have their rows again: {row:?}");
 }
 
 #[tokio::test]
