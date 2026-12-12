@@ -258,7 +258,8 @@ one [deletion request](governance.md#deletion-and-the-right-to-erasure).
 - **A record is known as already stored only once it is stored.** One that an earlier run left
   in the [intake queue](operations.md#write-pipeline) is not seen as a duplicate. So before
   its first write to a subject, the importer runs that subject's queued writes to their end
-  (for up to `intake.wait_timeout_ms`); if they do not end in that time, for instance because
+  (for `intake.wait_timeout_ms`, and for as long as a write that is already running takes to
+  finish: it is not cut off); if they do not end in that time, for instance because
   a worker of a running server holds one, the import stops with an error naming the subject
   rather than risk a second copy. Run it again once the queue has drained. Two imports of
   the same file running at the same moment are not protected from each other: run one at a

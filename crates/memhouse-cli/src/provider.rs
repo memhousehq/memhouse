@@ -303,7 +303,16 @@ fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
     // A new file only: a link someone put at the temporary name is not followed either.
     // A file that is there under the temporary name is not this call's: it is neither written
     // to nor removed (it could be the export itself, oddly named).
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // The owner's alone from the start: a report names the tenant and the records of the
+    // export, and replacing a private report must not leave it readable by others.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
     let done = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
     if done.is_err() {
         // Only what this call created.
@@ -382,6 +391,11 @@ mod tests {
         write_report(&report, "{\"ok\":true}").unwrap();
         assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\"ok\":true}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&report).unwrap().permissions().mode() & 0o777, 0o600, "the report is the owner's alone");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
