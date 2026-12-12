@@ -37,7 +37,15 @@ def test_every_tool_has_a_description_with_its_arguments():
         assert doc.strip() and "Args:" in doc, name
 
 
-@pytest.mark.parametrize("module, framework, extra", [("openai_agents", "agents", "memhouse[openai-agents]"), ("langgraph", "langgraph", "memhouse[langgraph]")])
+@pytest.mark.parametrize(
+    "module, framework, extra",
+    [
+        ("openai_agents", "agents", "memhouse[openai-agents]"),
+        ("langgraph", "langgraph", "memhouse[langgraph]"),
+        ("pydantic_ai", "pydantic_ai", "memhouse[pydantic-ai]"),
+        ("llamaindex", "llama_index", "memhouse[llamaindex]"),
+    ],
+)
 def test_an_adapter_without_its_framework_names_the_extra(module, framework, extra):
     if importlib.util.find_spec(framework) is not None:
         pytest.skip(f"{framework} is installed")
@@ -51,7 +59,7 @@ def test_the_adapters_name_no_governance_concept():
     # text, so that it holds on a Python that cannot import the frameworks.
     import memhouse.adapters as package
 
-    for name in ("_tools", "openai_agents", "langgraph"):
+    for name in ("_tools", "openai_agents", "langgraph", "pydantic_ai", "llamaindex"):
         with open(f"{package.__path__[0]}/{name}.py", encoding="utf-8") as f:
             source = f.read()
         code = "\n".join(line.split("#")[0] for line in source.split('"""')[::2] for line in line.splitlines())

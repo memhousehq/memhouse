@@ -26,13 +26,17 @@ print(answer["rendered"])
   `at_session_end()` (sends buffered turns). They only call the API: nothing is enforced in them.
 - **Embedded.** `MemHouse.embedded(path)` runs the Lite engine in this process instead of calling
   a server; it needs the package `memhouse-lite` (`bindings/python` of the repository).
-- **Framework adapters.** Optional extras, for Python 3.10 or newer: `memhouse[openai-agents]`
+- **Framework adapters.** Optional extras: for Python 3.10 or newer, `memhouse[openai-agents]`
   (`memhouse.adapters.openai_agents`, tested with `openai-agents` 0.26.0) and
-  `memhouse[langgraph]` (`memhouse.adapters.langgraph`, tested with `langgraph` 1.2.24). Each
-  gives the memory tools (`remember`, `recall`, `revise`, `forget`) and the lifecycle hooks in
-  its framework's own form: run hooks and a model-input filter for the OpenAI Agents SDK; graph
-  nodes and a `BaseStore` for LangGraph. They only call the client and the hooks: nothing is
-  enforced in them. Examples are in [`examples/`](examples).
+  `memhouse[langgraph]` (`memhouse.adapters.langgraph`, tested with `langgraph` 1.2.24); for
+  Python 3.11 or newer, `memhouse[pydantic-ai]` (`memhouse.adapters.pydantic_ai`, tested with
+  `pydantic-ai-slim` 2.77.0) and `memhouse[llamaindex]` (`memhouse.adapters.llamaindex`, tested
+  with `llama-index-core` 0.14.26). Each gives the memory tools (`remember`, `recall`, `revise`,
+  `forget`) and the lifecycle hooks in its framework's own form: run hooks and a model-input
+  filter for the OpenAI Agents SDK; graph nodes and a `BaseStore` for LangGraph; a capability
+  with a toolset for Pydantic AI; a `Memory` and a memory block for LlamaIndex. They only call
+  the client and the hooks: nothing is enforced in them. Examples are in
+  [`examples/`](examples).
 
 The full guide is [docs/sdk.md](../../docs/sdk.md).
 
@@ -43,16 +47,18 @@ uv sync                 # a virtual environment with pytest
 uv run pytest           # offline tests; with MEMHOUSE_URL and MEMHOUSE_API_KEY set, the live ones too
 
 # with the framework adapters (their tests are skipped when the framework is missing)
-uv run --python 3.12 --extra openai-agents --extra langgraph pytest
-uv run --python 3.12 --extra openai-agents --extra langgraph --with mypy mypy src tests conformance examples
+uv run --python 3.12 --extra openai-agents --extra langgraph --extra pydantic-ai --extra llamaindex pytest
+uv run --python 3.12 --extra openai-agents --extra langgraph --extra pydantic-ai --extra llamaindex --with mypy mypy src tests conformance examples
 
 # the examples, against a MemHouse server, with a stand-in model (no model provider, no key)
 uv run --python 3.12 --extra openai-agents python examples/openai_agents_example.py
 uv run --python 3.12 --extra langgraph python examples/langgraph_example.py
+uv run --python 3.12 --extra pydantic-ai python examples/pydantic_ai_example.py
+uv run --python 3.12 --extra llamaindex python examples/llamaindex_example.py
 ```
 
 `conformance/driver.py` serves the profile conformance suite
-([docs/conformance.md](../../docs/conformance.md#the-sdks)), and `driver_openai_agents.py` and
-`driver_langgraph.py` serve it through the two adapters: `scripts/sdk-conformance.sh` from the
-repository root runs the suite through this SDK and both adapters against a throwaway
-deployment.
+([docs/conformance.md](../../docs/conformance.md#the-sdks)), and `driver_openai_agents.py`,
+`driver_langgraph.py`, `driver_pydantic_ai.py` and `driver_llamaindex.py` serve it through the
+four adapters: `scripts/sdk-conformance.sh` from the repository root runs the suite through
+this SDK and every adapter against a throwaway deployment.
