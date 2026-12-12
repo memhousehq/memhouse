@@ -6,8 +6,13 @@
 //!   search API serves at most 10,000 results per query: before that the query is started
 //!   again from the newest change seen, and a set of more than 10,000 objects changed in the
 //!   same millisecond is read by object id instead. The search index trails the CRM by a few
-//!   moments, so the watermark is kept [`SEARCH_LAG_MS`] behind the newest change seen: the
-//!   next pull asks for that stretch again, and what was already written is left as it is.
+//!   moments, so the watermark never passes a point [`SEARCH_LAG_MS`] before what the index
+//!   may still be filling: behind the newest change seen, and behind the time at which the
+//!   query first read a page that reached into that last stretch. This holds on every path
+//!   that moves the watermark (the end of a query, a restart at the search window, a set of
+//!   one timestamp); where a path cannot keep it and still get on, the query ends for this
+//!   round and is asked again in the next. The next pull reads that stretch again, and what
+//!   was already written is left as it is.
 //! - **Deletions** come from `GET /crm/v3/objects/<type>?archived=true`, which lists what is in
 //!   the recycle bin (HubSpot keeps it there for 90 days).
 //! - A **ticket** lives in the subject of the contact it is associated with (the one with the
@@ -37,7 +42,17 @@ const SEARCH_WINDOW: usize = 10_000;
 /// before the newest one that was visible may not be in the index yet, and a watermark put
 /// right after the newest would leave it out for good. One minute is far more than the delay
 /// HubSpot describes; the price is that each pull reads the last minute of changes again.
+///
+/// The rule the cursor keeps: an object can be missing from a page only if it changed less
+/// than this long before the page was read. So a page whose results all lie further back is
+/// complete, and the watermark may pass it; from the first page that reaches into the last
+/// stretch on (`Cursor::recent`), the watermark stays this far behind that page's reading
+/// and behind the newest change seen. It rests on this machine's clock and HubSpot's agreeing
+/// to well within the margin.
 pub const SEARCH_LAG_MS: i64 = 60_000;
+
+/// The time now, in milliseconds: this machine's clock, or a test's.
+type Clock = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
 
 struct Kind {
     object: &'static str,
@@ -87,6 +102,32 @@ struct Cursor {
     /// Set while more objects than the search window holds share one last-modified time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bucket: Option<Bucket>,
+    /// When (this machine's clock, milliseconds) the query under way first read a page with a
+    /// change from the last [`SEARCH_LAG_MS`] before that reading; 0 while it has read none.
+    /// From then on the index may be missing objects of what is being read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    recent: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+impl Cursor {
+    /// End the query under way for this round, with its watermark where the index is sure
+    /// to be complete: behind the newest change seen and behind the first reading that
+    /// reached into the last stretch, never back before the query's own start.
+    fn close(&mut self, object: &str, since: i64) {
+        if self.seen > 0 {
+            let safe = if self.recent != 0 { (self.seen + 1).min(self.recent) } else { self.seen + 1 };
+            self.since.insert(object.into(), since.max(safe - SEARCH_LAG_MS));
+        }
+        self.after = None;
+        self.bucket = None;
+        self.seen = 0;
+        self.recent = 0;
+        self.step += 1;
+    }
 }
 
 /// The objects last modified at exactly `at`, read in the order of their ids: those after
@@ -105,6 +146,7 @@ pub struct HubSpot {
     /// The types whose recycle bin is read: those, and the contacts that tickets live with.
     archives: Vec<&'static Kind>,
     window: usize,
+    now: Clock,
 }
 
 impl HubSpot {
@@ -119,7 +161,14 @@ impl HubSpot {
         // takes its tickets with it (TPL-07).
         let selected = |name: &str| kinds.iter().any(|k| k.object == name);
         let archives = KINDS.iter().filter(|k| selected(k.object) || (k.object == "contact" && selected("ticket"))).collect();
-        Ok(HubSpot { api, kinds, archives, window: SEARCH_WINDOW })
+        Ok(HubSpot { api, kinds, archives, window: SEARCH_WINDOW, now: std::sync::Arc::new(|| Utc::now().timestamp_millis()) })
+    }
+
+    /// Another clock than this machine's, for tests of what depends on how long ago a change
+    /// was (an account in a test has timestamps of its own).
+    pub fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> HubSpot {
+        self.now = std::sync::Arc::new(now);
+        self
     }
 
     /// Another cap on `after` + `limit` than HubSpot's 10,000, for tests of what happens at
@@ -273,9 +322,22 @@ impl ContextProvider for HubSpot {
             c = Cursor { since: std::mem::take(&mut c.since), archived: std::mem::take(&mut c.archived), kinds: selection, ..Default::default() };
         }
         let n = self.kinds.len();
-        let limit = limit.clamp(1, 100).min(self.window);
+        let mut limit = limit.clamp(1, 100).min(self.window);
         if c.step >= n + self.archives.len() {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
+        }
+        if c.step < n {
+            // A search continues at an offset, and the API refuses `after` + `limit` beyond
+            // its window. The offset was saved by a pull that may have asked for pages of
+            // another size: this request is cut to what the window still holds, so a saved
+            // cursor can be continued with any page size. This provider never saves an
+            // offset at the window's end (it starts the query again before that).
+            if let Some(at) = c.after.as_deref().and_then(|a| a.parse::<usize>().ok()) {
+                if at >= self.window {
+                    return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
+                }
+                limit = limit.min(self.window - at);
+            }
         }
         let mut changes = vec![];
         if c.step < n {
@@ -311,6 +373,12 @@ impl ContextProvider for HubSpot {
                 }
                 last_id = Some(id);
             }
+            // This page reaches into the stretch the index may still be filling: from here
+            // on the watermark stays behind this reading (see SEARCH_LAG_MS).
+            let now = (self.now)();
+            if c.recent == 0 && c.seen > now - SEARCH_LAG_MS {
+                c.recent = now;
+            }
             let next = id_of(&v["paging"]["next"], "after");
             // Near the search window's end the query cannot be paged further.
             let window_ends = next.as_deref().is_some_and(|a| a.parse::<usize>().is_ok_and(|a| a + limit > self.window));
@@ -320,14 +388,22 @@ impl ContextProvider for HubSpot {
                     c.bucket = Some(Bucket { last: last_id.unwrap_or(b.last), ..b });
                     c.after = None;
                 }
-                // The same query again from the newest change seen.
+                // The window holds changes of the last stretch. Starting again from the newest
+                // change seen, or reading one timestamp by id and going on after it, would put
+                // the watermark past objects the index does not show yet. The query ends here
+                // for this round, with its watermark behind them; the next round asks again,
+                // and gets on once these changes are old enough for the index to be complete.
+                (Some(_), None) if window_ends && c.recent != 0 => c.close(k.object, since),
+                // The same query again from the newest change seen: all of the window lies
+                // far enough back that the index has everything up to it.
                 (Some(_), None) if window_ends && c.seen > since => {
                     c.since.insert(k.object.into(), c.seen);
                     c.after = None;
                 }
                 // Everything in the window was changed at `since`: starting again from the
                 // newest change seen would return the same window for ever, and paging on is
-                // refused by the API. The objects of that one timestamp are read by id.
+                // refused by the API. The objects of that one timestamp are read by id. (The
+                // timestamp lies far enough back, or the arm above would have ended the query.)
                 (Some(_), None) if window_ends => {
                     c.bucket = Some(Bucket { at: since, last: "0".into() });
                     c.after = None;
@@ -342,17 +418,7 @@ impl ContextProvider for HubSpot {
                     c.seen = c.seen.max(b.at);
                     c.after = None;
                 }
-                (None, None) => {
-                    if c.seen > 0 {
-                        // Not right after the newest change seen: the index may still be
-                        // missing an older one (see SEARCH_LAG_MS). Never back before this
-                        // query's own start, which is already behind everything it was owed.
-                        c.since.insert(k.object.into(), since.max(c.seen + 1 - SEARCH_LAG_MS));
-                    }
-                    c.after = None;
-                    c.seen = 0;
-                    c.step += 1;
-                }
+                (None, None) => c.close(k.object, since),
             }
             return Ok(Page { changes, next_cursor: write_cursor(&c), done: false });
         }

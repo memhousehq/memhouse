@@ -284,9 +284,13 @@ again), and both go when their tenant is erased.
   runs. While `lease_until` is in the future a sync of it is under way, and only the sync
   that was given that lease writes the state; the store also keeps the last lease it gave
   (`lease_last`), so that no lease value is given twice. A change of the configuration or of
-  `enabled` writes those columns only, never `state`, `next_due_at` of a provider that has
-  one, or the lease. `config.base_url` is `https://`; plain `http://` is accepted for
-  `localhost` and loopback addresses only, because the credential is sent to that URL.
+  `enabled` writes those columns only, never `state` or the lease, and `next_due_at` only
+  when a provider that has none is turned on (it is then due at once). `kind` and
+  `config.subject_prefix` do not change while the provider exists: the store refuses such a
+  change in the statement that would write it. `config.base_url` is `https://`; plain `http://` is accepted for
+  `localhost` and loopback addresses only, because the credential is sent to that URL. It is
+  judged as the HTTP client parses it, and a text the client would read differently than it
+  is written is refused.
 - **External id** `{tenant, provider, object, external_id, facet, subject, record_id,
   content_hash, status, external_updated_at, synced_at}`: one fact of one object of the
   outside system and the record that holds it, unique by tenant, provider, object, external

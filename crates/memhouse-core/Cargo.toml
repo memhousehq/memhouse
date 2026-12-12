@@ -30,6 +30,9 @@ sha2.workspace = true
 sha1.workspace = true
 hex.workspace = true
 rand.workspace = true
+# The URL parser the HTTP client of the providers uses (reqwest): a provider's base URL is
+# judged as that client will read it.
+url = "2.5"
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
