@@ -134,7 +134,7 @@ impl ContextProvider for Recording {
         match &page {
             Ok(p) => {
                 self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone());
-                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.changes));
+                self.seen.contents.lock().expect("the recorded contents").extend(texts_of(&p.changes));
             }
             Err(e) => self.error(e),
         }
@@ -146,7 +146,7 @@ impl ContextProvider for Recording {
         match &page {
             Ok(p) => {
                 self.seen.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone());
-                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.ids));
+                self.seen.contents.lock().expect("the recorded contents").extend(p.ids.iter().cloned());
             }
             Err(e) => self.error(e),
         }
@@ -157,15 +157,35 @@ impl ContextProvider for Recording {
 /// What stands in a report where a credential was.
 const REDACTED: &str = "[credential]";
 
-/// Whether the `Debug` text of a page's contents shows `secret`. `Debug` escapes a string
-/// character by character (a backslash, a quote, a control character), so a credential with
-/// such a character stands there in its escaped form: both forms are looked for.
-fn debug_shows(debug_text: &str, secret: &str) -> bool {
-    let escaped = format!("{secret:?}");
-    // Without the two quotes `Debug` puts around it, and no more: a credential may itself end
-    // in a quote, which stands there escaped.
-    let inner = escaped.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&escaped);
-    debug_text.contains(secret) || debug_text.contains(inner)
+/// Every text of a page's changes as the provider gave it: the kinds and ids of the objects,
+/// and of each fact its facet, its content and its tags. The values themselves, not a
+/// rendering of them: a rendering escapes some characters, and a credential is looked for as
+/// it is.
+fn texts_of(changes: &[Change]) -> Vec<String> {
+    let mut out = vec![];
+    let mut object = |o: &ObjectRef| {
+        out.push(o.object.clone());
+        out.push(o.id.clone());
+    };
+    let mut facts = vec![];
+    for c in changes {
+        match c {
+            Change::Delete(o) => object(o),
+            Change::Upsert(item) => {
+                object(&item.object);
+                if let Some(owner) = &item.owner {
+                    object(owner);
+                }
+                for f in &item.facts {
+                    facts.push(f.facet.clone());
+                    facts.push(f.content.clone());
+                    facts.extend(f.tags.iter().cloned());
+                }
+            }
+        }
+    }
+    out.extend(facts);
+    out
 }
 
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
@@ -187,7 +207,7 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
         ("a cursor", cursors.iter().any(|c| c.contains(&secret))),
         ("an error", errors.iter().any(|t| t.contains(&secret))),
         ("its kind", kind.contains(&secret)),
-        ("the changes or ids of a page", contents.iter().any(|c| debug_shows(c, &secret) || debug_shows(c, wrong))),
+        ("the changes or ids of a page", contents.iter().any(|c| c.contains(&secret) || c.contains(wrong))),
     ]
     .into_iter()
     .filter(|(_, l)| *l)
@@ -427,16 +447,32 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
-    fn a_credential_with_characters_debug_escapes_is_still_found_in_a_page() {
-        // What the kit records of a page is its `Debug` text, where `\` and `"` are escaped.
+    fn the_texts_of_a_page_are_looked_through_as_they_are() {
+        let fact = |content: &str| ExternalFact::semantic("note", content.to_string());
+        let page = |content: &str| {
+            vec![
+                Change::Upsert(ExternalItem {
+                    object: ObjectRef::new("ticket", "9"),
+                    owner: Some(ObjectRef::new("contact", "4")),
+                    updated_at: None,
+                    facts: vec![fact(content)],
+                    partial: false,
+                }),
+                Change::Delete(ObjectRef::new("contact", "5")),
+            ]
+        };
+        // A credential with characters a rendering would escape is found as it is.
         for secret in ["tok-plain-123456", "tok\\with\\backslash", "tok\"quoted\"", "tok\nline"] {
-            let page = format!("{:?}", vec![("note", format!("the fact says {secret} in passing"))]);
-            assert!(super::debug_shows(&page, secret), "{secret:?} in {page}");
-            assert!(!super::debug_shows(&page, "another-credential"), "{page}");
+            let texts = super::texts_of(&page(&format!("the fact says {secret} in passing")));
+            assert!(texts.iter().any(|t| t.contains(secret)), "{secret:?} in {texts:?}");
+            assert!(texts.iter().all(|t| !t.contains("another-credential")), "{texts:?}");
         }
-        // A credential that ends in a quote is not found in a text that only shares its start.
-        let page = format!("{:?}", vec![("note", "abcdefg\\new".to_string())]);
-        assert!(!super::debug_shows(&page, "abcdefg\""), "{page}");
+        // And a text that only looks like it once rendered is not taken for it: a backslash,
+        // a line break, then `A\Babcdefg` does not hold the credential `\nA\Babcdefg`.
+        let texts = super::texts_of(&page("\\\nA\\Babcdefg"));
+        assert!(texts.iter().all(|t| !t.contains("\\nA\\Babcdefg")), "{texts:?}");
+        // The ids and kinds of the objects are among the texts.
+        assert!(["ticket", "9", "contact", "4", "5", "note"].iter().all(|w| texts.iter().any(|t| t == w)), "{texts:?}");
     }
 
     const VALID: &str = "valid-credential-0a1b2c3d4e";
