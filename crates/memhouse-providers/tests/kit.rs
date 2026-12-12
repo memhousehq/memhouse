@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The provider conformance kit (G23) on each of the two connectors, each against its mock
+//! The provider conformance kit (G23) on each of the three connectors, each against its mock
 //! account on a loopback port. No network beyond the machine, no real credential.
 
 use async_trait::async_trait;
@@ -28,7 +28,8 @@ impl Fixture {
     fn props(&self, n: usize, changed: bool) -> Value {
         match self.kind {
             "hubspot" => json!({ "firstname": format!("Kit{n}"), "lastname": "Person", "lifecyclestage": if changed { "customer" } else { "lead" } }),
-            _ => json!({ "name": format!("Kit{n} Person"), "role": "end-user", "time_zone": if changed { "Lisbon" } else { "Tokyo" } }),
+            "zendesk" => json!({ "name": format!("Kit{n} Person"), "role": "end-user", "time_zone": if changed { "Lisbon" } else { "Tokyo" } }),
+            _ => json!({ "Name": format!("Kit{n} Ltd"), "Industry": if changed { "Energy" } else { "Retail" } }),
         }
     }
 }
@@ -56,7 +57,13 @@ impl ProviderFixture for Fixture {
         (0..n)
             .map(|_| {
                 let i = self.made.fetch_add(1, Ordering::Relaxed);
-                self.account.create(self.object, self.props(i, false))
+                if self.kind == "salesforce" {
+                    let id = format!("001{i:015}");
+                    self.account.create_as(self.object, &id, self.props(i, false));
+                    id
+                } else {
+                    self.account.create(self.object, self.props(i, false))
+                }
             })
             .collect()
     }
@@ -93,4 +100,9 @@ async fn hubspot_passes_the_provider_kit() {
 #[tokio::test]
 async fn zendesk_passes_the_provider_kit() {
     kit("zendesk", "user").await;
+}
+
+#[tokio::test]
+async fn salesforce_passes_the_provider_kit() {
+    kit("salesforce", "account").await;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mock accounts for provider tests and the provider conformance kit:
-//! a local HTTP server on a loopback port that answers as the HubSpot and Zendesk APIs do,
-//! for the calls the providers make, over an in-memory account a test
+//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk and
+//! Salesforce APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
 //! credential exists: the token is whatever the test made up.
 //!
@@ -53,6 +53,9 @@ struct State {
     clock_held: bool,
     /// The largest `after` + `limit` a search accepts (HubSpot: 10,000).
     search_window: usize,
+    /// Salesforce: the most rows one answer of a query holds (0: all of them). A query with
+    /// more is answered in part, with `done: false`.
+    query_batch: usize,
 }
 
 impl State {
@@ -181,7 +184,7 @@ impl MockAccount {
         id
     }
 
-    /// Create an object under an id of the test's choosing.
+    /// Create an object under an id of the test's choosing (Salesforce ids are not numbers).
     pub fn create_as(&self, object: &str, id: &str, props: Value) {
         self.lock().insert(object, id, props);
     }
@@ -197,8 +200,15 @@ impl MockAccount {
         self.lock().search_window = window;
     }
 
-    /// Keep an object out of search results, or let it in again: the search index trails the
-    /// account, so an object can exist and change before a search returns it.
+    /// Salesforce answers a query in batches of at most `rows` (it chooses the size; large
+    /// fields make it small): the rest is not in the answer, which says `done: false`.
+    pub fn query_batch(&self, rows: usize) {
+        self.lock().query_batch = rows;
+    }
+
+    /// Keep an object out of search results and queries, or let it in again: a search index
+    /// trails its account and a row is seen only once its transaction has committed, so an
+    /// object can exist and change before a listing of changes returns it.
     pub fn index(&self, object: &str, id: &str, indexed: bool) {
         self.lock().objects.get_mut(&(object.to_string(), id.to_string())).expect("the object exists").unindexed = !indexed;
     }
@@ -407,6 +417,46 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
             Some(o) => answer(200, json!({ "comments": o.props.get("comments").cloned().unwrap_or_else(|| json!([])), "next_page": null, "count": 0 })),
             None => answer(404, json!({ "error": "RecordNotFound" })),
         },
+        // ---- Salesforce REST ----
+        ("GET", ["services", "data", _version, "queryAll"]) => {
+            let soql = q.get("q").cloned().unwrap_or_default();
+            let word_after = |key: &str| soql.split(key).nth(1).and_then(|r| r.split_whitespace().next()).map(str::to_string);
+            let Some(sobject) = word_after(" FROM ") else { return answer(400, json!([{ "errorCode": "MALFORMED_QUERY" }])) };
+            let limit = word_after(" LIMIT ").and_then(|l| l.parse::<usize>().ok()).unwrap_or(2000);
+            let mark = word_after("SystemModstamp > ").and_then(|t| DateTime::parse_from_rfc3339(&t).ok()).map(|t| t.timestamp_millis());
+            let mark_id = soql.split("Id > '").nth(1).and_then(|r| r.split('\'').next()).unwrap_or("").to_string();
+            let object = sobject.to_ascii_lowercase();
+            let records: Vec<Value> = s
+                .sorted(&object)
+                .into_iter()
+                // A row whose transaction has not committed yet is not returned.
+                .filter(|(id, o)| !o.unindexed && mark.is_none_or(|t| (o.updated, id.as_str()) > (t, mark_id.as_str())))
+                .take(limit)
+                .map(|(id, o)| {
+                    let mut v = Value::Object(o.props.clone());
+                    v["attributes"] = json!({ "type": sobject, "url": format!("/services/data/v61.0/sobjects/{sobject}/{id}") });
+                    v["Id"] = json!(id);
+                    v["IsDeleted"] = json!(o.deleted.is_some());
+                    v["CreatedDate"] = json!(iso(o.created).replace('Z', ".000+0000"));
+                    v["SystemModstamp"] = json!(iso(o.updated).replace('Z', ".000+0000"));
+                    if let Some(owner) = &o.owner {
+                        v["ContactId"] = json!(owner);
+                    }
+                    v
+                })
+                .collect();
+            let total = records.len();
+            let mut records = records;
+            let done = s.query_batch == 0 || total <= s.query_batch;
+            if !done {
+                records.truncate(s.query_batch);
+            }
+            let mut body = json!({ "totalSize": total, "done": done, "records": records });
+            if !done {
+                body["nextRecordsUrl"] = json!("/services/data/v61.0/query/01gMOCK-2000");
+            }
+            answer(200, body)
+        }
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }
 }

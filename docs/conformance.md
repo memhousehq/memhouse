@@ -225,7 +225,7 @@ credential nor the one the kit makes up: both are replaced by `[credential]`, in
 found and in the adapter's name, before it is returned, so a provider that shows its credential fails the kit without the credential
 reaching a test log.
 
-The two shipped providers run it against `memhouse_providers::testing::MockAccount`
+The three shipped providers run it against `memhouse_providers::testing::MockAccount`
 (`crates/memhouse-providers/tests/kit.rs`). What the kit does not cover is the sync engine's
 side (principal, gate, id map, erasure): that is the same for every provider and is tested
 once, in `crates/memhouse-providers/tests/sync.rs`.

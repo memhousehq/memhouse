@@ -476,6 +476,40 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
 }
 
 #[tokio::test]
+async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses_its_principal() {
+    let w = world(|c| c.providers.page_size = 2).await;
+    w.add("salesforce").await;
+    for i in 0..3 {
+        w.account.create_as("account", &format!("001{i:015}"), json!({ "Name": format!("Firm {i}"), "Industry": "Retail" }));
+    }
+    w.account.create_as("contact", "003000000000000001", json!({ "FirstName": "Kai", "LastName": "Lund", "Title": "Buyer" }));
+    let r = w.sync("salesforce").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.created), ("ok", 8), "{:?}", r.state);
+    w.account.update("account", "001000000000000000", json!({ "Industry": "Energy" }));
+    w.account.delete("account", "001000000000000002");
+    let r = w.sync("salesforce").await;
+    assert_eq!((r.state.last.superseded, r.state.last.erased), (1, 1), "{:?}", r.state.last);
+    assert!(w.committed("salesforce:account:001000000000000000").await.iter().any(|c| c.contains("is in the industry Energy")));
+
+    // Re-adding with another prefix is refused while the map exists; removing keeps the memory.
+    let moved = ProviderConfig { base_url: Some(w.account.url.clone()), secret_env: "CRM_TOKEN".into(), subject_prefix: "sf:".into(), ..Default::default() };
+    assert!(w.syncer.add(AddProvider { tenant: None, name: "salesforce".into(), kind: "salesforce".into(), config: moved }, "admin:test").await.is_err());
+    assert!(w.syncer.remove(None, "salesforce", "admin:test").await.unwrap());
+    assert!(w.engine.store.provider_get(T, "salesforce").await.unwrap().is_none());
+    assert!(w.engine.store.external_ids_page(T, "salesforce", None, 10).await.unwrap().is_empty());
+    assert_eq!(w.committed("salesforce:contact:003000000000000001").await.len(), 2);
+    assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_some());
+    // Added again, it takes its own records back instead of writing them twice.
+    w.add("salesforce").await;
+    assert!(w.engine.store.principal_get(&principal_id("salesforce")).await.unwrap().unwrap().disabled_at.is_none(), "added anew, its principal is enabled again");
+    let again = w.sync("salesforce").await;
+    assert_eq!(again.state.status, "ok", "{:?}", again.state.error);
+    assert_eq!(w.records("salesforce:contact:003000000000000001").await.len(), 2);
+    let row = w.engine.store.external_ids_of(T, "salesforce", "contact", "003000000000000001").await.unwrap();
+    assert!(row.len() == 2 && row.iter().all(|r| r.record_id.is_some()), "both facts have their rows again: {row:?}");
+}
+
+#[tokio::test]
 async fn a_deleted_owner_takes_its_subject_even_when_only_its_tickets_were_written() {
     let w = world(|_| {}).await;
     w.add("hubspot").await;
@@ -774,6 +808,35 @@ async fn zendesk_tickets_pulled_without_users_still_live_and_die_with_their_requ
     assert_eq!(r.state.last.erased, 1, "{:?}", r.state.last);
     assert!(w.records(&subject).await.is_empty());
     assert_eq!(w.committed(&format!("zendesk:user:{other}")).await.len(), 1);
+}
+
+#[tokio::test]
+async fn salesforce_cases_pulled_without_their_owners_still_live_and_die_with_them() {
+    let w = world(|_| {}).await;
+    w.add_with("salesforce", |c| c.objects = vec!["case".into()]).await;
+    w.account.create_as("contact", "003000000000000007", json!({ "FirstName": "Wim", "LastName": "Dekker", "Title": "Planner" }));
+    w.account.create_as("case", "500000000000000007", json!({ "CaseNumber": "00000007", "Subject": "Late delivery", "Description": "The order is a week late.", "Status": "New" }));
+    w.account.set_owner("case", "500000000000000007", "003000000000000007");
+    let subject = "salesforce:contact:003000000000000007";
+    let r = w.sync("salesforce").await;
+    assert_eq!((r.state.status.as_str(), r.state.last.skipped), ("ok", 0), "{:?}", r.state);
+    // The case is in its contact's subject; the contact's own facts were not asked for.
+    let held = w.committed(subject).await;
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.iter().all(|c| c.contains("Salesforce case")));
+
+    // Contacts are asked for as well from now on: the one passed over before is pulled.
+    w.add("salesforce").await;
+    let r = w.sync("salesforce").await;
+    assert_eq!(r.state.status, "ok", "{:?}", r.state.error);
+    assert_eq!(w.committed(subject).await.len(), 4);
+
+    // Back to cases alone, and the contact is deleted in Salesforce: the subject goes.
+    w.add_with("salesforce", |c| c.objects = vec!["case".into()]).await;
+    w.account.delete("contact", "003000000000000007");
+    let r = w.sync("salesforce").await;
+    assert_eq!(r.state.last.erased, 1, "{:?}", r.state.last);
+    assert!(w.records(subject).await.is_empty());
 }
 
 #[tokio::test]
