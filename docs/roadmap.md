@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 106 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 107 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -180,7 +180,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 106 / 106 (28 November 2026, G23) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 107 / 107 (12 December 2026, G23) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3227,6 +3227,7 @@ hosted checks; what changed:
   - [x] the remaining framework adapters: Pydantic AI and LlamaIndex, four in all (INT-05; in the goal line, not listed here before)
   - [x] the HubSpot and Zendesk providers, and thinner Salesforce and Shopify ones (in the goal line, not listed here before)
   - [x] added: six governance checks, the provider rows and the id map in the store kit and the migration, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
+  - [x] added in review: a seventh governance check, `provider_ids_subject_bound`, 106 to 107
 - **Done when:** a mocked HubSpot account change supersedes the old fact; a deleted contact erases the subject; 99% of reference Mem0/Zep records map.
 - **Guard:** T1. **Depends on:** G22, G38.
 - **Result (2026-11-28):** built in one session; schema version 13, API 1.14.0.
@@ -3374,6 +3375,15 @@ hosted checks; what changed:
       Mem0's export jobs with a custom schema are not read. Imports are read whole, without
       resumption.
     - The adapters were run on Python 3.12 only, and with stand-in models only.
+- **Result (2026-12-12):** review of the provider routes. `GET /v1/providers/{name}/ids`
+  returns only the rows of subjects the caller's principal may use, and no cursor is the key
+  of a row that was not shown; `GET /v1/providers` leaves out a sync's cursor and the text of
+  its error for a caller who may not use every subject the provider writes (`ops:read` does
+  not lift a subject restriction). A seventh provider check, `provider_ids_subject_bound`
+  (TPL-07 / GOV-02), holds this: **governance 107 checks** (Lite 102 applicable).
+  `memhouse bench guard --tier 1 --skip-latency` passed with 107 of 107 on Postgres and every
+  quality metric at its baseline; `min_checks` in `bench/baselines.json` is 107, no other
+  baseline changed. The suite was not run on SQLite for this entry.
 
 #### G24 — Templates as packages; policies II
 

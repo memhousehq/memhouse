@@ -810,7 +810,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-106 checks pass on the current release on Postgres; on the Lite profile 101 apply and pass, and 5
+107 checks pass on the current release on Postgres; on the Lite profile 102 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -900,6 +900,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `provider_deletion_erasure` | a contact deleted in the mock account has its subject erased, with what an agent had written there too: one completed deletion request by the provider's principal, its certificate verified and in the audit chain, a ledger row, a bare tombstone in the id map; a later change, a full resync and the same id appearing again write nothing back (TPL-07, GOV-07) |
 | `provider_deletion_hold` | under a legal hold on the subject the same deletion deletes nothing, the sync reports the records as held and asks once; the release carries the deletion out and the id map follows (GOV-09) |
 | `provider_secret_hygiene` | a credential given in place of its variable's name is refused without being repeated; with the variable unset the error names it; a refused credential the account echoes back, a rate limit and a good run leave neither credential in the provider rows, the id map, the audit log, the API's answer, the sync results or the records (GOV-13) |
+| `provider_ids_subject_bound` | a principal limited to one subject reads a provider's external-id map one row a page and gets the rows of that subject only, and no cursor is the key of a row of another subject; a principal of other subjects gets no row; of a provider whose subjects it may not all use, the listing gives a principal the status and the sizes of the map but neither the sync's cursor nor the text of its error; a principal of the provider's whole prefix reads all of it, one without `ops:read` nothing (GOV-02) |
 | `import_tenant_bound` | the reference Mem0 and Zep exports and chat logs map at 99% or more, every other record with a reason; a file that names another tenant at every level is written into the configured tenant only, its card number redacted and its instruction quarantined (PROF-10, TR-MIG-05) |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
