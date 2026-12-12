@@ -152,6 +152,16 @@ fn holds_fact(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
     p["name"] == json!(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
 }
 
+/// How many of `mapped` objects one comparison of ids may delete. Rounded down: the share is
+/// a limit, and 20% of six objects is one object, not two. One object can always go, or a
+/// provider with few objects could never lose any.
+fn allowed_deletions(mapped: usize, max_fraction: f32) -> usize {
+    // Through the decimal text of the share: 0.2 as an f32 is a little more than a fifth, and
+    // five objects would allow one where ten allow two only by luck of the rounding.
+    let fraction: f64 = max_fraction.to_string().parse().unwrap_or(0.0);
+    ((mapped as f64 * fraction.clamp(0.0, 1.0)).floor() as usize).max(1)
+}
+
 /// Why a run stops before a write: the status it ends with, and the reason.
 #[derive(Debug)]
 struct Stop(&'static str, String);
@@ -581,7 +591,15 @@ impl Syncer {
                         Ok(None) => {}
                         Ok(Some(why)) => blocked = Some(why),
                         Err(e) => {
-                            failure = Some(("error", format!("comparing the ids of {}: {e:#}", o.name), None));
+                            // As for a pull: a rate limit waits as long as the API said, and a
+                            // refused credential is not tried again every few minutes.
+                            let what = format!("comparing the ids of {}: {e:#}", o.name);
+                            failure = Some(match (e.downcast_ref::<ProviderError>(), e.downcast_ref::<Stop>()) {
+                                (Some(ProviderError::RateLimited { retry_after_secs }), _) => ("rate_limited", what, *retry_after_secs),
+                                (Some(ProviderError::Unauthorized(_)), _) => ("unauthorized", what, None),
+                                (_, Some(Stop(status, why))) => (*status, why.clone(), None),
+                                _ => ("error", what, None),
+                            });
                             break;
                         }
                     }
@@ -1388,7 +1406,12 @@ impl Syncer {
         let mut cursor: Option<String> = None;
         let mut complete = false;
         for _ in 0..SNAPSHOT_PAGES {
-            let page = provider.snapshot(o.name, cursor.as_deref()).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            // A long listing outlasts a lease as a long pull does: the lease is checked and
+            // renewed between its pages, so the listing is not lost to another sync that
+            // found the lease run out.
+            self.guard(run).await?;
+            // The error as the provider gave it: the caller schedules the next try by its kind.
+            let page = provider.snapshot(o.name, cursor.as_deref()).await.map_err(anyhow::Error::new)?;
             outside.extend(page.ids);
             match page.next_cursor {
                 Some(c) => cursor = Some(c),
@@ -1409,7 +1432,7 @@ impl Syncer {
             mapped.extend(page);
         }
         let missing: Vec<&String> = mapped.iter().filter(|id| !outside.contains(*id)).collect();
-        let allowed = ((mapped.len() as f32 * self.engine.cfg.providers.max_delete_fraction).ceil() as usize).max(1);
+        let allowed = allowed_deletions(mapped.len(), self.engine.cfg.providers.max_delete_fraction);
         if missing.len() > allowed && !allow_mass_delete {
             let why = format!(
                 "{} of {} mapped {} objects are no longer listed by the outside system, more than the {} that [providers] max_delete_fraction allows in one comparison: nothing was deleted. If the deletions are real, run `memhouse provider sync {name} --allow-deletions`",
@@ -1497,6 +1520,13 @@ mod tests {
     use memhouse_conformance::fakes::HashEmbedder;
     use memhouse_core::{Config, Store};
     use memhouse_store_sqlite::SqliteStore;
+
+    #[test]
+    fn the_share_a_comparison_may_delete_is_rounded_down_and_never_under_one() {
+        for (mapped, fraction, allowed) in [(6, 0.2, 1), (10, 0.2, 2), (9, 0.2, 1), (5, 0.2, 1), (3, 0.2, 1), (0, 0.2, 1), (100, 0.2, 20), (7, 1.0, 7), (7, 0.0, 1)] {
+            assert_eq!(allowed_deletions(mapped, fraction), allowed, "{mapped} mapped at {fraction}");
+        }
+    }
 
     const T: &str = "acme";
 

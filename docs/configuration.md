@@ -616,7 +616,7 @@ changes of roadmap goal G23), nothing in a deployment reads this section.*
 | `max_pages_per_run` | 50 | pages one scheduled run pulls before it yields; the provider is due again at once and continues from its cursor |
 | `http_timeout_secs` | 30 | seconds one request to an outside system may take |
 | `max_backoff_secs` | 3600 | the longest wait after failures in a row (the wait starts at a quarter of the interval and doubles), the cap on a `Retry-After` the system sends, and the wait after a refused credential, a disabled principal or a blocked comparison |
-| `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids (Shopify): the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked`. A fraction from 0 to 1; one object is always allowed |
+| `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids (Shopify): the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked`. A fraction from 0 to 1, rounded down to whole objects (0.2 of six is one); one object is always allowed |
 | `reconcile_interval_secs` | 3600 | seconds between two such comparisons for one provider (each lists every id in the outside system); 0 compares at the end of every sync |
 
 ## `[siem]`

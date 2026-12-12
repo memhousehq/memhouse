@@ -51,6 +51,8 @@ struct State {
     requests: usize,
     /// Shopify's id listing returns only this many customers (an incomplete answer).
     listing_cap: Option<usize>,
+    /// Shopify: the most ids one page of the listing by id holds, whatever `limit` asks for.
+    id_page: Option<usize>,
     /// While set, changes do not move the clock: they all carry one timestamp.
     clock_held: bool,
     /// The largest `after` + `limit` a search accepts (HubSpot: 10,000).
@@ -268,6 +270,12 @@ impl MockAccount {
     pub fn cap_listing(&self, n: Option<usize>) {
         self.lock().listing_cap = n;
     }
+
+    /// Shopify hands out at most `n` ids a page of its listing by id, though more were asked
+    /// for: `limit` is the most a page holds, not what it holds.
+    pub fn id_page(&self, n: usize) {
+        self.lock().id_page = Some(n);
+    }
 }
 
 fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
@@ -474,7 +482,8 @@ fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: He
                 if let Some(cap) = s.listing_cap {
                     ids.truncate(cap);
                 }
-                let page: Vec<Value> = ids.into_iter().filter(|id| *id > since_id).take(limit("limit", 50)).map(|id| json!({ "id": id })).collect();
+                let most = s.id_page.map_or(limit("limit", 50), |n| n.min(limit("limit", 50)));
+                let page: Vec<Value> = ids.into_iter().filter(|id| *id > since_id).take(most).map(|id| json!({ "id": id })).collect();
                 return answer(200, json!({ "customers": page }));
             }
             // `page_info` is "<offset>:<changed since>" of the listing it continues.
