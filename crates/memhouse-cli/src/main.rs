@@ -868,8 +868,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             provider::run(&eng, cmd).await?;
         }
         Cmd::Import { file, format, subject, dry_run, json, report } if format != "memhouse" => {
-            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
-            provider::import_foreign(&eng, &format, &file, subject, dry_run, json, report).await?;
+            provider::import_foreign(Config::load(cfg_path.as_deref())?, &format, &file, subject, dry_run, json, report).await?;
         }
         Cmd::Import { file, subject, dry_run, json, report, .. } => {
             anyhow::ensure!(subject.is_none() && !dry_run && !json && report.is_none(), "--subject, --dry-run, --json and --report go with --format mem0, zep or chatlog");

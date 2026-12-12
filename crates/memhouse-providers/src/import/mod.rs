@@ -2,7 +2,7 @@
 //! Importers (PROF-10, TR-MIG-05): Mem0 exports, Zep exports and chat logs, mapped to memory
 //! and written through the normal pipeline.
 //!
-//! An import has two steps. **Mapping** ([`map`]) reads the file and turns every record it
+//! An import has two steps. **Mapping** ([`map`], and [`dry_run`] for its report alone) reads the file and turns every record it
 //! can into an [`Item`]: a fact for `remember`, or a session of messages for `ingest`. A
 //! record it cannot map is not dropped silently: it is listed in the report with its
 //! position, its id and the reason. **Writing** ([`run`]) sends the items through
@@ -37,10 +37,11 @@ use memhouse_core::caller::Caller;
 use memhouse_core::error;
 use memhouse_core::identity::Identity;
 use memhouse_core::types::*;
-use memhouse_core::Engine;
+use memhouse_core::{Config, Engine};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// The formats `memhouse import --format` takes besides MemHouse's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,6 +165,10 @@ pub struct Written {
     pub deduplicated: u64,
     /// Refused by the policy or the gate: not stored.
     pub refused: u64,
+    /// Accepted, and still in the intake queue when the import stopped waiting for them
+    /// (`intake.wait_timeout_ms`): the workers store them later, in whatever state the gate
+    /// gives them. Not counted as committed, because they are not yet.
+    pub queued: u64,
     /// Conversations ingested.
     pub sessions: u64,
 }
@@ -255,19 +260,50 @@ fn report(format: Format, tenant: &str, m: &Mapped, written: Written, dry_run: b
     }
 }
 
+/// Map a file and report, writing nothing (`--dry-run`). It needs no engine, so no database is
+/// opened or migrated and no model is loaded: the configuration only says which tenant a real
+/// run would write into.
+pub fn dry_run(cfg: &Config, format: Format, text: &str, opts: &Options, actor: &str) -> anyhow::Result<Report> {
+    let m = map(format, text, opts)?;
+    Ok(report(format, &Identity::operator(cfg, actor).principal.tenant, &m, Written::default(), true))
+}
+
+/// Whether the policy or the gate refused this one item (a category set to `reject`, a kind the
+/// tenant does not take): it is counted and the import goes on. Anything else (the database,
+/// a model, the queue) stops the import, to be run again.
+fn refused(e: &anyhow::Error) -> bool {
+    matches!(error::code_of(e), error::ErrorCode::InvalidRequest | error::ErrorCode::Forbidden)
+}
+
 /// Map a file and write what was mapped, as the operator `admin:<actor>` of the configured
 /// tenant. The file cannot name another tenant: nothing in it is read as one.
 pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, actor: &str) -> anyhow::Result<Report> {
+    if opts.dry_run {
+        return dry_run(&engine.cfg, format, text, opts, actor);
+    }
     let m = map(format, text, opts)?;
     let who = Identity::operator(&engine.cfg, actor);
     let tenant = who.principal.tenant.clone();
-    if opts.dry_run {
-        return Ok(report(format, &tenant, &m, Written::default(), true));
-    }
     let caller: Caller = engine.caller(who);
     let source = format.source();
     let mut w = Written::default();
+    let mut settled: BTreeSet<&str> = BTreeSet::new();
     for item in &m.items {
+        // A record is known as already stored only once it is stored: one that an earlier run
+        // of this import left in the intake queue is not seen, and would be written again
+        // beside it. So before the first write to a subject its queued writes are run to their
+        // end here; if they do not end in time, the import stops rather than risk the copy.
+        let subject = match item {
+            Item::Fact(f) => f.subject.as_str(),
+            Item::Session(s) => s.subject.as_str(),
+        };
+        if settled.insert(subject) && !engine.settle_subject(Some(tenant.clone()), subject, Duration::from_millis(engine.cfg.intake.wait_timeout_ms)).await? {
+            return Err(error::unavailable(format!(
+                "{subject} still has earlier writes in the intake queue after {} ms (an earlier run of this import, or other traffic); \
+                 writing now could store them twice. Run the import again when the queue has drained: what is stored is not written twice",
+                engine.cfg.intake.wait_timeout_ms
+            )));
+        }
         match item {
             Item::Fact(f) => {
                 let req = RememberRequest {
@@ -288,11 +324,11 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                         MemoryStatus::Committed => w.committed += 1,
                         MemoryStatus::Quarantined => w.quarantined += 1,
                         MemoryStatus::Rejected => w.refused += 1,
+                        // The answer of a write that outlasted the wait is `candidate` too.
+                        _ if engine.store.get(&tenant, r.id).await?.is_none() => w.queued += 1,
                         _ => w.candidates += 1,
                     },
-                    // The policy refuses this record (a category set to `reject`, a kind the
-                    // tenant does not take): counted, and the import goes on.
-                    Err(e) if matches!(error::code_of(&e), error::ErrorCode::InvalidRequest | error::ErrorCode::Forbidden) => w.refused += 1,
+                    Err(e) if refused(&e) => w.refused += 1,
                     Err(e) => return Err(e.context(format!("writing {} {} of the import", f.origin.kind, f.origin.index))),
                 }
             }
@@ -307,12 +343,34 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                     wait: true,
                     ..Default::default()
                 };
-                let r = caller.ingest(req).await.map_err(|e| e.context(format!("ingesting session {} of the import", s.session_id)))?;
+                let r = match caller.ingest(req).await {
+                    Ok(r) => r,
+                    // The whole conversation refused (the tenant takes no episodic memory):
+                    // its rounds are counted, as the engine would have made them, and the
+                    // import goes on to the records the policy does take.
+                    Err(e) if refused(&e) => {
+                        let rounds = if s.per_message { s.messages.len() } else { memhouse_core::engine::build_rounds(&s.messages, engine.cfg.memory.assistant_chars).len() };
+                        w.refused += rounds as u64;
+                        continue;
+                    }
+                    Err(e) => return Err(e.context(format!("ingesting session {} of the import", s.session_id))),
+                };
                 w.sessions += 1;
-                w.committed += r.stored.saturating_sub(r.quarantined) as u64;
-                w.quarantined += r.quarantined as u64;
                 w.deduplicated += r.deduplicated as u64;
                 w.refused += r.refused as u64;
+                // Counted from the records as they are stored, not from the answer's totals:
+                // there `stored` already leaves the quarantined rounds out, and while rounds
+                // are still queued it counts what was accepted, not what was committed.
+                let stored = engine.store.get_many(&tenant, &r.ids).await?;
+                for record in &stored {
+                    match record.status {
+                        MemoryStatus::Committed => w.committed += 1,
+                        MemoryStatus::Quarantined => w.quarantined += 1,
+                        MemoryStatus::Rejected => w.refused += 1,
+                        _ => w.candidates += 1,
+                    }
+                }
+                w.queued += r.ids.len().saturating_sub(stored.len()) as u64;
             }
         }
     }

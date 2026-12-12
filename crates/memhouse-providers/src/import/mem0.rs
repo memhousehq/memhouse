@@ -87,15 +87,17 @@ pub(super) fn map(text: &str, default_subject: Option<&str>) -> anyhow::Result<M
         }));
     }
     // A relation of the graph names no owner: it goes to the one subject the memories have,
-    // or to the subject given.
-    let relation_subject = default_subject.map(String::from).or_else(|| (subjects.len() == 1).then(|| subjects.iter().next().cloned()).flatten());
+    // and only when they have none or several to the subject given. The memories say whose
+    // graph it is; `--subject` is for what nothing in the file places.
+    let sole = (subjects.len() == 1).then(|| subjects.iter().next().cloned()).flatten();
+    let relation_subject = sole.or_else(|| default_subject.map(String::from));
     for (index, r) in relations.iter().enumerate() {
         let (Some(source), Some(rel), Some(target)) = (text_of(r, &["source"]), text_of(r, &["relationship", "relation"]), text_of(r, &["target", "destination"])) else {
             m.skip("relation", index, None, "the relation lacks a source, a relationship or a target");
             continue;
         };
         let Some(subject) = text_of(r, &["user_id"]).and_then(|u| subject_of("user", &u)).or_else(|| relation_subject.clone()) else {
-            m.skip("relation", index, None, "the relation names no owner, the memories have more than one subject, and no --subject was given");
+            m.skip("relation", index, None, "the relation names no owner, the memories do not have exactly one subject, and no --subject was given");
             continue;
         };
         m.items.push(Item::Fact(Fact {
@@ -148,5 +150,26 @@ mod tests {
         // With a subject given, the ownerless memory maps.
         assert_eq!(map(&file.to_string(), Some("user:me")).unwrap().unmapped.len(), 1);
         assert!(map("{\"x\": 1}", None).is_err() && map("not json", None).is_err());
+    }
+
+    #[test]
+    fn an_ownerless_relation_goes_to_the_sole_subject_of_the_memories_before_the_default() {
+        let relation = json!({ "source": "alex", "relationship": "works_at", "target": "acme" });
+        let subject_of_relation = |file: Value, default: Option<&str>| {
+            let m = map(&file.to_string(), default).unwrap();
+            m.items.iter().find_map(|i| match i {
+                Item::Fact(f) if f.origin.kind == "relation" => Some(f.subject.clone()),
+                _ => None,
+            })
+        };
+        let one = json!({ "results": [{ "id": "1", "memory": "Likes tea", "user_id": "alex" }], "relations": [relation] });
+        assert_eq!(subject_of_relation(one.clone(), Some("user:fallback")).as_deref(), Some("user:alex"));
+        assert_eq!(subject_of_relation(one, None).as_deref(), Some("user:alex"));
+        // The relation's own owner comes first; with no sole subject the default is used.
+        let own = json!({ "results": [{ "id": "1", "memory": "Likes tea", "user_id": "alex" }], "relations": [{ "source": "a", "relationship": "knows", "target": "b", "user_id": "bo" }] });
+        assert_eq!(subject_of_relation(own, Some("user:fallback")).as_deref(), Some("user:bo"));
+        let two = json!({ "results": [{ "id": "1", "memory": "Likes tea", "user_id": "alex" }, { "id": "2", "memory": "Likes rye", "user_id": "bo" }], "relations": [relation] });
+        assert_eq!(subject_of_relation(two.clone(), Some("user:fallback")).as_deref(), Some("user:fallback"));
+        assert_eq!(subject_of_relation(two, None), None);
     }
 }
