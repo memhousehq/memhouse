@@ -180,12 +180,31 @@ fn texts_of(changes: &[Change]) -> Vec<String> {
                     facts.push(f.facet.clone());
                     facts.push(f.content.clone());
                     facts.extend(f.tags.iter().cloned());
+                    if let Some(s) = &f.structured {
+                        facts.push(s.record_type.clone());
+                        json_texts(&s.attrs, &mut facts);
+                    }
                 }
             }
         }
     }
     out.extend(facts);
     out
+}
+
+/// The keys and the string values of a JSON value, however deep.
+fn json_texts(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| json_texts(x, out)),
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                out.push(k.clone());
+                json_texts(x, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
@@ -471,6 +490,15 @@ mod tests {
         // a line break, then `A\Babcdefg` does not hold the credential `\nA\Babcdefg`.
         let texts = super::texts_of(&page("\\\nA\\Babcdefg"));
         assert!(texts.iter().all(|t| !t.contains("\\nA\\Babcdefg")), "{texts:?}");
+        // The structured form of a fact is looked through too: its type, its keys and its
+        // string values, however deep.
+        let mut item = page("nothing here");
+        if let Change::Upsert(i) = &mut item[0] {
+            i.facts[0].structured =
+                Some(memhouse_core::types::Structured { record_type: "crm_ticket".into(), attrs: serde_json::json!({ "id": "9", "auth": { "token": ["tok-plain-123456"] } }) });
+        }
+        let texts = super::texts_of(&item);
+        assert!(texts.iter().any(|t| t.contains("tok-plain-123456")) && ["crm_ticket", "auth", "token"].iter().all(|w| texts.iter().any(|t| t == w)), "{texts:?}");
         // The ids and kinds of the objects are among the texts.
         assert!(["ticket", "9", "contact", "4", "5", "note"].iter().all(|w| texts.iter().any(|t| t == w)), "{texts:?}");
     }
