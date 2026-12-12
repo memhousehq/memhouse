@@ -435,11 +435,16 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
     assert_eq!((solved.state.last.superseded, solved.state.last.created), (1, 0), "{:?}", solved.state.last);
     assert!(w.committed(&subject).await.iter().any(|c| c.ends_with("has the status solved.")));
 
+    // A reviewer corrects the agent's reply here; the id map still names the version before.
+    let reply = w.records(&subject).await.into_iter().find(|m| m.status == MemoryStatus::Committed && m.content.contains("A corrected invoice")).unwrap();
+    w.engine.revise(ReviseRequest { id: reply.id, content: format!("{} (sent on 3 October)", reply.content), wait: true, ..Default::default() }).await.unwrap();
+
     // The ticket is deleted: its records go, the person's own stay.
     w.account.delete("ticket", &ticket);
     let deleted = w.sync("zendesk").await;
-    // Four facts, and the earlier version of the one that changed (the status when it was open).
-    assert_eq!((deleted.state.last.deleted, deleted.state.last.erased), (5, 0), "{:?}", deleted.state.last);
+    // Four facts, the earlier version of the one that changed outside (the status when it was
+    // open) and the later version of the one that was corrected here.
+    assert_eq!((deleted.state.last.deleted, deleted.state.last.erased), (6, 0), "{:?}", deleted.state.last);
     assert_eq!(w.committed(&subject).await, vec![format!("Zendesk user {user} is Jo Marsh.")]);
     // Every version of its facts, the superseded one too: an earlier wording is not left
     // behind for a recall of the past to return.
