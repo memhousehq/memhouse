@@ -321,8 +321,14 @@ shows each):
   selection it was made for, and starts its round again (with its per-type watermarks) when
   it is read under another.
 - **Watermarks.** Where the API's listing of changes trails the system (a search index), the
-  watermark stays behind the newest change seen; and a set of objects with one timestamp
-  that is larger than the API pages through needs a second key to page by.
+  watermark stays behind the newest change seen, on every path that moves it: the end of a
+  listing, a restart where the API stops paging, a set of objects with one timestamp. The
+  HubSpot connector keeps one rule for all of them (`SEARCH_LAG_MS` in `hubspot.rs`): a page
+  whose changes all lie more than the margin back is complete; from the first page that
+  reaches into the margin on, the watermark stays the margin behind that reading, and where
+  that would stop a listing from getting on, the listing ends for the round and is asked
+  again in the next. A set of objects with one timestamp that is larger than the API pages
+  through needs a second key to page by.
 
 ### Add an embedding or rerank provider
 
