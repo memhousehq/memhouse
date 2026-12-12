@@ -391,7 +391,8 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
             // it is stored now, and is counted as what it became, not as queued.
             recount(engine, tenant, pending, w).await?;
         }
-        let pending_before = pending.len();
+        // The ids this item was accepted under, to see afterwards whether any is still queued.
+        let mut mine: Vec<Uuid> = vec![];
         match item {
             Item::Fact(f) => {
                 let req = RememberRequest {
@@ -418,6 +419,7 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
                         // the run still knows of it when it says what it wrote.
                         _ => {
                             pending.push(r.id);
+                            mine.push(r.id);
                             recount(engine, tenant, pending, w).await?;
                         }
                     },
@@ -456,6 +458,7 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
                 // are still queued it counts what was accepted, not what was committed.
                 // Noted as accepted before they are looked up, for the same reason as a fact.
                 pending.extend(r.ids.iter().copied());
+                mine.extend(r.ids.iter().copied());
                 recount(engine, tenant, pending, w).await?;
             }
         }
@@ -463,7 +466,9 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
         // A write of this item is still in the queue: the subject is not settled any more,
         // and its queue is run to its end again before the next write to it. Otherwise the
         // same conversation a second time in the file would not see the first as stored.
-        if pending.len() > pending_before {
+        // By this item's own ids, not by how many are queued in all: a record of another
+        // subject that was stored in the meantime would hide one of this subject left queued.
+        if mine.iter().any(|id| pending.contains(id)) {
             settled.remove(subject);
         }
     }
