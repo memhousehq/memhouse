@@ -289,6 +289,26 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Write the report as a new file beside its path and rename that over the path. The path is
+/// not opened: if it has become a link to another file since it was checked (the export, say,
+/// during a long import), the rename replaces the link and leaves that file alone.
+fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file name"))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    // A new file only: a link someone put at the temporary name is not followed either.
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 /// `memhouse import --format mem0|zep|chatlog`: map, write through the pipeline, report.
 ///
 /// The engine is started only for a run that writes. `--dry-run` promises to write nothing,
@@ -304,7 +324,7 @@ pub async fn import_foreign(cfg: Config, format: &str, file: &Path, subject: Opt
     let opts = import::Options { default_subject: subject, dry_run };
     let r = if dry_run { import::dry_run(&cfg, format, &text, &opts, "cli")? } else { import::run(&crate::engine(cfg).await?, format, &text, &opts, "cli").await? };
     if let Some(path) = &report_to {
-        std::fs::write(path, serde_json::to_string_pretty(&r)?).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+        write_report(path, &serde_json::to_string_pretty(&r)?).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);

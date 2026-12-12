@@ -297,7 +297,7 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
             Item::Fact(f) => f.subject.as_str(),
             Item::Session(s) => s.subject.as_str(),
         };
-        if settled.insert(subject) && !engine.settle_subject(Some(tenant.clone()), subject, Duration::from_millis(engine.cfg.intake.wait_timeout_ms)).await? {
+        if settled.insert(subject) && !drained(engine, &tenant, subject).await? {
             return Err(error::unavailable(format!(
                 "{subject} still has earlier writes in the intake queue after {} ms (an earlier run of this import, or other traffic); \
                  writing now could store them twice. Run the import again when the queue has drained: what is stored is not written twice",
@@ -324,9 +324,15 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                         MemoryStatus::Committed => w.committed += 1,
                         MemoryStatus::Quarantined => w.quarantined += 1,
                         MemoryStatus::Rejected => w.refused += 1,
-                        // The answer of a write that outlasted the wait is `candidate` too.
-                        _ if engine.store.get(&tenant, r.id).await?.is_none() => w.queued += 1,
-                        _ => w.candidates += 1,
+                        // The answer of a write that outlasted the wait is `candidate` too, and
+                        // the write may have been made since: what is stored now is counted.
+                        _ => match engine.store.get(&tenant, r.id).await?.map(|m| m.status) {
+                            None => w.queued += 1,
+                            Some(MemoryStatus::Committed) => w.committed += 1,
+                            Some(MemoryStatus::Quarantined) => w.quarantined += 1,
+                            Some(MemoryStatus::Rejected) => w.refused += 1,
+                            Some(_) => w.candidates += 1,
+                        },
                     },
                     Err(e) if refused(&e) => w.refused += 1,
                     Err(e) => return Err(e.context(format!("writing {} {} of the import", f.origin.kind, f.origin.index))),
@@ -378,6 +384,24 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
     let detail = json!({ "format": format.as_str(), "source": source, "total": out.total, "mapped": out.mapped, "unmapped": out.unmapped.len(), "written": w });
     engine.store.audit(caller.who.id(), "import.complete", &tenant, None, None, detail).await?;
     Ok(out)
+}
+
+/// Whether the subject's queued writes ran to their end within `intake.wait_timeout_ms`.
+///
+/// The wait itself is bounded, also while a job is running: the engine's `settle_subject`
+/// looks at its deadline between jobs only, and one slow job (an embedding endpoint that does
+/// not answer) would hold the import for as long as it takes. The job is not cut off: it runs
+/// on in its own task and is left to finish; the import only stops waiting for it.
+async fn drained(engine: &Engine, tenant: &str, subject: &str) -> anyhow::Result<bool> {
+    let wait = Duration::from_millis(engine.cfg.intake.wait_timeout_ms);
+    let (e, t, s) = (engine.clone(), tenant.to_string(), subject.to_string());
+    let job = tokio::spawn(async move { e.settle_subject(Some(t), &s, wait).await });
+    // A little over the engine's own deadline, so that an answer it gives in time is heard.
+    match tokio::time::timeout(wait + Duration::from_millis(250), job).await {
+        Ok(Ok(done)) => done,
+        Ok(Err(e)) => Err(anyhow::anyhow!("waiting for the intake queue of {subject}: {e}")),
+        Err(_) => Ok(false),
+    }
 }
 
 #[cfg(test)]
