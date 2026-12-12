@@ -194,23 +194,43 @@ fn grouped(mapper: &mut Mapper<'_>, messages: &[Value], one: Option<&str>) {
     let mut drafts: Vec<(Draft, Option<String>)> = vec![];
     // The conversation each session's latest message went to.
     let mut latest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Where a session's conversation of a user is, and which of a session's conversations no
+    // user has claimed yet, in the order they were opened.
+    let mut owned: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    let mut unclaimed: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
     for msg in messages {
         let sid = one.map(String::from).or_else(|| text_of(msg, &["session_id", "conversation_id", "thread_id"])).unwrap_or_else(|| "session-1".into());
         let user = text_of(msg, &["user_id"]);
         let found = match &user {
             // The user's own conversation of this session, or one that no user has claimed yet
-            // (it began with lines that name none).
-            Some(_) => drafts.iter().position(|(d, owner)| d.id == sid && (owner.is_none() || *owner == user)),
+            // (it began with lines that name none): of the two, the one that was opened first.
+            // Looked up, not searched for: an export has as many conversations as it has
+            // sessions and users.
+            Some(u) => {
+                let own = owned.get(&(sid.clone(), u.clone())).copied();
+                let free = unclaimed.get(&sid).and_then(|v| v.first().copied());
+                match (own, free) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            }
             None => latest.get(&sid).copied(),
         };
         let at = found.unwrap_or_else(|| {
             drafts.push((Draft::new(sid.clone(), None, time_of(msg, &["timestamp", "created_at", "time"])), None));
+            unclaimed.entry(sid.clone()).or_default().push(drafts.len() - 1);
             drafts.len() - 1
         });
-        latest.insert(sid, at);
+        latest.insert(sid.clone(), at);
         let (draft, owner) = &mut drafts[at];
         if owner.is_none() && user.is_some() {
             draft.subject = user.as_deref().and_then(|u| subject_of("user", u));
+            if let Some(free) = unclaimed.get_mut(&sid) {
+                free.retain(|i| *i != at);
+            }
+            if let Some(u) = &user {
+                owned.insert((sid.clone(), u.clone()), at);
+            }
             *owner = user;
         }
         let role = text_of(msg, &["role", "speaker", "author"]).unwrap_or_default();
