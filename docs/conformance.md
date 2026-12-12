@@ -222,7 +222,7 @@ async fn my_provider_conforms() {
 | `a_deletion_is_learned` | the deletion is reported with the object's type and id, and no other; for a provider that compares ids, the snapshot lists every other object and not the deleted one |
 | `a_foreign_cursor_is_refused` | a cursor the provider did not give is `Invalid`, not a pull from somewhere |
 | `a_refused_credential_is_final_and_not_shown` | a refused credential is `Unauthorized`, not retryable, and neither the error's text nor its debug form shows it, even when the system echoes it |
-| `the_credential_is_in_no_cursor_and_no_error` | no cursor and no error the provider returned to any pull or snapshot of the kit holds the valid credential (also not the error for a refused credential, and also when an earlier check could not go on), and neither does its kind |
+| `the_credential_is_in_no_cursor_and_no_error` | no cursor, no error and no page (the changes of a pull, the ids of a snapshot) the provider returned to any pull or snapshot of the kit holds the valid credential (also not the error for a refused credential, and also when an earlier check could not go on), and neither does its kind |
 
 A failed check quotes what the provider returned. The report holds neither the fixture's
 credential nor the one the kit makes up: both are replaced by `[credential]`, in what was

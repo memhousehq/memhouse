@@ -385,9 +385,15 @@ impl ContextProvider for HubSpot {
             // on the watermark stays behind this reading (see SEARCH_LAG_MS).
             // What is kept is the newest change seen, not the clock's reading: it is no later
             // than this reading, so the watermark only stays further back, and pulling the same
-            // page again gives the same cursor however the clock moved meanwhile. (One moment
-            // is left at which two pulls of one page differ: when its newest change passes
-            // out of the margin between them. Their changes are the same.)
+            // page again gives the same cursor however the clock moved meanwhile.
+            //
+            // Known limit: whether the page is recent is still asked of the clock, so two
+            // pulls of one page give cursors that differ in this one field when the page's
+            // newest change passes out of the margin between them. Their changes are the
+            // same and both cursors go on to the same objects. A predicate without the clock
+            // would have to treat every page as recent (the watermark of a long first sync
+            // would then never get past its first page) or none (the margin would not hold
+            // for a query that goes on for long).
             if c.recent == 0 && c.seen > (self.now)() - SEARCH_LAG_MS {
                 c.recent = c.seen;
             }

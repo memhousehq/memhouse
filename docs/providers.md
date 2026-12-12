@@ -125,7 +125,11 @@ nothing of the principal, and a disabled principal is enabled only by the `add` 
 the provider (removing a provider disables its principal; adding it anew enables it again).
 Changing the settings of a provider that exists never enables its principal. A new provider
 becomes due for the scheduler when its principal is ready; a sync started by hand in the
-instant between ends `disabled` and writes nothing.
+instant between ends `disabled` and writes nothing. When the due time could not be written
+(a sync of the provider held its lease at that moment), `add` answers with an error that says
+to run the same command again, which then makes the provider due; a due time that exists is
+left as it is. A principal's id is unique across tenants: when another tenant has a provider
+of the same name, `add` is refused before anything is stored (choose another `--name`).
 
 One thing sets the sync engine's identity apart from an agent's key. To erase the subject of an
 object that was deleted outside it carries `memory:erase`, which no agent key can carry. The
@@ -552,9 +556,39 @@ The governance checks run on Postgres and on the Lite profile
   another's subject (a ticket, a case) stay `held` for good: no reference to the deletion
   request is kept with them. The counts by status can therefore overstate what is held.
   Removing the provider and adding it again starts a new map.
-- **A hold makes each sync read the whole map.** While a provider's map has any `held` row,
-  the end of each finished sync reads the map page by page to find them (the stores page it
-  by key, not by status). Without a held row nothing is read.
+- **A `held` row makes each sync read the whole map.** For as long as a provider's map has
+  any `held` row, the end of each finished sync reads the map page by page to find them (the
+  stores page it by key, not by status). That is not only while a hold lasts: the rows of the
+  limit above stay `held` after the release, and the reading goes on with them. Without a
+  held row nothing is read. The one way to be rid of such rows is to remove the provider and
+  add it again (`memhouse provider remove <name>`, then `add`), which starts a new map and
+  forgets its tombstones.
+- **A principal disabled while its grant is written.** `add` changes the principal's grant
+  with the engine's ordinary update of a principal, which reads the principal, changes it and
+  writes it back whole, for every caller. A disable that lands between that read and that
+  write is written over, and has to be made again. This is not specific to providers. What
+  narrows it here: `add` touches the principal only after the store accepted the provider,
+  and a sync reads the principal again before each record it writes.
+- **A move that is interrupted, and then a second event.** A fact that is being moved to
+  another owner's subject is recovered when its sync is interrupted
+  ([Changes](#changes-supersede-not-overwrite)). Three cases with a second fault are not:
+  - The last write to the map failed after the old record was forgotten, and the fact reads
+    differently when the object comes by again. The committed copy is given up as one for
+    another state of the fact and forgotten, the old record is found gone, and the fact's row
+    becomes `erased`: the fact is in no subject and is not written again, although nobody
+    deleted it here. A full sync does not bring it back (the row is a tombstone); removing
+    the provider and adding it again does.
+  - The gate held the copy back (quarantined, or waiting for a reviewer), the write of its
+    map row failed, and the object is deleted outside before it comes by again. The deletion
+    forgets the records the map names; the waiting copy stays in the new owner's subject,
+    not committed. Neither a full sync nor a comparison of ids finds it (the object is a
+    tombstone). It waits in the review queue until a reviewer decides on it, or that
+    subject is erased. If the object comes by again before it is deleted, the copy is found
+    by the fact's hash and its row is written then.
+  - The fact reads differently, or the object changes owner again, while a legal hold keeps
+    the copy. The copy's row is closed as `deleted` and no longer names the record. The
+    record stays until the hold is released and is deleted then (the deletion was asked for
+    when the row was closed); until then the map does not count it as held.
 - **Polling.** Providers pull on a schedule. Nothing is received by webhook, so a change is
   seen within the interval, not at once.
 - **Fixed properties.** Each provider maps the properties listed above. Custom properties and
