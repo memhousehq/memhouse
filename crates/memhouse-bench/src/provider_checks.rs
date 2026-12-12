@@ -15,6 +15,10 @@
 //!   deletion of its object outside, the sync reports it, and the release carries it out;
 //! - `provider_secret_hygiene` (TPL-07, GOV-13): a provider's credential is in no stored row,
 //!   sync state, id map or audit event, also when the outside system echoes it;
+//! - `provider_ids_subject_bound` (TPL-07, GOV-02): a principal limited to some subjects reads
+//!   only the rows of a provider's id map whose subject it may use, no cursor names a row it
+//!   was not shown, and the provider listing gives it neither the cursor nor the error text
+//!   of a provider whose subjects it may not all use;
 //! - `import_tenant_bound` (PROF-10, TR-MIG-05, GOV-02): an import maps at least 99% of each
 //!   reference export, reports the rest with a reason, and writes through the gate into its
 //!   own tenant only.
@@ -71,6 +75,12 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "TPL-07 / GOV-13 (G23)",
             "A provider's credential is given only as the name of an environment variable; its value is in no provider row, sync state, id map or audit event, also when the outside system echoes a refused credential, and a missing variable is an error that names it",
             scratched(engine, "prvsec", secret_hygiene).await,
+        ),
+        (
+            "provider_ids_subject_bound",
+            "TPL-07 / GOV-02 (G23)",
+            "A principal limited to some subjects reads only the rows of a provider's external-id map whose subject it may use, page by page, and no cursor is the key of a row it was not shown; of a provider whose subjects it may not all use, the provider listing gives it neither the sync's cursor nor the text of its error; without ops:read neither is read",
+            scratched(engine, "prvids", ids_subject_bound).await,
         ),
         (
             "import_tenant_bound",
@@ -451,6 +461,113 @@ async fn secret_hygiene(base: &Engine, url: String) -> Outcome {
         problems.push("the variable's name is not in the stored row, or no sync was audited".into());
     }
     verdict(problems, format!("0 of {} places hold a credential", places.len()), "the credential is read from the environment when a sync starts and stored or logged nowhere")
+}
+
+/// TPL-07, GOV-02: `ops:read` does not lift a principal's subject restriction on what the
+/// provider routes show (the id map, a sync's cursor, the text of its error).
+async fn ids_subject_bound(base: &Engine, url: String) -> Outcome {
+    use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
+    let w = world(base, &url, |_| {}).await?;
+    let mut problems = vec![];
+    w.add("hubspot").await?;
+    for name in ["Ines", "Joao", "Kira", "Liam"] {
+        w.account.create("contact", contact(name, json!({})));
+    }
+    let synced = w.sync("hubspot").await?;
+    if synced.state.status != "ok" {
+        problems.push(format!("the sync ended {}: {:?}", synced.state.status, synced.state.error));
+    }
+    let all = w.e.provider_ids(T, "hubspot", None, 500).await?.items;
+    // A subject in the middle of the map: rows of other subjects lie before and after it.
+    let mine = all.get(all.len() / 2).map(|r| r.subject.clone()).ok_or_else(|| anyhow::anyhow!("the sync left no id map"))?;
+    let expected: Vec<(String, String, String)> = all.iter().filter(|r| r.subject == mine).map(|r| (r.object.clone(), r.external_id.clone(), r.facet.clone())).collect();
+    let hidden = all.len() - expected.len();
+    if expected.is_empty() || hidden == 0 {
+        problems.push(format!("the map does not hold rows of several subjects ({} rows, {hidden} of other subjects)", all.len()));
+    }
+    // The last sync failed at an object, as far as the stored state says: its error names it.
+    const NAMED: &str = "contact 4711";
+    let mut failed = w.e.store.provider_get(T, "hubspot").await?.ok_or_else(|| anyhow::anyhow!("the provider is gone"))?;
+    let had_cursor = failed.state.cursor.is_some();
+    let lease = w.e.store.provider_lease(T, "hubspot", chrono::Utc::now(), 60).await?.ok_or_else(|| anyhow::anyhow!("the provider's lease is not free"))?;
+    failed.state.status = "error".into();
+    failed.state.error = Some(format!("writing {NAMED} (lifecyclestage) in its new subject: the store did not answer"));
+    w.e.store.provider_progress(T, "hubspot", &failed.state, failed.next_due_at, lease, true, 60).await?;
+
+    let caller = |id: &str, subjects: &[&str], scopes: &[&str]| {
+        let mut p = Principal::new(id, T, PrincipalKind::Admin, "gov");
+        p.subjects = subjects.iter().map(|s| s.to_string()).collect();
+        let who = Identity { scopes: scopes.iter().map(|s| s.to_string()).collect(), principal: p.clone(), user: None, key_id: None, expires_at: None, via: Via::Key };
+        (p, w.e.caller(who))
+    };
+    let (p_one, one) = caller("admin:gov-one-subject", &["customer:*", &mine], &[perm::OPS]);
+    let (p_other, other) = caller("admin:gov-other-subjects", &["customer:*"], &[perm::OPS]);
+    let (p_whole, whole) = caller("admin:gov-crm", &["hubspot:*"], &[perm::OPS]);
+    let (p_reader, reader) = caller("admin:gov-no-ops", &["*"], &[perm::READ]);
+    for p in [&p_one, &p_other, &p_whole, &p_reader] {
+        w.e.store.principal_put(p).await?;
+    }
+
+    // One row a page, so every cursor lies between rows of other subjects.
+    let (mut seen, mut cursor, mut pages) = (vec![], None::<String>, 0);
+    loop {
+        let page = one.provider_ids("hubspot", cursor.as_deref(), 1).await?;
+        pages += 1;
+        for r in &page.items {
+            if r.subject != mine {
+                problems.push(format!("a row of {} was listed for a principal of {mine}", r.subject));
+            }
+            seen.push((r.object.clone(), r.external_id.clone(), r.facet.clone()));
+        }
+        cursor = page.next_cursor;
+        let Some(c) = &cursor else { break };
+        let key: Option<(String, String, String)> = hex::decode(c).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if !key.as_ref().is_some_and(|k| expected.contains(k)) {
+            problems.push("a cursor is the key of a row that was not shown".into());
+        }
+        if pages > all.len() + 1 {
+            problems.push("the pages do not end".into());
+            break;
+        }
+    }
+    if seen != expected {
+        problems.push(format!("the principal of {mine} read {} of its {} rows page by page", seen.len(), expected.len()));
+    }
+    let nothing = other.provider_ids("hubspot", None, 2).await?;
+    if !nothing.items.is_empty() || nothing.next_cursor.is_some() {
+        problems.push(format!("a principal of other subjects was given {} rows (cursor: {})", nothing.items.len(), nothing.next_cursor.is_some()));
+    }
+    if whole.provider_ids("hubspot", None, 500).await?.items.len() != all.len() {
+        problems.push("a principal of the provider's whole prefix does not read the whole map".into());
+    }
+
+    // The listing: the provider and the sizes of its map for all three, the cursor and the
+    // error's text only for the one who may use every subject the provider writes.
+    for (name, c, covers) in [("one subject", &one, false), ("other subjects", &other, false), ("the provider's prefix", &whole, true)] {
+        let list = c.providers().await?;
+        let Some(p) = list.iter().find(|p| p.provider.name == "hubspot") else {
+            problems.push(format!("the principal of {name} does not see the provider"));
+            continue;
+        };
+        let state = &p.provider.state;
+        let names_object = state.error.as_deref().is_some_and(|e| e.contains(NAMED));
+        if state.status != "error" || state.error.is_none() || p.ids.values().sum::<u64>() != all.len() as u64 {
+            problems.push(format!("the principal of {name} is not told the status, that there is an error, or the size of the map"));
+        }
+        if covers && (!names_object || state.cursor.is_some() != had_cursor) {
+            problems.push("a principal of the provider's whole prefix is not given the cursor or the error".into());
+        }
+        if !covers && (names_object || state.cursor.is_some()) {
+            problems.push(format!("the principal of {name} was given the cursor or the text of the error"));
+        }
+    }
+    if !had_cursor {
+        problems.push("the sync stored no cursor, so its withholding was not tested".into());
+    }
+    if reader.provider_ids("hubspot", None, 2).await.is_ok() || reader.providers().await.is_ok() {
+        problems.push("a principal without ops:read read the providers or an id map".into());
+    }
+    verdict(problems, format!("0 of {hidden} rows of other subjects listed"), "the id map, a sync's cursor and the text of its error are shown by the subjects a principal may use")
 }
 
 /// PROF-10, TR-MIG-05, GOV-02: importers map, report, pass the gate and stay in their tenant.

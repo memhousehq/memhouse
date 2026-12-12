@@ -1144,6 +1144,7 @@ pub mod evidence {
         ("provider_deletion_erasure", "TPL-07 / GOV-07 (G23)"),
         ("provider_deletion_hold", "TPL-07 / GOV-09 (G23)"),
         ("provider_secret_hygiene", "TPL-07 / GOV-13 (G23)"),
+        ("provider_ids_subject_bound", "TPL-07 / GOV-02 (G23)"),
         ("import_tenant_bound", "PROF-10 / TR-MIG-05 / GOV-02 (G23)"),
     ];
 

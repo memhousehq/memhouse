@@ -287,10 +287,10 @@ path from 0.x data other than export and import.
   `--report`). On the constructed reference exports 99.27% (Mem0), 99.35% (Zep) and 99.50%
   (chat log) of the records map.
 - A provider conformance kit (`memhouse_conformance::run_provider_kit`), which the four
-  providers pass, and a new crate, `memhouse-providers`. The governance suite has 106 checks
-  (101 apply on Lite): `provider_principal_gate`, `provider_supersede`,
-  `provider_deletion_erasure`, `provider_deletion_hold`, `provider_secret_hygiene` and
-  `import_tenant_bound` are new.
+  providers pass, and a new crate, `memhouse-providers`. The governance suite has 107 checks
+  (102 apply on Lite): `provider_principal_gate`, `provider_supersede`,
+  `provider_deletion_erasure`, `provider_deletion_hold`, `provider_secret_hygiene`,
+  `provider_ids_subject_bound` and `import_tenant_bound` are new.
 - Adapters for two more agent frameworks in the Python SDK, Pydantic AI
   (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
   Agents SDK and LangGraph ones (`docs/sdk.md`).
