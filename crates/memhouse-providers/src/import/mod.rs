@@ -296,9 +296,11 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
     let mut done = write(engine, &caller, &tenant, format, &m, &mut w, &mut pending).await;
     // What was still queued may be stored by now (a worker, or a drain that then failed).
     let recounted = recount(engine, &tenant, &mut pending, &mut w).await;
-    if recounted.is_err() {
+    let unread = recounted.is_err();
+    if unread {
         // What became of them could not be read: they are reported as accepted and not known
-        // to be stored, which is what `queued` says, rather than left out.
+        // to be stored, rather than left out. `queued` is where such records are counted; the
+        // error says that their state is not known, since some may be stored by now.
         w.queued = pending.len() as u64;
     }
     if done.is_ok() {
@@ -315,11 +317,15 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
             detail["error"] = json!(format!("{e:#}").chars().take(500).collect::<String>());
             let audited = engine.store.audit(caller.who.id(), "import.complete", &tenant, None, None, detail).await;
             let so_far = format!(
-                "the import stopped; before that this run wrote {} committed, {} candidates, {} quarantined and left {} in the intake queue ({} already present, {} refused){}",
+                "the import stopped; before that this run wrote {} committed, {} candidates, {} quarantined and {} ({} already present, {} refused){}",
                 w.committed,
                 w.candidates,
                 w.quarantined,
-                w.queued,
+                if unread {
+                    format!("had {} more accepted whose state could not be read (stored or still in the intake queue)", w.queued)
+                } else {
+                    format!("left {} in the intake queue", w.queued)
+                },
                 w.deduplicated,
                 w.refused,
                 if audited.is_ok() { "" } else { "; the import.complete audit event could not be written either" }
