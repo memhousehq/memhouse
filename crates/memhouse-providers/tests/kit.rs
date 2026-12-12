@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The provider conformance kit (G23) on the HubSpot connector, against its mock account on
-//! a loopback port. No network beyond the machine, no real credential.
+//! The provider conformance kit (G23) on each of the two connectors, each against its mock
+//! account on a loopback port. No network beyond the machine, no real credential.
 
 use async_trait::async_trait;
 use memhouse_conformance::{run_provider_kit, ProviderFixture};
@@ -26,7 +26,10 @@ impl Fixture {
     }
 
     fn props(&self, n: usize, changed: bool) -> Value {
-        json!({ "firstname": format!("Kit{n}"), "lastname": "Person", "lifecyclestage": if changed { "customer" } else { "lead" } })
+        match self.kind {
+            "hubspot" => json!({ "firstname": format!("Kit{n}"), "lastname": "Person", "lifecyclestage": if changed { "customer" } else { "lead" } }),
+            _ => json!({ "name": format!("Kit{n} Person"), "role": "end-user", "time_zone": if changed { "Lisbon" } else { "Tokyo" } }),
+        }
     }
 }
 
@@ -85,4 +88,9 @@ async fn kit(kind: &'static str, object: &'static str) {
 #[tokio::test]
 async fn hubspot_passes_the_provider_kit() {
     kit("hubspot", "contact").await;
+}
+
+#[tokio::test]
+async fn zendesk_passes_the_provider_kit() {
+    kit("zendesk", "user").await;
 }

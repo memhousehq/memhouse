@@ -136,6 +136,16 @@ fn written_for(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
     m.source == source_label(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
 }
 
+/// Whether the record says of itself that it holds this fact of this object for this provider
+/// (`metadata.provider`), whoever wrote this version of it. A correction made in the console
+/// keeps what the record says of itself and has another source (`api`), so a deletion goes by
+/// this and not by [`written_for`]: every version of a fact goes, also one that was not
+/// written by a sync.
+fn holds_fact(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
+    let p = &m.metadata["provider"];
+    p["name"] == json!(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
+}
+
 /// Why a run stops before a write: the status it ends with, and the reason.
 #[derive(Debug)]
 struct Stop(&'static str, String);
@@ -882,7 +892,7 @@ impl Syncer {
             // (The copy of a fact that is moving goes with its fact.)
             for old in rows.iter().filter(|r| !r.facet.is_empty() && !r.status.is_tombstone() && !seen.contains(r.facet.strip_suffix(MOVING).unwrap_or(&r.facet))) {
                 let status = match old.record_id {
-                    Some(id) => match self.forget_record(run, id).await? {
+                    Some(id) => match self.forget_record(run, id, old).await? {
                         Some(s) => s,
                         None => continue,
                     },
@@ -983,7 +993,7 @@ impl Syncer {
                 if source_gone && status == ExternalStatus::Pending {
                     run.counts.suppressed += 1;
                     if let Some(m) = &there {
-                        if self.forget_record(run, m.id).await?.is_none() {
+                        if self.forget_record(run, m.id, c).await?.is_none() {
                             return Ok(vec![]);
                         }
                     }
@@ -999,7 +1009,11 @@ impl Syncer {
                     run.counts.suppressed += 1;
                     return Ok(vec![Self::row(run, o, &facet, subject, (None, Some(hash.to_string()), ExternalStatus::Erased), at)]);
                 };
-                if status == ExternalStatus::Pending {
+                // Saved before the old record is forgotten, also when the row is `active` already
+                // but names a version that was corrected since: should the last map write be
+                // lost, the row must name the record that is the copy now, or a later deletion
+                // of the object would forget the superseded version and leave this one.
+                if status == ExternalStatus::Pending || c.record_id != Some(id) {
                     self.map_put(run, &[Self::row(run, o, &facet, subject, (Some(id), Some(hash.to_string()), ExternalStatus::Active), at)]).await?;
                 }
                 return self.finish_move(run, item, f, from, (Some(id), source_gone), subject, hash).await;
@@ -1068,7 +1082,7 @@ impl Syncer {
         if let Some(id) = from.record_id.filter(|id| !source_gone && Some(*id) != copy) {
             // Refused by the authorizer: the rows stay, and the move is finished the next
             // time the object comes by.
-            if self.forget_record(run, id).await?.is_none() {
+            if self.forget_record(run, id, from).await?.is_none() {
                 return Ok(vec![]);
             }
         }
@@ -1089,7 +1103,7 @@ impl Syncer {
     /// out then), and the map does not count it as held in the meantime.
     async fn abandon_copy(&self, run: &mut Run<'_>, o: &ObjectRef, copy: &ExternalId) -> anyhow::Result<bool> {
         if let Some(id) = copy.record_id {
-            if self.forget_record(run, id).await?.is_none() {
+            if self.forget_record(run, id, copy).await?.is_none() {
                 return Ok(false);
             }
         }
@@ -1097,8 +1111,99 @@ impl Syncer {
         Ok(true)
     }
 
+    /// Forget a fact's record as the provider, with every other version of it. `None` when
+    /// the authorizer refused.
+    ///
+    /// The id map names one version of a fact. The versions it superseded are still stored (a
+    /// recall of the past returns them) and hold what the fact said before; and a version that
+    /// was corrected here since the last sync (in the console) has a newer one the map does not
+    /// name yet. A fact that is deleted in the outside system goes in all its versions (GOV-09):
+    /// everything linked to the record through `supersedes`, in either direction.
+    ///
+    /// `row` is the map's row for the fact: where the record is, and which fact of which
+    /// object it holds. The versions are looked for in that subject also when the record itself
+    /// is gone (forgotten by its id, by an administrator), and by what every record of a sync
+    /// says of itself (`metadata.provider`: the object and the facet) as well as by the links:
+    /// when the record that held a link is the one that is gone, the versions on the other
+    /// side of it are still known for what they are.
+    async fn forget_record(&self, run: &mut Run<'_>, id: Uuid, row: &ExternalId) -> anyhow::Result<Option<ExternalStatus>> {
+        let tenant = run.rec.tenant.clone();
+        let mut versions = vec![id];
+        {
+            let subject = self.engine.get_record(&tenant, id).await?.map_or_else(|| row.subject.clone(), |m| m.subject);
+            // The subject's records, every status, straight from the store: the links run
+            // between them. Not the list a reader gets, which leaves out records with a
+            // label the policy denies; a version is deleted whatever its labels.
+            let mut all: Vec<Memory> = vec![];
+            loop {
+                let page = self
+                    .engine
+                    .store
+                    .list(&ListQuery {
+                        tenant: tenant.clone(),
+                        subject: Some(subject.clone()),
+                        kinds: None,
+                        include_inactive: true,
+                        limit: 1000,
+                        offset: all.len(),
+                        before: None,
+                        denied_labels: vec![],
+                        scope: Scope::default(),
+                        shared_agents: vec![],
+                        session: None,
+                        tags: None,
+                        live_at: None,
+                        fresh_only: false,
+                    })
+                    .await?;
+                let n = page.len();
+                all.extend(page);
+                if n < 1000 {
+                    break;
+                }
+            }
+            // What this provider wrote for the fact, in any version. (The copy of a fact that
+            // is moving has the fact's own facet in its records.)
+            let object = ObjectRef::new(&row.object, row.external_id.clone());
+            let facet = row.facet.strip_suffix(MOVING).unwrap_or(&row.facet);
+            for r in &all {
+                if holds_fact(r, &run.rec.name, &object, facet) && !versions.contains(&r.id) {
+                    versions.push(r.id);
+                }
+            }
+            // The chain the record is in. Each pass adds what is linked to a version found so
+            // far, earlier or later; it ends when a pass adds nothing.
+            loop {
+                let before = versions.len();
+                for r in &all {
+                    let Some(earlier) = r.supersedes else { continue };
+                    match (versions.contains(&r.id), versions.contains(&earlier)) {
+                        (true, false) => versions.push(earlier),
+                        (false, true) => versions.push(r.id),
+                        _ => {}
+                    }
+                }
+                if versions.len() == before {
+                    break;
+                }
+            }
+        }
+        // The record the map names goes last, and each other one before those it was found
+        // through: should the run stop in between, what is left is still linked to the record
+        // the map names, and the next run finds it again.
+        let mut status = ExternalStatus::Deleted;
+        for version in versions.into_iter().rev() {
+            match self.forget_one(run, version).await? {
+                None => return Ok(None),
+                Some(ExternalStatus::Held) => status = ExternalStatus::Held,
+                Some(_) => {}
+            }
+        }
+        Ok(Some(status))
+    }
+
     /// Forget one record as the provider. `None` when the authorizer refused.
-    async fn forget_record(&self, run: &mut Run<'_>, id: Uuid) -> anyhow::Result<Option<ExternalStatus>> {
+    async fn forget_one(&self, run: &mut Run<'_>, id: Uuid) -> anyhow::Result<Option<ExternalStatus>> {
         self.guard(run).await?;
         match run.caller.forget(ForgetRequest { id: Some(id), ..Default::default() }).await {
             Ok(r) if r.held > 0 && r.deleted == 0 => {
@@ -1230,8 +1335,8 @@ impl Syncer {
             }
         } else {
             let mut status = ExternalStatus::Deleted;
-            for id in rows.iter().filter(|r| !r.status.is_tombstone()).filter_map(|r| r.record_id) {
-                match self.forget_record(run, id).await? {
+            for (id, of) in rows.iter().filter(|r| !r.status.is_tombstone()).filter_map(|r| r.record_id.map(|id| (id, r))) {
+                match self.forget_record(run, id, of).await? {
                     Some(ExternalStatus::Held) => status = ExternalStatus::Held,
                     Some(_) => {}
                     None => return Ok(()),

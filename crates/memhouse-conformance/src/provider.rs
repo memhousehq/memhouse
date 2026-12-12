@@ -134,7 +134,7 @@ impl ContextProvider for Recording {
         match &page {
             Ok(p) => {
                 self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone());
-                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.changes));
+                self.seen.contents.lock().expect("the recorded contents").extend(texts_of(&p.changes));
             }
             Err(e) => self.error(e),
         }
@@ -146,7 +146,7 @@ impl ContextProvider for Recording {
         match &page {
             Ok(p) => {
                 self.seen.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone());
-                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.ids));
+                self.seen.contents.lock().expect("the recorded contents").extend(p.ids.iter().cloned());
             }
             Err(e) => self.error(e),
         }
@@ -156,6 +156,56 @@ impl ContextProvider for Recording {
 
 /// What stands in a report where a credential was.
 const REDACTED: &str = "[credential]";
+
+/// Every text of a page's changes as the provider gave it: the kinds and ids of the objects,
+/// and of each fact its facet, its content and its tags. The values themselves, not a
+/// rendering of them: a rendering escapes some characters, and a credential is looked for as
+/// it is.
+fn texts_of(changes: &[Change]) -> Vec<String> {
+    let mut out = vec![];
+    let mut object = |o: &ObjectRef| {
+        out.push(o.object.clone());
+        out.push(o.id.clone());
+    };
+    let mut facts = vec![];
+    for c in changes {
+        match c {
+            Change::Delete(o) => object(o),
+            Change::Upsert(item) => {
+                object(&item.object);
+                if let Some(owner) = &item.owner {
+                    object(owner);
+                }
+                for f in &item.facts {
+                    facts.push(f.facet.clone());
+                    facts.push(f.content.clone());
+                    facts.extend(f.tags.iter().cloned());
+                    if let Some(s) = &f.structured {
+                        facts.push(s.record_type.clone());
+                        json_texts(&s.attrs, &mut facts);
+                    }
+                }
+            }
+        }
+    }
+    out.extend(facts);
+    out
+}
+
+/// The keys and the string values of a JSON value, however deep.
+fn json_texts(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| json_texts(x, out)),
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                out.push(k.clone());
+                json_texts(x, out);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
 pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
@@ -414,6 +464,44 @@ mod tests {
     //! one fault at a time: each fault is one the kit has to name.
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_texts_of_a_page_are_looked_through_as_they_are() {
+        let fact = |content: &str| ExternalFact::semantic("note", content.to_string());
+        let page = |content: &str| {
+            vec![
+                Change::Upsert(ExternalItem {
+                    object: ObjectRef::new("ticket", "9"),
+                    owner: Some(ObjectRef::new("contact", "4")),
+                    updated_at: None,
+                    facts: vec![fact(content)],
+                    partial: false,
+                }),
+                Change::Delete(ObjectRef::new("contact", "5")),
+            ]
+        };
+        // A credential with characters a rendering would escape is found as it is.
+        for secret in ["tok-plain-123456", "tok\\with\\backslash", "tok\"quoted\"", "tok\nline"] {
+            let texts = super::texts_of(&page(&format!("the fact says {secret} in passing")));
+            assert!(texts.iter().any(|t| t.contains(secret)), "{secret:?} in {texts:?}");
+            assert!(texts.iter().all(|t| !t.contains("another-credential")), "{texts:?}");
+        }
+        // And a text that only looks like it once rendered is not taken for it: a backslash,
+        // a line break, then `A\Babcdefg` does not hold the credential `\nA\Babcdefg`.
+        let texts = super::texts_of(&page("\\\nA\\Babcdefg"));
+        assert!(texts.iter().all(|t| !t.contains("\\nA\\Babcdefg")), "{texts:?}");
+        // The structured form of a fact is looked through too: its type, its keys and its
+        // string values, however deep.
+        let mut item = page("nothing here");
+        if let Change::Upsert(i) = &mut item[0] {
+            i.facts[0].structured =
+                Some(memhouse_core::types::Structured { record_type: "crm_ticket".into(), attrs: serde_json::json!({ "id": "9", "auth": { "token": ["tok-plain-123456"] } }) });
+        }
+        let texts = super::texts_of(&item);
+        assert!(texts.iter().any(|t| t.contains("tok-plain-123456")) && ["crm_ticket", "auth", "token"].iter().all(|w| texts.iter().any(|t| t == w)), "{texts:?}");
+        // The ids and kinds of the objects are among the texts.
+        assert!(["ticket", "9", "contact", "4", "5", "note"].iter().all(|w| texts.iter().any(|t| t == w)), "{texts:?}");
+    }
 
     const VALID: &str = "valid-credential-0a1b2c3d4e";
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mock accounts for provider tests and the provider conformance kit:
-//! a local HTTP server on a loopback port that answers as the HubSpot API does, for the
-//! calls the provider makes, over an in-memory account a test
+//! a local HTTP server on a loopback port that answers as the HubSpot and Zendesk APIs do,
+//! for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
 //! credential exists: the token is whatever the test made up.
 //!
@@ -144,7 +144,8 @@ fn id_value(id: &str) -> Value {
 }
 
 impl MockAccount {
-    /// Start an account that accepts `token` as a bearer token.
+    /// Start an account that accepts `token` (as a bearer token, or as the password of HTTP
+    /// Basic with any user).
     pub async fn start(token: &str) -> MockAccount {
         let state = Arc::new(Mutex::new(State { token: token.to_string(), clock: 1_790_812_800_000, next_id: 1000, search_window: 10_000, ..Default::default() }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
@@ -267,7 +268,12 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
     }
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let authorization = header("authorization");
-    if authorization != format!("Bearer {}", s.token) {
+    let basic_ok = authorization.strip_prefix("Basic ").is_some_and(|b| {
+        // Any user with the token as the password.
+        let expect_suffix = format!(":{}", s.token);
+        decode_base64(b).is_some_and(|d| d.ends_with(&expect_suffix))
+    });
+    if authorization != format!("Bearer {}", s.token) && !basic_ok {
         // What a careless API does: it repeats what it was sent. A provider's error must not.
         return answer(401, json!({ "error": format!("invalid credentials: {authorization}") }));
     }
@@ -360,8 +366,63 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
                 .collect();
             answer(200, json!({ "status": "COMPLETE", "results": results }))
         }
+        // ---- Zendesk Support v2 ----
+        ("GET", ["api", "v2", "incremental", what, "cursor.json"]) => {
+            let object = if *what == "users" { "user" } else { "ticket" };
+            // A cursor is "<changed>:<id>" of the last object handed over.
+            let mark: Option<(i64, String)> = q.get("cursor").and_then(|c| c.split_once(':')).and_then(|(t, id)| Some((t.parse().ok()?, id.to_string())));
+            let rest: Vec<_> = s.sorted(object).into_iter().filter(|(id, o)| mark.as_ref().is_none_or(|(t, last)| (o.updated, *id) > (*t, last))).collect();
+            let page: Vec<_> = rest.iter().take(limit("per_page", 1000)).collect();
+            let items: Vec<Value> = page
+                .iter()
+                .map(|(id, o)| {
+                    let mut v = Value::Object(o.props.clone());
+                    v["id"] = id_value(id);
+                    v["created_at"] = json!(iso(o.created));
+                    v["updated_at"] = json!(iso(o.updated));
+                    if object == "user" {
+                        v["active"] = json!(o.deleted.is_none());
+                        if v.get("role").is_none() {
+                            v["role"] = json!("end-user");
+                        }
+                    } else {
+                        if o.deleted.is_some() {
+                            v["status"] = json!("deleted");
+                        }
+                        if let Some(owner) = &o.owner {
+                            v["requester_id"] = id_value(owner);
+                        }
+                        // Comments are served by their own route.
+                        if let Some(m) = v.as_object_mut() {
+                            m.remove("comments");
+                        }
+                    }
+                    v
+                })
+                .collect();
+            let after = page.last().map(|(id, o)| format!("{}:{id}", o.updated)).or_else(|| q.get("cursor").cloned());
+            answer(200, json!({ what.to_string(): items, "after_cursor": after, "end_of_stream": page.len() == rest.len() }))
+        }
+        ("GET", ["api", "v2", "tickets", id, "comments.json"]) => match s.objects.get(&("ticket".to_string(), id.to_string())) {
+            Some(o) => answer(200, json!({ "comments": o.props.get("comments").cloned().unwrap_or_else(|| json!([])), "next_page": null, "count": 0 })),
+            None => answer(404, json!({ "error": "RecordNotFound" })),
+        },
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }
+}
+
+fn decode_base64(s: &str) -> Option<String> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let vals: Vec<u32> = s.trim_end_matches('=').bytes().map(|b| T.iter().position(|&x| x == b).map(|p| p as u32)).collect::<Option<_>>()?;
+    let mut out = vec![];
+    for c in vals.chunks(4) {
+        if c.len() == 1 {
+            return None;
+        }
+        let n = c.iter().enumerate().fold(0u32, |n, (i, v)| n | v << (18 - 6 * i));
+        out.extend(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..c.len() - 1]);
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -401,5 +462,6 @@ mod tests {
     #[test]
     fn query_values_are_decoded() {
         assert_eq!(unescape("a%20b%3D%27c%27+d%"), "a b='c' d%");
+        assert_eq!(decode_base64(&crate::http::base64(b"me@x.example/token:tok")).as_deref(), Some("me@x.example/token:tok"));
     }
 }

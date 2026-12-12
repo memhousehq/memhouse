@@ -4,8 +4,8 @@
 //! - [`sync`]: the engine that writes what a connector pulled, through the normal pipeline as
 //!   the provider's own principal, with the external-id map that makes a change supersede
 //!   the old fact and a deletion erase the right subject; and the scheduled job.
-//! - [`hubspot`]: the connector, an implementation of
-//!   [`memhouse_core::provider::ContextProvider`] over the HTTP seam.
+//! - [`hubspot`], [`zendesk`]: the connectors, each an
+//!   implementation of [`memhouse_core::provider::ContextProvider`] over the HTTP seam.
 //! - [`testing`]: mock accounts on a loopback port, for tests and the conformance kit.
 //!
 //! A connector only reads its system. It is handed its credential as a
@@ -16,6 +16,7 @@ pub mod http;
 pub mod hubspot;
 pub mod sync;
 pub mod testing;
+pub mod zendesk;
 
 use http::Api;
 use memhouse_core::provider::{ContextProvider, Descriptor, HttpClient, ProviderConfig, Secret};
@@ -24,12 +25,13 @@ use std::sync::Arc;
 pub use sync::{AddProvider, RunOptions, SyncJob, Syncer};
 
 /// The provider kinds this build knows.
-pub const KINDS: [&str; 1] = [hubspot::KIND];
+pub const KINDS: [&str; 2] = [hubspot::KIND, zendesk::KIND];
 
 /// What a kind is, without building it (no credential needed).
 pub fn descriptor(kind: &str) -> Option<Descriptor> {
     match kind {
         hubspot::KIND => Some(hubspot::descriptor()),
+        zendesk::KIND => Some(zendesk::descriptor()),
         _ => None,
     }
 }
@@ -47,6 +49,14 @@ pub fn build(kind: &str, cfg: &ProviderConfig, secret: Secret, http: Arc<dyn Htt
     let base = base.as_str();
     Ok(match kind {
         hubspot::KIND => Arc::new(hubspot::HubSpot::new(Api::bearer(http, base, &secret), &cfg.objects)?),
+        zendesk::KIND => {
+            // An API token goes with the account's address; an OAuth token stands alone.
+            let api = match &cfg.account {
+                Some(email) => Api::basic(http, base, &format!("{email}/token"), &secret),
+                None => Api::bearer(http, base, &secret),
+            };
+            Arc::new(zendesk::Zendesk::new(api, &cfg.objects)?)
+        }
         _ => unreachable!("the kind has a descriptor"),
     })
 }

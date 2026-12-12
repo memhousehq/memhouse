@@ -8,3 +8,5 @@ id in them is invented.
 | File | Models |
 |---|---|
 | `hubspot_contact.json`, `hubspot_ticket.json` | one result of `POST /crm/v3/objects/<type>/search` (HubSpot CRM API v3) |
+| `zendesk_users.json` | an answer of `GET /api/v2/incremental/users/cursor.json` (Zendesk Support API v2) |
+| `zendesk_ticket.json` | a ticket of `GET /api/v2/incremental/tickets/cursor.json` with its `GET /api/v2/tickets/<id>/comments.json` |
