@@ -911,7 +911,7 @@ impl Syncer {
             // (The copy of a fact that is moving goes with its fact.)
             for old in rows.iter().filter(|r| !r.facet.is_empty() && !r.status.is_tombstone() && !seen.contains(r.facet.strip_suffix(MOVING).unwrap_or(&r.facet))) {
                 let status = match old.record_id {
-                    Some(id) => match self.forget_record(run, id, &old.subject).await? {
+                    Some(id) => match self.forget_record(run, id, old).await? {
                         Some(s) => s,
                         None => continue,
                     },
@@ -1012,7 +1012,7 @@ impl Syncer {
                 if source_gone && status == ExternalStatus::Pending {
                     run.counts.suppressed += 1;
                     if let Some(m) = &there {
-                        if self.forget_record(run, m.id, &m.subject).await?.is_none() {
+                        if self.forget_record(run, m.id, c).await?.is_none() {
                             return Ok(vec![]);
                         }
                     }
@@ -1101,7 +1101,7 @@ impl Syncer {
         if let Some(id) = from.record_id.filter(|id| !source_gone && Some(*id) != copy) {
             // Refused by the authorizer: the rows stay, and the move is finished the next
             // time the object comes by.
-            if self.forget_record(run, id, &from.subject).await?.is_none() {
+            if self.forget_record(run, id, from).await?.is_none() {
                 return Ok(vec![]);
             }
         }
@@ -1122,7 +1122,7 @@ impl Syncer {
     /// out then), and the map does not count it as held in the meantime.
     async fn abandon_copy(&self, run: &mut Run<'_>, o: &ObjectRef, copy: &ExternalId) -> anyhow::Result<bool> {
         if let Some(id) = copy.record_id {
-            if self.forget_record(run, id, &copy.subject).await?.is_none() {
+            if self.forget_record(run, id, copy).await?.is_none() {
                 return Ok(false);
             }
         }
@@ -1139,14 +1139,17 @@ impl Syncer {
     /// name yet. A fact that is deleted in the outside system goes in all its versions (GOV-09):
     /// everything linked to the record through `supersedes`, in either direction.
     ///
-    /// `subject` is where the map says the record is. The versions are looked for there also
-    /// when the record itself is gone (forgotten by its id, by an administrator): a version
-    /// made from it still names it, and is not left behind for that.
-    async fn forget_record(&self, run: &mut Run<'_>, id: Uuid, subject: &str) -> anyhow::Result<Option<ExternalStatus>> {
+    /// `row` is the map's row for the fact: where the record is, and which fact of which
+    /// object it holds. The versions are looked for in that subject also when the record itself
+    /// is gone (forgotten by its id, by an administrator), and by what every record of a sync
+    /// says of itself (`metadata.provider`: the object and the facet) as well as by the links:
+    /// when the record that held a link is the one that is gone, the versions on the other
+    /// side of it are still known for what they are.
+    async fn forget_record(&self, run: &mut Run<'_>, id: Uuid, row: &ExternalId) -> anyhow::Result<Option<ExternalStatus>> {
         let tenant = run.rec.tenant.clone();
         let mut versions = vec![id];
         {
-            let subject = self.engine.get_record(&tenant, id).await?.map_or_else(|| subject.to_string(), |m| m.subject);
+            let subject = self.engine.get_record(&tenant, id).await?.map_or_else(|| row.subject.clone(), |m| m.subject);
             // The subject's records, every status, straight from the store: the links run
             // between them. Not the list a reader gets, which leaves out records with a
             // label the policy denies; a version is deleted whatever its labels.
@@ -1176,6 +1179,15 @@ impl Syncer {
                 all.extend(page);
                 if n < 1000 {
                     break;
+                }
+            }
+            // What this provider wrote for the fact, in any version. (The copy of a fact that
+            // is moving has the fact's own facet in its records.)
+            let object = ObjectRef::new(&row.object, row.external_id.clone());
+            let facet = row.facet.strip_suffix(MOVING).unwrap_or(&row.facet);
+            for r in &all {
+                if written_for(r, &run.rec.name, &object, facet) && !versions.contains(&r.id) {
+                    versions.push(r.id);
                 }
             }
             // The chain the record is in. Each pass adds what is linked to a version found so
@@ -1342,7 +1354,7 @@ impl Syncer {
             }
         } else {
             let mut status = ExternalStatus::Deleted;
-            for (id, of) in rows.iter().filter(|r| !r.status.is_tombstone()).filter_map(|r| r.record_id.map(|id| (id, r.subject.as_str()))) {
+            for (id, of) in rows.iter().filter(|r| !r.status.is_tombstone()).filter_map(|r| r.record_id.map(|id| (id, r))) {
                 match self.forget_record(run, id, of).await? {
                     Some(ExternalStatus::Held) => status = ExternalStatus::Held,
                     Some(_) => {}
