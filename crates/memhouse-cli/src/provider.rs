@@ -301,9 +301,12 @@ fn write_report(path: &Path, text: &str) -> std::io::Result<()> {
     tmp_name.push(format!(".{}.tmp", std::process::id()));
     let tmp = dir.join(tmp_name);
     // A new file only: a link someone put at the temporary name is not followed either.
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()));
-    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    // A file that is there under the temporary name is not this call's: it is neither written
+    // to nor removed (it could be the export itself, oddly named).
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let done = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
     if done.is_err() {
+        // Only what this call created.
         let _ = std::fs::remove_file(&tmp);
     }
     done
@@ -357,4 +360,28 @@ pub async fn import_foreign(cfg: Config, format: &str, file: &Path, subject: Opt
         println!("  note: {note}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_under_the_reports_temporary_name_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("memhouse-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = dir.join("report.json");
+        // Someone's file where the report's temporary file would go.
+        let taken = dir.join(format!(".report.json.{}.tmp", std::process::id()));
+        std::fs::write(&taken, "an export, oddly named").unwrap();
+        assert!(write_report(&report, "{}").is_err(), "the report is not written over it");
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "an export, oddly named", "and it is neither changed nor removed");
+        assert!(!report.exists());
+        // Without it the report is written, and nothing is left beside it.
+        std::fs::remove_file(&taken).unwrap();
+        write_report(&report, "{\"ok\":true}").unwrap();
+        assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\"ok\":true}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
