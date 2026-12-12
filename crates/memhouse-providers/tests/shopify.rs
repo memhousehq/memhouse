@@ -116,3 +116,23 @@ async fn the_listing_by_id_is_read_until_a_page_comes_back_empty() {
     }
     assert_eq!(listed, ids, "every customer is listed: one left out would be taken for deleted");
 }
+
+#[tokio::test]
+async fn the_paging_token_goes_back_as_the_link_header_gave_it() {
+    let account = MockAccount::start(TOKEN).await;
+    for n in 0..5 {
+        account.create("customer", json!({ "first_name": format!("C{n}") }));
+    }
+    let secret = Secret::new(TOKEN);
+    let api = Api::with_header(Arc::new(ReqwestClient::new(10).unwrap()), &account.url, "x-shopify-access-token", TOKEN.to_string(), &secret);
+    let p = Shopify::new(api, &[]).unwrap();
+    let one = p.pull(None, 2).await.unwrap();
+    let two = p.pull(Some(&one.next_cursor), 2).await.unwrap();
+    assert_eq!((one.changes.len(), two.changes.len()), (2, 2));
+    assert_ne!(one.changes, two.changes, "the second page continues the first");
+    // The account's token has an escape in it (`%3A`). The request carries it as it was given:
+    // escaped once more it would be `%253A`, another token.
+    let sent = account.queries();
+    let paged: Vec<&String> = sent.iter().filter(|q| q.contains("page_info=")).collect();
+    assert!(!paged.is_empty() && paged.iter().all(|q| q.contains("page_info=2%3A") && !q.contains("%25")), "{sent:?}");
+}
