@@ -75,6 +75,7 @@ impl SqliteStore {
 
     /// Insert, or on an existing row write the configuration and the principal only: the
     /// state, the schedule, the lease and `enabled` stay as they are stored.
+    /// An existing row of another kind or subject prefix is not written at all (a conflict).
     pub(crate) fn provider_change(&self, p: &ProviderRecord, a: &AuditEntry) -> anyhow::Result<ProviderRecord> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -82,7 +83,8 @@ impl SqliteStore {
             &tx,
             "INSERT INTO mh_provider (tenant, name, kind, principal_id, config, enabled, state, next_due_at, lease_until, created_at, created_by, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-             ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at RETURNING *",
+             ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at \
+               WHERE mh_provider.kind = excluded.kind AND json_extract(mh_provider.config, '$.subject_prefix') = json_extract(excluded.config, '$.subject_prefix') RETURNING *",
             params![
                 p.tenant,
                 p.name,
@@ -99,7 +101,14 @@ impl SqliteStore {
             ],
             provider_of,
         )?
-        .ok_or_else(|| anyhow::anyhow!("the provider's row was not written"))?;
+        // No row back: the provider exists with another kind or subject prefix. Decided by the
+        // statement that would have written, so two adds at once cannot both get their way.
+        .ok_or_else(|| {
+            memhouse_core::error::conflict(format!(
+                "provider {} exists with another kind or subject prefix: neither can be changed while its id map exists (remove the provider first)",
+                p.name
+            ))
+        })?;
         audit_in(&tx, &a.actor, &a.action, &p.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
         tx.commit()?;
         Ok(stored)

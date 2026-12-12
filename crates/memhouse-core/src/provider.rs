@@ -66,34 +66,52 @@ pub fn env_name_ok(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') && name.len() <= 64 && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Whether `url` can be a provider's base URL: `https://`, a host and an optional path, without
-/// credentials, query or fragment. The credential is sent to it in a header, so plain `http://`
-/// is accepted only for this machine itself (`localhost`, a name under `.localhost`, a loopback
-/// address), which is where mock accounts and local test doubles listen: anywhere else the
-/// credential would cross a network unencrypted.
-pub fn base_url_ok(url: &str) -> Result<(), &'static str> {
-    let (rest, tls) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
-        (Some(r), _) => (r, true),
-        (_, Some(r)) => (r, false),
+/// A provider's base URL as the HTTP client will read it, or why it cannot be one: `https://`,
+/// a host and an optional path, without credentials, query or fragment. The credential is
+/// sent to it in a header, so plain `http://` is accepted only for this machine itself
+/// (`localhost`, a name under `.localhost`, a loopback address), which is where mock accounts
+/// and local test doubles listen: anywhere else the credential would cross a network
+/// unencrypted.
+///
+/// The text is parsed with the parser the client uses (`url`, as `reqwest` does), and it is
+/// the parsed host that is judged: that parser ends a host at `\` as at `/`, drops tabs and
+/// line breaks and rewrites number forms of addresses, so a host read off the text can be
+/// another than the one a request goes to. A text the parser reads differently than it is
+/// written (apart from the case of letters and a trailing `/`) is refused, not corrected:
+/// what is stored and shown is then what is used. The answer is the parsed URL without a
+/// trailing `/`, for the caller to build requests from.
+pub fn base_url_ok(url: &str) -> Result<String, &'static str> {
+    const SHAPE: &str = "base_url is a scheme, a host and an optional path: no credentials, query or fragment";
+    if url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return Err("base_url holds a backslash, a space or a control character");
+    }
+    let parsed = url::Url::parse(url).map_err(|_| "base_url is not a URL: it starts with https:// (http:// only for localhost) and names a host")?;
+    let tls = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
         _ => return Err("base_url must start with https:// (http:// only for localhost)"),
     };
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') || url.contains('?') || url.contains('#') {
-        return Err("base_url is a scheme, a host and an optional path: no credentials, query or fragment");
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || url.contains(['?', '#', '@']) {
+        return Err(SHAPE);
     }
-    if tls {
-        return Ok(());
+    let Some(host) = parsed.host() else { return Err(SHAPE) };
+    // Read as written: no dot segments resolved, no escapes added, no default port dropped,
+    // no address rewritten. Then the text an administrator sees names the host that is used.
+    let (read, written) = (parsed.as_str().trim_end_matches('/'), url.trim_end_matches('/'));
+    if !read.eq_ignore_ascii_case(written) {
+        return Err(
+            "base_url is not written the way it is read (a dot segment, a default port, an address in another notation, a character that needs escaping): write it plainly",
+        );
     }
-    // `[::1]:9000`, `127.0.0.1:9000`, `localhost`: the host without its port.
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    let local = match host {
+        url::Host::Domain(d) => d == "localhost" || d.ends_with(".localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     };
-    let local = host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !local {
+    if !tls && !local {
         return Err("base_url must use https://: the credential is sent to it, and http:// is accepted only for localhost and loopback addresses");
     }
-    Ok(())
+    Ok(read.to_string())
 }
 
 /// A provider's name: lower-case letters, digits and `-`, as it appears in its principal's id
@@ -649,7 +667,32 @@ mod tests {
         for local in ["http://127.0.0.1:9000/mock", "http://localhost:8080", "http://LOCALHOST", "http://crm.localhost:9000/x", "http://[::1]:9000", "http://127.8.0.1"] {
             assert!(cfg(local).check().is_ok(), "{local}");
         }
+        // What is answered is what the client parsed, for requests to be built from.
+        assert_eq!(base_url_ok("http://127.0.0.1:9000/mock/"), Ok("http://127.0.0.1:9000/mock".to_string()));
+        assert_eq!(base_url_ok("https://Acme.Zendesk.com"), Ok("https://acme.zendesk.com".to_string()));
+        assert_eq!(base_url_ok("http://LOCALHOST"), Ok("http://localhost".to_string()));
+        for https in ["https://acme.zendesk.com/api/", "https://[2001:db8::1]:8443", "https://10.0.0.5"] {
+            assert!(base_url_ok(https).is_ok(), "{https}");
+        }
+        for bad in ["https://example.test\\x", "https://host:443", "https://host/a/./b", "https://ho st", "https://host/%zz^"] {
+            assert!(base_url_ok(bad).is_err(), "{bad}");
+        }
         for remote in [
+            // What a host read off the text would take for local, and the client does not:
+            // it ends the host at the backslash and sends the request to example.test.
+            "http://example.test\\mock.localhost",
+            "http://example.test\\@127.0.0.1",
+            "http://example.test\\.localhost/api",
+            "http://127.0.0.1\\@example.test",
+            "http://example.test\t.localhost",
+            "http://example.test/..\\localhost",
+            "http://localhost.",
+            "http://0x7f.1:9000",
+            "http://2130706433",
+            "http://127.1",
+            "http://[::ffff:10.0.0.5]",
+            " http://localhost",
+            "http://localhost:9000/a/../b",
             "http://crm.example.test",
             "http://acme.zendesk.com/api",
             "http://localhost.example.test",
