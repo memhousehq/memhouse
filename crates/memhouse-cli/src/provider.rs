@@ -3,15 +3,44 @@
 //! the database credentials, so it acts as the operator; what it imports is written through
 //! the write gate, and every write is audited.
 
-use memhouse_core::Engine;
+use memhouse_core::Config;
 use memhouse_providers::import::{self, Format};
 use std::path::{Path, PathBuf};
 
+/// Whether two paths name one file: by another spelling, through a symbolic link, or as a
+/// second hard link. A path that does not exist yet names no file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (ma.dev(), ma.ino()) == (mb.dev(), mb.ino())
+    }
+    // Without inode numbers the resolved paths are compared: links and other spellings are
+    // seen, a second hard link is not.
+    #[cfg(not(unix))]
+    {
+        let _ = (ma, mb);
+        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
+}
+
 /// `memhouse import --format mem0|zep|chatlog`: map, write through the pipeline, report.
-pub async fn import_foreign(eng: &Engine, format: &str, file: &Path, subject: Option<String>, dry_run: bool, json: bool, report_to: Option<PathBuf>) -> anyhow::Result<()> {
+///
+/// The engine is started only for a run that writes. `--dry-run` promises to write nothing,
+/// and starting the engine opens the database and migrates it; a dry run also has to work
+/// before there is a database at all, since it is how an export is looked at first.
+pub async fn import_foreign(cfg: Config, format: &str, file: &Path, subject: Option<String>, dry_run: bool, json: bool, report_to: Option<PathBuf>) -> anyhow::Result<()> {
     let format = Format::parse(format).ok_or_else(|| anyhow::anyhow!("unknown format {format:?} (known: memhouse, mem0, zep, chatlog)"))?;
+    // Before anything is read or written: the report would replace the export it reports on.
+    if let Some(path) = report_to.as_deref().filter(|p| same_file(file, p)) {
+        anyhow::bail!("--report {} is the file being imported ({}): the report would overwrite it. Give another path", path.display(), file.display());
+    }
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
-    let r = import::run(eng, format, &text, &import::Options { default_subject: subject, dry_run }, "cli").await?;
+    let opts = import::Options { default_subject: subject, dry_run };
+    let r = if dry_run { import::dry_run(&cfg, format, &text, &opts, "cli")? } else { import::run(&crate::engine(cfg).await?, format, &text, &opts, "cli").await? };
     if let Some(path) = &report_to {
         std::fs::write(path, serde_json::to_string_pretty(&r)?).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
     }
@@ -26,6 +55,9 @@ pub async fn import_foreign(eng: &Engine, format: &str, file: &Path, subject: Op
             "  written into tenant {} with source {}: {} committed, {} held as candidates, {} quarantined, {} already present, {} refused ({} conversations)",
             r.tenant, r.source, w.committed, w.candidates, w.quarantined, w.deduplicated, w.refused, w.sessions
         );
+        if w.queued > 0 {
+            println!("  {} more were accepted and are still in the intake queue: the workers store them", w.queued);
+        }
     }
     for (reason, n) in &r.unmapped_by_reason {
         println!("  not mapped ({n}): {reason}");

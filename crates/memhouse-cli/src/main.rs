@@ -857,8 +857,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             eprintln!("exported {} records, {} links and {} policies (Memory Format v{})", r.records, r.links, r.policies, memhouse_core::format::VERSION);
         }
         Cmd::Import { file, format, subject, dry_run, json, report } if format != "memhouse" => {
-            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
-            provider::import_foreign(&eng, &format, &file, subject, dry_run, json, report).await?;
+            provider::import_foreign(Config::load(cfg_path.as_deref())?, &format, &file, subject, dry_run, json, report).await?;
         }
         Cmd::Import { file, subject, dry_run, json, report, .. } => {
             anyhow::ensure!(subject.is_none() && !dry_run && !json && report.is_none(), "--subject, --dry-run, --json and --report go with --format mem0, zep or chatlog");
