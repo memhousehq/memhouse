@@ -17,14 +17,41 @@ use memhouse_providers::import::reference::{CHATLOG, CONVERSATIONS, MEM0, ZEP};
 const T: &str = "acme";
 
 async fn engine() -> (Engine, tempfile::TempDir) {
+    engine_with(Arc::new(HashEmbedder::new(64))).await
+}
+
+async fn engine_with(embedder: Arc<dyn memhouse_core::Embedder>) -> (Engine, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir.path().join("db").join("memhouse.db"), "").unwrap());
-    let embedder = Arc::new(HashEmbedder::new(64));
-    store.migrate(64, &embedder.id).await.unwrap();
+    store.migrate(64, embedder.id()).await.unwrap();
     let mut cfg = Config::default();
     cfg.memory.tenant = T.into();
     cfg.enrich.enabled = false;
     (Engine::new(store, embedder, None, cfg), dir)
+}
+
+/// The stand-in embedder, failing the first time it is given a text with `marker` in it: a
+/// write whose first attempt fails stays in the intake queue for its retry.
+struct FailsOnce {
+    inner: HashEmbedder,
+    marker: &'static str,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::Embedder for FailsOnce {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    async fn embed(&self, texts: &[String], kind: memhouse_core::EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        if texts.iter().any(|t| t.contains(self.marker)) && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("the embedding model did not answer");
+        }
+        self.inner.embed(texts, kind).await
+    }
 }
 
 #[test]
@@ -233,4 +260,47 @@ async fn an_import_stops_at_a_subject_whose_earlier_writes_stay_queued() {
         .expect_err("the subject has queued writes");
     assert!(format!("{err:#}").contains("user:pat") && format!("{err:#}").contains("intake queue"), "{err:#}");
     assert!(e.list(None, Some("user:pat".into()), None, 100, 0, true).await.unwrap().is_empty(), "nothing was written beside the queued session");
+}
+
+#[tokio::test]
+async fn a_write_left_queued_and_stored_by_the_next_drain_is_counted_as_stored() {
+    let embedder = Arc::new(FailsOnce { inner: HashEmbedder::new(64), marker: "rooibos", failed: Default::default() });
+    // Nothing but the import runs the queue here, as at the command line.
+    let (e, _dir) = engine_with(embedder.clone()).await;
+    let e = e.with_inline_intake(false);
+    let export = r#"{"results":[{"id":"1","memory":"Likes rooibos tea","user_id":"vic"},{"id":"2","memory":"Works from Porto on Fridays","user_id":"vic"}]}"#;
+    let r = import::run(&e, Format::Mem0, export, &Options::default(), "import").await.unwrap();
+    assert!(embedder.failed.load(std::sync::atomic::Ordering::SeqCst), "the first write's first attempt failed, so it was left queued");
+    // The first record's attempt failed and it stayed queued; before the second write to the
+    // subject its queue was run to its end, and the record stored. It is not queued any more.
+    let stored = e.list(None, Some("user:vic".into()), None, 100, 0, true).await.unwrap();
+    assert_eq!(stored.iter().filter(|m| m.status == MemoryStatus::Committed).count(), 2, "{:?}", stored.iter().map(|m| (&m.content, m.status)).collect::<Vec<_>>());
+    assert_eq!((r.written.committed, r.written.queued), (2, 0), "{:?}", r.written);
+    let audit = e.store.audit_log(T, 50).await.unwrap();
+    let done = audit.iter().find(|a| a.action == "import.complete").expect("import.complete");
+    assert_eq!((done.detail["written"]["committed"].as_u64(), done.detail["written"]["queued"].as_u64(), done.detail.get("error")), (Some(2), Some(0), None));
+}
+
+#[tokio::test]
+async fn an_import_that_stops_says_and_audits_what_it_wrote_before() {
+    let (e, _dir) = engine().await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.intake.wait_timeout_ms = 300;
+    let e = e.reconfigure(cfg);
+    // The second subject's queue is held by another process: the import stops there, after
+    // it wrote the first subject's record.
+    let (_, earlier) = one_session();
+    e.clone().with_inline_intake(false).ingest(earlier).await.unwrap();
+    assert_eq!(e.intake.claim(1, 60, Some((T, "user:pat"))).await.unwrap().len(), 1);
+    let export = r#"{"results":[{"id":"1","memory":"Likes rooibos tea","user_id":"vic"},{"id":"2","memory":"Works from Porto on Fridays","user_id":"pat"}]}"#;
+    let err = import::run(&e, Format::Mem0, export, &Options::default(), "import").await.expect_err("user:pat has queued writes");
+    let text = format!("{err:#}");
+    assert!(text.contains("this run wrote 1 committed") && text.contains("user:pat still has earlier writes in the intake queue"), "{text}");
+    // Still the refusal it was: a caller that tells a busy queue from a failure can.
+    assert_eq!(memhouse_core::error::coded(&err), Some(memhouse_core::error::ErrorCode::Unavailable));
+    assert_eq!(e.list(None, Some("user:vic".into()), None, 100, 0, true).await.unwrap().len(), 1);
+    let audit = e.store.audit_log(T, 50).await.unwrap();
+    let done = audit.iter().find(|a| a.action == "import.complete").expect("import.complete is written for a run that stopped too");
+    assert_eq!((done.detail["written"]["committed"].as_u64(), done.detail["total"].as_u64()), (Some(1), Some(2)), "{}", done.detail);
+    assert!(done.detail["error"].as_str().is_some_and(|m| m.contains("user:pat")), "{}", done.detail);
 }

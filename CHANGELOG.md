@@ -277,7 +277,8 @@ path from 0.x data other than export and import.
   (customers). A credential is given as the name of an environment variable
   (`--token-env`) and is never stored or logged. The external-id map, with each provider's
   cursor and last sync, is on the console's new Providers page and at `GET /v1/providers`
-  and `GET /v1/providers/{name}/ids` (preview). `[providers]` sets the schedule and limits.
+  and `GET /v1/providers/{name}/ids` (preview); a principal limited to some subjects reads
+  only the rows of those subjects there. `[providers]` sets the schedule and limits.
   The providers are tested against mock accounts only, not against real ones.
 - Importers (`docs/importers.md`): `memhouse import --format mem0 | zep | chatlog` writes a
   Mem0 export, a Zep export or a chat log (JSON Lines, a list of conversations, a ChatGPT

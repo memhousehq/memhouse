@@ -180,7 +180,10 @@ its external-id map by status.
 **Id map** opens the map of one provider, 100 rows at a time: the outside object and fact,
 the subject, the status (`active`, `pending`, `deleted`, `held`, `erased`), the record that
 holds the fact, and when it changed outside and was synced. Identifiers only: to read a
-record, open its subject on the Memories page.
+record, open its subject on the Memories page. A principal limited to some subjects sees the
+rows of those subjects only (none at all when the provider writes other subjects); the sizes
+in the provider's row are of the whole map, and its cursor and the text of its last error are
+not shown to such a principal.
 
 The page changes nothing. Providers are added, removed, enabled, disabled and synced with
 `memhouse provider` by whoever operates the deployment; to stop one from the console,
