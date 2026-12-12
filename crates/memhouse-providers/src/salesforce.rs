@@ -239,6 +239,11 @@ impl ContextProvider for Salesforce {
         // its rows are pulled from the beginning, not from where the deletions were read to.
         let key = |(k, full): &(&Kind, bool)| if *full { k.object.to_string() } else { format!("{}:deleted", k.object) };
         let plan: Vec<String> = self.plan.iter().map(key).collect();
+        // Every cursor this provider gives names what it was reading. A text that parses as a
+        // cursor without that (`{}`) is not one of its own, and is not taken for a start.
+        if cursor.is_some() && c.plan.is_empty() {
+            return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
+        }
         if c.plan != plan {
             // Given under another selection of object types (the provider's configuration was
             // changed): its position names a query of that selection. The marks are kept per

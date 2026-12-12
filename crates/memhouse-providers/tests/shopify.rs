@@ -93,3 +93,26 @@ async fn a_long_listing_keeps_since_behind_the_moment_it_reached_recent_changes(
     let (later, _) = drain(&p, Some(cursor)).await.unwrap();
     assert!(later.contains(&ids[0]), "handed over once the listing has it: {later:?}");
 }
+
+#[tokio::test]
+async fn the_listing_by_id_is_read_until_a_page_comes_back_empty() {
+    let account = MockAccount::start(TOKEN).await;
+    let ids: Vec<String> = (0..5).map(|n| account.create("customer", json!({ "first_name": format!("C{n}") }))).collect();
+    // Two ids a page, though 250 are asked for: a short page is not the last one.
+    account.id_page(2);
+    let secret = Secret::new(TOKEN);
+    let api = Api::with_header(Arc::new(ReqwestClient::new(10).unwrap()), &account.url, "x-shopify-access-token", TOKEN.to_string(), &secret);
+    let p = Shopify::new(api, &[]).unwrap();
+    let (mut listed, mut cursor, mut pages) = (vec![], None::<String>, 0);
+    loop {
+        let page = p.snapshot("customer", cursor.as_deref()).await.unwrap();
+        pages += 1;
+        listed.extend(page.ids);
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+        assert!(pages < 20, "the listing does not end");
+    }
+    assert_eq!(listed, ids, "every customer is listed: one left out would be taken for deleted");
+}
