@@ -107,6 +107,8 @@ pub struct Syncer {
     pub engine: Engine,
     http: Arc<dyn HttpClient>,
     env: Env,
+    /// A lease with fewer seconds left than this is renewed before a write.
+    renew_below_secs: u64,
 }
 
 /// A subject is built from an outside id: one that is empty, long or holds anything but
@@ -124,6 +126,14 @@ fn fact_hash(f: &ExternalFact) -> String {
 
 fn forbidden(e: &anyhow::Error) -> bool {
     error::code_of(e) == ErrorCode::Forbidden
+}
+
+/// The end of the facet of the map row that stands for the copy of a fact in the subject it
+/// is moving to (`status~moving` beside `status`). See `Syncer::move_fact`.
+const MOVING: &str = "~moving";
+
+fn moving(facet: &str) -> String {
+    format!("{facet}{MOVING}")
 }
 
 /// Whether a record is the one this provider wrote for this fact of this object.
@@ -162,7 +172,15 @@ impl Syncer {
     /// A syncer on the network, reading credentials from the process's environment.
     pub fn new(engine: Engine) -> anyhow::Result<Syncer> {
         let http = Arc::new(ReqwestClient::new(engine.cfg.providers.http_timeout_secs)?);
-        Ok(Syncer { engine, http, env: Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty())) })
+        Ok(Syncer { engine, http, env: Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty())), renew_below_secs: LEASE_SECS / 2 })
+    }
+
+    /// Renew a lease before a write when it has fewer seconds left than this (half a lease
+    /// unless set). For tests: a store never gives a lease that ends before one it gave
+    /// earlier, so a test cannot wait for, or ask for, a lease that is nearly over.
+    pub fn with_renewal_below(mut self, secs: u64) -> Syncer {
+        self.renew_below_secs = secs;
+        self
     }
 
     pub fn with_http(mut self, http: Arc<dyn HttpClient>) -> Syncer {
@@ -205,43 +223,55 @@ impl Syncer {
         config.objects.sort();
         config.objects.dedup();
         let existing = self.engine.store.provider_get(&tenant, &req.name).await?;
+        self.add_as_seen(&tenant, &req.name, &req.kind, config, existing, by).await
+    }
+
+    /// The writes of [`Syncer::add`], given what it saw of the provider (`existing`), which
+    /// may be out of date by the time they are made (two adds at once, an administrator at
+    /// work in between). So the order is:
+    ///
+    /// 1. The provider's row, first. The store decides in that one statement whether this
+    ///    call created the provider, changed one that exists, or is refused (another kind or
+    ///    subject prefix). A refused call has written nothing: the principal is not touched.
+    /// 2. Then the principal's grant, from the row as it is stored.
+    /// 3. A disabled principal is enabled only when this call created the provider (removing
+    ///    a provider disables its principal; adding it anew enables it again). A principal an
+    ///    administrator disabled while the provider exists stays disabled, whatever this
+    ///    call saw.
+    /// 4. Last, a provider that has no due time is made due. A new provider is stored
+    ///    without one, so the scheduler does not take it before its principal is usable.
+    ///
+    /// What is left between 1 and 4: a sync of a new provider started by hand in that instant
+    /// finds no usable principal, ends `disabled` and is due again after the long wait; it
+    /// writes nothing.
+    async fn add_as_seen(&self, tenant: &str, name: &str, kind: &str, config: ProviderConfig, existing: Option<ProviderRecord>, by: &str) -> anyhow::Result<ProviderRecord> {
         if let Some(e) = &existing {
-            if e.kind != req.kind {
-                return Err(error::conflict(format!("provider {} exists and is a {} provider; remove it first to make it a {} one", req.name, e.kind, req.kind)));
+            if e.kind != kind {
+                return Err(error::conflict(format!("provider {name} exists and is a {} provider; remove it first to make it a {kind} one", e.kind)));
             }
             if e.config.subject_prefix != config.subject_prefix {
                 return Err(error::conflict(format!(
-                    "provider {} maps its objects to subjects under {:?}; the prefix can't be changed while its id map exists (remove the provider first)",
-                    req.name, e.config.subject_prefix
+                    "provider {name} maps its objects to subjects under {:?}; the prefix can't be changed while its id map exists (remove the provider first)",
+                    e.config.subject_prefix
                 )));
             }
         }
-        let principal = principal_id(&req.name);
-        let grant = memhouse_core::admin::PrincipalRequest {
-            name: Some(format!("Context provider {} ({})", req.name, req.kind)),
-            subjects: vec![format!("{}*", config.subject_prefix)],
-            can_commit: true,
-            ..Default::default()
-        };
-        let p = self.engine.principal_put(&tenant, &principal, &grant, by).await?;
-        // Removing a provider disables its principal: adding it anew enables it again. One
-        // that an administrator disabled while the provider exists stays disabled.
-        if existing.is_none() && p.disabled_at.is_some() {
-            self.engine.principal_set_disabled(&tenant, &principal, false, by).await?;
-        }
-        let now = Utc::now();
+        let store = &self.engine.store;
+        // As the stores keep it (microseconds): the row this call would create is known again
+        // by its time of creation.
+        let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap_or_else(Utc::now);
         // The row of a new provider. Of one that exists the store takes the configuration and
         // the principal from it and nothing else: its cursor, its schedule and its lease may be
         // changing under a sync right now, and are not this call's to write.
         let new = ProviderRecord {
-            tenant: tenant.clone(),
-            name: req.name.clone(),
-            kind: req.kind.clone(),
-            principal_id: principal,
+            tenant: tenant.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            principal_id: principal_id(name),
             config,
             enabled: true,
             state: SyncState { status: "never".into(), ..Default::default() },
-            next_due_at: Some(now),
+            next_due_at: None,
             lease_until: None,
             created_at: now,
             created_by: by.into(),
@@ -254,29 +284,27 @@ impl Syncer {
             "propagate_deletions": new.config.propagate_deletions, "labels": new.config.labels,
         });
         let audit = AuditEntry { actor: by.into(), action: "provider.add".into(), subject: None, memory_id: None, detail };
-        match self.engine.store.provider_configure(&new, &audit).await {
-            Ok(rec) => Ok(rec),
-            // The store refused it: a provider of this name exists with another prefix or kind.
-            // It was not there when this call looked (another `add` was faster), so the
-            // principal above was granted this call's prefix. The grant is put back to the
-            // provider that is stored; until then its writes are refused, not misdirected.
-            Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
-                if let Some(stored) = self.engine.store.provider_get(&tenant, &req.name).await? {
-                    let grant = memhouse_core::admin::PrincipalRequest {
-                        name: Some(format!("Context provider {} ({})", stored.name, stored.kind)),
-                        subjects: vec![format!("{}*", stored.config.subject_prefix)],
-                        can_commit: true,
-                        ..Default::default()
-                    };
-                    self.engine
-                        .principal_put(&tenant, &stored.principal_id, &grant, by)
-                        .await
-                        .map_err(|g| g.context("the provider's principal could not be put back to the stored subject prefix"))?;
-                }
-                Err(e)
-            }
-            Err(e) => Err(e),
+        let rec = store.provider_configure(&new, &audit).await?;
+        let created = existing.is_none() && rec.created_at == new.created_at;
+        let grant = memhouse_core::admin::PrincipalRequest {
+            name: Some(format!("Context provider {} ({})", rec.name, rec.kind)),
+            subjects: vec![format!("{}*", rec.config.subject_prefix)],
+            can_commit: true,
+            ..Default::default()
+        };
+        let p = self.engine.principal_put(tenant, &rec.principal_id, &grant, by).await?;
+        if created && p.disabled_at.is_some() {
+            self.engine.principal_set_disabled(tenant, &rec.principal_id, false, by).await?;
         }
+        // Due now. Written as a sync writes its schedule, under a lease taken for it: a sync
+        // that is under way sets the due time itself when it ends.
+        if rec.enabled && rec.next_due_at.is_none() {
+            if let Some(lease) = store.provider_lease(tenant, name, Utc::now(), LEASE_SECS).await? {
+                let at = store.provider_get(tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} was removed while it was added")))?;
+                store.provider_progress(tenant, name, &at.state, Some(at.next_due_at.unwrap_or(now)), lease, true, LEASE_SECS).await?;
+            }
+        }
+        store.provider_get(tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} was removed while it was added")))
     }
 
     /// Remove a provider and its id map. The records it wrote stay (they are the tenant's
@@ -387,7 +415,7 @@ impl Syncer {
     /// made although the provider was removed or its principal disabled in that instant.
     async fn guard(&self, run: &mut Run<'_>) -> anyhow::Result<()> {
         let who = self.may_write(run).await.map_err(|(status, why)| Stop(status, why))?;
-        if (run.lease - Utc::now()).num_seconds() < (LEASE_SECS / 2) as i64 {
+        if (run.lease - Utc::now()).num_seconds() < self.renew_below_secs as i64 {
             let rec = run.rec;
             match self.engine.store.provider_progress(&rec.tenant, &rec.name, &run.saved.0, run.saved.1, run.lease, false, LEASE_SECS).await {
                 Ok(Some(lease)) => run.lease = lease,
@@ -423,25 +451,29 @@ impl Syncer {
     /// The sync itself, with any connector (tests and the governance suite pass their own).
     pub async fn run_with(&self, rec: &mut ProviderRecord, provider: &dyn ContextProvider, opts: RunOptions) -> anyhow::Result<()> {
         let started = Utc::now();
+        // As it is stored, before this run changes its own copy: what a renewal of the lease
+        // writes again until a page is saved. A full sync that renews its lease before its
+        // first page must not store "no cursor" in passing; if it stopped there, the next
+        // sync would start from the beginning for no reason.
+        let stored = (rec.state.clone(), rec.next_due_at);
         rec.state.started_at = Some(started);
         let who = match self.identity(rec).await {
             Ok(w) => w,
             Err(why) => return self.finish(rec, "disabled", Some(why), None, SyncCounts::default()).await,
         };
         let d = provider.descriptor();
-        if opts.full {
-            rec.state.cursor = None;
-        }
         let snapshot_rec = rec.clone();
         let mut run = Run {
             rec: &snapshot_rec,
             lease: held(rec),
-            saved: (rec.state.clone(), rec.next_due_at),
+            saved: stored,
             caller: self.engine.caller(who),
             objects: d.objects.iter().map(|o| (o.name, o.clone())).collect(),
             counts: SyncCounts::default(),
         };
-        let mut cursor = rec.state.cursor.clone();
+        // A full sync pulls from the beginning; the stored cursor is replaced by the first
+        // page that is applied, not before.
+        let mut cursor = if opts.full { None } else { rec.state.cursor.clone() };
         let mut done = false;
         let mut failure: Option<(&'static str, String, Option<u64>)> = None;
         for _ in 0..opts.max_pages.max(1) {
@@ -723,7 +755,9 @@ impl Syncer {
         let mut touched: Vec<ExternalId> = vec![];
         let mut seen: HashSet<&str> = HashSet::new();
         for f in &item.facts {
-            if f.facet.is_empty() || f.content.trim().is_empty() || !seen.insert(f.facet.as_str()) {
+            // A facet that ends like the engine's own rows for a move under way is not a
+            // provider's to use.
+            if f.facet.is_empty() || f.facet.ends_with(MOVING) || f.content.trim().is_empty() || !seen.insert(f.facet.as_str()) {
                 run.counts.skipped += 1;
                 continue;
             }
@@ -737,11 +771,16 @@ impl Syncer {
             // given to another contact): the fact has to leave the subject it is in, whether
             // its text changed or not. Erasing the new owner must take it, and erasing the
             // old one must not.
+            let copy = by_facet.get(moving(&f.facet).as_str()).copied();
             if let Some(from) = old.filter(|o| o.subject != subject) {
-                if let Some(row) = self.move_fact(run, item, f, from, &subject, &hash).await? {
-                    self.map_put(run, &[row]).await?;
-                }
+                let done = self.move_fact(run, item, f, (from, copy), &subject, &hash).await?;
+                self.map_put(run, &done).await?;
                 continue;
+            }
+            // Not moving (any more: the object is back with the owner its fact is held with):
+            // a copy begun in another subject is not the fact's, and goes.
+            if let Some(c) = copy.filter(|c| !c.status.is_tombstone()) {
+                self.abandon_copy(run, &item.object, c).await?;
             }
             if let Some(old) = old {
                 if old.content_hash.as_deref() == Some(hash.as_str()) {
@@ -845,7 +884,8 @@ impl Syncer {
         }
         // A fact the object had and has no more.
         if !item.partial {
-            for old in rows.iter().filter(|r| !r.facet.is_empty() && !r.status.is_tombstone() && !seen.contains(r.facet.as_str())) {
+            // (The copy of a fact that is moving goes with its fact.)
+            for old in rows.iter().filter(|r| !r.facet.is_empty() && !r.status.is_tombstone() && !seen.contains(r.facet.strip_suffix(MOVING).unwrap_or(&r.facet))) {
                 let status = match old.record_id {
                     Some(id) => match self.forget_record(run, id).await? {
                         Some(s) => s,
@@ -865,66 +905,182 @@ impl Syncer {
     /// would stay in its predecessor's subject, so the fact is written anew in the new
     /// subject and then forgotten in the old one, as the provider's own deletion.
     ///
-    /// The answer is the fact's new map row, or `None` when the row stays as it is:
+    /// The move is kept in the map while it lasts, in a row of the object beside the fact's
+    /// own: facet `<facet>~moving`, the new subject, the record of the copy there and the
+    /// fact's hash, `pending` while the gate has not committed the copy and `active` once it
+    /// has. The fact's own row keeps pointing at the old record until the move is done.
     ///
-    /// - **Its old record was deleted here** (a forget, retention): the fact stays deleted. It
-    ///   is not written into the new subject either, and the row becomes `erased`.
-    /// - **The copy in the new subject is not committed** (quarantined, or waiting for a
-    ///   reviewer): the old record stays the current fact and the row keeps pointing at it,
-    ///   so there is never no committed copy. The copy is looked for by the fact's hash each
-    ///   time the object comes by: it is not written twice, and once it is committed the
-    ///   move is finished.
-    /// - **Committed in the new subject**: only then is the old record forgotten. A failure
-    ///   in between leaves the fact in both subjects until the page is applied again, never
-    ///   in neither.
-    async fn move_fact(&self, run: &mut Run<'_>, item: &ExternalItem, f: &ExternalFact, from: &ExternalId, subject: &str, hash: &str) -> anyhow::Result<Option<ExternalId>> {
+    /// 1. The fact is written into the new subject, and the copy's row is saved.
+    /// 2. While the copy is **not committed** (quarantined, or waiting for a reviewer) the
+    ///    old record stays the current fact: there is never no committed copy. The copy is
+    ///    not written again, and when the object is deleted outside the copy is deleted
+    ///    with it, because its row is a row of the object.
+    /// 3. Once the copy is **committed**, its row is saved as `active`, and only then is the
+    ///    old record forgotten; last, the fact's row takes the new subject and record and
+    ///    the copy's row becomes a tombstone. If that last write is lost, the next sync
+    ///    finds the old record gone and an `active` copy: the move is finished from there,
+    ///    not taken for a fact that was deleted here.
+    ///
+    /// A fact stays deleted when its old record was deleted here by someone else: before
+    /// any copy existed, or while the copy was still `pending` (this engine forgets the old
+    /// record only after the copy's row says `active`). The copy, if there is one, is then
+    /// deleted too, and the fact's row becomes `erased`. A copy that was itself deleted or
+    /// rejected here is not made again for the same state of the fact.
+    ///
+    /// The answer is the rows to save at the end; none when the map stays as it is.
+    async fn move_fact(
+        &self,
+        run: &mut Run<'_>,
+        item: &ExternalItem,
+        f: &ExternalFact,
+        (from, copy): (&ExternalId, Option<&ExternalId>),
+        subject: &str,
+        hash: &str,
+    ) -> anyhow::Result<Vec<ExternalId>> {
         let (tenant, provider) = (run.rec.tenant.clone(), run.rec.name.clone());
-        if let Some(id) = from.record_id {
-            if self.engine.get_record(&tenant, id).await?.is_none() {
-                run.counts.suppressed += 1;
-                return Ok(Some(Self::row(run, &item.object, &f.facet, subject, (None, None, ExternalStatus::Erased), item.updated_at)));
+        let (o, at) = (&item.object, item.updated_at);
+        let facet = moving(&f.facet);
+        let erased = |run: &Run<'_>| Self::row(run, o, &f.facet, subject, (None, None, ExternalStatus::Erased), at);
+        let closed = |run: &Run<'_>| Self::row(run, o, &facet, subject, (None, None, ExternalStatus::Deleted), at);
+        // A copy begun for another owner, or for another state of the fact, is not this one's.
+        let mut copy = copy;
+        if let Some(c) = copy.filter(|c| c.subject != subject || c.content_hash.as_deref() != Some(hash)) {
+            if !c.status.is_tombstone() && !self.abandon_copy(run, o, c).await? {
+                return Ok(vec![]);
             }
+            copy = None;
         }
-        // This state of the fact, written into the new subject by an earlier try.
-        let there = self.engine.list(Some(tenant.clone()), Some(subject.to_string()), None, 1000, 0, true).await?;
-        let copy = there.iter().filter(|m| written_for(m, &provider, &item.object, &f.facet) && m.metadata["provider"]["hash"] == json!(hash));
-        let committed = copy.clone().find(|m| m.status == MemoryStatus::Committed).map(|m| m.id);
-        let waiting = copy.clone().any(|m| matches!(m.status, MemoryStatus::Candidate | MemoryStatus::Quarantined));
-        let record_id = match committed {
-            Some(id) => Some(id),
-            None if waiting => {
-                run.counts.not_committed += 1;
-                return Ok(None);
-            }
-            None => {
-                self.guard(run).await?;
-                let r = match run.caller.remember(Self::write_of(run, item, f, subject, hash)).await {
-                    Ok(r) => r,
-                    Err(e) if forbidden(&e) => {
-                        run.counts.denied += 1;
-                        return Ok(None);
-                    }
-                    Err(e) => return Err(e.context(format!("writing {} {} ({}) in its new subject", item.object.object, item.object.id, f.facet))),
-                };
-                if r.status != MemoryStatus::Committed {
-                    run.counts.not_committed += 1;
-                    return Ok(None);
-                }
-                run.counts.created += 1;
-                // A record that was there already is this fact's only when this provider
-                // wrote it for this fact (see `upsert`).
-                let ours = !r.deduplicated || self.engine.get_record(&tenant, r.id).await?.is_some_and(|m| written_for(&m, &provider, &item.object, &f.facet));
-                ours.then_some(r.id)
-            }
+        let source_gone = match from.record_id {
+            Some(id) => self.engine.get_record(&tenant, id).await?.is_none(),
+            None => false,
         };
-        if let Some(id) = from.record_id.filter(|id| Some(*id) != record_id) {
-            // Refused by the authorizer: the row keeps pointing at the old record, and the
-            // move is tried again the next time the object comes by.
+        match copy.map(|c| (c, c.status)) {
+            // The copy for this state of the fact was deleted or rejected here: not again.
+            Some((_, ExternalStatus::Erased)) => {
+                run.counts.suppressed += 1;
+                return Ok(if source_gone { vec![erased(run)] } else { vec![] });
+            }
+            Some((c, status @ (ExternalStatus::Pending | ExternalStatus::Active))) => {
+                let there = match c.record_id {
+                    Some(id) => self.engine.get_record(&tenant, id).await?,
+                    None => None,
+                };
+                let waits = there.as_ref().is_some_and(|m| matches!(m.status, MemoryStatus::Candidate | MemoryStatus::Quarantined));
+                let committed = there.as_ref().filter(|m| m.status == MemoryStatus::Committed).map(|m| m.id);
+                // The old record went while the copy's row still said `pending`: that was not
+                // this engine (it waits for `active`), so the fact was deleted here, and the
+                // copy is not what is left of it.
+                if source_gone && status == ExternalStatus::Pending {
+                    run.counts.suppressed += 1;
+                    if let Some(m) = &there {
+                        if self.forget_record(run, m.id).await?.is_none() {
+                            return Ok(vec![]);
+                        }
+                    }
+                    return Ok(vec![erased(run), closed(run)]);
+                }
+                let Some(id) = committed else {
+                    if waits {
+                        run.counts.not_committed += 1;
+                        return Ok(vec![]);
+                    }
+                    // Deleted or rejected here: the old record stays where it is, and this
+                    // state of the fact is not offered again.
+                    run.counts.suppressed += 1;
+                    return Ok(vec![Self::row(run, o, &facet, subject, (None, Some(hash.to_string()), ExternalStatus::Erased), at)]);
+                };
+                if status == ExternalStatus::Pending {
+                    self.map_put(run, &[Self::row(run, o, &facet, subject, (Some(id), Some(hash.to_string()), ExternalStatus::Active), at)]).await?;
+                }
+                return self.finish_move(run, item, f, from, (Some(id), source_gone), subject, hash).await;
+            }
+            _ => {}
+        }
+        // No copy yet. An old record that is gone was deleted here: the fact stays deleted.
+        if source_gone {
+            run.counts.suppressed += 1;
+            return Ok(vec![erased(run)]);
+        }
+        // This state of the fact, written into the new subject by a try whose row was lost.
+        let there = self.engine.list(Some(tenant.clone()), Some(subject.to_string()), None, 1000, 0, true).await?;
+        let found = |status: fn(&MemoryStatus) -> bool| {
+            there.iter().find(|m| status(&m.status) && written_for(m, &provider, o, &f.facet) && m.metadata["provider"]["hash"] == json!(hash)).map(|m| m.id)
+        };
+        let (id, committed) = if let Some(id) = found(|s| *s == MemoryStatus::Committed) {
+            (Some(id), true)
+        } else if let Some(id) = found(|s| matches!(s, MemoryStatus::Candidate | MemoryStatus::Quarantined)) {
+            (Some(id), false)
+        } else {
+            self.guard(run).await?;
+            let r = match run.caller.remember(Self::write_of(run, item, f, subject, hash)).await {
+                Ok(r) => r,
+                Err(e) if forbidden(&e) => {
+                    run.counts.denied += 1;
+                    return Ok(vec![]);
+                }
+                Err(e) => return Err(e.context(format!("writing {} {} ({}) in its new subject", o.object, o.id, f.facet))),
+            };
+            let committed = r.status == MemoryStatus::Committed;
+            if committed {
+                run.counts.created += 1;
+            }
+            // A record that was there already is this fact's only when this provider wrote
+            // it for this fact (see `upsert`).
+            let ours = !r.deduplicated || self.engine.get_record(&tenant, r.id).await?.is_some_and(|m| written_for(&m, &provider, o, &f.facet));
+            (ours.then_some(r.id), committed)
+        };
+        if !committed {
+            run.counts.not_committed += 1;
+            return Ok(id.map(|id| Self::row(run, o, &facet, subject, (Some(id), Some(hash.to_string()), ExternalStatus::Pending), at)).into_iter().collect());
+        }
+        // Saved before the old record is forgotten: from here on a sync that finds the old
+        // record gone knows why.
+        if let Some(id) = id {
+            self.map_put(run, &[Self::row(run, o, &facet, subject, (Some(id), Some(hash.to_string()), ExternalStatus::Active), at)]).await?;
+        }
+        self.finish_move(run, item, f, from, (id, false), subject, hash).await
+    }
+
+    /// The end of a move whose copy is committed (and its row saved as such): the old
+    /// record is forgotten, the fact's row takes the new subject and record, the copy's row
+    /// is closed.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_move(
+        &self,
+        run: &mut Run<'_>,
+        item: &ExternalItem,
+        f: &ExternalFact,
+        from: &ExternalId,
+        (copy, source_gone): (Option<Uuid>, bool),
+        subject: &str,
+        hash: &str,
+    ) -> anyhow::Result<Vec<ExternalId>> {
+        if let Some(id) = from.record_id.filter(|id| !source_gone && Some(*id) != copy) {
+            // Refused by the authorizer: the rows stay, and the move is finished the next
+            // time the object comes by.
             if self.forget_record(run, id).await?.is_none() {
-                return Ok(None);
+                return Ok(vec![]);
             }
         }
-        Ok(Some(Self::row(run, &item.object, &f.facet, subject, (record_id, Some(hash.to_string()), ExternalStatus::Active), item.updated_at)))
+        let (o, at) = (&item.object, item.updated_at);
+        let mut rows = vec![Self::row(run, o, &f.facet, subject, (copy, Some(hash.to_string()), ExternalStatus::Active), at)];
+        if copy.is_some() {
+            rows.push(Self::row(run, o, &moving(&f.facet), subject, (None, None, ExternalStatus::Deleted), at));
+        }
+        Ok(rows)
+    }
+
+    /// Give up the copy of a move that is not going on (the object has another owner again,
+    /// or the fact reads differently): its record is forgotten and its row closed. False
+    /// when the authorizer refused; the row then stays for the next try.
+    async fn abandon_copy(&self, run: &mut Run<'_>, o: &ObjectRef, copy: &ExternalId) -> anyhow::Result<bool> {
+        if let Some(id) = copy.record_id {
+            if self.forget_record(run, id).await?.is_none() {
+                return Ok(false);
+            }
+        }
+        self.map_put(run, &[Self::row(run, o, &copy.facet, &copy.subject, (None, None, ExternalStatus::Deleted), copy.external_updated_at)]).await?;
+        Ok(true)
     }
 
     /// Forget one record as the provider. `None` when the authorizer refused.
@@ -968,8 +1124,16 @@ impl Syncer {
     /// whenever it has a held row at all.
     ///
     /// Only objects with a subject of their own are settled here: for them "nothing of the
-    /// subject is left" says the deletion was carried out. A held row of an object that
-    /// lives in another's subject (a ticket) keeps no record id, so it stays `held`.
+    /// subject is left" says the deletion was carried out. Known limits, stated in the
+    /// providers guide:
+    /// - A held row of an object that lives in another's subject (a ticket) keeps no record
+    ///   id and no reference to its deletion request, so it stays `held` after the release.
+    /// - A subject that holds any record again (one written there after the deletion, by
+    ///   anyone) keeps its object's rows `held`: what is counted is the subject as it is,
+    ///   not the records the deletion covered. The counts can overstate holds in both cases.
+    /// - The whole map of the provider is read, page by page, whenever it has a held row:
+    ///   the stores page the map by key, not by status. Legal holds are rare and the pass
+    ///   is skipped without one; a large map with a hold that lasts pays for it every sync.
     async fn settle_held(&self, run: &Run<'_>) -> anyhow::Result<()> {
         let (tenant, name) = (run.rec.tenant.as_str(), run.rec.name.as_str());
         if !self.engine.store.external_id_counts(tenant, name).await?.iter().any(|(s, n)| *s == ExternalStatus::Held && *n > 0) {
@@ -1203,29 +1367,54 @@ mod tests {
     async fn a_write_begins_with_at_least_half_a_lease_and_not_at_all_once_the_lease_is_lost() {
         let (syncer, _dir) = syncer().await;
         let store = syncer.engine.store.clone();
-        // A lease with a second left: what a run holds near the end of a long page.
-        let short = store.provider_lease(T, "hubspot", Utc::now(), 1).await.unwrap().unwrap();
+        let taken = store.provider_lease(T, "hubspot", Utc::now(), LEASE_SECS).await.unwrap().unwrap();
         let rec = store.provider_get(T, "hubspot").await.unwrap().unwrap();
         let who = syncer.identity(&rec).await.unwrap();
         let mut run =
-            Run { rec: &rec, lease: short, saved: (rec.state.clone(), rec.next_due_at), caller: syncer.engine.caller(who), objects: HashMap::new(), counts: SyncCounts::default() };
+            Run { rec: &rec, lease: taken, saved: (rec.state.clone(), rec.next_due_at), caller: syncer.engine.caller(who), objects: HashMap::new(), counts: SyncCounts::default() };
+        // With time enough left the lease is left alone.
         syncer.guard(&mut run).await.unwrap();
-        // Renewed before the write, in the store, and nothing but the lease moved.
-        assert!((run.lease - Utc::now()).num_seconds() > (LEASE_SECS / 2) as i64, "{:?}", run.lease);
+        assert_eq!(run.lease, taken);
+        // A run for which the lease it holds is too short (here: one that wants an hour
+        // ahead of every write) renews it before the write, in the store, and nothing but
+        // the lease moves.
+        let wary = syncer.clone().with_renewal_below(3600);
+        wary.guard(&mut run).await.unwrap();
+        assert!(run.lease > taken, "{:?} then {:?}", taken, run.lease);
         let stored = store.provider_get(T, "hubspot").await.unwrap().unwrap();
         assert_eq!((stored.lease_until, &stored.state, stored.next_due_at), (Some(run.lease), &rec.state, rec.next_due_at));
-        // With time enough left the lease is left alone.
-        let kept = run.lease;
-        syncer.guard(&mut run).await.unwrap();
-        assert_eq!(run.lease, kept);
         // Another sync holds the provider (this run's lease ran out and was taken): the run
         // stops before the write, and the holder's lease is untouched.
         let theirs = store.provider_progress(T, "hubspot", &rec.state, rec.next_due_at, run.lease, false, LEASE_SECS).await.unwrap().unwrap();
-        let e = syncer.guard(&mut run).await.unwrap_err();
+        let e = wary.guard(&mut run).await.unwrap_err();
         assert!(e.downcast_ref::<Stop>().is_some_and(|s| s.0 == "error" && s.1.contains("no longer held")), "{e:#}");
         assert_eq!(store.provider_get(T, "hubspot").await.unwrap().unwrap().lease_until, Some(theirs));
-        // The same when the lease this run presents for a renewal is not the stored one.
-        run.lease = short;
-        assert!(syncer.guard(&mut run).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_add_that_is_refused_or_changes_an_existing_provider_leaves_a_disabled_principal_disabled() {
+        let (syncer, _dir) = syncer().await;
+        let (engine, id) = (syncer.engine.clone(), principal_id("hubspot"));
+        // An administrator disabled the provider's principal.
+        engine.principal_set_disabled(T, &id, true, "admin:test").await.unwrap();
+        let config = |prefix: &str| ProviderConfig { secret_env: "CRM_TOKEN".into(), subject_prefix: prefix.into(), ..Default::default() };
+        // An `add` that looked before the provider was there (another add was faster) and
+        // asks for another prefix: refused by the store, and nothing of the principal changed.
+        let refused = syncer.add_as_seen(T, "hubspot", "hubspot", config("elsewhere:"), None, "admin:late").await.unwrap_err();
+        assert_eq!(error::code_of(&refused), ErrorCode::Conflict);
+        let p = engine.store.principal_get(&id).await.unwrap().unwrap();
+        assert!(p.disabled_at.is_some(), "a refused add does not enable a principal");
+        assert_eq!(p.subjects, ["hubspot:*"], "nor move its subjects");
+        // The same add with the stored prefix is a change of the provider's settings: it is
+        // made, and the principal is still not enabled by it.
+        let changed = syncer.add_as_seen(T, "hubspot", "hubspot", ProviderConfig { interval_secs: Some(60), ..config("hubspot:") }, None, "admin:late").await.unwrap();
+        assert_eq!(changed.config.interval_secs, Some(60));
+        assert!(engine.store.principal_get(&id).await.unwrap().unwrap().disabled_at.is_some());
+        // Removed and added anew, the provider's principal is enabled again, and the new
+        // provider is due at once and holds no lease.
+        assert!(syncer.remove(None, "hubspot", "admin:test").await.unwrap());
+        let anew = syncer.add(AddProvider { tenant: None, name: "hubspot".into(), kind: "hubspot".into(), config: config("hubspot:") }, "admin:test").await.unwrap();
+        assert!(engine.store.principal_get(&id).await.unwrap().unwrap().disabled_at.is_none());
+        assert!(anew.next_due_at.is_some_and(|t| t <= Utc::now()) && anew.lease_until.is_none() && anew.enabled);
     }
 }

@@ -42,16 +42,14 @@ struct Drained {
     changes: Vec<Change>,
     cursor: Option<String>,
     largest_page: usize,
-    cursors: Vec<String>,
 }
 
 async fn drain(p: &dyn ContextProvider, from: Option<String>, limit: usize) -> anyhow::Result<Drained> {
-    let mut d = Drained { changes: vec![], cursor: from, largest_page: 0, cursors: vec![] };
+    let mut d = Drained { changes: vec![], cursor: from, largest_page: 0 };
     for _ in 0..500 {
         let page = p.pull(d.cursor.as_deref(), limit).await.map_err(|e| anyhow::anyhow!("pull failed: {e}"))?;
         d.largest_page = d.largest_page.max(page.changes.len());
         d.changes.extend(page.changes);
-        d.cursors.push(page.next_cursor.clone());
         d.cursor = Some(page.next_cursor);
         if page.done {
             return Ok(d);
@@ -105,13 +103,20 @@ async fn snapshot_ids(p: &dyn ContextProvider, object: &str) -> anyhow::Result<H
 /// a later call failed. The credential is looked for in all of it.
 struct Recording {
     inner: Arc<dyn ContextProvider>,
+    seen: Arc<Seen>,
+}
+
+/// What the providers under the kit returned: the one with the valid credential and the one
+/// with the refused credential write into the same record.
+#[derive(Default)]
+struct Seen {
     cursors: std::sync::Mutex<Vec<String>>,
     errors: std::sync::Mutex<Vec<String>>,
 }
 
 impl Recording {
     fn error(&self, e: &ProviderError) {
-        self.errors.lock().expect("the recorded errors").push(format!("{e:?} {e}"));
+        self.seen.errors.lock().expect("the recorded errors").push(format!("{e:?} {e}"));
     }
 }
 
@@ -124,7 +129,7 @@ impl ContextProvider for Recording {
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
         let page = self.inner.pull(cursor, limit).await;
         match &page {
-            Ok(p) => self.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone()),
+            Ok(p) => self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone()),
             Err(e) => self.error(e),
         }
         page
@@ -133,7 +138,7 @@ impl ContextProvider for Recording {
     async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<IdPage, ProviderError> {
         let page = self.inner.snapshot(object, cursor).await;
         match &page {
-            Ok(p) => self.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone()),
+            Ok(p) => self.seen.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone()),
             Err(e) => self.error(e),
         }
         page
@@ -146,12 +151,36 @@ const REDACTED: &str = "[credential]";
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
 pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
     let wrong = "wrong-credential-5f2c9a7e41";
-    let mut r = checks(fx, wrong).await;
+    let seen = Arc::new(Seen::default());
+    let kind = fx.provider().descriptor().kind;
+    let mut r = checks(fx, wrong, &seen).await;
+    // Last, and whatever the checks above came to: also when one of them could not go on
+    // (a pull that failed after pages that were handed over), what was returned until then
+    // is looked through for the credential.
+    let secret = fx.credential();
+    let cursors = seen.cursors.lock().expect("the recorded cursors");
+    let errors = seen.errors.lock().expect("the recorded errors");
+    let leaks: Vec<&str> =
+        [("a cursor", cursors.iter().any(|c| c.contains(&secret))), ("an error", errors.iter().any(|t| t.contains(&secret))), ("its kind", kind.contains(&secret))]
+            .into_iter()
+            .filter(|(_, l)| *l)
+            .map(|(w, _)| w)
+            .collect();
+    r.check(
+        "the_credential_is_in_no_cursor_and_no_error",
+        "no cursor and no error the provider returned to any pull or snapshot holds the credential, with the valid credential or with one the system refuses, and neither does its kind",
+        unless(secret.len() >= 8 && leaks.is_empty(), || {
+            if secret.len() < 8 {
+                "the fixture's credential is shorter than 8 characters: too short to look for".to_string()
+            } else {
+                format!("found in {}", leaks.join(" and "))
+            }
+        }),
+    );
     // A report is printed by a failing test and kept in CI logs. What a provider returned is
     // quoted in it, and a provider that fails the kit may be one that shows its credential:
     // the checks look at the raw values, the report holds neither credential.
     // The adapter's name is the provider's own text too (its kind).
-    let secret = fx.credential();
     for s in [secret.as_str(), wrong].into_iter().filter(|s| !s.is_empty()) {
         if r.adapter.contains(s) {
             r.adapter = r.adapter.replace(s, REDACTED);
@@ -165,9 +194,15 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
     r
 }
 
-async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
-    let recorded = Arc::new(Recording { inner: fx.provider(), cursors: Default::default(), errors: Default::default() });
-    let p: Arc<dyn ContextProvider> = recorded.clone();
+/// A sentence for a failed check when a drain handed over deletions although nothing was
+/// deleted in the account yet: a sync would carry them out.
+fn made_up_deletions(changes: &[Change]) -> Option<String> {
+    let made_up: Vec<String> = changes.iter().filter_map(|c| if let Change::Delete(o) = c { Some(format!("{} {}", o.object, o.id)) } else { None }).collect();
+    (!made_up.is_empty()).then(|| format!("deletions of objects that were not deleted: {made_up:?}"))
+}
+
+async fn checks(fx: &dyn ProviderFixture, wrong: &str, seen: &Arc<Seen>) -> Report {
+    let p: Arc<dyn ContextProvider> = Arc::new(Recording { inner: fx.provider(), seen: seen.clone() });
     let d = p.descriptor();
     let object = fx.object();
     let mut r = Report::new("provider", d.kind);
@@ -186,14 +221,12 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
         ),
     );
     let Some(kind_of) = kind_of else { return r };
-    let mut cursors: Vec<String> = vec![];
-    let mut texts: Vec<String> = vec![];
 
     let ids = fx.create(7).await;
     let first = drain(p.as_ref(), None, 3).await;
     r.outcome(
         "first_pull_hands_over_every_object",
-        "pulling from the beginning in pages of 3 hands over each of the 7 objects, no page holds more than 3 changes, and every item has an id and facts with a facet and text each",
+        "pulling from the beginning in pages of 3 hands over each of the 7 objects and no deletion, no page holds more than 3 changes, and every item has an id and facts with a facet and text each",
         first.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).map(|f| {
             let got = upserts(&f.changes, object);
             let missing: Vec<&String> = ids.iter().filter(|id| !got.contains_key(*id)).collect();
@@ -202,13 +235,13 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
                 Change::Delete(_) => None,
             });
             let empty = ids.iter().filter(|id| got.get(*id).is_some_and(|i| i.facts.is_empty())).count();
-            unless(missing.is_empty() && f.largest_page <= 3 && bad.is_none() && empty == 0, || {
-                format!("missing ids {missing:?}; largest page {}; {} objects without a fact; {}", f.largest_page, empty, bad.unwrap_or_default())
+            let made_up = made_up_deletions(&f.changes);
+            unless(missing.is_empty() && f.largest_page <= 3 && bad.is_none() && empty == 0 && made_up.is_none(), || {
+                format!("missing ids {missing:?}; largest page {}; {} objects without a fact; {}; {}", f.largest_page, empty, bad.unwrap_or_default(), made_up.unwrap_or_default())
             })
         }),
     );
     let Ok(first) = first else { return r };
-    cursors.extend(first.cursors.iter().cloned());
     let before: HashMap<String, ExternalItem> = upserts(&first.changes, object).into_iter().map(|(k, v)| (k, v.clone())).collect();
 
     r.outcome(
@@ -238,10 +271,7 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
             unless(news.is_empty(), || news.join("; "))
         }),
     );
-    let mut cursor = again.ok().and_then(|a| {
-        cursors.extend(a.cursors);
-        a.cursor
-    });
+    let mut cursor = again.ok().and_then(|a| a.cursor);
 
     // A change made before the limit: it is what the retry has to hand over. A provider that
     // answers the retry with an empty page and a cursor past the change has lost it.
@@ -250,7 +280,6 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
     fx.throttle(1, 7).await;
     let limited = p.pull(cursor.as_deref(), 3).await;
     let retried = drain(p.as_ref(), cursor.clone(), 3).await;
-    texts.push(format!("{limited:?}"));
     let delivered =
         retried.as_ref().ok().and_then(|d| upserts(&d.changes, object).get(&ids[2]).map(|i| (*i).clone())).filter(|i| before.get(&ids[2]).is_some_and(|b| b.facts != i.facts));
     // Nothing was deleted in the account so far: a deletion among the retried changes is one
@@ -277,7 +306,6 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
     );
     // What follows continues where the retry ended, as a sync would.
     if let Ok(d) = retried {
-        cursors.extend(d.cursors);
         cursor = d.cursor;
     }
     if let Some(i) = delivered {
@@ -286,7 +314,6 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
 
     fx.fail(1).await;
     let failed = p.pull(cursor.as_deref(), 3).await;
-    texts.push(format!("{failed:?} {}", failed.as_ref().err().map(|e| e.to_string()).unwrap_or_default()));
     r.check(
         "a_server_error_is_retryable",
         "a server error is the error Unavailable, which is retryable",
@@ -297,16 +324,19 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
     let changed = drain(p.as_ref(), cursor.clone(), 3).await;
     r.outcome(
         "a_change_is_handed_over_after_its_cursor",
-        "after one object changed, pulling from the last cursor hands that object over with other facts, and no other object in another state than before",
+        "after one object changed, pulling from the last cursor hands that object over with other facts, no other object in another state than before, and no deletion",
         changed.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).map(|c| {
             let got = upserts(&c.changes, object);
             let it = got.get(&ids[0]).is_some_and(|i| before.get(&ids[0]).is_some_and(|b| b.facts != i.facts));
             let others: Vec<&String> = got.iter().filter(|(id, i)| *id != &ids[0] && before.get(*id).is_none_or(|b| b.facts != i.facts)).map(|(id, _)| id).collect();
-            unless(it && others.is_empty(), || format!("the changed object handed over with other facts: {it}; other objects changed: {others:?}"))
+            // Still nothing was deleted in the account.
+            let made_up = made_up_deletions(&c.changes);
+            unless(it && others.is_empty() && made_up.is_none(), || {
+                format!("the changed object handed over with other facts: {it}; other objects changed: {others:?}; {}", made_up.unwrap_or_default())
+            })
         }),
     );
     if let Ok(c) = changed {
-        cursors.extend(c.cursors);
         cursor = c.cursor;
     }
 
@@ -338,12 +368,8 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
         }
         .await,
     );
-    if let Ok(d) = deleted {
-        cursors.extend(d.cursors);
-    }
 
     let foreign = p.pull(Some("not-a-cursor-of-this-provider"), 3).await;
-    texts.push(format!("{:?}", foreign.as_ref().err()));
     r.check(
         "a_foreign_cursor_is_refused",
         "a cursor the provider did not give is the error Invalid, not a pull from somewhere",
@@ -353,7 +379,9 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
         }),
     );
 
-    let refused = fx.provider_with(wrong).pull(None, 3).await;
+    // Through the same record: an error that shows the valid credential instead of the one
+    // that was tried is a leak all the same.
+    let refused = Recording { inner: fx.provider_with(wrong), seen: seen.clone() }.pull(None, 3).await;
     let shown = format!("{refused:?} {}", refused.as_ref().err().map(|e| e.to_string()).unwrap_or_default());
     r.check(
         "a_refused_credential_is_final_and_not_shown",
@@ -361,27 +389,6 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
         unless(matches!(&refused, Err(ProviderError::Unauthorized(_))) && !shown.contains(wrong), || if shown.contains(wrong) { "the error shows the credential".to_string() } else { format!("{refused:?}") }),
     );
 
-    let secret = fx.credential();
-    // Everything the provider returned to any call above, not only what the checks kept.
-    cursors.extend(recorded.cursors.lock().expect("the recorded cursors").iter().cloned());
-    texts.extend(recorded.errors.lock().expect("the recorded errors").iter().cloned());
-    let leaks: Vec<&str> =
-        [("a cursor", cursors.iter().any(|c| c.contains(&secret))), ("an error", texts.iter().any(|t| t.contains(&secret))), ("its kind", d.kind.contains(&secret))]
-            .into_iter()
-            .filter(|(_, l)| *l)
-            .map(|(w, _)| w)
-            .collect();
-    r.check(
-        "the_credential_is_in_no_cursor_and_no_error",
-        "no cursor and no error the provider returned to any pull or snapshot holds the credential, and neither does its kind",
-        unless(secret.len() >= 8 && leaks.is_empty(), || {
-            if secret.len() < 8 {
-                "the fixture's credential is shorter than 8 characters: too short to look for".to_string()
-            } else {
-                format!("found in {}", leaks.join(" and "))
-            }
-        }),
-    );
     r
 }
 
@@ -409,6 +416,14 @@ mod tests {
         ShowsCredentialOnReplay,
         /// The kind is the credential.
         KindIsCredential,
+        /// The first page has the credential in its cursor, and the pull after it fails.
+        ShowsCredentialThenFails,
+        /// The first pulls also report the deletion of an object that was never there.
+        DeletesFromTheStart,
+        /// The change of the first object comes with the deletion of another that exists.
+        DeletesWithAChange,
+        /// A refused credential is answered with an error that shows the valid one.
+        RefusalShowsTheValidCredential,
     }
 
     #[derive(Default)]
@@ -462,7 +477,11 @@ mod tests {
                 return Err(ProviderError::RateLimited { retry_after_secs: Some(a.throttle.1) });
             }
             if self.credential != VALID {
-                return Err(ProviderError::Unauthorized("the token was refused".into()));
+                let valid = if self.fault == Fault::RefusalShowsTheValidCredential { format!(": the account's token is {VALID}") } else { String::new() };
+                return Err(ProviderError::Unauthorized(format!("the token was refused{valid}")));
+            }
+            if cursor.is_some() && self.fault == Fault::ShowsCredentialThenFails {
+                return Err(ProviderError::Unavailable("HTTP 503".into()));
             }
             let from = match cursor {
                 None => 0,
@@ -484,7 +503,11 @@ mod tests {
             if after_limit && self.fault == Fault::DeletesOnRetry {
                 changes.push(Change::Delete(ObjectRef::new("contact", "6")));
             }
-            let shown = if cursor.is_none() && a.from_start > 1 && self.fault == Fault::ShowsCredentialOnReplay { format!(":{VALID}") } else { String::new() };
+            let shown = if cursor.is_none() && ((a.from_start > 1 && self.fault == Fault::ShowsCredentialOnReplay) || self.fault == Fault::ShowsCredentialThenFails) {
+                format!(":{VALID}")
+            } else {
+                String::new()
+            };
             Ok(Page { changes, next_cursor: format!("at:{next}{shown}"), done: next == a.log.len() })
         }
     }
@@ -514,6 +537,9 @@ mod tests {
                 .map(|_| {
                     let id = (a.versions.len() + 1).to_string();
                     a.versions.insert(id.clone(), 1);
+                    if self.fault == Fault::DeletesFromTheStart && a.log.is_empty() {
+                        a.log.push(Change::Delete(ObjectRef::new("contact", "404")));
+                    }
                     a.log.push(item(&id, 1));
                     id
                 })
@@ -525,6 +551,9 @@ mod tests {
             *v += 1;
             let change = item(id, *v);
             a.log.push(change);
+            if self.fault == Fault::DeletesWithAChange && id == "1" {
+                a.log.push(Change::Delete(ObjectRef::new("contact", "7")));
+            }
         }
         async fn delete(&self, id: &str) {
             let mut a = self.account.lock().unwrap();
@@ -596,5 +625,29 @@ mod tests {
         assert!(failed(&r).contains(&"the_credential_is_in_no_cursor_and_no_error"), "{}", r.failure_text());
         let printed = format!("{} {} {}", r.failure_text(), r.summary(), serde_json::to_string(&r).unwrap());
         assert!(!printed.contains(VALID) && r.adapter == REDACTED, "{printed}");
+    }
+
+    #[tokio::test]
+    async fn a_credential_in_a_page_before_a_failed_pull_is_still_found() {
+        let r = kit(Fault::ShowsCredentialThenFails).await;
+        let names = failed(&r);
+        // The first drain fails, and the kit cannot go on: the pages it got are still looked through.
+        assert!(names.contains(&"first_pull_hands_over_every_object") && names.contains(&"the_credential_is_in_no_cursor_and_no_error"), "{names:?}");
+        assert!(!serde_json::to_string(&r).unwrap().contains(VALID));
+    }
+
+    #[tokio::test]
+    async fn a_deletion_made_up_before_anything_was_deleted_is_caught_in_every_drain() {
+        let r = kit(Fault::DeletesFromTheStart).await;
+        assert!(failed(&r).contains(&"first_pull_hands_over_every_object"), "{}", r.failure_text());
+        let r = kit(Fault::DeletesWithAChange).await;
+        assert_eq!(failed(&r), ["a_change_is_handed_over_after_its_cursor"], "{}", r.failure_text());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_shows_the_valid_credential_is_caught() {
+        let r = kit(Fault::RefusalShowsTheValidCredential).await;
+        assert_eq!(failed(&r), ["the_credential_is_in_no_cursor_and_no_error"], "{}", r.failure_text());
+        assert!(!format!("{} {}", r.failure_text(), serde_json::to_string(&r).unwrap()).contains(VALID));
     }
 }

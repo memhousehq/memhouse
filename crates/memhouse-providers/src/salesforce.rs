@@ -64,9 +64,10 @@ struct Cursor {
     /// so under another selection of object types it would name another query.
     #[serde(default)]
     plan: Vec<String>,
-    /// When (this machine's clock, milliseconds) the reading under way first got a page with
-    /// a row stamped within the last [`MODSTAMP_LAG_MS`] before that reading; 0 while it got
-    /// none. From then on a row may be missing from what is read.
+    /// The stamp of the newest row of the page with which the reading under way first got a
+    /// row stamped within the last [`MODSTAMP_LAG_MS`] before that reading (by this machine's
+    /// clock); 0 while it got none. From that reading on a row may be missing from what is
+    /// read, and this time is no later than it.
     #[serde(default, skip_serializing_if = "is_zero")]
     recent: i64,
 }
@@ -255,9 +256,11 @@ impl ContextProvider for Salesforce {
         // This page reaches into the stretch in which a row may not be visible yet: when the
         // reading has caught up, its mark stays behind this moment too, not only behind the
         // newest row seen (a reading that goes on for long sees rows stamped much later).
+        // What is kept is the stamp of the row, not the clock's reading: it is no later than
+        // this reading, and the same page pulled again gives the same cursor.
         let now = (self.now)();
-        if c.recent == 0 && c.marks.get(&mark).is_some_and(|(t, id)| id != FIRST_ID && *t > now - MODSTAMP_LAG_MS) {
-            c.recent = now;
+        if let Some((t, _)) = c.marks.get(&mark).filter(|(t, id)| c.recent == 0 && id != FIRST_ID && *t > now - MODSTAMP_LAG_MS) {
+            c.recent = *t;
         }
         let mut done = false;
         if rows.len() < limit {

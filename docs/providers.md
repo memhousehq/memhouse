@@ -119,6 +119,14 @@ It is an ordinary principal: it is listed in the console, an administrator can n
 subjects, kinds or labels, and disabling it stops the provider at its next sync, before
 anything is pulled (`memhouse principal disable agent:provider-hubspot`).
 
+`add` stores the provider first and touches the principal only once the store has accepted
+it: an `add` that is refused (another kind or subject prefix than the provider has) changes
+nothing of the principal, and a disabled principal is enabled only by the `add` that creates
+the provider (removing a provider disables its principal; adding it anew enables it again).
+Changing the settings of a provider that exists never enables its principal. A new provider
+becomes due for the scheduler when its principal is ready; a sync started by hand in the
+instant between ends `disabled` and writes nothing.
+
 One thing sets the sync engine's identity apart from an agent's key. To erase the subject of an
 object that was deleted outside it carries `memory:erase`, which no agent key can carry. The
 authorizer still confines it to the provider's own subjects, and `--keep-deleted` leaves the
@@ -233,8 +241,13 @@ Recall returns the new one.
   old one does not. A fact is forgotten in the old subject only once its copy in the new one
   is committed: while the gate holds that copy (quarantined, or waiting for a reviewer) the
   old record stays the current fact, and the move is finished when the copy is committed and
-  the object comes by again. A fact whose record was forgotten here before the move is not
-  written into the new subject: its map row becomes `erased`.
+  the object comes by again. A fact whose record was forgotten here before the move, or
+  while its copy still waited, is not written into the new subject: its map row becomes
+  `erased`, and a waiting copy is deleted. While a move lasts the id map has a second row for
+  the fact, with the facet `<facet>~moving`, the new subject and the copy's record (`pending`,
+  then `active`, and a `deleted` tombstone when the move is done): by it a move that was
+  interrupted after the old record was forgotten is finished instead of being taken for an
+  erasure, and an object that is deleted outside takes a waiting copy with it.
 
 ## Deletions
 
@@ -282,6 +295,10 @@ a hash of the fact, a status and two times. Identifiers and a hash only, never c
 | `held` | deleted outside, but a legal hold keeps the record here until it is released |
 | `erased` | the record was deleted here while the object still exists outside; it is not written again |
 
+A row whose facet ends in `~moving` is the copy of a fact that is being moved to another
+subject ([Changes](#changes-supersede-not-overwrite)); it stays as a `deleted` tombstone
+afterwards, so a map can hold one more `deleted` row for each fact that ever moved.
+
 `memhouse provider status <name> --ids 20` prints rows; the console shows the whole map.
 Removing a provider removes its map and disables its principal. Adding it again enables the
 principal and takes the provider's own records back by their content and provenance, so
@@ -313,8 +330,8 @@ last-modified property.
   request is cut to what the window still holds.
 - **The search index trails the CRM** by a few moments. The watermark never passes a point
   one minute before what the index may still be filling: it stays a minute behind the newest
-  change seen, and a minute behind the time at which the query first read a page with a
-  change of the last minute. That holds where a query ends, where it would start again at
+  change seen, and a minute behind the newest change of the first page the query read that
+  held a change of the last minute. That holds where a query ends, where it would start again at
   the 10,000-result window and where one timestamp is read by id: when more than a window of
   changes is less than a minute old, the query ends for that sync and is asked again in the
   next, and gets past them once they are older than a minute. Each sync therefore reads the
@@ -481,6 +498,8 @@ test talks to.
 | Zendesk tickets as episodic memory of their requester | `zendesk_tickets_become_episodic_memory_of_their_requester` |
 | Shopify deletions by comparison, and the refusal of an incomplete listing | `shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_erases_nothing` |
 | a provider removed, a principal disabled or a lease lost while a request is on its way writes nothing more; a sync whose outcome cannot be saved fails | `a_provider_removed_while_it_pulls_writes_nothing_and_the_sync_fails`, `a_principal_disabled_while_the_provider_pulls_stops_the_sync_before_it_writes`, `a_sync_that_lost_its_lease_writes_nothing_to_the_map`, `a_principal_disabled_while_the_ids_are_compared_deletes_nothing` |
+| an interrupted move is finished and not taken for an erasure; an object deleted while its moved copy waits takes that copy with it | `a_move_whose_last_map_write_was_lost_is_finished_not_taken_for_an_erasure`, `a_ticket_deleted_while_its_moved_copy_waits_takes_that_copy_with_it` |
+| a refused `add`, and a change of an existing provider, leave a disabled principal disabled; a full sync keeps the stored cursor until its first page | `an_add_that_is_refused_or_changes_an_existing_provider_leaves_a_disabled_principal_disabled` (`crates/memhouse-providers/src/sync.rs`), `a_full_sync_keeps_the_stored_cursor_until_its_first_page_is_applied` |
 | an object given to another owner moves to that owner's subject; a fact forgotten here does not come back with the move; the old copy stays until the new one is committed | `a_ticket_given_to_another_contact_moves_to_that_contacts_subject`, `a_moved_ticket_does_not_bring_back_a_fact_that_was_forgotten_here`, `a_moved_fact_keeps_its_committed_copy_until_the_new_one_is_committed` |
 | a principal disabled while a record is written stops the sync before the next record; a write begins with at least half a lease | `a_principal_disabled_while_a_record_is_written_stops_the_sync_before_the_next_record`, `a_write_begins_with_at_least_half_a_lease_and_not_at_all_once_the_lease_is_lost` (`crates/memhouse-providers/src/sync.rs`) |
 | held rows follow the release of a hold without the deletion being reported again | `held_rows_follow_the_release_also_when_the_deletion_is_not_reported_again` |
@@ -512,9 +531,30 @@ The governance checks run on Postgres and on the Lite profile
 - **Many changes within a minute.** While more than 10,000 HubSpot objects of one type were
   changed within the last minute, that type's query ends early in each sync and what lies
   beyond the window is written only once those changes are older than a minute.
+- **Paging by offset is not stable under changes.** The margin takes a page of a HubSpot
+  search to hold everything that sorts into it. A search is paged by offset: an object that
+  changes between two pages moves to the end of the order, and another object can fall
+  between the pages however old its own change is, and be passed. The mock account shows
+  this; how HubSpot's search behaves under concurrent changes is not established. Such an
+  object is handed over when it changes again or by `--full`.
+- **A page pulled twice.** Pulling a page again gives the same changes and the same cursor,
+  with one exception: at the moment the newest change of a page passes out of the one-minute
+  margin, two pulls of that page can give cursors that differ (the changes are the same).
 - **One write can outlast a revocation.** Removing a provider, disabling its principal or
   losing its lease stops a sync before its next record; the record being written at that
-  instant is still written.
+  instant is still written. Likewise a lease is renewed before a write when less than half
+  of it is left, so only a single write that takes longer than the lease itself can be
+  overtaken by another sync.
+- **`held` can outlast the hold.** After a legal hold is released, the rows of an object with
+  a subject of its own become `deleted` at the end of the next sync that finds nothing left
+  in that subject. They stay `held` when the subject holds any record again (one written
+  there after the deletion, by anyone), and the held rows of an object that lives in
+  another's subject (a ticket, a case) stay `held` for good: no reference to the deletion
+  request is kept with them. The counts by status can therefore overstate what is held.
+  Removing the provider and adding it again starts a new map.
+- **A hold makes each sync read the whole map.** While a provider's map has any `held` row,
+  the end of each finished sync reads the map page by page to find them (the stores page it
+  by key, not by status). Without a held row nothing is read.
 - **Polling.** Providers pull on a schedule. Nothing is received by webhook, so a change is
   seen within the interval, not at once.
 - **Fixed properties.** Each provider maps the properties listed above. Custom properties and
