@@ -296,7 +296,11 @@ again), and both go when their tenant is erased.
   outside system and the record that holds it, unique by tenant, provider, object, external
   id and facet. A sync writes its rows only while it holds the provider's lease, looked at in
   the transaction that writes them. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
-  empty on the row that stands for the object itself once it is deleted. `status` is `active`,
+  empty on the row that stands for the object itself once it is deleted. While a fact is
+  being moved to another subject (its object was given to another owner), a second row with
+  the facet `<facet>~moving` holds the new subject and the record of the copy there:
+  `pending` until the gate commits the copy, `active` once it has, and a `deleted` tombstone
+  when the move is done. `status` is `active`,
   `pending` (written, not committed by the gate), `deleted` or `held` (deleted outside; a
   legal hold keeps the record) or `erased` (deleted here). A row with one of the last three
   is a tombstone: it has no `record_id` and no `content_hash`, and nothing of its object is
