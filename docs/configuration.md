@@ -604,9 +604,6 @@ How `memhouse serve` schedules context providers and what one sync may do
 variable that holds its credential, its interval) are stored with it by `memhouse provider add`,
 not here. No key of this section, and no setting of a provider, holds a credential.
 
-*Until the `memhouse provider` commands and the scheduler of `memhouse serve` are added (later
-changes of roadmap goal G23), nothing in a deployment reads this section.*
-
 | Key | Default | Notes |
 |---|---|---|
 | `enabled` | `true` | whether `memhouse serve` runs scheduled syncs. `memhouse provider sync` works either way |

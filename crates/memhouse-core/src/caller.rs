@@ -763,6 +763,19 @@ impl Caller {
         Ok(crate::admin::trend(&self.engine.store.eval_runs(self.tenant(), suite, 1000).await?))
     }
 
+    /// The tenant's context providers with their sync state (G23). Needs `ops:read`. A
+    /// provider's row names the environment variable of its credential, never the credential.
+    pub async fn providers(&self) -> anyhow::Result<Vec<crate::provider::ProviderInfo>> {
+        self.decide(&AccessRequest::new(Operation::ProviderRead)).await?;
+        self.engine.provider_infos(self.tenant()).await
+    }
+
+    /// One page of a provider's external-id map: identifiers and states, no content.
+    pub async fn provider_ids(&self, name: &str, cursor: Option<&str>, limit: usize) -> anyhow::Result<crate::provider::ExternalIdPage> {
+        self.decide(&AccessRequest::new(Operation::ProviderRead)).await?;
+        self.engine.provider_ids(self.tenant(), name, cursor, limit).await
+    }
+
     /// The profile advisor's report (PROF-11). Needs `ops:read`.
     pub async fn advisor(&self) -> anyhow::Result<AdvisorReport> {
         self.decide(&AccessRequest::new(Operation::Advisor)).await?;

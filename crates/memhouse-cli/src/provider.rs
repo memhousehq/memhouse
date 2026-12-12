@@ -1,11 +1,273 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `memhouse import --format …` (G23) for Mem0 and Zep exports and chat logs. The CLI holds
-//! the database credentials, so it acts as the operator; what it imports is written through
-//! the write gate, and every write is audited.
+//! `memhouse provider …` (G23): add, list, sync and remove context providers, and
+//! `memhouse import --format …` for Mem0 and Zep exports and chat logs. The CLI holds the
+//! database credentials, so it acts as the operator; what a provider writes is still written
+//! as the provider's own principal, and every change here is audited.
 
+use clap::Subcommand;
+use memhouse_core::provider::{ProviderConfig, ProviderInfo, SyncCounts};
+use memhouse_core::types::ForgetRequest;
 use memhouse_core::Engine;
 use memhouse_providers::import::{self, Format};
+use memhouse_providers::sync::{source_label, AddProvider, RunOptions, Syncer};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+
+#[derive(Subcommand)]
+pub enum ProviderCmd {
+    /// Add a context provider (or change the settings of one): hubspot, zendesk, salesforce or shopify
+    Add {
+        /// The kind of system: hubspot, zendesk, salesforce, shopify
+        kind: String,
+        /// The NAME of the environment variable that holds the credential (for example HUBSPOT_TOKEN); never the credential itself
+        #[arg(long)]
+        token_env: String,
+        /// A name for this provider (default: the kind); lower-case letters, digits and '-'
+        #[arg(long)]
+        name: Option<String>,
+        /// The API's base URL: the account's own for zendesk, salesforce and shopify (https://acme.zendesk.com); optional for hubspot
+        #[arg(long)]
+        base_url: Option<String>,
+        /// zendesk: the e-mail address the API token belongs to (omit for an OAuth token)
+        #[arg(long)]
+        account: Option<String>,
+        /// Subjects are <prefix><object>:<id> (default: "<name>:")
+        #[arg(long)]
+        subject_prefix: Option<String>,
+        /// Only these object types; repeatable (default: every type the kind knows, see `memhouse provider kinds`)
+        #[arg(long = "object")]
+        objects: Vec<String>,
+        /// Time between scheduled syncs, e.g. 15m, 1h (default: [providers] interval_secs)
+        #[arg(long)]
+        interval: Option<String>,
+        /// Do not erase here what is deleted in the outside system
+        #[arg(long)]
+        keep_deleted: bool,
+        /// A sensitivity label for every record it writes; repeatable
+        #[arg(long = "label")]
+        labels: Vec<String>,
+    },
+    /// List providers with their last sync
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One provider: its settings, cursor, last sync and id map
+    Status {
+        name: String,
+        /// Also print this many rows of the id map
+        #[arg(long, default_value_t = 0)]
+        ids: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sync a provider now (its credential is read from the environment variable it names)
+    Sync {
+        name: String,
+        /// Start again from the beginning (the id map is kept: nothing is written twice)
+        #[arg(long)]
+        full: bool,
+        /// Let a comparison of ids delete more than [providers] max_delete_fraction
+        #[arg(long)]
+        allow_deletions: bool,
+        /// Compare ids now for providers that learn of deletions that way (shopify)
+        #[arg(long)]
+        reconcile: bool,
+        /// Stop after this many pages (default: until nothing is waiting)
+        #[arg(long)]
+        max_pages: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Turn a provider's scheduled syncs on
+    Enable { name: String },
+    /// Turn a provider's scheduled syncs off
+    Disable { name: String },
+    /// Remove a provider and its id map; its principal is disabled. The records it wrote stay unless --purge
+    Remove {
+        name: String,
+        /// Also delete every record it wrote (a forget by its source label)
+        #[arg(long)]
+        purge: bool,
+        /// Do not ask before purging
+        #[arg(long)]
+        yes: bool,
+    },
+    /// The kinds of provider this build knows, with their object types
+    Kinds,
+}
+
+fn counts_line(c: &SyncCounts) -> String {
+    let parts = [
+        ("created", c.created),
+        ("superseded", c.superseded),
+        ("unchanged", c.unchanged),
+        ("deleted", c.deleted),
+        ("subjects erased", c.erased),
+        ("held", c.held),
+        ("suppressed", c.suppressed),
+        ("not committed", c.not_committed),
+        ("denied", c.denied),
+        ("skipped", c.skipped),
+    ];
+    let shown: Vec<String> = parts.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{n} {name}")).collect();
+    format!("{} changes in {} pages{}", c.pulled, c.pages, if shown.is_empty() { String::new() } else { format!(": {}", shown.join(", ")) })
+}
+
+fn print_info(p: &ProviderInfo) {
+    let r = &p.provider;
+    let s = &r.state;
+    println!("{} ({}){}", r.name, r.kind, if r.enabled { "" } else { "  [scheduled syncs off]" });
+    println!("  writes as {}   subjects {}*   credential in ${}", r.principal_id, r.config.subject_prefix, r.config.secret_env);
+    if let Some(u) = &r.config.base_url {
+        println!("  base URL {u}");
+    }
+    let when = |t: Option<chrono::DateTime<chrono::Utc>>| t.map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_else(|| "never".into());
+    println!(
+        "  last sync: {} at {}   last ok: {}   next due: {}",
+        if s.status.is_empty() { "never" } else { &s.status },
+        when(s.finished_at),
+        when(s.last_ok_at),
+        when(r.next_due_at)
+    );
+    if let Some(e) = &s.error {
+        println!("  ! {e}");
+    }
+    println!("  last run: {}", counts_line(&s.last));
+    let ids: Vec<String> = p.ids.iter().map(|(k, n)| format!("{n} {k}")).collect();
+    println!("  id map: {}", if ids.is_empty() { "empty".to_string() } else { ids.join(", ") });
+}
+
+/// `memhouse provider kinds`: the kinds this build knows, with their object types.
+pub fn kinds() {
+    for kind in memhouse_providers::KINDS {
+        let d = memhouse_providers::descriptor(kind).expect("a known kind");
+        let objects: Vec<String> = d.objects.iter().map(|o| format!("{}{}", o.name, if o.owns_subject { " (a subject)" } else { "" })).collect();
+        println!("{kind:<11} {}   base URL: {}", objects.join(", "), d.default_base_url.unwrap_or("the account's own (--base-url)"));
+    }
+}
+
+pub async fn run(eng: &Engine, cmd: ProviderCmd) -> anyhow::Result<()> {
+    let syncer = Syncer::new(eng.clone())?;
+    let tenant = eng.cfg.memory.tenant.clone();
+    match cmd {
+        ProviderCmd::Kinds => kinds(),
+        ProviderCmd::Add { kind, token_env, name, base_url, account, subject_prefix, objects, interval, keep_deleted, labels } => {
+            let name = name.unwrap_or_else(|| kind.clone());
+            let interval_secs = interval.as_deref().map(crate::principals::duration).transpose()?.map(|d| d.num_seconds().max(0) as u64);
+            let config = ProviderConfig {
+                base_url,
+                secret_env: token_env,
+                account,
+                subject_prefix: subject_prefix.unwrap_or_else(|| format!("{name}:")),
+                objects,
+                interval_secs,
+                propagate_deletions: !keep_deleted,
+                labels,
+            };
+            let rec = syncer.add(AddProvider { tenant: None, name, kind, config }, "cli").await?;
+            println!("✓ provider {} ({}) writes as {} into subjects {}*", rec.name, rec.kind, rec.principal_id, rec.config.subject_prefix);
+            println!("  Its credential is read from ${} when a sync starts; MemHouse stores the variable's name only.", rec.config.secret_env);
+            if std::env::var(&rec.config.secret_env).map(|v| v.is_empty()).unwrap_or(true) {
+                println!("  ! ${} is not set in this shell: set it where `memhouse serve` runs, and here for `memhouse provider sync {}`.", rec.config.secret_env, rec.name);
+            }
+            println!("  First sync: `memhouse provider sync {}`; `memhouse serve` then syncs it on its schedule.", rec.name);
+        }
+        ProviderCmd::List { json } => {
+            let all = syncer.list(None).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&all)?);
+            } else if all.is_empty() {
+                println!("no providers (add one with `memhouse provider add <kind> --token-env <VARIABLE>`)");
+            } else {
+                for p in &all {
+                    print_info(p);
+                }
+            }
+        }
+        ProviderCmd::Status { name, ids, json } => {
+            let all = syncer.list(None).await?;
+            let p = all.iter().find(|p| p.provider.name == name).ok_or_else(|| anyhow::anyhow!("provider {name} not found"))?;
+            let page = if ids > 0 { Some(eng.provider_ids(&tenant, &name, None, ids).await?) } else { None };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "provider": p, "ids": page.map(|p| p.items) }))?);
+            } else {
+                print_info(p);
+                println!("  total: {}", counts_line(&p.provider.state.total));
+                for e in page.iter().flat_map(|p| &p.items) {
+                    let record = e.record_id.map(|r| r.to_string()).unwrap_or_else(|| "-".into());
+                    println!("  {:<8} {} {} {:<18} {} -> {record}", e.status.as_str(), e.object, e.external_id, if e.facet.is_empty() { "(object)" } else { &e.facet }, e.subject);
+                }
+            }
+        }
+        ProviderCmd::Sync { name, full, allow_deletions, reconcile, max_pages, json } => {
+            let mut opts = RunOptions { full, allow_mass_delete: allow_deletions, reconcile, ..RunOptions::of(&eng.cfg.providers) };
+            let mut total = SyncCounts::default();
+            let mut pages_left = max_pages;
+            // Run after run until nothing is waiting (each run is bounded by [providers] max_pages_per_run).
+            let rec = loop {
+                if let Some(left) = pages_left {
+                    opts.max_pages = opts.max_pages.min(left.max(1));
+                }
+                let rec = syncer.sync(None, &name, opts).await?;
+                total.add(&rec.state.last);
+                opts.full = false;
+                if let Some(left) = pages_left.as_mut() {
+                    *left = left.saturating_sub(rec.state.last.pages as usize);
+                }
+                if rec.state.status != "partial" || pages_left == Some(0) {
+                    break rec;
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "provider": rec, "counts": total }))?);
+            } else {
+                println!("{}: {}", rec.name, counts_line(&total));
+            }
+            match rec.state.status.as_str() {
+                "ok" => {}
+                "partial" => println!("  more is waiting: run the command again, or let `memhouse serve` continue"),
+                status => anyhow::bail!("the sync of {} ended {status}: {}", rec.name, rec.state.error.unwrap_or_default()),
+            }
+        }
+        ProviderCmd::Enable { name } => {
+            syncer.set_enabled(None, &name, true, "cli").await?;
+            println!("✓ scheduled syncs of {name} are on");
+        }
+        ProviderCmd::Disable { name } => {
+            syncer.set_enabled(None, &name, false, "cli").await?;
+            println!("✓ scheduled syncs of {name} are off (`memhouse provider sync {name}` still works)");
+        }
+        ProviderCmd::Remove { name, purge, yes } => {
+            let source = source_label(&name);
+            if purge && !yes {
+                let preview = eng.forget_by(ForgetRequest { source: Some(source.clone()), dry_run: true, actor: Some("cli".into()), ..Default::default() }).await?;
+                eprint!("Remove provider {name} and permanently delete the {} memories it wrote? [y/N] ", preview.deleted);
+                std::io::stderr().flush()?;
+                let mut a = String::new();
+                std::io::stdin().lock().read_line(&mut a)?;
+                if !a.trim().eq_ignore_ascii_case("y") {
+                    return Ok(());
+                }
+            }
+            if !syncer.remove(None, &name, "cli").await? {
+                anyhow::bail!("provider {name} not found");
+            }
+            println!("✓ provider {name} and its id map are removed; its principal is disabled");
+            if purge {
+                let r = eng.forget_by(ForgetRequest { source: Some(source), actor: Some("cli".into()), ..Default::default() }).await?;
+                println!(
+                    "  deleted {} memories it wrote{}",
+                    r.deleted,
+                    if r.held > 0 { format!("; {} are under a legal hold and stay until it is released", r.held) } else { String::new() }
+                );
+            } else {
+                println!("  The memories it wrote stay. `memhouse forget --source {source}` deletes them.");
+            }
+        }
+    }
+    Ok(())
+}
 
 /// `memhouse import --format mem0|zep|chatlog`: map, write through the pipeline, report.
 pub async fn import_foreign(eng: &Engine, format: &str, file: &Path, subject: Option<String>, dry_run: bool, json: bool, report_to: Option<PathBuf>) -> anyhow::Result<()> {
