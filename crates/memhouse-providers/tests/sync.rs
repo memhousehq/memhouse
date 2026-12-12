@@ -82,6 +82,7 @@ async fn world_with(embedder: Arc<dyn memhouse_core::Embedder>, tweak: impl FnOn
     let mut cfg = Config::default();
     cfg.memory.tenant = T.into();
     cfg.enrich.enabled = false;
+    cfg.providers.reconcile_interval_secs = 0;
     tweak(&mut cfg);
     let engine = Engine::new(store, embedder, None, cfg);
     let account = MockAccount::start(TOKEN).await;
@@ -106,6 +107,30 @@ impl ContextProvider for AfterPull {
 
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
         let page = self.inner.pull(cursor, limit).await;
+        (self.then)().await;
+        page
+    }
+}
+
+/// A connector that does something after its listing of ids has its answer: what happens to
+/// a provider while a comparison of ids is on its way.
+struct AfterSnapshot {
+    inner: Arc<dyn ContextProvider>,
+    then: Hook,
+}
+
+#[async_trait::async_trait]
+impl ContextProvider for AfterSnapshot {
+    fn descriptor(&self) -> Descriptor {
+        self.inner.descriptor()
+    }
+
+    async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
+        self.inner.pull(cursor, limit).await
+    }
+
+    async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<memhouse_core::provider::IdPage, ProviderError> {
+        let page = self.inner.snapshot(object, cursor).await;
         (self.then)().await;
         page
     }
@@ -476,6 +501,75 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
 }
 
 #[tokio::test]
+async fn shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_erases_nothing() {
+    let w = world(|_| {}).await;
+    w.add("shopify").await;
+    let ids: Vec<String> = (0..10)
+        .map(|i| {
+            w.account
+                .create("customer", json!({ "first_name": format!("C{i}"), "last_name": "Roe", "state": "enabled", "orders_count": i, "total_spent": "10.00", "currency": "EUR" }))
+        })
+        .collect();
+    let first = w.sync("shopify").await;
+    assert_eq!((first.state.status.as_str(), first.state.last.created), ("ok", 30), "{:?}", first.state.error);
+
+    // An order is placed: the fact about the customer's orders is superseded.
+    w.account.update("customer", &ids[0], json!({ "orders_count": 7 }));
+    assert_eq!(w.sync("shopify").await.state.last.superseded, 1);
+
+    // One customer is deleted in the shop: the comparison of ids finds it.
+    w.account.delete("customer", &ids[1]);
+    let one = w.sync("shopify").await;
+    assert_eq!((one.state.status.as_str(), one.state.last.erased), ("ok", 1), "{:?}", one.state);
+    assert!(w.records(&format!("shopify:customer:{}", ids[1])).await.is_empty());
+
+    // The shop's listing comes back cut short: 6 of 9 customers would be erased. Refused.
+    w.account.cap_listing(Some(3));
+    let blocked = w.sync("shopify").await;
+    assert_eq!((blocked.state.status.as_str(), blocked.state.last.erased), ("blocked", 0));
+    assert!(blocked.state.error.as_deref().is_some_and(|e| e.contains("6 of 9") && e.contains("--allow-deletions")), "{:?}", blocked.state.error);
+    assert_eq!(w.committed(&format!("shopify:customer:{}", ids[9])).await.len(), 3);
+    assert!(w.engine.store.audit_log(T, 500).await.unwrap().iter().any(|e| e.action == "provider.reconcile_refused"));
+    // Said to be real by the operator: carried out.
+    let allowed = w.syncer.sync(None, "shopify", RunOptions { allow_mass_delete: true, ..RunOptions::of(&w.engine.cfg.providers) }).await.unwrap();
+    assert_eq!((allowed.state.status.as_str(), allowed.state.last.erased), ("ok", 6));
+}
+
+#[tokio::test]
+async fn a_rate_limit_in_the_middle_of_the_listing_of_ids_does_not_start_it_over() {
+    let w = world(|_| {}).await;
+    w.add("shopify").await;
+    let ids: Vec<String> = (0..5).map(|n| w.account.create("customer", json!({ "first_name": format!("C{n}"), "last_name": "Person" }))).collect();
+    // Two ids a page: the listing of five takes four requests (2, 2, 1 and the empty one).
+    w.account.id_page(2);
+    assert_eq!(w.sync("shopify").await.state.status, "ok");
+    // What one sync asks when nothing has changed.
+    let before = w.account.requests();
+    assert_eq!(w.sync("shopify").await.state.status, "ok");
+    let a_sync = w.account.requests() - before;
+    // The third page of the listing is refused once, with a wait of a second.
+    w.account.throttle_after(a_sync - 2, 1, 1);
+    let before = w.account.requests();
+    let limited = w.sync("shopify").await;
+    assert_eq!((limited.state.status.as_str(), limited.state.last.erased), ("ok", 0), "{:?}", limited.state);
+    assert_eq!(w.account.requests() - before, a_sync + 1, "that one page was asked for again; the listing was not started over");
+    assert!(limited.state.reconciled_at.is_some());
+    for id in &ids {
+        assert!(!w.records(&format!("shopify:customer:{id}")).await.is_empty(), "no customer was taken for deleted");
+    }
+    // A wait longer than is sat out is not cut short: the sync ends rate limited, due after
+    // the wait the API named, and nothing is compared.
+    w.account.throttle_after(a_sync - 2, 1, 120);
+    let before = w.account.requests();
+    let long = w.sync("shopify").await;
+    assert_eq!((long.state.status.as_str(), long.state.last.erased), ("rate_limited", 0), "{:?}", long.state);
+    assert_eq!(w.account.requests() - before, a_sync - 1, "the page was not asked for again");
+    let wait = (long.next_due_at.unwrap() - chrono::Utc::now()).num_seconds();
+    // No sooner than the API said (the provider's own back-off after a failure is longer here).
+    assert!(wait >= 115, "due after the API's wait at the earliest: {wait} s");
+}
+
+#[tokio::test]
 async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses_its_principal() {
     let w = world(|c| c.providers.page_size = 2).await;
     w.add("salesforce").await;
@@ -837,6 +931,38 @@ async fn salesforce_cases_pulled_without_their_owners_still_live_and_die_with_th
     let r = w.sync("salesforce").await;
     assert_eq!(r.state.last.erased, 1, "{:?}", r.state.last);
     assert!(w.records(subject).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_principal_disabled_while_the_ids_are_compared_deletes_nothing() {
+    let w = world(|_| {}).await;
+    let added = w.add("shopify").await;
+    let customer = |name: &str| json!({ "first_name": name, "last_name": "Person", "state": "enabled", "orders_count": 1, "total_spent": "10.00", "currency": "EUR" });
+    let gone = w.account.create("customer", customer("Xan"));
+    w.sync("shopify").await;
+    let subject = format!("shopify:customer:{gone}");
+    let before = w.committed(&subject).await.len();
+    assert!(before > 0);
+    // The customer is deleted outside; the comparison of ids finds it missing and would erase
+    // its subject. While the ids are listed, an administrator disables the provider's
+    // principal: the identity the run started with must not go on erasing.
+    w.account.delete("customer", &gone);
+    let mut rec = w.leased("shopify").await;
+    let compared_before = rec.state.reconciled_at;
+    let inner = w.syncer.build(&rec).unwrap();
+    let (engine, principal) = (w.engine.clone(), added.principal_id.clone());
+    let then: Hook = Box::new(move || {
+        let (engine, principal) = (engine.clone(), principal.clone());
+        Box::pin(async move {
+            engine.principal_set_disabled(T, &principal, true, "admin:test").await.unwrap();
+        })
+    });
+    let opts = RunOptions { reconcile: true, allow_mass_delete: true, ..RunOptions::of(&w.engine.cfg.providers) };
+    w.syncer.run_with(&mut rec, &AfterSnapshot { inner, then }, opts).await.unwrap();
+    assert_eq!((rec.state.status.as_str(), rec.state.last.erased), ("disabled", 0), "{:?}", rec.state);
+    assert!(rec.state.error.as_deref().is_some_and(|e| e.contains("is disabled")), "{:?}", rec.state.error);
+    assert_eq!(w.committed(&subject).await.len(), before, "nothing was erased");
+    assert_eq!(rec.state.reconciled_at, compared_before, "the comparison does not count as made");
 }
 
 #[tokio::test]

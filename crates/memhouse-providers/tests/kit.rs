@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The provider conformance kit (G23) on each of the three connectors, each against its mock
+//! The provider conformance kit (G23) on each of the four connectors, each against its mock
 //! account on a loopback port. No network beyond the machine, no real credential.
 
 use async_trait::async_trait;
@@ -29,7 +29,10 @@ impl Fixture {
         match self.kind {
             "hubspot" => json!({ "firstname": format!("Kit{n}"), "lastname": "Person", "lifecyclestage": if changed { "customer" } else { "lead" } }),
             "zendesk" => json!({ "name": format!("Kit{n} Person"), "role": "end-user", "time_zone": if changed { "Lisbon" } else { "Tokyo" } }),
-            _ => json!({ "Name": format!("Kit{n} Ltd"), "Industry": if changed { "Energy" } else { "Retail" } }),
+            "salesforce" => json!({ "Name": format!("Kit{n} Ltd"), "Industry": if changed { "Energy" } else { "Retail" } }),
+            _ => {
+                json!({ "first_name": format!("Kit{n}"), "last_name": "Person", "state": "enabled", "orders_count": if changed { 2 } else { 1 }, "total_spent": "10.00", "currency": "EUR" })
+            }
         }
     }
 }
@@ -105,4 +108,9 @@ async fn zendesk_passes_the_provider_kit() {
 #[tokio::test]
 async fn salesforce_passes_the_provider_kit() {
     kit("salesforce", "account").await;
+}
+
+#[tokio::test]
+async fn shopify_passes_the_provider_kit() {
+    kit("shopify", "customer").await;
 }

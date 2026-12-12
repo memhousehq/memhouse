@@ -11,3 +11,4 @@ id in them is invented.
 | `zendesk_users.json` | an answer of `GET /api/v2/incremental/users/cursor.json` (Zendesk Support API v2) |
 | `zendesk_ticket.json` | a ticket of `GET /api/v2/incremental/tickets/cursor.json` with its `GET /api/v2/tickets/<id>/comments.json` |
 | `salesforce_query.json` | an answer of `GET /services/data/v61.0/queryAll` (Salesforce REST API) |
+| `shopify_customers.json` | an answer of `GET /admin/api/2025-01/customers.json` (Shopify REST Admin API) |

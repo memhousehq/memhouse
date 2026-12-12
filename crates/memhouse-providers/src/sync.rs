@@ -51,6 +51,14 @@ use uuid::Uuid;
 
 /// How long a sync holds its provider; renewed with every page.
 pub const LEASE_SECS: u64 = 300;
+/// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
+const SNAPSHOT_PAGES: usize = 20_000;
+/// How often one page of a listing of ids is asked for again after a rate limit, and the
+/// longest wait that is sat out for it: a longer one, or one more refusal, ends the sync
+/// `rate_limited` and the listing starts over at the next. The wait when the API names none.
+const SNAPSHOT_RETRIES: usize = 3;
+const SNAPSHOT_WAIT_SECS: u64 = 30;
+const SNAPSHOT_DEFAULT_WAIT_SECS: u64 = 2;
 
 /// The lease a run holds, as the store gave it. A record without one (never leased) gets a
 /// value that no row carries, so the store refuses its writes.
@@ -88,11 +96,15 @@ pub struct RunOptions {
     /// Start again from the beginning. The id map is kept, so nothing is written twice and
     /// nothing deleted comes back.
     pub full: bool,
+    /// Let a comparison of ids delete more than `[providers] max_delete_fraction`.
+    pub allow_mass_delete: bool,
+    /// Compare ids now, whatever `[providers] reconcile_interval_secs` says.
+    pub reconcile: bool,
 }
 
 impl RunOptions {
     pub fn of(cfg: &memhouse_core::config::ProvidersConfig) -> RunOptions {
-        RunOptions { max_pages: cfg.max_pages_per_run, page_size: cfg.page_size, full: false }
+        RunOptions { max_pages: cfg.max_pages_per_run, page_size: cfg.page_size, full: false, allow_mass_delete: false, reconcile: false }
     }
 }
 
@@ -144,6 +156,20 @@ fn written_for(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
 fn holds_fact(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
     let p = &m.metadata["provider"];
     p["name"] == json!(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
+}
+
+/// How many of `mapped` objects one comparison of ids may delete. Rounded down: the share is
+/// a limit, and 20% of six objects is one object, not two. One object can always go, or a
+/// provider with few objects could never lose any.
+fn allowed_deletions(mapped: usize, max_fraction: f32) -> usize {
+    // In whole numbers, from the decimal text of the share: 0.29 of a hundred is 29, where the
+    // product of two binary fractions is a hair under it and would round down to 28.
+    let text = format!("{}", max_fraction.clamp(0.0, 1.0));
+    let (whole, decimals) = text.split_once('.').unwrap_or((&text, ""));
+    // A share with more decimals than a whole number holds (1e-40) is a share of nothing: the
+    // one object that can always go.
+    let (Ok(digits), Some(scale)) = (format!("{whole}{decimals}").parse::<u128>(), 10u128.checked_pow(decimals.len() as u32)) else { return 1 };
+    ((mapped as u128).saturating_mul(digits) / scale).clamp(1, mapped.max(1) as u128) as usize
 }
 
 /// Why a run stops before a write: the status it ends with, and the reason.
@@ -563,6 +589,36 @@ impl Syncer {
                 break;
             }
         }
+        let mut blocked = None;
+        if failure.is_none() && done && rec.config.propagate_deletions {
+            let due = opts.reconcile
+                || self.engine.cfg.providers.reconcile_interval_secs == 0
+                || rec.state.reconciled_at.is_none_or(|t| (started - t).num_seconds() >= self.engine.cfg.providers.reconcile_interval_secs as i64);
+            let compared: Vec<&ObjectType> = d.objects.iter().filter(|o| o.deletions == Deletions::Snapshot).collect();
+            if due && !compared.is_empty() {
+                for o in compared {
+                    match self.reconcile(&mut run, provider, o, opts.allow_mass_delete).await {
+                        Ok(None) => {}
+                        Ok(Some(why)) => blocked = Some(why),
+                        Err(e) => {
+                            // As for a pull: a rate limit waits as long as the API said, and a
+                            // refused credential is not tried again every few minutes.
+                            let what = format!("comparing the ids of {}: {e:#}", o.name);
+                            failure = Some(match (e.downcast_ref::<ProviderError>(), e.downcast_ref::<Stop>()) {
+                                (Some(ProviderError::RateLimited { retry_after_secs }), _) => ("rate_limited", what, *retry_after_secs),
+                                (Some(ProviderError::Unauthorized(_)), _) => ("unauthorized", what, None),
+                                (_, Some(Stop(status, why))) => (*status, why.clone(), None),
+                                _ => ("error", what, None),
+                            });
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() && blocked.is_none() {
+                    rec.state.reconciled_at = Some(started);
+                }
+            }
+        }
         // Rows a legal hold kept back, whose hold is gone since.
         if failure.is_none() && done && rec.config.propagate_deletions {
             if let Err(e) = self.settle_held(&run).await {
@@ -572,9 +628,10 @@ impl Syncer {
         // The lease as the run holds it now: it may have been renewed before a write.
         rec.lease_until = Some(run.lease);
         let counts = run.counts;
-        match failure {
-            Some((status, why, retry)) => self.finish(rec, status, Some(why), retry, counts).await,
-            None => self.finish(rec, if done { "ok" } else { "partial" }, None, None, counts).await,
+        match (failure, blocked) {
+            (Some((status, why, retry)), _) => self.finish(rec, status, Some(why), retry, counts).await,
+            (None, Some(why)) => self.finish(rec, "blocked", Some(why), None, counts).await,
+            (None, None) => self.finish(rec, if done { "ok" } else { "partial" }, None, None, counts).await,
         }
     }
 
@@ -608,7 +665,7 @@ impl Syncer {
             // More pages are waiting: go on at once, other providers first.
             "partial" => 1,
             // A wrong credential or a disabled principal does not get better by itself.
-            "unauthorized" | "disabled" => cfg.max_backoff_secs.max(interval),
+            "unauthorized" | "disabled" | "blocked" => cfg.max_backoff_secs.max(interval),
             _ => {
                 let backoff = (interval / 4).max(10).saturating_mul(1u64 << st.failures.saturating_sub(1).min(16));
                 retry_after.unwrap_or(0).max(backoff).min(cfg.max_backoff_secs.max(10))
@@ -1350,6 +1407,83 @@ impl Syncer {
         out.push(Self::row(run, o, "", &subject, (None, None, status), None));
         self.map_put(run, &out).await
     }
+
+    /// Deletions the API does not report: every mapped object whose id is no longer listed
+    /// outside is deleted. `Some(reason)` when the comparison was refused because it would
+    /// delete too large a share (an incomplete listing must not erase an account).
+    async fn reconcile(&self, run: &mut Run<'_>, provider: &dyn ContextProvider, o: &ObjectType, allow_mass_delete: bool) -> anyhow::Result<Option<String>> {
+        let mut outside: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut complete = false;
+        for _ in 0..SNAPSHOT_PAGES {
+            // A long listing outlasts a lease as a long pull does: the lease is checked and
+            // renewed between its pages, so the listing is not lost to another sync that
+            // found the lease run out.
+            let mut tries = 0;
+            let page = loop {
+                self.guard(run).await?;
+                match provider.snapshot(o.name, cursor.as_deref()).await {
+                    Ok(page) => break page,
+                    // A rate limit in the middle of the listing: the page is asked for again
+                    // after the wait the API named, a few times, with what was listed so far
+                    // kept. Giving up at once would start the listing over at the next sync,
+                    // and a large account that is limited often would never get through it.
+                    // The lease is checked and renewed after each wait (the guard above).
+                    //
+                    // Only when the wait is short. The API's wait is kept in full, never cut:
+                    // a longer one ends the sync `rate_limited` with that wait, as for a pull.
+                    Err(ProviderError::RateLimited { retry_after_secs })
+                        if tries < SNAPSHOT_RETRIES && retry_after_secs.unwrap_or(SNAPSHOT_DEFAULT_WAIT_SECS) <= SNAPSHOT_WAIT_SECS =>
+                    {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs.unwrap_or(SNAPSHOT_DEFAULT_WAIT_SECS).max(1))).await;
+                    }
+                    // The error as the provider gave it: the caller schedules the next try by its kind.
+                    Err(e) => return Err(anyhow::Error::new(e)),
+                }
+            };
+            outside.extend(page.ids);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => {
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        anyhow::ensure!(complete, "the listing did not end within {SNAPSHOT_PAGES} pages; nothing was deleted");
+        let (tenant, name) = (run.rec.tenant.clone(), run.rec.name.clone());
+        let mut mapped: Vec<String> = vec![];
+        loop {
+            let page = self.engine.store.external_objects(&tenant, &name, o.name, mapped.last().map(String::as_str), 1000).await?;
+            if page.is_empty() {
+                break;
+            }
+            mapped.extend(page);
+        }
+        let missing: Vec<&String> = mapped.iter().filter(|id| !outside.contains(*id)).collect();
+        let allowed = allowed_deletions(mapped.len(), self.engine.cfg.providers.max_delete_fraction);
+        if missing.len() > allowed && !allow_mass_delete {
+            let why = format!(
+                "{} of {} mapped {} objects are no longer listed by the outside system, more than the {} that [providers] max_delete_fraction allows in one comparison: nothing was deleted. If the deletions are real, run `memhouse provider sync {name} --allow-deletions`",
+                missing.len(),
+                mapped.len(),
+                o.name,
+                allowed
+            );
+            let detail = json!({ "provider": name, "object": o.name, "missing": missing.len(), "mapped": mapped.len(), "allowed": allowed });
+            self.engine.store.audit(&run.rec.principal_id, "provider.reconcile_refused", &tenant, None, None, detail).await?;
+            return Ok(Some(why));
+        }
+        for id in missing {
+            // Listing the ids took time, as a pull does: each deletion is made only while
+            // the provider is still there, the lease this run's and the principal enabled.
+            // With its status: a disabled principal ends the sync `disabled`, not as an error.
+            self.may_write(run).await.map_err(|(status, why)| Stop(status, why))?;
+            self.delete(run, &ObjectRef::new(o.name, id.clone())).await?;
+        }
+        Ok(None)
+    }
 }
 
 /// Scheduled syncs as a job of the [`memhouse_core::intake::JobRunner`]: each unit of work
@@ -1417,6 +1551,26 @@ mod tests {
     use memhouse_conformance::fakes::HashEmbedder;
     use memhouse_core::{Config, Store};
     use memhouse_store_sqlite::SqliteStore;
+
+    #[test]
+    fn the_share_a_comparison_may_delete_is_rounded_down_and_never_under_one() {
+        for (mapped, fraction, allowed) in [
+            (6, 0.2, 1),
+            (10, 0.2, 2),
+            (9, 0.2, 1),
+            (5, 0.2, 1),
+            (3, 0.2, 1),
+            (0, 0.2, 1),
+            (100, 0.2, 20),
+            (7, 1.0, 7),
+            (7, 0.0, 1),
+            (100, 0.29, 29),
+            (1000, 0.007, 7),
+            (10, 0.25, 2),
+        ] {
+            assert_eq!(allowed_deletions(mapped, fraction), allowed, "{mapped} mapped at {fraction}");
+        }
+    }
 
     const T: &str = "acme";
 

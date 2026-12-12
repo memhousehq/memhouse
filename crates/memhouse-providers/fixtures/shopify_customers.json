@@ -1,0 +1,5 @@
+{
+  "customers": [
+    { "id": 6101, "first_name": "Noor", "last_name": "Haddad", "email": "noor@customer.example", "state": "enabled", "orders_count": 4, "total_spent": "318.40", "currency": "EUR", "tags": "wholesale, newsletter", "verified_email": true, "email_marketing_consent": { "state": "subscribed", "opt_in_level": "single_opt_in" }, "default_address": { "city": "Antwerp", "country": "Belgium" }, "created_at": "2026-06-01T12:00:00+00:00", "updated_at": "2026-10-01T12:00:00+00:00" }
+  ]
+}

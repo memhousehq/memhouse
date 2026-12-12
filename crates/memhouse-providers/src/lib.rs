@@ -4,7 +4,7 @@
 //! - [`sync`]: the engine that writes what a connector pulled, through the normal pipeline as
 //!   the provider's own principal, with the external-id map that makes a change supersede
 //!   the old fact and a deletion erase the right subject; and the scheduled job.
-//! - [`hubspot`], [`zendesk`], [`salesforce`]: the connectors, each an
+//! - [`hubspot`], [`zendesk`], [`salesforce`], [`shopify`]: the connectors, each an
 //!   implementation of [`memhouse_core::provider::ContextProvider`] over the HTTP seam.
 //! - [`testing`]: mock accounts on a loopback port, for tests and the conformance kit.
 //!
@@ -15,6 +15,7 @@
 pub mod http;
 pub mod hubspot;
 pub mod salesforce;
+pub mod shopify;
 pub mod sync;
 pub mod testing;
 pub mod zendesk;
@@ -26,7 +27,7 @@ use std::sync::Arc;
 pub use sync::{AddProvider, RunOptions, SyncJob, Syncer};
 
 /// The provider kinds this build knows.
-pub const KINDS: [&str; 3] = [hubspot::KIND, zendesk::KIND, salesforce::KIND];
+pub const KINDS: [&str; 4] = [hubspot::KIND, zendesk::KIND, salesforce::KIND, shopify::KIND];
 
 /// What a kind is, without building it (no credential needed).
 pub fn descriptor(kind: &str) -> Option<Descriptor> {
@@ -34,6 +35,7 @@ pub fn descriptor(kind: &str) -> Option<Descriptor> {
         hubspot::KIND => Some(hubspot::descriptor()),
         zendesk::KIND => Some(zendesk::descriptor()),
         salesforce::KIND => Some(salesforce::descriptor()),
+        shopify::KIND => Some(shopify::descriptor()),
         _ => None,
     }
 }
@@ -60,6 +62,7 @@ pub fn build(kind: &str, cfg: &ProviderConfig, secret: Secret, http: Arc<dyn Htt
             Arc::new(zendesk::Zendesk::new(api, &cfg.objects)?)
         }
         salesforce::KIND => Arc::new(salesforce::Salesforce::new(Api::bearer(http, base, &secret), &cfg.objects)?),
+        shopify::KIND => Arc::new(shopify::Shopify::new(Api::with_header(http, base, "x-shopify-access-token", secret.expose().to_string(), &secret), &cfg.objects)?),
         _ => unreachable!("the kind has a descriptor"),
     })
 }
