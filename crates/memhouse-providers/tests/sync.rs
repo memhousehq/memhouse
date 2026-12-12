@@ -437,7 +437,12 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
 
     // A reviewer corrects the agent's reply here; the id map still names the version before.
     let reply = w.records(&subject).await.into_iter().find(|m| m.status == MemoryStatus::Committed && m.content.contains("A corrected invoice")).unwrap();
-    w.engine.revise(ReviseRequest { id: reply.id, content: format!("{} (sent on 3 October)", reply.content), wait: true, ..Default::default() }).await.unwrap();
+    let second = w.engine.revise(ReviseRequest { id: reply.id, content: format!("{} (sent on 3 October)", reply.content), wait: true, ..Default::default() }).await.unwrap();
+    // Corrected once more, and the version in between forgotten by its id: the newest one has
+    // no link left to the version the map names, and was not written by the sync.
+    let third = w.engine.revise(ReviseRequest { id: second.id, content: format!("{} (sent on 4 October)", reply.content), wait: true, ..Default::default() }).await.unwrap();
+    w.engine.forget(None, second.id, Some("admin:test".into())).await.unwrap();
+    assert!(w.records(&subject).await.iter().any(|m| m.id == third.id), "the newest version is still stored at this point");
 
     // The description is corrected here too, and the version the map names is then forgotten
     // by its id: what was made from it still goes with the ticket.
