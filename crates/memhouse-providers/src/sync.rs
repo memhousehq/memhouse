@@ -142,6 +142,16 @@ fn written_for(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
     m.source == source_label(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
 }
 
+/// Whether the record says of itself that it holds this fact of this object for this provider
+/// (`metadata.provider`), whoever wrote this version of it. A correction made in the console
+/// keeps what the record says of itself and has another source (`api`), so a deletion goes by
+/// this and not by [`written_for`]: every version of a fact goes, also one that was not
+/// written by a sync.
+fn holds_fact(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
+    let p = &m.metadata["provider"];
+    p["name"] == json!(provider) && p["object"] == json!(o.object) && p["id"] == json!(o.id) && p["facet"] == json!(facet)
+}
+
 /// Why a run stops before a write: the status it ends with, and the reason.
 #[derive(Debug)]
 struct Stop(&'static str, String);
@@ -1186,7 +1196,7 @@ impl Syncer {
             let object = ObjectRef::new(&row.object, row.external_id.clone());
             let facet = row.facet.strip_suffix(MOVING).unwrap_or(&row.facet);
             for r in &all {
-                if written_for(r, &run.rec.name, &object, facet) && !versions.contains(&r.id) {
+                if holds_fact(r, &run.rec.name, &object, facet) && !versions.contains(&r.id) {
                     versions.push(r.id);
                 }
             }
