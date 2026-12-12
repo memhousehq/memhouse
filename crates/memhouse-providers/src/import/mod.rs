@@ -297,6 +297,7 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
             Item::Fact(f) => f.subject.as_str(),
             Item::Session(s) => s.subject.as_str(),
         };
+        let queued_before = w.queued;
         if settled.insert(subject) && !drained(engine, &tenant, subject).await? {
             return Err(error::unavailable(format!(
                 "{subject} still has earlier writes in the intake queue after {} ms (an earlier run of this import, or other traffic); \
@@ -378,6 +379,12 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                 }
                 w.queued += r.ids.len().saturating_sub(stored.len()) as u64;
             }
+        }
+        // A write of this item is still in the queue: the subject is not settled any more,
+        // and its queue is run to its end again before the next write to it. Otherwise the
+        // same conversation a second time in the file would not see the first as stored.
+        if w.queued > queued_before {
+            settled.remove(subject);
         }
     }
     let out = report(format, &tenant, &m, w, false);
