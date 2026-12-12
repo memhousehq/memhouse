@@ -388,20 +388,14 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
 
 /// Whether the subject's queued writes ran to their end within `intake.wait_timeout_ms`.
 ///
-/// The wait itself is bounded, also while a job is running: the engine's `settle_subject`
-/// looks at its deadline between jobs only, and one slow job (an embedding endpoint that does
-/// not answer) would hold the import for as long as it takes. The job is not cut off: it runs
-/// on in its own task and is left to finish; the import only stops waiting for it.
+/// The engine looks at that deadline between jobs: a job that is running is waited for to its
+/// end, however long it takes, so the wait can run over by the length of one job. That is
+/// kept on purpose. A command that stopped waiting in the middle of a job would end with the
+/// job (nothing else runs the queue of a command-line import), and the next run would find
+/// the same job and stop at it again: a slow job would never get done. Waiting it out is what
+/// lets a second run get further.
 async fn drained(engine: &Engine, tenant: &str, subject: &str) -> anyhow::Result<bool> {
-    let wait = Duration::from_millis(engine.cfg.intake.wait_timeout_ms);
-    let (e, t, s) = (engine.clone(), tenant.to_string(), subject.to_string());
-    let job = tokio::spawn(async move { e.settle_subject(Some(t), &s, wait).await });
-    // A little over the engine's own deadline, so that an answer it gives in time is heard.
-    match tokio::time::timeout(wait + Duration::from_millis(250), job).await {
-        Ok(Ok(done)) => done,
-        Ok(Err(e)) => Err(anyhow::anyhow!("waiting for the intake queue of {subject}: {e}")),
-        Err(_) => Ok(false),
-    }
+    engine.settle_subject(Some(tenant.to_string()), subject, Duration::from_millis(engine.cfg.intake.wait_timeout_ms)).await
 }
 
 #[cfg(test)]
