@@ -557,6 +557,16 @@ async fn a_rate_limit_in_the_middle_of_the_listing_of_ids_does_not_start_it_over
     for id in &ids {
         assert!(!w.records(&format!("shopify:customer:{id}")).await.is_empty(), "no customer was taken for deleted");
     }
+    // A wait longer than is sat out is not cut short: the sync ends rate limited, due after
+    // the wait the API named, and nothing is compared.
+    w.account.throttle_after(a_sync - 2, 1, 120);
+    let before = w.account.requests();
+    let long = w.sync("shopify").await;
+    assert_eq!((long.state.status.as_str(), long.state.last.erased), ("rate_limited", 0), "{:?}", long.state);
+    assert_eq!(w.account.requests() - before, a_sync - 1, "the page was not asked for again");
+    let wait = (long.next_due_at.unwrap() - chrono::Utc::now()).num_seconds();
+    // No sooner than the API said (the provider's own back-off after a failure is longer here).
+    assert!(wait >= 115, "due after the API's wait at the earliest: {wait} s");
 }
 
 #[tokio::test]
