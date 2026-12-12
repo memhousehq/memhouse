@@ -54,9 +54,9 @@ already stored.
 |---|---|
 | `--format` | `mem0`, `zep` or `chatlog` (`memhouse`, the default, is the Memory Format) |
 | `--subject` | the subject of records that name no owner. A chat log names none unless its messages carry `user_id` |
-| `--dry-run` | map and report only |
+| `--dry-run` | map and report only. The engine is not started: no database is opened or migrated and no model is loaded, so an export can be looked at before MemHouse is set up |
 | `--json` | print the report as JSON |
-| `--report <file>` | also write the report as JSON, with every unmapped record |
+| `--report <file>` | also write the report as JSON, with every unmapped record. A path that is the imported file itself (also by another spelling or through a link) is refused before anything is read: the report would overwrite the export |
 
 ## The report
 
@@ -76,7 +76,8 @@ zep import (dry run, nothing written): 616 of 620 records mapped (99.35%)
 
 Without `--dry-run` one more line says what the write gate did with what mapped: how many
 records were committed, held as candidates, quarantined, already present or refused, and how
-many conversations were ingested.
+many conversations were ingested. A further line appears when some were accepted and are still
+in the intake queue.
 
 | Field (JSON) | Meaning |
 |---|---|
@@ -85,7 +86,7 @@ many conversations were ingested.
 | `unmapped_by_reason` | the same, counted by reason |
 | `fields` | fields of the source that have no place in a record and were not carried over, with how many records had them |
 | `notes` | what the importer did that a reader should know (relations written as sentences, user profiles read for their ids only) |
-| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record |
+| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `queued`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record. The counts are of the records as they are stored when the import ends. `queued` are those accepted and not yet stored (the gate took longer than `intake.wait_timeout_ms`): the workers store them, and they are in none of the other counts. `refused` includes every round of a conversation the policy refuses whole (a tenant that does not take `episodic` memory): the import goes on with the other records, and such a conversation is not counted in `sessions` |
 | `tenant`, `source`, `dry_run` | where it was written and under which source label |
 
 "Mapped" counts records of the source; "written" counts records of the store. They differ for
@@ -165,10 +166,15 @@ Four shapes are recognised from the file itself:
    `{"session_id": "a", "role": "user", "content": "…", "timestamp": "…"}`.
    Also read: `conversation_id` or `thread_id`; `speaker` or `author`; `text` or `message`;
    `created_at` or `time`; and `user_id`, which gives the conversation its subject
-   (`user:<id>`).
+   (`user:<id>`). Messages of one session id that name different `user_id`s are one
+   conversation for each user, each in its own subject (both keep the session id). A line
+   without a `user_id`, as the assistant's usually are, goes with the message before it in
+   its session.
 2. **A JSON list of conversations**:
    `[{"id": "c1", "user_id": "u1", "messages": [{"role": "…", "content": "…", "timestamp": "…"}]}]`,
-   or `{"conversations": [...]}`, or a bare list of messages (one conversation).
+   or `{"conversations": [...]}`, or a bare list of messages: one conversation, whose
+   subject is the `user_id` its messages carry (one conversation for each user if they name
+   several).
 3. **A ChatGPT data export** (`conversations.json`): the branch of each conversation that ends
    in its `current_node` is read, and a message's text parts are joined.
 4. **Plain text**: lines that begin `<speaker>:`. A line without a speaker continues the
@@ -188,7 +194,8 @@ Not mapped, and reported: a message without text; in a ChatGPT export, content t
 text (an image, a file, code output); in plain text, a line before the first `<speaker>:`; and
 every message of a conversation that has no `user_id` when no `--subject` is given. The empty
 system message that opens every conversation of a ChatGPT export is the export's own
-scaffolding and is not counted as a record.
+scaffolding and is not counted as a record; an empty message of any other author is counted
+and reported as a message without text.
 
 ## The reference exports
 
@@ -248,5 +255,13 @@ one [deletion request](governance.md#deletion-and-the-right-to-erasure).
   each.
 - **One file, read whole.** The importer reads the file into memory; there is no streaming and
   no resumption. Run it again after a failure: what is already stored is not written twice.
+- **A record is known as already stored only once it is stored.** One that an earlier run left
+  in the [intake queue](operations.md#write-pipeline) is not seen as a duplicate. So before
+  its first write to a subject, the importer runs that subject's queued writes to their end
+  (for up to `intake.wait_timeout_ms`); if they do not end in that time, for instance because
+  a worker of a running server holds one, the import stops with an error naming the subject
+  rather than risk a second copy. Run it again once the queue has drained. Two imports of
+  the same file running at the same moment are not protected from each other: run one at a
+  time.
 - **Enrichment** runs on imported conversations as on any ingested one when it is enabled,
   which is a paid model call per session.
