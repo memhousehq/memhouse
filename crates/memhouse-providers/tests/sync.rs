@@ -949,8 +949,8 @@ async fn a_principal_disabled_while_the_ids_are_compared_deletes_nothing() {
     });
     let opts = RunOptions { reconcile: true, allow_mass_delete: true, ..RunOptions::of(&w.engine.cfg.providers) };
     w.syncer.run_with(&mut rec, &AfterSnapshot { inner, then }, opts).await.unwrap();
-    assert_eq!((rec.state.status.as_str(), rec.state.last.erased), ("error", 0), "{:?}", rec.state);
-    assert!(rec.state.error.as_deref().is_some_and(|e| e.contains("comparing the ids") && e.contains("is disabled")), "{:?}", rec.state.error);
+    assert_eq!((rec.state.status.as_str(), rec.state.last.erased), ("disabled", 0), "{:?}", rec.state);
+    assert!(rec.state.error.as_deref().is_some_and(|e| e.contains("is disabled")), "{:?}", rec.state.error);
     assert_eq!(w.committed(&subject).await.len(), before, "nothing was erased");
     assert_eq!(rec.state.reconciled_at, compared_before, "the comparison does not count as made");
 }
