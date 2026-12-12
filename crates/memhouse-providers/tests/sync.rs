@@ -470,12 +470,18 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
     w.engine.revise(ReviseRequest { id: opening.id, content: format!("{} (by e-mail)", opening.content), wait: true, ..Default::default() }).await.unwrap();
     w.engine.forget(None, opening.id, Some("admin:test".into())).await.unwrap();
 
+    // And the other way round: the current status, which the map names, is forgotten by its id.
+    // The version before it (the status when it was open) has no link left to anything.
+    let status = w.records(&subject).await.into_iter().find(|m| m.status == MemoryStatus::Committed && m.content.ends_with("has the status solved.")).unwrap();
+    w.engine.forget(None, status.id, Some("admin:test".into())).await.unwrap();
+    assert!(w.records(&subject).await.iter().any(|m| m.content.ends_with("has the status open.")), "the earlier version is still stored at this point");
+
     // The ticket is deleted: its records go, the person's own stay.
     w.account.delete("ticket", &ticket);
     let deleted = w.sync("zendesk").await;
     // Every fact in every version: also the earlier version of the one that changed outside
     // (the status when it was open) and the later version of the one corrected here.
-    assert!(deleted.state.last.deleted >= 6 && deleted.state.last.erased == 0, "{:?}", deleted.state.last);
+    assert!(deleted.state.last.deleted >= 5 && deleted.state.last.erased == 0, "{:?}", deleted.state.last);
     assert_eq!(w.committed(&subject).await, vec![format!("Zendesk user {user} is Jo Marsh.")]);
     // Every version of its facts, the superseded one too: an earlier wording is not left
     // behind for a recall of the past to return.
