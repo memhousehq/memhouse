@@ -160,10 +160,13 @@ fn holds_fact(m: &Memory, provider: &str, o: &ObjectRef, facet: &str) -> bool {
 /// a limit, and 20% of six objects is one object, not two. One object can always go, or a
 /// provider with few objects could never lose any.
 fn allowed_deletions(mapped: usize, max_fraction: f32) -> usize {
-    // Through the decimal text of the share: 0.2 as an f32 is a little more than a fifth, and
-    // five objects would allow one where ten allow two only by luck of the rounding.
-    let fraction: f64 = max_fraction.to_string().parse().unwrap_or(0.0);
-    ((mapped as f64 * fraction.clamp(0.0, 1.0)).floor() as usize).max(1)
+    // In whole numbers, from the decimal text of the share: 0.29 of a hundred is 29, where the
+    // product of two binary fractions is a hair under it and would round down to 28.
+    let text = format!("{}", max_fraction.clamp(0.0, 1.0));
+    let (whole, decimals) = text.split_once('.').unwrap_or((&text, ""));
+    let digits: u128 = format!("{whole}{decimals}").parse().unwrap_or(0);
+    let scale = 10u128.pow(decimals.len() as u32);
+    ((mapped as u128 * digits / scale) as usize).max(1)
 }
 
 /// Why a run stops before a write: the status it ends with, and the reason.
@@ -1467,7 +1470,8 @@ impl Syncer {
         for id in missing {
             // Listing the ids took time, as a pull does: each deletion is made only while
             // the provider is still there, the lease this run's and the principal enabled.
-            self.may_write(run).await.map_err(|(_, why)| anyhow::anyhow!(why))?;
+            // With its status: a disabled principal ends the sync `disabled`, not as an error.
+            self.may_write(run).await.map_err(|(status, why)| Stop(status, why))?;
             self.delete(run, &ObjectRef::new(o.name, id.clone())).await?;
         }
         Ok(None)
@@ -1542,7 +1546,20 @@ mod tests {
 
     #[test]
     fn the_share_a_comparison_may_delete_is_rounded_down_and_never_under_one() {
-        for (mapped, fraction, allowed) in [(6, 0.2, 1), (10, 0.2, 2), (9, 0.2, 1), (5, 0.2, 1), (3, 0.2, 1), (0, 0.2, 1), (100, 0.2, 20), (7, 1.0, 7), (7, 0.0, 1)] {
+        for (mapped, fraction, allowed) in [
+            (6, 0.2, 1),
+            (10, 0.2, 2),
+            (9, 0.2, 1),
+            (5, 0.2, 1),
+            (3, 0.2, 1),
+            (0, 0.2, 1),
+            (100, 0.2, 20),
+            (7, 1.0, 7),
+            (7, 0.0, 1),
+            (100, 0.29, 29),
+            (1000, 0.007, 7),
+            (10, 0.25, 2),
+        ] {
             assert_eq!(allowed_deletions(mapped, fraction), allowed, "{mapped} mapped at {fraction}");
         }
     }
