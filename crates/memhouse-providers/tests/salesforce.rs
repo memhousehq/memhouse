@@ -83,3 +83,33 @@ async fn a_row_that_becomes_visible_late_is_still_handed_over() {
     let (later, _) = drain(&p, cursor, 10).await.unwrap();
     assert_eq!(set(&later), set(&["001000000000000002".to_string()]), "only what lies within the margin is read again");
 }
+
+#[tokio::test]
+async fn a_long_reading_keeps_its_mark_behind_the_moment_it_reached_recent_rows() {
+    // The account's clock starts here, and each change moves it a second.
+    const ACCOUNT_START_MS: i64 = 1_790_812_800_000;
+    let account = MockAccount::start(TOKEN).await;
+    let id = |n: usize| format!("001{n:015}");
+    for n in 1..=5 {
+        account.create_as("account", &id(n), json!({ "Name": format!("Firm {n}") }));
+    }
+    // Stamped first of all, in a transaction that has not committed yet.
+    account.index("account", &id(1), false);
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(ACCOUNT_START_MS + 10_000));
+    let clock = now.clone();
+    let p = provider(&account, &["account"]).with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    // The first page is read seconds after its rows were stamped.
+    let one = p.pull(None, 2).await.unwrap();
+    assert_eq!(one.changes.len(), 2);
+    // The reading goes on for long (a rate limit, a large account), and rows keep changing.
+    for _ in 0..70 {
+        account.update("account", &id(5), json!({ "Industry": "Retail" }));
+    }
+    now.fetch_add(80_000, std::sync::atomic::Ordering::SeqCst);
+    let (_, cursor) = drain(&p, Some(one.next_cursor), 2).await.unwrap();
+    // The first row's transaction commits. Its stamp is a minute and more before the newest
+    // row seen, but within the margin of the moment the reading first reached recent rows.
+    account.index("account", &id(1), true);
+    let (later, _) = drain(&p, cursor, 2).await.unwrap();
+    assert!(later.contains(&id(1)), "handed over once it is visible: {later:?}");
+}

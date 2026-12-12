@@ -291,6 +291,23 @@ fn serve(state: &Mutex<State>, method: Method, uri: Uri, headers: HeaderMap, bod
             if after + limit > s.search_window {
                 return answer(400, json!({ "status": "error", "message": format!("a search serves at most {} results: page further with a narrower filter", s.search_window) }));
             }
+            // The property a type keeps its last change in: a search by another name is a
+            // search HubSpot would not answer the same way, so it is refused here.
+            let modified = if *plural == "contacts" { "lastmodifieddate" } else { "hs_lastmodifieddate" };
+            let known = |name: &Value| name.as_str() == Some("hs_object_id") || name.as_str() == Some(modified);
+            let asked: Vec<&Value> = body["filterGroups"][0]["filters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| &f["propertyName"])
+                .chain(body["sorts"].as_array().into_iter().flatten().map(|s| &s["propertyName"]))
+                .collect();
+            if let Some(unknown) = asked.iter().find(|name| !known(name)) {
+                return answer(
+                    400,
+                    json!({ "status": "error", "message": format!("the mock account filters and sorts {plural} by {modified} and hs_object_id, not by {unknown}") }),
+                );
+            }
             // Every filter of the one group holds: on the object's id, or on its last change.
             let number = |f: &Value| f["value"].as_str().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
             let filters: Vec<Value> = body["filterGroups"][0]["filters"].as_array().cloned().unwrap_or_default();
@@ -442,6 +459,24 @@ fn decode_base64(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_search_by_another_types_modified_property_is_refused() {
+        let account = MockAccount::start("t").await;
+        account.create("company", json!({ "name": "Firm" }));
+        let search = |plural: &str, property: &str| {
+            let body = json!({ "filterGroups": [{ "filters": [{ "propertyName": property, "operator": "GTE", "value": "0" }] }], "sorts": [{ "propertyName": property, "direction": "ASCENDING" }], "limit": 10 });
+            let uri: Uri = format!("/crm/v3/objects/{plural}/search").parse().unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer t".parse().unwrap());
+            serve(&account.state, Method::POST, uri, headers, Bytes::from(body.to_string())).status().as_u16()
+        };
+        assert_eq!(search("companies", "hs_lastmodifieddate"), 200);
+        assert_eq!(search("companies", "lastmodifieddate"), 400, "a company's last change is in hs_lastmodifieddate");
+        assert_eq!(search("contacts", "lastmodifieddate"), 200);
+        assert_eq!(search("contacts", "hs_lastmodifieddate"), 400);
+        assert_eq!(search("tickets", "hs_object_id"), 200);
+    }
 
     #[tokio::test]
     async fn a_generated_id_is_never_one_a_test_chose() {

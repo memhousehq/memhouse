@@ -35,7 +35,8 @@ const API: &str = "v61.0";
 /// query only once its transaction has committed, which can be after rows with a later stamp
 /// were already read. A mark right after the newest row would leave such a row out for good.
 /// The margin is defensive: one minute covers ordinary transactions, not every long one (a
-/// full sync reads everything again).
+/// full sync reads everything again). It is kept behind the newest row seen and behind the
+/// time the reading first got a row that recent, by this machine's clock.
 pub const MODSTAMP_LAG_MS: i64 = 60_000;
 /// The lowest id there is: a mark of a time alone continues with every row of that time.
 const FIRST_ID: &str = "000000000000000";
@@ -63,13 +64,26 @@ struct Cursor {
     /// so under another selection of object types it would name another query.
     #[serde(default)]
     plan: Vec<String>,
+    /// When (this machine's clock, milliseconds) the reading under way first got a page with
+    /// a row stamped within the last [`MODSTAMP_LAG_MS`] before that reading; 0 while it got
+    /// none. From then on a row may be missing from what is read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    recent: i64,
 }
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+/// The time now, in milliseconds: this machine's clock, or a test's.
+type Clock = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct Salesforce {
     api: Api,
     /// What one round reads, in order: each type, and whether its rows are pulled (`true`)
     /// or only its deletions are learned (`false`: an owner of cases that was not selected).
     plan: Vec<(&'static Kind, bool)>,
+    now: Clock,
 }
 
 impl Salesforce {
@@ -83,7 +97,14 @@ impl Salesforce {
         // engine, and their deletions are still learned, so that an owner deleted in
         // Salesforce takes its cases with it (TPL-07).
         let plan = KINDS.iter().filter(|k| selected(k.object) || (k.object != "case" && selected("case"))).map(|k| (k, selected(k.object))).collect();
-        Ok(Salesforce { api, plan })
+        Ok(Salesforce { api, plan, now: std::sync::Arc::new(|| Utc::now().timestamp_millis()) })
+    }
+
+    /// Another clock than this machine's, for tests of what depends on how long ago a row
+    /// was stamped (an account in a test has timestamps of its own).
+    pub fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Salesforce {
+        self.now = std::sync::Arc::new(now);
+        self
     }
 }
 
@@ -231,13 +252,22 @@ impl ContextProvider for Salesforce {
         if let Some((Some(t), Some(id))) = rows.last().map(|r| (stamp(r, "SystemModstamp"), id_of(r, "Id"))) {
             c.marks.insert(mark.clone(), (t.timestamp_millis(), id));
         }
+        // This page reaches into the stretch in which a row may not be visible yet: when the
+        // reading has caught up, its mark stays behind this moment too, not only behind the
+        // newest row seen (a reading that goes on for long sees rows stamped much later).
+        let now = (self.now)();
+        if c.recent == 0 && c.marks.get(&mark).is_some_and(|(t, id)| id != FIRST_ID && *t > now - MODSTAMP_LAG_MS) {
+            c.recent = now;
+        }
         let mut done = false;
         if rows.len() < limit {
             // Caught up: not right after the newest row seen (see MODSTAMP_LAG_MS). A mark
             // that names a row is put back once; one that was put back already stays.
             if let Some((t, _)) = c.marks.get(&mark).filter(|(_, id)| id != FIRST_ID).cloned() {
-                c.marks.insert(mark, (t - MODSTAMP_LAG_MS, FIRST_ID.into()));
+                let safe = if c.recent != 0 { t.min(c.recent) } else { t };
+                c.marks.insert(mark, (safe - MODSTAMP_LAG_MS, FIRST_ID.into()));
             }
+            c.recent = 0;
             c.step += 1;
             if c.step == self.plan.len() {
                 c.step = 0;

@@ -100,6 +100,46 @@ async fn snapshot_ids(p: &dyn ContextProvider, object: &str) -> anyhow::Result<H
     anyhow::bail!("the snapshot did not end within 500 pages")
 }
 
+/// The provider under the kit, with everything it returns kept as it came: every cursor and
+/// every error of every pull and snapshot, whatever check made the call and whether or not
+/// a later call failed. The credential is looked for in all of it.
+struct Recording {
+    inner: Arc<dyn ContextProvider>,
+    cursors: std::sync::Mutex<Vec<String>>,
+    errors: std::sync::Mutex<Vec<String>>,
+}
+
+impl Recording {
+    fn error(&self, e: &ProviderError) {
+        self.errors.lock().expect("the recorded errors").push(format!("{e:?} {e}"));
+    }
+}
+
+#[async_trait]
+impl ContextProvider for Recording {
+    fn descriptor(&self) -> Descriptor {
+        self.inner.descriptor()
+    }
+
+    async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
+        let page = self.inner.pull(cursor, limit).await;
+        match &page {
+            Ok(p) => self.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone()),
+            Err(e) => self.error(e),
+        }
+        page
+    }
+
+    async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<IdPage, ProviderError> {
+        let page = self.inner.snapshot(object, cursor).await;
+        match &page {
+            Ok(p) => self.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone()),
+            Err(e) => self.error(e),
+        }
+        page
+    }
+}
+
 /// What stands in a report where a credential was.
 const REDACTED: &str = "[credential]";
 
@@ -110,9 +150,13 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
     // A report is printed by a failing test and kept in CI logs. What a provider returned is
     // quoted in it, and a provider that fails the kit may be one that shows its credential:
     // the checks look at the raw values, the report holds neither credential.
+    // The adapter's name is the provider's own text too (its kind).
     let secret = fx.credential();
-    for c in &mut r.checks {
-        for s in [secret.as_str(), wrong].into_iter().filter(|s| !s.is_empty()) {
+    for s in [secret.as_str(), wrong].into_iter().filter(|s| !s.is_empty()) {
+        if r.adapter.contains(s) {
+            r.adapter = r.adapter.replace(s, REDACTED);
+        }
+        for c in &mut r.checks {
             if c.found.contains(s) {
                 c.found = c.found.replace(s, REDACTED);
             }
@@ -122,7 +166,8 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
 }
 
 async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
-    let p = fx.provider();
+    let recorded = Arc::new(Recording { inner: fx.provider(), cursors: Default::default(), errors: Default::default() });
+    let p: Arc<dyn ContextProvider> = recorded.clone();
     let d = p.descriptor();
     let object = fx.object();
     let mut r = Report::new("provider", d.kind);
@@ -208,18 +253,27 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
     texts.push(format!("{limited:?}"));
     let delivered =
         retried.as_ref().ok().and_then(|d| upserts(&d.changes, object).get(&ids[2]).map(|i| (*i).clone())).filter(|i| before.get(&ids[2]).is_some_and(|b| b.facts != i.facts));
+    // Nothing was deleted in the account so far: a deletion among the retried changes is one
+    // the provider made up, and a sync would carry it out.
+    let made_up: Vec<String> = retried
+        .as_ref()
+        .map(|d| d.changes.iter().filter_map(|c| if let Change::Delete(o) = c { Some(format!("{} {}", o.object, o.id)) } else { None }).collect())
+        .unwrap_or_default();
     r.check(
         "a_rate_limit_names_the_wait_and_loses_nothing",
-        "an HTTP 429 with Retry-After: 7 is the error RateLimited with 7 seconds, which is retryable, and pulling again from the same cursor hands over the change that was waiting when the limit came",
-        unless(matches!(&limited, Err(ProviderError::RateLimited { retry_after_secs: Some(7) })) && limited.as_ref().is_err_and(ProviderError::retryable) && delivered.is_some(), || {
+        "an HTTP 429 with Retry-After: 7 is the error RateLimited with 7 seconds, which is retryable, and pulling again from the same cursor hands over the change that was waiting when the limit came, and no deletion",
+        unless(
+            matches!(&limited, Err(ProviderError::RateLimited { retry_after_secs: Some(7) })) && limited.as_ref().is_err_and(ProviderError::retryable) && delivered.is_some() && made_up.is_empty(),
+            || {
             format!(
                 "throttled pull: {limited:?}; the pulls after it: {}",
                 match &retried {
-                    Ok(d) => format!("{} changes, the waiting change among them: {}", d.changes.len(), delivered.is_some()),
+                    Ok(d) => format!("{} changes, the waiting change among them: {}, deletions of objects that were not deleted: {made_up:?}", d.changes.len(), delivered.is_some()),
                     Err(e) => format!("{e:#}"),
                 }
             )
-        }),
+        },
+        ),
     );
     // What follows continues where the retry ended, as a sync would.
     if let Ok(d) = retried {
@@ -308,14 +362,18 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str) -> Report {
     );
 
     let secret = fx.credential();
-    let leaks: Vec<&str> = [("a cursor", cursors.iter().any(|c| c.contains(&secret))), ("an error", texts.iter().any(|t| t.contains(&secret)))]
-        .into_iter()
-        .filter(|(_, l)| *l)
-        .map(|(w, _)| w)
-        .collect();
+    // Everything the provider returned to any call above, not only what the checks kept.
+    cursors.extend(recorded.cursors.lock().expect("the recorded cursors").iter().cloned());
+    texts.extend(recorded.errors.lock().expect("the recorded errors").iter().cloned());
+    let leaks: Vec<&str> =
+        [("a cursor", cursors.iter().any(|c| c.contains(&secret))), ("an error", texts.iter().any(|t| t.contains(&secret))), ("its kind", d.kind.contains(&secret))]
+            .into_iter()
+            .filter(|(_, l)| *l)
+            .map(|(w, _)| w)
+            .collect();
     r.check(
         "the_credential_is_in_no_cursor_and_no_error",
-        "no cursor and no error the provider returned holds the credential",
+        "no cursor and no error the provider returned to any pull or snapshot holds the credential, and neither does its kind",
         unless(secret.len() >= 8 && leaks.is_empty(), || {
             if secret.len() < 8 {
                 "the fixture's credential is shorter than 8 characters: too short to look for".to_string()
@@ -345,6 +403,12 @@ mod tests {
         ShowsCredentialInServerError,
         /// A deletion is also reported for an object of another type with the same id.
         DeletesAnotherType,
+        /// The pull after a rate limit also reports the deletion of an object that exists.
+        DeletesOnRetry,
+        /// A page pulled from the beginning a second time has the credential in its cursor.
+        ShowsCredentialOnReplay,
+        /// The kind is the credential.
+        KindIsCredential,
     }
 
     #[derive(Default)]
@@ -354,7 +418,10 @@ mod tests {
         versions: HashMap<String, usize>,
         throttle: (usize, u64),
         fail: usize,
-        skip_next: bool,
+        /// The pull under way is the first after a rate limit.
+        after_limit: bool,
+        /// Pulls from the beginning so far.
+        from_start: usize,
     }
 
     fn item(id: &str, version: usize) -> Change {
@@ -377,7 +444,7 @@ mod tests {
     impl ContextProvider for Fake {
         fn descriptor(&self) -> Descriptor {
             let object = |name| ObjectType { name, owns_subject: true, deletions: Deletions::Reported };
-            Descriptor { kind: "fake", objects: vec![object("contact"), object("company")], default_base_url: None }
+            Descriptor { kind: if self.fault == Fault::KindIsCredential { VALID } else { "fake" }, objects: vec![object("contact"), object("company")], default_base_url: None }
         }
 
         async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
@@ -391,7 +458,7 @@ mod tests {
             }
             if a.throttle.0 > 0 {
                 a.throttle.0 -= 1;
-                a.skip_next = self.fault == Fault::SkipsAfterLimit;
+                a.after_limit = true;
                 return Err(ProviderError::RateLimited { retry_after_secs: Some(a.throttle.1) });
             }
             if self.credential != VALID {
@@ -401,16 +468,24 @@ mod tests {
                 None => 0,
                 Some(c) => c
                     .strip_prefix("at:")
-                    .and_then(|n| n.parse::<usize>().ok())
+                    .and_then(|n| n.split(':').next()?.parse::<usize>().ok())
                     .filter(|n| *n <= a.log.len())
                     .ok_or_else(|| ProviderError::Invalid("not a cursor of this provider".into()))?,
             };
-            if std::mem::take(&mut a.skip_next) {
+            let after_limit = std::mem::take(&mut a.after_limit);
+            if after_limit && self.fault == Fault::SkipsAfterLimit {
                 return Ok(Page { changes: vec![], next_cursor: format!("at:{}", a.log.len()), done: true });
             }
-            let changes: Vec<Change> = a.log.iter().skip(from).take(limit).cloned().collect();
+            if cursor.is_none() {
+                a.from_start += 1;
+            }
+            let mut changes: Vec<Change> = a.log.iter().skip(from).take(limit).cloned().collect();
             let next = from + changes.len();
-            Ok(Page { changes, next_cursor: format!("at:{next}"), done: next == a.log.len() })
+            if after_limit && self.fault == Fault::DeletesOnRetry {
+                changes.push(Change::Delete(ObjectRef::new("contact", "6")));
+            }
+            let shown = if cursor.is_none() && a.from_start > 1 && self.fault == Fault::ShowsCredentialOnReplay { format!(":{VALID}") } else { String::new() };
+            Ok(Page { changes, next_cursor: format!("at:{next}{shown}"), done: next == a.log.len() })
         }
     }
 
@@ -500,5 +575,26 @@ mod tests {
         assert!(names.contains(&"a_server_error_is_retryable") && names.contains(&"the_credential_is_in_no_cursor_and_no_error"), "{names:?}");
         let printed = format!("{} {}", r.failure_text(), serde_json::to_string(&r).unwrap());
         assert!(!printed.contains(VALID) && printed.contains(REDACTED), "{printed}");
+    }
+
+    #[tokio::test]
+    async fn a_deletion_made_up_on_the_retry_is_caught() {
+        let r = kit(Fault::DeletesOnRetry).await;
+        assert_eq!(failed(&r), ["a_rate_limit_names_the_wait_and_loses_nothing"], "{}", r.failure_text());
+    }
+
+    #[tokio::test]
+    async fn a_credential_shown_only_when_a_page_is_replayed_is_caught() {
+        let r = kit(Fault::ShowsCredentialOnReplay).await;
+        assert_eq!(failed(&r), ["the_credential_is_in_no_cursor_and_no_error"], "{}", r.failure_text());
+        assert!(!serde_json::to_string(&r).unwrap().contains(VALID));
+    }
+
+    #[tokio::test]
+    async fn a_credential_given_as_the_kind_is_caught_and_is_not_in_the_report() {
+        let r = kit(Fault::KindIsCredential).await;
+        assert!(failed(&r).contains(&"the_credential_is_in_no_cursor_and_no_error"), "{}", r.failure_text());
+        let printed = format!("{} {} {}", r.failure_text(), r.summary(), serde_json::to_string(&r).unwrap());
+        assert!(!printed.contains(VALID) && r.adapter == REDACTED, "{printed}");
     }
 }
