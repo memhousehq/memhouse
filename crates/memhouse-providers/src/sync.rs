@@ -54,6 +54,10 @@ pub const LEASE_SECS: u64 = 300;
 /// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
 const SNAPSHOT_PAGES: usize = 20_000;
 
+/// The most versions of one fact that a deletion follows back. Far above what a fact's history
+/// reaches; the bound only keeps a damaged chain from being walked without end.
+const MAX_VERSIONS: usize = 10_000;
+
 /// The lease a run holds, as the store gave it. A record without one (never leased) gets a
 /// value that no row carries, so the store refuses its writes.
 fn held(rec: &ProviderRecord) -> chrono::DateTime<Utc> {
@@ -1130,8 +1134,40 @@ impl Syncer {
         Ok(true)
     }
 
-    /// Forget one record as the provider. `None` when the authorizer refused.
+    /// Forget a fact's record as the provider, with every earlier version of it. `None` when
+    /// the authorizer refused.
+    ///
+    /// The id map names the current version of a fact; the versions it superseded are still
+    /// stored (a recall of the past returns them) and hold what the fact said before. A fact
+    /// that is deleted in the outside system goes in all its versions (GOV-09): the chain is
+    /// read back through `supersedes` first, then forgotten from the newest.
     async fn forget_record(&self, run: &mut Run<'_>, id: Uuid) -> anyhow::Result<Option<ExternalStatus>> {
+        let tenant = run.rec.tenant.clone();
+        let mut versions = vec![id];
+        let mut at = id;
+        // Bounded: a chain is as long as the fact was changed, and never loops.
+        while versions.len() < MAX_VERSIONS {
+            match self.engine.get_record(&tenant, at).await?.and_then(|m| m.supersedes) {
+                Some(earlier) if !versions.contains(&earlier) => {
+                    versions.push(earlier);
+                    at = earlier;
+                }
+                _ => break,
+            }
+        }
+        let mut status = ExternalStatus::Deleted;
+        for version in versions {
+            match self.forget_one(run, version).await? {
+                None => return Ok(None),
+                Some(ExternalStatus::Held) => status = ExternalStatus::Held,
+                Some(_) => {}
+            }
+        }
+        Ok(Some(status))
+    }
+
+    /// Forget one record as the provider. `None` when the authorizer refused.
+    async fn forget_one(&self, run: &mut Run<'_>, id: Uuid) -> anyhow::Result<Option<ExternalStatus>> {
         self.guard(run).await?;
         match run.caller.forget(ForgetRequest { id: Some(id), ..Default::default() }).await {
             Ok(r) if r.held > 0 && r.deleted == 0 => {

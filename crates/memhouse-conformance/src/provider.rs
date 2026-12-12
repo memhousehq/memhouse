@@ -162,7 +162,10 @@ const REDACTED: &str = "[credential]";
 /// such a character stands there in its escaped form: both forms are looked for.
 fn debug_shows(debug_text: &str, secret: &str) -> bool {
     let escaped = format!("{secret:?}");
-    debug_text.contains(secret) || debug_text.contains(escaped.trim_matches('"'))
+    // Without the two quotes `Debug` puts around it, and no more: a credential may itself end
+    // in a quote, which stands there escaped.
+    let inner = escaped.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&escaped);
+    debug_text.contains(secret) || debug_text.contains(inner)
 }
 
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
@@ -431,6 +434,9 @@ mod tests {
             assert!(super::debug_shows(&page, secret), "{secret:?} in {page}");
             assert!(!super::debug_shows(&page, "another-credential"), "{page}");
         }
+        // A credential that ends in a quote is not found in a text that only shares its start.
+        let page = format!("{:?}", vec![("note", "abcdefg\\new".to_string())]);
+        assert!(!super::debug_shows(&page, "abcdefg\""), "{page}");
     }
 
     const VALID: &str = "valid-credential-0a1b2c3d4e";
