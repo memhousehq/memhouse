@@ -125,7 +125,12 @@ pub fn ticket_change(t: &Value, comments: &[Value], complete: bool) -> Option<Ch
         Some(s) => format!("Zendesk ticket {id} (\"{s}\")"),
         None => format!("Zendesk ticket {id}"),
     };
-    let description = text(t, "description");
+    // The description is the ticket's first comment, and that one can be an internal note (a
+    // ticket an agent opened with a private comment): then it is not imported, like any other
+    // internal note. `is_public` is false while no comment of the ticket is public.
+    let opening = comments.first();
+    let opened_in_private = t.get("is_public").and_then(Value::as_bool) == Some(false) || opening.and_then(|c| c.get("public")).and_then(Value::as_bool) == Some(false);
+    let description = text(t, "description").filter(|_| !opened_in_private);
     let mut facts = vec![];
     if let Some(d) = &description {
         facts.push(ExternalFact::episodic("description", format!("{what} was opened by the requester with the message: {d}"), time(t, "created_at")));
@@ -135,14 +140,15 @@ pub fn ticket_change(t: &Value, comments: &[Value], complete: bool) -> Option<Ch
             facts.push(ExternalFact::semantic(key, format!("{what} has the {key} {v}.")));
         }
     }
-    for c in comments {
+    for (i, c) in comments.iter().enumerate() {
         let (Some(cid), Some(body)) = (id_of(c, "id"), text(c, "body").or_else(|| text(c, "plain_body"))) else { continue };
         // Internal notes are the support team's own: not imported.
         if c.get("public").and_then(Value::as_bool) == Some(false) {
             continue;
         }
-        // The first comment of a ticket is its description.
-        if description.as_deref() == Some(body.as_str()) {
+        // The first comment of a ticket is its description: that one comment, not a later one
+        // that happens to say the same.
+        if i == 0 && description.as_deref() == Some(body.as_str()) {
             continue;
         }
         let by = if id_of(c, "author_id").is_some() && id_of(c, "author_id") == requester { "the requester" } else { "a support agent" };
@@ -155,11 +161,14 @@ impl Zendesk {
     async fn comments(&self, ticket: &str) -> Result<(Vec<Value>, bool), ProviderError> {
         let mut out = vec![];
         let (mut v, _) = self.api.get(&format!("/api/v2/tickets/{}/comments.json?per_page=100", enc(ticket))).await?;
-        for _ in 0..COMMENT_PAGES {
+        for page in 1..=COMMENT_PAGES {
             out.extend(v["comments"].as_array().cloned().unwrap_or_default());
             match v["next_page"].as_str().map(String::from) {
-                Some(next) => v = self.api.get_url(&next).await?.0,
                 None => return Ok((out, true)),
+                // The last page that is read: the one after it is not asked for, so its
+                // failure cannot cost the pages that were read.
+                Some(_) if page == COMMENT_PAGES => break,
+                Some(next) => v = self.api.get_url(&next).await?.0,
             }
         }
         Ok((out, false))
@@ -234,6 +243,43 @@ impl ContextProvider for Zendesk {
 mod tests {
     use super::*;
     use memhouse_core::MemoryKind;
+
+    fn facets(c: &Change) -> Vec<String> {
+        let Change::Upsert(item) = c else { panic!("{c:?}") };
+        item.facts.iter().map(|f| f.facet.clone()).collect()
+    }
+
+    #[test]
+    fn a_ticket_opened_with_an_internal_note_does_not_give_its_description() {
+        let ticket = |public: Option<bool>| {
+            let mut t =
+                serde_json::json!({ "id": 9, "requester_id": 7001, "subject": "Chargeback", "description": "Internal: the customer disputes invoice 44.", "status": "open" });
+            if let Some(p) = public {
+                t["is_public"] = p.into();
+            }
+            t
+        };
+        let note = serde_json::json!({ "id": 1, "author_id": 5, "body": "Internal: the customer disputes invoice 44.", "public": false });
+        let reply = serde_json::json!({ "id": 2, "author_id": 5, "body": "We are looking into your invoice.", "public": true });
+        // The opening comment is private: neither it nor the description made of it is taken.
+        let private = ticket_change(&ticket(None), &[note.clone(), reply.clone()], true).unwrap();
+        assert_eq!(facets(&private), ["status", "comment:2"]);
+        let Change::Upsert(item) = &private else { unreachable!() };
+        assert!(item.facts.iter().all(|f| !f.content.contains("disputes invoice 44")), "{item:?}");
+        // The same when only the ticket says so (no comment of it is public).
+        assert_eq!(facets(&ticket_change(&ticket(Some(false)), &[], true).unwrap()), ["status"]);
+        // A public opening comment is the description, once.
+        let mut open = note.clone();
+        open["public"] = true.into();
+        assert_eq!(facets(&ticket_change(&ticket(Some(true)), &[open, reply], true).unwrap()), ["description", "status", "comment:2"]);
+    }
+
+    #[test]
+    fn a_later_comment_that_repeats_the_opening_message_is_kept() {
+        let t = serde_json::json!({ "id": 9, "requester_id": 7001, "description": "It still does not work.", "status": "open" });
+        let c = |id: u64| serde_json::json!({ "id": id, "author_id": 7001, "body": "It still does not work.", "public": true });
+        assert_eq!(facets(&ticket_change(&t, &[c(1), c(2)], true).unwrap()), ["description", "status", "comment:2"]);
+    }
 
     #[test]
     fn end_users_are_subjects_and_inactive_ones_are_deletions() {
