@@ -296,6 +296,11 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
     let mut done = write(engine, &caller, &tenant, format, &m, &mut w, &mut pending).await;
     // What was still queued may be stored by now (a worker, or a drain that then failed).
     let recounted = recount(engine, &tenant, &mut pending, &mut w).await;
+    if recounted.is_err() {
+        // What became of them could not be read: they are reported as accepted and not known
+        // to be stored, which is what `queued` says, rather than left out.
+        w.queued = pending.len() as u64;
+    }
     if done.is_ok() {
         done = recounted;
     }

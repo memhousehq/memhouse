@@ -282,6 +282,22 @@ async fn a_write_left_queued_and_stored_by_the_next_drain_is_counted_as_stored()
 }
 
 #[tokio::test]
+async fn a_repeat_left_queued_and_stored_by_the_next_drain_is_counted_as_already_present() {
+    let embedder = Arc::new(FailsOnce { inner: HashEmbedder::new(64), marker: "rooibos", failed: Default::default() });
+    let (e, _dir) = engine_with(embedder.clone()).await;
+    // The fact is there already, in words the failing marker does not match.
+    let have = RememberRequest { subject: Some("user:vic".into()), content: "Likes Rooibos tea".into(), wait: true, ..Default::default() };
+    assert_eq!(e.remember(have).await.unwrap().status, MemoryStatus::Committed);
+    let e = e.with_inline_intake(false);
+    let export = r#"{"results":[{"id":"1","memory":"Likes rooibos tea","user_id":"vic"},{"id":"2","memory":"Works from Porto on Fridays","user_id":"vic"}]}"#;
+    let r = import::run(&e, Format::Mem0, export, &Options::default(), "import").await.unwrap();
+    assert!(embedder.failed.load(std::sync::atomic::Ordering::SeqCst), "the first write's first attempt failed, so it was left queued");
+    // Stored by the drain before the second write, as the repeat of what was there: counted
+    // as already present, as it is when the write answers at once, not as refused.
+    assert_eq!((r.written.committed, r.written.deduplicated, r.written.refused, r.written.queued), (1, 1, 0, 0), "{:?}", r.written);
+}
+
+#[tokio::test]
 async fn an_import_that_stops_says_and_audits_what_it_wrote_before() {
     let (e, _dir) = engine().await;
     let mut cfg = (*e.cfg).clone();
