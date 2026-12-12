@@ -324,8 +324,14 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
     }
 }
 
-fn count(w: &mut Written, status: MemoryStatus) {
-    match status {
+fn count(w: &mut Written, record: &Memory) {
+    // Stored as the repeat of another record (rejected, and naming it): a duplicate, as it is
+    // counted when the write answers at once, not something the gate refused.
+    if record.metadata.get("duplicate_of").is_some_and(|d| !d.is_null()) {
+        w.deduplicated += 1;
+        return;
+    }
+    match record.status {
         MemoryStatus::Committed => w.committed += 1,
         MemoryStatus::Quarantined => w.quarantined += 1,
         MemoryStatus::Rejected => w.refused += 1,
@@ -340,7 +346,7 @@ async fn recount(engine: &Engine, tenant: &str, pending: &mut Vec<Uuid>, w: &mut
     if !pending.is_empty() {
         let stored = engine.store.get_many(tenant, pending).await?;
         for record in &stored {
-            count(w, record.status);
+            count(w, record);
         }
         pending.retain(|id| !stored.iter().any(|record| record.id == *id));
     }
@@ -397,10 +403,12 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
                         MemoryStatus::Rejected => w.refused += 1,
                         // The answer of a write that outlasted the wait is `candidate` too, and
                         // the write may have been made since: what is stored now is counted.
-                        _ => match engine.store.get(tenant, r.id).await?.map(|m| m.status) {
-                            None => pending.push(r.id),
-                            Some(status) => count(w, status),
-                        },
+                        // Noted as accepted before it is looked up: should the lookup fail,
+                        // the run still knows of it when it says what it wrote.
+                        _ => {
+                            pending.push(r.id);
+                            recount(engine, tenant, pending, w).await?;
+                        }
                     },
                     Err(e) if refused(&e) => w.refused += 1,
                     Err(e) => return Err(e.context(format!("writing {} {} of the import", f.origin.kind, f.origin.index))),
@@ -435,11 +443,9 @@ async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m
                 // Counted from the records as they are stored, not from the answer's totals:
                 // there `stored` already leaves the quarantined rounds out, and while rounds
                 // are still queued it counts what was accepted, not what was committed.
-                let stored = engine.store.get_many(tenant, &r.ids).await?;
-                for record in &stored {
-                    count(w, record.status);
-                }
-                pending.extend(r.ids.iter().filter(|id| !stored.iter().any(|record| record.id == **id)));
+                // Noted as accepted before they are looked up, for the same reason as a fact.
+                pending.extend(r.ids.iter().copied());
+                recount(engine, tenant, pending, w).await?;
             }
         }
         w.queued = pending.len() as u64;
