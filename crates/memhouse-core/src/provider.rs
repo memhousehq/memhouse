@@ -607,22 +607,62 @@ impl crate::Engine {
         Ok(out)
     }
 
-    /// One page of a provider's id map, in key order.
+    /// One page of a provider's id map, in key order: the whole map, for the operator.
     pub async fn provider_ids(&self, tenant: &str, name: &str, cursor: Option<&str>, limit: usize) -> anyhow::Result<ExternalIdPage> {
+        self.provider_ids_where(tenant, name, cursor, limit, None).await
+    }
+
+    /// One page of the rows of a provider's id map that `visible` lets through (every row
+    /// without it), in key order.
+    ///
+    /// The cursor is always the key of a row that was returned, never of one that was passed
+    /// over: a cursor is the row's object, external id and facet in hex, so a cursor at a
+    /// hidden row would hand out what the filter withholds. The price is that the map is read
+    /// on, in batches, until the page is full and one more visible row is found or the map
+    /// ends; a caller who may see little of a large map pays for the rows between.
+    pub async fn provider_ids_where(
+        &self,
+        tenant: &str,
+        name: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        visible: Option<&(dyn Fn(&ExternalId) -> bool + Sync)>,
+    ) -> anyhow::Result<ExternalIdPage> {
         if self.store.provider_get(tenant, name).await?.is_none() {
             return Err(error::not_found(format!("provider {name} not found")));
         }
-        let after: Option<(String, String, String)> = match cursor {
+        let mut after: Option<(String, String, String)> = match cursor {
             None => None,
             Some(c) => Some(hex::decode(c).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| error::invalid("cursor is not one this list returned"))?),
         };
         let limit = limit.clamp(1, 500);
-        let mut items = self.store.external_ids_page(tenant, name, after.as_ref().map(|(o, e, f)| (o.as_str(), e.as_str(), f.as_str())), limit + 1).await?;
+        // Without a filter one read answers: the page and the row that says there is more.
+        let batch = if visible.is_some() { FILTERED_BATCH.max(limit + 1) } else { limit + 1 };
+        let mut items = Vec::with_capacity(limit + 1);
+        'map: loop {
+            let rows = self.store.external_ids_page(tenant, name, after.as_ref().map(|(o, e, f)| (o.as_str(), e.as_str(), f.as_str())), batch).await?;
+            let last = rows.len() < batch;
+            for e in rows {
+                after = Some((e.object.clone(), e.external_id.clone(), e.facet.clone()));
+                if visible.is_none_or(|v| v(&e)) {
+                    items.push(e);
+                    if items.len() > limit {
+                        break 'map;
+                    }
+                }
+            }
+            if last {
+                break;
+            }
+        }
         let more = items.len() > limit;
         items.truncate(limit);
         Ok(ExternalIdPage { next_cursor: items.last().filter(|_| more).map(page_cursor), items })
     }
 }
+
+/// How many rows of an id map are read at a time when only some may be shown.
+const FILTERED_BATCH: usize = 500;
 
 #[cfg(test)]
 mod tests {

@@ -173,9 +173,9 @@ in MemHouse changes. See [security/secrets.md](security/secrets.md).
 | `memhouse provider add <kind> --token-env <VAR> [--name N] [--base-url U] [--account A] [--subject-prefix P] [--object O]… [--interval 15m] [--keep-deleted] [--label L]…` | add a provider, or change the settings of one (its cursor, schedule and id map are kept, also while a sync of it is under way) |
 | `memhouse provider list [--json]` | every provider with its last sync |
 | `memhouse provider status <name> [--ids N] [--json]` | settings, cursor, last sync, totals, and N rows of the id map |
-| `memhouse provider sync <name> [--full] [--reconcile] [--allow-deletions] [--max-pages N] [--json]` | sync now, until nothing is waiting, and answer with the provider's row as it is stored afterwards. `--full` starts from the beginning again; the id map is kept, so nothing is written twice |
+| `memhouse provider sync <name> [--full] [--reconcile] [--allow-deletions] [--max-pages N] [--json]` | sync now, until nothing is waiting, and answer with the provider's row as it is stored afterwards. `--full` starts from the beginning again; the id map is kept, so nothing is written twice. `--max-pages N` stops after N pages (at least 1; 0 is refused before anything is read), and the run then ends `partial`. With `--json` standard output is one JSON document, `{"provider": …, "counts": …}`, and nothing else: whether more is waiting is `provider.state.status` (`partial`) |
 | `memhouse provider disable <name>` / `enable <name>` | turn scheduled syncs off or on (`sync` by hand still works) |
-| `memhouse provider remove <name> [--purge] [--yes]` | remove the provider and its id map and disable its principal. The memories it wrote stay unless `--purge` (a `forget` by the source label `provider:<name>`) |
+| `memhouse provider remove <name> [--purge] [--yes]` | remove the provider and its id map and disable its principal. The memories it wrote stay unless `--purge` (a `forget` by the source label `provider:<name>`). See [Removing a provider](#removing-a-provider) |
 
 Options of `add`:
 
@@ -192,6 +192,31 @@ Options of `add`:
 | `--label` | none | a [sensitivity label](governance.md#access-control) on every record it writes; repeatable |
 
 Deployment-wide settings are in [`[providers]`](configuration.md#providers).
+
+### Removing a provider
+
+`memhouse provider remove <name>` deletes the provider's row and its id map and disables its
+principal; it does not wait for a sync of the provider that is under way, and is the way to
+stop one: that sync ends before its next record. The memories stay.
+
+`memhouse provider remove <name> --purge` also deletes what the provider wrote, stored or
+still in the intake queue, by its source label (records under a legal hold stay until the
+hold is released, and the command says how many). Two things differ from the plain removal:
+
+- **It is refused while a sync of the provider is under way**, and then removes and deletes
+  nothing. It takes the provider's lease before it removes the row, as a sync does, so no
+  sync is between its check and its write at that moment, and none can start: a record a sync
+  had begun to write could otherwise be stored after the deletion and be left behind,
+  uncounted. Run it again when the sync has ended; a sync that crashed holds the lease for up
+  to five minutes. To stop a long sync first, run `remove` without `--purge`, then the same
+  command with `--purge`.
+- **It can be run again.** When the provider is already gone (an earlier run removed it and
+  the deletion then failed, or it was removed without `--purge`), `remove <name> --purge`
+  still deletes what is stored under `provider:<name>`. It answers `provider <name> not
+  found` only when nothing with that source is stored either.
+
+What stays open is in [Limits](#limits): a purge that follows a plain removal made during a
+sync does not wait for that sync's last write.
 
 ## Scheduling, rate limits and failures
 
@@ -430,6 +455,12 @@ synced on the command line.
 | `GET /v1/providers` | `ops:read` | the providers with their settings, state and id-map counts |
 | `GET /v1/providers/{name}/ids?limit=&cursor=` | `ops:read` | one page of the id map |
 
+`ops:read` does not lift a principal's subject restriction. A principal limited to some
+subjects gets only the rows of the id map whose subject it may use (a principal of
+`customer:*` gets none of a provider that writes `hubspot:*`), and of a provider whose
+subjects it may not all use it gets neither the cursor nor the text of the last error, since
+both can hold the id of an object. The counts of the map are of the whole map.
+
 Both are preview routes of API 1.14 ([api.md](api.md#context-providers)).
 
 ## Writing a provider
@@ -508,6 +539,8 @@ test talks to.
 | a refused `add`, and a change of an existing provider, leave a disabled principal disabled; a full sync keeps the stored cursor until its first page | `an_add_that_is_refused_or_changes_an_existing_provider_leaves_a_disabled_principal_disabled` (`crates/memhouse-providers/src/sync.rs`), `a_full_sync_keeps_the_stored_cursor_until_its_first_page_is_applied` |
 | an object given to another owner moves to that owner's subject; a fact forgotten here does not come back with the move; the old copy stays until the new one is committed | `a_ticket_given_to_another_contact_moves_to_that_contacts_subject`, `a_moved_ticket_does_not_bring_back_a_fact_that_was_forgotten_here`, `a_moved_fact_keeps_its_committed_copy_until_the_new_one_is_committed` |
 | a principal disabled while a record is written stops the sync before the next record; a write begins with at least half a lease | `a_principal_disabled_while_a_record_is_written_stops_the_sync_before_the_next_record`, `a_write_begins_with_at_least_half_a_lease_and_not_at_all_once_the_lease_is_lost` (`crates/memhouse-providers/src/sync.rs`) |
+| the id map, a sync's cursor and the text of its error are shown by the subjects a principal may use | `the_console_reads_providers_their_state_and_their_id_map` (`crates/memhouse-server/tests/providers.rs`) |
+| a purge is refused while a sync holds the lease, and can be run again after a removal | `a_removal_that_waits_for_syncs_is_refused_while_one_holds_the_lease` (`crates/memhouse-providers/src/sync.rs`), `a_purge_waits_for_a_sync_under_way_and_a_plain_removal_does_not`, `a_purge_whose_deletion_failed_can_be_run_again` (`crates/memhouse-cli/src/provider.rs`) |
 | held rows follow the release of a hold without the deletion being reported again | `held_rows_follow_the_release_also_when_the_deletion_is_not_reported_again` |
 | a base URL is judged as the HTTP client reads it | `a_credential_is_not_sent_over_plain_http_except_to_this_machine` (`crates/memhouse-core/src/provider.rs`) |
 | a revision whose map row was lost is not made again | `a_revision_whose_map_row_was_lost_is_not_made_again` |
@@ -551,6 +584,15 @@ The governance checks run on Postgres and on the Lite profile
   instant is still written. Likewise a lease is renewed before a write when less than half
   of it is left, so only a single write that takes longer than the lease itself can be
   overtaken by another sync.
+- **A purge and that one write.** `remove --purge` is refused while a sync holds the
+  provider's lease, so it does not meet that write. Two cases are left, because a record's
+  write does not look at the provider's lease when it is queued or stored. A `--purge` (or a
+  `memhouse forget --source provider:<name>`) run after a plain `remove` that was made while
+  a sync was under way finds no provider and no lease to wait for: the record that sync was
+  writing can be queued after the deletion and stored. And a sync that lost its lease while
+  one write of it was stalled for longer than the whole lease is not seen by the purge
+  either. In both cases the record carries the source label, and running the same
+  `remove <name> --purge` again deletes it.
 - **`held` can outlast the hold.** After a legal hold is released, the rows of an object with
   a subject of its own become `deleted` at the end of the next sync that finds nothing left
   in that subject. They stay `held` when the subject holds any record again (one written

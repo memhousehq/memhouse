@@ -84,6 +84,74 @@ async fn the_console_reads_providers_their_state_and_their_id_map() {
         let (status, body, _) = get(&router, path, &secret).await;
         assert_eq!((status, body["code"].as_str()), (403, Some("forbidden")), "{path}");
     }
+    // `ops:read` does not lift a subject restriction: an administrator of some subjects reads
+    // the rows of those subjects and no others, page by page, and no cursor names a row that
+    // was passed over (a cursor is a row's key in hex).
+    let (_, all, _) = get(&router, "/v1/providers/hubspot/ids?limit=500", BOOTSTRAP).await;
+    let all = all["items"].as_array().unwrap().clone();
+    // Not the first contact of the map and not the last: hidden rows lie before, between
+    // pages and after.
+    let mine = all[2]["subject"].as_str().unwrap().to_string();
+    let expected: Vec<&Value> = all.iter().filter(|r| r["subject"] == mine.as_str()).collect();
+    assert!(expected.len() == 2 && all.len() == 8, "{all:?}");
+    let restricted = |id: &str, subjects: Vec<String>| {
+        let mut p = Principal::new(id, &engine.cfg.memory.tenant, PrincipalKind::Admin, "test");
+        p.subjects = subjects;
+        let (key, secret) = memhouse_core::identity::new_key(id, vec![perm::OPS.into()], None, "test");
+        (p, key, secret)
+    };
+    let (p, key, some) = restricted("admin:one-contact", vec!["customer:*".into(), mine.clone()]);
+    engine.store.principal_put(&p).await.unwrap();
+    engine.store.api_key_put(&key).await.unwrap();
+    let (mut seen, mut cursor) = (vec![], None::<String>);
+    for page in 0.. {
+        assert!(page < 3, "the cursor does not move on: {seen:?}");
+        let path = format!("/v1/providers/hubspot/ids?limit=1{}", cursor.map(|c| format!("&cursor={c}")).unwrap_or_default());
+        let (status, body, text) = get(&router, &path, &some).await;
+        assert_eq!(status, 200, "{text}");
+        seen.extend(body["items"].as_array().unwrap().iter().cloned());
+        cursor = body["next_cursor"].as_str().map(str::to_string);
+        let Some(c) = &cursor else { break };
+        let (_, external_id, _): (String, String, String) = serde_json::from_slice(&hex::decode(c).unwrap()).unwrap();
+        assert_eq!(Some(external_id.as_str()), expected[0]["external_id"].as_str(), "a cursor names only a row that was shown");
+    }
+    assert_eq!(seen.iter().collect::<Vec<_>>(), expected, "the rows of the one subject, each once");
+    // In one page too, and with a prefix.
+    let (_, body, _) = get(&router, "/v1/providers/hubspot/ids", &some).await;
+    assert_eq!((body["items"].as_array().unwrap().iter().collect::<Vec<_>>(), body.get("next_cursor")), (expected.clone(), None));
+    // An administrator of other subjects only: no row, no cursor, and not a refusal (the
+    // provider itself is not hidden from `ops:read`).
+    let (p, key, none) = restricted("admin:customers", vec!["customer:*".into()]);
+    engine.store.principal_put(&p).await.unwrap();
+    engine.store.api_key_put(&key).await.unwrap();
+    let (status, body, text) = get(&router, "/v1/providers/hubspot/ids?limit=2", &none).await;
+    assert_eq!((status, &body), (200, &json!({ "items": [] })), "{text}");
+    // The list still shows the provider and the sizes of its map, but neither the cursor nor
+    // the text of an error: both can hold an id of an object this principal may not see.
+    let mut failed = engine.store.provider_get(&engine.cfg.memory.tenant, "hubspot").await.unwrap().unwrap();
+    let lease = engine.store.provider_lease(&failed.tenant, "hubspot", chrono::Utc::now(), 60).await.unwrap().unwrap();
+    failed.state.status = "error".into();
+    failed.state.error = Some("writing contact 1001 (lifecyclestage) in its new subject: the store did not answer".into());
+    engine.store.provider_progress(&failed.tenant, "hubspot", &failed.state, failed.next_due_at, lease, true, 60).await.unwrap();
+    for (key, whole) in [(none.as_str(), false), (some.as_str(), false), (BOOTSTRAP, true)] {
+        let (status, list, text) = get(&router, "/v1/providers", key).await;
+        let state = &list[0]["state"];
+        assert_eq!((status, state["status"].as_str(), list[0]["ids"]["active"].as_u64()), (200, Some("error"), Some(8)), "{text}");
+        assert_eq!((state["cursor"].is_string(), text.contains("contact 1001")), (whole, whole), "{text}");
+        assert!(state["error"].is_string(), "that there is an error is said either way: {text}");
+    }
+
+    // The provider's own prefix shows every row, as `*` does.
+    let (p, key, prefix) = restricted("admin:crm", vec!["hubspot:*".into()]);
+    engine.store.principal_put(&p).await.unwrap();
+    engine.store.api_key_put(&key).await.unwrap();
+    let (_, list, text) = get(&router, "/v1/providers", &prefix).await;
+    assert!(list[0]["state"]["cursor"].is_string() && text.contains("contact 1001"), "{text}");
+    let (_, first, _) = get(&router, "/v1/providers/hubspot/ids?limit=5", &prefix).await;
+    let cursor = first["next_cursor"].as_str().expect("a second page");
+    let (_, second, _) = get(&router, &format!("/v1/providers/hubspot/ids?limit=5&cursor={cursor}"), &prefix).await;
+    assert_eq!((first["items"].as_array().map(Vec::len), second["items"].as_array().map(Vec::len), second.get("next_cursor")), (Some(5), Some(3), None));
+
     // No credential at all.
     let anonymous = router.clone().oneshot(Request::builder().uri("/v1/providers").body(Body::empty()).unwrap()).await.unwrap();
     assert_eq!(anonymous.status().as_u16(), 401);

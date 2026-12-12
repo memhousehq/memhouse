@@ -30,3 +30,11 @@ fn the_credential_is_asked_for_by_the_name_of_its_variable() {
     let (ok, stdout, _) = memhouse(&["import", "--help"]);
     assert!(ok && stdout.contains("--format") && stdout.contains("chatlog") && stdout.contains("--report"), "{stdout}");
 }
+
+#[test]
+fn a_page_budget_of_zero_is_refused_before_anything_is_opened() {
+    // No database is configured here: the refusal comes from reading the arguments, so no
+    // page was pulled and nothing written or deleted.
+    let (ok, stdout, stderr) = memhouse(&["provider", "sync", "hubspot", "--max-pages", "0"]);
+    assert!(!ok && stdout.is_empty() && stderr.contains("--max-pages") && stderr.contains("at least 1 page"), "{stdout}\n{stderr}");
+}

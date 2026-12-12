@@ -1227,6 +1227,17 @@ external-id map by status.
 `GET /v1/providers/{name}/ids?limit=100&cursor=…` is one page of that map, in key order
 (`limit` 1 to 500; `next_cursor` is absent on the last page). Needs `ops:read`.
 
+Only the rows of subjects the caller's principal may use are returned, as on every route
+that names subjects: a principal limited to `customer:*` gets no row of
+`hubspot:contact:501` (an empty `items` when the provider writes none of its subjects), and
+no `next_cursor` is the key of a row it was not shown. For such a caller a page can take
+longer: the rows between are read and passed over. The counts in `ids` of `GET /v1/providers`
+are of the whole map; like the counts of `GET /v1/stats` they are not narrowed to the
+caller's subjects, and they name none. `state.cursor` and the text of `state.error` can hold
+the id of an object, so a caller whose principal may not use every subject the provider
+writes (its `subject_prefix`) gets no `cursor`, and an `error` that says only that there is
+one.
+
 ```json
 {"items":[{"tenant":"default","provider":"hubspot","object":"contact","external_id":"501","facet":"lifecyclestage",
    "subject":"hubspot:contact:501","record_id":"01a2…","content_hash":"9f3c…","status":"active",

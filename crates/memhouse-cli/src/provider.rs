@@ -5,7 +5,7 @@
 //! as the provider's own principal, and every change here is audited.
 
 use clap::Subcommand;
-use memhouse_core::provider::{ProviderConfig, ProviderInfo, SyncCounts};
+use memhouse_core::provider::{ProviderConfig, ProviderInfo, ProviderRecord, SyncCounts};
 use memhouse_core::types::ForgetRequest;
 use memhouse_core::{Config, Engine};
 use memhouse_providers::import::{self, Format};
@@ -73,8 +73,8 @@ pub enum ProviderCmd {
         /// Compare ids now for providers that learn of deletions that way (shopify)
         #[arg(long)]
         reconcile: bool,
-        /// Stop after this many pages (default: until nothing is waiting)
-        #[arg(long)]
+        /// Stop after this many pages, at least 1 (default: until nothing is waiting)
+        #[arg(long, value_parser = page_budget)]
         max_pages: Option<usize>,
         #[arg(long)]
         json: bool,
@@ -95,6 +95,81 @@ pub enum ProviderCmd {
     },
     /// The kinds of provider this build knows, with their object types
     Kinds,
+}
+
+/// `--max-pages`: a number of pages from 1. Refused when the arguments are read, before a
+/// database is opened: a sync has no way to run for no pages, and a budget of 0 that ran one
+/// page would write and delete what the operator asked it not to.
+fn page_budget(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(0) => Err("expected at least 1 page: a sync of 0 pages does nothing (leave --max-pages out to sync until nothing is waiting)".into()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// What `provider sync` prints on standard output.
+/// With `--json` that is the JSON document and nothing after it (its `provider.state.status`
+/// says `partial`): a line of text behind it would make the output unreadable for a parser.
+fn sync_output(rec: &ProviderRecord, total: &SyncCounts, json: bool) -> anyhow::Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(&serde_json::json!({ "provider": rec, "counts": total }))?);
+    }
+    let mut out = format!("{}: {}", rec.name, counts_line(total));
+    if rec.state.status == "partial" {
+        out.push_str("\n  more is waiting: run the command again, or let `memhouse serve` continue");
+    }
+    Ok(out)
+}
+
+/// `provider remove`: the lines to print. With `purge`, also delete what the provider wrote.
+///
+/// A purge removes the provider only while no sync of it runs ([`Syncer::remove_idle`]): a
+/// write a sync had begun could otherwise be stored after the deletion and be left behind,
+/// uncounted. And a purge can be run again: when the provider is already gone (an earlier
+/// run removed it and its deletion then failed), what is stored or queued under its source
+/// label is still deleted.
+async fn remove(eng: &Engine, syncer: &Syncer, name: &str, purge: bool) -> anyhow::Result<Vec<String>> {
+    let source = source_label(name);
+    let removed = if purge {
+        syncer.remove_idle(None, name, "cli").await.map_err(|e| match memhouse_core::error::coded(&e) {
+            Some(memhouse_core::error::ErrorCode::Conflict) => e.context(format!(
+                "nothing was removed or deleted: a write the sync has begun could be stored after the purge. Run this again when the sync has ended (a sync that crashed holds the provider for up to {} minutes); `memhouse provider remove {name}` without --purge stops a sync at its next write",
+                memhouse_providers::sync::LEASE_SECS / 60
+            )),
+            _ => e,
+        })?
+    } else {
+        syncer.remove(None, name, "cli").await?
+    };
+    if !removed && !purge {
+        anyhow::bail!("provider {name} not found");
+    }
+    let mut lines = vec![];
+    if removed {
+        lines.push(format!("✓ provider {name} and its id map are removed; its principal is disabled"));
+    }
+    if !purge {
+        lines.push(format!("  The memories it wrote stay. `memhouse forget --source {source}` deletes them."));
+        return Ok(lines);
+    }
+    let r = eng.forget_by(ForgetRequest { source: Some(source.clone()), actor: Some("cli".into()), ..Default::default() }).await.map_err(|e| {
+        e.context(format!("provider {name} is removed, but the memories it wrote were not deleted: run the same command again, or `memhouse forget --source {source}`"))
+    })?;
+    if !removed {
+        // Not a provider that was removed before, as far as anything stored says: the name
+        // is refused as it was before a purge could be run again.
+        if r.deleted == 0 && r.held == 0 {
+            anyhow::bail!("provider {name} not found, and nothing with the source {source} is stored");
+        }
+        lines.push(format!("provider {name} is not there (it was removed before); what it wrote was still stored"));
+    }
+    lines.push(format!(
+        "  deleted {} memories it wrote{}",
+        r.deleted,
+        if r.held > 0 { format!("; {} are under a legal hold and stay until it is released", r.held) } else { String::new() }
+    ));
+    Ok(lines)
 }
 
 fn counts_line(c: &SyncCounts) -> String {
@@ -207,7 +282,7 @@ pub async fn run(eng: &Engine, cmd: ProviderCmd) -> anyhow::Result<()> {
             // Run after run until nothing is waiting (each run is bounded by [providers] max_pages_per_run).
             let rec = loop {
                 if let Some(left) = pages_left {
-                    opts.max_pages = opts.max_pages.min(left.max(1));
+                    opts.max_pages = opts.max_pages.min(left);
                 }
                 let rec = syncer.sync(None, &name, opts).await?;
                 total.add(&rec.state.last);
@@ -219,15 +294,9 @@ pub async fn run(eng: &Engine, cmd: ProviderCmd) -> anyhow::Result<()> {
                     break rec;
                 }
             };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "provider": rec, "counts": total }))?);
-            } else {
-                println!("{}: {}", rec.name, counts_line(&total));
-            }
-            match rec.state.status.as_str() {
-                "ok" => {}
-                "partial" => println!("  more is waiting: run the command again, or let `memhouse serve` continue"),
-                status => anyhow::bail!("the sync of {} ended {status}: {}", rec.name, rec.state.error.unwrap_or_default()),
+            println!("{}", sync_output(&rec, &total, json)?);
+            if !matches!(rec.state.status.as_str(), "ok" | "partial") {
+                anyhow::bail!("the sync of {} ended {}: {}", rec.name, rec.state.status, rec.state.error.unwrap_or_default());
             }
         }
         ProviderCmd::Enable { name } => {
@@ -239,9 +308,8 @@ pub async fn run(eng: &Engine, cmd: ProviderCmd) -> anyhow::Result<()> {
             println!("✓ scheduled syncs of {name} are off (`memhouse provider sync {name}` still works)");
         }
         ProviderCmd::Remove { name, purge, yes } => {
-            let source = source_label(&name);
             if purge && !yes {
-                let preview = eng.forget_by(ForgetRequest { source: Some(source.clone()), dry_run: true, actor: Some("cli".into()), ..Default::default() }).await?;
+                let preview = eng.forget_by(ForgetRequest { source: Some(source_label(&name)), dry_run: true, actor: Some("cli".into()), ..Default::default() }).await?;
                 eprint!("Remove provider {name} and permanently delete the {} memories it wrote? [y/N] ", preview.deleted);
                 std::io::stderr().flush()?;
                 let mut a = String::new();
@@ -250,19 +318,8 @@ pub async fn run(eng: &Engine, cmd: ProviderCmd) -> anyhow::Result<()> {
                     return Ok(());
                 }
             }
-            if !syncer.remove(None, &name, "cli").await? {
-                anyhow::bail!("provider {name} not found");
-            }
-            println!("✓ provider {name} and its id map are removed; its principal is disabled");
-            if purge {
-                let r = eng.forget_by(ForgetRequest { source: Some(source), actor: Some("cli".into()), ..Default::default() }).await?;
-                println!(
-                    "  deleted {} memories it wrote{}",
-                    r.deleted,
-                    if r.held > 0 { format!("; {} are under a legal hold and stay until it is released", r.held) } else { String::new() }
-                );
-            } else {
-                println!("  The memories it wrote stay. `memhouse forget --source {source}` deletes them.");
+            for line in remove(eng, &syncer, &name, purge).await? {
+                println!("{line}");
             }
         }
     }
@@ -374,6 +431,121 @@ pub async fn import_foreign(cfg: Config, format: &str, file: &Path, subject: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use memhouse_conformance::fakes::HashEmbedder;
+    use memhouse_core::Store;
+    use memhouse_providers::testing::MockAccount;
+    use memhouse_store_sqlite::SqliteStore;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_page_budget_is_at_least_one_page() {
+        assert_eq!((page_budget("1"), page_budget("40")), (Ok(1), Ok(40)));
+        assert!(page_budget("0").unwrap_err().contains("at least 1 page"));
+        assert!(page_budget("-1").is_err() && page_budget("two").is_err());
+    }
+
+    #[test]
+    fn a_partial_sync_prints_json_alone_with_json() {
+        let now = chrono::Utc::now();
+        let mut rec = ProviderRecord {
+            tenant: "default".into(),
+            name: "hubspot".into(),
+            kind: "hubspot".into(),
+            principal_id: "agent:provider-hubspot".into(),
+            config: ProviderConfig { secret_env: "HUBSPOT_TOKEN".into(), subject_prefix: "hubspot:".into(), ..Default::default() },
+            enabled: true,
+            state: Default::default(),
+            next_due_at: None,
+            lease_until: None,
+            created_at: now,
+            created_by: "cli".into(),
+            updated_at: now,
+        };
+        rec.state.status = "partial".into();
+        let total = SyncCounts { pulled: 3, pages: 1, created: 3, ..Default::default() };
+        // The whole of standard output is one JSON document, and it says the run was partial.
+        let v: serde_json::Value = serde_json::from_str(&sync_output(&rec, &total, true).unwrap()).expect("JSON and nothing else");
+        assert_eq!((v["provider"]["state"]["status"].as_str(), v["counts"]["created"].as_u64()), (Some("partial"), Some(3)));
+        // Without --json the operator is told to go on.
+        let text = sync_output(&rec, &total, false).unwrap();
+        assert!(text.starts_with("hubspot: 3 changes in 1 pages") && text.ends_with("let `memhouse serve` continue"), "{text}");
+        rec.state.status = "ok".into();
+        assert!(!sync_output(&rec, &total, false).unwrap().contains("more is waiting"));
+    }
+
+    /// An engine on a throwaway Lite file with a provider that has synced two contacts of a
+    /// mock account.
+    async fn synced() -> (Engine, Syncer, MockAccount, tempfile::TempDir) {
+        const TOKEN: &str = "cli-test-credential-93ab"; // secret-scan: allow (fake fixture)
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        memhouse_server::lite_defaults(&mut cfg, &dir.path().join("memhouse.db"));
+        cfg.embedding.dim = 64;
+        let embedder = Arc::new(HashEmbedder::new(64));
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap());
+        store.migrate(64, &embedder.id).await.unwrap();
+        let eng = Engine::new(store, embedder, None, cfg);
+        let account = MockAccount::start(TOKEN).await;
+        for name in ["Ada", "Grace"] {
+            account.create("contact", serde_json::json!({ "firstname": name, "lastname": "Quill", "lifecyclestage": "lead" }));
+        }
+        let syncer = Syncer::new(eng.clone()).unwrap().with_env(HashMap::from([("HUBSPOT_TOKEN".to_string(), TOKEN.to_string())]));
+        let config = ProviderConfig { base_url: Some(account.url.clone()), secret_env: "HUBSPOT_TOKEN".into(), subject_prefix: "hubspot:".into(), ..Default::default() };
+        syncer.add(AddProvider { tenant: None, name: "hubspot".into(), kind: "hubspot".into(), config }, "cli").await.unwrap();
+        let rec = syncer.sync(None, "hubspot", RunOptions::of(&eng.cfg.providers)).await.unwrap();
+        assert_eq!(rec.state.status, "ok");
+        (eng, syncer, account, dir)
+    }
+
+    /// How many memories with the provider's source label a forget would delete.
+    async fn stored(eng: &Engine) -> u64 {
+        eng.forget_by(ForgetRequest { source: Some(source_label("hubspot")), dry_run: true, actor: Some("test".into()), ..Default::default() }).await.unwrap().deleted
+    }
+
+    #[tokio::test]
+    async fn a_purge_whose_deletion_failed_can_be_run_again() {
+        let (eng, syncer, _account, _dir) = synced().await;
+        let written = stored(&eng).await;
+        assert!(written > 0);
+        // As an earlier `provider remove --purge` left it when its deletion failed: the
+        // provider is gone, what it wrote is still stored.
+        assert!(syncer.remove(None, "hubspot", "cli").await.unwrap());
+        assert_eq!(stored(&eng).await, written);
+        let lines = remove(&eng, &syncer, "hubspot", true).await.expect("the same command again deletes by the source").join("\n");
+        assert!(lines.contains("it was removed before") && lines.contains(&format!("deleted {written} memories")), "{lines}");
+        assert_eq!(stored(&eng).await, 0);
+        // A name that is no provider and has written nothing is still refused, with or
+        // without --purge (a third run of the purge is that too).
+        for (name, purge) in [("hubspot", true), ("hubspot", false), ("hubsopt", true)] {
+            let e = remove(&eng, &syncer, name, purge).await.unwrap_err().to_string();
+            assert!(e.contains(&format!("provider {name} not found")), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_purge_waits_for_a_sync_under_way_and_a_plain_removal_does_not() {
+        let (eng, syncer, _account, _dir) = synced().await;
+        let written = stored(&eng).await;
+        // A sync is under way: it holds the provider's lease.
+        let lease = eng.store.provider_lease(&eng.cfg.memory.tenant, "hubspot", chrono::Utc::now(), memhouse_providers::sync::LEASE_SECS).await.unwrap().unwrap();
+        let e = format!("{:#}", remove(&eng, &syncer, "hubspot", true).await.unwrap_err());
+        assert!(e.contains("nothing was removed or deleted") && e.contains("a sync of provider hubspot is under way"), "{e}");
+        let rec = eng.store.provider_get(&eng.cfg.memory.tenant, "hubspot").await.unwrap().expect("the provider is still there");
+        assert_eq!((rec.lease_until, stored(&eng).await), (Some(lease), written), "and so are its lease and what it wrote");
+        // The sync has ended: the purge removes the provider and deletes what it wrote.
+        eng.store.provider_progress(&rec.tenant, "hubspot", &rec.state, rec.next_due_at, lease, true, memhouse_providers::sync::LEASE_SECS).await.unwrap();
+        let lines = remove(&eng, &syncer, "hubspot", true).await.unwrap().join("\n");
+        assert!(lines.contains("✓ provider hubspot and its id map are removed") && lines.contains(&format!("deleted {written} memories")), "{lines}");
+        assert_eq!(stored(&eng).await, 0);
+
+        // Without --purge a removal is how a sync under way is stopped: it is not refused.
+        let (eng, syncer, _account, _dir) = synced().await;
+        eng.store.provider_lease(&eng.cfg.memory.tenant, "hubspot", chrono::Utc::now(), memhouse_providers::sync::LEASE_SECS).await.unwrap().unwrap();
+        let lines = remove(&eng, &syncer, "hubspot", false).await.unwrap().join("\n");
+        assert!(lines.contains("removed") && lines.contains("memhouse forget --source provider:hubspot"), "{lines}");
+        assert!(stored(&eng).await > 0);
+    }
 
     #[test]
     fn a_file_under_the_reports_temporary_name_is_left_alone() {
