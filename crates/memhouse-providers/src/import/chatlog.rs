@@ -3,10 +3,11 @@
 //!
 //! 1. **JSON Lines**, one message per line: `{"session_id", "role", "content", "timestamp"}`
 //!    (also read: `conversation_id` or `thread_id`; `speaker` or `author`; `text` or
-//!    `message`; `created_at` or `time`; and `user_id` for the subject);
+//!    `message`; `created_at` or `time`; and `user_id` for the subject). Messages of one
+//!    session id with different `user_id`s are one conversation for each user;
 //! 2. **a JSON list of conversations**: `[{"id", "user_id", "messages": [{"role", "content",
 //!    "timestamp"}]}]`, or `{"conversations": [...]}`, or a bare list of messages (one
-//!    conversation);
+//!    conversation, or one for each `user_id` the messages name);
 //! 3. **a ChatGPT data export** (`conversations.json`): a list of conversations each with a
 //!    `mapping` of message nodes. The branch that ends in `current_node` is read; text parts
 //!    are joined;
@@ -49,6 +50,15 @@ struct Draft {
     subject: Option<String>,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     messages: Vec<Message>,
+    /// The position in the source of each message kept, so that one reported later (a
+    /// conversation left without a subject) is reported where the reader will find it.
+    indexes: Vec<usize>,
+}
+
+impl Draft {
+    fn new(id: String, subject: Option<String>, started_at: Option<chrono::DateTime<chrono::Utc>>) -> Draft {
+        Draft { id, subject, started_at, messages: vec![], indexes: vec![] }
+    }
 }
 
 struct Mapper<'a> {
@@ -69,19 +79,22 @@ impl Mapper<'_> {
             Role::NotSpoken(r) => return self.m.skip("message", index, id, format!("a {r} message is not something a person or the assistant said")),
         };
         match content {
-            Some(content) => draft.messages.push(Message { role, content, timestamp: at, id }),
+            Some(content) => {
+                draft.messages.push(Message { role, content, timestamp: at, id });
+                draft.indexes.push(index);
+            }
             None => self.m.skip("message", index, id, "the message has no text"),
         }
     }
 
     /// Close a conversation: a session, or its messages reported when it has no subject.
-    fn close(&mut self, draft: Draft, first_index: usize) {
+    fn close(&mut self, draft: Draft) {
         if draft.messages.is_empty() {
             return;
         }
         let Some(subject) = draft.subject.or_else(|| self.default_subject.map(String::from)) else {
-            for (i, msg) in draft.messages.iter().enumerate() {
-                self.m.skip("message", first_index + i, msg.id.clone(), "the conversation names no user_id, and no --subject was given");
+            for (msg, index) in draft.messages.iter().zip(draft.indexes) {
+                self.m.skip("message", index, msg.id.clone(), "the conversation names no user_id, and no --subject was given");
             }
             return;
         };
@@ -122,8 +135,7 @@ fn chatgpt(mapper: &mut Mapper<'_>, conversations: &[Value]) {
             at = node["parent"].as_str().map(String::from);
         }
         branch.reverse();
-        let first = mapper.index;
-        let mut draft = Draft { id: conversation_id(c, n), subject: None, started_at: time_of(c, &["create_time"]), messages: vec![] };
+        let mut draft = Draft::new(conversation_id(c, n), None, time_of(c, &["create_time"]));
         for node in &branch {
             let msg = &node["message"];
             if msg.is_null() {
@@ -133,9 +145,10 @@ fn chatgpt(mapper: &mut Mapper<'_>, conversations: &[Value]) {
             let id = text_of(msg, &["id"]);
             match chatgpt_text(&msg["content"]) {
                 // The export's own scaffolding (an empty system message opens every
-                // conversation): not a record.
-                Ok(None) => {}
-                Ok(Some(text)) => mapper.message(&mut draft, role, Some(text), time_of(msg, &["create_time"]), id),
+                // conversation): not a record. An empty message of any other author is one,
+                // and is reported as a message without text.
+                Ok(None) if role.trim().eq_ignore_ascii_case("system") => {}
+                Ok(text) => mapper.message(&mut draft, role, text, time_of(msg, &["create_time"]), id),
                 Err(why) => {
                     mapper.m.total += 1;
                     mapper.m.skip("message", mapper.index, id, why);
@@ -143,62 +156,69 @@ fn chatgpt(mapper: &mut Mapper<'_>, conversations: &[Value]) {
                 }
             }
         }
-        mapper.close(draft, first);
+        mapper.close(draft);
     }
 }
 
 fn conversations(mapper: &mut Mapper<'_>, list: &[Value]) {
     for (n, c) in list.iter().enumerate() {
-        let first = mapper.index;
-        let mut draft = Draft {
-            id: conversation_id(c, n),
-            subject: text_of(c, &["user_id"]).and_then(|u| subject_of("user", &u)),
-            started_at: time_of(c, &["created_at", "timestamp", "create_time"]),
-            messages: vec![],
-        };
+        let mut draft = Draft::new(conversation_id(c, n), text_of(c, &["user_id"]).and_then(|u| subject_of("user", &u)), time_of(c, &["created_at", "timestamp", "create_time"]));
         for msg in c["messages"].as_array().into_iter().flatten() {
             let role = text_of(msg, &["role", "speaker", "author"]).unwrap_or_default();
             mapper.message(&mut draft, &role, text_of(msg, &["content", "text", "message"]), time_of(msg, &["timestamp", "created_at", "time"]), text_of(msg, &["id", "uuid"]));
         }
-        mapper.close(draft, first);
+        mapper.close(draft);
     }
 }
 
-/// JSON Lines: messages grouped by their session id, in the order sessions first appear.
+/// JSON Lines: one message per line.
 fn lines(mapper: &mut Mapper<'_>, text: &str) -> anyhow::Result<()> {
-    let mut drafts: Vec<(Draft, Vec<usize>)> = vec![];
+    let mut messages = vec![];
     for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-        let msg: Value = serde_json::from_str(line).map_err(|e| error::invalid(format!("line {} is not a JSON object ({e})", n + 1)))?;
-        let sid = text_of(&msg, &["session_id", "conversation_id", "thread_id"]).unwrap_or_else(|| "session-1".into());
-        let at = match drafts.iter().position(|(d, _)| d.id == sid) {
-            Some(i) => i,
-            None => {
-                drafts.push((Draft { id: sid, subject: None, started_at: time_of(&msg, &["timestamp", "created_at", "time"]), messages: vec![] }, vec![]));
-                drafts.len() - 1
-            }
-        };
-        let (draft, indexes) = &mut drafts[at];
-        if draft.subject.is_none() {
-            draft.subject = text_of(&msg, &["user_id"]).and_then(|u| subject_of("user", &u));
-        }
-        let (before, index) = (draft.messages.len(), mapper.index);
-        let role = text_of(&msg, &["role", "speaker", "author"]).unwrap_or_default();
-        mapper.message(draft, &role, text_of(&msg, &["content", "text", "message"]), time_of(&msg, &["timestamp", "created_at", "time"]), text_of(&msg, &["id", "uuid"]));
-        if draft.messages.len() > before {
-            indexes.push(index);
-        }
+        messages.push(serde_json::from_str::<Value>(line).map_err(|e| error::invalid(format!("line {} is not a JSON object ({e})", n + 1)))?);
     }
-    for (draft, indexes) in drafts {
-        // A conversation without a subject reports each of its messages at its own position.
-        if draft.subject.is_none() && mapper.default_subject.is_none() {
-            for (msg, index) in draft.messages.iter().zip(indexes) {
-                mapper.m.skip("message", index, msg.id.clone(), "the conversation names no user_id, and no --subject was given");
-            }
-            continue;
-        }
-        mapper.close(draft, 0);
-    }
+    grouped(mapper, &messages, None);
     Ok(())
+}
+
+/// Messages that each say where they belong, grouped into conversations by their session id
+/// and their `user_id`, in the order the conversations first appear. With `one` every message
+/// is of that one session (a bare list of messages), and only the `user_id` divides them.
+///
+/// A session id alone does not make a conversation: two users' messages under one session id
+/// are two conversations, each in its own user's subject, so that nobody's words are stored as
+/// somebody else's memory. A message without a `user_id` (the assistant's lines usually have
+/// none) belongs to the conversation of the message before it in its session.
+fn grouped(mapper: &mut Mapper<'_>, messages: &[Value], one: Option<&str>) {
+    // Each conversation with the `user_id` it was opened for or took later, as written.
+    let mut drafts: Vec<(Draft, Option<String>)> = vec![];
+    // The conversation each session's latest message went to.
+    let mut latest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for msg in messages {
+        let sid = one.map(String::from).or_else(|| text_of(msg, &["session_id", "conversation_id", "thread_id"])).unwrap_or_else(|| "session-1".into());
+        let user = text_of(msg, &["user_id"]);
+        let found = match &user {
+            // The user's own conversation of this session, or one that no user has claimed yet
+            // (it began with lines that name none).
+            Some(_) => drafts.iter().position(|(d, owner)| d.id == sid && (owner.is_none() || *owner == user)),
+            None => latest.get(&sid).copied(),
+        };
+        let at = found.unwrap_or_else(|| {
+            drafts.push((Draft::new(sid.clone(), None, time_of(msg, &["timestamp", "created_at", "time"])), None));
+            drafts.len() - 1
+        });
+        latest.insert(sid, at);
+        let (draft, owner) = &mut drafts[at];
+        if owner.is_none() && user.is_some() {
+            draft.subject = user.as_deref().and_then(|u| subject_of("user", u));
+            *owner = user;
+        }
+        let role = text_of(msg, &["role", "speaker", "author"]).unwrap_or_default();
+        mapper.message(draft, &role, text_of(msg, &["content", "text", "message"]), time_of(msg, &["timestamp", "created_at", "time"]), text_of(msg, &["id", "uuid"]));
+    }
+    for (draft, _) in drafts {
+        mapper.close(draft);
+    }
 }
 
 /// Plain text: `<speaker>: text`, continued by the lines below it.
@@ -225,12 +245,11 @@ fn plain(mapper: &mut Mapper<'_>, text: &str) {
         mapper.m.skip("line", mapper.index, None, "a line before the first `<speaker>:` belongs to no message");
         mapper.index += 1;
     }
-    let first = mapper.index;
-    let mut draft = Draft { id: "transcript".into(), subject: None, started_at: None, messages: vec![] };
+    let mut draft = Draft::new("transcript".into(), None, None);
     for (speaker, body) in turns {
         mapper.message(&mut draft, &speaker, Some(body.trim().to_string()).filter(|b| !b.is_empty()), None, None);
     }
-    mapper.close(draft, first);
+    mapper.close(draft);
 }
 
 pub(super) fn map(text: &str, default_subject: Option<&str>) -> anyhow::Result<Mapped> {
@@ -242,8 +261,8 @@ pub(super) fn map(text: &str, default_subject: Option<&str>) -> anyhow::Result<M
             chatgpt(&mut mapper, &list)
         }
         Ok(Value::Array(list)) if list.iter().any(|c| c.get("messages").is_some()) => conversations(&mut mapper, &list),
-        // A bare list of messages is one conversation.
-        Ok(Value::Array(list)) => conversations(&mut mapper, &[serde_json::json!({ "messages": list })]),
+        // A bare list of messages is one conversation, or one for each `user_id` its messages name.
+        Ok(Value::Array(list)) => grouped(&mut mapper, &list, Some("conversation-1")),
         Ok(Value::Object(o)) if o.get("conversations").is_some_and(Value::is_array) => {
             conversations(&mut mapper, o["conversations"].as_array().map(Vec::as_slice).unwrap_or_default())
         }
@@ -321,5 +340,70 @@ mod tests {
         assert_eq!(s[0].messages[0].content, "My router keeps dropping.\nIt happens every evening.");
         assert_eq!((s[0].messages[1].role.as_str(), s[0].messages[2].role.as_str(), s[0].per_message), ("assistant", "Dana (tier 2)", true));
         assert!(map("", None).is_err() && map("42", None).is_err());
+    }
+
+    #[test]
+    fn a_message_left_without_a_subject_is_reported_at_its_own_position() {
+        // The tool message is reported first and not kept, so the user message is the first one
+        // kept: its position in the source is still 1.
+        let file = json!([{ "id": "c", "messages": [{ "role": "tool", "content": "{}" }, { "role": "user", "content": "Hello" }] }]);
+        let m = map(&file.to_string(), None).unwrap();
+        assert_eq!((m.total, m.items.len()), (2, 0));
+        assert_eq!(m.unmapped.iter().map(|u| u.origin.index).collect::<Vec<_>>(), [0, 1]);
+        assert!(m.unmapped[1].reason.contains("no --subject"));
+    }
+
+    #[test]
+    fn an_empty_message_of_a_chatgpt_export_is_reported_unless_it_is_the_system_scaffolding() {
+        let export = json!([{ "conversation_id": "c1", "current_node": "n3", "mapping": {
+            "n1": { "message": { "id": "n1", "author": { "role": "system" }, "content": { "content_type": "text", "parts": [""] } }, "parent": null },
+            "n2": { "message": { "id": "n2", "author": { "role": "user" }, "content": { "content_type": "text", "parts": [""] } }, "parent": "n1" },
+            "n3": { "message": { "id": "n3", "author": { "role": "assistant" }, "content": { "content_type": "text", "parts": ["A reply to nothing."] } }, "parent": "n2" }
+        } }]);
+        let m = map(&export.to_string(), Some("user:me")).unwrap();
+        assert_eq!((m.total, m.unmapped.len()), (2, 1));
+        assert_eq!((m.unmapped[0].origin.index, m.unmapped[0].origin.id.as_deref(), m.unmapped[0].reason.as_str()), (0, Some("n2"), "the message has no text"));
+        assert_eq!(sessions(&m)[0].messages.len(), 1);
+    }
+
+    #[test]
+    fn json_lines_of_one_session_and_two_users_are_two_conversations() {
+        let text = [
+            json!({ "session_id": "s", "user_id": "alice", "role": "user", "content": "Alice asks." }),
+            json!({ "session_id": "s", "role": "assistant", "content": "A reply to Alice." }),
+            json!({ "session_id": "s", "user_id": "bob", "role": "user", "content": "Bob asks." }),
+            json!({ "session_id": "s", "role": "assistant", "content": "A reply to Bob." }),
+            json!({ "session_id": "s", "user_id": "alice", "role": "user", "content": "Alice again." }),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        // A default subject does not change whose the messages are.
+        for default in [None, Some("user:fallback")] {
+            let m = map(&text, default).unwrap();
+            assert_eq!((m.total, m.unmapped.len()), (5, 0));
+            let s = sessions(&m);
+            let said = |i: usize| s[i].messages.iter().map(|x| x.content.as_str()).collect::<Vec<_>>();
+            assert_eq!(s.iter().map(|x| (x.subject.as_str(), x.session_id.as_str())).collect::<Vec<_>>(), [("user:alice", "chatlog:s"), ("user:bob", "chatlog:s")]);
+            // A line without a user_id (the assistant's) belongs with the message before it.
+            assert_eq!(said(0), ["Alice asks.", "A reply to Alice.", "Alice again."]);
+            assert_eq!(said(1), ["Bob asks.", "A reply to Bob."]);
+        }
+    }
+
+    #[test]
+    fn a_bare_list_of_messages_keeps_the_messages_own_user() {
+        let one = json!([{ "user_id": "kim", "role": "user", "content": "hello" }, { "role": "assistant", "content": "Hello, Kim." }]);
+        let m = map(&one.to_string(), None).unwrap();
+        assert_eq!((m.total, m.unmapped.len()), (2, 0));
+        let s = sessions(&m);
+        assert_eq!((s.len(), s[0].subject.as_str(), s[0].session_id.as_str(), s[0].messages.len()), (1, "user:kim", "chatlog:conversation-1", 2));
+        // Two users in the list: each keeps their own messages.
+        let two = json!([{ "user_id": "kim", "role": "user", "content": "hello" }, { "user_id": "lee", "role": "user", "content": "hi" }]);
+        let m = map(&two.to_string(), Some("user:fallback")).unwrap();
+        assert_eq!(sessions(&m).iter().map(|x| (x.subject.as_str(), x.messages[0].content.as_str())).collect::<Vec<_>>(), [("user:kim", "hello"), ("user:lee", "hi")]);
+        // Without any user_id it is one conversation of the subject given, as before.
+        let none = json!([{ "role": "user", "content": "hello" }, { "role": "assistant", "content": "Hello." }]);
+        assert_eq!(map(&none.to_string(), None).unwrap().unmapped.iter().map(|u| u.origin.index).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(sessions(&map(&none.to_string(), Some("user:me")).unwrap())[0].subject, "user:me");
     }
 }
