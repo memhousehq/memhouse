@@ -438,8 +438,13 @@ async fn zendesk_tickets_become_episodic_memory_of_their_requester() {
     // The ticket is deleted: its records go, the person's own stay.
     w.account.delete("ticket", &ticket);
     let deleted = w.sync("zendesk").await;
-    assert_eq!((deleted.state.last.deleted, deleted.state.last.erased), (4, 0), "{:?}", deleted.state.last);
+    // Four facts, and the earlier version of the one that changed (the status when it was open).
+    assert_eq!((deleted.state.last.deleted, deleted.state.last.erased), (5, 0), "{:?}", deleted.state.last);
     assert_eq!(w.committed(&subject).await, vec![format!("Zendesk user {user} is Jo Marsh.")]);
+    // Every version of its facts, the superseded one too: an earlier wording is not left
+    // behind for a recall of the past to return.
+    let left: Vec<String> = w.records(&subject).await.into_iter().map(|m| format!("{}: {}", m.status.as_str(), m.content)).collect();
+    assert!(left.iter().all(|c| !c.contains("Zendesk ticket")), "{left:?}");
 
     // The user is deleted in Zendesk: the subject is erased.
     w.account.delete("user", &user);
