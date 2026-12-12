@@ -42,6 +42,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use uuid::Uuid;
 
 /// The formats `memhouse import --format` takes besides MemHouse's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -277,6 +278,10 @@ fn refused(e: &anyhow::Error) -> bool {
 
 /// Map a file and write what was mapped, as the operator `admin:<actor>` of the configured
 /// tenant. The file cannot name another tenant: nothing in it is read as one.
+///
+/// An import that stops at an error has usually written before it stopped. That is not lost
+/// with the error: the `import.complete` audit event is written all the same, with the counts
+/// so far and the error, and the error says the counts.
 pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, actor: &str) -> anyhow::Result<Report> {
     if opts.dry_run {
         return dry_run(&engine.cfg, format, text, opts, actor);
@@ -287,6 +292,66 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
     let caller: Caller = engine.caller(who);
     let source = format.source();
     let mut w = Written::default();
+    let mut pending: Vec<Uuid> = vec![];
+    let mut done = write(engine, &caller, &tenant, format, &m, &mut w, &mut pending).await;
+    // What was still queued may be stored by now (a worker, or a drain that then failed).
+    let recounted = recount(engine, &tenant, &mut pending, &mut w).await;
+    if done.is_ok() {
+        done = recounted;
+    }
+    let out = report(format, &tenant, &m, w, false);
+    let mut detail = json!({ "format": format.as_str(), "source": source, "total": out.total, "mapped": out.mapped, "unmapped": out.unmapped.len(), "written": w });
+    match done {
+        Ok(()) => {
+            engine.store.audit(caller.who.id(), "import.complete", &tenant, None, None, detail).await?;
+            Ok(out)
+        }
+        Err(e) => {
+            detail["error"] = json!(format!("{e:#}").chars().take(500).collect::<String>());
+            let audited = engine.store.audit(caller.who.id(), "import.complete", &tenant, None, None, detail).await;
+            let so_far = format!(
+                "the import stopped; before that this run wrote {} committed, {} candidates, {} quarantined and left {} in the intake queue ({} already present, {} refused){}",
+                w.committed,
+                w.candidates,
+                w.quarantined,
+                w.queued,
+                w.deduplicated,
+                w.refused,
+                if audited.is_ok() { "" } else { "; the import.complete audit event could not be written either" }
+            );
+            Err(e.context(so_far))
+        }
+    }
+}
+
+fn count(w: &mut Written, status: MemoryStatus) {
+    match status {
+        MemoryStatus::Committed => w.committed += 1,
+        MemoryStatus::Quarantined => w.quarantined += 1,
+        MemoryStatus::Rejected => w.refused += 1,
+        _ => w.candidates += 1,
+    }
+}
+
+/// Count the records that were queued when they were last looked at and are stored now, as
+/// what they are stored as; `pending` keeps the ones that are not stored yet, and
+/// `w.queued` is their number.
+async fn recount(engine: &Engine, tenant: &str, pending: &mut Vec<Uuid>, w: &mut Written) -> anyhow::Result<()> {
+    if !pending.is_empty() {
+        let stored = engine.store.get_many(tenant, pending).await?;
+        for record in &stored {
+            count(w, record.status);
+        }
+        pending.retain(|id| !stored.iter().any(|record| record.id == *id));
+    }
+    w.queued = pending.len() as u64;
+    Ok(())
+}
+
+/// Write the items in order. `w` and `pending` (the ids accepted and not stored yet) are the
+/// caller's, so they say what was written also when this returns an error.
+async fn write(engine: &Engine, caller: &Caller, tenant: &str, format: Format, m: &Mapped, w: &mut Written, pending: &mut Vec<Uuid>) -> anyhow::Result<()> {
+    let source = format.source();
     let mut settled: BTreeSet<&str> = BTreeSet::new();
     for item in &m.items {
         // A record is known as already stored only once it is stored: one that an earlier run
@@ -297,14 +362,19 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
             Item::Fact(f) => f.subject.as_str(),
             Item::Session(s) => s.subject.as_str(),
         };
-        let queued_before = w.queued;
-        if settled.insert(subject) && !drained(engine, &tenant, subject).await? {
-            return Err(error::unavailable(format!(
-                "{subject} still has earlier writes in the intake queue after {} ms (an earlier run of this import, or other traffic); \
-                 writing now could store them twice. Run the import again when the queue has drained: what is stored is not written twice",
-                engine.cfg.intake.wait_timeout_ms
-            )));
+        if settled.insert(subject) {
+            if !drained(engine, tenant, subject).await? {
+                return Err(error::unavailable(format!(
+                    "{subject} still has earlier writes in the intake queue after {} ms (an earlier run of this import, or other traffic); \
+                     writing now could store them twice. Run the import again when the queue has drained: what is stored is not written twice",
+                    engine.cfg.intake.wait_timeout_ms
+                )));
+            }
+            // The queue of this subject ran to its end: a write of this run that was left in
+            // it is stored now, and is counted as what it became, not as queued.
+            recount(engine, tenant, pending, w).await?;
         }
+        let pending_before = pending.len();
         match item {
             Item::Fact(f) => {
                 let req = RememberRequest {
@@ -327,12 +397,9 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                         MemoryStatus::Rejected => w.refused += 1,
                         // The answer of a write that outlasted the wait is `candidate` too, and
                         // the write may have been made since: what is stored now is counted.
-                        _ => match engine.store.get(&tenant, r.id).await?.map(|m| m.status) {
-                            None => w.queued += 1,
-                            Some(MemoryStatus::Committed) => w.committed += 1,
-                            Some(MemoryStatus::Quarantined) => w.quarantined += 1,
-                            Some(MemoryStatus::Rejected) => w.refused += 1,
-                            Some(_) => w.candidates += 1,
+                        _ => match engine.store.get(tenant, r.id).await?.map(|m| m.status) {
+                            None => pending.push(r.id),
+                            Some(status) => count(w, status),
                         },
                     },
                     Err(e) if refused(&e) => w.refused += 1,
@@ -368,29 +435,22 @@ pub async fn run(engine: &Engine, format: Format, text: &str, opts: &Options, ac
                 // Counted from the records as they are stored, not from the answer's totals:
                 // there `stored` already leaves the quarantined rounds out, and while rounds
                 // are still queued it counts what was accepted, not what was committed.
-                let stored = engine.store.get_many(&tenant, &r.ids).await?;
+                let stored = engine.store.get_many(tenant, &r.ids).await?;
                 for record in &stored {
-                    match record.status {
-                        MemoryStatus::Committed => w.committed += 1,
-                        MemoryStatus::Quarantined => w.quarantined += 1,
-                        MemoryStatus::Rejected => w.refused += 1,
-                        _ => w.candidates += 1,
-                    }
+                    count(w, record.status);
                 }
-                w.queued += r.ids.len().saturating_sub(stored.len()) as u64;
+                pending.extend(r.ids.iter().filter(|id| !stored.iter().any(|record| record.id == **id)));
             }
         }
+        w.queued = pending.len() as u64;
         // A write of this item is still in the queue: the subject is not settled any more,
         // and its queue is run to its end again before the next write to it. Otherwise the
         // same conversation a second time in the file would not see the first as stored.
-        if w.queued > queued_before {
+        if pending.len() > pending_before {
             settled.remove(subject);
         }
     }
-    let out = report(format, &tenant, &m, w, false);
-    let detail = json!({ "format": format.as_str(), "source": source, "total": out.total, "mapped": out.mapped, "unmapped": out.unmapped.len(), "written": w });
-    engine.store.audit(caller.who.id(), "import.complete", &tenant, None, None, detail).await?;
-    Ok(out)
+    Ok(())
 }
 
 /// Whether the subject's queued writes ran to their end within `intake.wait_timeout_ms`.

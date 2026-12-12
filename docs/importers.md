@@ -38,7 +38,9 @@ as they were (ids, states, timestamps), this one writes new records through the 
      data in imported text, and quarantines text that reads as an instruction to the agent;
    - the tenant's policy applies (a category set to `reject` refuses the record; it is counted
      under `refused`);
-   - every record is audited, and one `import.complete` event carries the totals;
+   - every record is audited, and one `import.complete` event carries the totals. It is
+     written also when the import stops at an error, with the counts up to there and the
+     error in `error`; the error message says the same counts;
    - **the tenant is the configured one.** Nothing in a file is read as a tenant, an
      organisation or a project to write into.
 3. **Report.** What mapped, what did not and why, and what the write gate did with what mapped.
@@ -83,7 +85,7 @@ in the intake queue.
 | `unmapped_by_reason` | the same, counted by reason |
 | `fields` | fields of the source that have no place in a record and were not carried over, with how many records had them |
 | `notes` | what the importer did that a reader should know (relations written as sentences, user profiles read for their ids only) |
-| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `queued`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record. The counts are of the records as they are stored when the import ends. `queued` are those accepted and not yet stored (the gate took longer than `intake.wait_timeout_ms`): the workers store them, and they are in none of the other counts. `refused` includes every round of a conversation the policy refuses whole (a tenant that does not take `episodic` memory): the import goes on with the other records, and such a conversation is not counted in `sessions` |
+| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `queued`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record. The counts are of the records as they are stored when the import ends: a record that was left in the queue and stored later in the same run (the importer runs a subject's queue to its end before its next write to that subject) is counted as what it was stored as. `queued` are those accepted and not yet stored when the import ends (the gate took longer than `intake.wait_timeout_ms`): the workers store them, and they are in none of the other counts. `refused` includes every round of a conversation the policy refuses whole (a tenant that does not take `episodic` memory): the import goes on with the other records, and such a conversation is not counted in `sessions` |
 | `tenant`, `source`, `dry_run` | where it was written and under which source label |
 
 "Mapped" counts records of the source; "written" counts records of the store. They differ for
@@ -256,7 +258,9 @@ one [deletion request](governance.md#deletion-and-the-right-to-erasure).
   (for `intake.wait_timeout_ms`, and for as long as a write that is already running takes to
   finish: it is not cut off); if they do not end in that time, for instance because
   a worker of a running server holds one, the import stops with an error naming the subject
-  rather than risk a second copy. Run it again once the queue has drained. Two imports of
+  rather than risk a second copy. The error says what the run had written by then, and the
+  `import.complete` audit event records it; no report is printed or written to `--report`
+  for a run that stopped. Run it again once the queue has drained. Two imports of
   the same file running at the same moment are not protected from each other: run one at a
   time.
 - **Enrichment** runs on imported conversations as on any ingested one when it is enabled,

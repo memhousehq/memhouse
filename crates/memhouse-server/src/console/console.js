@@ -13,8 +13,9 @@
 // `epoch` counts sessions: it moves at every login and logout, and an answer that belongs to
 // an earlier one is dropped, so nothing of one principal's session reaches the next one's page.
 // `listing` counts requests for the memory list, so a late answer for another subject or
-// filter does not replace the list on screen.
-const state = { csrf: '', session: null, subject: null, cursor: null, queueCursor: null, provider: null, providerCursor: null, epoch: 0, listing: 0, loggingIn: false };
+// filter does not replace the list on screen; `providerListing` does the same for the id map
+// of a provider.
+const state = { csrf: '', session: null, subject: null, cursor: null, queueCursor: null, provider: null, providerCursor: null, epoch: 0, listing: 0, providerListing: 0, loggingIn: false };
 
 // Thrown for an answer that arrived after its session ended; nothing is shown for it.
 class Stale extends Error {}
@@ -143,6 +144,7 @@ const TEXTS = ['memories-summary', 'queue-summary', 'policy-running', 'policy-wa
 function clearSessionData() {
   state.epoch += 1;
   state.listing += 1;
+  state.providerListing += 1;
   state.csrf = '';
   state.session = null;
   state.subject = null;
@@ -689,7 +691,13 @@ async function loadProviderIds(name, fresh) {
     fill('provider-ids');
   }
   const q = state.providerCursor ? `&cursor=${encodeURIComponent(state.providerCursor)}` : '';
-  const page = await api('GET', `/v1/providers/${encodeURIComponent(state.provider)}/ids?limit=100${q}`);
+  const provider = state.provider;
+  const request = ++state.providerListing;
+  const page = await api('GET', `/v1/providers/${encodeURIComponent(provider)}/ids?limit=100${q}`);
+  // Another id map or page was asked for meanwhile: this answer is not the one on screen.
+  // Its rows would go under the other provider's title, and its cursor would page the other
+  // provider's map from a key of this one.
+  if (request !== state.providerListing || provider !== state.provider) return;
   const rows = page.items.map((e) => [e.object, h('span', { class: 'mono' }, e.external_id), e.facet || '(the object)', e.subject, chip(e.status, e.status === 'active' ? 'ok' : ''), e.record_id ? h('span', { class: 'mono' }, e.record_id) : '', stamp(e.external_updated_at), stamp(e.synced_at)]);
   const el = $('provider-ids');
   const title = $('provider-ids-title');
