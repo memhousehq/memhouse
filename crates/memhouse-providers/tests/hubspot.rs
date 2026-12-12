@@ -211,18 +211,18 @@ async fn a_set_of_one_timestamp_is_not_passed_while_the_index_may_be_missing_som
 }
 
 #[tokio::test]
-async fn a_recent_page_pulled_again_gives_the_same_cursor_whatever_the_clock_says() {
+async fn a_recent_page_pulled_again_gives_the_same_changes_and_the_same_cursor_until_it_leaves_the_margin() {
     let account = MockAccount::start(TOKEN).await;
-    for i in 0..5 {
-        account.create("contact", json!({ "firstname": format!("R{i}") }));
-    }
+    let ids: Vec<String> = (0..5).map(|i| account.create("contact", json!({ "firstname": format!("R{i}") }))).collect();
     let now = Arc::new(std::sync::atomic::AtomicI64::new(ACCOUNT_START_MS + 15_000));
     let clock = now.clone();
     let p = contacts(&account, 10_000).with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
-    // A page of changes that are seconds old, with more to come after it.
+    // A page of changes that are seconds old (the newest at the account's start + 2 s), with
+    // more to come after it.
     let one = p.pull(None, 2).await.unwrap();
     assert!(one.next_cursor.contains("\"recent\""), "the page reaches into the last minute: {}", one.next_cursor);
-    // The same pull a moment later, and seconds later: the account has not changed.
+    // While its newest change is within the margin, the same pull gives the same page and the
+    // same cursor, however the clock moved: a moment later, and 20 seconds later.
     now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(p.pull(None, 2).await.unwrap(), one);
     now.fetch_add(20_000, std::sync::atomic::Ordering::SeqCst);
@@ -231,4 +231,26 @@ async fn a_recent_page_pulled_again_gives_the_same_cursor_whatever_the_clock_say
     let two = p.pull(Some(&one.next_cursor), 2).await.unwrap();
     now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(p.pull(Some(&one.next_cursor), 2).await.unwrap(), two);
+
+    // Across the margin (the account's start + 62 s: the page's newest change is now a minute
+    // old). What holds here is less, and this is all of it: the same changes, and a cursor
+    // that differs only in no longer saying that the page was recent. Whether a page is
+    // recent is a question to the clock, and the watermark's margin needs the answer of the
+    // pull that read the page; so this one cursor is not the same on both sides.
+    now.store(ACCOUNT_START_MS + 62_000, std::sync::atomic::Ordering::SeqCst);
+    let late = p.pull(None, 2).await.unwrap();
+    assert_eq!(late.changes, one.changes, "the same page");
+    let field = |cursor: &str| serde_json::from_str::<serde_json::Value>(cursor).unwrap();
+    let (mut before, after) = (field(&one.next_cursor), field(&late.next_cursor));
+    assert!(after.get("recent").is_none() && before.as_object_mut().unwrap().remove("recent").is_some());
+    assert_eq!(before, after, "nothing else in the cursor differs");
+    // Both cursors go on to the same objects: nothing is lost or handed over twice by which
+    // of them a sync happened to store.
+    let (from_before, _) = drain(&p, Some(one.next_cursor.clone()), 2).await.unwrap();
+    let (from_after, _) = drain(&p, Some(late.next_cursor.clone()), 2).await.unwrap();
+    assert_eq!(from_before, from_after);
+    assert_eq!(set(&from_after), set(&ids[2..]));
+    // On the far side the cursor is stable again.
+    now.fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(None, 2).await.unwrap(), late);
 }

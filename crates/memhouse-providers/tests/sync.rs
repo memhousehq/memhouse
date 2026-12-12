@@ -1148,3 +1148,47 @@ async fn a_full_sync_keeps_the_stored_cursor_until_its_first_page_is_applied() {
     let during = seen.lock().unwrap().clone().expect("the new contact was written");
     assert_eq!(during, checkpoint, "a full sync that stopped there would not have cost the provider its checkpoint");
 }
+
+#[tokio::test]
+async fn a_moved_copy_that_was_corrected_here_is_still_the_copy() {
+    let w = world(|_| {}).await;
+    let rec = w.add("hubspot").await;
+    let a = w.account.create("contact", json!({ "firstname": "Kit", "lastname": "Ueda" }));
+    let b = w.account.create("contact", json!({ "firstname": "Lou", "lastname": "Vane" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Invoice", "hs_pipeline_stage": "1" }));
+    w.account.set_owner("ticket", &ticket, &a);
+    let (of_a, of_b) = (format!("hubspot:contact:{a}"), format!("hubspot:contact:{b}"));
+    w.sync("hubspot").await;
+    let row = w.engine.store.external_ids_of(T, "hubspot", "ticket", &ticket).await.unwrap().into_iter().find(|r| r.facet == "status").unwrap();
+    let source = w.engine.get_record(T, row.record_id.unwrap()).await.unwrap().unwrap();
+    // A move that got as far as a committed copy with the new owner and its row in the map
+    // (the old record is still there): written here as the engine writes it.
+    let copy = w
+        .engine
+        .remember(RememberRequest {
+            subject: Some(of_b.clone()),
+            content: source.content.clone(),
+            kind: Some(source.kind),
+            source: Some(source_label("hubspot")),
+            metadata: Some(source.metadata.clone()),
+            actor: Some(rec.principal_id.clone()),
+            wait: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(copy.status, MemoryStatus::Committed);
+    let moving = memhouse_core::provider::ExternalId { facet: "status~moving".into(), subject: of_b.clone(), record_id: Some(copy.id), ..row.clone() };
+    w.engine.store.external_ids_put(std::slice::from_ref(&moving)).await.unwrap();
+    // Before the next sync an operator corrects the copy: it is superseded by their version.
+    let corrected = w.engine.revise(ReviseRequest { id: copy.id, content: format!("{} (confirmed by phone)", source.content), wait: true, ..Default::default() }).await.unwrap();
+    assert_eq!(corrected.status, MemoryStatus::Committed);
+    // The ticket comes by with its new owner: the move is finished with the corrected copy.
+    w.account.set_owner("ticket", &ticket, &b);
+    let r = w.sync("hubspot").await;
+    assert_eq!(r.state.status, "ok", "{:?}", r.state.error);
+    let after = w.engine.store.external_ids_of(T, "hubspot", "ticket", &ticket).await.unwrap().into_iter().find(|r| r.facet == "status").unwrap();
+    assert_eq!((after.subject.as_str(), after.record_id, after.status), (of_b.as_str(), Some(corrected.id), ExternalStatus::Active));
+    assert!(w.records(&of_a).await.iter().all(|m| !m.content.contains("pipeline stage")), "the old record left the first contact's subject");
+    assert!(w.committed(&of_b).await.iter().any(|c| c.contains("confirmed by phone")));
+}
