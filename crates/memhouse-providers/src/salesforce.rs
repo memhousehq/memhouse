@@ -70,6 +70,10 @@ struct Cursor {
     /// read, and this time is no later than it.
     #[serde(default, skip_serializing_if = "is_zero")]
     recent: i64,
+    /// Per object: the `recent` of a reading that a change of the selection interrupted, kept
+    /// until that object is read again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    kept: BTreeMap<String, i64>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -239,7 +243,17 @@ impl ContextProvider for Salesforce {
             // Given under another selection of object types (the provider's configuration was
             // changed): its position names a query of that selection. The marks are kept per
             // type and still hold, so the round starts again from them.
-            c = Cursor { marks: std::mem::take(&mut c.marks), plan, ..Default::default() };
+            //
+            // The reading that was under way may have reached recent rows (`recent`): that
+            // bound is its type's and is kept for it, to be taken up again when that type is
+            // read next. It is not carried into the reading of another type.
+            let mut kept = std::mem::take(&mut c.kept);
+            if c.recent != 0 {
+                if let Some(key) = c.plan.get(c.step) {
+                    kept.insert(key.clone(), c.recent);
+                }
+            }
+            c = Cursor { marks: std::mem::take(&mut c.marks), plan, kept, ..Default::default() };
         }
         if c.step >= self.plan.len() || c.marks.values().any(|(_, id)| !sf_id(id)) {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
@@ -247,6 +261,12 @@ impl ContextProvider for Salesforce {
         let limit = limit.clamp(1, 2000);
         let (k, full) = self.plan[c.step];
         let mark = key(&(k, full));
+        // The bound of a reading of this type that a change of the selection interrupted.
+        if let Some(bound) = c.kept.remove(&mark) {
+            if c.recent == 0 {
+                c.recent = bound;
+            }
+        }
         let (v, _) = self.api.get(&format!("/services/data/{API}/queryAll?q={}", enc(&soql(k, if full { k.fields } else { "Id" }, c.marks.get(&mark), limit)))).await?;
         let rows = v["records"].as_array().cloned().unwrap_or_default();
         let changes = rows.iter().filter_map(|r| change_of(k.object, r)).filter(|c| full || matches!(c, Change::Delete(_))).collect();
@@ -263,7 +283,12 @@ impl ContextProvider for Salesforce {
             c.recent = *t;
         }
         let mut done = false;
-        if rows.len() < limit {
+        // Whether the type is read through. Salesforce answers in batches of a size it chooses
+        // and says `done: false` while rows are left, so fewer rows than were asked for do not
+        // mean the end; and an answer cut by the query's own LIMIT says `done: true` with
+        // rows left, so that does not either.
+        let exhausted = rows.len() < limit && v["done"].as_bool() != Some(false);
+        if exhausted {
             // Caught up: not right after the newest row seen (see MODSTAMP_LAG_MS). A mark
             // that names a row is put back once; one that was put back already stays.
             if let Some((t, _)) = c.marks.get(&mark).filter(|(_, id)| id != FIRST_ID).cloned() {

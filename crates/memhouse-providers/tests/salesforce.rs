@@ -116,3 +116,50 @@ async fn a_long_reading_keeps_its_mark_behind_the_moment_it_reached_recent_rows(
     let (later, _) = drain(&p, cursor, 2).await.unwrap();
     assert!(later.contains(&id(1)), "handed over once it is visible: {later:?}");
 }
+
+#[tokio::test]
+async fn an_answer_in_batches_is_read_to_its_end() {
+    let account = MockAccount::start(TOKEN).await;
+    let id = |n: usize| format!("001{n:015}");
+    for n in 1..=5 {
+        account.create_as("account", &id(n), json!({ "Name": format!("Firm {n}") }));
+    }
+    // Two rows an answer, whatever the query asks for.
+    account.query_batch(2);
+    let p = provider(&account, &["account"]);
+    let one = p.pull(None, 10).await.unwrap();
+    assert!(!one.done && one.changes.len() == 2, "fewer rows than asked for, and more to come: {one:?}");
+    let (rest, _) = drain(&p, Some(one.next_cursor), 10).await.unwrap();
+    assert_eq!(rest[..3], [id(3), id(4), id(5)], "the reading goes on after the batch, not back before it");
+}
+
+#[tokio::test]
+async fn a_change_of_the_selection_keeps_the_margin_of_the_reading_it_interrupts() {
+    const ACCOUNT_START_MS: i64 = 1_790_812_800_000;
+    let account = MockAccount::start(TOKEN).await;
+    let id = |n: usize| format!("001{n:015}");
+    for n in 1..=4 {
+        account.create_as("account", &id(n), json!({ "Name": format!("Firm {n}") }));
+    }
+    // Stamped first of all, in a transaction that has not committed yet.
+    account.index("account", &id(1), false);
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(ACCOUNT_START_MS + 10_000));
+    let clock = now.clone();
+    let accounts = provider(&account, &["account"]).with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    // The reading reaches recent rows on its first page and is not through.
+    let one = accounts.pull(None, 2).await.unwrap();
+    assert!(!one.done && one.next_cursor.contains("recent"), "{}", one.next_cursor);
+    // Long after, with rows changed meanwhile, contacts are added to the selection.
+    for _ in 0..70 {
+        account.update("account", &id(4), json!({ "Industry": "Retail" }));
+    }
+    now.fetch_add(80_000, std::sync::atomic::Ordering::SeqCst);
+    let clock = now.clone();
+    let both = provider(&account, &["account", "contact"]).with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    let (_, cursor) = drain(&both, Some(one.next_cursor), 2).await.unwrap();
+    // The first row's transaction commits: it is within the margin of the reading that was
+    // interrupted, though more than a minute before the newest row seen since.
+    account.index("account", &id(1), true);
+    let (later, _) = drain(&both, cursor, 2).await.unwrap();
+    assert!(later.contains(&id(1)), "handed over once it is visible: {later:?}");
+}
