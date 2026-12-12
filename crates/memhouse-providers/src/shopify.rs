@@ -41,10 +41,22 @@ struct Cursor {
     /// The newest change seen in the listing under way.
     #[serde(default)]
     seen: Option<String>,
+    /// When (this machine's clock, milliseconds) the listing under way first got a page with
+    /// a change from the last [`UPDATED_LAG_SECS`] before that reading; 0 while it got none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    recent: i64,
 }
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+/// The time now, in milliseconds: this machine's clock, or a test's.
+type Clock = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub struct Shopify {
     api: Api,
+    now: Clock,
 }
 
 impl Shopify {
@@ -52,7 +64,14 @@ impl Shopify {
         if let Some(unknown) = objects.iter().find(|o| o.as_str() != "customer") {
             anyhow::bail!("shopify has no object type {unknown:?} (known: customer)");
         }
-        Ok(Shopify { api })
+        Ok(Shopify { api, now: std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()) })
+    }
+
+    /// Another clock than this machine's, for tests of what depends on how long ago a change
+    /// was (an account in a test has timestamps of its own).
+    pub fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Shopify {
+        self.now = std::sync::Arc::new(now);
+        self
     }
 }
 
@@ -126,14 +145,22 @@ impl ContextProvider for Shopify {
             seen = seen.max(item.updated_at);
             changes.push(Change::Upsert(item));
         }
+        let now = (self.now)();
+        if c.recent == 0 && seen.is_some_and(|t| t.timestamp_millis() > now - UPDATED_LAG_SECS * 1000) {
+            c.recent = now;
+        }
         c.seen = seen.map(|t| t.to_rfc3339());
         c.page_info = next_page(resp.header("link"));
         let done = c.page_info.is_none();
         if done {
             // Behind the newest change seen (see UPDATED_LAG_SECS): the customers of that
             // last stretch are handed over again next time, unchanged.
+            // And behind the moment the listing first reached changes that recent: a listing
+            // that goes on for long sees changes made much later.
             c.seen = None;
-            c.since = seen.map(|t| (t - chrono::Duration::seconds(UPDATED_LAG_SECS)).to_rfc3339()).or(c.since);
+            let reached = chrono::DateTime::from_timestamp_millis(c.recent).filter(|_| c.recent != 0);
+            c.recent = 0;
+            c.since = seen.map(|t| (reached.map_or(t, |r| t.min(r)) - chrono::Duration::seconds(UPDATED_LAG_SECS)).to_rfc3339()).or(c.since);
         }
         Ok(Page { changes, next_cursor: write_cursor(&c), done })
     }
