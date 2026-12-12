@@ -109,6 +109,64 @@ impl PgStore {
         Ok(())
     }
 
+    /// Insert, or on an existing row write the configuration and the principal only: the
+    /// state, the schedule, the lease and `enabled` stay as they are stored.
+    /// An existing row of another kind or subject prefix is not written at all (a conflict).
+    pub(crate) async fn provider_change(&self, p: &ProviderRecord, audit: &AuditEntry) -> anyhow::Result<ProviderRecord> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "INSERT INTO mh_provider (tenant, name, kind, principal_id, config, enabled, state, next_due_at, lease_until, created_at, created_by, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at \
+               WHERE mh_provider.kind = excluded.kind AND mh_provider.config->>'subject_prefix' = excluded.config->>'subject_prefix' RETURNING *",
+        )
+        .bind(&p.tenant)
+        .bind(&p.name)
+        .bind(&p.kind)
+        .bind(&p.principal_id)
+        .bind(serde_json::to_value(&p.config)?)
+        .bind(p.enabled)
+        .bind(serde_json::to_value(&p.state)?)
+        .bind(p.next_due_at)
+        .bind(p.lease_until)
+        .bind(p.created_at)
+        .bind(&p.created_by)
+        .bind(p.updated_at)
+        .fetch_optional(&mut *tx)
+        .await?;
+        // No row back: the provider exists with another kind or subject prefix. Decided by the
+        // statement that would have written, so two adds at once cannot both get their way.
+        let Some(row) = row else {
+            return Err(memhouse_core::error::conflict(format!(
+                "provider {} exists with another kind or subject prefix: neither can be changed while its id map exists (remove the provider first)",
+                p.name
+            )));
+        };
+        let stored = provider_of(&row)?;
+        self.audit_in(&mut tx, &p.tenant, audit).await?;
+        tx.commit().await?;
+        Ok(stored)
+    }
+
+    pub(crate) async fn provider_enable(&self, tenant: &str, name: &str, enabled: bool, now: DateTime<Utc>, audit: &AuditEntry) -> anyhow::Result<Option<ProviderRecord>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE mh_provider SET enabled = $3, next_due_at = CASE WHEN $3 AND next_due_at IS NULL THEN $4 ELSE next_due_at END, updated_at = $4 \
+             WHERE tenant = $1 AND name = $2 RETURNING *",
+        )
+        .bind(tenant)
+        .bind(name)
+        .bind(enabled)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        let stored = provider_of(&row)?;
+        self.audit_in(&mut tx, tenant, audit).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(crate) async fn provider_one(&self, tenant: &str, name: &str) -> anyhow::Result<Option<ProviderRecord>> {
         sqlx::query("SELECT * FROM mh_provider WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).fetch_optional(&self.pool).await?.as_ref().map(provider_of).transpose()
     }
@@ -196,8 +254,25 @@ impl PgStore {
         Ok(row.try_get("lease_until")?)
     }
 
-    pub(crate) async fn external_save(&self, items: &[ExternalId]) -> anyhow::Result<()> {
+    /// With `held`, the rows are a sync's: written only while their provider's row carries
+    /// that lease. The row is locked for the transaction, so the lease cannot be taken or
+    /// the provider removed between the look and the write.
+    pub(crate) async fn external_save(&self, items: &[ExternalId], held: Option<DateTime<Utc>>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        if let (Some(held), Some(e)) = (held, items.first()) {
+            if items.iter().any(|i| i.tenant != e.tenant || i.provider != e.provider) {
+                return Err(memhouse_core::error::invalid("rows written under a lease are all of the provider that holds it"));
+            }
+            let ours = sqlx::query("SELECT 1 FROM mh_provider WHERE tenant = $1 AND name = $2 AND lease_until = $3 FOR SHARE")
+                .bind(&e.tenant)
+                .bind(&e.provider)
+                .bind(held)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if ours.is_none() {
+                return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: nothing was written to its id map", e.provider)));
+            }
+        }
         for e in items {
             sqlx::query(
                 "INSERT INTO mh_external_id (tenant, provider, object, external_id, facet, subject, record_id, content_hash, status, external_updated_at, synced_at) \

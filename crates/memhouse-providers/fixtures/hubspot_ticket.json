@@ -1,0 +1,14 @@
+{
+  "id": "9001",
+  "properties": {
+    "subject": "Export fails",
+    "content": "The CSV export stops at row 2000 and the file is cut off.",
+    "hs_pipeline_stage": "1",
+    "hs_ticket_priority": "HIGH",
+    "createdate": "2026-10-03T08:00:00.000Z",
+    "hs_lastmodifieddate": "2026-10-03T08:05:00.000Z"
+  },
+  "createdAt": "2026-10-03T08:00:00.000Z",
+  "updatedAt": "2026-10-03T08:05:00.000Z",
+  "archived": false
+}

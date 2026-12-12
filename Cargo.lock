@@ -1534,6 +1534,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -1573,6 +1574,26 @@ dependencies = [
  "sha2 0.11.1",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "memhouse-providers"
+version = "2.0.0-rc.3"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "memhouse-conformance",
+ "memhouse-core",
+ "memhouse-store-sqlite",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

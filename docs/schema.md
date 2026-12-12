@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **12** (`mh_meta.schema_version`). Version 1 to 11 databases upgrade in place on
+Schema version **13** (`mh_meta.schema_version`). Version 1 to 12 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -283,12 +283,24 @@ again), and both go when their tenant is erased.
   own cursor (opaque), how its last sync ended, and the counters of the last run and of all
   runs. While `lease_until` is in the future a sync of it is under way, and only the sync
   that was given that lease writes the state; the store also keeps the last lease it gave
-  (`lease_last`), so that no lease value is given twice.
+  (`lease_last`), so that no lease value is given twice. A change of the configuration or of
+  `enabled` writes those columns only, never `state` or the lease, and `next_due_at` only
+  when a provider that has none is turned on (it is then due at once). `kind` and
+  `config.subject_prefix` do not change while the provider exists: the store refuses such a
+  change in the statement that would write it. `config.base_url` is `https://`; plain `http://` is accepted for
+  `localhost` and loopback addresses only, because the credential is sent to that URL. It is
+  judged as the HTTP client parses it, and a text the client would read differently than it
+  is written is refused.
 - **External id** `{tenant, provider, object, external_id, facet, subject, record_id,
   content_hash, status, external_updated_at, synced_at}`: one fact of one object of the
   outside system and the record that holds it, unique by tenant, provider, object, external
-  id and facet. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
-  empty on the row that stands for the object itself once it is deleted. `status` is `active`,
+  id and facet. A sync writes its rows only while it holds the provider's lease, looked at in
+  the transaction that writes them. `facet` names the fact (`lifecyclestage`, `status`, `comment:812`) and is
+  empty on the row that stands for the object itself once it is deleted. While a fact is
+  being moved to another subject (its object was given to another owner), a second row with
+  the facet `<facet>~moving` holds the new subject and the record of the copy there:
+  `pending` until the gate commits the copy, `active` once it has, and a `deleted` tombstone
+  when the move is done. `status` is `active`,
   `pending` (written, not committed by the gate), `deleted` or `held` (deleted outside; a
   legal hold keeps the record) or `erased` (deleted here). A row with one of the last three
   is a tombstone: it has no `record_id` and no `content_hash`, and nothing of its object is

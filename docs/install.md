@@ -248,7 +248,7 @@ cargo install memhouse-cli --locked     # installs the `memhouse` binary
 Rust 1.94 or newer, on any platform the `ort` crate has a prebuilt ONNX Runtime for. The
 crates are published in lockstep, all at the product version: `memhouse-core`,
 `memhouse-store-postgres`, `memhouse-store-sqlite`, `memhouse-models`, `memhouse-conformance`,
-`memhouse-server`, `memhouse-bench` and `memhouse-cli`.
+`memhouse-providers`, `memhouse-server`, `memhouse-bench` and `memhouse-cli`.
 
 ## From source
 

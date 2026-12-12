@@ -66,6 +66,54 @@ pub fn env_name_ok(name: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_') && name.len() <= 64 && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// A provider's base URL as the HTTP client will read it, or why it cannot be one: `https://`,
+/// a host and an optional path, without credentials, query or fragment. The credential is
+/// sent to it in a header, so plain `http://` is accepted only for this machine itself
+/// (`localhost`, a name under `.localhost`, a loopback address), which is where mock accounts
+/// and local test doubles listen: anywhere else the credential would cross a network
+/// unencrypted.
+///
+/// The text is parsed with the parser the client uses (`url`, as `reqwest` does), and it is
+/// the parsed host that is judged: that parser ends a host at `\` as at `/`, drops tabs and
+/// line breaks and rewrites number forms of addresses, so a host read off the text can be
+/// another than the one a request goes to. A text the parser reads differently than it is
+/// written (apart from the case of letters and a trailing `/`) is refused, not corrected:
+/// what is stored and shown is then what is used. The answer is the parsed URL without a
+/// trailing `/`, for the caller to build requests from.
+pub fn base_url_ok(url: &str) -> Result<String, &'static str> {
+    const SHAPE: &str = "base_url is a scheme, a host and an optional path: no credentials, query or fragment";
+    if url.chars().any(|c| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return Err("base_url holds a backslash, a space or a control character");
+    }
+    let parsed = url::Url::parse(url).map_err(|_| "base_url is not a URL: it starts with https:// (http:// only for localhost) and names a host")?;
+    let tls = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return Err("base_url must start with https:// (http:// only for localhost)"),
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || url.contains(['?', '#', '@']) {
+        return Err(SHAPE);
+    }
+    let Some(host) = parsed.host() else { return Err(SHAPE) };
+    // Read as written: no dot segments resolved, no escapes added, no default port dropped,
+    // no address rewritten. Then the text an administrator sees names the host that is used.
+    let (read, written) = (parsed.as_str().trim_end_matches('/'), url.trim_end_matches('/'));
+    if !read.eq_ignore_ascii_case(written) {
+        return Err(
+            "base_url is not written the way it is read (a dot segment, a default port, an address in another notation, a character that needs escaping): write it plainly",
+        );
+    }
+    let local = match host {
+        url::Host::Domain(d) => d == "localhost" || d.ends_with(".localhost"),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+    };
+    if !tls && !local {
+        return Err("base_url must use https://: the credential is sent to it, and http:// is accepted only for localhost and loopback addresses");
+    }
+    Ok(read.to_string())
+}
+
 /// A provider's name: lower-case letters, digits and `-`, as it appears in its principal's id
 /// (`agent:provider-<name>`) and in subjects.
 pub fn name_ok(name: &str) -> bool {
@@ -130,11 +178,7 @@ impl ProviderConfig {
             ));
         }
         if let Some(u) = &self.base_url {
-            let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).ok_or_else(|| error::invalid("base_url must start with https:// or http://"))?;
-            let host = rest.split('/').next().unwrap_or_default();
-            if host.is_empty() || host.contains('@') || u.contains('?') || u.contains('#') {
-                return Err(error::invalid("base_url is a scheme, a host and an optional path: no credentials, query or fragment"));
-            }
+            base_url_ok(u).map_err(error::invalid)?;
         }
         if self.subject_prefix.is_empty() || self.subject_prefix.len() > 80 || self.subject_prefix.contains('*') || self.subject_prefix.chars().any(char::is_control) {
             return Err(error::invalid("subject_prefix is 1 to 80 characters without * or control characters"));
@@ -236,12 +280,12 @@ pub struct ProviderRecord {
     pub tenant: String,
     /// Unique within the tenant.
     pub name: String,
-    /// The kind of connector, as its implementation names it.
+    /// `hubspot`, or another registered kind.
     pub kind: String,
     /// The principal its writes are made as.
     pub principal_id: String,
     pub config: ProviderConfig,
-    /// A disabled provider is not scheduled and refuses a manual sync.
+    /// A disabled provider is not scheduled; a sync started by hand still runs.
     pub enabled: bool,
     pub state: SyncState,
     /// When the scheduler runs it next.
@@ -612,9 +656,52 @@ mod tests {
     fn a_base_url_carries_no_credentials() {
         let cfg = |u: &str| ProviderConfig { secret_env: "T".into(), subject_prefix: "p:".into(), base_url: Some(u.into()), ..Default::default() };
         assert!(cfg("https://acme.zendesk.com").check().is_ok());
-        assert!(cfg("http://127.0.0.1:9000/mock").check().is_ok());
         for bad in ["acme.zendesk.com", "https://user:pw@host", "https://host/x?token=1", "ftp://host", "https://"] {
             assert!(cfg(bad).check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_credential_is_not_sent_over_plain_http_except_to_this_machine() {
+        let cfg = |u: &str| ProviderConfig { secret_env: "T".into(), subject_prefix: "p:".into(), base_url: Some(u.into()), ..Default::default() };
+        for local in ["http://127.0.0.1:9000/mock", "http://localhost:8080", "http://LOCALHOST", "http://crm.localhost:9000/x", "http://[::1]:9000", "http://127.8.0.1"] {
+            assert!(cfg(local).check().is_ok(), "{local}");
+        }
+        // What is answered is what the client parsed, for requests to be built from.
+        assert_eq!(base_url_ok("http://127.0.0.1:9000/mock/"), Ok("http://127.0.0.1:9000/mock".to_string()));
+        assert_eq!(base_url_ok("https://Acme.Zendesk.com"), Ok("https://acme.zendesk.com".to_string()));
+        assert_eq!(base_url_ok("http://LOCALHOST"), Ok("http://localhost".to_string()));
+        for https in ["https://acme.zendesk.com/api/", "https://[2001:db8::1]:8443", "https://10.0.0.5"] {
+            assert!(base_url_ok(https).is_ok(), "{https}");
+        }
+        for bad in ["https://example.test\\x", "https://host:443", "https://host/a/./b", "https://ho st", "https://host/%zz^"] {
+            assert!(base_url_ok(bad).is_err(), "{bad}");
+        }
+        for remote in [
+            // What a host read off the text would take for local, and the client does not:
+            // it ends the host at the backslash and sends the request to example.test.
+            "http://example.test\\mock.localhost",
+            "http://example.test\\@127.0.0.1",
+            "http://example.test\\.localhost/api",
+            "http://127.0.0.1\\@example.test",
+            "http://example.test\t.localhost",
+            "http://example.test/..\\localhost",
+            "http://localhost.",
+            "http://0x7f.1:9000",
+            "http://2130706433",
+            "http://127.1",
+            "http://[::ffff:10.0.0.5]",
+            " http://localhost",
+            "http://localhost:9000/a/../b",
+            "http://crm.example.test",
+            "http://acme.zendesk.com/api",
+            "http://localhost.example.test",
+            "http://127.0.0.1.example.test:9000",
+            "http://10.0.0.5:9000",
+            "http://[2001:db8::1]:9000",
+            "http://localhost:9000@example.test",
+        ] {
+            assert!(cfg(remote).check().is_err(), "{remote}");
         }
     }
 

@@ -265,7 +265,7 @@ jobs:
           npm install --global "pnpm@$PNPM_VERSION"
           scripts/release/tools.sh "$RUNNER_TEMP/tools" helm shellcheck
           echo "$RUNNER_TEMP/tools" >>"$GITHUB_PATH"
-      # Packs the eight crates and builds each from its packed form, the later ones against
+      # Packs the nine crates and builds each from its packed form, the later ones against
       # the earlier ones' packages: what `cargo publish` uploads, in its order.
       - name: crates
         env:

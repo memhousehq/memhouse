@@ -39,6 +39,8 @@ flowchart BT
     server --> lite
     kit[memhouse-conformance<br/>adapter kits · profile suite]
     kit --> core
+    prov[memhouse-providers<br/>sync engine · HubSpot · mock accounts]
+    prov --> core
     bench --> kit
     pg --> core
     models --> core
@@ -290,6 +292,45 @@ check that applies to it must pass (a check of something only another store has 
 reported not applicable). The [store conformance kit](conformance.md) covers the obligations up
 to G21; those of Governance II above are checked by the suite's `legal_hold`, `source_purge`,
 `deletion_certificate`, `retention_scopes`, `retention_resume` and `restore_replay`.
+
+### Add a context provider
+
+A connector to an outside system implements `ContextProvider`
+([`core/src/provider.rs`](../crates/memhouse-core/src/provider.rs)): `descriptor`, `pull(cursor,
+limit)` and, when the system does not report deletions, `snapshot`. It only reads; the sync
+engine in [`memhouse-providers`](../crates/memhouse-providers/src/sync.rs) writes what it
+returns through `Caller` as the provider's principal, so a new provider adds no write path
+and needs no governance check of its own. Put it in `memhouse-providers`, reach the network
+only through `http::Api` (the `HttpClient` seam), register the kind in `build` and
+`descriptor`, add its API's routes to `testing::MockAccount`, and run the
+[provider kit](conformance.md#the-provider-kit) on it in `tests/kit.rs`. No test may call a
+real service.
+
+Three things the kit cannot see are the connector's to get right (the HubSpot connector
+shows each):
+
+- **Owners.** When an object lives in the subject of another (`ExternalItem::owner`), the
+  owner's type stays in `descriptor()` also when the configuration leaves it out of the
+  object types to pull, and its deletions are still handed over. Otherwise the sync engine
+  skips the object, or the owner's deletion never erases the subject.
+- **The cursor under another configuration.** A provider's stored cursor is kept when its
+  configuration changes. A cursor that counts through the selected object types says which
+  selection it was made for, and starts its round again (with its per-type watermarks) when
+  it is read under another.
+- **Watermarks.** Where the API's listing of changes trails the system (a search index), the
+  watermark stays behind the newest change seen, on every path that moves it: the end of a
+  listing, a restart where the API stops paging, a set of objects with one timestamp. The
+  HubSpot connector keeps one rule for all of them (`SEARCH_LAG_MS` in `hubspot.rs`): a page
+  whose changes all lie more than the margin back is complete; from the first page that
+  reaches into the margin on, the watermark stays the margin behind that reading, and where
+  that would stop a listing from getting on, the listing ends for the round and is asked
+  again in the next. A set of objects with one timestamp that is larger than the API pages
+  through needs a second key to page by. The rule takes for granted that a page holds
+  everything that sorts into it, which paging by offset does not give when objects change
+  between two pages (one that changes moves to the end of the order, and another can fall
+  between the pages however old its change is). The mock account shows that; what HubSpot's
+  search does under concurrent changes is not established. A margin by age is no remedy for
+  it: page by a key that does not move where the API offers one.
 
 ### Add an embedding or rerank provider
 

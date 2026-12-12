@@ -73,6 +73,65 @@ impl SqliteStore {
         Ok(tx.commit()?)
     }
 
+    /// Insert, or on an existing row write the configuration and the principal only: the
+    /// state, the schedule, the lease and `enabled` stay as they are stored.
+    /// An existing row of another kind or subject prefix is not written at all (a conflict).
+    pub(crate) fn provider_change(&self, p: &ProviderRecord, a: &AuditEntry) -> anyhow::Result<ProviderRecord> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = first(
+            &tx,
+            "INSERT INTO mh_provider (tenant, name, kind, principal_id, config, enabled, state, next_due_at, lease_until, created_at, created_by, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at \
+               WHERE mh_provider.kind = excluded.kind AND json_extract(mh_provider.config, '$.subject_prefix') = json_extract(excluded.config, '$.subject_prefix') RETURNING *",
+            params![
+                p.tenant,
+                p.name,
+                p.kind,
+                p.principal_id,
+                json(&p.config)?,
+                p.enabled,
+                json(&p.state)?,
+                p.next_due_at.map(us),
+                p.lease_until.map(us),
+                us(p.created_at),
+                p.created_by,
+                us(p.updated_at)
+            ],
+            provider_of,
+        )?
+        // No row back: the provider exists with another kind or subject prefix. Decided by the
+        // statement that would have written, so two adds at once cannot both get their way.
+        .ok_or_else(|| {
+            memhouse_core::error::conflict(format!(
+                "provider {} exists with another kind or subject prefix: neither can be changed while its id map exists (remove the provider first)",
+                p.name
+            ))
+        })?;
+        audit_in(&tx, &a.actor, &a.action, &p.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    pub(crate) fn provider_enable(&self, tenant: &str, name: &str, enabled: bool, now: DateTime<Utc>, a: &AuditEntry) -> anyhow::Result<Option<ProviderRecord>> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = first(
+            &tx,
+            "UPDATE mh_provider SET enabled = ?3, next_due_at = CASE WHEN ?3 AND next_due_at IS NULL THEN ?4 ELSE next_due_at END, updated_at = ?4 \
+             WHERE tenant = ?1 AND name = ?2 RETURNING *",
+            params![tenant, name, enabled, us(now)],
+            provider_of,
+        )?;
+        if stored.is_none() {
+            return Ok(None);
+        }
+        audit_in(&tx, &a.actor, &a.action, tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
     pub(crate) fn provider_one(&self, tenant: &str, name: &str) -> anyhow::Result<Option<ProviderRecord>> {
         first(&self.read(), "SELECT * FROM mh_provider WHERE tenant = ?1 AND name = ?2", [tenant, name], provider_of)
     }
@@ -153,9 +212,20 @@ impl SqliteStore {
         Ok(lease)
     }
 
-    pub(crate) fn external_save(&self, items: &[ExternalId]) -> anyhow::Result<()> {
+    /// With `held`, the rows are a sync's: written only while their provider's row carries
+    /// that lease, looked at under the write lock this transaction holds.
+    pub(crate) fn external_save(&self, items: &[ExternalId], held: Option<DateTime<Utc>>) -> anyhow::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let (Some(held), Some(e)) = (held, items.first()) {
+            if items.iter().any(|i| i.tenant != e.tenant || i.provider != e.provider) {
+                return Err(memhouse_core::error::invalid("rows written under a lease are all of the provider that holds it"));
+            }
+            let ours = first(&tx, "SELECT 1 FROM mh_provider WHERE tenant = ?1 AND name = ?2 AND lease_until = ?3", params![e.tenant, e.provider, us(held)], |_| Ok(()))?;
+            if ours.is_none() {
+                return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: nothing was written to its id map", e.provider)));
+            }
+        }
         for e in items {
             exec(
                 &tx,

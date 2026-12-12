@@ -30,8 +30,8 @@ fn source_span(text: &str) -> Option<std::ops::Range<usize>> {
 }
 
 const PLACES: &[Place] = &[
-    Place { file: "Cargo.toml", pattern: r#"(?m)^memhouse-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}"#, count: 7, python: false },
-    Place { file: "Cargo.lock", pattern: r#"(?m)^name = "memhouse-[a-z-]+"\nversion = "([^"]+)""#, count: 10, python: false },
+    Place { file: "Cargo.toml", pattern: r#"(?m)^memhouse-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}"#, count: 8, python: false },
+    Place { file: "Cargo.lock", pattern: r#"(?m)^name = "memhouse-[a-z-]+"\nversion = "([^"]+)""#, count: 11, python: false },
     Place { file: "sdk/python/pyproject.toml", pattern: r#"(?m)^name = "memhouse"\nversion = "([^"]+)""#, count: 1, python: true },
     Place { file: "sdk/python/src/memhouse/__init__.py", pattern: r#"(?m)^__version__ = "([^"]+)""#, count: 1, python: true },
     Place { file: "sdk/python/uv.lock", pattern: r#"(?m)^name = "memhouse"\nversion = "([^"]+)""#, count: 1, python: true },

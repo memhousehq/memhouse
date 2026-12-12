@@ -746,9 +746,41 @@ pub trait Store: Send + Sync {
 
     // ---- context providers (G23, schema v13) ----
 
-    /// Store a provider's row, new or changed (its configuration, principal, state and
-    /// schedule), with the audit event of the change in the same transaction.
+    /// Store a provider's whole row, new or replaced (its configuration, principal, state,
+    /// schedule and lease), with the audit event in the same transaction. For copying a row as
+    /// it is (a migration, a test); a change to a provider that may be syncing goes through
+    /// [`Store::provider_configure`] or [`Store::provider_set_enabled`].
     async fn provider_put(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no context providers")
+    }
+    /// Add a provider, or change what an administrator sets on one that exists, with the
+    /// audit event in the same transaction; the row as it is stored afterwards.
+    ///
+    /// Of a provider that exists only `config`, `principal_id` and `updated_at` are written,
+    /// in one statement. Its state (the cursor), its schedule, its lease and `enabled` are a
+    /// sync's or another call's to write: they are not read from `_p`, so a change made
+    /// while a sync is under way cannot put back an older cursor or lease.
+    ///
+    /// A provider's kind and its subject prefix cannot change while it exists (its id map and
+    /// its principal's subjects are built on them): a row that has another of either is
+    /// refused with a conflict and nothing is written. The store decides this in the
+    /// statement that writes, so of two calls at once for a new provider the second is held
+    /// to what the first stored.
+    async fn provider_configure(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::provider::ProviderRecord> {
+        anyhow::bail!("this store keeps no context providers")
+    }
+    /// Turn a provider's scheduled syncs on or off, with the audit event in the same
+    /// transaction; the row as stored afterwards, `None` when there is no such provider.
+    /// Only `enabled` and `updated_at` are written, and `next_due_at` (to `_now`) when a
+    /// provider that has none is turned on: never its state or its lease.
+    async fn provider_set_enabled(
+        &self,
+        _tenant: &str,
+        _name: &str,
+        _enabled: bool,
+        _now: chrono::DateTime<chrono::Utc>,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<Option<crate::provider::ProviderRecord>> {
         anyhow::bail!("this store keeps no context providers")
     }
     async fn provider_get(&self, _tenant: &str, _name: &str) -> anyhow::Result<Option<crate::provider::ProviderRecord>> {
@@ -799,6 +831,14 @@ pub trait Store: Send + Sync {
     /// Insert or replace rows of the external-id map, by (tenant, provider, object,
     /// external id, facet).
     async fn external_ids_put(&self, _rows: &[crate::provider::ExternalId]) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no external-id map")
+    }
+    /// The same for a sync: the rows (all of one provider) are written only while that
+    /// provider's row still carries the lease `_held`, checked in the transaction that writes
+    /// them. A sync whose lease was taken by another, or whose provider was removed, is
+    /// refused with a conflict and writes nothing: it must not replace what the new holder
+    /// wrote, nor leave rows of a provider that is gone.
+    async fn external_ids_put_leased(&self, _rows: &[crate::provider::ExternalId], _held: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
         anyhow::bail!("this store keeps no external-id map")
     }
     /// Every row of one outside object, by facet.
