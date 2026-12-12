@@ -53,6 +53,10 @@ use uuid::Uuid;
 pub const LEASE_SECS: u64 = 300;
 /// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
 const SNAPSHOT_PAGES: usize = 20_000;
+/// How often one page of a listing of ids is asked for again after a rate limit, and the
+/// longest one wait: beyond that the sync ends `rate_limited` and the listing starts over.
+const SNAPSHOT_RETRIES: usize = 3;
+const SNAPSHOT_WAIT_SECS: u64 = 30;
 
 /// The lease a run holds, as the store gave it. A record without one (never leased) gets a
 /// value that no row carries, so the store refuses its writes.
@@ -1409,9 +1413,24 @@ impl Syncer {
             // A long listing outlasts a lease as a long pull does: the lease is checked and
             // renewed between its pages, so the listing is not lost to another sync that
             // found the lease run out.
-            self.guard(run).await?;
-            // The error as the provider gave it: the caller schedules the next try by its kind.
-            let page = provider.snapshot(o.name, cursor.as_deref()).await.map_err(anyhow::Error::new)?;
+            let mut tries = 0;
+            let page = loop {
+                self.guard(run).await?;
+                match provider.snapshot(o.name, cursor.as_deref()).await {
+                    Ok(page) => break page,
+                    // A rate limit in the middle of the listing: the page is asked for again
+                    // after the wait the API named, a few times, with what was listed so far
+                    // kept. Giving up at once would start the listing over at the next sync,
+                    // and a large account that is limited often would never get through it.
+                    // The lease is checked and renewed after each wait (the guard above).
+                    Err(ProviderError::RateLimited { retry_after_secs }) if tries < SNAPSHOT_RETRIES => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs.unwrap_or(2).clamp(1, SNAPSHOT_WAIT_SECS))).await;
+                    }
+                    // The error as the provider gave it: the caller schedules the next try by its kind.
+                    Err(e) => return Err(anyhow::Error::new(e)),
+                }
+            };
             outside.extend(page.ids);
             match page.next_cursor {
                 Some(c) => cursor = Some(c),

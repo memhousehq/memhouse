@@ -47,6 +47,10 @@ struct State {
     clock: i64,
     next_id: u64,
     throttle: (usize, u64),
+    /// Requests let through before `throttle` begins.
+    throttle_skip: usize,
+    /// The query string of every request, as it arrived (not decoded).
+    queries: Vec<String>,
     fail: usize,
     requests: usize,
     /// Shopify's id listing returns only this many customers (an incomplete answer).
@@ -256,6 +260,19 @@ impl MockAccount {
         self.lock().throttle = (requests, retry_after_secs);
     }
 
+    /// Let `skip` requests through, then answer the next `requests` with 429 and this
+    /// `Retry-After`: a rate limit in the middle of something.
+    pub fn throttle_after(&self, skip: usize, requests: usize, retry_after_secs: u64) {
+        let mut s = self.lock();
+        s.throttle_skip = skip;
+        s.throttle = (requests, retry_after_secs);
+    }
+
+    /// The query strings of the requests received so far, as they arrived (not decoded).
+    pub fn queries(&self) -> Vec<String> {
+        self.lock().queries.clone()
+    }
+
     /// Answer the next `requests` requests with 503.
     pub fn fail(&self, requests: usize) {
         self.lock().fail = requests;
@@ -281,11 +298,14 @@ impl MockAccount {
 fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
     let mut s = state.lock().expect("the mock account's state");
     s.requests += 1;
+    s.queries.push(uri.query().unwrap_or_default().to_string());
     if s.fail > 0 {
         s.fail -= 1;
         return answer(503, json!({ "error": "service unavailable" }));
     }
-    if s.throttle.0 > 0 {
+    if s.throttle.0 > 0 && s.throttle_skip > 0 {
+        s.throttle_skip -= 1;
+    } else if s.throttle.0 > 0 {
         s.throttle.0 -= 1;
         let mut r = answer(429, json!({ "error": "rate limit exceeded" }));
         r.headers_mut().insert("retry-after", s.throttle.1.to_string().parse().expect("a number is a header value"));
@@ -507,7 +527,9 @@ fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: He
                 .collect();
             let mut r = answer(200, json!({ "customers": customers }));
             if offset + limit < all.len() {
-                let link = format!("<{base}/admin/api/{version}/customers.json?limit={limit}&page_info={}:{since}>; rel=\"next\"", offset + limit);
+                // The token is percent-escaped in the URL, as a real one is where it has
+                // padding: it comes back right only if it is sent back as it stands here.
+                let link = format!("<{base}/admin/api/{version}/customers.json?limit={limit}&page_info={}%3A{since}>; rel=\"next\"", offset + limit);
                 r.headers_mut().insert("link", link.parse().expect("a link header"));
             }
             r
