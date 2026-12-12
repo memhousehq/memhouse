@@ -760,6 +760,12 @@ pub trait Store: Send + Sync {
     /// in one statement. Its state (the cursor), its schedule, its lease and `enabled` are a
     /// sync's or another call's to write: they are not read from `_p`, so a change made
     /// while a sync is under way cannot put back an older cursor or lease.
+    ///
+    /// A provider's kind and its subject prefix cannot change while it exists (its id map and
+    /// its principal's subjects are built on them): a row that has another of either is
+    /// refused with a conflict and nothing is written. The store decides this in the
+    /// statement that writes, so of two calls at once for a new provider the second is held
+    /// to what the first stored.
     async fn provider_configure(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::provider::ProviderRecord> {
         anyhow::bail!("this store keeps no context providers")
     }
