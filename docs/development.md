@@ -42,6 +42,7 @@ flowchart BT
     prov[memhouse-providers<br/>sync engine · HubSpot, Zendesk, Salesforce, Shopify · importers · mock accounts]
     prov --> core
     server --> prov
+    bench --> prov
     cli --> prov
     bench --> kit
     pg --> core
@@ -69,7 +70,7 @@ replace the defaults without touching the engine.
 | `core/src/policy.rs` | policy specs, the compiler and its precedence checks, the per-type rules (gate, retention, retrieval, access), versions, diff, approval and rollback |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (100 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (106 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -306,7 +307,7 @@ and needs no governance check of its own. Put it in `memhouse-providers`, reach 
 only through `http::Api` (the `HttpClient` seam), register the kind in `build` and
 `descriptor`, add its API's routes to `testing::MockAccount`, and run the
 [provider kit](conformance.md#the-provider-kit) on it in `tests/kit.rs`. No test may call a
-real service.
+real service. [providers.md](providers.md#writing-a-provider) has the contract.
 
 Three things the kit cannot see are the connector's to get right (the HubSpot connector
 shows each):

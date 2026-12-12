@@ -168,7 +168,7 @@ results; it does not start a replay.
 
 ## Providers
 
-The **Providers** page shows where each context provider stands. One row per
+The **Providers** page shows where each [context provider](providers.md) stands. One row per
 provider: its name and kind, the principal it writes as, the subjects it may use, the *name*
 of the environment variable that holds its credential (the credential itself is stored
 nowhere, so there is none to show), the status and time of its last sync with the error when

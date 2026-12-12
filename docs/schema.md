@@ -275,7 +275,7 @@ Both move with `memhouse migrate` (a lease does not: a sync that was under way i
 again), and both go when their tenant is erased.
 
 - **Provider** `{tenant, name, kind, principal_id, config, enabled, state, next_due_at,
-  lease_until, created_at, created_by, updated_at}`: one context provider,
+  lease_until, created_at, created_by, updated_at}`: one [context provider](providers.md),
   unique by tenant and name. `config` is `{base_url, secret_env, account, subject_prefix,
   objects, interval_secs, propagate_deletions, labels}`: `secret_env` is the *name* of the
   environment variable that holds the credential. `state` is `{cursor, status, error,
