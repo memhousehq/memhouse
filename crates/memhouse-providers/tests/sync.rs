@@ -536,6 +536,30 @@ async fn shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_era
 }
 
 #[tokio::test]
+async fn a_rate_limit_in_the_middle_of_the_listing_of_ids_does_not_start_it_over() {
+    let w = world(|_| {}).await;
+    w.add("shopify").await;
+    let ids: Vec<String> = (0..5).map(|n| w.account.create("customer", json!({ "first_name": format!("C{n}"), "last_name": "Person" }))).collect();
+    // Two ids a page: the listing of five takes four requests (2, 2, 1 and the empty one).
+    w.account.id_page(2);
+    assert_eq!(w.sync("shopify").await.state.status, "ok");
+    // What one sync asks when nothing has changed.
+    let before = w.account.requests();
+    assert_eq!(w.sync("shopify").await.state.status, "ok");
+    let a_sync = w.account.requests() - before;
+    // The third page of the listing is refused once, with a wait of a second.
+    w.account.throttle_after(a_sync - 2, 1, 1);
+    let before = w.account.requests();
+    let limited = w.sync("shopify").await;
+    assert_eq!((limited.state.status.as_str(), limited.state.last.erased), ("ok", 0), "{:?}", limited.state);
+    assert_eq!(w.account.requests() - before, a_sync + 1, "that one page was asked for again; the listing was not started over");
+    assert!(limited.state.reconciled_at.is_some());
+    for id in &ids {
+        assert!(!w.records(&format!("shopify:customer:{id}")).await.is_empty(), "no customer was taken for deleted");
+    }
+}
+
+#[tokio::test]
 async fn salesforce_rows_sync_and_a_removed_provider_keeps_its_records_and_loses_its_principal() {
     let w = world(|c| c.providers.page_size = 2).await;
     w.add("salesforce").await;

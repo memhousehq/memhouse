@@ -123,6 +123,32 @@ pub fn item_of(c: &Value) -> Option<ExternalItem> {
     Some(ExternalItem { object: ObjectRef::new("customer", id), owner: None, updated_at: time(c, "updated_at"), facts, partial: false })
 }
 
+/// One page of the listing by id, asked for after the id `since`.
+///
+/// A customer that is not in the listing is taken for deleted, so a page that cannot be
+/// trusted is refused whole rather than read as far as it goes:
+/// - the listing has ended when a page comes back empty, not when one is short (`limit` is the
+///   most a page holds, and a page may hold fewer with more to come);
+/// - a row without a usable id is not passed over;
+/// - the ids must come in rising order after `since`: the next page is asked for after the
+///   last of them, which leaves nothing out only then.
+pub fn id_page_of(v: &Value, since: u64) -> Result<IdPage, ProviderError> {
+    let broken = |why: &str| ProviderError::Invalid(format!("the listing of customer ids cannot be trusted ({why}): nothing is compared"));
+    let rows = v["customers"].as_array().ok_or_else(|| broken("no list of customers in the answer"))?;
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut last = since;
+    for row in rows {
+        let id = id_of(row, "id").and_then(|id| id.parse::<u64>().ok()).ok_or_else(|| broken("a row without a usable id"))?;
+        if id <= last {
+            return Err(broken("the ids are not in rising order"));
+        }
+        last = id;
+        ids.push(id.to_string());
+    }
+    let next_cursor = (!ids.is_empty()).then(|| last.to_string());
+    Ok(IdPage { ids, next_cursor })
+}
+
 #[async_trait]
 impl ContextProvider for Shopify {
     fn descriptor(&self) -> Descriptor {
@@ -182,18 +208,7 @@ impl ContextProvider for Shopify {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
         }
         let (v, _) = self.api.get(&format!("/admin/api/{API}/customers.json?fields=id&limit=250&since_id={since}")).await?;
-        let rows = v["customers"].as_array().map_or(0, Vec::len);
-        let ids: Vec<String> = v["customers"].as_array().into_iter().flatten().filter_map(|c| id_of(c, "id")).collect();
-        // The listing has ended when a page comes back empty, not when one is short: `limit`
-        // is the most a page holds, and a page may hold fewer with more to come. A customer
-        // left out here is taken for deleted, so the end is not guessed from a count. The next
-        // page is asked for after the largest id of this one (`since_id` lists by id).
-        let next_cursor = match ids.iter().filter_map(|id| id.parse::<u64>().ok()).max() {
-            Some(last) => Some(last.to_string()),
-            None if rows == 0 => None,
-            None => return Err(ProviderError::Invalid("a page of customers without one usable id: the listing cannot be continued".into())),
-        };
-        Ok(IdPage { ids, next_cursor })
+        id_page_of(&v, since.parse().unwrap_or(0))
     }
 }
 
@@ -208,6 +223,22 @@ mod tests {
         assert_eq!(item.object, ObjectRef::new("customer", "6101"));
         assert_eq!(item.facts.iter().map(|f| f.facet.as_str()).collect::<Vec<_>>(), ["name", "state", "orders", "tags", "email_marketing", "location"]);
         assert_eq!(item.facts[2].content, "Noor Haddad (Shopify customer 6101) has placed 4 orders totalling 318.40 EUR.");
+    }
+
+    #[test]
+    fn a_page_of_ids_that_cannot_be_trusted_is_refused_whole() {
+        let page = |ids: &[Value]| serde_json::json!({ "customers": ids.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>() });
+        let n = |n: u64| serde_json::json!(n);
+        // In rising order after the cursor: taken, and continued after the last.
+        let ok = id_page_of(&page(&[n(4), n(7)]), 3).unwrap();
+        assert_eq!((ok.ids, ok.next_cursor.as_deref()), (vec!["4".to_string(), "7".to_string()], Some("7")));
+        // An empty page ends the listing; a short one does not.
+        assert_eq!(id_page_of(&page(&[]), 7).unwrap().next_cursor, None);
+        assert!(id_page_of(&page(&[n(8)]), 7).unwrap().next_cursor.is_some());
+        // A row without a usable id, ids out of order, an id at or before the cursor, no list.
+        for bad in [page(&[n(4), serde_json::json!(null)]), page(&[n(4), serde_json::json!("x")]), page(&[n(5), n(4)]), page(&[n(3)]), serde_json::json!({})] {
+            assert!(matches!(id_page_of(&bad, 3), Err(ProviderError::Invalid(_))), "{bad}");
+        }
     }
 
     #[test]
