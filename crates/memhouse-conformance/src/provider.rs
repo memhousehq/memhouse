@@ -157,6 +157,14 @@ impl ContextProvider for Recording {
 /// What stands in a report where a credential was.
 const REDACTED: &str = "[credential]";
 
+/// Whether the `Debug` text of a page's contents shows `secret`. `Debug` escapes a string
+/// character by character (a backslash, a quote, a control character), so a credential with
+/// such a character stands there in its escaped form: both forms are looked for.
+fn debug_shows(debug_text: &str, secret: &str) -> bool {
+    let escaped = format!("{secret:?}");
+    debug_text.contains(secret) || debug_text.contains(escaped.trim_matches('"'))
+}
+
 /// The provider contract. Give the kit a fixture over a **fresh, empty account**.
 pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
     let wrong = "wrong-credential-5f2c9a7e41";
@@ -176,7 +184,7 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
         ("a cursor", cursors.iter().any(|c| c.contains(&secret))),
         ("an error", errors.iter().any(|t| t.contains(&secret))),
         ("its kind", kind.contains(&secret)),
-        ("the changes or ids of a page", contents.iter().any(|c| c.contains(&secret) || c.contains(wrong))),
+        ("the changes or ids of a page", contents.iter().any(|c| debug_shows(c, &secret) || debug_shows(c, wrong))),
     ]
     .into_iter()
     .filter(|(_, l)| *l)
@@ -414,6 +422,16 @@ mod tests {
     //! one fault at a time: each fault is one the kit has to name.
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_credential_with_characters_debug_escapes_is_still_found_in_a_page() {
+        // What the kit records of a page is its `Debug` text, where `\` and `"` are escaped.
+        for secret in ["tok-plain-123456", "tok\\with\\backslash", "tok\"quoted\"", "tok\nline"] {
+            let page = format!("{:?}", vec![("note", format!("the fact says {secret} in passing"))]);
+            assert!(super::debug_shows(&page, secret), "{secret:?} in {page}");
+            assert!(!super::debug_shows(&page, "another-credential"), "{page}");
+        }
+    }
 
     const VALID: &str = "valid-credential-0a1b2c3d4e";
 
