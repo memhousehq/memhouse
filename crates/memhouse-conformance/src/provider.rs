@@ -112,6 +112,9 @@ struct Recording {
 struct Seen {
     cursors: std::sync::Mutex<Vec<String>>,
     errors: std::sync::Mutex<Vec<String>>,
+    /// The changes of every page and the ids of every snapshot page, as they print: object
+    /// types and ids, facets, the text of facts, tags, structured forms.
+    contents: std::sync::Mutex<Vec<String>>,
 }
 
 impl Recording {
@@ -129,7 +132,10 @@ impl ContextProvider for Recording {
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
         let page = self.inner.pull(cursor, limit).await;
         match &page {
-            Ok(p) => self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone()),
+            Ok(p) => {
+                self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone());
+                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.changes));
+            }
             Err(e) => self.error(e),
         }
         page
@@ -138,7 +144,10 @@ impl ContextProvider for Recording {
     async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<IdPage, ProviderError> {
         let page = self.inner.snapshot(object, cursor).await;
         match &page {
-            Ok(p) => self.seen.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone()),
+            Ok(p) => {
+                self.seen.cursors.lock().expect("the recorded cursors").extend(p.next_cursor.clone());
+                self.seen.contents.lock().expect("the recorded contents").push(format!("{:?}", p.ids));
+            }
             Err(e) => self.error(e),
         }
         page
@@ -160,15 +169,22 @@ pub async fn run_provider_kit(fx: &dyn ProviderFixture) -> Report {
     let secret = fx.credential();
     let cursors = seen.cursors.lock().expect("the recorded cursors");
     let errors = seen.errors.lock().expect("the recorded errors");
-    let leaks: Vec<&str> =
-        [("a cursor", cursors.iter().any(|c| c.contains(&secret))), ("an error", errors.iter().any(|t| t.contains(&secret))), ("its kind", kind.contains(&secret))]
-            .into_iter()
-            .filter(|(_, l)| *l)
-            .map(|(w, _)| w)
-            .collect();
+    let contents = seen.contents.lock().expect("the recorded contents");
+    // Either credential: what a page holds becomes memory, and the one the kit made up has no
+    // business there any more than the valid one.
+    let leaks: Vec<&str> = [
+        ("a cursor", cursors.iter().any(|c| c.contains(&secret))),
+        ("an error", errors.iter().any(|t| t.contains(&secret))),
+        ("its kind", kind.contains(&secret)),
+        ("the changes or ids of a page", contents.iter().any(|c| c.contains(&secret) || c.contains(wrong))),
+    ]
+    .into_iter()
+    .filter(|(_, l)| *l)
+    .map(|(w, _)| w)
+    .collect();
     r.check(
         "the_credential_is_in_no_cursor_and_no_error",
-        "no cursor and no error the provider returned to any pull or snapshot holds the credential, with the valid credential or with one the system refuses, and neither does its kind",
+        "no cursor, no error and no page (the changes of a pull, the ids of a snapshot) the provider returned holds the credential, with the valid credential or with one the system refuses, and neither does its kind",
         unless(secret.len() >= 8 && leaks.is_empty(), || {
             if secret.len() < 8 {
                 "the fixture's credential is shorter than 8 characters: too short to look for".to_string()
@@ -424,6 +440,8 @@ mod tests {
         DeletesWithAChange,
         /// A refused credential is answered with an error that shows the valid one.
         RefusalShowsTheValidCredential,
+        /// The text of every fact ends with the credential.
+        FactsShowTheCredential,
     }
 
     #[derive(Default)]
@@ -499,6 +517,13 @@ mod tests {
                 a.from_start += 1;
             }
             let mut changes: Vec<Change> = a.log.iter().skip(from).take(limit).cloned().collect();
+            if self.fault == Fault::FactsShowTheCredential {
+                for c in &mut changes {
+                    if let Change::Upsert(i) = c {
+                        i.facts.iter_mut().for_each(|f| f.content.push_str(&format!(" (synced with {VALID})")));
+                    }
+                }
+            }
             let next = from + changes.len();
             if after_limit && self.fault == Fault::DeletesOnRetry {
                 changes.push(Change::Delete(ObjectRef::new("contact", "6")));
@@ -648,6 +673,15 @@ mod tests {
     async fn a_refusal_that_shows_the_valid_credential_is_caught() {
         let r = kit(Fault::RefusalShowsTheValidCredential).await;
         assert_eq!(failed(&r), ["the_credential_is_in_no_cursor_and_no_error"], "{}", r.failure_text());
+        assert!(!format!("{} {}", r.failure_text(), serde_json::to_string(&r).unwrap()).contains(VALID));
+    }
+
+    #[tokio::test]
+    async fn a_credential_in_the_text_of_a_fact_is_caught() {
+        // Every other check passes on it: the facts have text, a replay is equal, a change differs.
+        let r = kit(Fault::FactsShowTheCredential).await;
+        assert_eq!(failed(&r), ["the_credential_is_in_no_cursor_and_no_error"], "{}", r.failure_text());
+        assert!(r.failure_text().contains("the changes or ids of a page"));
         assert!(!format!("{} {}", r.failure_text(), serde_json::to_string(&r).unwrap()).contains(VALID));
     }
 }
