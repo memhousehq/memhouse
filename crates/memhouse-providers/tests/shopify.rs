@@ -53,3 +53,40 @@ async fn a_customer_the_listing_returns_late_is_still_handed_over() {
     let (later, _) = drain(&p, cursor).await.unwrap();
     assert_eq!(later, [fast.as_str()], "only what lies within the margin is read again");
 }
+
+#[tokio::test]
+async fn a_long_listing_keeps_since_behind_the_moment_it_reached_recent_changes() {
+    // The account's clock starts here, and each change moves it a second.
+    const ACCOUNT_START_MS: i64 = 1_790_812_800_000;
+    let account = MockAccount::start(TOKEN).await;
+    let customer = |name: &str| json!({ "first_name": name, "last_name": "Person", "state": "enabled", "orders_count": 1, "total_spent": "10.00", "currency": "EUR" });
+    let ids: Vec<String> = (0..5).map(|i| account.create("customer", customer(&format!("C{i}")))).collect();
+    // Changed first of all, and not returned by the listing yet.
+    account.index("customer", &ids[0], false);
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(ACCOUNT_START_MS + 10_000));
+    let clock = now.clone();
+    let secret = Secret::new(TOKEN);
+    let api = Api::with_header(Arc::new(ReqwestClient::new(10).unwrap()), &account.url, "x-shopify-access-token", TOKEN.to_string(), &secret);
+    let p = Shopify::new(api, &[]).unwrap().with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    // The first page is read seconds after its customers changed.
+    let one = p.pull(None, 2).await.unwrap();
+    assert!(!one.done && one.changes.len() == 2);
+    // The listing goes on for long, and customers keep changing.
+    for _ in 0..70 {
+        account.update("customer", &ids[4], json!({ "orders_count": 2 }));
+    }
+    now.fetch_add(80_000, std::sync::atomic::Ordering::SeqCst);
+    let mut cursor = one.next_cursor;
+    for _ in 0..50 {
+        let page = p.pull(Some(&cursor), 2).await.unwrap();
+        cursor = page.next_cursor;
+        if page.done {
+            break;
+        }
+    }
+    // The first customer is returned now. Its change is a minute and more before the newest
+    // one seen, but within the margin of the moment the listing first reached recent changes.
+    account.index("customer", &ids[0], true);
+    let (later, _) = drain(&p, Some(cursor)).await.unwrap();
+    assert!(later.contains(&ids[0]), "handed over once the listing has it: {later:?}");
+}

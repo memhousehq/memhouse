@@ -854,7 +854,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "providers_and_the_external_id_map",
-        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved by the holder of the lease only, a change of its configuration or of `enabled` leaves the state, the schedule and the lease as stored, the external-id map is upserted by its key and read by object, by page and by status, a map write under a lease is refused once that lease is no longer held or the provider is gone, and removing a provider removes its map",
+        "a context provider's row reads back with its audit event, a due provider is leased to one claimant at a time, its state and cursor are saved by the holder of the lease only, a change of its configuration or of `enabled` leaves the state, the schedule and the lease as stored (turning on a provider without a due time makes it due at the time given; one with a due time keeps it), an existing provider's subject prefix and kind are not changed, the external-id map is upserted by its key and read by object, by page and by status, a map write under a lease is refused once that lease is no longer held or the provider is gone, and removing a provider removes its map",
         async {
             use memhouse_core::intake::AuditEntry;
             use memhouse_core::provider::*;
@@ -943,6 +943,23 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.provider_set_enabled(t, "kit-no-such", true, now, &audit("provider.enable")).await?.is_none()
                 && store.provider_get(t, "kit-no-such").await?.is_none()
                 && store.audit_find(t, "provider.disable", "provider", "kit-crm").await?;
+            // The kind and the subject prefix of a provider that exists are not changed: the
+            // call is refused and writes nothing, also not the rest of that configuration.
+            let other_prefix = ProviderRecord { config: ProviderConfig { subject_prefix: "elsewhere:".into(), interval_secs: Some(77), ..p.config.clone() }, ..p.clone() };
+            let other_kind = ProviderRecord { kind: "zendesk".into(), config: ProviderConfig { interval_secs: Some(78), ..p.config.clone() }, ..p.clone() };
+            let refused_prefix = store.provider_configure(&other_prefix, &audit("provider.add")).await;
+            let refused_kind = store.provider_configure(&other_kind, &audit("provider.add")).await;
+            let admin = admin
+                && refused_prefix.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict)
+                && refused_kind.is_err()
+                && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.config == configured.config && m.kind == "hubspot");
+            // Turned on without a due time, a provider is due at the time given; with one, it
+            // keeps it (checked above: `untouched`).
+            let idle = ProviderRecord { name: "kit-idle".into(), enabled: false, next_due_at: None, lease_until: None, ..p.clone() };
+            store.provider_put(&idle, &audit("provider.add")).await?;
+            let when = now + chrono::Duration::seconds(42);
+            let woken = store.provider_set_enabled(t, "kit-idle", true, when, &audit("provider.enable")).await?;
+            let admin = admin && woken.is_some_and(|m| m.enabled && m.next_due_at.is_some_and(|n| (n - when).num_milliseconds().abs() < 5)) && store.provider_delete(t, "kit-idle", &audit("provider.remove")).await?;
             // The lease still works for its holder after those changes.
             let admin = admin && store.provider_progress(t, "kit-crm", &p.state, Some(later), anew.unwrap_or(spent), false, 300).await.is_ok_and(|l| l.is_some());
             let current = store.provider_get(t, "kit-crm").await?.and_then(|m| m.lease_until).unwrap_or(spent);

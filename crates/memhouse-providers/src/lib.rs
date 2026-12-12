@@ -50,7 +50,10 @@ pub fn build(kind: &str, cfg: &ProviderConfig, secret: Secret, http: Arc<dyn Htt
     // Looked at again where the credential meets the URL, not only when the provider was
     // added: a row stored by an earlier build, or copied in, never sends its credential over
     // plain HTTP to another machine.
-    memhouse_core::provider::base_url_ok(base).map_err(|why| anyhow::anyhow!(why))?;
+    // The URL as the HTTP client parses it is the one requests are built from: the host that
+    // was judged is the host the credential goes to.
+    let base = memhouse_core::provider::base_url_ok(base).map_err(|why| anyhow::anyhow!(why))?;
+    let base = base.as_str();
     Ok(match kind {
         hubspot::KIND => Arc::new(hubspot::HubSpot::new(Api::bearer(http, base, &secret), &cfg.objects)?),
         zendesk::KIND => {
