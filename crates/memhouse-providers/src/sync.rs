@@ -1028,7 +1028,11 @@ impl Syncer {
                     run.counts.suppressed += 1;
                     return Ok(vec![Self::row(run, o, &facet, subject, (None, Some(hash.to_string()), ExternalStatus::Erased), at)]);
                 };
-                if status == ExternalStatus::Pending {
+                // Saved before the old record is forgotten, also when the row is `active` already
+                // but names a version that was corrected since: should the last map write be
+                // lost, the row must name the record that is the copy now, or a later deletion
+                // of the object would forget the superseded version and leave this one.
+                if status == ExternalStatus::Pending || c.record_id != Some(id) {
                     self.map_put(run, &[Self::row(run, o, &facet, subject, (Some(id), Some(hash.to_string()), ExternalStatus::Active), at)]).await?;
                 }
                 return self.finish_move(run, item, f, from, (Some(id), source_gone), subject, hash).await;
