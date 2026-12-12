@@ -264,7 +264,8 @@ An object deleted in the outside system is deleted here, unless the provider was
   [deletion request](governance.md#deletion-and-the-right-to-erasure) with canaries, a
   completion certificate and ledger rows, by the provider's principal.
 - An object that lives **in another's subject** (a ticket, a case) has its own records
-  deleted, one by one. The subject stays.
+  deleted, one by one: the current version of each fact and every version it superseded, so
+  what a fact said before does not stay in the history. The subject stays.
 - What a **[legal hold](governance.md#legal-hold)** keeps is not deleted. The sync reports
   `held`, the map rows show `held`, the deletion request waits, and the deletion is carried out
   when the hold is released. The rows of the object and of its facts become `deleted` at
@@ -367,7 +368,8 @@ ticket). Agents and administrators are staff, not subjects, and are left out. Wi
 alone (`--object ticket`), users are not pulled but the users' export is still read for
 deletions, so a ticket lives in its requester's subject and a deleted user still erases it.
 Not covered:
-organizations as subjects, internal notes (private comments are not imported), attachments,
+organizations as subjects, internal notes (private comments are not imported, and neither is
+the description of a ticket that was opened with one, which is that note), attachments,
 satisfaction ratings, the help centre, and threads over 1,000 comments (the first 1,000 are
 imported and nothing of the thread is taken for removed).
 
