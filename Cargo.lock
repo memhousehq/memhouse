@@ -1609,6 +1609,7 @@ dependencies = [
  "memhouse-conformance",
  "memhouse-core",
  "memhouse-models",
+ "memhouse-providers",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
  "opentelemetry",

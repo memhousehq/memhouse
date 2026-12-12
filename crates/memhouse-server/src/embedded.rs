@@ -16,7 +16,8 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 /// What a served deployment runs beside its router: the enrichment workers (when configured),
-/// the write pipeline's workers, and the hourly retention pass. `memhouse serve` and
+/// the write pipeline's workers, the scheduled syncs of context providers, and the hourly
+/// retention pass. `memhouse serve` and
 /// [`Embedded`] both start exactly this.
 pub struct Background {
     stop: Arc<AtomicBool>,
@@ -39,6 +40,12 @@ impl Background {
         let mut workers = if enrichment_runs(engine) { engine.spawn_enrichment(engine.cfg.enrich.workers, stop.clone(), Default::default()) } else { vec![] };
         // The write pipeline's workers resume proposals left by a restart (TR-LT-05).
         workers.extend(engine.spawn_intake(engine.cfg.intake.workers, stop.clone()));
+        // Scheduled syncs of the context providers (G23), as a job of the same runner: each
+        // worker takes the provider that is due first, under a lease, and stops with the others.
+        match memhouse_providers::sync::spawn(engine, &memhouse_core::intake::LocalRunner::new(stop.clone())) {
+            Ok(handles) => workers.extend(handles),
+            Err(e) => tracing::warn!("context providers are not scheduled: {e:#}"),
+        }
         // What runs on a clock, each on a task of its own: a long retention pass does not hold
         // the SIEM export back on a multi-thread runtime, and one loop that ends leaves the
         // others running. The hourly retention pass (which also carries out deletions whose

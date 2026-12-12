@@ -261,13 +261,25 @@ impl SqliteStore {
     }
 
     pub(crate) fn external_page(&self, tenant: &str, provider: &str, after: Option<(&str, &str, &str)>, limit: usize) -> anyhow::Result<Vec<ExternalId>> {
-        let (o, e, f) = after.unwrap_or(("", "", ""));
-        rows(
-            &self.read(),
-            "SELECT * FROM mh_external_id WHERE tenant = ?1 AND provider = ?2 AND (?3 = 0 OR (object, external_id, facet) > (?4, ?5, ?6)) ORDER BY object, external_id, facet LIMIT ?7",
-            params![tenant, provider, after.is_some(), o, e, f, limit.clamp(1, 1000) as i64],
-            external_of,
-        )
+        let limit = limit.clamp(1, 1000) as i64;
+        // Two statements, not one with "no cursor or after it": with that OR the primary key
+        // is only used down to the provider, and every page read the provider's rows from
+        // the first up to its cursor. A reader who may see few of the rows asks for many
+        // pages in a row, which made that the square of the map.
+        match after {
+            None => rows(
+                &self.read(),
+                "SELECT * FROM mh_external_id WHERE tenant = ?1 AND provider = ?2 ORDER BY object, external_id, facet LIMIT ?3",
+                params![tenant, provider, limit],
+                external_of,
+            ),
+            Some((o, e, f)) => rows(
+                &self.read(),
+                "SELECT * FROM mh_external_id WHERE tenant = ?1 AND provider = ?2 AND (object, external_id, facet) > (?3, ?4, ?5) ORDER BY object, external_id, facet LIMIT ?6",
+                params![tenant, provider, o, e, f, limit],
+                external_of,
+            ),
+        }
     }
 
     pub(crate) fn external_counts(&self, tenant: &str, provider: &str) -> anyhow::Result<Vec<(ExternalStatus, u64)>> {

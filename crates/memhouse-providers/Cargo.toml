@@ -29,3 +29,9 @@ axum.workspace = true
 memhouse-conformance.workspace = true
 memhouse-store-sqlite.workspace = true
 tempfile = "3"
+
+# The example's seeded account is what the guide tells people to try: its test runs with the
+# crate's own (`cargo test` builds an example and runs its tests only when asked to).
+[[example]]
+name = "mock_account"
+test = true

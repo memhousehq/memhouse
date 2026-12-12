@@ -373,11 +373,44 @@ impl Syncer {
             memory_id: None,
             detail: json!({ "provider": name, "kind": rec.kind, "principal": rec.principal_id }),
         };
-        let removed = self.engine.store.provider_delete(&tenant, name, &audit).await?;
-        if removed && self.engine.store.principal_get(&rec.principal_id).await?.is_some_and(|p| p.tenant == tenant && p.disabled_at.is_none()) {
+        // The principal first, the row after. Should the second step fail, the provider is
+        // still there with a principal that cannot write, and the removal can be run again;
+        // the other way round the row would be gone, a second run would find nothing to
+        // remove, and the principal would stay enabled.
+        if self.engine.store.principal_get(&rec.principal_id).await?.is_some_and(|p| p.tenant == tenant && p.disabled_at.is_none()) {
             self.engine.principal_set_disabled(&tenant, &rec.principal_id, true, by).await?;
         }
-        Ok(removed)
+        self.engine.store.provider_delete(&tenant, name, &audit).await
+    }
+
+    /// Remove a provider that no sync is running, for a removal that goes on to delete what
+    /// the provider wrote: the provider's lease is taken first, as a sync takes it, so no
+    /// sync is between its check and its write when the row goes, and none can start. While
+    /// a sync holds the lease this is refused (a conflict) and nothing is changed.
+    ///
+    /// [`Syncer::remove`] does not wait: it is how a sync under way is stopped, and the one
+    /// write that sync has begun is still made (the module's note on what a lease leaves).
+    /// Deleting by the source label right after it could miss that write; after this it
+    /// cannot, short of a sync that lost its lease while one write of it was stalled for
+    /// longer than the whole lease.
+    pub async fn remove_idle(&self, tenant: Option<String>, name: &str, by: &str) -> anyhow::Result<bool> {
+        let tenant = self.tenant(&tenant);
+        let store = &self.engine.store;
+        if store.provider_get(&tenant, name).await?.is_none() {
+            return Ok(false);
+        }
+        let Some(lease) = store.provider_lease(&tenant, name, Utc::now(), LEASE_SECS).await? else {
+            return Err(error::conflict(format!("a sync of provider {name} is under way; try again when it has finished")));
+        };
+        let removed = self.remove(Some(tenant.clone()), name, by).await;
+        if !matches!(removed, Ok(true)) {
+            // Not removed after all: the lease is given back, or the provider would not be
+            // synced until it ran out. The row as it is now, so nothing else of it changes.
+            if let Ok(Some(rec)) = store.provider_get(&tenant, name).await {
+                let _ = store.provider_progress(&tenant, name, &rec.state, rec.next_due_at, lease, true, LEASE_SECS).await;
+            }
+        }
+        removed
     }
 
     /// Turn scheduled syncs of a provider on or off. A sync started by hand runs either way.
@@ -1586,6 +1619,27 @@ mod tests {
         let config = ProviderConfig { secret_env: "CRM_TOKEN".into(), subject_prefix: "hubspot:".into(), ..Default::default() };
         syncer.add(AddProvider { tenant: None, name: "hubspot".into(), kind: "hubspot".into(), config }, "admin:test").await.unwrap();
         (syncer, dir)
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_waits_for_syncs_is_refused_while_one_holds_the_lease() {
+        let (syncer, _dir) = syncer().await;
+        let store = syncer.engine.store.clone();
+        // A sync is under way: it holds the lease.
+        let taken = store.provider_lease(T, "hubspot", Utc::now(), LEASE_SECS).await.unwrap().unwrap();
+        let e = syncer.remove_idle(None, "hubspot", "admin:test").await.unwrap_err();
+        assert_eq!(error::code_of(&e), ErrorCode::Conflict, "{e:#}");
+        let rec = store.provider_get(T, "hubspot").await.unwrap().expect("the provider is still there");
+        assert_eq!(rec.lease_until, Some(taken), "and the sync's lease is as it was");
+        assert!(store.principal_get(&rec.principal_id).await.unwrap().unwrap().disabled_at.is_none());
+        // The sync ends and releases it: the removal goes through, and no sync starts after.
+        store.provider_progress(T, "hubspot", &rec.state, rec.next_due_at, taken, true, LEASE_SECS).await.unwrap();
+        assert!(syncer.remove_idle(None, "hubspot", "admin:test").await.unwrap());
+        assert!(store.provider_get(T, "hubspot").await.unwrap().is_none());
+        assert!(store.principal_get(&rec.principal_id).await.unwrap().unwrap().disabled_at.is_some());
+        assert!(syncer.sync(None, "hubspot", RunOptions::of(&syncer.engine.cfg.providers)).await.is_err());
+        // Gone: not an error, the caller decides what that means.
+        assert!(!syncer.remove_idle(None, "hubspot", "admin:test").await.unwrap());
     }
 
     #[tokio::test]

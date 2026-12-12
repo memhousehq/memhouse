@@ -763,6 +763,43 @@ impl Caller {
         Ok(crate::admin::trend(&self.engine.store.eval_runs(self.tenant(), suite, 1000).await?))
     }
 
+    /// The tenant's context providers with their sync state (G23). Needs `ops:read`. A
+    /// provider's row names the environment variable of its credential, never the credential.
+    ///
+    /// The counts of the id map are of the whole map, as the counts of [`Caller::stats`] are
+    /// of the whole tenant: numbers, no subject. A sync's cursor and the text of its error
+    /// are another matter: a cursor can hold the id of the object a page ended at, and an
+    /// error names the object it stopped at. A caller who may not use every subject the
+    /// provider writes gets neither.
+    pub async fn providers(&self) -> anyhow::Result<Vec<crate::provider::ProviderInfo>> {
+        self.decide(&AccessRequest::new(Operation::ProviderRead)).await?;
+        let mut all = self.engine.provider_infos(self.tenant()).await?;
+        let mine = &self.who.principal.subjects;
+        for p in &mut all {
+            let prefix = &p.provider.config.subject_prefix;
+            if !mine.iter().any(|s| s == "*" || s.strip_suffix('*').is_some_and(|pre| prefix.starts_with(pre))) {
+                p.provider.state.cursor = None;
+                if p.provider.state.error.is_some() {
+                    p.provider.state.error = Some("not shown: the error can name objects outside this principal's subjects".into());
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    /// One page of a provider's external-id map: identifiers and states, no content. Only
+    /// the rows of subjects the caller may use, as [`Caller::subjects`] lists only those: a
+    /// row names a subject, the object's id outside and the record's id here, and `ops:read`
+    /// does not lift a principal's subject restriction.
+    pub async fn provider_ids(&self, name: &str, cursor: Option<&str>, limit: usize) -> anyhow::Result<crate::provider::ExternalIdPage> {
+        self.decide(&AccessRequest::new(Operation::ProviderRead)).await?;
+        let p = &self.who.principal;
+        let visible = |e: &crate::provider::ExternalId| p.may_use_subject(&e.subject);
+        // A principal of every subject reads the map as it is, one store read a page.
+        let filter: Option<&(dyn Fn(&crate::provider::ExternalId) -> bool + Sync)> = if p.subjects.iter().any(|s| s == "*") { None } else { Some(&visible) };
+        self.engine.provider_ids_where(self.tenant(), name, cursor, limit, filter).await
+    }
+
     /// The profile advisor's report (PROF-11). Needs `ops:read`.
     pub async fn advisor(&self) -> anyhow::Result<AdvisorReport> {
         self.decide(&AccessRequest::new(Operation::Advisor)).await?;

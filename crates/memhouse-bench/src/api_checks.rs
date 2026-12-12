@@ -43,6 +43,48 @@ async fn run_all(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         let e = e.reconfigure(cfg);
         e.store.principal_put(&memhouse_core::identity::Principal::new("agent:gov-api", "default", memhouse_core::identity::PrincipalKind::Agent, "bench")).await?;
         e.store.principal_put(&memhouse_core::identity::Principal::new("agent:gov-api-peer", "default", memhouse_core::identity::PrincipalKind::Agent, "bench")).await?;
+        // A context provider as `memhouse provider add` and a sync leave one (G23), for the
+        // routes that read them.
+        {
+            use memhouse_core::provider::*;
+            let now = chrono::Utc::now();
+            let p = ProviderRecord {
+                tenant: "default".into(),
+                name: "gov-crm".into(),
+                kind: "hubspot".into(),
+                principal_id: "agent:provider-gov-crm".into(),
+                config: ProviderConfig { secret_env: "GOV_CRM_TOKEN".into(), subject_prefix: "gov-crm:".into(), ..Default::default() },
+                enabled: true,
+                state: SyncState { cursor: Some("{}".into()), status: "ok".into(), started_at: Some(now), finished_at: Some(now), last_ok_at: Some(now), ..Default::default() },
+                next_due_at: Some(now + chrono::Duration::hours(1)),
+                lease_until: None,
+                created_at: now,
+                created_by: "bench".into(),
+                updated_at: now,
+            };
+            let event = memhouse_core::intake::AuditEntry {
+                actor: "bench".into(),
+                action: "provider.add".into(),
+                subject: None,
+                memory_id: None,
+                detail: json!({ "provider": "gov-crm" }),
+            };
+            e.store.provider_put(&p, &event).await?;
+            let row = |id: &str, facet: &str, status: ExternalStatus| ExternalId {
+                tenant: "default".into(),
+                provider: "gov-crm".into(),
+                object: "contact".into(),
+                external_id: id.into(),
+                facet: facet.into(),
+                subject: format!("gov-crm:contact:{id}"),
+                record_id: (!status.is_tombstone()).then(uuid::Uuid::new_v4),
+                content_hash: (!status.is_tombstone()).then(|| "ef".repeat(32)),
+                status,
+                external_updated_at: Some(now),
+                synced_at: now,
+            };
+            e.store.external_ids_put(&[row("1", "name", ExternalStatus::Active), row("1", "stage", ExternalStatus::Pending), row("2", "", ExternalStatus::Deleted)]).await?;
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base_url = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(memhouse_server::serve_listener(listener, e.clone()));
@@ -455,6 +497,26 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
         adv.status == 200 && matches!(adv.body["profile"].as_str(), Some("lite" | "standard")) && adv.body["measures"].as_array().is_some_and(|m| m.len() >= 3),
         format!("advisor: {} {}", adv.status, adv.body),
     );
+    // Context providers (G23, API 1.14): the list with its sync state, and the id map by page.
+    let providers = api.call("GET", "/v1/providers", "/v1/providers", None, &[]).await?;
+    expect(
+        providers.status == 200
+            && providers.body[0]["name"] == "gov-crm"
+            && providers.body[0]["state"]["status"] == "ok"
+            && providers.body[0]["ids"]["active"] == 1
+            && providers.body[0]["config"]["secret_env"] == "GOV_CRM_TOKEN",
+        format!("providers: {} {}", providers.status, providers.body),
+    );
+    let ids = api.call("GET", "/v1/providers/{name}/ids", "/v1/providers/gov-crm/ids?limit=2", None, &[]).await?;
+    let next = ids.body["next_cursor"].as_str().unwrap_or_default().to_string();
+    expect(ids.status == 200 && ids.body["items"].as_array().is_some_and(|i| i.len() == 2) && !next.is_empty(), format!("provider ids: {} {}", ids.status, ids.body));
+    let rest = api.call("GET", "/v1/providers/{name}/ids", &format!("/v1/providers/gov-crm/ids?limit=2&cursor={next}"), None, &[]).await?;
+    expect(
+        rest.status == 200 && rest.body["items"][0]["status"] == "deleted" && rest.body.get("next_cursor").is_none(),
+        format!("provider ids, second page: {} {}", rest.status, rest.body),
+    );
+    let none = api.call("GET", "/v1/providers/{name}/ids", "/v1/providers/no-such/ids", None, &[]).await?;
+    expect(none.status == 404, format!("ids of an unknown provider: {}", none.status));
     let out = api.call("DELETE", "/v1/session", "/v1/session", None, &[("authorization", ""), ("cookie", cookie.as_str()), ("x-memhouse-csrf", csrf.as_str())]).await?;
     expect(out.status == 200 && out.body["closed"] == true, format!("close session: {} {}", out.status, out.body));
     let after = api.call("GET", "/v1/session", "/v1/session", None, &by_cookie).await?;

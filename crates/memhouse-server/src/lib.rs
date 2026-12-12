@@ -315,6 +315,10 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/eval/runs", get(eval_runs))
         .route("/v1/eval/trend", get(eval_trend))
         .route("/v1/advisor", get(advisor))
+        // Context providers (G23): read-only here; they are added, removed and synced by hand
+        // with `memhouse provider`.
+        .route("/v1/providers", get(providers))
+        .route("/v1/providers/{name}/ids", get(provider_ids))
         .route("/v1/recalls/{id}/explanation", get(explanation))
         .route("/metrics", get(metrics))
         // Preview (may change in a minor release)
@@ -788,6 +792,22 @@ async fn eval_trend(Who(c): Who, QueryParams(p): QueryParams<EvalParams>) -> Api
 /// The profile advisor (PROF-11).
 async fn advisor(Who(c): Who) -> ApiResult<AdvisorReport> {
     Ok(Json(c.advisor().await?))
+}
+
+/// The tenant's context providers with their cursors and last-sync state (G23).
+async fn providers(Who(c): Who) -> ApiResult<Vec<memhouse_core::provider::ProviderInfo>> {
+    Ok(Json(c.providers().await?))
+}
+
+#[derive(Deserialize)]
+struct IdParams {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+/// A page of a provider's external-id map.
+async fn provider_ids(Who(c): Who, PathParam(name): PathParam<String>, QueryParams(p): QueryParams<IdParams>) -> ApiResult<memhouse_core::provider::ExternalIdPage> {
+    Ok(Json(c.provider_ids(&name, p.cursor.as_deref(), p.limit.unwrap_or(100)).await?))
 }
 
 /// Keep a handle to the trait so downstream crates can name it without importing core.

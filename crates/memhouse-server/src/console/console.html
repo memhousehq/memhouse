@@ -33,6 +33,7 @@
     <button type="button" data-tab="principals">Principals and keys</button>
     <button type="button" data-tab="policies">Policies</button>
     <button type="button" data-tab="evaluation">Evaluation</button>
+    <button type="button" data-tab="providers">Providers</button>
     <button type="button" data-tab="status">Status and advisor</button>
     <button type="button" data-tab="audit">Audit</button>
   </nav>
@@ -151,6 +152,14 @@
     <div id="eval-suites"></div>
     <h2>Replays</h2>
     <div id="eval-runs"></div>
+  </section>
+
+  <section id="tab-providers" class="tab" hidden>
+    <p class="muted">Connectors to outside systems. They are added, removed and synced by hand with <code>memhouse provider</code>; this page shows where each stands. A provider's credential is never stored: its settings name the environment variable that holds it.</p>
+    <div id="providers"></div>
+    <h2 id="provider-ids-title" hidden>Id map</h2>
+    <div id="provider-ids"></div>
+    <button type="button" id="provider-ids-more" hidden>More</button>
   </section>
 
   <section id="tab-status" class="tab" hidden>
