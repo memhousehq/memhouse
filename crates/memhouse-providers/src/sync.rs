@@ -251,6 +251,15 @@ impl Syncer {
             }
         }
         let store = &self.engine.store;
+        // A principal's id is unique across tenants, and a provider's principal is named after
+        // the provider: when another tenant has a principal of that id, the grant below would
+        // be refused, after the row was stored. Looked at first, so that a refused add leaves
+        // no row and no audit event. (A look, then a write: a principal of that id made by
+        // another tenant in between still leaves a row, which a later `add` or `remove` of
+        // this provider deals with.)
+        if store.principal_get(&principal_id(name)).await?.is_some_and(|p| p.tenant != tenant) {
+            return Err(error::conflict(format!("the id {} is taken: choose another name for this provider (--name)", principal_id(name))));
+        }
         // As the stores keep it (microseconds): the row this call would create is known again
         // by its time of creation.
         let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap_or_else(Utc::now);
@@ -286,19 +295,34 @@ impl Syncer {
             can_commit: true,
             ..Default::default()
         };
+        // A limit that is the engine's, not this call's: `principal_put` reads the principal,
+        // changes the grant and writes the whole principal back, for every caller. A disable
+        // that lands between its read and its write is written over. What narrows it here: the
+        // grant is only made once the store accepted the row, and a sync reads the principal
+        // again before each record it writes.
         let p = self.engine.principal_put(tenant, &rec.principal_id, &grant, by).await?;
         if created && p.disabled_at.is_some() {
             self.engine.principal_set_disabled(tenant, &rec.principal_id, false, by).await?;
         }
-        // Due now. Written as a sync writes its schedule, under a lease taken for it: a sync
-        // that is under way sets the due time itself when it ends.
+        // Due now, when the provider has no due time (one that has keeps it). Written as a
+        // sync writes its schedule, under a lease taken for the one write and a second long,
+        // so that a write that failed can be tried again at once.
         if rec.enabled && rec.next_due_at.is_none() {
-            if let Some(lease) = store.provider_lease(tenant, name, Utc::now(), LEASE_SECS).await? {
+            if let Some(lease) = store.provider_lease(tenant, name, Utc::now(), 1).await? {
                 let at = store.provider_get(tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} was removed while it was added")))?;
-                store.provider_progress(tenant, name, &at.state, Some(at.next_due_at.unwrap_or(now)), lease, true, LEASE_SECS).await?;
+                store.provider_progress(tenant, name, &at.state, Some(at.next_due_at.unwrap_or(now)), lease, true, 1).await?;
             }
         }
-        store.provider_get(tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} was removed while it was added")))
+        let rec = store.provider_get(tenant, name).await?.ok_or_else(|| error::not_found(format!("provider {name} was removed while it was added")))?;
+        // Not an answer of success for a provider the scheduler would never take: the lease
+        // was not free (a sync of it is under way and sets the due time when it ends, or an
+        // earlier try stopped in the middle), so the same `add` is to be made again.
+        if rec.enabled && rec.next_due_at.is_none() {
+            return Err(error::conflict(format!(
+                "provider {name} is stored but not scheduled yet (a sync of it holds its lease): run the same `memhouse provider add` again in a moment"
+            )));
+        }
+        Ok(rec)
     }
 
     /// Remove a provider and its id map. The records it wrote stay (they are the tenant's
@@ -914,6 +938,16 @@ impl Syncer {
         let erased = |run: &Run<'_>| Self::row(run, o, &f.facet, subject, (None, None, ExternalStatus::Erased), at);
         let closed = |run: &Run<'_>| Self::row(run, o, &facet, subject, (None, None, ExternalStatus::Deleted), at);
         // A copy begun for another owner, or for another state of the fact, is not this one's.
+        //
+        // Known limits of a move that was interrupted and meets a second event before it is
+        // recovered (stated in the providers guide):
+        // - The last map write failed after the old record was forgotten, and the fact reads
+        //   differently when the object comes by again: the committed copy is given up here
+        //   as one for another state, the old record is found gone, and the fact becomes
+        //   `erased`, in no subject, although nobody deleted it here.
+        // - The copy was held back by the gate and the write of its row failed, and the
+        //   object is deleted outside before it comes by again: the deletion forgets the
+        //   records the map names, and the copy that waits stays in the new subject.
         let mut copy = copy;
         if let Some(c) = copy.filter(|c| c.subject != subject || c.content_hash.as_deref() != Some(hash)) {
             if !c.status.is_tombstone() && !self.abandon_copy(run, o, c).await? {
@@ -933,7 +967,12 @@ impl Syncer {
             }
             Some((c, status @ (ExternalStatus::Pending | ExternalStatus::Active))) => {
                 let there = match c.record_id {
-                    Some(id) => self.engine.get_record(&tenant, id).await?,
+                    Some(id) => match self.engine.get_record(&tenant, id).await? {
+                        // Corrected here since (the console's edit, a reviewer's wording): the
+                        // copy is the current version of that chain, as for any fact.
+                        Some(m) if m.status == MemoryStatus::Superseded => self.head_of(&tenant, &m.subject, id).await?,
+                        other => other,
+                    },
                     None => None,
                 };
                 let waits = there.as_ref().is_some_and(|m| matches!(m.status, MemoryStatus::Candidate | MemoryStatus::Quarantined));
@@ -1044,6 +1083,10 @@ impl Syncer {
     /// Give up the copy of a move that is not going on (the object has another owner again,
     /// or the fact reads differently): its record is forgotten and its row closed. False
     /// when the authorizer refused; the row then stays for the next try.
+    ///
+    /// Known limit: a copy that a legal hold keeps is closed as `deleted` like any other. Its
+    /// record stays until the hold is released (the deletion request made here is carried
+    /// out then), and the map does not count it as held in the meantime.
     async fn abandon_copy(&self, run: &mut Run<'_>, o: &ObjectRef, copy: &ExternalId) -> anyhow::Result<bool> {
         if let Some(id) = copy.record_id {
             if self.forget_record(run, id).await?.is_none() {
@@ -1102,9 +1145,12 @@ impl Syncer {
     /// - A subject that holds any record again (one written there after the deletion, by
     ///   anyone) keeps its object's rows `held`: what is counted is the subject as it is,
     ///   not the records the deletion covered. The counts can overstate holds in both cases.
-    /// - The whole map of the provider is read, page by page, whenever it has a held row:
-    ///   the stores page the map by key, not by status. Legal holds are rare and the pass
-    ///   is skipped without one; a large map with a hold that lasts pays for it every sync.
+    /// - The whole map of the provider is read, page by page, at the end of every finished
+    ///   sync for as long as it has any `held` row: the stores page the map by key, not by
+    ///   status. That is not only while a hold lasts. The rows of the first two limits stay
+    ///   `held` after the release, and with them the pass goes on. Without a held row it is
+    ///   skipped. The one way to be rid of such rows is to remove the provider and add it
+    ///   again, which starts a new map (and forgets its tombstones).
     async fn settle_held(&self, run: &Run<'_>) -> anyhow::Result<()> {
         let (tenant, name) = (run.rec.tenant.as_str(), run.rec.name.as_str());
         if !self.engine.store.external_id_counts(tenant, name).await?.iter().any(|(s, n)| *s == ExternalStatus::Held && *n > 0) {
@@ -1336,5 +1382,62 @@ mod tests {
         let anew = syncer.add(AddProvider { tenant: None, name: "hubspot".into(), kind: "hubspot".into(), config: config("hubspot:") }, "admin:test").await.unwrap();
         assert!(engine.store.principal_get(&id).await.unwrap().unwrap().disabled_at.is_none());
         assert!(anew.next_due_at.is_some_and(|t| t <= Utc::now()) && anew.lease_until.is_none() && anew.enabled);
+    }
+
+    #[tokio::test]
+    async fn an_add_whose_principal_id_another_tenant_has_leaves_no_row_and_no_audit_event() {
+        let (syncer, _dir) = syncer().await;
+        let engine = syncer.engine.clone();
+        // Another tenant has a provider, and so a principal, of the name this one asks for.
+        let theirs = memhouse_core::admin::PrincipalRequest { subjects: vec!["zendesk:*".into()], can_commit: true, ..Default::default() };
+        engine.principal_put("globex", &principal_id("zendesk"), &theirs, "admin:globex").await.unwrap();
+        let config = ProviderConfig { secret_env: "CRM_TOKEN".into(), subject_prefix: "zendesk:".into(), ..Default::default() };
+        for _ in 0..2 {
+            let e = syncer.add(AddProvider { tenant: None, name: "zendesk".into(), kind: "hubspot".into(), config: config.clone() }, "admin:test").await.unwrap_err();
+            assert_eq!(error::code_of(&e), ErrorCode::Conflict, "{e:#}");
+        }
+        assert!(engine.store.provider_get(T, "zendesk").await.unwrap().is_none(), "a refused add stores no provider");
+        let log = engine.store.audit_log(T, 100).await.unwrap();
+        assert_eq!(log.iter().filter(|a| a.action == "provider.add").count(), 1, "only the add of the first provider is in the log");
+    }
+
+    #[tokio::test]
+    async fn an_add_does_not_answer_success_for_a_provider_without_a_due_time() {
+        let (syncer, _dir) = syncer().await;
+        let store = syncer.engine.store.clone();
+        let config = || ProviderConfig { secret_env: "CRM_TOKEN".into(), subject_prefix: "second:".into(), ..Default::default() };
+        // A provider whose row was stored and whose due time was not (an add that stopped
+        // there), and whose lease is not free.
+        let now = Utc::now();
+        let row = ProviderRecord {
+            tenant: T.into(),
+            name: "second".into(),
+            kind: "hubspot".into(),
+            principal_id: principal_id("second"),
+            config: config(),
+            enabled: true,
+            state: SyncState { status: "never".into(), ..Default::default() },
+            next_due_at: None,
+            lease_until: None,
+            created_at: now,
+            created_by: "admin:test".into(),
+            updated_at: now,
+        };
+        let audit = AuditEntry { actor: "admin:test".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: json!({ "provider": "second" }) };
+        store.provider_configure(&row, &audit).await.unwrap();
+        let lease = store.provider_lease(T, "second", Utc::now(), LEASE_SECS).await.unwrap().unwrap();
+        let again = AddProvider { tenant: None, name: "second".into(), kind: "hubspot".into(), config: config() };
+        let e = syncer.add(again.clone(), "admin:test").await.unwrap_err();
+        assert_eq!(error::code_of(&e), ErrorCode::Conflict, "not scheduled is not success: {e:#}");
+        assert!(format!("{e:#}").contains("again"));
+        // The lease is free again: the same add makes the provider due.
+        store.provider_progress(T, "second", &row.state, None, lease, true, LEASE_SECS).await.unwrap();
+        let rec = syncer.add(again.clone(), "admin:test").await.unwrap();
+        let due = rec.next_due_at.expect("due");
+        assert!(due <= Utc::now() && rec.lease_until.is_none());
+        // And one more add leaves the due time where it is.
+        let later = store.provider_get(T, "second").await.unwrap().unwrap();
+        assert_eq!(syncer.add(again, "admin:test").await.unwrap().next_due_at, later.next_due_at);
+        assert_eq!(later.next_due_at, Some(due));
     }
 }
