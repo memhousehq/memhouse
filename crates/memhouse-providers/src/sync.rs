@@ -373,11 +373,14 @@ impl Syncer {
             memory_id: None,
             detail: json!({ "provider": name, "kind": rec.kind, "principal": rec.principal_id }),
         };
-        let removed = self.engine.store.provider_delete(&tenant, name, &audit).await?;
-        if removed && self.engine.store.principal_get(&rec.principal_id).await?.is_some_and(|p| p.tenant == tenant && p.disabled_at.is_none()) {
+        // The principal first, the row after. Should the second step fail, the provider is
+        // still there with a principal that cannot write, and the removal can be run again;
+        // the other way round the row would be gone, a second run would find nothing to
+        // remove, and the principal would stay enabled.
+        if self.engine.store.principal_get(&rec.principal_id).await?.is_some_and(|p| p.tenant == tenant && p.disabled_at.is_none()) {
             self.engine.principal_set_disabled(&tenant, &rec.principal_id, true, by).await?;
         }
-        Ok(removed)
+        self.engine.store.provider_delete(&tenant, name, &audit).await
     }
 
     /// Remove a provider that no sync is running, for a removal that goes on to delete what
