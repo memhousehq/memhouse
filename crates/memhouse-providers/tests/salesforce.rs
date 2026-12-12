@@ -101,6 +101,9 @@ async fn a_long_reading_keeps_its_mark_behind_the_moment_it_reached_recent_rows(
     // The first page is read seconds after its rows were stamped.
     let one = p.pull(None, 2).await.unwrap();
     assert_eq!(one.changes.len(), 2);
+    // Pulled again a moment later, the same page gives the same cursor.
+    now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(None, 2).await.unwrap(), one);
     // The reading goes on for long (a rate limit, a large account), and rows keep changing.
     for _ in 0..70 {
         account.update("account", &id(5), json!({ "Industry": "Retail" }));

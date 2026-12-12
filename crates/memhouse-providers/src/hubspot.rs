@@ -49,6 +49,13 @@ const SEARCH_WINDOW: usize = 10_000;
 /// stretch on (`Cursor::recent`), the watermark stays this far behind that page's reading
 /// and behind the newest change seen. It rests on this machine's clock and HubSpot's agreeing
 /// to well within the margin.
+///
+/// What the rule does not cover: it takes a page to hold everything that sorts into it. A
+/// search is paged by offset, and an object that changes between two pages moves to the end
+/// of the order, so the objects after it shift up by one and one of them can fall between
+/// the pages, however old its own change is. The mock account shows this; how HubSpot's
+/// search behaves under concurrent changes is not established here. Such an object is
+/// handed over when it changes again or by a full sync.
 pub const SEARCH_LAG_MS: i64 = 60_000;
 
 /// The time now, in milliseconds: this machine's clock, or a test's.
@@ -102,9 +109,10 @@ struct Cursor {
     /// Set while more objects than the search window holds share one last-modified time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bucket: Option<Bucket>,
-    /// When (this machine's clock, milliseconds) the query under way first read a page with a
-    /// change from the last [`SEARCH_LAG_MS`] before that reading; 0 while it has read none.
-    /// From then on the index may be missing objects of what is being read.
+    /// The newest change seen when the query under way first read a page with a change from
+    /// the last [`SEARCH_LAG_MS`] before that reading (by this machine's clock); 0 while it
+    /// has read none. From that reading on the index may be missing objects of what is
+    /// being read, and this time is no later than it.
     #[serde(default, skip_serializing_if = "is_zero")]
     recent: i64,
 }
@@ -375,9 +383,13 @@ impl ContextProvider for HubSpot {
             }
             // This page reaches into the stretch the index may still be filling: from here
             // on the watermark stays behind this reading (see SEARCH_LAG_MS).
-            let now = (self.now)();
-            if c.recent == 0 && c.seen > now - SEARCH_LAG_MS {
-                c.recent = now;
+            // What is kept is the newest change seen, not the clock's reading: it is no later
+            // than this reading, so the watermark only stays further back, and pulling the same
+            // page again gives the same cursor however the clock moved meanwhile. (One moment
+            // is left at which two pulls of one page differ: when its newest change passes
+            // out of the margin between them. Their changes are the same.)
+            if c.recent == 0 && c.seen > (self.now)() - SEARCH_LAG_MS {
+                c.recent = c.seen;
             }
             let next = id_of(&v["paging"]["next"], "after");
             // Near the search window's end the query cannot be paged further.

@@ -126,7 +126,9 @@ async fn a_saved_offset_is_continued_with_any_page_size() {
     let account = MockAccount::start(TOKEN).await;
     account.search_window(6);
     let ids: Vec<String> = (0..9).map(|i| account.create("contact", json!({ "firstname": format!("P{i}") }))).collect();
-    let p = contacts(&account, 6);
+    // A fixed clock, an hour after the account's changes: none of them is recent, so what is
+    // tested is the offset alone (a window that ends within recent changes ends the round).
+    let p = contacts(&account, 6).with_clock(|| ACCOUNT_START_MS + 3_600_000);
     // Three pulls of one contact each leave the offset at 3 of a window of 6.
     let (mut got, mut cursor) = (vec![], None::<String>);
     for _ in 0..3 {
@@ -206,4 +208,27 @@ async fn a_set_of_one_timestamp_is_not_passed_while_the_index_may_be_missing_som
     let before = account.requests();
     let (idle, _) = drain(&p, cursor, 2).await.unwrap();
     assert!(idle.is_empty() && account.requests() - before <= 2, "{idle:?} after {} requests", account.requests() - before);
+}
+
+#[tokio::test]
+async fn a_recent_page_pulled_again_gives_the_same_cursor_whatever_the_clock_says() {
+    let account = MockAccount::start(TOKEN).await;
+    for i in 0..5 {
+        account.create("contact", json!({ "firstname": format!("R{i}") }));
+    }
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(ACCOUNT_START_MS + 15_000));
+    let clock = now.clone();
+    let p = contacts(&account, 10_000).with_clock(move || clock.load(std::sync::atomic::Ordering::SeqCst));
+    // A page of changes that are seconds old, with more to come after it.
+    let one = p.pull(None, 2).await.unwrap();
+    assert!(one.next_cursor.contains("\"recent\""), "the page reaches into the last minute: {}", one.next_cursor);
+    // The same pull a moment later, and seconds later: the account has not changed.
+    now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(None, 2).await.unwrap(), one);
+    now.fetch_add(20_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(None, 2).await.unwrap(), one);
+    // And the page after it, from the same cursor.
+    let two = p.pull(Some(&one.next_cursor), 2).await.unwrap();
+    now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(Some(&one.next_cursor), 2).await.unwrap(), two);
 }

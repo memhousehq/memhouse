@@ -71,6 +71,9 @@ async fn a_long_listing_keeps_since_behind_the_moment_it_reached_recent_changes(
     // The first page is read seconds after its customers changed.
     let one = p.pull(None, 2).await.unwrap();
     assert!(!one.done && one.changes.len() == 2);
+    // Pulled again a moment later, the same page gives the same cursor.
+    now.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.pull(None, 2).await.unwrap(), one);
     // The listing goes on for long, and customers keep changing.
     for _ in 0..70 {
         account.update("customer", &ids[4], json!({ "orders_count": 2 }));
