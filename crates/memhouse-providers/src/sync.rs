@@ -1113,10 +1113,31 @@ impl Syncer {
         let tenant = run.rec.tenant.clone();
         let mut versions = vec![id];
         if let Some(m) = self.engine.get_record(&tenant, id).await? {
-            // The subject's records, every status: the links run between them.
-            let mut all = vec![];
+            // The subject's records, every status, straight from the store: the links run
+            // between them. Not the list a reader gets, which leaves out records with a
+            // label the policy denies; a version is deleted whatever its labels.
+            let mut all: Vec<Memory> = vec![];
             loop {
-                let page = self.engine.list(Some(tenant.clone()), Some(m.subject.clone()), None, 1000, all.len(), true).await?;
+                let page = self
+                    .engine
+                    .store
+                    .list(&ListQuery {
+                        tenant: tenant.clone(),
+                        subject: Some(m.subject.clone()),
+                        kinds: None,
+                        include_inactive: true,
+                        limit: 1000,
+                        offset: all.len(),
+                        before: None,
+                        denied_labels: vec![],
+                        scope: Scope::default(),
+                        shared_agents: vec![],
+                        session: None,
+                        tags: None,
+                        live_at: None,
+                        fresh_only: false,
+                    })
+                    .await?;
                 let n = page.len();
                 all.extend(page);
                 if n < 1000 {
@@ -1140,8 +1161,11 @@ impl Syncer {
                 }
             }
         }
+        // The record the map names goes last, and each other one before those it was found
+        // through: should the run stop in between, what is left is still linked to the record
+        // the map names, and the next run finds it again.
         let mut status = ExternalStatus::Deleted;
-        for version in versions {
+        for version in versions.into_iter().rev() {
             match self.forget_one(run, version).await? {
                 None => return Ok(None),
                 Some(ExternalStatus::Held) => status = ExternalStatus::Held,
