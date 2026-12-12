@@ -54,9 +54,11 @@ pub const LEASE_SECS: u64 = 300;
 /// Pages of ids one comparison reads at most (a snapshot page holds up to 250 ids).
 const SNAPSHOT_PAGES: usize = 20_000;
 /// How often one page of a listing of ids is asked for again after a rate limit, and the
-/// longest one wait: beyond that the sync ends `rate_limited` and the listing starts over.
+/// longest wait that is sat out for it: a longer one, or one more refusal, ends the sync
+/// `rate_limited` and the listing starts over at the next. The wait when the API names none.
 const SNAPSHOT_RETRIES: usize = 3;
 const SNAPSHOT_WAIT_SECS: u64 = 30;
+const SNAPSHOT_DEFAULT_WAIT_SECS: u64 = 2;
 
 /// The lease a run holds, as the store gave it. A record without one (never leased) gets a
 /// value that no row carries, so the store refuses its writes.
@@ -1426,9 +1428,14 @@ impl Syncer {
                     // kept. Giving up at once would start the listing over at the next sync,
                     // and a large account that is limited often would never get through it.
                     // The lease is checked and renewed after each wait (the guard above).
-                    Err(ProviderError::RateLimited { retry_after_secs }) if tries < SNAPSHOT_RETRIES => {
+                    //
+                    // Only when the wait is short. The API's wait is kept in full, never cut:
+                    // a longer one ends the sync `rate_limited` with that wait, as for a pull.
+                    Err(ProviderError::RateLimited { retry_after_secs })
+                        if tries < SNAPSHOT_RETRIES && retry_after_secs.unwrap_or(SNAPSHOT_DEFAULT_WAIT_SECS) <= SNAPSHOT_WAIT_SECS =>
+                    {
                         tries += 1;
-                        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs.unwrap_or(2).clamp(1, SNAPSHOT_WAIT_SECS))).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs.unwrap_or(SNAPSHOT_DEFAULT_WAIT_SECS).max(1))).await;
                     }
                     // The error as the provider gave it: the caller schedules the next try by its kind.
                     Err(e) => return Err(anyhow::Error::new(e)),
