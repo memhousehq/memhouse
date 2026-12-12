@@ -166,9 +166,10 @@ fn allowed_deletions(mapped: usize, max_fraction: f32) -> usize {
     // product of two binary fractions is a hair under it and would round down to 28.
     let text = format!("{}", max_fraction.clamp(0.0, 1.0));
     let (whole, decimals) = text.split_once('.').unwrap_or((&text, ""));
-    let digits: u128 = format!("{whole}{decimals}").parse().unwrap_or(0);
-    let scale = 10u128.pow(decimals.len() as u32);
-    ((mapped as u128 * digits / scale) as usize).max(1)
+    // A share with more decimals than a whole number holds (1e-40) is a share of nothing: the
+    // one object that can always go.
+    let (Ok(digits), Some(scale)) = (format!("{whole}{decimals}").parse::<u128>(), 10u128.checked_pow(decimals.len() as u32)) else { return 1 };
+    ((mapped as u128).saturating_mul(digits) / scale).clamp(1, mapped.max(1) as u128) as usize
 }
 
 /// Why a run stops before a write: the status it ends with, and the reason.
