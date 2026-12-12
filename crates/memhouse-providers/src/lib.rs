@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Context providers (roadmap G23; TPL-07, TR-TPL-06).
+//! Context providers (roadmap G23; TPL-07, TR-TPL-06, PROF-10, TR-MIG-05).
 //!
 //! - [`sync`]: the engine that writes what a connector pulled, through the normal pipeline as
 //!   the provider's own principal, with the external-id map that makes a change supersede
 //!   the old fact and a deletion erase the right subject; and the scheduled job.
 //! - [`hubspot`], [`zendesk`], [`salesforce`], [`shopify`]: the connectors, each an
 //!   implementation of [`memhouse_core::provider::ContextProvider`] over the HTTP seam.
+//! - [`import`]: one-off importers for Mem0 and Zep exports and chat logs, with a report of
+//!   what could not be mapped.
 //! - [`testing`]: mock accounts on a loopback port, for tests and the conformance kit.
 //!
 //! A connector only reads its system. It is handed its credential as a
@@ -14,6 +16,7 @@
 
 pub mod http;
 pub mod hubspot;
+pub mod import;
 pub mod salesforce;
 pub mod shopify;
 pub mod sync;

@@ -1,0 +1,148 @@
+{
+ "conversations": [
+  {
+   "id": "conv-0",
+   "user_id": "cl-00",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Turn 0 of conversation 0.",
+     "timestamp": "2026-03-01T08:00:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 1 of conversation 0.",
+     "timestamp": "2026-03-01T08:01:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 2 of conversation 0.",
+     "timestamp": "2026-03-01T08:02:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 3 of conversation 0.",
+     "timestamp": "2026-03-01T08:03:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 4 of conversation 0.",
+     "timestamp": "2026-03-01T08:04:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 5 of conversation 0.",
+     "timestamp": "2026-03-01T08:05:00Z"
+    }
+   ]
+  },
+  {
+   "id": "conv-1",
+   "user_id": "cl-01",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Turn 0 of conversation 1.",
+     "timestamp": "2026-03-02T08:00:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 1 of conversation 1.",
+     "timestamp": "2026-03-02T08:01:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 2 of conversation 1.",
+     "timestamp": "2026-03-02T08:02:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 3 of conversation 1.",
+     "timestamp": "2026-03-02T08:03:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 4 of conversation 1.",
+     "timestamp": "2026-03-02T08:04:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 5 of conversation 1.",
+     "timestamp": "2026-03-02T08:05:00Z"
+    }
+   ]
+  },
+  {
+   "id": "conv-2",
+   "user_id": "cl-02",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Turn 0 of conversation 2.",
+     "timestamp": "2026-03-03T08:00:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 1 of conversation 2.",
+     "timestamp": "2026-03-03T08:01:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 2 of conversation 2.",
+     "timestamp": "2026-03-03T08:02:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 3 of conversation 2.",
+     "timestamp": "2026-03-03T08:03:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 4 of conversation 2.",
+     "timestamp": "2026-03-03T08:04:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 5 of conversation 2.",
+     "timestamp": "2026-03-03T08:05:00Z"
+    }
+   ]
+  },
+  {
+   "id": "conv-3",
+   "user_id": "cl-03",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Turn 0 of conversation 3.",
+     "timestamp": "2026-03-04T08:00:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 1 of conversation 3.",
+     "timestamp": "2026-03-04T08:01:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 2 of conversation 3.",
+     "timestamp": "2026-03-04T08:02:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 3 of conversation 3.",
+     "timestamp": "2026-03-04T08:03:00Z"
+    },
+    {
+     "role": "user",
+     "content": "Turn 4 of conversation 3.",
+     "timestamp": "2026-03-04T08:04:00Z"
+    },
+    {
+     "role": "assistant",
+     "content": "Turn 5 of conversation 3.",
+     "timestamp": "2026-03-04T08:05:00Z"
+    }
+   ]
+  }
+ ]
+}

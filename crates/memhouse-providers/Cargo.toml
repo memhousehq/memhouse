@@ -1,6 +1,6 @@
 [package]
 name = "memhouse-providers"
-description = "Context providers for MemHouse: the sync engine that writes what a connector pulls through the normal pipeline as its own principal, and connectors for HubSpot, Zendesk, Salesforce and Shopify"
+description = "Context providers for MemHouse: the sync engine that writes what a connector pulls through the normal pipeline as its own principal, connectors for HubSpot, Zendesk, Salesforce and Shopify, and importers for Mem0 and Zep exports and chat logs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

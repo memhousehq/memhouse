@@ -20,6 +20,7 @@ memhouse-core.workspace = true
 memhouse-store-postgres.workspace = true
 memhouse-store-sqlite.workspace = true
 memhouse-models.workspace = true
+memhouse-providers.workspace = true
 memhouse-server.workspace = true
 memhouse-bench.workspace = true
 anyhow.workspace = true
