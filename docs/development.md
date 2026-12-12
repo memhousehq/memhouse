@@ -325,7 +325,12 @@ shows each):
   reaches into the margin on, the watermark stays the margin behind that reading, and where
   that would stop a listing from getting on, the listing ends for the round and is asked
   again in the next. A set of objects with one timestamp that is larger than the API pages
-  through needs a second key to page by.
+  through needs a second key to page by. The rule takes for granted that a page holds
+  everything that sorts into it, which paging by offset does not give when objects change
+  between two pages (one that changes moves to the end of the order, and another can fall
+  between the pages however old its change is). The mock account shows that; what HubSpot's
+  search does under concurrent changes is not established. A margin by age is no remedy for
+  it: page by a key that does not move where the API offers one.
 
 ### Add an embedding or rerank provider
 
