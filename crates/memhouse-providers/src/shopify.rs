@@ -134,7 +134,12 @@ impl ContextProvider for Shopify {
         let limit = limit.clamp(1, 250);
         // With `page_info` the API takes no other filter: the page continues the listing it began.
         let query = match (&c.page_info, &c.since) {
-            (Some(p), _) => format!("&page_info={}", enc(p)),
+            // As the `Link` header gave it, percent-escapes and all: escaping it again would
+            // make it another token (`%3D` would arrive as `%3D`, not as `=`). Only what can
+            // stand in a query value is let through, so a cursor from elsewhere adds nothing
+            // to the request.
+            (Some(p), _) if p.chars().all(|ch| ch.is_ascii_alphanumeric() || "%-._~:+".contains(ch)) => format!("&page_info={p}"),
+            (Some(_), _) => return Err(ProviderError::Invalid("the cursor is not one this provider gave".into())),
             (None, Some(s)) => format!("&updated_at_min={}", enc(s)),
             (None, None) => String::new(),
         };
@@ -177,8 +182,17 @@ impl ContextProvider for Shopify {
             return Err(ProviderError::Invalid("the cursor is not one this provider gave".into()));
         }
         let (v, _) = self.api.get(&format!("/admin/api/{API}/customers.json?fields=id&limit=250&since_id={since}")).await?;
+        let rows = v["customers"].as_array().map_or(0, Vec::len);
         let ids: Vec<String> = v["customers"].as_array().into_iter().flatten().filter_map(|c| id_of(c, "id")).collect();
-        let next_cursor = (ids.len() == 250).then(|| ids.last().cloned()).flatten();
+        // The listing has ended when a page comes back empty, not when one is short: `limit`
+        // is the most a page holds, and a page may hold fewer with more to come. A customer
+        // left out here is taken for deleted, so the end is not guessed from a count. The next
+        // page is asked for after the largest id of this one (`since_id` lists by id).
+        let next_cursor = match ids.iter().filter_map(|id| id.parse::<u64>().ok()).max() {
+            Some(last) => Some(last.to_string()),
+            None if rows == 0 => None,
+            None => return Err(ProviderError::Invalid("a page of customers without one usable id: the listing cannot be continued".into())),
+        };
         Ok(IdPage { ids, next_cursor })
     }
 }
@@ -202,5 +216,8 @@ mod tests {
         assert_eq!(next_page(Some(link)).as_deref(), Some("nexttok"));
         assert_eq!(next_page(Some("<https://shop.example/x?page_info=p>; rel=\"previous\"")), None);
         assert_eq!(next_page(None), None);
+        // The token is kept as the header has it, escapes included: it is sent back unchanged.
+        let padded = "<https://shop.example/admin/api/2025-01/customers.json?limit=2&page_info=eyJsYXN0IjoxfQ%3D%3D>; rel=\"next\"";
+        assert_eq!(next_page(Some(padded)).as_deref(), Some("eyJsYXN0IjoxfQ%3D%3D"));
     }
 }

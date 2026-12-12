@@ -57,6 +57,9 @@ async fn a_cursor_of_another_selection_starts_its_round_again_with_the_marks_kep
     // And by one that pulls everything again: the round starts over, and reaches the cases.
     let (ids, _) = drain(&all, cursor, 10).await.unwrap();
     assert!(ids.iter().any(|id| id == "500000000000000001"), "{ids:?}");
+    // A text that parses as a cursor but names nothing this provider reads is refused, not
+    // taken for a start.
+    assert!(matches!(all.pull(Some("{}"), 10).await, Err(ProviderError::Invalid(_))));
     // A cursor of its own selection that names no query is still refused.
     let foreign = two.next_cursor.replace("\"step\":2", "\"step\":9");
     assert!(matches!(all.pull(Some(&foreign), 10).await, Err(ProviderError::Invalid(_))));
