@@ -33,6 +33,40 @@ pub struct Config {
     pub siem: SiemConfig,
     /// Context providers: scheduling and limits of their syncs (G23).
     pub providers: ProvidersConfig,
+    /// Template packages: the keys whose signatures are trusted, and the registry (G24).
+    pub templates: TemplatesConfig,
+}
+
+/// Template packages (G24; TPL-01, TR-TPL-01, PK-06): whose signatures this installation
+/// trusts, and where its registry is. Only public keys are ever configured: a signing key is
+/// read from a file the operator names to `memhouse template sign`, and from nowhere else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TemplatesConfig {
+    /// Public keys whose signature makes a package installable without `--allow-unsigned`,
+    /// each written `ed25519:<64 hex characters>` (as `memhouse template keygen` prints it).
+    /// Empty by default: only the built-in templates are trusted.
+    pub trusted_keys: Vec<String>,
+    /// The directory of the local template registry (`<registry_dir>/<name>/<version>/`).
+    /// Empty (the default) means `templates` under the MemHouse home.
+    pub registry_dir: String,
+}
+
+impl TemplatesConfig {
+    /// The registry directory in force.
+    pub fn registry(&self) -> PathBuf {
+        if self.registry_dir.trim().is_empty() {
+            home_dir().join("templates")
+        } else {
+            PathBuf::from(self.registry_dir.trim())
+        }
+    }
+
+    /// The trusted keys, parsed. A key that does not read is an error, never a key left out:
+    /// an operator must not believe a key is trusted (or not) when it is not.
+    pub fn keys(&self) -> anyhow::Result<Vec<crate::template_pkg::PublicKey>> {
+        self.trusted_keys.iter().map(|k| crate::template_pkg::PublicKey::parse(k).map_err(|e| anyhow::anyhow!("templates.trusted_keys: {e}"))).collect()
+    }
 }
 
 /// Context providers (G23; TPL-07, TR-TPL-06): how `memhouse serve` schedules the connectors
@@ -953,6 +987,7 @@ impl Config {
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");
         anyhow::ensure!(p.max_pages_per_run >= 1 && p.http_timeout_secs >= 1, "providers.max_pages_per_run and providers.http_timeout_secs are at least 1");
+        self.templates.keys()?;
         // T3: a wildcard would let any page call the API from a visitor's browser.
         for o in &self.server.cors_origins {
             let rest = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://"));
@@ -1057,6 +1092,12 @@ impl Config {
         }
         if let Some(v) = var("MEMHOUSE_LANGUAGES") {
             self.language.enabled = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+        if let Some(v) = var("MEMHOUSE_TEMPLATES_DIR") {
+            self.templates.registry_dir = v;
+        }
+        if let Some(v) = var("MEMHOUSE_TEMPLATE_KEYS") {
+            self.templates.trusted_keys = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
         if let Some(v) = var("MEMHOUSE_LANGUAGE_PACKS_DIR") {
             self.language.packs_dir = v;

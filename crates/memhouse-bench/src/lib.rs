@@ -33,6 +33,7 @@ mod scratch;
 pub mod suites;
 pub mod synth;
 mod telemetry_checks;
+mod template_checks;
 mod tier_checks;
 mod type_checks;
 

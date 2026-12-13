@@ -1,0 +1,2 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+The subject is the customer. Recall before replying. Remember the customer's environment and plan as `semantic`, communication preferences as `preference`, every promise made to the customer as `commitment` (with the due date in the text), and issue/resolution pairs tagged `issue` and `resolution`. Never store payment details or passwords. When an issue is resolved or a plan changes, supersede the old memory with revise.

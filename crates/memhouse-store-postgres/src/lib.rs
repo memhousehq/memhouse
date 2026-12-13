@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod governance;
 mod provider;
+mod template;
 mod transfer;
 
 /// A statement `format!`ted from this file's constants, numbers and fixed column names only;
@@ -1842,6 +1843,8 @@ impl Store for PgStore {
         self.migrate_v12().await?;
         // v13 (G23): context providers and the external-id map.
         sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
+        // v14 (G24): template installs.
+        sqlx::raw_sql(template::SCHEMA_V14_DDL).execute(&self.pool).await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -2486,6 +2489,22 @@ impl Store for PgStore {
 
     async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
         self.external_live_objects(tenant, provider, object, after, limit).await
+    }
+
+    async fn template_install_apply(&self, change: &memhouse_core::template_install::TemplateChange, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<()> {
+        self.template_apply(change, audit).await
+    }
+
+    async fn template_install_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_active(tenant).await
+    }
+
+    async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_one(tenant, id).await
+    }
+
+    async fn template_installs(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::template_install::TemplateInstall>> {
+        self.template_list(tenant, limit).await
     }
 
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {

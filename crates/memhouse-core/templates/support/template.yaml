@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# The built-in "support" template as a template package (docs/templates.md). Compiled into the
+# binary: `memhouse template show support` prints it, `memhouse template install support` installs it.
+format: 1
+name: support
+version: 1.0.0
+title: Customer support
+description: "Customer support: the customer's environment, plan, preferences, commitments, issues and resolutions."
+subject_hint: "customer:<account-or-contact-id>"
+default_subject: "customer:unknown"
+redact: [secret, card, ssn, iban]
+recency_weight: 0.05
+tags: [issue, resolution, plan, sentiment, environment, escalation]

@@ -63,14 +63,14 @@ replace the defaults without touching the engine.
 | `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries; `event_dates`, the rules that resolve a statement's relative time phrases to the day, week, month or year they name |
 | `core/src/pack.rs` | the last steps of a recall: scoring by policy weights, near-duplicate removal, the token budget, rendering (plain, Markdown, XML, and the `context` block with the answer instructions) |
 | `core/src/enrich.rs` | enrichment workers, prompt, robust JSON parsing, cost tracking |
-| `core/src/templates.rs` | the five use-case templates |
+| `core/src/templates.rs`, `template_pkg.rs`, `template_install.rs` | the five built-in templates as embedded packages (`core/templates/<name>/`); the package format, its digest, Ed25519 signatures and the local registry; install, upgrade and rollback for a tenant ([templates.md](templates.md)) |
 | `core/src/config.rs` | every config key, its default and its environment override |
 | `store-postgres/src/lib.rs` | schema, the single-statement hybrid search, the audit chain, cascading deletes |
 | `server/src/lib.rs` / `mcp.rs` | routes, auth middleware, MCP tools |
 | `core/src/policy.rs` | policy specs, the compiler and its precedence checks, the per-type rules (gate, retention, retrieval, access), versions, diff, approval and rollback |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (107 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (110 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -405,24 +405,48 @@ version strings). For an injection pattern, also add the benign phrasing it must
 
 ### Add a template
 
-Add a `Template` to `TEMPLATES` in [`templates.rs`](../crates/memhouse-core/src/templates.rs):
+A template is a [package](templates.md): a directory with a manifest, the agent's guidance and,
+optionally, a policy and evaluation suites. You do not need to change MemHouse to add one:
+write the directory, sign it and install it.
 
-```rust
-Template {
-    name: "hr",
-    title: "HR assistant",
-    subject_hint: "employee:<hris-id>",
-    default_subject: "employee:unknown",
-    redact: &["secret", "card", "ssn", "iban", "email", "phone"],
-    recency_weight: 0.02,
-    tags: &["benefit", "leave", "policy-question", "case"],
-    guidance: "The subject is the employee. Remember open cases and promised follow-ups as `commitment`, \
-               benefit choices as `semantic`. Never store health details or compensation figures.",
-},
+```bash
+mkdir hr && cd hr
+cat > template.yaml <<'YAML'
+format: 1
+name: hr
+version: 1.0.0
+title: HR assistant
+subject_hint: "employee:<hris-id>"
+default_subject: "employee:unknown"
+redact: [secret, card, ssn, iban, email, phone]
+recency_weight: 0.02
+tags: [benefit, leave, policy-question, case]
+YAML
+cat > guidance.md <<'MD'
+The subject is the employee. Remember open cases and promised follow-ups as `commitment`,
+benefit choices as `semantic`. Never store health details or compensation figures.
+MD
+cat > policy.yaml <<'YAML'
+ranking:
+  recency_weight: 0.02
+redaction:
+  categories: [secret, card, ssn, iban, email, phone]
+YAML
+cd ..
+memhouse template pack ./hr                       # checks it and prints its digest
+memhouse template sign ./hr --key ~/keys/templates.key
+memhouse template install ./hr
 ```
 
-`guidance` is sent to the agent in MCP `initialize`, so write it as an instruction to the agent.
-`memhouse up --template hr` and `memhouse agents` pick the new template up automatically.
+`guidance.md` is sent to the agent in MCP `initialize`, so write it as an instruction to the
+agent. The policy can only make governance stricter; `memhouse template install` says which
+setting a refused one would loosen.
+
+To add a **built-in** template, add its directory under
+[`crates/memhouse-core/templates/`](../crates/memhouse-core/templates) and list it in
+`EMBEDDED` in [`templates.rs`](../crates/memhouse-core/src/templates.rs). `memhouse up
+--template hr`, `memhouse agents` and `memhouse template list` then pick it up. The tests of
+that file read every built-in package and compile its policy.
 
 ### Feed data from other systems (context providers)
 

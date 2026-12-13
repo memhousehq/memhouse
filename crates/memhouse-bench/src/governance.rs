@@ -1146,6 +1146,10 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // supersede on change, deletion as an erasure, legal hold, credentials, imports (G23).
     checks.extend(crate::provider_checks::run(engine).await);
 
+    // Template packages: signatures and trust, install, upgrade and rollback through the
+    // policy versioning, and that a template is a tenant's own (G24).
+    checks.extend(crate::template_checks::run(engine).await);
+
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
         engine.forget_subject(None, &s(name), Some("bench".into())).await?;

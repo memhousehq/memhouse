@@ -744,6 +744,27 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store cannot be migrated to")
     }
 
+    // ---- template installs (G24, schema v14) ----
+
+    /// One transaction of a template command (TPL-01): the status changes of `change.set`, in
+    /// order, then the new row, then the audit event. A status change names the status the
+    /// row must have: if a row has another (a command ran meanwhile), or a tenant would have
+    /// two active installs, nothing is written and the error is a conflict.
+    async fn template_install_apply(&self, _change: &crate::template_install::TemplateChange, _audit: &crate::intake::AuditEntry) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no template installs")
+    }
+    /// The install that is active for a tenant, if one is.
+    async fn template_install_active(&self, _tenant: &str) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
+        Ok(None)
+    }
+    async fn template_install_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
+        Ok(None)
+    }
+    /// A tenant's installs in any state, newest first.
+    async fn template_installs(&self, _tenant: &str, _limit: usize) -> anyhow::Result<Vec<crate::template_install::TemplateInstall>> {
+        Ok(vec![])
+    }
+
     // ---- context providers (G23, schema v13) ----
 
     /// Store a provider's whole row, new or replaced (its configuration, principal, state,

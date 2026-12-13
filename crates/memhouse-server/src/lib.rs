@@ -331,6 +331,11 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/policies/diff", post(policy_diff))
         .route("/v1/policies/rollback", post(policy_rollback))
         .route("/v1/policies/{version}/approve", post(policy_approve))
+        // Template packages (G24): what is installed and available; install, upgrade, rollback.
+        .route("/v1/templates", get(templates))
+        .route("/v1/templates/{name}/install", post(template_install))
+        .route("/v1/templates/{name}/upgrade", post(template_upgrade))
+        .route("/v1/templates/{name}/rollback", post(template_rollback))
         // Pre-v1 aliases (see `openapi::DEPRECATED`)
         .route("/v1/memories", post(remember_legacy).get(list))
         .route("/v1/subjects/{subject}", axum::routing::delete(erase_subject))
@@ -600,6 +605,30 @@ async fn policy_approve(Who(c): Who, PathParam(version): PathParam<u32>) -> ApiR
 
 async fn policy_rollback(Who(c): Who, Body(req): Body<RollbackRequest>) -> ApiResult<CompiledPolicy> {
     Ok(Json(c.policy_rollback(&req).await?))
+}
+
+async fn templates(Who(c): Who) -> ApiResult<memhouse_core::template_install::TemplateList> {
+    Ok(Json(c.templates().await?))
+}
+
+/// The body of an install or an upgrade is optional: without one the highest version is taken.
+fn template_request(body: &[u8]) -> Result<memhouse_core::template_install::TemplateInstallRequest, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Default::default());
+    }
+    serde_json::from_slice(body).map_err(|e| ApiError(error::invalid(e.to_string())))
+}
+
+async fn template_install(Who(c): Who, PathParam(name): PathParam<String>, body: axum::body::Bytes) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_install(&name, &template_request(&body)?, false).await?))
+}
+
+async fn template_upgrade(Who(c): Who, PathParam(name): PathParam<String>, body: axum::body::Bytes) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_install(&name, &template_request(&body)?, true).await?))
+}
+
+async fn template_rollback(Who(c): Who, PathParam(name): PathParam<String>) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_rollback(&name).await?))
 }
 
 fn parse_kinds(list: &str) -> Result<Vec<MemoryKind>, ApiError> {

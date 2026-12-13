@@ -117,6 +117,30 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: true,
     },
+    // Template installs (G24): what a tenant has installed, and what a rollback brings back.
+    // Their policies travel as policy specs, their suites as evaluation suites.
+    Table {
+        name: "template_install",
+        cols: &[
+            ("id", Uuid),
+            ("tenant", Text),
+            ("name", Text),
+            ("version", Text),
+            ("digest", Text),
+            ("signer", Text),
+            ("policy_version", Int),
+            ("policy_prior", Int),
+            ("suites", Json),
+            ("settings", Json),
+            ("guidance", Text),
+            ("status", Text),
+            ("installed_by", Text),
+            ("installed_at", Time),
+            ("replaces", Uuid),
+        ],
+        key: &["id"],
+        serial: false,
+    },
     Table {
         name: "link",
         cols: &[("tenant", Text), ("subject", Text), ("linked_subject", Text), ("link_type", Text), ("memory_id", Uuid), ("created_by", Text), ("created_at", Time)],

@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Governance checks for template packages (roadmap G24). Each runs on a scratch database of
+//! the profile under test, with packages made here and signed with keys generated here (no
+//! key is read from or written to a file):
+//!
+//! - `template_signature` (TR-TPL-01, PK-06): a package that was altered after signing, one
+//!   signed by a key the server does not trust and an unsigned one are refused on install and
+//!   nothing is written; an altered one is refused whatever the operator allows; an unsigned
+//!   one installs only on the operator's explicit word, and the audit event says so; a
+//!   published version of the registry is never replaced by other content;
+//! - `template_install_versioned` (TPL-01, POL-08): install, upgrade and rollback leave the
+//!   policy history, the running policy, the suites and the install rows in step, each step
+//!   audited under the operator; a package's policy cannot loosen governance;
+//! - `template_tenant_bound` (TPL-01, GOV-02): installing, upgrading or rolling back a
+//!   template for one tenant changes nothing for another.
+
+use crate::gov2_checks::{engine_on, scratched, verdict};
+use crate::governance::{check, Check};
+use memhouse_core::template_install::{InstallOptions, InstallStatus};
+use memhouse_core::template_pkg::{Package, PrivateKey, Registry};
+use memhouse_core::Engine;
+use memhouse_store_postgres::PgOptions;
+use std::collections::BTreeMap;
+
+type Outcome = anyhow::Result<(bool, String, String)>;
+
+/// The tenant of a scratch engine.
+const T: &str = "default";
+const STRICT: InstallOptions = InstallOptions { allow_unsigned: false, replace: false };
+const ALLOWED: InstallOptions = InstallOptions { allow_unsigned: true, replace: false };
+
+pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
+    let list: Vec<(&str, &str, &str, Outcome)> = vec![
+        (
+            "template_signature",
+            "TR-TPL-01 / PK-06 (G24)",
+            "A template package altered after signing, signed by a key the server does not trust, or unsigned is refused on install with nothing written (no install, no policy version, no suite); an altered one is refused whatever the operator allows; an unsigned one installs only with the explicit flag, audited as such; a published version is never replaced by other content",
+            scratched(engine, "tplsig", signature).await,
+        ),
+        (
+            "template_install_versioned",
+            "TPL-01 / POL-08 (G24)",
+            "Install, upgrade and rollback of a template each leave the policy history, the running policy, the registered suites and the install rows in step, each audited under the operator who ran it; a package's policy cannot loosen governance",
+            scratched(engine, "tplver", versioned).await,
+        ),
+        (
+            "template_tenant_bound",
+            "TPL-01 / GOV-02 (G24)",
+            "Installing, upgrading or rolling back a template for one tenant changes no install, policy, suite or guidance of another tenant",
+            scratched(engine, "tplten", tenant_bound).await,
+        ),
+    ];
+    list.into_iter()
+        .map(|(id, req, title, result)| match result {
+            Ok((passed, value, detail)) => check(id, req, title, passed, value, "all", detail),
+            Err(e) => crate::governance::errored(id, req, title, "all", e),
+        })
+        .collect()
+}
+
+fn suite(name: &str) -> String {
+    format!(
+        "name: {name}\nconversations:\n  - id: c1\n    sessions:\n      - turns:\n          - {{ say: \"The customer's {name} tier is called Falcon\", expect: commit, key: {name} }}\n        ask:\n          - {{ q: \"What is the customer's {name} tier called?\", key: {name} }}\n"
+    )
+}
+
+/// A package `name@version` with an optional policy and the named suites, signed by `key`.
+fn package(name: &str, version: &str, policy: Option<&str>, suites: &[&str], key: Option<&PrivateKey>) -> anyhow::Result<Package> {
+    let manifest = format!(
+        "name: {name}\nversion: {version}\ntitle: Governed desk\nsubject_hint: \"customer:<id>\"\ndefault_subject: \"customer:unknown\"\nredact: [secret]\ntags: [issue]\n"
+    );
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert("template.yaml".into(), manifest.into_bytes());
+    files.insert("guidance.md".into(), format!("Guidance of {name} {version}.\n").into_bytes());
+    if let Some(p) = policy {
+        files.insert("policy.yaml".into(), p.as_bytes().to_vec());
+    }
+    for s in suites {
+        files.insert(format!("suites/{s}.yaml"), suite(s).into_bytes());
+    }
+    let mut p = Package::from_files(files)?;
+    if let Some(key) = key {
+        p.signature = Some(key.sign(&p));
+    }
+    Ok(p)
+}
+
+fn recency(weight: &str) -> String {
+    format!("ranking:\n  recency_weight: {weight}\n")
+}
+
+/// What a tenant has of templates, as one comparable value: installs, policy, suites.
+#[derive(Debug, Clone, PartialEq)]
+struct State {
+    installs: Vec<(String, InstallStatus)>,
+    active: Option<String>,
+    guidance: Option<String>,
+    specs: usize,
+    active_policy: Option<u32>,
+    activations: usize,
+    running: String,
+    recency: f32,
+    suites: Vec<String>,
+}
+
+async fn state(e: &Engine, tenant: &str) -> anyhow::Result<State> {
+    let mut installs: Vec<_> = e.store.template_installs(tenant, 1000).await?;
+    installs.reverse();
+    let active = e.template_active(tenant).await?;
+    // Read from the store now, not from this engine's cache of a moment ago.
+    e.policies.invalidate(tenant);
+    let running = e.policy_for(tenant).await?;
+    Ok(State {
+        installs: installs.iter().map(|i| (i.label(), i.status)).collect(),
+        active: active.as_ref().map(|a| a.label()),
+        guidance: active.map(|a| a.guidance),
+        specs: e.policy_source.specs(tenant).await?.len(),
+        active_policy: e.policy_source.active(tenant).await?.map(|r| r.version),
+        activations: e.policy_source.history(tenant, 1000).await?.len(),
+        running: running.version.clone(),
+        recency: running.policy.ranking.recency_weight,
+        suites: e.store.eval_suites(tenant).await?.into_iter().map(|s| s.name).collect(),
+    })
+}
+
+/// The audit events of an action for a tenant, oldest first: `(actor, detail)`.
+async fn events(e: &Engine, tenant: &str, action: &str) -> anyhow::Result<Vec<(String, serde_json::Value)>> {
+    let mut all: Vec<_> = e.store.audit_log(tenant, 20_000).await?.into_iter().filter(|a| a.action == action).collect();
+    all.sort_by_key(|a| a.id);
+    Ok(all.into_iter().map(|a| (a.actor, a.detail)).collect())
+}
+
+/// The error of a command that must be refused; a problem when it was carried out.
+fn refusal<T>(r: anyhow::Result<T>, what: &str, says: &str, problems: &mut Vec<String>) {
+    match r {
+        Ok(_) => problems.push(format!("{what} was carried out")),
+        Err(e) if !format!("{e:#}").contains(says) => problems.push(format!("{what} was refused, but not for the reason expected ({says:?}): {e:#}")),
+        Err(_) => {}
+    }
+}
+
+/// TR-TPL-01 / PK-06: who a package comes from decides whether it is installed.
+async fn signature(base: &Engine, url: String) -> Outcome {
+    let (key, stranger) = (PrivateKey::generate(), PrivateKey::generate());
+    let trusted = key.public().to_string();
+    let registry_dir = std::env::temp_dir().join(format!("memhouse-gov-registry-{}", uuid::Uuid::new_v4().simple()));
+    let dir = registry_dir.clone();
+    let e = engine_on(base, &url, PgOptions::default(), |c| {
+        c.templates.trusted_keys = vec![trusted];
+        c.templates.registry_dir = dir.display().to_string();
+    })
+    .await?;
+    let mut problems = vec![];
+    let before = state(&e, T).await?;
+    let policy = recency("0.05");
+
+    let signed = package("govdesk", "1.0.0", Some(&policy), &["tier"], Some(&key))?;
+    let unsigned = package("govdesk", "1.0.0", Some(&policy), &["tier"], None)?;
+    let foreign = package("govdesk", "1.0.0", Some(&policy), &["tier"], Some(&stranger))?;
+    // The trusted key's signature on other content: a stronger recency weight, another
+    // guidance (a new version), a suite swapped for another.
+    let mut altered = vec![];
+    for (what, mut p) in [
+        ("an altered policy", package("govdesk", "1.0.0", Some(&recency("0.9")), &["tier"], None)?),
+        ("an altered manifest and guidance", package("govdesk", "1.0.1", Some(&policy), &["tier"], None)?),
+        ("an altered suite", package("govdesk", "1.0.0", Some(&policy), &["plan"], None)?),
+    ] {
+        p.signature = signed.signature.clone();
+        altered.push((what, p));
+    }
+    // The digest rewritten to the altered content's, without the key.
+    let mut forged = package("govdesk", "1.0.0", Some(&recency("0.9")), &["tier"], None)?;
+    forged.signature = signed.signature.clone().map(|mut s| {
+        s.digest = forged.digest();
+        s
+    });
+    altered.push(("a forged digest", forged));
+
+    let mut refused = 0;
+    for (what, p) in &altered {
+        for opts in [STRICT, ALLOWED] {
+            refusal(
+                e.template_install(T, p, "ops:gov", opts).await,
+                &format!("the install of a package with {what} (allow_unsigned: {})", opts.allow_unsigned),
+                "does not verify",
+                &mut problems,
+            );
+            refused += 1;
+        }
+    }
+    refusal(e.template_install(T, &unsigned, "ops:gov", STRICT).await, "the install of an unsigned package", "not signed", &mut problems);
+    refusal(e.template_install(T, &foreign, "ops:gov", STRICT).await, "the install of a package signed by an untrusted key", "trusted_keys", &mut problems);
+    refused += 2;
+    let after = state(&e, T).await?;
+    if after != before {
+        problems.push(format!("refused installs changed the tenant: {before:?} became {after:?}"));
+    }
+    if !events(&e, T, "template.install").await?.is_empty() || !events(&e, T, "policy.propose").await?.is_empty() || !events(&e, T, "eval.suite_put").await?.is_empty() {
+        problems.push("a refused install left a template.install, policy.propose or eval.suite_put event".into());
+    }
+    let refusals = events(&e, T, "template.refuse").await?;
+    if refusals.len() != refused || refusals.iter().any(|(by, d)| by != "ops:gov" || d["template"] != "govdesk" || !d["reason"].is_string()) {
+        problems.push(format!("{} refusals were audited under the operator with their reason, of {refused}", refusals.len()));
+    }
+
+    // The registry keeps one digest per version, and serves what was published.
+    let registry = Registry::new(&registry_dir);
+    let published = (|| {
+        registry.publish(&signed)?;
+        let other = registry.publish(&altered[0].1);
+        let reread = registry.load("govdesk", "1.0.0")?;
+        anyhow::Ok((other.is_err(), reread.digest() == signed.digest() && reread.trust(&e.cfg.templates.keys()?).is_ok()))
+    })();
+    let _ = std::fs::remove_dir_all(&registry_dir);
+    match published {
+        Ok((true, true)) => {}
+        Ok((kept, same)) => {
+            problems.push(format!("the registry: other content under a published version refused: {kept}; the published package read back with its signature: {same}"))
+        }
+        Err(e) => problems.push(format!("the registry could not be used: {e:#}")),
+    }
+
+    // On the operator's word the unsigned package installs, and the audit event says so.
+    let r = e.template_install(T, &unsigned, "ops:gov", ALLOWED).await?;
+    let event = events(&e, T, "template.install").await?;
+    if r.active.as_ref().map(|a| a.signer.as_str()) != Some("unsigned")
+        || event.len() != 1
+        || event[0].0 != "ops:gov"
+        || event[0].1["allow_unsigned"] != true
+        || event[0].1["signer"] != "unsigned"
+    {
+        problems.push(format!("an unsigned install with the flag: signer {:?}, audit {event:?}", r.active.map(|a| a.signer)));
+    }
+    // An untrusted signer needs the same word, and its key id is recorded.
+    let foreign2 = package("govdesk", "1.1.0", Some(&policy), &["tier"], Some(&stranger))?;
+    refusal(e.template_upgrade(T, &foreign2, "ops:gov", STRICT).await, "the upgrade to a package signed by an untrusted key", "trusted_keys", &mut problems);
+    e.template_upgrade(T, &foreign2, "ops:gov", ALLOWED).await?;
+    let event = events(&e, T, "template.upgrade").await?;
+    if event.len() != 1 || event[0].1["allow_unsigned"] != true || event[0].1["untrusted_key"].as_str() != Some(stranger.public().id().as_str()) {
+        problems.push(format!("an upgrade to an untrusted signer's package with the flag: audit {event:?}"));
+    }
+    // A trusted signature needs no flag, and the install names the key.
+    let trusted2 = package("govdesk", "1.2.0", Some(&policy), &["tier"], Some(&key))?;
+    let r = e.template_upgrade(T, &trusted2, "ops:gov", STRICT).await?;
+    let event = events(&e, T, "template.upgrade").await?;
+    if r.active.as_ref().map(|a| a.signer.clone()) != Some(key.public().id())
+        || event.last().is_none_or(|(_, d)| d["allow_unsigned"] != false || d["signer"].as_str() != Some(key.public().id().as_str()))
+    {
+        problems.push(format!("an upgrade to a package with a trusted signature: signer {:?}", r.active.map(|a| a.signer)));
+    }
+    if e.store.audit_verify().await?.1.is_some() {
+        problems.push("the audit chain does not verify".into());
+    }
+    verdict(
+        problems,
+        format!("{refused} of {refused} bad packages refused"),
+        "altered, forged, untrusted and unsigned packages were refused with nothing written; unsigned and untrusted ones installed only with the flag, audited as such; the registry kept its published version",
+    )
+}
+
+/// TPL-01 / POL-08: every step of a template's life is a step of the tenant's policy history.
+async fn versioned(base: &Engine, url: String) -> Outcome {
+    let key = PrivateKey::generate();
+    let trusted = key.public().to_string();
+    let e = engine_on(base, &url, PgOptions::default(), |c| {
+        c.templates.trusted_keys = vec![trusted];
+        c.governance.redact = vec!["secret".into(), "card".into()];
+        c.eval.gate = true;
+    })
+    .await?;
+    let mut problems = vec![];
+    let mut expect = |what: &str, got: &State, installs: &[(&str, InstallStatus)], active: Option<&str>, policy: Option<u32>, recency: f32, suites: &[&str]| {
+        let installs: Vec<(String, InstallStatus)> = installs.iter().map(|(l, s)| (l.to_string(), *s)).collect();
+        let guidance = active.map(|a| format!("Guidance of {}.", a.replace('@', " ")));
+        if got.installs != installs || got.active.as_deref() != active || got.guidance != guidance || got.active_policy != policy || got.recency != recency || got.suites != suites
+        {
+            problems.push(format!("after {what}: {got:?}"));
+        }
+    };
+    use InstallStatus::*;
+    let start = state(&e, T).await?;
+
+    // A package's policy cannot loosen governance: the compiler refuses, nothing is written.
+    let loosening = package("govdesk", "1.0.0", Some("redaction:\n  categories: [secret]\n"), &["tier"], Some(&key))?;
+    let mut more = vec![];
+    refusal(e.template_install(T, &loosening, "ops:ada", STRICT).await, "the install of a package whose policy drops a redaction category", "PR-1", &mut more);
+    if state(&e, T).await? != start {
+        more.push("the refused install changed the tenant".into());
+    }
+    let refusal_event = events(&e, T, "template.refuse").await?;
+    if refusal_event.len() != 1 || refusal_event[0].1["reason"] != "policy_does_not_compile" {
+        more.push(format!("the refusal was audited as {refusal_event:?}"));
+    }
+
+    let v1 = package("govdesk", "1.0.0", Some(&recency("0.05")), &["tier"], Some(&key))?;
+    let v2 = package("govdesk", "1.10.0", Some(&recency("0.1")), &["tier", "plan"], Some(&key))?;
+
+    let r = e.template_install(T, &v1, "ops:ada", STRICT).await?;
+    let s1 = state(&e, T).await?;
+    expect("the install", &s1, &[("govdesk@1.0.0", Active)], Some("govdesk@1.0.0"), Some(1), 0.05, &["govdesk.tier"]);
+    let spec = e.policy_source.spec(T, 1).await?;
+    let named = spec.as_ref().is_some_and(|s| {
+        s.name == "template.govdesk-1.0.0"
+            && s.proposed_by == "ops:ada"
+            && s.approved_by.as_deref() == Some("ops:ada")
+            && s.note.as_deref().is_some_and(|n| n.contains(&v1.digest()))
+    });
+    if !named || r.policy != "activated" || r.policy_version != Some(1) {
+        more.push(format!("the install's policy version: {:?}, result {} {:?}", spec.map(|s| (s.name, s.proposed_by, s.approved_by, s.note)), r.policy, r.policy_version));
+    }
+
+    // A lower version is not an upgrade; 1.10.0 is higher than 1.0.0 by number.
+    refusal(e.template_upgrade(T, &package("govdesk", "0.9.0", None, &[], Some(&key))?, "ops:bo", STRICT).await, "an upgrade to a lower version", "not higher", &mut more);
+    let r = e.template_upgrade(T, &v2, "ops:bo", STRICT).await?;
+    let s2 = state(&e, T).await?;
+    expect("the upgrade", &s2, &[("govdesk@1.0.0", Superseded), ("govdesk@1.10.0", Active)], Some("govdesk@1.10.0"), Some(2), 0.1, &["govdesk.plan", "govdesk.tier"]);
+    // The regression gate compared the new policy on the suite the tenant had (QUAL-05).
+    let gate = events(&e, T, "policy.gate").await?;
+    if gate.len() != 1 || gate[0].0 != "ops:bo" || gate[0].1["passed"] != true || r.policy != "activated" {
+        more.push(format!("the upgrade's regression gate: {gate:?}"));
+    }
+
+    let r = e.template_rollback(T, "govdesk", "ops:cy").await?;
+    let s3 = state(&e, T).await?;
+    expect("the rollback", &s3, &[("govdesk@1.0.0", Active), ("govdesk@1.10.0", RolledBack)], Some("govdesk@1.0.0"), Some(1), 0.05, &["govdesk.tier"]);
+    if s3.running != s1.running || r.policy != "rolled_back" || r.suites_removed != ["govdesk.plan"] {
+        more.push(format!("the rollback runs {} (the install ran {}), policy {}, removed {:?}", s3.running, s1.running, r.policy, r.suites_removed));
+    }
+
+    let r = e.template_rollback(T, "govdesk", "ops:cy").await?;
+    let s4 = state(&e, T).await?;
+    expect("the rollback of the first install", &s4, &[("govdesk@1.0.0", RolledBack), ("govdesk@1.10.0", RolledBack)], None, None, start.recency, &[]);
+    if s4.running != start.running || r.active.is_some() {
+        more.push(format!("after the last rollback the tenant runs {} (it started with {})", s4.running, start.running));
+    }
+    refusal(e.template_rollback(T, "govdesk", "ops:cy").await, "a rollback with nothing installed", "not installed", &mut more);
+
+    // The policy history is the four activations, each under who ran the step; no version
+    // was lost or rewritten.
+    let history: Vec<String> = e.policy_source.history(T, 100).await?.into_iter().rev().map(|a| format!("{} {:?} {}", a.action, a.version, a.by)).collect();
+    if history != ["approve Some(1) ops:ada", "approve Some(2) ops:bo", "rollback Some(1) ops:cy", "rollback None ops:cy"] || s4.specs != 2 {
+        more.push(format!("the policy history is {history:?} with {} versions", s4.specs));
+    }
+    // One audit event per step, under the operator, naming the template version.
+    let steps = [("template.install", "ops:ada", vec!["1.0.0"]), ("template.upgrade", "ops:bo", vec!["1.10.0"]), ("template.rollback", "ops:cy", vec!["1.10.0", "1.0.0"])];
+    for (action, by, versions) in steps {
+        let got: Vec<(String, String)> = events(&e, T, action).await?.into_iter().map(|(by, d)| (by, d["version"].as_str().unwrap_or_default().to_string())).collect();
+        if got != versions.iter().map(|v| (by.to_string(), v.to_string())).collect::<Vec<_>>() {
+            more.push(format!("{action} events: {got:?}"));
+        }
+    }
+    if e.store.audit_verify().await?.1.is_some() {
+        more.push("the audit chain does not verify".into());
+    }
+    drop(expect);
+    problems.extend(more);
+    verdict(problems, "4 of 4 steps consistent".into(), "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler")
+}
+
+/// TPL-01 / GOV-02: a template is a tenant's own.
+async fn tenant_bound(base: &Engine, url: String) -> Outcome {
+    let key = PrivateKey::generate();
+    let trusted = key.public().to_string();
+    let e = engine_on(base, &url, PgOptions::default(), |c| c.templates.trusted_keys = vec![trusted]).await?;
+    const OTHER: &str = "globex";
+    let mut problems = vec![];
+    let v1 = package("govdesk", "1.0.0", Some(&recency("0.05")), &["tier"], Some(&key))?;
+    let v2 = package("govdesk", "2.0.0", Some(&recency("0.1")), &["tier", "plan"], Some(&key))?;
+    let (other_events, other_before) = (e.store.audit_log(OTHER, 20_000).await?.len(), state(&e, OTHER).await?);
+    let mut steps = 0;
+
+    // Every step for the first tenant leaves the other exactly as it was, audit log included.
+    e.template_install(T, &v1, "ops:ada", STRICT).await?;
+    for step in ["install", "upgrade", "rollback", "rollback of the first install"] {
+        match step {
+            "upgrade" => drop(e.template_upgrade(T, &v2, "ops:ada", STRICT).await?),
+            "rollback" | "rollback of the first install" => drop(e.template_rollback(T, "govdesk", "ops:ada").await?),
+            _ => {}
+        }
+        steps += 1;
+        let now = state(&e, OTHER).await?;
+        if now != other_before || e.store.audit_log(OTHER, 20_000).await?.len() != other_events {
+            problems.push(format!("the {step} for {T} changed {OTHER}: {now:?}"));
+        }
+    }
+    // A command for the other tenant cannot reach the first tenant's template.
+    e.template_install(T, &v1, "ops:ada", STRICT).await?;
+    refusal(e.template_rollback(OTHER, "govdesk", "ops:eve").await, "a rollback of another tenant's template", "not installed", &mut problems);
+    refusal(e.template_upgrade(OTHER, &v2, "ops:eve", STRICT).await, "an upgrade of another tenant's template", "not installed", &mut problems);
+
+    // And the other tenant's own template changes nothing for the first.
+    let first = state(&e, T).await?;
+    let own = package("frontdesk", "1.0.0", Some(&recency("0.2")), &["tier"], Some(&key))?;
+    e.template_install(OTHER, &own, "ops:eve", STRICT).await?;
+    let theirs = state(&e, OTHER).await?;
+    if theirs.active.as_deref() != Some("frontdesk@1.0.0") || theirs.active_policy != Some(1) || theirs.recency != 0.2 || theirs.suites != ["frontdesk.tier"] {
+        problems.push(format!("{OTHER}'s own install: {theirs:?}"));
+    }
+    e.template_rollback(OTHER, "frontdesk", "ops:eve").await?;
+    steps += 2;
+    if state(&e, T).await? != first {
+        problems.push(format!("{OTHER}'s install and rollback changed {T}"));
+    }
+    if events(&e, T, "template.install").await?.iter().any(|(by, _)| by == "ops:eve") || events(&e, OTHER, "template.install").await?.iter().any(|(by, _)| by == "ops:ada") {
+        problems.push("a tenant's audit log holds another tenant's template event".into());
+    }
+    verdict(
+        problems,
+        format!("{steps} of {steps} steps left the other tenant unchanged"),
+        "installs, an upgrade and rollbacks for one tenant changed no install, policy version, running policy, suite or audit event of the other",
+    )
+}

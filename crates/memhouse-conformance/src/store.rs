@@ -1048,6 +1048,94 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         }
         .await,
     );
+    r.outcome(
+        "template_installs",
+        "a template install reads back whole with its audit event, a tenant has one active install (a second is a conflict that writes nothing), a status change that finds another status than it expects is a conflict that takes back the whole change, superseding and rolling back move the active install, the list is newest first, and another tenant sees none of it",
+        async {
+            use chrono::SubsecRound;
+            use memhouse_core::intake::AuditEntry;
+            use memhouse_core::template_install::*;
+            let audit = |action: &str, version: &str| AuditEntry {
+                actor: "conformance".into(),
+                action: action.into(),
+                subject: None,
+                memory_id: None,
+                detail: serde_json::json!({ "template": "kit-tpl", "version": version }),
+            };
+            let package = memhouse_core::template_pkg::Package::from_files(
+                [
+                    ("template.yaml", "name: kit-tpl\nversion: 1.0.0\ntitle: Kit ☂\nsubject_hint: \"kit:<id>\"\ndefault_subject: \"kit:none\"\nredact: [secret, card]\nrecency_weight: 0.05\ntags: [a, b]\n"),
+                    ("guidance.md", "Kit guidance ☂.\n"),
+                    ("suites/s.yaml", "name: s\nconversations:\n  - id: c1\n    sessions:\n      - turns:\n          - { say: \"The kit is blue\", expect: commit, key: colour }\n        ask:\n          - { q: \"Which colour is the kit?\", key: colour }\n"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                .collect(),
+            )?;
+            let row = |version: &str, at_secs: i64, replaces: Option<Uuid>| TemplateInstall {
+                id: Uuid::new_v4(),
+                tenant: tenant.clone(),
+                name: "kit-tpl".into(),
+                version: version.into(),
+                digest: package.digest(),
+                signer: SIGNER_UNSIGNED.into(),
+                policy_version: Some(3),
+                policy_prior: None,
+                suites: package.suites().to_vec(),
+                settings: package.manifest.clone(),
+                guidance: package.guidance().to_string(),
+                status: InstallStatus::Active,
+                installed_by: "conformance".into(),
+                installed_at: (chrono::Utc::now() + chrono::Duration::seconds(at_secs)).trunc_subsecs(6),
+                replaces,
+            };
+            let change = |set: Vec<(Uuid, InstallStatus, InstallStatus)>, insert: Option<TemplateInstall>| TemplateChange { tenant: tenant.clone(), set, insert };
+            let store_ref = &store;
+            let status = |id: Uuid| async move { anyhow::Ok(store_ref.template_install_get(t, id).await?.map(|i| i.status)) };
+            let conflict = |r: anyhow::Result<()>| r.err().is_some_and(|e| memhouse_core::error::coded(&e) == Some(memhouse_core::error::ErrorCode::Conflict));
+            use InstallStatus::*;
+
+            let a = row("1.0.0", 0, None);
+            store.template_install_apply(&change(vec![], Some(a.clone())), &audit("template.install", "1.0.0")).await?;
+            let roundtrip = store.template_install_active(t).await?.as_ref() == Some(&a)
+                && store.template_install_get(t, a.id).await?.as_ref() == Some(&a)
+                && store.audit_find(t, "template.install", "version", "1.0.0").await?;
+            // A second active install, with nothing superseded.
+            let b = TemplateInstall { policy_prior: Some(3), policy_version: None, ..row("1.1.0", 1, Some(a.id)) };
+            let second = store.template_install_apply(&change(vec![], Some(b.clone())), &audit("template.install", "1.1.0")).await;
+            let one_active = conflict(second) && store.template_installs(t, 10).await?.len() == 1 && !store.audit_find(t, "template.install", "version", "1.1.0").await?;
+            // Superseding the first with the second, in one change.
+            store.template_install_apply(&change(vec![(a.id, Active, Superseded)], Some(b.clone())), &audit("template.upgrade", "1.1.0")).await?;
+            let listed: Vec<Uuid> = store.template_installs(t, 10).await?.iter().map(|i| i.id).collect();
+            let superseded = store.template_install_active(t).await?.as_ref() == Some(&b)
+                && status(a.id).await? == Some(Superseded)
+                && listed == [b.id, a.id]
+                && store.template_installs(t, 1).await?.len() == 1;
+            // A change that expects a status the row no longer has: all of it is taken back.
+            let c = row("1.2.0", 2, Some(b.id));
+            let stale = store.template_install_apply(&change(vec![(b.id, Active, Superseded), (a.id, Active, RolledBack)], Some(c.clone())), &audit("template.upgrade", "1.2.0")).await;
+            let unknown = store.template_install_apply(&change(vec![(Uuid::new_v4(), Active, Superseded)], None), &audit("template.rollback", "0.0.0")).await;
+            let atomic = conflict(stale)
+                && conflict(unknown)
+                && status(b.id).await? == Some(Active)
+                && status(a.id).await? == Some(Superseded)
+                && store.template_install_get(t, c.id).await?.is_none()
+                && !store.audit_find(t, "template.upgrade", "version", "1.2.0").await?;
+            // A rollback: the second is taken back and the first is active again.
+            store.template_install_apply(&change(vec![(b.id, Active, RolledBack), (a.id, Superseded, Active)], None), &audit("template.rollback", "1.1.0")).await?;
+            let rolled = store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
+                && status(b.id).await? == Some(RolledBack)
+                && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
+            let other = format!("{tenant}-other");
+            let bound = store.template_install_active(&other).await?.is_none() && store.template_installs(&other, 10).await?.is_empty() && store.template_install_get(&other, a.id).await?.is_none();
+            Ok(unless(roundtrip && one_active && superseded && atomic && rolled && bound, || {
+                format!(
+                    "row read back whole with its audit event: {roundtrip}; a second active install refused as a conflict with nothing written: {one_active}; superseded in one change and listed newest first: {superseded} ({listed:?}); a stale change taken back whole: {atomic}; rolled back: {rolled}; another tenant sees nothing: {bound}"
+                )
+            }))
+        }
+        .await,
+    );
     // Leave the store as it was found, apart from its audit log.
     let _ = e.forget_by(ForgetRequest { tenant: Some(tenant.clone()), all: true, confirm: Some(tenant.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
     r

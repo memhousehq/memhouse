@@ -287,10 +287,29 @@ path from 0.x data other than export and import.
   `--report`). On the constructed reference exports 99.27% (Mem0), 99.35% (Zep) and 99.50%
   (chat log) of the records map.
 - A provider conformance kit (`memhouse_conformance::run_provider_kit`), which the four
-  providers pass, and a new crate, `memhouse-providers`. The governance suite has 107 checks
-  (102 apply on Lite): `provider_principal_gate`, `provider_supersede`,
+  providers pass, and a new crate, `memhouse-providers`. Seven governance checks are new:
+  `provider_principal_gate`, `provider_supersede`,
   `provider_deletion_erasure`, `provider_deletion_hold`, `provider_secret_hygiene`,
-  `provider_ids_subject_bound` and `import_tenant_bound` are new.
+  `provider_ids_subject_bound` and `import_tenant_bound`.
 - Adapters for two more agent frameworks in the Python SDK, Pydantic AI
   (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
   Agents SDK and LangGraph ones (`docs/sdk.md`).
+- Template packages (API 1.15.0, schema version 14; `docs/templates.md`): a template is a
+  versioned package (a manifest, the agent's guidance, an optional policy and evaluation
+  suites) with a SHA-256 digest and an optional Ed25519 signature. `memhouse template install
+  | upgrade | rollback` apply one to a tenant in one command on Postgres and on Lite: the
+  package's policy is compiled under the tenant's governance, proposed and approved as a
+  version of the tenant's policy (the regression gate runs), its suites are registered, and
+  the install is recorded and audited; a rollback brings the previous install back with its
+  policy, suites and guidance. A package is installed only if it is built in, signed by a key
+  of `[templates] trusted_keys`, or allowed for that command with `--allow-unsigned` (which
+  the audit event records); one whose signature does not verify is always refused.
+  `memhouse template keygen | pack | sign | verify | publish | list | show` make, check and
+  publish packages to a local registry directory. The five built-in templates are packages
+  compiled into the binary, with the guidance and settings they had; `--template` on `up` and
+  `init` works as before. An agent's MCP instructions come from the template installed for
+  its tenant, when one is. New routes, as preview: `GET /v1/templates` and
+  `POST /v1/templates/{name}/install`, `/upgrade` and `/rollback`. Not in this change: a
+  remote registry, new template content, and layered policies. The governance suite has 110
+  checks (105 apply on Lite): `template_signature`, `template_install_versioned` and
+  `template_tenant_bound` are new.

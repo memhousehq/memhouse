@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **13** (`mh_meta.schema_version`). Version 1 to 12 databases upgrade in place on
+Schema version **14** (`mh_meta.schema_version`). Version 1 to 13 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -23,7 +23,8 @@ opened by one build at a time, and an older build refuses a newer file. Version 
 12 added [legal holds, deletion requests and job runs](#legal-hold-deletion-request-job-run):
 three new tables, none of them memory. Version 13 added
 [context providers and their external-id map](#provider-and-external-id-map): two new tables,
-neither of them memory.
+neither of them memory. Version 14 added [template installs](#template-install): one new
+table, which is not memory.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -311,6 +312,36 @@ and as with every version an older build refuses a database a newer one has open
 drain the older build, start the new one (it brings the schema to version 13), then the
 rest. To go back, restore the backup taken before the upgrade.
 
+## Template install
+
+Added in version 14 (G24). Not memory: a row says which version of which
+[template package](templates.md) a tenant has, and holds what that install brought, so that a
+rollback needs neither the package nor the registry. It holds no key and no credential, is not
+exported in the Memory Format, moves with `memhouse migrate` and goes when its tenant is erased.
+
+- **Template install** `{id, tenant, name, version, digest, signer, policy_version,
+  policy_prior, suites, settings, guidance, status, installed_by, installed_at, replaces}`.
+  `digest` is the package's SHA-256 digest. `signer` is the id of the trusted key that signed
+  the package, `builtin`, or `unsigned` (installed on the operator's word; the audit event
+  says so). `policy_version` is the version of the tenant's policy the install activated
+  (none when the package has no policy), and `policy_prior` the version that was active just
+  before (none: the default policy), which a rollback of the install activates again.
+  `suites` holds the evaluation suites the install registered, in full and under the names
+  they were registered with (`<template>.<suite>`); `settings` the package's manifest;
+  `guidance` the text agents of the tenant are given. `status` is `active`, `superseded`
+  (replaced by a later install) or `rolled_back`. `replaces` is the install this one
+  superseded, which a rollback makes active again.
+
+A tenant has at most one `active` install: on Postgres and on SQLite a partial unique index
+(`mh_template_install_active_idx`) holds that under two commands at once. A row and the audit
+event of its command (`template.install`, `template.upgrade`, `template.rollback`) are written
+in one transaction.
+
+Version 14 changes no column of a record and no existing table. The change is expand-only,
+and as with every version an older build refuses a database a newer one has opened: stop or
+drain the older build, start the new one (it brings the schema to version 14), then the
+rest. To go back, restore the backup taken before the upgrade.
+
 ## Postgres mapping
 
 | Logical | Postgres |
@@ -327,6 +358,7 @@ rest. To go back, restore the backup taken before the upgrade.
 | Legal holds, deletion requests, job runs (v12, not exported) | `mh_legal_hold`, `mh_deletion_request`, `mh_job_run` (a partial unique index keeps one unfinished run per tenant and job) |
 | Monthly partitions (v12, optional) | with `[database] episodic_partitions`: `mh_memory` partitioned by list on `epart`; `mh_memory_rest` (the table as it was: rows without a month) and `mh_memory_e<YYYYMM>` per month of episodic memory, each with its own primary key on `id`. The foreign keys of `mh_structured`, `mh_code_ref` and `mh_link` are replaced by the trigger `mh_memory_children`, which deletes them with their record |
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |
+| Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |
 | Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom; a trigger refuses a version that is not approved) |

@@ -49,6 +49,9 @@ clap = { version = "4", features = ["derive", "env"] }
 fastembed = { version = "7", default-features = false, features = ["ort-download-binaries-rustls-tls"] }
 rand = "0.10"
 serde_yaml_ng = "0.10"
+# Template package signatures (TR-TPL-01): Ed25519, pure Rust. A signing key is wiped from
+# memory when it is dropped (`zeroize`).
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 schemars = { version = "1.2", features = ["chrono04", "uuid1"] }
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }

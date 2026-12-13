@@ -816,6 +816,22 @@ impl Store for SqliteStore {
         self.external_live_objects(tenant, provider, object, after, limit)
     }
 
+    async fn template_install_apply(&self, change: &memhouse_core::template_install::TemplateChange, audit: &AuditEntry) -> anyhow::Result<()> {
+        self.template_apply(change, audit)
+    }
+
+    async fn template_install_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_active(tenant)
+    }
+
+    async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_one(tenant, id)
+    }
+
+    async fn template_installs(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::template_install::TemplateInstall>> {
+        self.template_list(tenant, limit)
+    }
+
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {
         self.deletion_add(tenant, id, deleted)
     }

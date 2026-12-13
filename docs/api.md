@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.13.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.15.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -45,7 +45,7 @@ run to run.
 - [Memory types](#memory-types): promote, preferences by scope, grants between agents
 - [Code](#code): memories linked to files, staleness, file-touched recall, revalidation
 - [Identity](#identity): who am I, agent tokens, the console session, principals and keys
-- [Policies](#policies): validate, propose, diff, approve, roll back
+- [Policies](#policies): validate, propose, diff, approve, roll back; [templates](#templates): list, install, upgrade, roll back
 - [Operations](#operations): subjects, stats, audit, enrichment status, evaluation, the profile advisor, health
 - [MCP](#mcp)
 - [Deprecated routes and tool names](#deprecated-routes-and-tool-names)
@@ -1128,6 +1128,54 @@ equivalents are in [policy.md](policy.md).
 
 `from` and `to` take `default` or a version (`3` or `v3`); `from` defaults to the running policy.
 
+### Templates
+
+[Template packages](templates.md) for the caller's tenant: what is installed and what can be,
+and install, upgrade and rollback in one call each. Preview, since 1.15. The server installs
+from its built-in packages and its own registry directory (`[templates] registry_dir`); a
+package is not uploaded.
+
+| Operation | Permission | Returns |
+|---|---|---|
+| `GET /v1/templates` | `policy:read` | `{tenant, active?, installs, available}`: the active install, the tenant's installs in every state (newest first, at most 50), and the built-in and registry packages with version, digest, `signer` and `trusted` |
+| `POST /v1/templates/{name}/install` `{"version"?, "allow_unsigned"?, "replace"?}` | `policy:propose` and `policy:approve` | what was done; the body may be left out. 403 for a package that is unsigned or signed by an untrusted key without `allow_unsigned`, and always for one whose signature does not verify; 409 when the template is installed already, when another one is and `replace` is not set, or when the regression gate refuses the package's policy; 400 when its policy does not compile; 404 for an unknown template or version |
+| `POST /v1/templates/{name}/upgrade` `{"version"?, "allow_unsigned"?}` | `policy:propose` and `policy:approve` | as install, for a strictly higher version of the installed template; 400 for a version that is not higher; 404 when the template is not installed |
+| `POST /v1/templates/{name}/rollback` | `policy:approve` | what was done: the install that is active again (absent when the rolled-back one replaced nothing); 404 when the template is not the tenant's active one |
+
+```bash
+curl -s -X POST http://127.0.0.1:7077/v1/templates/support/install \
+  -H "Authorization: Bearer $MEMHOUSE_KEY"
+```
+
+```json
+{
+  "action": "install",
+  "tenant": "default",
+  "active": {
+    "id": "0d0c4a8e-7c0f-4c57-9d0f-3f6f1c0a9b1e",
+    "name": "support",
+    "version": "1.0.0",
+    "title": "Customer support",
+    "digest": "<64 hex characters>",
+    "signer": "builtin",
+    "policy_version": 1,
+    "suites": [],
+    "status": "active",
+    "installed_by": "admin:bootstrap",
+    "installed_at": "2026-12-13T09:41:07.512345Z"
+  },
+  "policy": "activated",
+  "policy_version": 1,
+  "suites_registered": [],
+  "suites_removed": []
+}
+```
+
+`policy` is `activated` (a new policy version was proposed and approved), `reused` (the active
+version already is the package's policy), `rolled_back`, `unchanged` or `kept` (a rollback
+found another policy active than the template's, and left it). Every call is audited under
+the caller ([templates.md](templates.md#audit-events)).
+
 ## Operations
 
 These routes are **preview**: they work, but may change in a minor release. The read-outs
@@ -1279,7 +1327,7 @@ also accepted. Notifications (messages without an `id`) get `202 Accepted` and n
 
 | Method | Result |
 |---|---|
-| `initialize` | server info, plus `instructions` written for the active [template](configuration.md#templates) |
+| `initialize` | server info, plus `instructions`: the guidance of the [template installed](templates.md) for the caller's tenant, or of the [configured template](configuration.md#templates) when none is |
 | `tools/list` | the eight tools below, each with an `inputSchema` and an `outputSchema` |
 | `tools/call` | a rendered text block as `content`, the REST response as `structuredContent`; errors come back as `isError: true` with the error code in the text |
 | `ping`, `resources/list`, `resources/templates/list`, `prompts/list` | empty results |

@@ -460,6 +460,51 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.external_ids_put(&[row("501", "lifecyclestage", Some(successor), ExternalStatus::Active), row("502", "", None, ExternalStatus::Deleted)]).await?;
     }
 
+    // Template installs (G24): a superseded one and the active one that replaced it, with a
+    // suite, settings and guidance that are not ASCII.
+    {
+        use memhouse_core::template_install::*;
+        let package = memhouse_core::template_pkg::Package::from_files(
+            [
+                ("template.yaml", "name: desk\nversion: 1.0.0\ntitle: Desk ☂\nsubject_hint: \"user:<id>\"\ndefault_subject: \"user:none\"\nredact: [secret]\nrecency_weight: 0.05\ntags: [thé]\n"),
+                ("guidance.md", "Recall first ☕.\n"),
+                ("suites/s.yaml", "name: s\nconversations:\n  - id: c1\n    sessions:\n      - turns:\n          - { say: \"Ada drinks tea ☕\", expect: commit, key: drink }\n        ask:\n          - { q: \"What does Ada drink?\", key: drink }\n"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+            .collect(),
+        )?;
+        let row = |version: &str, hours: i64, policy: Option<u32>, replaces: Option<Uuid>| TemplateInstall {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            name: "desk".into(),
+            version: version.into(),
+            digest: package.digest(),
+            signer: SIGNER_BUILTIN.into(),
+            policy_version: policy,
+            policy_prior: None,
+            suites: package.suites().to_vec(),
+            settings: package.manifest.clone(),
+            guidance: package.guidance().to_string(),
+            status: InstallStatus::Active,
+            installed_by: "ops".into(),
+            installed_at: t(hours).trunc_subsecs(6),
+            replaces,
+        };
+        let event = |action: &str, version: &str| AuditEntry {
+            actor: "ops".into(),
+            action: action.into(),
+            subject: None,
+            memory_id: None,
+            detail: json!({ "template": "desk", "version": version }),
+        };
+        let first = row("1.0.0", 30, None, None);
+        store.template_install_apply(&TemplateChange { tenant: TENANT.into(), set: vec![], insert: Some(first.clone()) }, &event("template.install", "1.0.0")).await?;
+        let second = row("1.1.0", 20, None, Some(first.id));
+        let change = TemplateChange { tenant: TENANT.into(), set: vec![(first.id, InstallStatus::Active, InstallStatus::Superseded)], insert: Some(second) };
+        store.template_install_apply(&change, &event("template.upgrade", "1.1.0")).await?;
+    }
+
     // Audit events of several shapes (the grants above wrote three more).
     store.audit("agent-1", "memory.admit", TENANT, Some("user:ada"), Some(successor), json!({ "kind": "preference", "note": "tea ☕" })).await?;
     store.audit("ada", "memory.forget", TENANT, Some("user:ada"), Some(deleted), json!({ "scope": "record" })).await?;
