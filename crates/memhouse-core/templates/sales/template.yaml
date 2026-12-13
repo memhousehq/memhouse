@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # The built-in "sales" template as a template package (docs/templates.md). Compiled into the
 # binary: `memhouse template show sales` prints it, `memhouse template install sales` installs it.
+# Version 2: guidance for the deal's stage and for next steps, contact details redacted,
+# conversations kept for two years, and a starter evaluation suite (TPL-08). What it sets is
+# in policy.yaml.
 format: 1
 name: sales
-version: 1.0.0
+version: 2.0.0
 title: Sales
-description: "Sales: stakeholders, pains, budget, timeline, competitors, objections and next steps of an account."
+description: "Sales: the account, its contacts, the deal's stage and next steps, pains, budget, competitors, objections and commitments."
 subject_hint: "account:<crm-account-id> or contact:<id>"
 default_subject: "account:unknown"
-redact: [secret, card, ssn, iban]
+redact: [secret, card, ssn, iban, email, phone]
 recency_weight: 0.05
-tags: [stakeholder, pain, budget, timeline, competitor, objection, next-step]
+tags: [stakeholder, pain, budget, timeline, competitor, objection, next-step, stage]

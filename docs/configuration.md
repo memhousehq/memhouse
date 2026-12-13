@@ -731,8 +731,11 @@ with `--template`. The five templates below are the built-in packages.
 | `personal` | `user:<id>` | `user:default` | 0 | — | facts about the user as `semantic`, likes as `preference` |
 | `coding` | `repo:<name>` | `repo:default` | 0 | convention, decision, gotcha, command, architecture | conventions, commands, decisions as `procedural`/`semantic`; correct with `revise` |
 | `support` | `customer:<id>` | `customer:unknown` | 0.05 | issue, resolution, plan, sentiment, environment, escalation | environment and plan, preferences, every promise as `commitment`, issue/resolution pairs; never payment data |
-| `sales` | `account:<id>` or `contact:<id>` | `account:unknown` | 0.05 | stakeholder, pain, budget, timeline, competitor, objection, next-step | attributed deal facts; next steps as `commitment`; supersede outdated facts |
-| `success` | `account:<id>` | `account:unknown` | 0.05 | goal, adoption, risk, renewal, expansion, health, stakeholder | goals, adoption, risks, renewal signals; follow-ups as `commitment` |
+| `sales` | `account:<id>` or `contact:<id>` | `account:unknown` | 0.05 | stakeholder, pain, budget, timeline, competitor, objection, next-step, stage | contacts and roles, attributed deal facts, the deal's stage as one memory; next steps as `commitment`; supersede outdated facts; no contact details |
+| `success` | `account:<id>` | `account:unknown` | 0.05 | plan, usage, renewal, health, goal, adoption, risk, expansion, stakeholder | plan, usage, renewal date and health, each as one memory; goals, risks, expansion signals; follow-ups as `commitment`; no contact details |
+
+`support`, `sales` and `success` also write `email` and `phone` into `redact`, beside the
+`secret`, `card`, `ssn` and `iban` every template has.
 
 ```bash
 memhouse agents          # lists agents and templates

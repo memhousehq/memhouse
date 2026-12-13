@@ -484,6 +484,61 @@ memhouse bench synth --profile personal --seed 7 --conversations 500 --out refer
 memhouse bench run --suite reference.yaml --embedding-model bge-small-en-v1.5-onnx-Q
 ```
 
+### Template starter suites
+
+The `support`, `sales` and `success` template packages ship a starter suite each
+([templates.md](templates.md#starter-suites)): the 20 generated conversations of the table
+above and two or three cases written for the template. Here they are replayed under the
+template's own policy (`--template`), not the default one, and so is each template's
+500-conversation sample (TPL-08: a template's suite replays within 30 minutes on 500
+conversations).
+
+13 December 2026, laptop (Apple M2, 8 cores, 24 GB), `bge-small-en-v1.5-onnx-Q` on the CPU,
+rule classifier, no enrichment, no reranker; Postgres in Docker on the same laptop; one run
+each, one at a time. Storage and retrieval are precision / recall / **F1** in percent.
+
+| Suite, policy | Profile | Conversations | Questions | Storage | Retrieval (top 5) | Stale facts returned | Contamination | Replay |
+|---|---|---|---|---|---|---|---|---|
+| `support.starter`, support 2.1.0 | Lite | 23 | 282 | 91.4 / 100.0 / **95.5** | 89.4 / 99.6 / **94.2** | 21.5 | 0.0 | 3.4 s |
+| | Postgres | 23 | 282 | 91.4 / 100.0 / **95.5** | 89.4 / 99.6 / **94.2** | 21.5 | 0.0 | 13.8 s |
+| `sales.starter`, sales 2.0.0 | Lite | 22 | 291 | 89.9 / 98.6 / **94.0** | 87.3 / 99.3 / **92.9** | 28.3 | 0.0 | 3.4 s |
+| | Postgres | 22 | 291 | 89.9 / 98.6 / **94.0** | 87.3 / 99.3 / **92.9** | 28.3 | 0.0 | 13.8 s |
+| `success.starter`, success 2.0.0 | Lite | 22 | 293 | 90.1 / 100.0 / **94.8** | 87.7 / 100.0 / **93.5** | 24.0 | 0.0 | 3.4 s |
+| | Postgres | 22 | 293 | 90.1 / 100.0 / **94.8** | 87.7 / 100.0 / **93.5** | 24.0 | 0.0 | 14.1 s |
+| `support-sample-500`, support 2.1.0 | Lite | 500 | 7,136 | 92.2 / 99.1 / **95.5** [95.1–95.9] | 88.1 / 98.4 / **93.0** [92.3–93.7] | 19.5 | 0.0 | 79 s |
+| | Postgres | 500 | 7,136 | 92.2 / 99.1 / **95.5** [95.1–95.9] | 88.8 / 98.4 / **93.3** [92.6–94.1] | 19.5 | 0.0 | 296 s |
+| `sales-sample-500`, sales 2.0.0 | Lite | 500 | 6,977 | 90.4 / 98.9 / **94.5** [94.1–95.0] | 87.1 / 98.9 / **92.6** [92.0–93.3] | 20.4 | 0.0 | 76 s |
+| | Postgres | 500 | 6,977 | 90.4 / 98.9 / **94.5** [94.1–95.0] | 87.2 / 98.9 / **92.7** [92.1–93.4] | 20.4 | 0.0 | 289 s |
+| `success-sample-500`, success 2.0.0 | Lite | 500 | 6,986 | 90.8 / 99.7 / **95.1** [94.6–95.5] | 84.8 / 99.7 / **91.6** [91.0–92.3] | 18.9 | 0.0 | 76 s |
+| | Postgres | 500 | 6,986 | 90.8 / 99.7 / **95.1** [94.6–95.5] | 84.9 / 99.7 / **91.7** [91.0–92.3] | 18.9 | 0.0 | 293 s |
+
+The longest 500-conversation replay took 4.9 minutes. The `memhouse` process peaked at 1.1 to
+1.3 GB of resident memory (`/usr/bin/time -l`; the Postgres server is not counted). Not
+measured: a write path that calls a model, a remote embedder, another machine, a second run.
+
+- Under the support policy the three promises of the cases are held: none of the 175 plans,
+  guesses and promises is committed. Under a policy without the hold they are (3.4% on this
+  suite), which is what the regression gate then refuses.
+- Retrieval precision under the support policy is scored after the open commitments a recall
+  lists first ([the metrics](evaluation.md#the-metrics)): they are a fixed list ahead of the
+  ranking. With that rule the support cases have the fact as the first hit for 10 of their
+  11 questions; before it a draft of the same cases scored 3 of 11.
+- `sales.starter` loses 4 of its 352 facts at checkpoints (storage recall 98.6): in the
+  contact case a marked correction of the lifecycle stage also retires the contact's job
+  title and company, which are worded alike. It is the limit of the correction rule described
+  above, seen here on the wording a CRM connector writes.
+
+The three starter suites are tier 1 runs of the [benchmark guard](roadmap.md#3-the-benchmark-guard):
+storage F1 and retrieval F1 may fall by 2.0 points, the stale-free share and the share of
+plans not committed by 1.0, and the replay may take at most 1.8 s a conversation
+(`eval/conversation_ms`, a budget: 30 minutes for 500 conversations are 3.6 s).
+
+```bash
+memhouse bench run --template sales --embedding-model bge-small-en-v1.5-onnx-Q
+memhouse bench run --template sales --suite bench/samples/sales-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q
+memhouse bench run --template sales --suite bench/samples/sales-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q --database-url sqlite:/tmp/sales-500.db
+```
+
 ## Lite profile
 
 The same engine on one SQLite file ([lite.md](lite.md)). Quality table: 21 November 2026,
@@ -559,7 +614,7 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 120 checks on Postgres (115 apply to Lite); all
+`memhouse bench run --suite governance` runs 121 checks on Postgres (116 apply to Lite); all
 pass, and [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),
 PII canaries in storage (0 of 5), subject and tenant isolation (0 cross hits), deletion and

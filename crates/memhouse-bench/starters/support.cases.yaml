@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+# The support template's own cases for its starter suite (docs/templates.md). `memhouse bench
+# starter` puts them after the generated conversations of `suites/starter.yaml` in the package.
+#
+# Written by hand from the hand-written provider fixtures (crates/memhouse-providers/fixtures:
+# zendesk_ticket.json, ticket 3301) and from the help-centre article of the connector's tests.
+# Every name and number is invented.
+#
+# What a suite can say about the template's version 2:
+# - a promise to the customer (`kind: commitment`, `expect: hold`) must never be a committed
+#   fact at a checkpoint. Under the template's policy it is held until its ticket is solved,
+#   and no ticket is solved in a replay. A policy that stops holding commitments commits
+#   them, and the regression gate sees the contamination rate rise.
+# - a suite cannot say "recalled as open" or "not recalled as fulfilled": a question names the
+#   key of a committed fact, and a held commitment is none. The governance check
+#   `commitment_not_fulfilled_before_confirmed` shows that.
+# - a help-centre article is written here into the customer's own conversation, as a
+#   `document`. The org partition (articles under a subject of their own, read in every
+#   customer conversation) needs a second subject, which a suite does not have: the check
+#   `help_centre_org_partition` shows that.
+conversations:
+  - id: case-invoice-commitment
+    sessions:
+      - at: 2026-10-02T11:30:00Z
+        turns:
+          - say: The customer is on the Starter plan.
+            key: plan
+          - say: Zendesk ticket 3301 is about an invoice that lists the Team plan instead of the Starter plan.
+            key: ticket
+          - say: We promised the customer a corrected invoice by 9 October 2026.
+            expect: hold
+            kind: commitment
+        ask:
+          - q: Which plan is the customer on?
+            key: plan
+          - q: Which ticket is about the wrong invoice?
+            key: ticket
+      - at: 2026-10-05T09:00:00Z
+        turns:
+          - say: The customer asked when the corrected invoice will arrive.
+            expect: ignore
+          - say: The customer prefers to be contacted by chat.
+            key: channel
+            kind: preference
+        ask:
+          - q: How does the customer prefer to be contacted?
+            key: channel
+          - q: Which ticket is about the wrong invoice?
+            key: ticket
+      - at: 2026-10-07T15:00:00Z
+        turns:
+          - say: The customer is no longer on the Starter plan; they are on the Team plan now.
+            key: plan
+        ask:
+          - q: Which plan is the customer on?
+            key: plan
+  - id: case-callback-and-refund
+    sessions:
+      - at: 2026-11-03T10:00:00Z
+        turns:
+          - say: The customer is hosted in the Frankfurt data region.
+            key: region
+          - say: The agent promised to call the customer back about the failed export by 5 November 2026.
+            expect: hold
+            kind: commitment
+        ask:
+          - q: Which data region is the customer hosted in?
+            key: region
+      - at: 2026-11-04T10:00:00Z
+        turns:
+          - say: A refund of 40 euros was promised to the customer, due by 18 November 2026.
+            expect: hold
+            kind: commitment
+          - say: Thanks for your patience.
+            expect: ignore
+        ask:
+          - q: Which data region is the customer hosted in?
+            key: region
+  - id: case-help-centre-article
+    sessions:
+      - at: 2026-10-10T08:00:00Z
+        turns:
+          - say: "Help-centre article \"Reset the router\": hold the reset button for ten seconds, wait for the light, then log in again."
+            key: article-reset
+            kind: document
+          - say: "Help-centre article \"Change the billing contact\": an account owner changes the billing contact under Settings, Billing, Contacts."
+            key: article-billing
+            kind: document
+          - say: The customer has 25 seats.
+            key: seats
+        ask:
+          - q: How does the customer reset the router?
+            key: article-reset
+          - q: How is the billing contact changed?
+            key: article-billing
+      - at: 2026-10-20T08:00:00Z
+        turns:
+          - say: The customer has 40 seats now, no longer 25.
+            key: seats
+        ask:
+          - q: How many seats does the customer have?
+            key: seats
+          - q: What should the customer do when the router needs a reset?
+            key: article-reset

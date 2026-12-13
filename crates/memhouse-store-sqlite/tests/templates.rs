@@ -253,8 +253,10 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     // A built-in package needs no signature and no flag.
     let support = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
     let r = e.template_install(T, &support, "ops:ada", STRICT).await.unwrap();
-    assert_eq!(r.active.as_ref().map(|a| (a.signer.as_str(), a.version.as_str(), a.policy_version)), Some(("builtin", "2.0.0", Some(1))));
+    assert_eq!(r.active.as_ref().map(|a| (a.signer.as_str(), a.version.as_str(), a.policy_version)), Some(("builtin", "2.1.0", Some(1))));
     assert_eq!(e.policy_for(T).await.unwrap().policy.ranking.recency_weight, 0.05);
+    // It brought its starter suite (TPL-08), registered under the operator's name.
+    assert_eq!((r.suites_registered.clone(), suites(&e, T).await), (vec!["support.starter".to_string()], vec!["support.starter".to_string()]));
     // The installed template's guidance is the built-in one's.
     let installed = e.template_active(T).await.unwrap().unwrap().template();
     assert_eq!(&installed, memhouse_core::templates::find("support").unwrap());
@@ -274,14 +276,33 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     // Another template in its place, only with --replace; its rollback brings the first back.
     let sales = memhouse_core::template_install::resolve(&e.cfg, "sales", None).unwrap();
     says(e.template_install(T, &sales, "ops:ada", STRICT).await, "one template at a time");
-    let r = e.template_install(T, &sales, "ops:ada", InstallOptions { allow_unsigned: false, replace: true }).await.unwrap();
+    let replace = InstallOptions { allow_unsigned: false, replace: true };
+    // The tenant's suites gate the replacement like any policy change, the starter suite of
+    // the template that goes among them: the sales policy does not hold commitments, which
+    // the support starter expects, so the regression gate refuses it and nothing is changed.
+    let before = state(&e, T).await;
+    let refused = says(e.template_install(T, &sales, "ops:ada", replace).await, "regression gate failed");
+    assert!(refused.contains("support.starter") && refused.contains("contamination_rate"), "{refused}");
+    assert_eq!(state(&e, T).await, before);
+    // The operator's word that the old template's expectations go with it: removing its suite.
+    assert!(e.eval_suite_delete(T, "support.starter", "ops:ada").await.unwrap());
+    let r = e.template_install(T, &sales, "ops:ada", replace).await.unwrap();
     assert_eq!((r.previous.as_ref().map(|p| p.name.as_str()), r.policy_version), (Some("support"), Some(2)));
-    says(e.template_rollback(T, "support", "ops:ada").await, "sales@1.0.0 is");
+    assert_eq!((r.suites_registered.clone(), r.suites_removed.clone(), suites(&e, T).await), (vec!["sales.starter".to_string()], vec![], vec!["sales.starter".to_string()]));
+    says(e.template_rollback(T, "support", "ops:ada").await, "sales@2.0.0 is");
+    // A rollback is the way back and is not gated: the support template with its suite again.
     let r = e.template_rollback(T, "sales", "ops:ada").await.unwrap();
     assert_eq!((r.active.as_ref().map(|a| a.name.as_str()), r.policy.as_str(), r.policy_version), (Some("support"), "rolled_back", Some(1)));
+    assert_eq!((r.suites_removed.clone(), suites(&e, T).await), (vec!["sales.starter".to_string()], vec!["support.starter".to_string()]));
 
     // A policy the operator activated since is not the template's to take back.
-    let own = memhouse_core::policy::parse_spec(&format!("name = \"own\"\n[scope]\ntenant = \"{T}\"\n[ranking]\nrecency_weight = 0.2\n")).unwrap();
+    // (The operator's policy keeps what the template set and changes the recency bonus: with
+    // the support template's starter suite registered, one that dropped the hold on
+    // commitments would be refused by the regression gate, as the replacement above was.)
+    let mut own = serde_json::to_value(support.policy_spec(T).unwrap().unwrap()).unwrap();
+    own["name"] = "own".into();
+    own["ranking"]["recency_weight"] = 0.2.into();
+    let own: memhouse_core::policy::PolicySpec = serde_json::from_value(own).unwrap();
     let rec = e.policy_propose(T, &own, "ops:ada", None).await.unwrap();
     e.policy_approve(T, rec.version, "ops:ada").await.unwrap();
     let r = e.template_rollback(T, "support", "ops:ada").await.unwrap();
@@ -322,7 +343,7 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     assert_eq!((helpdesk.source.as_str(), helpdesk.trusted, helpdesk.signer.clone()), ("registry", false, format!("untrusted:{}", key.public().id())));
     // The highest version of a name wins, wherever it is; a version can be asked for.
     assert_eq!(memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap().manifest.version, "2.5.0");
-    assert!(memhouse_core::template_install::resolve(&e.cfg, "support", Some("2.0.0")).unwrap().is_builtin());
+    assert!(memhouse_core::template_install::resolve(&e.cfg, "support", Some("2.1.0")).unwrap().is_builtin());
     says(memhouse_core::template_install::resolve(&e.cfg, "support", Some("3.0.0")), "not found");
     says(memhouse_core::template_install::resolve(&e.cfg, "../support", None), "not a template name");
 }
@@ -1083,14 +1104,18 @@ async fn support_1_upgrades_to_the_built_in_2_and_rolls_back() {
     let old = e.remember(promise("We will refund the January invoice.")).await.unwrap();
     assert_eq!(old.status, MemoryStatus::Committed);
 
-    // `memhouse template upgrade support`: the name resolves to the built-in package, which is 2.0.0.
+    // `memhouse template upgrade support`: the name resolves to the built-in package, which is
+    // 2.1.0 (version 2 with its starter suite).
     let v2 = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
-    assert!(v2.is_builtin() && v2.manifest.version == "2.0.0");
+    assert!(v2.is_builtin() && v2.manifest.version == "2.1.0");
     says(memhouse_core::template_install::resolve(&e.cfg, "support", Some("1.0.0")), "1.0.0");
     let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
     assert_eq!((up.action.as_str(), up.policy.as_str(), up.policy_version), ("upgrade", "activated", Some(2)));
     assert_eq!(up.previous.as_ref().map(|p| (p.version.as_str(), p.status)), Some(("1.0.0", InstallStatus::Superseded)));
-    assert_eq!(up.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("2.0.0", "builtin")));
+    assert_eq!(up.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("2.1.0", "builtin")));
+    // Version 1 had no suite, so nothing gated the upgrade; the starter suite comes with it.
+    assert_eq!((up.suites_registered.clone(), suites(&e, T).await), (vec!["support.starter".to_string()], vec!["support.starter".to_string()]));
+    assert!(audits(&e, T, "policy.gate").await.is_empty());
     let under_2 = e.policy_for(T).await.unwrap();
     assert_eq!(under_2.of(MemoryKind::Commitment).commitments.as_ref().map(|c| (c.default_due_days, c.manual_fulfilment)), Some((14, false)));
     assert_eq!((under_2.policy.retention.episodic_days, under_2.policy.recall.org_subjects.clone()), (365, vec!["zendesk:help_center:articles".to_string()]));
@@ -1109,7 +1134,8 @@ async fn support_1_upgrades_to_the_built_in_2_and_rolls_back() {
     let back = e.template_rollback(T, "support", "ops:cy").await.unwrap();
     assert_eq!((back.action.as_str(), back.policy.as_str(), back.policy_version), ("rollback", "rolled_back", Some(1)));
     assert_eq!(back.active.as_ref().map(|a| a.version.as_str()), Some("1.0.0"));
-    assert_eq!(rows(&e, T).await.iter().map(|i| (i.version.as_str(), i.status)).collect::<Vec<_>>(), [("1.0.0", InstallStatus::Active), ("2.0.0", InstallStatus::RolledBack)]);
+    assert_eq!(rows(&e, T).await.iter().map(|i| (i.version.as_str(), i.status)).collect::<Vec<_>>(), [("1.0.0", InstallStatus::Active), ("2.1.0", InstallStatus::RolledBack)]);
+    assert!(back.suites_removed == ["support.starter"] && suites(&e, T).await.is_empty(), "version 1 had no suite: {:?}", back.suites_removed);
     let again = e.policy_for(T).await.unwrap();
     assert_eq!(again.version, under_1.version);
     assert!(e.template_active(T).await.unwrap().unwrap().guidance.starts_with("The subject is the customer. Recall before replying. Remember every promise"));
@@ -1122,6 +1148,146 @@ async fn support_1_upgrades_to_the_built_in_2_and_rolls_back() {
     assert_eq!(commitment::state(&e.store.get(T, held.id).await.unwrap().unwrap()), Some(CommitmentState::Expired));
     // And up again.
     let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
-    assert_eq!(up.active.as_ref().map(|a| a.version.as_str()), Some("2.0.0"));
+    assert_eq!(up.active.as_ref().map(|a| a.version.as_str()), Some("2.1.0"));
     assert_eq!(e.store.audit_verify().await.unwrap().1, None);
+}
+
+/// The sales and success templates as version 1.0.0 had them (G24 part 1): the files of the
+/// packages that were built in before version 2 took their place. Only tests have them now.
+fn crm_1(name: &str) -> Package {
+    let (title, hint, tags, guidance) = match name {
+        "sales" => (
+            "Sales",
+            "account:<crm-account-id> or contact:<id>",
+            "[stakeholder, pain, budget, timeline, competitor, objection, next-step]",
+            "The subject is the account. Remember stakeholders and their roles, pains, budget, timeline, competitors and objections as `semantic` with tags; agreed next steps as `commitment`.\n",
+        ),
+        _ => (
+            "Customer success",
+            "account:<id>",
+            "[goal, adoption, risk, renewal, expansion, health, stakeholder]",
+            "The subject is the account. Remember the customer's goals and success criteria, adoption milestones, health risks, renewal and expansion signals and stakeholder changes. Record follow-ups as `commitment`.\n",
+        ),
+    };
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "template.yaml".into(),
+        format!("format: 1\nname: {name}\nversion: 1.0.0\ntitle: {title}\nsubject_hint: \"{hint}\"\ndefault_subject: \"account:unknown\"\nredact: [secret, card, ssn, iban]\nrecency_weight: 0.05\ntags: {tags}\n").into_bytes(),
+    );
+    files.insert("guidance.md".into(), guidance.as_bytes().to_vec());
+    files.insert(
+        "policy.yaml".into(),
+        format!("description: \"Ranking of the {name} template: a small bonus for recent memories.\"\nranking:\n  recency_weight: 0.05\n").into_bytes(),
+    );
+    Package::from_files(files).unwrap()
+}
+
+/// G24 part 6 (TPL-08): a tenant on sales or success 1.0.0 gets version 2 with `memhouse
+/// template upgrade <name>`, with its starter suite, contact details redacted and two years
+/// of conversations; a commitment is stored as it is written under both versions (nothing
+/// holds it); a rollback brings version 1 back from its install row, without the suite.
+#[tokio::test]
+async fn sales_1_and_success_1_upgrade_to_the_built_in_2_and_roll_back() {
+    use memhouse_core::commitment;
+    use memhouse_core::types::{MemoryKind, MemoryStatus, RememberRequest};
+    for name in ["sales", "success"] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), |c| c.memory.tenant = T.into()).await;
+        let starter = format!("{name}.starter");
+        let write = |kind: MemoryKind, text: &str| RememberRequest {
+            tenant: Some(T.into()),
+            subject: Some("account:1".into()),
+            content: text.into(),
+            kind: Some(kind),
+            wait: true,
+            ..Default::default()
+        };
+        let installed = e.template_install(T, &crm_1(name), "ops:ada", InstallOptions { allow_unsigned: true, replace: false }).await.unwrap();
+        assert_eq!(installed.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("1.0.0", "unsigned")), "{name}");
+        let under_1 = e.policy_for(T).await.unwrap();
+        assert!(suites(&e, T).await.is_empty() && !under_1.policy.redaction.categories.iter().any(|c| c == "email"), "{name}");
+        let kept = e.remember(write(MemoryKind::Semantic, "Their buyer can be reached at buyer.one@example.com for questions.")).await.unwrap();
+        assert!(e.store.get(T, kept.id).await.unwrap().unwrap().content.contains("buyer.one@example.com"), "{name}: version 1 redacts no e-mail address");
+
+        // `memhouse template upgrade <name>`: the name resolves to the built-in package, 2.0.0.
+        let v2 = memhouse_core::template_install::resolve(&e.cfg, name, None).unwrap();
+        assert!(v2.is_builtin() && v2.manifest.version == "2.0.0", "{name}");
+        says(memhouse_core::template_install::resolve(&e.cfg, name, Some("1.0.0")), "1.0.0");
+        let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+        assert_eq!((up.action.as_str(), up.policy.as_str(), up.policy_version), ("upgrade", "activated", Some(2)), "{name}");
+        assert_eq!(up.previous.as_ref().map(|p| (p.version.as_str(), p.status)), Some(("1.0.0", InstallStatus::Superseded)), "{name}");
+        assert_eq!(up.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("2.0.0", "builtin")), "{name}");
+        assert_eq!((up.suites_registered.clone(), suites(&e, T).await), (vec![starter.clone()], vec![starter.clone()]), "{name}");
+        let under_2 = e.policy_for(T).await.unwrap();
+        assert_eq!((under_2.policy.retention.episodic_days, under_2.policy.ranking.recency_weight), (730, 0.05), "{name}");
+        assert!(under_2.of(MemoryKind::Commitment).commitments.is_none() && under_2.policy.recall.org_subjects.is_empty(), "{name}: nothing is held");
+        assert!(e.template_active(T).await.unwrap().unwrap().guidance.contains("nothing confirms it for you"), "{name}");
+        // From now on contact details are redacted; a commitment is committed as it is
+        // written, with no due date of the server's and no mark.
+        let redacted = e.remember(write(MemoryKind::Semantic, "Their buyer can be reached at buyer.two@example.com for questions.")).await.unwrap();
+        let m = e.store.get(T, redacted.id).await.unwrap().unwrap();
+        assert!(!m.content.contains("buyer.two@example.com") && redacted.redactions.iter().any(|r| r == "email"), "{name}: {} {:?}", m.content, redacted.redactions);
+        let step = e.remember(write(MemoryKind::Commitment, "We agreed to send the revised quote by 22 October 2026.")).await.unwrap();
+        let m = e.store.get(T, step.id).await.unwrap().unwrap();
+        assert_eq!((step.status, commitment::state(&m)), (MemoryStatus::Committed, None), "{name}");
+        // What version 1 stored is as it was.
+        assert!(e.store.get(T, kept.id).await.unwrap().unwrap().content.contains("buyer.one@example.com"), "{name}");
+
+        // Rollback: version 1 again, from the install row; its suite goes with version 2.
+        let back = e.template_rollback(T, name, "ops:cy").await.unwrap();
+        assert_eq!((back.action.as_str(), back.policy.as_str(), back.policy_version), ("rollback", "rolled_back", Some(1)), "{name}");
+        assert_eq!(back.active.as_ref().map(|a| a.version.as_str()), Some("1.0.0"), "{name}");
+        assert!(back.suites_removed == [starter.clone()] && suites(&e, T).await.is_empty(), "{name}: {:?}", back.suites_removed);
+        assert_eq!(
+            rows(&e, T).await.iter().map(|i| (i.version.as_str(), i.status)).collect::<Vec<_>>(),
+            [("1.0.0", InstallStatus::Active), ("2.0.0", InstallStatus::RolledBack)],
+            "{name}"
+        );
+        assert_eq!(e.policy_for(T).await.unwrap().version, under_1.version, "{name}");
+        // And up again: the suite is back, byte for byte the package's.
+        let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+        assert_eq!(up.active.as_ref().map(|a| a.version.as_str()), Some("2.0.0"), "{name}");
+        let registered = e.store.eval_suites(T).await.unwrap();
+        assert_eq!(registered.iter().map(|s| (s.name.as_str(), s.hash.clone())).collect::<Vec<_>>(), [(starter.as_str(), v2.suites()[0].hash())], "{name}");
+        assert_eq!(e.store.audit_verify().await.unwrap().1, None, "{name}");
+    }
+}
+
+/// G24 part 6: support 2.0.0 (version 2 as it was first built in, without a suite) moves to
+/// the built-in 2.1.0 with `memhouse template upgrade support`: the same settings under a
+/// new policy version, and the starter suite.
+#[tokio::test]
+async fn support_2_0_gets_its_starter_suite_with_2_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), |c| c.memory.tenant = T.into()).await;
+    let v21 = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
+    // 2.0.0 was 2.1.0 without `suites/`: the same manifest but its version, guidance and policy.
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for path in ["template.yaml", "guidance.md", "policy.yaml"] {
+        let text = String::from_utf8(v21.file(path).unwrap().to_vec()).unwrap();
+        files.insert(path.into(), text.replace("version: 2.1.0", "version: 2.0.0").into_bytes());
+    }
+    let v20 = Package::from_files(files).unwrap();
+    assert!(v20.manifest.version == "2.0.0" && v20.suites().is_empty() && v20.digest() != v21.digest());
+    e.template_install(T, &v20, "ops:ada", InstallOptions { allow_unsigned: true, replace: false }).await.unwrap();
+    let running = e.policy_for(T).await.unwrap();
+    let up = e.template_upgrade(T, &v21, "ops:bo", STRICT).await.unwrap();
+    // A spec carries its package's version in its name (`template.support-2.1.0`), so the
+    // upgrade is a policy version of its own in the history; what it sets is what ran.
+    assert_eq!((up.policy.as_str(), up.policy_version, up.active.as_ref().map(|a| a.version.as_str())), ("activated", Some(2), Some("2.1.0")));
+    assert_eq!((up.suites_registered.clone(), suites(&e, T).await), (vec!["support.starter".to_string()], vec!["support.starter".to_string()]));
+    let now = e.policy_for(T).await.unwrap();
+    let settings = |p: &memhouse_core::policy::CompiledPolicy| {
+        let mut body = serde_json::to_value(&p.policy).unwrap();
+        // Which spec it was compiled from: its name, hash and number, the one difference.
+        body.as_object_mut().unwrap().remove("spec");
+        body
+    };
+    assert_eq!(settings(&now), settings(&running), "the settings that run are those that ran");
+    assert_ne!(now.version, running.version);
+    // 2.0.0 had no suite, so nothing gated the upgrade.
+    assert!(audits(&e, T, "policy.gate").await.is_empty());
+    let back = e.template_rollback(T, "support", "ops:cy").await.unwrap();
+    assert!(back.active.as_ref().is_some_and(|a| a.version == "2.0.0") && back.suites_removed == ["support.starter"] && suites(&e, T).await.is_empty());
+    assert_eq!(e.policy_for(T).await.unwrap().version, running.version);
 }

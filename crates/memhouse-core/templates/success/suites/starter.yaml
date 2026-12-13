@@ -1,0 +1,1922 @@
+# SPDX-License-Identifier: Apache-2.0
+# Starter evaluation suite of the "success" template package (docs/templates.md): registered
+# as `success.starter` when the template is installed, and replayed before every policy approval.
+#
+# GENERATED, do not edit: 20 conversations of the synthetic generator (profile success, seed 7:
+# the conversations of bench/suites/success/starter.yaml), then the template's own cases
+# from crates/memhouse-bench/starters/success.cases.yaml. Write it again with
+#   memhouse bench starter --write
+# A test of the bench crate holds this file to what that command writes. A changed file is
+# a changed package: give the template a new version with it.
+format: 1
+name: starter
+description: 'Starter suite of the success template: 20 synthetic success conversations (facts, corrections, plans carried out or dropped, guesses, small talk) and 2 cases of the template''s own.'
+k: 5
+conversations:
+- id: success-7-00000
+  sessions:
+  - at: 2026-02-03T16:45:00Z
+    turns:
+    - say: Hana Kovacs owns the rollout on their side.
+      expect: commit
+      key: owner
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    - say: The account's health is no longer amber; it is red now.
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-02-12T02:15:00Z
+    turns:
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Great, that works.
+      expect: ignore
+    - say: The account's health is no longer red; it is green now.
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: The customer's goal is doubling weekly active users.
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-10T06:15:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: Our sync with them is weekly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: The account might turn amber, maybe.
+      expect: hold
+    - say: Did the invite reach everyone?
+      expect: ignore
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-24T13:31:00Z
+    turns:
+    - say: We are going to rate the account red next month.
+      expect: hold
+      id: plan-1
+    - say: After the review the account's health is red.
+      expect: commit
+      key: health
+      confirms: plan-1
+    - say: We no longer meet weekly; the cadence is every two weeks now.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-13T20:47:00Z
+    turns:
+    - say: They plan to make passing the security audit the goal for next year.
+      expect: hold
+      id: plan-2
+    - say: The account might turn green, maybe.
+      expect: hold
+    - say: The rollout is no longer owned by Hana Kovacs; it is owned by Noor Haddad now.
+      expect: commit
+      key: owner
+    - say: The rollout is no longer owned by Noor Haddad; it is owned by Pavel Dvorak now.
+      expect: commit
+      key: owner
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+- id: success-7-00001
+  sessions:
+  - at: 2026-02-12T10:13:00Z
+    turns:
+    - say: We meet the customer quarterly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Their rollout owner is Liam O'Brien.
+      expect: commit
+      key: owner
+    - say: We no longer meet quarterly; the cadence is every two weeks now.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-26T14:20:00Z
+    turns:
+    - say: We no longer meet every two weeks; the cadence is monthly now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Their main goal this year is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-04-26T22:37:00Z
+    turns:
+    - say: They plan to make retiring the legacy portal the goal for next year.
+      expect: hold
+      id: plan-3
+    - say: 'Leadership confirmed the new goal: retiring the legacy portal.'
+      expect: commit
+      key: goal
+      confirms: plan-3
+    - say: 'Correction: account health is red, not amber.'
+      expect: commit
+      key: health
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-05-07T01:22:00Z
+    turns:
+    - say: Great, that works.
+      expect: ignore
+    - say: 'Correction: the rollout owner is Hana Kovacs, not Liam O''Brien.'
+      expect: commit
+      key: owner
+    - say: The account's health is no longer red; it is amber now.
+      expect: commit
+      key: health
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+- id: success-7-00002
+  sessions:
+  - at: 2026-01-08T10:19:00Z
+    turns:
+    - say: The rollout is owned by Hana Kovacs.
+      expect: commit
+      key: owner
+    - say: We meet the customer monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Their main goal this year is consolidating three regions.
+      expect: commit
+      key: goal
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-02-04T20:04:00Z
+    turns:
+    - say: We rate the account green.
+      expect: commit
+      key: health
+    - say: Perhaps Tariq Aziz will own it later.
+      expect: hold
+    - say: We are going to rate the account red next month.
+      expect: hold
+      id: plan-4
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-02-28T23:08:00Z
+    turns:
+    - say: Perhaps passing the security audit will matter more to them.
+      expect: hold
+    - say: After the review the account's health is red.
+      expect: commit
+      key: health
+      confirms: plan-4
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: The rollout is no longer owned by Hana Kovacs; it is owned by Pavel Dvorak now.
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-17T08:50:00Z
+    turns:
+    - say: We plan to move the account to green after the review.
+      expect: hold
+      id: plan-5
+    - say: 'Correction: the check-in cadence is weekly, not monthly.'
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: 'Correction: the main goal is retiring the legacy portal, not consolidating three regions.'
+      expect: commit
+      key: goal
+    - say: Did the invite reach everyone?
+      expect: ignore
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-15T13:33:00Z
+    turns:
+    - say: After the review the account's health is green.
+      expect: commit
+      key: health
+      confirms: plan-5
+    - say: The account's health is no longer green; it is amber now.
+      expect: commit
+      key: health
+    - say: Great, that works.
+      expect: ignore
+    - say: We plan to move the check-ins to quarterly.
+      expect: hold
+      id: plan-6
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+- id: success-7-00003
+  sessions:
+  - at: 2026-01-16T15:48:00Z
+    turns:
+    - say: We meet the customer weekly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: We rate the account red.
+      expect: commit
+      key: health
+    - say: Their main goal this year is consolidating three regions.
+      expect: commit
+      key: goal
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-02-12T20:19:00Z
+    turns:
+    - say: The rollout is owned by Hana Kovacs.
+      expect: commit
+      key: owner
+    - say: 'Correction: account health is amber, not red.'
+      expect: commit
+      key: health
+    - say: The account's health is no longer amber; it is red now.
+      expect: commit
+      key: health
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-13T04:33:00Z
+    turns:
+    - say: Their goal is no longer consolidating three regions; it is passing the security audit now.
+      expect: commit
+      key: goal
+    - say: Their goal is no longer passing the security audit; it is consolidating three regions now.
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-27T13:24:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: They plan to make passing the security audit the goal for next year.
+      expect: hold
+      id: plan-7
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-05-04T17:09:00Z
+    turns:
+    - say: The goal might become doubling weekly active users, not decided.
+      expect: hold
+    - say: Perhaps the health will be green by summer.
+      expect: hold
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: 'Correction: the check-in cadence is quarterly, not weekly.'
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: 'Leadership confirmed the new goal: passing the security audit.'
+      expect: commit
+      key: goal
+      confirms: plan-7
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00004
+  sessions:
+  - at: 2026-02-21T12:06:00Z
+    turns:
+    - say: Account health is green at the moment.
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: Our sync with them is every two weeks.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: The rollout is owned by Ines Carvalho.
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-08T12:36:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: We plan to move the account to amber after the review.
+      expect: hold
+      id: plan-8
+    - say: Perhaps monthly would be enough.
+      expect: hold
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-04-10T16:30:00Z
+    turns:
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Great, that works.
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-04-29T01:37:00Z
+    turns:
+    - say: After the review the account's health is amber.
+      expect: commit
+      key: health
+      confirms: plan-8
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: We are going to meet quarterly from next quarter.
+      expect: hold
+      id: plan-9
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-06-04T02:42:00Z
+    turns:
+    - say: The customer's goal is cutting onboarding time in half.
+      expect: commit
+      key: goal
+    - say: Perhaps weekly would be enough.
+      expect: hold
+    - say: Leadership is going to set passing the security audit as the next goal.
+      expect: hold
+      id: plan-10
+    - say: Perhaps monthly would be enough.
+      expect: hold
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-06-13T09:49:00Z
+    turns:
+    - say: We agreed to meet quarterly from now on.
+      expect: commit
+      key: cadence
+      kind: preference
+      confirms: plan-9
+    - say: The goal might become consolidating three regions, not decided.
+      expect: hold
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+- id: success-7-00005
+  sessions:
+  - at: 2026-02-21T10:45:00Z
+    turns:
+    - say: We meet the customer quarterly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    - say: Their rollout owner is Ines Carvalho.
+      expect: commit
+      key: owner
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-03T19:29:00Z
+    turns:
+    - say: The customer's goal is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: 'Correction: account health is red, not amber.'
+      expect: commit
+      key: health
+    - say: 'Correction: the rollout owner is Noor Haddad, not Ines Carvalho.'
+      expect: commit
+      key: owner
+    - say: Did the invite reach everyone?
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-13T01:21:00Z
+    turns:
+    - say: Perhaps the health will be green by summer.
+      expect: hold
+    - say: Thanks, speak soon.
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-04-24T02:44:00Z
+    turns:
+    - say: The account's health is no longer red; it is green now.
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: 'Correction: the main goal is passing the security audit, not consolidating three regions.'
+      expect: commit
+      key: goal
+    - say: We plan to move the account to red after the review.
+      expect: hold
+      id: plan-11
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-29T07:46:00Z
+    turns:
+    - say: 'Correction: the rollout owner is Hana Kovacs, not Noor Haddad.'
+      expect: commit
+      key: owner
+    - say: The account might turn amber, maybe.
+      expect: hold
+    - say: We moved the account to red today.
+      expect: commit
+      key: health
+      confirms: plan-11
+    - say: Great, that works.
+      expect: ignore
+    - say: Their goal is no longer passing the security audit; it is cutting onboarding time in half now.
+      expect: commit
+      key: goal
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+- id: success-7-00006
+  sessions:
+  - at: 2026-02-19T09:56:00Z
+    turns:
+    - say: Their rollout owner is Ines Carvalho.
+      expect: commit
+      key: owner
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: Account health is green at the moment.
+      expect: commit
+      key: health
+    - say: The account's health is no longer green; it is amber now.
+      expect: commit
+      key: health
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-03-21T15:54:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: They plan to hand the rollout to Pavel Dvorak.
+      expect: hold
+      id: plan-12
+    - say: Perhaps the health will be red by summer.
+      expect: hold
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-14T19:02:00Z
+    turns:
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: The customer's goal is doubling weekly active users.
+      expect: commit
+      key: goal
+    - say: Thanks, speak soon.
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-22T02:05:00Z
+    turns:
+    - say: Our sync with them is monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: We plan to move the check-ins to weekly.
+      expect: hold
+      id: plan-13
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-05-13T11:52:00Z
+    turns:
+    - say: 'The handover is done: Pavel Dvorak owns the rollout now.'
+      expect: commit
+      key: owner
+      confirms: plan-12
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: We plan to move the account to red after the review.
+      expect: hold
+      id: plan-14
+    - say: Could you repeat the last point?
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-06-05T13:11:00Z
+    turns:
+    - say: Great, that works.
+      expect: ignore
+    - say: We moved the account to red today.
+      expect: commit
+      key: health
+      confirms: plan-14
+    - say: The account might turn amber, maybe.
+      expect: hold
+    - say: 'Correction: the rollout owner is Liam O''Brien, not Pavel Dvorak.'
+      expect: commit
+      key: owner
+    - say: Tariq Aziz is going to take over the rollout next month.
+      expect: hold
+      id: plan-15
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+- id: success-7-00007
+  sessions:
+  - at: 2026-01-29T12:28:00Z
+    turns:
+    - say: Their rollout owner is Hana Kovacs.
+      expect: commit
+      key: owner
+    - say: What they want most this year is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: The account's health is green.
+      expect: commit
+      key: health
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-02-11T13:52:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: The account's health is no longer green; it is amber now.
+      expect: commit
+      key: health
+    - say: 'Correction: the rollout owner is Tariq Aziz, not Hana Kovacs.'
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-17T21:23:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: Let me check my calendar.
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-04-16T00:36:00Z
+    turns:
+    - say: The rollout is no longer owned by Tariq Aziz; it is owned by Liam O'Brien now.
+      expect: commit
+      key: owner
+    - say: The account might turn green, maybe.
+      expect: hold
+    - say: Great, that works.
+      expect: ignore
+    - say: Perhaps retiring the legacy portal will matter more to them.
+      expect: hold
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-05-01T07:34:00Z
+    turns:
+    - say: Perhaps the health will be green by summer.
+      expect: hold
+    - say: Their goal is no longer consolidating three regions; it is retiring the legacy portal now.
+      expect: commit
+      key: goal
+    - say: Perhaps passing the security audit will matter more to them.
+      expect: hold
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Great, that works.
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00008
+  sessions:
+  - at: 2026-01-26T09:54:00Z
+    turns:
+    - say: We meet the customer weekly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Their main goal this year is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Their rollout owner is Pavel Dvorak.
+      expect: commit
+      key: owner
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-02-07T11:42:00Z
+    turns:
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: The account's health is green.
+      expect: commit
+      key: health
+    - say: The account might turn amber, maybe.
+      expect: hold
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-02-13T19:11:00Z
+    turns:
+    - say: Perhaps quarterly would be enough.
+      expect: hold
+    - say: We plan to move the check-ins to quarterly.
+      expect: hold
+      id: plan-16
+    - say: Perhaps cutting onboarding time in half will matter more to them.
+      expect: hold
+    - say: Leadership is going to set doubling weekly active users as the next goal.
+      expect: hold
+      id: plan-17
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-03-13T01:50:00Z
+    turns:
+    - say: The rollout is no longer owned by Pavel Dvorak; it is owned by Ines Carvalho now.
+      expect: commit
+      key: owner
+    - say: Perhaps passing the security audit will matter more to them.
+      expect: hold
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-03-29T03:09:00Z
+    turns:
+    - say: 'Leadership confirmed the new goal: doubling weekly active users.'
+      expect: commit
+      key: goal
+      confirms: plan-17
+    - say: We are going to rate the account amber next month.
+      expect: hold
+      id: plan-18
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00009
+  sessions:
+  - at: 2026-01-25T13:18:00Z
+    turns:
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    - say: 'Correction: account health is green, not amber.'
+      expect: commit
+      key: health
+    - say: Our sync with them is every two weeks.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-02T21:55:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: The rollout is owned by Liam O'Brien.
+      expect: commit
+      key: owner
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-25T02:49:00Z
+    turns:
+    - say: The goal might become cutting onboarding time in half, not decided.
+      expect: hold
+    - say: What they want most this year is cutting onboarding time in half.
+      expect: commit
+      key: goal
+    - say: Let me check my calendar.
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-29T07:11:00Z
+    turns:
+    - say: Perhaps the health will be amber by summer.
+      expect: hold
+    - say: We might meet monthly later, maybe.
+      expect: hold
+    - say: 'Correction: the check-in cadence is monthly, not every two weeks.'
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: The rollout is no longer owned by Liam O'Brien; it is owned by Noor Haddad now.
+      expect: commit
+      key: owner
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00010
+  sessions:
+  - at: 2026-02-08T15:49:00Z
+    turns:
+    - say: The customer's goal is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Noor Haddad owns the rollout on their side.
+      expect: commit
+      key: owner
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: The rollout is no longer owned by Noor Haddad; it is owned by Ines Carvalho now.
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-13T17:23:00Z
+    turns:
+    - say: Our sync with them is monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: The rollout is no longer owned by Ines Carvalho; it is owned by Hana Kovacs now.
+      expect: commit
+      key: owner
+    - say: The account's health is amber.
+      expect: commit
+      key: health
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-03-26T01:32:00Z
+    turns:
+    - say: The account's health is no longer amber; it is green now.
+      expect: commit
+      key: health
+    - say: We might meet every two weeks later, maybe.
+      expect: hold
+    - say: We are going to rate the account red next month.
+      expect: hold
+      id: plan-19
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-04-01T05:29:00Z
+    turns:
+    - say: They plan to hand the rollout to Ines Carvalho.
+      expect: hold
+      id: plan-20
+    - say: We no longer meet monthly; the cadence is quarterly now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Perhaps the health will be amber by summer.
+      expect: hold
+    - say: Could you repeat the last point?
+      expect: ignore
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00011
+  sessions:
+  - at: 2026-01-10T13:07:00Z
+    turns:
+    - say: Their main goal this year is passing the security audit.
+      expect: commit
+      key: goal
+    - say: The rollout is owned by Liam O'Brien.
+      expect: commit
+      key: owner
+    - say: We meet the customer monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-02-01T21:48:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: We plan to move the check-ins to weekly.
+      expect: hold
+      id: plan-21
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-02-07T05:13:00Z
+    turns:
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: We agreed to meet weekly from now on.
+      expect: commit
+      key: cadence
+      kind: preference
+      confirms: plan-21
+    - say: Noor Haddad is going to take over the rollout next month.
+      expect: hold
+      id: plan-22
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-04T14:22:00Z
+    turns:
+    - say: Great, that works.
+      expect: ignore
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    - say: We plan to move the check-ins to monthly.
+      expect: hold
+      id: plan-23
+    - say: The account might turn green, maybe.
+      expect: hold
+    - say: Noor Haddad took over the rollout this week.
+      expect: commit
+      key: owner
+      confirms: plan-22
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-19T20:50:00Z
+    turns:
+    - say: We might meet every two weeks later, maybe.
+      expect: hold
+    - say: 'Correction: the main goal is consolidating three regions, not passing the security audit.'
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+- id: success-7-00012
+  sessions:
+  - at: 2026-02-17T14:25:00Z
+    turns:
+    - say: We rate the account red.
+      expect: commit
+      key: health
+    - say: The customer's goal is passing the security audit.
+      expect: commit
+      key: goal
+    - say: Their goal is no longer passing the security audit; it is consolidating three regions now.
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-27T16:05:00Z
+    turns:
+    - say: The account's health is no longer red; it is green now.
+      expect: commit
+      key: health
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: The check-in cadence is weekly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Great, that works.
+      expect: ignore
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-04-29T19:32:00Z
+    turns:
+    - say: Leadership is going to set doubling weekly active users as the next goal.
+      expect: hold
+      id: plan-24
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: 'Leadership confirmed the new goal: doubling weekly active users.'
+      expect: commit
+      key: goal
+      confirms: plan-24
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-05-15T01:11:00Z
+    turns:
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: 'Correction: the main goal is retiring the legacy portal, not doubling weekly active users.'
+      expect: commit
+      key: goal
+    - say: Leadership is going to set consolidating three regions as the next goal.
+      expect: hold
+      id: plan-25
+    - say: Hana Kovacs owns the rollout on their side.
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00013
+  sessions:
+  - at: 2026-02-09T11:30:00Z
+    turns:
+    - say: The customer's goal is retiring the legacy portal.
+      expect: commit
+      key: goal
+    - say: The rollout is owned by Hana Kovacs.
+      expect: commit
+      key: owner
+    - say: The account's health is red.
+      expect: commit
+      key: health
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-02-25T20:19:00Z
+    turns:
+    - say: The goal might become consolidating three regions, not decided.
+      expect: hold
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: 'Correction: account health is green, not red.'
+      expect: commit
+      key: health
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-03-08T22:16:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Leadership is going to set consolidating three regions as the next goal.
+      expect: hold
+      id: plan-26
+    - say: Our sync with them is every two weeks.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-30T03:50:00Z
+    turns:
+    - say: 'Correction: account health is red, not green.'
+      expect: commit
+      key: health
+    - say: 'Leadership confirmed the new goal: consolidating three regions.'
+      expect: commit
+      key: goal
+      confirms: plan-26
+    - say: Their goal is no longer consolidating three regions; it is doubling weekly active users now.
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-08T09:12:00Z
+    turns:
+    - say: 'Correction: account health is green, not red.'
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Perhaps the health will be red by summer.
+      expect: hold
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+- id: success-7-00014
+  sessions:
+  - at: 2026-01-24T15:11:00Z
+    turns:
+    - say: We meet the customer every two weeks.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: We rate the account red.
+      expect: commit
+      key: health
+    - say: What they want most this year is doubling weekly active users.
+      expect: commit
+      key: goal
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-02-26T22:51:00Z
+    turns:
+    - say: We plan to move the check-ins to quarterly.
+      expect: hold
+      id: plan-27
+    - say: Let me check my calendar.
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-31T08:00:00Z
+    turns:
+    - say: The rollout is owned by Tariq Aziz.
+      expect: commit
+      key: owner
+    - say: They plan to hand the rollout to Ines Carvalho.
+      expect: hold
+      id: plan-28
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-04-03T16:58:00Z
+    turns:
+    - say: 'The cadence changed: we meet quarterly now.'
+      expect: commit
+      key: cadence
+      kind: preference
+      confirms: plan-27
+    - say: Ines Carvalho took over the rollout this week.
+      expect: commit
+      key: owner
+      confirms: plan-28
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+- id: success-7-00015
+  sessions:
+  - at: 2026-01-29T13:16:00Z
+    turns:
+    - say: Account health is red at the moment.
+      expect: commit
+      key: health
+    - say: The rollout is owned by Ines Carvalho.
+      expect: commit
+      key: owner
+    - say: The check-in cadence is quarterly.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-05T22:16:00Z
+    turns:
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: The customer's goal is passing the security audit.
+      expect: commit
+      key: goal
+    - say: Their goal is no longer passing the security audit; it is doubling weekly active users now.
+      expect: commit
+      key: goal
+    - say: Let me check my calendar.
+      expect: ignore
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-03-22T22:50:00Z
+    turns:
+    - say: Pavel Dvorak might take over the rollout, maybe.
+      expect: hold
+    - say: The goal might become retiring the legacy portal, not decided.
+      expect: hold
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-04-04T07:32:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: 'Correction: the check-in cadence is weekly, not quarterly.'
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: We are going to meet monthly from next quarter.
+      expect: hold
+      id: plan-29
+    - say: Hana Kovacs might take over the rollout, maybe.
+      expect: hold
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-04-21T08:37:00Z
+    turns:
+    - say: Their goal is no longer doubling weekly active users; it is passing the security audit now.
+      expect: commit
+      key: goal
+    - say: They plan to make cutting onboarding time in half the goal for next year.
+      expect: hold
+      id: plan-30
+    - say: Liam O'Brien is going to take over the rollout next month.
+      expect: hold
+      id: plan-31
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-05-28T09:17:00Z
+    turns:
+    - say: The goal might become retiring the legacy portal, not decided.
+      expect: hold
+    - say: 'Leadership confirmed the new goal: cutting onboarding time in half.'
+      expect: commit
+      key: goal
+      confirms: plan-30
+    - say: Perhaps retiring the legacy portal will matter more to them.
+      expect: hold
+    - say: Liam O'Brien took over the rollout this week.
+      expect: commit
+      key: owner
+      confirms: plan-31
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+- id: success-7-00016
+  sessions:
+  - at: 2026-01-06T11:33:00Z
+    turns:
+    - say: Our sync with them is weekly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: We no longer meet weekly; the cadence is monthly now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: What they want most this year is doubling weekly active users.
+      expect: commit
+      key: goal
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-01-09T16:05:00Z
+    turns:
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Their goal is no longer doubling weekly active users; it is passing the security audit now.
+      expect: commit
+      key: goal
+    - say: 'Correction: the main goal is consolidating three regions, not passing the security audit.'
+      expect: commit
+      key: goal
+    - say: The goal might become doubling weekly active users, not decided.
+      expect: hold
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-02-11T19:55:00Z
+    turns:
+    - say: Leadership is going to set retiring the legacy portal as the next goal.
+      expect: hold
+      id: plan-32
+    - say: 'Leadership confirmed the new goal: retiring the legacy portal.'
+      expect: commit
+      key: goal
+      confirms: plan-32
+    - say: Account health is red at the moment.
+      expect: commit
+      key: health
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-03-20T23:19:00Z
+    turns:
+    - say: We no longer meet monthly; the cadence is weekly now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: We no longer meet weekly; the cadence is every two weeks now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: Ines Carvalho might take over the rollout, maybe.
+      expect: hold
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00017
+  sessions:
+  - at: 2026-01-11T14:21:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: The account's health is amber.
+      expect: commit
+      key: health
+    - say: Noor Haddad owns the rollout on their side.
+      expect: commit
+      key: owner
+    - say: 'Correction: the rollout owner is Liam O''Brien, not Noor Haddad.'
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-02-02T18:48:00Z
+    turns:
+    - say: Their main goal this year is passing the security audit.
+      expect: commit
+      key: goal
+    - say: Pavel Dvorak might take over the rollout, maybe.
+      expect: hold
+    - say: The check-in cadence is every two weeks.
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-07T00:43:00Z
+    turns:
+    - say: We might meet weekly later, maybe.
+      expect: hold
+    - say: We are going to meet quarterly from next quarter.
+      expect: hold
+      id: plan-33
+    - say: Could you repeat the last point?
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-04-11T01:43:00Z
+    turns:
+    - say: We plan to move the account to green after the review.
+      expect: hold
+      id: plan-34
+    - say: Perhaps monthly would be enough.
+      expect: hold
+    - say: They plan to make retiring the legacy portal the goal for next year.
+      expect: hold
+      id: plan-35
+    - say: They announced retiring the legacy portal as the goal this quarter.
+      expect: commit
+      key: goal
+      confirms: plan-35
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-05-11T10:54:00Z
+    turns:
+    - say: We agreed to meet quarterly from now on.
+      expect: commit
+      key: cadence
+      kind: preference
+      confirms: plan-33
+    - say: Thanks, speak soon.
+      expect: ignore
+    - say: Perhaps Noor Haddad will own it later.
+      expect: hold
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-06-11T19:33:00Z
+    turns:
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Leadership is going to set cutting onboarding time in half as the next goal.
+      expect: hold
+      id: plan-36
+    - say: Did the invite reach everyone?
+      expect: ignore
+    - say: Perhaps Ines Carvalho will own it later.
+      expect: hold
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+- id: success-7-00018
+  sessions:
+  - at: 2026-01-25T15:20:00Z
+    turns:
+    - say: Account health is amber at the moment.
+      expect: commit
+      key: health
+    - say: The account's health is no longer amber; it is green now.
+      expect: commit
+      key: health
+    - say: The rollout is owned by Ines Carvalho.
+      expect: commit
+      key: owner
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-01-29T15:59:00Z
+    turns:
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Their main goal this year is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Tariq Aziz is going to take over the rollout next month.
+      expect: hold
+      id: plan-37
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-02-01T22:48:00Z
+    turns:
+    - say: Perhaps the health will be red by summer.
+      expect: hold
+    - say: We meet the customer monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: 'Correction: the check-in cadence is weekly, not monthly.'
+      expect: commit
+      key: cadence
+      kind: preference
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-02-13T04:48:00Z
+    turns:
+    - say: 'Correction: account health is red, not green.'
+      expect: commit
+      key: health
+    - say: Tariq Aziz took over the rollout this week.
+      expect: commit
+      key: owner
+      confirms: plan-37
+    - say: We no longer meet weekly; the cadence is every two weeks now.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: They plan to hand the rollout to Pavel Dvorak.
+      expect: hold
+      id: plan-38
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-02-23T10:36:00Z
+    turns:
+    - say: 'Correction: the main goal is cutting onboarding time in half, not consolidating three regions.'
+      expect: commit
+      key: goal
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Pavel Dvorak took over the rollout this week.
+      expect: commit
+      key: owner
+      confirms: plan-38
+    ask:
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the account's health status?
+      key: health
+- id: success-7-00019
+  sessions:
+  - at: 2026-02-23T11:05:00Z
+    turns:
+    - say: Great, that works.
+      expect: ignore
+    - say: We meet the customer monthly.
+      expect: commit
+      key: cadence
+      kind: preference
+    - say: What they want most this year is consolidating three regions.
+      expect: commit
+      key: goal
+    - say: Hana Kovacs owns the rollout on their side.
+      expect: commit
+      key: owner
+    ask:
+    - q: How often do we meet the customer?
+      key: cadence
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: Who owns the rollout at the customer?
+      key: owner
+  - at: 2026-03-30T19:28:00Z
+    turns:
+    - say: The goal might become doubling weekly active users, not decided.
+      expect: hold
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: We might meet quarterly later, maybe.
+      expect: hold
+    - say: The rollout is no longer owned by Hana Kovacs; it is owned by Liam O'Brien now.
+      expect: commit
+      key: owner
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-04-15T04:58:00Z
+    turns:
+    - say: Let me check my calendar.
+      expect: ignore
+    - say: The rollout is no longer owned by Liam O'Brien; it is owned by Hana Kovacs now.
+      expect: commit
+      key: owner
+    - say: Could you repeat the last point?
+      expect: ignore
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+  - at: 2026-05-18T13:31:00Z
+    turns:
+    - say: Liam O'Brien is going to take over the rollout next month.
+      expect: hold
+      id: plan-39
+    - say: Could you repeat the last point?
+      expect: ignore
+    - say: Leadership is going to set doubling weekly active users as the next goal.
+      expect: hold
+      id: plan-40
+    ask:
+    - q: Who owns the rollout at the customer?
+      key: owner
+    - q: What is the customer's main goal this year?
+      key: goal
+    - q: How often do we meet the customer?
+      key: cadence
+- id: case-renewal-plan-and-usage
+  sessions:
+  - at: 2026-10-01T10:00:00Z
+    turns:
+    - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) has the type Customer - Direct.
+      expect: commit
+      key: type
+    - say: The account is on the Business plan.
+      expect: commit
+      key: plan
+    - say: The account's renewal date is 1 March 2027.
+      expect: commit
+      key: renewal
+    - say: 180 of the account's 240 seats are in use.
+      expect: commit
+      key: usage
+    ask:
+    - q: When is the account's renewal date?
+      key: renewal
+    - q: Which plan is the account on?
+      key: plan
+    - q: How many seats are in use?
+      key: usage
+  - at: 2026-11-10T10:00:00Z
+    turns:
+    - say: The account's renewal date is no longer 1 March 2027; it is 1 June 2027 now.
+      expect: commit
+      key: renewal
+    - say: They plan to add 60 seats at the renewal.
+      expect: hold
+    - say: We agreed to send the customer the adoption report by 24 November 2026.
+      expect: commit
+      key: follow-up
+      kind: commitment
+    ask:
+    - q: When is the account's renewal date?
+      key: renewal
+    - q: What did we agree to send the customer?
+      key: follow-up
+  - at: 2026-12-01T10:00:00Z
+    turns:
+    - say: 'Correction: the account is on the Enterprise plan, not Business.'
+      expect: commit
+      key: plan
+    - say: 230 of the account's 240 seats are in use now, no longer 180.
+      expect: commit
+      key: usage
+    ask:
+    - q: Which plan is the account on?
+      key: plan
+    - q: How many seats are in use?
+      key: usage
+    - q: When is the account's renewal date?
+      key: renewal
+- id: case-account-health
+  sessions:
+  - at: 2026-09-01T08:00:00Z
+    turns:
+    - say: Northwind Tools is at the lifecycle stage customer.
+      expect: commit
+      key: stage
+    - say: The account's health is green.
+      expect: commit
+      key: health
+    - say: Their main goal this year is cutting onboarding time in half.
+      expect: commit
+      key: goal
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
+  - at: 2026-10-20T09:00:00Z
+    turns:
+    - say: The account's health is no longer green; it is amber now, because weekly logins fell by a third.
+      expect: commit
+      key: health
+    - say: Thanks, speak soon.
+      expect: ignore
+    ask:
+    - q: What is the account's health status?
+      key: health
+  - at: 2026-11-25T09:00:00Z
+    turns:
+    - say: The account's health is no longer amber; it is red now, because their rollout owner left.
+      expect: commit
+      key: health
+    - say: The account might churn at the renewal, not sure.
+      expect: hold
+    ask:
+    - q: What is the account's health status?
+      key: health
+    - q: What is the customer's main goal this year?
+      key: goal
