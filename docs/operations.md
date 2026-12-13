@@ -782,8 +782,10 @@ and state, the other tables' row counts, the size of the source, whether its aud
 intact, an estimate of the duration, the state of the target, and the records that need
 attention. Anything that blocks the migration makes the command fail, in a dry run too: a
 target that is not empty and is not a resumed migration of this source, a source written by an
-older schema version (upgrade it first), another embedding model on the target, or text with
-NUL characters on the way to Postgres, which cannot store them.
+older schema version (upgrade it first), another embedding model on the target, text with
+NUL characters on the way to Postgres, which cannot store them, or a template install whose
+policy reference is not a policy version (the report names the row). A run checks the same
+things before it writes anything to the target.
 
 **What moves:**
 

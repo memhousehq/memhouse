@@ -805,6 +805,12 @@ pub async fn inspect(source: &dyn Store, target: Option<&dyn Store>, o: &Options
     if t.schema_version.is_some_and(|v| v > SCHEMA_VERSION) {
         attention.push(Attention::stop("the target was written by a newer MemHouse than this build".to_string()));
     }
+    // Rows the copy refuses (`refuse_unreadable`) block the plan, so a dry run fails on them
+    // and a run stops before it writes to the target. Only a source of this schema version
+    // is known to have the tables.
+    if s.schema_version == Some(SCHEMA_VERSION) {
+        attention.extend(unreadable_rows(source, o).await?.into_iter().map(Attention::stop));
+    }
     attention.extend(o.extra.iter().cloned());
 
     // The read half of the work, on a sample: records with their vectors, hashed.
@@ -1132,7 +1138,7 @@ pub async fn run(source: Arc<dyn Store>, target: Arc<dyn Store>, o: &Options) ->
 /// migration stops at it and names it. (The columns of a table hold more than its values
 /// may be: a template install's policy versions are 64-bit integers in both stores.)
 fn refuse_unreadable(t: &Table, row: &serde_json::Value) -> anyhow::Result<()> {
-    if t.name != "template_install" {
+    if !checked_before_copy(t) {
         return Ok(());
     }
     for column in ["policy_version", "policy_prior"] {
@@ -1147,6 +1153,36 @@ fn refuse_unreadable(t: &Table, row: &serde_json::Value) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `refuse_unreadable` looks at the rows of a table at all.
+fn checked_before_copy(t: &Table) -> bool {
+    t.name == "template_install"
+}
+
+/// What `refuse_unreadable` says of the source's rows, for the plan: the first few by name,
+/// then how many more. The copy checks each row again, in case the source changed since.
+async fn unreadable_rows(source: &dyn Store, o: &Options) -> anyhow::Result<Vec<String>> {
+    let (mut named, mut more) = (vec![], 0u64);
+    for t in TABLES.iter().filter(|t| checked_before_copy(t)) {
+        let mut after = None;
+        loop {
+            let page = source.migration_dump(t.name, after.as_ref(), o.page).await?;
+            let Some(last) = page.last().cloned() else { break };
+            for row in &page {
+                match refuse_unreadable(t, row) {
+                    Ok(()) => {}
+                    Err(e) if named.len() < NAMED => named.push(format!("{e:#}")),
+                    Err(_) => more += 1,
+                }
+            }
+            after = Some(last);
+        }
+    }
+    if more > 0 {
+        named.push(format!("{more} more rows of the source cannot be migrated"));
+    }
+    Ok(named)
 }
 
 /// Copy one table page by page. Returns the digest of the source's rows.

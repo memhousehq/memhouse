@@ -486,8 +486,10 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
         sqlx::query(memhouse_store_postgres::TENANT_ERASE_LOCK_SQL).bind(T).execute(&mut *erasing).await?;
         // Another tenant's commit does not wait for this tenant's erasure.
         let elsewhere = e.template_plan("tpl-elsewhere", &v2, "ops:ada", STRICT, false).await?;
-        if tokio::time::timeout(std::time::Duration::from_secs(30), e.template_commit(elsewhere)).await.is_err() {
-            more.push("another tenant's template commit waited for this tenant's erasure lock".into());
+        match tokio::time::timeout(std::time::Duration::from_secs(30), e.template_commit(elsewhere)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => more.push(format!("another tenant's template commit failed while this tenant's erasure lock was held: {err:#}")),
+            Err(_) => more.push("another tenant's template commit waited for this tenant's erasure lock".into()),
         }
         let commit = tokio::spawn({
             let e = e.clone();
@@ -517,13 +519,16 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
             more.push(format!("a suite's registration under the tenant's erasure lock: waited {waited}, then {done:?}"));
         }
         // An install row's policy reference that is no policy version is an error of the
-        // read that names the row, not another version (4294967297 is not version 1).
+        // read that names the row, not another version (4294967297 is not version 1, and
+        // versions start at 1: 0 is none).
         let row: (uuid::Uuid, Option<i64>) =
             sqlx::query_as("SELECT id, policy_prior FROM mh_template_install WHERE tenant = $1 ORDER BY installed_at LIMIT 1").bind(T).fetch_one(&pool).await?;
-        sqlx::query("UPDATE mh_template_install SET policy_prior = 4294967297 WHERE id = $1").bind(row.0).execute(&pool).await?;
-        let read = e.store.template_install_get(T, row.0).await;
-        sqlx::query("UPDATE mh_template_install SET policy_prior = $2 WHERE id = $1").bind(row.0).bind(row.1).execute(&pool).await?;
-        refusal(read, "the read of an install row whose policy reference is 4294967297", &format!("template install {} names policy_prior 4294967297", row.0), &mut more);
+        for stored in [4294967297_i64, 0] {
+            sqlx::query("UPDATE mh_template_install SET policy_prior = $2 WHERE id = $1").bind(row.0).bind(stored).execute(&pool).await?;
+            let read = e.store.template_install_get(T, row.0).await;
+            sqlx::query("UPDATE mh_template_install SET policy_prior = $2 WHERE id = $1").bind(row.0).bind(row.1).execute(&pool).await?;
+            refusal(read, &format!("the read of an install row whose policy reference is {stored}"), &format!("template install {} names policy_prior {stored}", row.0), &mut more);
+        }
     }
 
     // Whose suites: the tenant registers a suite again over the one the template

@@ -235,10 +235,14 @@ pub fn same_suites(a: &[(String, String)], b: &[(String, String)]) -> bool {
 
 /// A policy version as an install row stores it (`column` of the install `id`), which holds
 /// any 64-bit integer: one that is no version is an error naming the row. Never truncated:
-/// 4294967297 is not version 1.
+/// 4294967297 is not version 1. Versions start at 1 on both stores, so 0 is none either
+/// (a rollback to it would fail with "policy v0 not found"); the default policy is SQL
+/// `NULL`, which a caller does not pass here.
 pub fn policy_version_of(id: Uuid, column: &str, stored: i64) -> anyhow::Result<u32> {
     u32::try_from(stored)
-        .map_err(|_| anyhow::anyhow!("template install {id} names {column} {stored}, which is not a policy version: the row was not written by MemHouse, or was changed since"))
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| anyhow::anyhow!("template install {id} names {column} {stored}, which is not a policy version: the row was not written by MemHouse, or was changed since"))
 }
 
 /// The conflict of a [`TemplateCommit`] whose condition does not hold: `what` names it.
