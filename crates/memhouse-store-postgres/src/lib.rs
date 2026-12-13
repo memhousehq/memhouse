@@ -1851,9 +1851,28 @@ pub(crate) async fn policy_propose_on(
     row_to_spec(&r)
 }
 
+/// Whether a version of the tenant is stored, and an error if its spec is for another layer
+/// than `layer` (POL-06: a spec belongs to one layer, by its `scope`, and is approved and
+/// activated only there). The spec is read in the caller's transaction, by the derivation
+/// the engine uses.
+async fn spec_in_layer_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: u32) -> anyhow::Result<bool> {
+    let spec: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT spec FROM mh_policy_spec WHERE tenant = $1 AND version = $2").bind(tenant).bind(version as i32).fetch_optional(&mut *tx).await?;
+    let Some(spec) = spec else { return Ok(false) };
+    let own = memhouse_core::policy::layer_key_of(&spec);
+    if own != layer {
+        return Err(memhouse_core::policy::wrong_layer(version, &own, layer));
+    }
+    Ok(true)
+}
+
 /// Mark a `proposed` version approved and activate it in a layer (the empty key: the
-/// tenant-wide policy); false, with nothing written, if it was not `proposed`.
+/// tenant-wide policy); false, with nothing written, if it was not `proposed`. A version
+/// whose spec is for another layer is an error.
 pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    if !spec_in_layer_on(tx, tenant, layer, version).await? {
+        return Ok(false);
+    }
     let n = sqlx::query("UPDATE mh_policy_spec SET status = 'approved', approved_by = $3, approved_at = now() WHERE tenant = $1 AND version = $2 AND status = 'proposed'")
         .bind(tenant)
         .bind(version as i32)
@@ -1876,8 +1895,12 @@ pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str,
 }
 
 /// Activate an approved version in a layer, or nothing (`None`: the default policy for the
-/// tenant-wide layer); the guard refuses any other.
+/// tenant-wide layer); the guard refuses any other. A version whose spec is for another
+/// layer is an error; activating nothing names no spec.
 pub(crate) async fn policy_activate_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    if let Some(v) = version {
+        spec_in_layer_on(tx, tenant, layer, v).await?;
+    }
     sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(tenant)
         .bind(version.map(|v| v as i32))
@@ -1915,8 +1938,16 @@ pub(crate) async fn policy_active_versions_on(tx: &mut sqlx::PgConnection, tenan
 /// The last activation of the tenant-wide policy (the org layer), its id and the version
 /// it activated (`None` for the default policy); `None` for a tenant with no such activation.
 pub(crate) async fn policy_base_on(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
-    let last: Option<(i64, Option<i32>)> =
-        sqlx::query_as("SELECT id, version FROM mh_policy_activation WHERE tenant = $1 AND layer = '' ORDER BY id DESC LIMIT 1").bind(tenant).fetch_optional(&mut *tx).await?;
+    policy_last_on(tx, tenant, "").await
+}
+
+/// The last activation of one layer, as [`policy_base_on`] reads the tenant-wide one's.
+pub(crate) async fn policy_last_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    let last: Option<(i64, Option<i32>)> = sqlx::query_as("SELECT id, version FROM mh_policy_activation WHERE tenant = $1 AND layer = $2 ORDER BY id DESC LIMIT 1")
+        .bind(tenant)
+        .bind(layer)
+        .fetch_optional(&mut *tx)
+        .await?;
     last.map(|(activation, version)| {
         let version =
             version.map(|v| u32::try_from(v).map_err(|_| anyhow::anyhow!("policy activation {activation} names version {v}, which is not a policy version"))).transpose()?;
@@ -3592,19 +3623,14 @@ impl Store for PgStore {
         Ok(sqlx::query_scalar("SELECT body FROM mh_policy WHERE version = $1").bind(version).fetch_optional(&self.pool).await?)
     }
 
-    async fn policy_propose_with(
-        &self,
-        tenant: &str,
-        name: &str,
-        spec: &serde_json::Value,
-        spec_hash: &str,
-        by: &str,
-        note: Option<&str>,
-        conflicts: Option<&serde_json::Value>,
-    ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+    async fn policy_propose_commit(&self, p: &memhouse_core::policy::PolicyProposal) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+        // The version and its audit events, or neither: an error drops the transaction.
         let mut tx = self.pool.begin().await?;
-        template::tenant_lock(&mut tx, tenant).await?;
-        let rec = policy_propose_on(&mut tx, tenant, name, spec, spec_hash, by, note, conflicts).await?;
+        template::tenant_lock(&mut tx, &p.tenant).await?;
+        let rec = policy_propose_on(&mut tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref(), p.conflicts.as_ref()).await?;
+        for a in p.audit_for(rec.version) {
+            self.audit_in(&mut tx, &p.tenant, &a).await?;
+        }
         tx.commit().await?;
         Ok(rec)
     }
@@ -3620,22 +3646,41 @@ impl Store for PgStore {
         sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
     }
 
-    async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_commit(&self, c: &memhouse_core::policy::PolicyCommit) -> anyhow::Result<bool> {
+        use memhouse_core::policy::LayerChange;
+        let tenant = c.tenant.as_str();
+        // Under the tenant's lock, as `template_commit`: the conditions are read and the rows
+        // written with no other policy write of the tenant in between, and an error (a
+        // failed audit insert included) drops the transaction with all of it.
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, tenant).await?;
-        if !policy_approve_on(&mut tx, tenant, layer, version, approver, compiled).await? {
-            return Ok(false);
+        if let Some(expected) = &c.if_last {
+            let last = policy_last_on(&mut tx, tenant, &c.layer).await?;
+            if last != *expected {
+                return Err(memhouse_core::policy::activation_changed(&c.layer, last));
+            }
+        }
+        if let Some(expected) = &c.if_layers {
+            let (mut expected, mut active) = (expected.clone(), policy_active_versions_on(&mut tx, tenant).await?);
+            expected.sort();
+            active.sort();
+            if active != expected {
+                return Err(memhouse_core::policy::layers_changed());
+            }
+        }
+        match &c.change {
+            LayerChange::Approve { version } => {
+                if !policy_approve_on(&mut tx, tenant, &c.layer, *version, &c.by, &c.compiled).await? {
+                    return Ok(false);
+                }
+            }
+            LayerChange::Activate { version, action } => policy_activate_on(&mut tx, tenant, &c.layer, *version, &c.compiled, action, &c.by).await?,
+        }
+        for a in &c.audit {
+            self.audit_in(&mut tx, tenant, a).await?;
         }
         tx.commit().await?;
         Ok(true)
-    }
-
-    async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        template::tenant_lock(&mut tx, tenant).await?;
-        policy_activate_on(&mut tx, tenant, layer, version, compiled, action, by).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
@@ -3792,11 +3837,13 @@ impl Store for PgStore {
     async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         let row = sqlx::query(
             "SELECT run FROM mh_eval_run WHERE tenant = $1 AND suite = $2 AND suite_hash = $3 AND (run ->> 'gate_passed') IS DISTINCT FROM 'false' \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
+             AND NOT starts_with(policy_version, $4) ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(tenant)
         .bind(suite)
         .bind(suite_hash)
+        // Not a replay under a policy merged for a team or an agent (POL-06).
+        .bind(memhouse_core::policy::LAYERED_PREFIX)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| Ok(serde_json::from_value(r.try_get("run")?)?)).transpose()

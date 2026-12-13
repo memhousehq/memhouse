@@ -318,10 +318,16 @@ policy v2 is not approved: regression gate failed: policy-v2-5d0c… against pol
 FAIL controlled: stale_rate 0.0 -> 100.0 (+100.0 points, limit 1.0)
 ```
 
+For a team's or agent's [layer](policy.md#layers-tenant-team-agent) the two policies are what
+the layer's callers run under now (the tenant's policy with the layer's active version merged
+over it) and what they would run under with the proposed version: a replacement is measured
+against the layer it replaces, not against the tenant's policy alone.
+
 The running policy's replay is reused when the same items were already replayed under it by an
-engine with the same fingerprint. If another version is activated while the gate runs, the
-approval answers `409` and asks to be made again, so that the comparison is always with the
-policy that is running. A replay of generated conversations (16 turns and 14 questions each)
+engine with the same fingerprint. If another version is activated in any layer while the gate
+runs, the approval answers `409` and asks to be made again (the approval is written only over
+the activations it was compared with), so that the comparison is always with the policy that
+is running. A replay of generated conversations (16 turns and 14 questions each)
 takes about 0.15 seconds a conversation on the Lite profile and 0.6 seconds on Postgres, on
 a laptop with the local embedding model
 ([measured](templates.md#the-gate-with-a-starter-installed)); size a tenant's gating suites
@@ -329,9 +335,10 @@ with the approval in mind. The limits and the switch are in
 [`[eval]`](configuration.md#eval).
 
 **Engine and model changes.** `memhouse eval gate` replays every suite now and compares each
-with its last stored replay of the same items that did not belong to a failed gate (a gate is
-one decision over all the tenant's suites, so a failed gate fails again when it is run again,
-however often); it exits with status 1 if a limit is passed, so a deployment
+with its last stored replay of the same items under the tenant's policy that did not belong
+to a failed gate (a gate is one decision over all the tenant's suites, so a failed gate fails
+again when it is run again, however often; a replay stored by the approval of a team's or
+agent's layer ran under that layer's merged policy and is never this reference); it exits with status 1 if a limit is passed, so a deployment
 script can stop on it. Run it after an upgrade, or after changing the embedder, the
 classifier or the reranker. The repository's own engine changes are gated by the benchmark
 guard, which replays `bench/suites/personal` against `bench/baselines.json`.

@@ -852,7 +852,9 @@ impl Engine {
             coverage.skipped.push(format!("probes: {} recalls failed or were degraded under one of the policies and are not compared", recall.errors));
         }
 
-        // The gate an approval would run, with nothing recorded.
+        // The gate an approval would run, with nothing recorded: the candidate against what
+        // the layer's callers run under now (for a team's or agent's candidate the tenant's
+        // policy with the layer's active version, as its approval compares).
         let gate = if req.gate == Some(false) {
             DryRunGate { status: "not_run".into(), reason: Some("the request left the gate out".into()), report: None }
         } else if !self.cfg.eval.gate {
@@ -862,7 +864,7 @@ impl Engine {
         } else if Instant::now() > deadline {
             DryRunGate { status: "not_run".into(), reason: Some(format!("the time budget of {} s was used up before the gate", budget.as_secs())), report: None }
         } else {
-            match self.eval_gate_preview(tenant, Arc::new(compiled.clone())).await {
+            match self.eval_gate_preview(tenant, running.clone(), Arc::new(compiled.clone())).await {
                 Ok(Some(r)) => DryRunGate { status: if r.passed { "passed" } else { "failed" }.into(), reason: None, report: Some(r) },
                 Ok(None) => DryRunGate { status: "not_run".into(), reason: Some("the tenant has no evaluation suite".into()), report: None },
                 Err(e) => DryRunGate { status: "error".into(), reason: Some(format!("{e:#}").chars().take(500).collect()), report: None },

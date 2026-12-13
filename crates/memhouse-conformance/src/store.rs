@@ -1632,6 +1632,172 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         }
         .await,
     );
+    r.outcome(
+        "policy_commits",
+        "a policy proposal is stored together with its audit events, each carrying the number the version was given; an approval or a rollback is one transaction (`policy_commit`) that writes the approval, the activation and every audit event together; each of its conditions refuses it by itself, as a conflict that leaves every table as it was: the layer's last activation (by its id as well as its version, so a rollback prepared before another one is not written over it) and the active version of every layer, the tenant-wide one included; a version is approved and activated only in the layer its spec is for; an approval of a version that is not `proposed` answers false and an activation of one that is not approved is an error, each with nothing written, its audit events included",
+        async {
+            use memhouse_core::error::{coded, ErrorCode};
+            use memhouse_core::intake::AuditEntry;
+            use memhouse_core::policy::{LayerChange, PolicyCommit, PolicyProposal};
+            use memhouse_core::template_install::PolicyBase;
+            let pol = format!("{tenant}-pol");
+            let p = pol.as_str();
+            let event = |action: &str| AuditEntry { actor: "conformance".into(), action: action.into(), subject: None, memory_id: None, detail: serde_json::json!({ "version": null, "kit": true }) };
+            let proposal = |name: &str, team: Option<&str>, audit: Vec<AuditEntry>| PolicyProposal {
+                tenant: pol.clone(),
+                name: name.into(),
+                spec: match team {
+                    Some(team) => serde_json::json!({ "name": name, "scope": { "tenant": p, "team": team } }),
+                    None => serde_json::json!({ "name": name, "scope": { "tenant": p } }),
+                },
+                spec_hash: format!("kit-hash-{name}"),
+                by: "conformance".into(),
+                note: None,
+                conflicts: None,
+                audit,
+            };
+            let commit = |layer: &str, change: LayerChange| PolicyCommit {
+                tenant: pol.clone(),
+                layer: layer.into(),
+                change,
+                by: "conformance".into(),
+                compiled: "policy-kit".into(),
+                if_last: None,
+                if_layers: None,
+                audit: vec![],
+            };
+            let store_ref = &store;
+            // Everything a policy command can write, as one comparable value.
+            let snap = || async move {
+                let specs: Vec<(u32, String)> = store_ref.policy_specs(p).await?.into_iter().map(|s| (s.version, s.status.as_str().to_string())).collect();
+                let mut history = vec![];
+                for layer in ["", "team:kit", "team:other"] {
+                    history.push(store_ref.policy_history_in(p, layer, 1000).await?.into_iter().map(|a| (a.id, a.version, a.action)).collect::<Vec<_>>());
+                }
+                let events: Vec<String> = store_ref.audit_log(p, 100_000).await?.into_iter().map(|a| a.action).collect();
+                anyhow::Ok((specs, history, events))
+            };
+            let events_of = |action: &'static str| async move {
+                let mut all: Vec<_> = store_ref.audit_log(p, 100_000).await?.into_iter().filter(|a| a.action == action).collect();
+                all.sort_by_key(|a| a.id);
+                anyhow::Ok(all.into_iter().map(|a| a.detail).collect::<Vec<_>>())
+            };
+            let last = |layer: &'static str| async move { anyhow::Ok(PolicyBase::of(store_ref.policy_history_in(p, layer, 1).await?.first())) };
+            let conflict = |r: &anyhow::Result<bool>| r.as_ref().err().is_some_and(|e| coded(e) == Some(ErrorCode::Conflict));
+
+            // 1. A proposal and its audit events, numbered by the store.
+            let org1 = store.policy_propose_commit(&proposal("kit-org-1", None, vec![event("kit.policy.propose"), event("kit.policy.note")])).await?;
+            let numbered = |d: &[serde_json::Value], v: u32| d.len() == 1 && d[0]["version"] == serde_json::json!(v) && d[0]["kit"] == serde_json::json!(true);
+            let proposed = org1.status.as_str() == "proposed" && numbered(&events_of("kit.policy.propose").await?, org1.version) && numbered(&events_of("kit.policy.note").await?, org1.version);
+
+            // 2. An approval under its conditions: the approval, the activation and both audit
+            // events. Then the same approval again: false, and nothing more.
+            let first = PolicyCommit {
+                if_last: Some(None),
+                if_layers: Some(vec![]),
+                audit: vec![event("kit.policy.gate"), event("kit.policy.approve")],
+                ..commit("", LayerChange::Approve { version: org1.version })
+            };
+            let done = store.policy_commit(&first).await?;
+            let after = snap().await?;
+            let again = store.policy_commit(&PolicyCommit { if_last: None, if_layers: None, ..first.clone() }).await;
+            let approved = done
+                && store.policy_spec(p, org1.version).await?.is_some_and(|s| s.status.as_str() == "approved" && s.approved_by.as_deref() == Some("conformance"))
+                && store.policy_active(p).await?.map(|s| s.version) == Some(org1.version)
+                && events_of("kit.policy.gate").await?.len() == 1
+                && events_of("kit.policy.approve").await?.len() == 1
+                && matches!(again, Ok(false))
+                && snap().await? == after;
+
+            // 3. Each condition refuses by itself, as a conflict, with nothing written.
+            let team1 = store.policy_propose_commit(&proposal("kit-team-1", Some("kit"), vec![])).await?;
+            let org_base = last("").await?;
+            let right = PolicyCommit {
+                if_last: Some(None),
+                if_layers: Some(vec![(String::new(), org1.version)]),
+                audit: vec![event("kit.policy.approve")],
+                ..commit("team:kit", LayerChange::Approve { version: team1.version })
+            };
+            let before = snap().await?;
+            let mut held = vec![];
+            for (what, wrong) in [
+                ("the layers: none active expected where the tenant-wide policy is", PolicyCommit { if_layers: Some(vec![]), ..right.clone() }),
+                ("the layers: another version of the tenant-wide policy expected", PolicyCommit { if_layers: Some(vec![(String::new(), org1.version + 1)]), ..right.clone() }),
+                ("the layers: one more layer expected", PolicyCommit { if_layers: Some(vec![(String::new(), org1.version), ("team:kit".to_string(), team1.version)]), ..right.clone() }),
+                ("the last activation: one expected in a layer that has none", PolicyCommit { if_last: Some(org_base), ..right.clone() }),
+                (
+                    "the last activation: another id expected for the tenant-wide policy",
+                    PolicyCommit { if_last: Some(org_base.map(|b| PolicyBase { activation: b.activation + 1000, ..b })), ..commit("", LayerChange::Activate { version: None, action: "rollback".into() }) },
+                ),
+                (
+                    "the last activation: another version expected for the tenant-wide policy",
+                    PolicyCommit { if_last: Some(org_base.map(|b| PolicyBase { version: None, ..b })), ..commit("", LayerChange::Activate { version: None, action: "rollback".into() }) },
+                ),
+                ("the last activation: none expected where the tenant-wide policy has one", PolicyCommit { if_last: Some(None), ..commit("", LayerChange::Activate { version: None, action: "rollback".into() }) }),
+            ] {
+                let r = store.policy_commit(&wrong).await;
+                if !conflict(&r) || snap().await? != before {
+                    held.push(what);
+                }
+            }
+
+            // 4. A version belongs to the layer its spec is for: approved or activated in
+            // another one, it is an error, with nothing written.
+            let mut misplaced = vec![];
+            for (what, wrong) in [
+                ("a team's spec approved as the tenant-wide policy", PolicyCommit { audit: vec![event("kit.policy.approve")], ..commit("", LayerChange::Approve { version: team1.version }) }),
+                ("a team's spec approved in another team's layer", commit("team:other", LayerChange::Approve { version: team1.version })),
+                ("the tenant-wide spec activated in a team's layer", PolicyCommit { audit: vec![event("kit.policy.rollback")], ..commit("team:kit", LayerChange::Activate { version: Some(org1.version), action: "rollback".into() }) }),
+            ] {
+                if store.policy_commit(&wrong).await.is_ok() || snap().await? != before {
+                    misplaced.push(what);
+                }
+            }
+            // The methods without conditions are the same operation.
+            if store.policy_approve(p, team1.version, "conformance", "policy-kit").await.is_ok() || store.policy_activate_in(p, "team:kit", Some(org1.version), "policy-kit", "rollback", "conformance").await.is_ok() {
+                misplaced.push("through the methods without conditions");
+            }
+            let placed = misplaced.is_empty() && snap().await? == before;
+
+            // 5. With its conditions as the tenant is, the team's version is approved in its
+            // layer, and the tenant-wide policy stays what it was.
+            let team_done = store.policy_commit(&right).await?
+                && store.policy_active(p).await?.map(|s| s.version) == Some(org1.version)
+                && store.policy_history_in(p, "team:kit", 10).await?.iter().map(|a| a.version).collect::<Vec<_>>() == [Some(team1.version)]
+                && store.policy_active_layers(p).await?.iter().map(|s| s.version).collect::<Vec<_>>() == [org1.version, team1.version];
+
+            // 6. A version that is not approved is not activated (POL-03), and its audit
+            // events are not written either: the refusal comes after the conditions held.
+            let org2 = store.policy_propose_commit(&proposal("kit-org-2", None, vec![])).await?;
+            let before = snap().await?;
+            let unapproved = PolicyCommit {
+                if_last: Some(last("").await?),
+                audit: vec![event("kit.policy.rollback")],
+                ..commit("", LayerChange::Activate { version: Some(org2.version), action: "rollback".into() })
+            };
+            let atomic = store.policy_commit(&unapproved).await.is_err() && snap().await? == before;
+
+            // 7. A rollback is written over the activation it was prepared from, with its
+            // audit event, and only over that one: the same rollback again (a second
+            // operator's, or a retry that raced the first) is refused and reverses nothing.
+            let from = last("").await?;
+            let back = PolicyCommit { if_last: Some(from), audit: vec![event("kit.policy.rollback")], ..commit("", LayerChange::Activate { version: None, action: "rollback".into() }) };
+            let rolled = store.policy_commit(&back).await? && store.policy_active(p).await?.is_none() && events_of("kit.policy.rollback").await?.len() == 1;
+            let after = snap().await?;
+            let forward = PolicyCommit { if_last: Some(from), ..commit("", LayerChange::Activate { version: Some(org1.version), action: "rollback".into() }) };
+            let stale = [store.policy_commit(&back).await, store.policy_commit(&forward).await];
+            let told = stale.iter().all(conflict) && stale[0].as_ref().err().is_some_and(|e| e.to_string().contains("the default policy is active now"));
+            let once = rolled && told && snap().await? == after && last("").await?.is_some_and(|b| b.version.is_none() && from.is_some_and(|f| b.activation > f.activation));
+
+            let _ = e.forget_by(ForgetRequest { tenant: Some(pol.clone()), all: true, confirm: Some(pol.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
+            Ok(unless(proposed && approved && held.is_empty() && placed && team_done && atomic && once, || {
+                format!(
+                    "a proposal stored with its audit events, numbered: {proposed}; an approval written whole under its conditions, and not twice: {approved}; conditions that did not refuse the commit by themselves, or let it write: {held:?}; versions written in a layer their spec is not for: {misplaced:?} (nothing written: {placed}); the team's version approved in its own layer only: {team_done}; a version that is not approved refused with nothing written: {atomic}; a rollback written once over the activation it read, and refused over any other: {once} (rolled {rolled}, told what is active {told})"
+                )
+            }))
+        }
+        .await,
+    );
     // Leave the store as it was found, apart from its audit log.
     let _ = e.forget_by(ForgetRequest { tenant: Some(tenant.clone()), all: true, confirm: Some(tenant.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
     r

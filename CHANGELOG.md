@@ -339,7 +339,17 @@ path from 0.x data other than export and import.
   without layers runs exactly the policy it ran before. The schema change is expand-only
   (`mh_policy_activation.layer`, `mh_policy_spec.conflicts`). The governance suite has 113
   checks (108 apply on Lite): `policy_layers_tighten_only`, `policy_conflicts_reported` and
-  `policy_override_acknowledged` are new.
+  `policy_override_acknowledged` are new. A layer cannot loosen a value the layer above set
+  by implication either (a redaction category listed without an action is redacted: `mask`
+  under it is refused). A caller whose team cannot be read is refused with the store's error
+  instead of running without its team's layer, and a `team` or `agent` selector that is given
+  and empty is a `400`, not the tenant's policy. A proposal, an approval and a rollback are
+  each one transaction with their audit events; an approval is refused with `409` when a
+  layer changed since its check, and a rollback when the layer's activation did. A layer's
+  proposal is gated against the layer it replaces, and replays stored for a layer are not
+  the reference of `memhouse eval gate`. The worker rejects a queued record over a limit that
+  was lowered since. `policy diff` within a layer resolves `default` as the layer removed,
+  and the conflict report has every pair of layers that differ.
 - Policy dry run (API 1.17.0, no schema change; `docs/policy.md`): `memhouse policy dry-run
   FILE` evaluates a spec against the tenant's recent traffic and its evaluation suites before
   anyone approves it, and changes nothing but the audit log, which gets one `policy.dry_run`
