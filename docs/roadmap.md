@@ -3577,16 +3577,16 @@ hosted checks; what changed:
     `cargo xtask ci` were not run for this entry, nor the SDKs' own tests or the end-to-end
     script. No latency measurement of the layered path was made: a caller under a layer
     costs one more cached lookup per operation, and one principal read per caller every 2
-    seconds where a team has a layer. The regression gate was not exercised on a layer with a
-    tenant that has suites (it runs on the merged policy through the same code as for the
-    tenant's policy, which is tested). The `memhouse policy` commands that open a database
+    seconds where a team has a layer. The regression gate on a layer was first exercised with a
+    tenant that has suites after the review of this part (a layer's candidate is compared
+    with the layer's running policy; `store-sqlite/tests/policy_layers.rs`). The `memhouse policy` commands that open a database
     (validate, propose, approve with and without `--accept-conflicts`, status, conflicts,
     effective, diff, show, rollback, for a team and an agent) were run by hand once on a
     throwaway SQLite file, not on Postgres; their automated test
     covers what needs no database, and the engine functions they call are what the other
-    tests run. Two approvals in different layers at the same moment are not serialised: each
-    is checked against what was active when it ran, and the merge still takes the strictest
-    value, so the result is safe and the status shows any layer that ended up overridden.
+    tests run. Two approvals in different layers at the same moment: since the review of this
+    part each is written only while the layers are the ones it was checked against, so the
+    second is refused with `409` and made again; the merge takes the strictest value either way.
     Background work without a caller (enrichment, retention, staleness) and the choice of a
     type's approver at review time follow the tenant's policy, not the author's layer. The
     console shows the org layer only. A template install cannot acknowledge an override of a

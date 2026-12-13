@@ -152,3 +152,67 @@ async fn a_team_layer_is_proposed_reported_enforced_and_rolled_back_over_http() 
     let (_, s) = call(&router, "GET", "/v1/policies", BOOTSTRAP, None).await;
     assert_eq!((&s["active"], s.get("layers")), (&json!(3), None), "{s}");
 }
+
+/// A `team` or `agent` selector that is given and empty is an invalid request on every
+/// policy route (400), never the tenant's policy: a rollback to `default` sent with a blank
+/// team does not remove the tenant's policy.
+#[tokio::test]
+async fn an_empty_layer_selector_is_an_invalid_request_on_every_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    memhouse_server::lite_defaults(&mut cfg, &dir.path().join("memhouse.db"));
+    cfg.server.api_keys = vec![BOOTSTRAP.into()];
+    cfg.embedding.dim = 64;
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap());
+    store.migrate(64, &embedder.id).await.unwrap();
+    let engine = Engine::new(store, embedder, None, cfg);
+    let tenant = engine.cfg.memory.tenant.clone();
+    let router = memhouse_server::router(engine.clone());
+    for (scope, max) in [(json!({ "tenant": tenant }), 4000), (json!({ "tenant": tenant, "team": "support" }), 3000)] {
+        let body = json!({ "spec": { "name": "limits", "scope": scope, "write_gate": { "max_content_chars": max } } });
+        let (status, rec) = call(&router, "POST", "/v1/policies", BOOTSTRAP, Some(body)).await;
+        assert_eq!(status, 200, "{rec}");
+        let (status, done) = call(&router, "POST", &format!("/v1/policies/{}/approve", rec["version"]), BOOTSTRAP, None).await;
+        assert_eq!(status, 200, "{done}");
+    }
+    let state = || async {
+        let (_, s) = call(&router, "GET", "/v1/policies", BOOTSTRAP, None).await;
+        (s["active"].clone(), s["layers"][0]["version"].clone(), s["history"].as_array().map(Vec::len))
+    };
+    let before = state().await;
+    assert_eq!((&before.0, &before.1), (&json!(1), &json!(2)));
+
+    let refused = |status: u16, e: &Value, what: &str| {
+        assert_eq!((status, &e["code"]), (400, &json!("invalid_request")), "{what}: {e}");
+        assert!(e["error"].as_str().is_some_and(|m| m.contains("is empty")), "{what}: {e}");
+    };
+    // The rollback of the finding, and its variants: a body field that is blank.
+    for body in
+        [json!({ "team": " ", "to": "default" }), json!({ "team": "", "to": "default" }), json!({ "agent": "", "to": "default" }), json!({ "team": "support", "agent": " " })]
+    {
+        let (status, e) = call(&router, "POST", "/v1/policies/rollback", BOOTSTRAP, Some(body.clone())).await;
+        refused(status, &e, &format!("rollback {body}"));
+    }
+    let (status, e) = call(&router, "POST", "/v1/policies/diff", BOOTSTRAP, Some(json!({ "team": "", "to": "default" }))).await;
+    refused(status, &e, "diff");
+    // Query parameters.
+    for path in [
+        "/v1/policies?team=",
+        "/v1/policies?agent=%20",
+        "/v1/policies/conflicts?team=",
+        "/v1/policies/conflicts?agent=",
+        "/v1/policies/effective?team=",
+        "/v1/policies/effective?team=support&agent=%20",
+    ] {
+        let (status, e) = call(&router, "GET", path, BOOTSTRAP, None).await;
+        refused(status, &e, path);
+    }
+    // A spec's scope: an empty id does not compile, so nothing is proposed for it.
+    let (status, e) = call(&router, "POST", "/v1/policies", BOOTSTRAP, Some(json!({ "spec": { "name": "limits", "scope": { "tenant": tenant, "team": "" } } }))).await;
+    assert_eq!(status, 400, "{e}");
+    assert_eq!(state().await, before, "a refused request changed the tenant's policy or a layer");
+    // With neither selector the tenant's policy is meant, as before.
+    let (status, back) = call(&router, "POST", "/v1/policies/rollback", BOOTSTRAP, Some(json!({ "to": "default" }))).await;
+    assert_eq!(status, 200, "{back}");
+}

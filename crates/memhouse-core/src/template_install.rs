@@ -806,9 +806,12 @@ impl Engine {
                     let version = self.policy_source.specs(tenant).await?.iter().map(|s| s.version).max().unwrap_or(0) + 1;
                     // It is the tenant-wide policy, the org layer: compiled over the team and
                     // agent layers as they are active now, which the commit requires to be
-                    // the same then (POL-06).
-                    let under = self.policy_layers_under(tenant).await?;
-                    let (compiled, violations, conflicts) = self.policy_candidate(tenant, spec, version).await?;
+                    // the same then (POL-06). The versions the commit is held to are those of
+                    // the read the conflicts were found in, not of a second one: a layer that
+                    // went away and came back between two reads would pass both.
+                    let check = self.policy_candidate(tenant, spec, version).await?;
+                    let under = check.under();
+                    let (compiled, violations, conflicts) = (check.compiled, check.violations, check.conflicts);
                     let compiled = match compiled {
                         Some(c) if violations.is_empty() => c,
                         _ => {
@@ -986,15 +989,19 @@ impl Engine {
                 // value wins, and the audit event says which of their settings that makes void.
                 let no_longer =
                     |e: anyhow::Error| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label()));
-                let (compiled, overridden) = match target {
-                    PolicyTarget::Default => (self.policy_resolve(tenant, target).await.map_err(no_longer)?, vec![]),
+                // The layers the commit is held to are those the audit's `overridden` was
+                // found against: one read. The default policy overrides nothing (every layer
+                // compiles under governance), so its condition is the layers as read once.
+                let (compiled, overridden, under) = match target {
+                    PolicyTarget::Default => (self.policy_resolve(tenant, target).await.map_err(no_longer)?, vec![], self.policy_layers_under(tenant).await?),
                     PolicyTarget::Version(n) => {
                         let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
                         let spec: PolicySpec = serde_json::from_value(rec.spec.clone()).map_err(|e| no_longer(e.into()))?;
-                        let (compiled, violations, conflicts) = self.policy_candidate(tenant, &spec, n).await?;
-                        match compiled {
-                            Some(c) if violations.is_empty() => (c, conflicts.into_iter().filter(|c| c.rule == ConflictRule::Overridden).collect::<Vec<_>>()),
-                            _ => return Err(no_longer(violations_error(&violations))),
+                        let check = self.policy_candidate(tenant, &spec, n).await?;
+                        let under = check.under();
+                        match check.compiled {
+                            Some(c) if check.violations.is_empty() => (c, check.conflicts.into_iter().filter(|c| c.rule == ConflictRule::Overridden).collect::<Vec<_>>(), under),
+                            _ => return Err(no_longer(violations_error(&check.violations))),
                         }
                     }
                 };
@@ -1004,7 +1011,7 @@ impl Engine {
                     detail["overridden"] = audit_conflicts(&overridden);
                 }
                 commit.audit.push(event(by, "policy.rollback", detail));
-                commit.if_layers = Some(self.policy_layers_under(tenant).await?);
+                commit.if_layers = Some(under);
                 commit.policy = Some(PolicyWrite::Activate { version: target.version(), compiled: compiled.version });
                 ("rolled_back", target.version())
             }
