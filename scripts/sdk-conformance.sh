@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# The SDKs against a live deployment (roadmap G18):
-#   1. the profile scenario through REST, the Python SDK, the TypeScript SDK and the two framework
-#      adapters (OpenAI Agents SDK, LangGraph): every way meets the scenario's expectations and
-#      all give the same outcome at every step;
+# The SDKs against a live deployment (roadmap G18; two more adapters in G23):
+#   1. the profile scenario through REST, the Python SDK, the TypeScript SDK and the four framework
+#      adapters (OpenAI Agents SDK, LangGraph, Pydantic AI, LlamaIndex): every way meets the
+#      scenario's expectations and all give the same outcome at every step;
 #   2. each SDK's own tests, including the live one that shows governance is the same with the
 #      lifecycle hooks and without them; the Python ones once more with the framework extras,
 #      which adds the adapters' tests and runs their examples with a stand-in model.
@@ -11,7 +11,7 @@
 # MEMHOUSE_URL and MEMHOUSE_API_KEY name one to use. Needs python3 (3.9+), uv, node (20+) and
 # pnpm. The adapters run on the Python that MEMHOUSE_SDK_ADAPTER_PYTHON names (default 3.12, which
 # uv fetches when it is missing), in an environment of their own (target/sdk-adapters-venv) that
-# uv builds from sdk/python/uv.lock: the first run downloads the two frameworks.
+# uv builds from sdk/python/uv.lock: the first run downloads the four frameworks.
 # Exits non-zero on any unmet expectation, difference between ways, or failed test.
 #
 #   scripts/sdk-conformance.sh              # over HTTP
@@ -82,7 +82,7 @@ else
   step "the deployment at $MEMHOUSE_URL"
 fi
 
-step "profile scenario: REST, Python SDK, TypeScript SDK, OpenAI Agents SDK adapter, LangGraph adapter"
+step "profile scenario: REST, Python SDK, TypeScript SDK, and the OpenAI Agents SDK, LangGraph, Pydantic AI and LlamaIndex adapters"
 cargo test -p memhouse-conformance --test sdk_profile -- --ignored --nocapture
 
 step "Python SDK tests (offline and live)"
@@ -90,7 +90,7 @@ step "Python SDK tests (offline and live)"
 
 step "Python SDK tests with the framework adapters (offline and live)"
 (cd sdk/python && UV_PROJECT_ENVIRONMENT="$PWD/../../target/sdk-adapters-venv" \
-  uv run --python "${MEMHOUSE_SDK_ADAPTER_PYTHON:-3.12}" --extra openai-agents --extra langgraph --locked pytest -q)
+  uv run --python "${MEMHOUSE_SDK_ADAPTER_PYTHON:-3.12}" --extra openai-agents --extra langgraph --extra pydantic-ai --extra llamaindex --locked pytest -q)
 
 step "TypeScript SDK tests (offline and live)"
 (cd sdk/typescript && pnpm test)

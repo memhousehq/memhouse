@@ -16,7 +16,8 @@ from .._generated import ForgetRequest, MemoryKind, RecallRequest, RememberReque
 # The tools' names, as the model sees them.
 TOOL_NAMES: Tuple[str, ...] = ("remember", "recall", "revise", "forget")
 
-# Docstrings in the Google style: both frameworks read the description and the arguments from them.
+# Docstrings in the Google style: the frameworks read the description and the arguments from them
+# (the LlamaIndex adapter splits them itself).
 REMEMBER_DOC = """Store one thing worth keeping in long-term memory: a fact, a preference, an event or a commitment, as one statement that can be understood on its own. The answer is JSON with the memory's `id` and its `status`: `committed` (stored), `candidate` (held until confirmed, or still being checked), `quarantined` or `rejected`.
 
 Args:

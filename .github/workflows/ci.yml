@@ -157,9 +157,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The Python and TypeScript SDKs, the embedded bindings they can run on, and the two framework
-  # adapters (roadmap G18). Needs uv, pnpm and Node, which the two jobs above do not. No model is
-  # called and no key is needed: the adapters' tests use a stand-in model.
+  # The Python and TypeScript SDKs, the embedded bindings they can run on, and the four framework
+  # adapters (roadmap G18, G23). Needs uv, pnpm and Node, which the two jobs above do not. No
+  # model is called and no key is needed: the adapters' tests use a stand-in model.
   sdk:
     name: SDKs, embedded bindings and adapters
     needs: checks
@@ -209,7 +209,7 @@ jobs:
         working-directory: bindings/node
         run: pnpm install --frozen-lockfile && pnpm build && pnpm test
       # sdk-conformance.sh starts its own Lite deployment (one SQLite file), runs the profile
-      # scenario through REST, both SDKs and both adapters, each SDK's tests, and the scenario
+      # scenario through REST, both SDKs and the four adapters, each SDK's tests, and the scenario
       # once more over the embedded bindings built above.
       - name: SDK conformance, over HTTP and embedded
         env:

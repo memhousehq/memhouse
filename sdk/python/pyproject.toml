@@ -14,11 +14,15 @@ classifiers = [
     "Typing :: Typed",
 ]
 
-# Framework adapters (memhouse.adapters.*). The frameworks need Python 3.10 or newer; the
-# versions are the lowest the adapters were tested with.
+# Framework adapters (memhouse.adapters.*). The frameworks need Python 3.10 or newer, and the
+# tested versions of Pydantic AI and LlamaIndex 3.11 or newer; the versions are the lowest the
+# adapters were tested with. `pydantic-ai-slim` and `llama-index-core` are the frameworks
+# without any model provider's package.
 [project.optional-dependencies]
 openai-agents = ["openai-agents>=0.26.0; python_version >= '3.10'"]
 langgraph = ["langgraph>=1.2.24; python_version >= '3.10'"]
+pydantic-ai = ["pydantic-ai-slim>=2.77.0; python_version >= '3.11'"]
+llamaindex = ["llama-index-core>=0.14.26; python_version >= '3.11'"]
 
 [project.urls]
 Repository = "https://github.com/memhousehq/memhouse"
