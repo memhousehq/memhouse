@@ -16,6 +16,9 @@ memhouse import chat.jsonl  --format chatlog --subject customer:42
 [Memory Format](memory-format.md), which is a different operation: that one restores records
 as they were (ids, states, timestamps), this one writes new records through the write gate.
 
+To keep memory in step with a system that keeps changing, use a
+[context provider](providers.md) instead.
+
 ## Contents
 
 - [What an import does](#what-an-import-does)
@@ -85,7 +88,7 @@ in the intake queue.
 | `unmapped_by_reason` | the same, counted by reason |
 | `fields` | fields of the source that have no place in a record and were not carried over, with how many records had them |
 | `notes` | what the importer did that a reader should know (relations written as sentences, user profiles read for their ids only) |
-| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `queued`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record. The counts are of the records as they are stored when the import ends: a record that was left in the queue and stored later in the same run (the importer runs a subject's queue to its end before its next write to that subject) is counted as what it was stored as. `queued` are those accepted and not yet stored when the import ends (the gate took longer than `intake.wait_timeout_ms`): the workers store them, and they are in none of the other counts. `refused` includes every round of a conversation the policy refuses whole (a tenant that does not take `episodic` memory): the import goes on with the other records, and such a conversation is not counted in `sessions` |
+| `written` | `committed`, `candidates` (held by the gate), `quarantined`, `deduplicated`, `refused`, `queued`, `sessions`. A conversation is counted in rounds: a user message and the reply to it are one stored record. The counts are of the records as they are stored when the import ends: a record that was left in the queue and stored later in the same run (the importer runs a subject's queue to its end before its next write to that subject) is counted as what it was stored as. `queued` are those accepted and not yet stored when the import ends (the gate took longer than `intake.wait_timeout_ms`): the workers store them, and they are in none of the other counts. In the `import.complete` event of an import that stopped, `queued` also holds records that were accepted and whose state could not be read when it stopped: they may be stored already, and the error says so. `refused` includes every round of a conversation the policy refuses whole (a tenant that does not take `episodic` memory): the import goes on with the other records, and such a conversation is not counted in `sessions` |
 | `tenant`, `source`, `dry_run` | where it was written and under which source label |
 
 "Mapped" counts records of the source; "written" counts records of the store. They differ for
@@ -220,7 +223,9 @@ than these, each reported.
 
 The tests are `the_reference_mem0_export_maps_99_percent`,
 `the_reference_zep_export_maps_99_percent` and `the_reference_chat_logs_map`
-(`crates/memhouse-providers/tests/import.rs`).
+(`crates/memhouse-providers/tests/import.rs`), and the governance check `import_tenant_bound`,
+which also imports a file that names another tenant at every level and finds nothing written
+there.
 
 ## Taking an import back
 

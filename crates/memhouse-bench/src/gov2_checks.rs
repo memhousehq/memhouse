@@ -41,7 +41,7 @@ const DIM: usize = 64;
 /// The tenant of a scratch engine (`stub_engine`).
 const T: &str = "default";
 
-fn verdict(problems: Vec<String>, value: String, ok: &str) -> Outcome {
+pub(crate) fn verdict(problems: Vec<String>, value: String, ok: &str) -> Outcome {
     Ok((problems.is_empty(), value, if problems.is_empty() { ok.to_string() } else { problems.join("; ") }))
 }
 
@@ -131,7 +131,7 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
 }
 
 /// Run a scenario on a scratch database of its own, removed afterwards whatever it returned.
-async fn scratched<'a, F, Fut>(engine: &'a Engine, suffix: &str, scenario: F) -> Outcome
+pub(crate) async fn scratched<'a, F, Fut>(engine: &'a Engine, suffix: &str, scenario: F) -> Outcome
 where
     F: FnOnce(&'a Engine, String) -> Fut,
     Fut: std::future::Future<Output = Outcome> + 'a,

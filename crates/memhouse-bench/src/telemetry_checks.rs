@@ -229,6 +229,15 @@ impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
 }
 
 impl Capture {
+    /// Everything the captured log events and spans carry (names, targets, every field), as
+    /// one text: what a check searches for a value that must not be logged.
+    pub(crate) fn text(&self) -> String {
+        let s = self.0.lock().unwrap();
+        let events = s.events.iter().map(|e| format!("{} {} {:?}", e.level, e.target, e.fields));
+        let spans = s.all.iter().map(|r| format!("{} {:?}", r.name, r.fields));
+        events.chain(spans).collect::<Vec<_>>().join("\n")
+    }
+
     pub(crate) fn take(&self) -> Vec<SpanRec> {
         let mut s = self.0.lock().unwrap();
         s.live.clear();

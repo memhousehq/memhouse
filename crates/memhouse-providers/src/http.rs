@@ -107,7 +107,10 @@ impl Api {
 
     /// The credential in a header of the API's own (`x-shopify-access-token`).
     pub fn with_header(http: Arc<dyn HttpClient>, base: &str, name: &str, value: String, secret: &Secret) -> Api {
-        Api { http, base: base.trim_end_matches('/').to_string(), auth: (name.to_string(), value), secrets: vec![secret.expose().to_string()] }
+        // The Base64 of the credential too: an outside system that echoes a credential may
+        // echo it encoded, whatever the scheme it was sent with (GOV-13).
+        let secrets = vec![secret.expose().to_string(), base64(secret.expose().as_bytes())];
+        Api { http, base: base.trim_end_matches('/').to_string(), auth: (name.to_string(), value), secrets }
     }
 
     pub fn base(&self) -> &str {
@@ -228,6 +231,11 @@ mod tests {
         );
         let text = format!("{:?} {basic:?}", basic.get("/x").await.unwrap_err());
         assert!(!text.contains("tok-12345678") && !text.contains(&base64(b"a@b.example/token:tok-12345678")), "{text}");
+        // A bearer token echoed in Base64 is cut too.
+        let encoded = base64(b"tok-12345678");
+        let e = api(403, &[], &format!("refused {encoded}")).get("/x").await.unwrap_err();
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains(&encoded) && text.contains("[secret]"), "{text}");
     }
 
     #[tokio::test]

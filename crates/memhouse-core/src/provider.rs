@@ -46,13 +46,18 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// The shortest string [`scrub`] cuts: a shorter one would garble ordinary text. A sync
+/// refuses a credential shorter than this, so that none is used that could not be cut from
+/// what the outside system echoes (TPL-07, GOV-13).
+pub const MIN_SECRET_LEN: usize = 4;
+
 /// `text` without any literal occurrence of the given secrets: what an outside system echoes
 /// back must not reach a log, the audit log or the sync status. Only the strings given are
 /// cut, so a caller that sends a credential in another form passes that form too (HTTP Basic
 /// sends Base64 of `user:secret`, which the Base64 of the secret alone would not match).
 pub fn scrub(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
-    for s in secrets.iter().filter(|s| s.len() >= 4) {
+    for s in secrets.iter().filter(|s| s.len() >= MIN_SECRET_LEN) {
         out = out.replace(s, "[secret]");
     }
     out

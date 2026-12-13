@@ -24,6 +24,7 @@ mod migrate_checks;
 mod migration_bench;
 mod pack_checks;
 mod policy_checks;
+mod provider_checks;
 mod quality_checks;
 pub mod report;
 pub mod runner;

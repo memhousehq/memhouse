@@ -32,7 +32,7 @@ policy spec and its compiled form; 1.12 added `rerank_skipped` on a recall's ans
 explanation (absent unless reranking was asked for and left out); 1.13 added `context` as a
 value of `render_format` on a recall and `instructions` on its answer (absent unless that format
 was asked for); 1.14 added, as preview, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
-for context providers. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+for [context providers](providers.md). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

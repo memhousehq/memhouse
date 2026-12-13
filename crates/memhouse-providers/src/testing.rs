@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mock accounts for provider tests and the provider conformance kit:
+//! Mock accounts for provider tests, the provider conformance kit and the governance suite:
 //! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk, Salesforce
 //! and Shopify APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
@@ -158,9 +158,15 @@ impl MockAccount {
     /// Start an account that accepts `token` (as a bearer token, as the password of HTTP
     /// Basic with any user, or as `X-Shopify-Access-Token`).
     pub async fn start(token: &str) -> MockAccount {
+        MockAccount::try_start(token).await.expect("a loopback port")
+    }
+
+    /// [`MockAccount::start`] for a caller that reports a failure instead of panicking (the
+    /// governance suite, which still has a scratch database to drop).
+    pub async fn try_start(token: &str) -> std::io::Result<MockAccount> {
         let state = Arc::new(Mutex::new(State { token: token.to_string(), clock: 1_790_812_800_000, next_id: 1000, search_window: 10_000, ..Default::default() }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a loopback port");
-        let url = format!("http://{}", listener.local_addr().expect("the bound address"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
         let (st, base) = (state.clone(), url.clone());
         let app = axum::Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap, body: Bytes| {
             let (st, base) = (st.clone(), base.clone());
@@ -169,7 +175,7 @@ impl MockAccount {
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        MockAccount { state, url, server }
+        Ok(MockAccount { state, url, server })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
