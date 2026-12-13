@@ -788,7 +788,7 @@ export interface IngestResult {
 /**
  * Where an install stands. A tenant has at most one `active` install.
  */
-export type InstallStatus = "active" | "installing" | "superseded" | "rolled_back";
+export type InstallStatus = "active" | "superseded" | "rolled_back";
 
 /**
  * A new key. `key` is the only time its secret is shown: nothing stores it.
@@ -2928,6 +2928,19 @@ export interface SubjectCount {
 }
 
 /**
+ * A registered suite that a template command left as it found it, and why.
+ */
+export interface SuiteKept {
+  name: string;
+  /**
+   * `replaced_by_operator`: the template registered a suite under this name, and another
+   * one was registered over it since (`memhouse eval add`). `registered_by_operator`: a
+   * rollback would bring back a suite under this name, which was registered meanwhile.
+   */
+  reason: string;
+}
+
+/**
  * The quality metrics of one suite by policy version, oldest version first (QUAL-11).
  */
 export interface SuiteTrend {
@@ -3086,12 +3099,6 @@ export interface TemplateInstallInfo {
    */
   digest: string;
   id: string;
-  /**
-   * Set while a command is under way on the install, or stopped half-way: `install` or
-   * `upgrade` (the status is `installing`), or `rollback` (of the active install). The
-   * same command again completes it.
-   */
-  in_progress?: string | null;
   installed_at: string;
   installed_by: string;
   name: string;
@@ -3149,7 +3156,7 @@ export interface TemplateList {
    */
   available: TemplateAvailable[];
   /**
-   * The tenant's installs, newest first (at most 50), with one that is `installing`.
+   * The tenant's installs, newest first: the newest 50, and the active one if it is older.
    */
   installs: TemplateInstallInfo[];
   tenant: string;
@@ -3183,6 +3190,11 @@ export interface TemplateResult {
    * The install that was active before.
    */
   previous?: TemplateInstallInfo | null;
+  /**
+   * Suites the command left as they were, because they are not the template's own any
+   * more: an operator registered them since.
+   */
+  suites_kept?: SuiteKept[];
   suites_registered: string[];
   suites_removed: string[];
   tenant: string;

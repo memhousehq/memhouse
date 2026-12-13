@@ -1693,11 +1693,6 @@
             "type": "string"
           },
           {
-            "const": "installing",
-            "description": "Begun and not complete: the command is running, or it stopped half-way. Nothing reads\nsuch an install as the tenant's template. The same command again completes it; a\nrollback, or an install of another package with `replace`, takes it back.",
-            "type": "string"
-          },
-          {
             "const": "superseded",
             "description": "Replaced by a later install (an upgrade, or another template with `replace`).",
             "type": "string"
@@ -6483,6 +6478,23 @@
         ],
         "type": "object"
       },
+      "SuiteKept": {
+        "description": "A registered suite that a template command left as it found it, and why.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "`replaced_by_operator`: the template registered a suite under this name, and another\none was registered over it since (`memhouse eval add`). `registered_by_operator`: a\nrollback would bring back a suite under this name, which was registered meanwhile.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "reason"
+        ],
+        "type": "object"
+      },
       "SuiteTrend": {
         "description": "The quality metrics of one suite by policy version, oldest version first (QUAL-11).",
         "properties": {
@@ -6773,13 +6785,6 @@
             "format": "uuid",
             "type": "string"
           },
-          "in_progress": {
-            "description": "Set while a command is under way on the install, or stopped half-way: `install` or\n`upgrade` (the status is `installing`), or `rollback` (of the active install). The\nsame command again completes it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "installed_at": {
             "format": "date-time",
             "type": "string"
@@ -6888,7 +6893,7 @@
             "type": "array"
           },
           "installs": {
-            "description": "The tenant's installs, newest first (at most 50), with one that is `installing`.",
+            "description": "The tenant's installs, newest first: the newest 50, and the active one if it is older.",
             "items": {
               "$ref": "#/components/schemas/TemplateInstallInfo"
             },
@@ -6946,6 +6951,13 @@
               }
             ],
             "description": "The install that was active before."
+          },
+          "suites_kept": {
+            "description": "Suites the command left as they were, because they are not the template's own any\nmore: an operator registered them since.",
+            "items": {
+              "$ref": "#/components/schemas/SuiteKept"
+            },
+            "type": "array"
           },
           "suites_registered": {
             "items": {

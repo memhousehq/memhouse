@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Template packages through the engine on the Lite store (G24; TPL-01, TR-TPL-01): install,
 //! upgrade and rollback with their policy, suites, rows and audit events; what is refused and
-//! that a refusal writes nothing. Signing keys are generated here, in memory. The same
-//! sequence runs on Postgres in the governance suite (`template_checks.rs`).
+//! that a refusal writes nothing; a command as one transaction (a plan that the tenant has
+//! moved on from is a conflict that changes nothing); whose suites a command may touch.
+//! Signing keys are generated here, in memory. The same sequence runs on Postgres in the
+//! governance suite (`template_checks.rs`).
 
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::config::Admission;
@@ -325,175 +327,182 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     says(memhouse_core::template_install::resolve(&e.cfg, "../support", None), "not a template name");
 }
 
-/// What a tenant has, as one comparable value.
-async fn state(e: &Engine, tenant: &str) -> (Vec<(String, InstallStatus)>, Option<u32>, usize, usize, Vec<(String, String)>) {
-    (
-        rows(e, tenant).await.iter().map(|i| (i.label(), i.status)).collect(),
-        active_policy(e, tenant).await,
-        e.policy_source.specs(tenant).await.unwrap().len(),
-        e.policy_source.history(tenant, 1000).await.unwrap().len(),
-        e.store.eval_suites(tenant).await.unwrap().into_iter().map(|s| (s.name, s.hash)).collect(),
-    )
+/// Everything a template command can change for a tenant, as one comparable value: the
+/// install rows, the active policy version, the policy versions and activations, the
+/// registered suites with their content, and the audit events (but those of a refusal,
+/// which is the one thing a refused command writes).
+#[derive(Debug, Clone, PartialEq)]
+struct Whole {
+    rows: Vec<(String, InstallStatus)>,
+    policy: Option<u32>,
+    specs: usize,
+    activations: usize,
+    suites: Vec<(String, String)>,
+    events: usize,
+}
+
+async fn state(e: &Engine, tenant: &str) -> Whole {
+    Whole {
+        rows: rows(e, tenant).await.iter().map(|i| (i.label(), i.status)).collect(),
+        policy: active_policy(e, tenant).await,
+        specs: e.policy_source.specs(tenant).await.unwrap().len(),
+        activations: e.policy_source.history(tenant, 1000).await.unwrap().len(),
+        suites: e.store.eval_suites(tenant).await.unwrap().into_iter().map(|s| (s.name, s.hash)).collect(),
+        events: e.store.audit_log(tenant, 100_000).await.unwrap().into_iter().filter(|a| a.action != "template.refuse").count(),
+    }
 }
 
 const REPLACE: InstallOptions = InstallOptions { allow_unsigned: false, replace: true };
 
-/// Finding: of two commands at once, the one that is refused leaves nothing of its own.
-#[tokio::test]
-async fn of_two_commands_at_once_the_refused_one_changes_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+async fn keyed(dir: &std::path::Path) -> (Engine, PrivateKey) {
     let key = PrivateKey::generate();
-    let e = engine(dir.path(), |c| c.templates.trusted_keys = vec![key.public().to_string()]).await;
+    let trusted = key.public().to_string();
+    (engine(dir, |c| c.templates.trusted_keys = vec![trusted]).await, key)
+}
+
+fn names(w: &Whole) -> Vec<&str> {
+    w.suites.iter().map(|(n, _)| n.as_str()).collect()
+}
+
+/// Findings: of two commands prepared at once, the first is carried out and the second is
+/// refused, having written nothing: no policy version, no suite, no row, no audit event.
+/// (The plan, then the commit: the interleaving is fixed, not raced.)
+#[tokio::test]
+async fn of_two_commands_at_once_the_second_is_refused_and_has_written_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, key) = keyed(dir.path()).await;
     let helpdesk = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics"], Some(&key));
     let helpdesk2 = package("helpdesk", "2.0.0", Some("ranking:\n  recency_weight: 0.1\n"), &["basics", "plans"], Some(&key));
     let frontdesk = package("frontdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.3\n"), &["desk"], Some(&key));
 
-    // Both commands read a tenant with no template. One completes; the other, carried out
-    // from what it read, is refused at its first write: no policy, no suite, no row of it.
-    let late = e.template_plan(T, &frontdesk, "ops:bo", STRICT, false).await.unwrap();
-    e.template_install(T, &helpdesk, "ops:ada", STRICT).await.unwrap();
+    // Two installs prepared for a tenant with no template. A prepared command has written
+    // nothing: there is no install that is under way.
+    let empty = state(&e, T).await;
+    let a = e.template_plan(T, &helpdesk, "ops:ada", STRICT, false).await.unwrap();
+    let b = e.template_plan(T, &frontdesk, "ops:bo", STRICT, false).await.unwrap();
+    assert_eq!(state(&e, T).await, empty, "a plan wrote something");
+    assert!(e.template_list(T).await.unwrap().installs.is_empty());
+    e.template_commit(a).await.unwrap();
     let whole = state(&e, T).await;
-    assert_eq!((whole.0.clone(), whole.1, whole.4.len()), (vec![("helpdesk@1.0.0".to_string(), InstallStatus::Active)], Some(1), 1));
-    says(e.template_claim(late).await, "changed by another command");
-    assert_eq!(state(&e, T).await, whole, "the refused install left a policy, a suite or a row");
-    assert!(audits(&e, T, "policy.propose").await.iter().all(|(by, _)| by == "ops:ada") && audits(&e, T, "eval.suite_put").await.iter().all(|(by, _)| by == "ops:ada"));
+    assert_eq!((whole.rows.clone(), whole.policy, names(&whole)), (vec![("helpdesk@1.0.0".to_string(), InstallStatus::Active)], Some(1), vec!["helpdesk.basics"]));
+    says(e.template_commit(b).await, "the tenant's active template install changed");
+    assert_eq!(state(&e, T).await, whole, "the refused install left a policy, a suite, a row or an audit event");
     // Run again, it is refused for what the tenant has now.
     says(e.template_install(T, &frontdesk, "ops:bo", STRICT).await, "--replace");
 
-    // An upgrade that read the install, and a rollback that takes it away meanwhile.
-    let late = e.template_plan(T, &helpdesk2, "ops:bo", STRICT, true).await.unwrap();
-    e.template_rollback(T, "helpdesk", "ops:ada").await.unwrap();
+    // Two upgrades of the same install, prepared from the same state.
+    let v3 = package("helpdesk", "3.0.0", Some("ranking:\n  recency_weight: 0.2\n"), &["basics"], Some(&key));
+    let a = e.template_plan(T, &helpdesk2, "ops:ada", STRICT, true).await.unwrap();
+    let b = e.template_plan(T, &v3, "ops:bo", STRICT, true).await.unwrap();
+    e.template_commit(a).await.unwrap();
     let whole = state(&e, T).await;
-    says(e.template_claim(late).await, "changed by another command");
+    assert_eq!((whole.policy, whole.specs, names(&whole)), (Some(2), 2, vec!["helpdesk.basics", "helpdesk.plans"]));
+    says(e.template_commit(b).await, "changed while the template command was prepared");
     assert_eq!(state(&e, T).await, whole);
 
-    // A command in flight holds the tenant: it has claimed it, and has changed nothing else
-    // yet. Nothing reads its row as the tenant's template.
-    let first = e.template_claim(e.template_plan(T, &helpdesk, "ops:ada", STRICT, false).await.unwrap()).await.unwrap();
-    let held = first.row().unwrap().clone();
-    assert_eq!((held.status, held.progress.as_ref().map(|p| p.action.as_str())), (InstallStatus::Installing, Some("install")));
-    assert!(e.template_active(T).await.unwrap().is_none(), "an install under way is not the tenant's template");
-    let list = e.template_list(T).await.unwrap();
-    assert_eq!((list.active.is_none(), list.installs[0].status, list.installs[0].in_progress.as_deref()), (true, InstallStatus::Installing, Some("install")));
-    assert_eq!(serde_json::to_value(&list.installs[0]).unwrap()["status"], "installing");
-    let claimed = state(&e, T).await;
-    // Another package without --replace, an upgrade, and a rollback of another template wait.
-    says(e.template_install(T, &frontdesk, "ops:bo", STRICT).await, "is under way");
-    says(e.template_upgrade(T, &helpdesk2, "ops:bo", STRICT).await, "not installed");
-    says(e.template_rollback(T, "frontdesk", "ops:bo").await, "is under way");
-    assert_eq!(state(&e, T).await, claimed);
-    // With --replace the other install takes the first one back, and is whole.
-    let r = e.template_install(T, &frontdesk, "ops:bo", REPLACE).await.unwrap();
-    assert_eq!((r.active.as_ref().map(|a| a.name.as_str()), r.previous.is_none(), r.policy.as_str()), (Some("frontdesk"), true, "activated"));
+    // A rollback and an upgrade prepared together, either way round.
+    let back = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
+    let up = e.template_plan(T, &v3, "ops:bo", STRICT, true).await.unwrap();
+    e.template_commit(up).await.unwrap();
     let whole = state(&e, T).await;
-    assert_eq!(
-        whole.0.iter().rev().take(2).collect::<Vec<_>>(),
-        [&("frontdesk@1.0.0".to_string(), InstallStatus::Active), &("helpdesk@1.0.0".to_string(), InstallStatus::RolledBack)]
-    );
-    assert_eq!(whole.4.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["frontdesk.desk"]);
-    let abandoned = audits(&e, T, "template.abandon").await;
-    assert_eq!(
-        (abandoned.len(), abandoned[0].0.as_str(), abandoned[0].1["reason"].as_str(), abandoned[0].1["install"].as_str()),
-        (1, "ops:bo", Some("replaced"), Some(held.id.to_string().as_str()))
-    );
-    // The first command, still running, goes on: it no longer holds its row, and stops
-    // before it changes a policy or a suite.
-    says(e.template_complete(first).await, "changed by another command");
-    assert_eq!(state(&e, T).await, whole, "the command whose row was taken back still changed something");
+    says(e.template_commit(back).await, "the tenant's active template install changed");
+    assert_eq!(state(&e, T).await, whole, "the refused rollback activated a policy, changed a suite or a row, or left an audit event");
+    let up = e.template_plan(T, &package("helpdesk", "4.0.0", None, &[], Some(&key)), "ops:bo", STRICT, true).await.unwrap();
+    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((r.active.as_ref().map(|a| a.version.as_str()), r.policy.as_str()), (Some("2.0.0"), "rolled_back"));
+    let whole = state(&e, T).await;
+    says(e.template_commit(up).await, "the tenant's active template install changed");
+    assert_eq!(state(&e, T).await, whole);
+    // Every row is in one of the three states, and the audit chain holds.
+    assert!(rows(&e, T).await.iter().all(|i| matches!(i.status, InstallStatus::Active | InstallStatus::Superseded | InstallStatus::RolledBack)));
     assert_eq!(e.store.audit_verify().await.unwrap().1, None);
 }
 
-/// Finding: a command that stopped half-way is completed by the same command, or taken back
-/// by a rollback, from what its row recorded: what ran before it, and what it activated.
+/// Findings: what an operator does between a command's plan and its commit is seen by the
+/// commit, in its transaction: a suite registered or replaced with `eval add`, and a policy
+/// activated, each refuse the command, and what the operator did stays as it is.
 #[tokio::test]
-async fn a_command_that_stopped_is_completed_or_taken_back() {
+async fn an_operators_change_between_plan_and_commit_refuses_the_command() {
     let dir = tempfile::tempdir().unwrap();
-    let key = PrivateKey::generate();
-    let e = engine(dir.path(), |c| c.templates.trusted_keys = vec![key.public().to_string()]).await;
+    let (e, key) = keyed(dir.path()).await;
     let v1 = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics", "plans"], Some(&key));
-    let v2 = package("helpdesk", "2.0.0", Some("ranking:\n  recency_weight: 0.1\n"), &["basics", "tiers"], Some(&key));
-    e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
+    let v2 = package("helpdesk", "2.0.0", Some("ranking:\n  recency_weight: 0.1\n"), &["basics"], Some(&key));
+    let mut own = v1.suites()[0].clone();
+    own.k = 7;
+    let hash_of = |e: Engine, name: &'static str| async move { e.store.eval_suites(T).await.unwrap().into_iter().find(|s| s.name == name).map(|s| s.hash) };
+
+    // The name was free when the install was prepared, and the operator registered a suite
+    // under it before the commit: the install does not write over it.
+    let plan = e.template_plan(T, &v1, "ops:ada", STRICT, false).await.unwrap();
+    let mine = e.eval_suite_put(T, &own, "ops:dee").await.unwrap().hash;
     let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the registered suite helpdesk.basics changed");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!(hash_of(e.clone(), "helpdesk.basics").await, Some(mine.clone()), "the operator's suite was replaced");
+    e.eval_suite_delete(T, "helpdesk.basics", "ops:dee").await.unwrap();
+    e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
 
-    // An upgrade stops right after its claim. A rollback takes it back: the tenant is as it was.
-    let stopped = e.template_claim(e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap()).await.unwrap();
-    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
-    assert_eq!((r.action.as_str(), r.policy.as_str(), r.active.as_ref().map(|a| a.version.as_str())), ("rollback", "unchanged", Some("1.0.0")));
-    assert_eq!(r.previous.as_ref().map(|p| (p.version.as_str(), p.status)), Some(("2.0.0", InstallStatus::RolledBack)));
-    let after = state(&e, T).await;
-    assert_eq!(
-        (after.0.clone(), after.1, after.2, after.4.clone()),
-        (vec![("helpdesk@1.0.0".to_string(), InstallStatus::Active), ("helpdesk@2.0.0".to_string(), InstallStatus::RolledBack)], before.1, before.2, before.4.clone())
-    );
-    drop(stopped);
+    // The template's own suite, replaced by the operator after an upgrade was prepared: the
+    // upgrade would have replaced what it read, which is no longer there.
+    let plan = e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap();
+    e.eval_suite_put(T, &own, "ops:dee").await.unwrap();
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the registered suite helpdesk.basics changed");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!(hash_of(e.clone(), "helpdesk.basics").await, Some(mine.clone()));
+    // The same for a suite the upgrade would remove, and for a rollback.
+    e.eval_suite_put(T, &v1.suites()[0], "ops:ada").await.unwrap();
+    let plan = e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap();
+    let mut plans = v1.suites()[1].clone();
+    plans.k = 9;
+    let mine = e.eval_suite_put(T, &plans, "ops:dee").await.unwrap().hash;
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the registered suite helpdesk.plans changed");
+    assert_eq!(state(&e, T).await, before);
+    e.eval_suite_put(T, &v1.suites()[1], "ops:ada").await.unwrap();
+    let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
+    let mine_again = e.eval_suite_put(T, &plans, "ops:dee").await.unwrap().hash;
+    assert_eq!(mine, mine_again);
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the registered suite helpdesk.plans changed");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!(hash_of(e.clone(), "helpdesk.plans").await, Some(mine));
+    e.eval_suite_put(T, &v1.suites()[1], "ops:ada").await.unwrap();
 
-    // An upgrade stops after its policy step and one of its suites: its policy is active
-    // (its note names the install), one new suite is registered, the row is `installing`.
-    let stopped = e.template_claim(e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap()).await.unwrap();
-    let row = stopped.row().unwrap().clone();
-    let spec = v2.policy_spec(T).unwrap().unwrap();
-    let rec = e.policy_propose(T, &spec, "ops:bo", Some(&format!("template helpdesk@2.0.0, digest {}, signer x, install {}", v2.digest(), row.id))).await.unwrap();
-    e.policy_approve(T, rec.version, "ops:bo").await.unwrap();
-    e.eval_suite_put(T, &v2.suites()[1], "ops:bo").await.unwrap();
-    assert_eq!((active_policy(&e, T).await, e.template_active(T).await.unwrap().map(|a| a.version)), (Some(rec.version), Some("1.0.0".to_string())));
-    // (a) A rollback takes it back: the policy that ran before it, the suites of 1.0.0.
-    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
-    assert_eq!((r.policy.as_str(), r.policy_version, r.suites_removed.clone()), ("rolled_back", before.1, vec!["helpdesk.tiers".to_string()]));
-    let after = state(&e, T).await;
-    assert_eq!((after.1, after.4.clone(), e.template_active(T).await.unwrap().map(|a| a.version)), (before.1, before.4.clone(), Some("1.0.0".to_string())));
-    assert!(e.store.template_install_under_way(T).await.unwrap().is_none());
-
-    // (b) The same again, and this time the same command is run again: it completes the
-    // install without a second policy version, and records what ran before it.
-    let stopped = e.template_claim(e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap()).await.unwrap();
-    let row = stopped.row().unwrap().clone();
-    let rec = e.policy_propose(T, &spec, "ops:bo", Some(&format!("template helpdesk@2.0.0, digest {}, signer x, install {}", v2.digest(), row.id))).await.unwrap();
-    e.policy_approve(T, rec.version, "ops:bo").await.unwrap();
-    let specs = e.policy_source.specs(T).await.unwrap().len();
-    // Another package is refused meanwhile, and says how to go on.
-    let v3 = package("helpdesk", "3.0.0", None, &[], Some(&key));
-    says(e.template_upgrade(T, &v3, "ops:dee", STRICT).await, "run that command again to complete it");
-    let r = e.template_upgrade(T, &v2, "ops:eve", STRICT).await.unwrap();
-    assert_eq!((r.action.as_str(), r.policy.as_str(), r.policy_version), ("upgrade", "activated", Some(rec.version)));
-    assert_eq!(e.policy_source.specs(T).await.unwrap().len(), specs, "the policy was proposed a second time");
-    let done = e.template_active(T).await.unwrap().unwrap();
-    assert_eq!((done.id, done.status, done.progress.is_none(), done.installed_by.as_str()), (row.id, InstallStatus::Active, true, "ops:eve"));
-    assert_eq!((done.policy_version, done.policy_prior), (Some(rec.version), before.1));
-    assert_eq!(suites(&e, T).await, ["helpdesk.basics", "helpdesk.tiers"]);
-    // The command that stopped, if it were still running, changes nothing more.
-    let whole = state(&e, T).await;
-    says(e.template_complete(stopped).await, "changed by another command");
-    assert_eq!(state(&e, T).await, whole);
-    // And a rollback of the completed upgrade goes back to what ran before it.
-    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
-    assert_eq!((r.policy.as_str(), r.policy_version, suites(&e, T).await), ("rolled_back", before.1, vec!["helpdesk.basics".to_string(), "helpdesk.plans".to_string()]));
-
-    // A rollback that stopped after its claim: the active install is marked, and still is
-    // the tenant's template. Installs wait for it; the same rollback completes it.
-    let current = e.template_active(T).await.unwrap().unwrap();
-    let mut marked = current.clone();
-    marked.progress = Some(memhouse_core::template_install::InstallProgress {
-        action: "rollback".into(),
-        policy_before: before.1,
-        policy_reused: false,
-        attempt: uuid::Uuid::new_v4(),
-        by: "ops:cy".into(),
-        at: chrono::Utc::now(),
-    });
-    use memhouse_core::template_install::{TemplateChange, UnderWay};
-    let claim = TemplateChange { if_under_way: UnderWay::None, if_active: Some(Some(current.id)), replace: Some(marked), ..TemplateChange::new(T) };
-    let audit = memhouse_core::intake::AuditEntry { actor: "ops:cy".into(), action: "template.begin".into(), subject: None, memory_id: None, detail: serde_json::json!({}) };
-    e.store.template_install_apply(&claim, &audit).await.unwrap();
-    assert_eq!(e.template_active(T).await.unwrap().map(|a| a.id), Some(current.id));
-    says(e.template_upgrade(T, &v2, "ops:bo", STRICT).await, "a rollback of template helpdesk@1.0.0 is under way");
-    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
-    assert_eq!((r.active.is_none(), r.policy.as_str(), r.policy_version), (true, "rolled_back", None));
-    assert!(e.template_active(T).await.unwrap().is_none() && suites(&e, T).await.is_empty() && e.store.template_install_under_way(T).await.unwrap().is_none());
+    // The operator activates a policy of its own after the upgrade was prepared: the
+    // upgrade's policy was compared with another one than runs now, and is not activated
+    // over the operator's.
+    let plan = e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap();
+    let spec = memhouse_core::policy::parse_spec(&format!("name = \"own\"\n[scope]\ntenant = \"{T}\"\n[ranking]\nrecency_weight = 0.2\n")).unwrap();
+    let rec = e.policy_propose(T, &spec, "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the tenant's active policy version changed");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!((active_policy(&e, T).await, e.policy_for(T).await.unwrap().policy.ranking.recency_weight), (Some(rec.version), 0.2));
+    // A version the operator only proposed took the number the plan compiled its policy
+    // under: refused as well, and the proposal stays a proposal.
+    let plan = e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap();
+    let rec = e.policy_propose(T, &spec, "ops:dee", None).await.unwrap();
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the tenant's policy versions changed");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!(e.policy_source.spec(T, rec.version).await.unwrap().map(|s| s.status.as_str().to_string()), Some("proposed".to_string()));
+    // A rollback prepared before the operator's activation does not take the operator's back.
+    let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
+    let rec = e.policy_propose(T, &spec, "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
+    let before = state(&e, T).await;
+    says(e.template_commit(plan).await, "the tenant's active policy version changed");
+    assert_eq!(state(&e, T).await, before);
+    // Prepared again, each command is carried out on what the tenant has now.
+    let r = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    assert_eq!((r.policy.as_str(), r.suites_removed.clone()), ("activated", vec!["helpdesk.plans".to_string()]));
     assert_eq!(e.store.audit_verify().await.unwrap().1, None);
 }
 
-/// A step that fails after the claim takes the claim back: a refused install leaves the
-/// tenant as it was, not half installed.
+/// An install the regression gate refuses has written nothing: the gate runs before the
+/// commit, and there is no claim to take back.
 #[tokio::test]
 async fn an_install_the_regression_gate_refuses_leaves_the_tenant_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -532,28 +541,34 @@ async fn an_install_the_regression_gate_refuses_leaves_the_tenant_as_it_was() {
     e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
     let before = state(&e, T).await;
     says(e.template_upgrade(T, &v2, "ops:bo", STRICT).await, "is not approved");
-    let after = state(&e, T).await;
-    assert_eq!(after.0, [("helpdesk@1.0.0".to_string(), InstallStatus::Active), ("helpdesk@2.0.0".to_string(), InstallStatus::RolledBack)]);
-    assert_eq!((after.1, after.3, after.4.clone()), (before.1, before.3, before.4.clone()), "the running policy, the activations and the suites are as before");
-    assert!(e.store.template_install_under_way(T).await.unwrap().is_none());
+    assert_eq!(state(&e, T).await, before, "the refused upgrade left a row, a policy version, an activation, a suite or an audit event");
+    let refusal = audits(&e, T, "template.refuse").await;
     assert_eq!(
-        audits(&e, T, "template.abandon").await.iter().map(|(by, d)| (by.as_str(), d["reason"].as_str().unwrap().to_string())).collect::<Vec<_>>(),
-        [("ops:bo", "failed".to_string())]
+        (refusal.len(), refusal[0].0.as_str(), refusal[0].1["reason"].as_str(), refusal[0].1["gate"]["passed"].as_bool()),
+        (1, "ops:bo", Some("regression_gate"), Some(false))
     );
-    assert!(audits(&e, T, "template.upgrade").await.is_empty());
-    // The tenant is not held: the next command runs.
+    // A policy the gate passes is activated with the gate's event, in the same commit.
+    let v3 = with("3.0.0", "ranking:\n  recency_weight: 0.06\n");
+    e.template_upgrade(T, &v3, "ops:bo", STRICT).await.unwrap();
+    let gate = audits(&e, T, "policy.gate").await;
+    assert_eq!((gate.len(), gate[0].0.as_str(), gate[0].1["passed"].as_bool(), gate[0].1["version"].as_u64()), (1, "ops:bo", Some(true), Some(2)));
     e.template_rollback(T, "helpdesk", "ops:ada").await.unwrap();
 }
 
-/// Finding: a suite the tenant registered itself is never replaced, and never removed, by a
-/// template that would use its name.
+/// Findings: a suite is a template's own only while it is what the install registered. One
+/// the tenant registered itself is never written over (the install or upgrade is refused
+/// before anything is changed) and never removed (an upgrade to a version without it, and a
+/// rollback, leave it and say so).
 #[tokio::test]
-async fn a_suite_the_tenant_registered_itself_is_not_replaced() {
+async fn a_suite_the_tenant_registered_itself_is_neither_replaced_nor_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let key = PrivateKey::generate();
-    let e = engine(dir.path(), |c| c.templates.trusted_keys = vec![key.public().to_string()]).await;
+    let (e, key) = keyed(dir.path()).await;
     let v1 = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics", "plans"], Some(&key));
     let v2 = package("helpdesk", "2.0.0", None, &["basics"], Some(&key));
+    let v3 = package("helpdesk", "3.0.0", None, &["basics", "plans"], Some(&key));
+    let stored = |e: Engine, name: &'static str| async move { e.store.eval_suites(T).await.unwrap().into_iter().find(|s| s.name == name).map(|s| (s.hash, s.created_by)) };
+    let kept = |r: &memhouse_core::template_install::TemplateResult| r.suites_kept.iter().map(|k| format!("{} {}", k.name, k.reason)).collect::<Vec<_>>();
+
     // The operator's own suite, under the very name the package's suite is registered with.
     let mut own = v1.suites()[0].clone();
     assert_eq!(own.name, "helpdesk.basics");
@@ -566,33 +581,109 @@ async fn a_suite_the_tenant_registered_itself_is_not_replaced() {
     assert_eq!(state(&e, T).await, before, "the refused install changed a policy, a suite or a row");
     let refusal = audits(&e, T, "template.refuse").await;
     assert_eq!((refusal.len(), refusal[0].1["reason"].as_str(), refusal[0].1["suites"][0].as_str()), (1, Some("suite_collision"), Some("helpdesk.basics")));
-    assert!(audits(&e, T, "template.begin").await.is_empty() && audits(&e, T, "policy.propose").await.is_empty());
-
-    // Once the operator has removed its own, the template installs; an upgrade replaces the
-    // suites the install it replaces brought, and those only.
+    assert!(audits(&e, T, "policy.propose").await.is_empty());
     e.eval_suite_delete(T, "helpdesk.basics", "ops:dee").await.unwrap();
     e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
-    let r = e.template_upgrade(T, &v2, "ops:ada", STRICT).await.unwrap();
-    assert_eq!((r.suites_registered.clone(), r.suites_removed.clone()), (vec!["helpdesk.basics".to_string()], vec!["helpdesk.plans".to_string()]));
-    // The operator registers a suite of its own under a name 1.0.0 had: a rollback to 1.0.0
-    // does not replace it, and changes nothing.
-    let mut own = v1.suites()[1].clone();
-    own.k = 7;
-    let mine = e.eval_suite_put(T, &own, "ops:dee").await.unwrap().hash;
+
+    // The follow-up: the operator replaces a suite the template registered (same name,
+    // with `eval add`). It is the tenant's own from then on. An upgrade to a version
+    // without it leaves it there, and says so in its result and its audit event.
+    let mut plans = v1.suites()[1].clone();
+    plans.k = 9;
+    let mine = e.eval_suite_put(T, &plans, "ops:dee").await.unwrap().hash;
+    let r = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    assert_eq!(
+        (r.suites_registered.clone(), r.suites_removed.is_empty(), kept(&r)),
+        (vec!["helpdesk.basics".to_string()], true, vec!["helpdesk.plans replaced_by_operator".to_string()])
+    );
+    assert_eq!(stored(e.clone(), "helpdesk.plans").await, Some((mine.clone(), "ops:dee".to_string())), "the operator's suite was removed by the upgrade");
+    assert_eq!(audits(&e, T, "template.upgrade").await[0].1["suites_kept"][0]["name"], "helpdesk.plans");
+    assert!(audits(&e, T, "eval.suite_delete").await.iter().all(|(_, d)| d["suite"] != "helpdesk.plans"));
+    // An upgrade to a version that has a suite of that name would write over it: refused.
     let before = state(&e, T).await;
-    says(e.template_rollback(T, "helpdesk", "ops:ada").await, "registered helpdesk.plans itself");
+    says(e.template_upgrade(T, &v3, "ops:bo", STRICT).await, "registered helpdesk.plans itself");
     assert_eq!(state(&e, T).await, before);
-    assert!(e.store.template_install_under_way(T).await.unwrap().is_none());
-    assert_eq!(e.store.eval_suites(T).await.unwrap().into_iter().find(|s| s.name == "helpdesk.plans").map(|s| s.hash), Some(mine));
+    // A rollback to 1.0.0, which had a suite of that name, is not held up: the operator's
+    // stays, the rest goes back, and the result says which was kept.
+    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!(
+        (r.active.as_ref().map(|a| a.version.as_str()), r.suites_registered.clone(), kept(&r)),
+        (Some("1.0.0"), vec!["helpdesk.basics".to_string()], vec!["helpdesk.plans registered_by_operator".to_string()])
+    );
+    assert_eq!(stored(e.clone(), "helpdesk.plans").await, Some((mine.clone(), "ops:dee".to_string())), "the operator's suite was replaced by the rollback");
+    // The operator replaces the other one too. A rollback of the first install removes
+    // nothing of the tenant's own: both stay, with no template installed.
+    let mut basics = v1.suites()[0].clone();
+    basics.k = 9;
+    let mine_basics = e.eval_suite_put(T, &basics, "ops:dee").await.unwrap().hash;
+    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((r.active.is_none(), r.suites_removed.is_empty(), kept(&r).len()), (true, true, 2));
+    assert_eq!(stored(e.clone(), "helpdesk.basics").await.map(|s| s.0), Some(mine_basics));
+    assert_eq!(stored(e.clone(), "helpdesk.plans").await.map(|s| s.0), Some(mine));
+
+    // A suite registered meanwhile under a name only the install that comes back has.
+    e.eval_suite_delete(T, "helpdesk.basics", "ops:dee").await.unwrap();
     e.eval_suite_delete(T, "helpdesk.plans", "ops:dee").await.unwrap();
-    let r = e.template_rollback(T, "helpdesk", "ops:ada").await.unwrap();
-    assert_eq!(r.active.as_ref().map(|a| a.version.as_str()), Some("1.0.0"));
+    e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
+    let r = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    assert_eq!(r.suites_removed, ["helpdesk.plans"]);
+    let mine = e.eval_suite_put(T, &plans, "ops:dee").await.unwrap().hash;
+    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((r.active.as_ref().map(|a| a.version.as_str()), kept(&r)), (Some("1.0.0"), vec!["helpdesk.plans registered_by_operator".to_string()]));
+    assert_eq!(stored(e.clone(), "helpdesk.plans").await.map(|s| s.0), Some(mine));
+    // The template's own suites, untouched by the operator, are replaced and removed as before.
+    assert_eq!(stored(e.clone(), "helpdesk.basics").await, Some((v1.suites()[0].hash(), "ops:cy".to_string())));
+    assert_eq!(e.store.audit_verify().await.unwrap().1, None);
 }
 
-/// Finding: the active install is read by itself, not looked for in the newest 50 rows.
+/// Another template in place of the installed one (`replace`), with the suites and the
+/// policy of both; and the same command run twice.
+#[tokio::test]
+async fn a_replacement_takes_the_other_templates_suites_and_a_command_run_twice_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, key) = keyed(dir.path()).await;
+    let helpdesk = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics"], Some(&key));
+    let frontdesk = package("frontdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.3\n"), &["desk"], Some(&key));
+    e.template_install(T, &helpdesk, "ops:ada", STRICT).await.unwrap();
+    // The same install again: already installed, and nothing is changed by saying so.
+    let whole = state(&e, T).await;
+    for _ in 0..2 {
+        says(e.template_install(T, &helpdesk, "ops:ada", STRICT).await, "already installed");
+    }
+    assert_eq!(state(&e, T).await, whole);
+
+    says(e.template_install(T, &frontdesk, "ops:bo", STRICT).await, "--replace");
+    let r = e.template_install(T, &frontdesk, "ops:bo", REPLACE).await.unwrap();
+    assert_eq!(
+        (r.previous.as_ref().map(|p| (p.name.as_str(), p.status)), r.policy.as_str(), r.policy_version),
+        (Some(("helpdesk", InstallStatus::Superseded)), "activated", Some(2))
+    );
+    assert_eq!((r.suites_registered.clone(), r.suites_removed.clone()), (vec!["frontdesk.desk".to_string()], vec!["helpdesk.basics".to_string()]));
+    let whole = state(&e, T).await;
+    assert_eq!(
+        (whole.rows.clone(), names(&whole)),
+        (vec![("helpdesk@1.0.0".to_string(), InstallStatus::Superseded), ("frontdesk@1.0.0".to_string(), InstallStatus::Active)], vec!["frontdesk.desk"])
+    );
+    // One command, one of each audit event, all written by its one transaction.
+    assert_eq!((audits(&e, T, "template.install").await.len(), audits(&e, T, "policy.approve").await.len(), audits(&e, T, "eval.suite_delete").await.len()), (2, 2, 1));
+    says(e.template_install(T, &frontdesk, "ops:bo", REPLACE).await, "already installed");
+    assert_eq!(state(&e, T).await, whole);
+
+    // Its rollback brings the first back; the same rollback again finds nothing to take back.
+    let r = e.template_rollback(T, "frontdesk", "ops:cy").await.unwrap();
+    assert_eq!((r.active.as_ref().map(|a| a.name.as_str()), r.policy.as_str(), r.policy_version), (Some("helpdesk"), "rolled_back", Some(1)));
+    let whole = state(&e, T).await;
+    assert_eq!(names(&whole), ["helpdesk.basics"]);
+    says(e.template_rollback(T, "frontdesk", "ops:cy").await, "not installed");
+    assert_eq!(state(&e, T).await, whole);
+    assert_eq!(e.store.audit_verify().await.unwrap().1, None);
+}
+
+/// Finding: the list reads the history and the active install in one statement, and the
+/// active one is in it however old its row is.
 #[tokio::test]
 async fn the_active_install_is_listed_however_old_its_row_is() {
-    use memhouse_core::template_install::TemplateChange;
+    use memhouse_core::template_install::TemplateCommit;
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path(), |_| {}).await;
     let support = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
@@ -600,7 +691,6 @@ async fn the_active_install_is_listed_however_old_its_row_is() {
     let active = e.template_active(T).await.unwrap().unwrap();
     // Fifty-five later installs that were each rolled back, as fifty-five upgrade and
     // rollback cycles leave them.
-    let audit = memhouse_core::intake::AuditEntry { actor: "ops:ada".into(), action: "template.rollback".into(), subject: None, memory_id: None, detail: serde_json::json!({}) };
     for n in 1..=55 {
         let later = TemplateInstall {
             id: uuid::Uuid::new_v4(),
@@ -610,10 +700,99 @@ async fn the_active_install_is_listed_however_old_its_row_is() {
             replaces: Some(active.id),
             ..active.clone()
         };
-        e.store.template_install_apply(&TemplateChange { insert: Some(later), ..TemplateChange::new(T) }, &audit).await.unwrap();
+        let commit = TemplateCommit { if_active: Some(active.id), if_policy: active.policy_version, insert: Some(later), ..TemplateCommit::new(T, "ops:ada") };
+        e.store.template_commit(&commit).await.unwrap();
     }
     let list = e.template_list(T).await.unwrap();
-    assert_eq!(list.installs.len(), 50);
-    assert!(list.installs.iter().all(|i| i.id != active.id), "the active install is among the newest 50 rows, so the test shows nothing");
+    // The newest 50, and the active one after them.
+    assert_eq!(list.installs.len(), 51);
+    assert!(
+        list.installs[..50].iter().all(|i| i.id != active.id && i.status == InstallStatus::RolledBack),
+        "the active install is among the newest 50 rows, so the test shows nothing"
+    );
+    assert_eq!(list.installs[50].id, active.id);
     assert_eq!(list.active.as_ref().map(|a| (a.id, a.status)), Some((active.id, InstallStatus::Active)));
+    assert_eq!(list.installs.iter().filter(|i| i.status == InstallStatus::Active).count(), 1);
+}
+
+/// A template's policy is the tenant's org layer (POL-06): one that would override a
+/// setting of a team layer is refused while the command is prepared, with nothing written;
+/// and a team layer activated between a command's plan and its commit refuses the commit,
+/// since the policy was checked against the layers as they were.
+#[tokio::test]
+async fn a_templates_policy_is_the_org_layer_and_is_checked_against_the_layers_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, key) = keyed(dir.path()).await;
+    let team =
+        |chars: u32| memhouse_core::policy::parse_spec(&format!("name = \"t\"\n[scope]\ntenant = \"{T}\"\nteam = \"support\"\n[write_gate]\nmax_content_chars = {chars}")).unwrap();
+    let rec = e.policy_propose(T, &team(3000), "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
+
+    // The package's policy is stricter than the team layer on the field the team sets: the
+    // team's setting would have no effect. An install cannot accept that for the team.
+    let strict = package("helpdesk", "1.0.0", Some("write_gate:\n  max_content_chars: 2000\n"), &["basics"], Some(&key));
+    let before = state(&e, T).await;
+    let msg = says(e.template_install(T, &strict, "ops:ada", STRICT).await, "overrides 1 setting of lower layers");
+    assert!(msg.contains("write_gate.max_content_chars"), "{msg}");
+    assert_eq!(state(&e, T).await, before, "the refused install left a policy version, a suite, a row or an audit event");
+    let refusal = audits(&e, T, "template.refuse").await;
+    assert_eq!(
+        (refusal.len(), refusal[0].1["reason"].as_str(), refusal[0].1["conflicts"][0]["path"].as_str()),
+        (1, Some("overrides_lower_layers"), Some("write_gate.max_content_chars"))
+    );
+
+    // One that sets another field is installed as the org layer; the team layer stays active.
+    let plain = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics"], Some(&key));
+    let r = e.template_install(T, &plain, "ops:ada", STRICT).await.unwrap();
+    let org = r.policy_version.unwrap();
+    assert_eq!((active_policy(&e, T).await, e.policy_source.history_in(T, "team:support", 10).await.unwrap().len()), (Some(org), 1));
+    assert_eq!(audits(&e, T, "policy.approve").await.last().unwrap().1["layer"], "org");
+
+    // An upgrade is prepared against the team layer as it is; the team then activates
+    // another version before the commit: refused, with nothing written, and the team's stays.
+    let v2 = package("helpdesk", "2.0.0", Some("ranking:\n  recency_weight: 0.1\n"), &["basics"], Some(&key));
+    let plan = e.template_plan(T, &v2, "ops:bo", STRICT, true).await.unwrap();
+    let rec = e.policy_propose(T, &team(2500), "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
+    let before = state(&e, T).await;
+    let refused = format!("{:#}", e.template_commit(plan).await.unwrap_err());
+    assert!(refused.contains("changed while the template command was prepared"), "{refused}");
+    assert_eq!(state(&e, T).await, before);
+    assert_eq!(e.policy_source.history_in(T, "team:support", 10).await.unwrap().first().and_then(|a| a.version), Some(rec.version));
+    // Prepared again, against the layers as they are now, it is carried out; and so is its rollback.
+    e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    let r = e.template_rollback(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((r.policy.as_str(), r.policy_version), ("rolled_back", Some(org)));
+    assert_eq!(audits(&e, T, "policy.rollback").await.last().unwrap().1["layer"], "org");
+    assert_eq!(e.store.audit_verify().await.unwrap().1, None);
+}
+
+/// Where the configuration asks for a dry run before an approval (POL-05), an install
+/// approves its package's policy and so needs one of that same spec: without it the install
+/// is refused while it is prepared, with nothing written.
+#[tokio::test]
+async fn an_install_needs_the_dry_run_an_approval_needs() {
+    use memhouse_core::policy::PolicyDryRunRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::generate();
+    let e = engine(dir.path(), |c| {
+        c.templates.trusted_keys = vec![key.public().to_string()];
+        c.policy.require_dry_run = true;
+    })
+    .await;
+    let v1 = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics"], Some(&key));
+    let before = state(&e, T).await;
+    let msg = says(e.template_install(T, &v1, "ops:ada", STRICT).await, "it has no dry run");
+    assert!(msg.contains("template.helpdesk-1.0.0") && msg.contains("require_dry_run"), "{msg}");
+    assert_eq!(state(&e, T).await, before, "the refused install left a policy version, a suite, a row or an audit event");
+    let refusal = audits(&e, T, "template.refuse").await;
+    assert_eq!((refusal.len(), refusal[0].1["reason"].as_str()), (1, Some("no_dry_run")));
+    // A dry run of the package's policy, as the install will propose it.
+    let spec = v1.policy_spec(T).unwrap().unwrap();
+    e.policy_dry_run(T, &PolicyDryRunRequest { gate: Some(false), ..PolicyDryRunRequest::new(spec) }, "ops:ada").await.unwrap();
+    let r = e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
+    assert_eq!((r.policy.as_str(), r.policy_version), ("activated", Some(1)));
+    // A package without a policy approves nothing, and needs none.
+    let plain = package("helpdesk", "1.1.0", None, &["basics"], Some(&key));
+    e.template_upgrade(T, &plain, "ops:ada", STRICT).await.unwrap();
 }

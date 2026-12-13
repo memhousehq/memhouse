@@ -36,6 +36,7 @@ pub(crate) use dry_run::Reader as DryRunReader;
 pub use dry_run::{
     DryRunCoverage, DryRunGate, DryRunOutcome, DryRunProbe, DryRunRecall, DryRunSample, DryRunWriteChange, DryRunWrites, PolicyDryRun, PolicyDryRunRequest, PolicyDryRunSummary,
 };
+pub(crate) use layers::audit_conflicts;
 pub use layers::{ConflictRule, EffectiveField, Layer, LayerRef, LayerStatus, PolicyConflict, PolicyConflictReport, PolicyEffective};
 
 /// The spec format this build reads.
@@ -1447,7 +1448,7 @@ impl PolicyTarget {
         v.map(PolicyTarget::Version).unwrap_or(PolicyTarget::Default)
     }
 
-    fn version(&self) -> Option<u32> {
+    pub(crate) fn version(&self) -> Option<u32> {
         match self {
             PolicyTarget::Default => None,
             PolicyTarget::Version(n) => Some(*n),

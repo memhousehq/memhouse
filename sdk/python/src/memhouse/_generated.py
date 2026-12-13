@@ -679,7 +679,7 @@ class IngestResult(_IngestResultRequired, total=False):
 
 
 # Where an install stands. A tenant has at most one `active` install.
-InstallStatus = Literal["active", "installing", "superseded", "rolled_back"]
+InstallStatus = Literal["active", "superseded", "rolled_back"]
 
 
 class _KeyCreatedRequired(TypedDict):
@@ -2459,6 +2459,16 @@ class SubjectCount(TypedDict):
     subject: str
 
 
+class SuiteKept(TypedDict):
+    """A registered suite that a template command left as it found it, and why."""
+    name: str
+
+    # `replaced_by_operator`: the template registered a suite under this name, and another
+    # one was registered over it since (`memhouse eval add`). `registered_by_operator`: a
+    # rollback would bring back a suite under this name, which was registered meanwhile.
+    reason: str
+
+
 class SuiteTrend(TypedDict):
     """The quality metrics of one suite by policy version, oldest version first (QUAL-11)."""
     points: List[TrendPoint]
@@ -2598,11 +2608,6 @@ class _TemplateInstallInfoRequired(TypedDict):
 class TemplateInstallInfo(_TemplateInstallInfoRequired, total=False):
     """An install as the API shows it: without the content of its suites."""
 
-    # Set while a command is under way on the install, or stopped half-way: `install` or
-    # `upgrade` (the status is `installing`), or `rollback` (of the active install). The
-    # same command again completes it.
-    in_progress: Optional[str]
-
     # The policy version the install activated, if its package has a policy.
     policy_version: Optional[int]
 
@@ -2629,7 +2634,7 @@ class _TemplateListRequired(TypedDict):
     # The built-in templates and the packages of the server's registry.
     available: List[TemplateAvailable]
 
-    # The tenant's installs, newest first (at most 50), with one that is `installing`.
+    # The tenant's installs, newest first: the newest 50, and the active one if it is older.
     installs: List[TemplateInstallInfo]
     tenant: str
 
@@ -2667,6 +2672,10 @@ class TemplateResult(_TemplateResultRequired, total=False):
 
     # The install that was active before.
     previous: Optional[TemplateInstallInfo]
+
+    # Suites the command left as they were, because they are not the template's own any
+    # more: an operator registered them since.
+    suites_kept: List[SuiteKept]
 
 
 class _TimeWindowRequired(TypedDict):

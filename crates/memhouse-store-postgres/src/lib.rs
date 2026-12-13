@@ -1816,6 +1816,112 @@ impl memhouse_core::IntakeQueue for PgStore {
     }
 }
 
+// The statements of the policy and suite methods, on the caller's transaction:
+// `template_commit` runs the same ones inside its own (TPL-01). Each caller holds the
+// tenant's lock (`template::tenant_lock`), so a template command and an operator's own
+// policy or suite change are one after the other.
+
+/// Store a spec as the tenant's next version, `proposed`, with the conflicts with other
+/// layers that its proposal found.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn policy_propose_on(
+    tx: &mut sqlx::PgConnection,
+    tenant: &str,
+    name: &str,
+    spec: &serde_json::Value,
+    spec_hash: &str,
+    by: &str,
+    note: Option<&str>,
+    conflicts: Option<&serde_json::Value>,
+) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+    let sql = trusted_sql!(
+        "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, conflicts) \
+         SELECT $1, coalesce(max(version), 0) + 1, $2, $3, $4, 'proposed', $5, $6, $7 FROM mh_policy_spec WHERE tenant = $1 \
+         RETURNING {SPEC_COLS}"
+    );
+    let r = sqlx::query(sql).bind(tenant).bind(name).bind(spec).bind(spec_hash).bind(note).bind(by).bind(conflicts).fetch_one(&mut *tx).await?;
+    row_to_spec(&r)
+}
+
+/// Mark a `proposed` version approved and activate it in a layer (the empty key: the
+/// tenant-wide policy); false, with nothing written, if it was not `proposed`.
+pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    let n = sqlx::query("UPDATE mh_policy_spec SET status = 'approved', approved_by = $3, approved_at = now() WHERE tenant = $1 AND version = $2 AND status = 'proposed'")
+        .bind(tenant)
+        .bind(version as i32)
+        .bind(approver)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Ok(false);
+    }
+    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, 'approve', $4, $5)")
+        .bind(tenant)
+        .bind(version as i32)
+        .bind(compiled)
+        .bind(approver)
+        .bind(layer)
+        .execute(&mut *tx)
+        .await?;
+    Ok(true)
+}
+
+/// Activate an approved version in a layer, or nothing (`None`: the default policy for the
+/// tenant-wide layer); the guard refuses any other.
+pub(crate) async fn policy_activate_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, $4, $5, $6)")
+        .bind(tenant)
+        .bind(version.map(|v| v as i32))
+        .bind(compiled)
+        .bind(action)
+        .bind(by)
+        .bind(layer)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// The version each layer's last activation activated, by layer key (the empty key: the
+/// tenant-wide policy), for the layers that have one: a layer whose last activation
+/// activated nothing (the default policy, or no layer) is left out, as is one with no
+/// activation.
+pub(crate) async fn policy_active_versions_on(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<Vec<(String, u32)>> {
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT layer, version FROM mh_policy_activation WHERE tenant = $1 AND version IS NOT NULL \
+         AND id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = $1 GROUP BY layer)",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    Ok(rows.into_iter().map(|(layer, version)| (layer, version as u32)).collect())
+}
+
+pub(crate) async fn suite_put_on(tx: &mut sqlx::PgConnection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
+         ON CONFLICT (tenant, name) DO UPDATE SET hash = EXCLUDED.hash, suite = EXCLUDED.suite, created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at",
+    )
+    .bind(&st.tenant)
+    .bind(&st.name)
+    .bind(&st.hash)
+    .bind(serde_json::to_value(&st.suite)?)
+    .bind(&st.created_by)
+    .bind(st.created_at)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn suite_delete_on(tx: &mut sqlx::PgConnection, tenant: &str, name: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query("DELETE FROM mh_eval_suite WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).execute(&mut *tx).await?.rows_affected() > 0)
+}
+
+/// The hash of the suite a tenant has registered under a name, if it has one.
+pub(crate) async fn suite_hash_on(tx: &mut sqlx::PgConnection, tenant: &str, name: &str) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT hash FROM mh_eval_suite WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).fetch_optional(&mut *tx).await?)
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -2507,16 +2613,12 @@ impl Store for PgStore {
         self.external_live_objects(tenant, provider, object, after, limit).await
     }
 
-    async fn template_install_apply(&self, change: &memhouse_core::template_install::TemplateChange, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<()> {
-        self.template_apply(change, audit).await
+    async fn template_commit(&self, commit: &memhouse_core::template_install::TemplateCommit) -> anyhow::Result<()> {
+        self.template_commit_tx(commit).await
     }
 
     async fn template_install_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
         self.template_active(tenant).await
-    }
-
-    async fn template_install_under_way(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
-        self.template_under_way(tenant).await
     }
 
     async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
@@ -3384,13 +3486,11 @@ impl Store for PgStore {
         note: Option<&str>,
         conflicts: Option<&serde_json::Value>,
     ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
-        let sql = trusted_sql!(
-            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, conflicts) \
-             SELECT $1, coalesce(max(version), 0) + 1, $2, $3, $4, 'proposed', $5, $6, $7 FROM mh_policy_spec WHERE tenant = $1 \
-             RETURNING {SPEC_COLS}"
-        );
-        let r = sqlx::query(sql).bind(tenant).bind(name).bind(spec).bind(spec_hash).bind(note).bind(by).bind(conflicts).fetch_one(&self.pool).await?;
-        row_to_spec(&r)
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, tenant).await?;
+        let rec = policy_propose_on(&mut tx, tenant, name, spec, spec_hash, by, note, conflicts).await?;
+        tx.commit().await?;
+        Ok(rec)
     }
 
     async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
@@ -3406,38 +3506,19 @@ impl Store for PgStore {
 
     async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let n = sqlx::query("UPDATE mh_policy_spec SET status = 'approved', approved_by = $3, approved_at = now() WHERE tenant = $1 AND version = $2 AND status = 'proposed'")
-            .bind(tenant)
-            .bind(version as i32)
-            .bind(approver)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if n == 0 {
+        template::tenant_lock(&mut tx, tenant).await?;
+        if !policy_approve_on(&mut tx, tenant, layer, version, approver, compiled).await? {
             return Ok(false);
         }
-        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, 'approve', $4, $5)")
-            .bind(tenant)
-            .bind(version as i32)
-            .bind(compiled)
-            .bind(approver)
-            .bind(layer)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(true)
     }
 
     async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, $4, $5, $6)")
-            .bind(tenant)
-            .bind(version.map(|v| v as i32))
-            .bind(compiled)
-            .bind(action)
-            .bind(by)
-            .bind(layer)
-            .execute(&self.pool)
-            .await?;
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, tenant).await?;
+        policy_activate_on(&mut tx, tenant, layer, version, compiled, action, by).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3542,18 +3623,10 @@ impl Store for PgStore {
     }
 
     async fn eval_suite_put(&self, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
-             ON CONFLICT (tenant, name) DO UPDATE SET hash = EXCLUDED.hash, suite = EXCLUDED.suite, created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at",
-        )
-        .bind(&st.tenant)
-        .bind(&st.name)
-        .bind(&st.hash)
-        .bind(serde_json::to_value(&st.suite)?)
-        .bind(&st.created_by)
-        .bind(st.created_at)
-        .execute(&self.pool)
-        .await?;
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, &st.tenant).await?;
+        suite_put_on(&mut tx, st).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3575,7 +3648,11 @@ impl Store for PgStore {
     }
 
     async fn eval_suite_delete(&self, tenant: &str, name: &str) -> anyhow::Result<bool> {
-        Ok(sqlx::query("DELETE FROM mh_eval_suite WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).execute(&self.pool).await?.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, tenant).await?;
+        let gone = suite_delete_on(&mut tx, tenant, name).await?;
+        tx.commit().await?;
+        Ok(gone)
     }
 
     async fn eval_run_put(&self, r: &memhouse_core::eval::EvalRun) -> anyhow::Result<()> {

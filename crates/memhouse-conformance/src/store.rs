@@ -1050,11 +1050,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "template_installs",
-        "a template install reads back whole with its audit event, an install under way is claimed once per tenant (a second claim, a claim over another active install than the one named and a write by a command that no longer holds the row are conflicts that write nothing) and is no active install until it is completed, a tenant has one active install (a second is a conflict that writes nothing), a status change that finds another status than it expects is a conflict that takes back the whole change, superseding and rolling back move the active install, the list is newest first, and another tenant sees none of it",
+        "a template command is one transaction: its policy version (stored, approved and activated), its suites, its install rows and its audit events are written together and read back whole; each of its conditions (the tenant's active install, its active policy version, each suite it writes or removes) refuses it by itself, as a conflict that leaves every table as it was; so do a row in another state than the change names, a policy version number that is taken, and a second active install whatever the caller asked for, each after the other writes of the transaction were made; a rollback activates the earlier policy again and moves the active install; the list is the newest rows and the active one; none of it reads or writes another tenant's rows; and the policy is the org layer's, stored with the conflicts found against the layers under it, whose active versions are a condition when the commit names them",
         async {
             use chrono::SubsecRound;
+            use memhouse_core::eval::{StoredSuite, Suite};
             use memhouse_core::intake::AuditEntry;
             use memhouse_core::template_install::*;
+            use InstallStatus::*;
+            let other = format!("{tenant}-other");
+            let o = other.as_str();
             let audit = |action: &str, version: &str| AuditEntry {
                 actor: "conformance".into(),
                 action: action.into(),
@@ -1072,9 +1076,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
                 .collect(),
             )?;
-            let row = |version: &str, at_secs: i64, replaces: Option<Uuid>| TemplateInstall {
+            let row = |of: &str, version: &str, at_secs: i64, replaces: Option<Uuid>, status: InstallStatus| TemplateInstall {
                 id: Uuid::new_v4(),
-                tenant: tenant.clone(),
+                tenant: of.to_string(),
                 name: "kit-tpl".into(),
                 version: version.into(),
                 digest: package.digest(),
@@ -1084,125 +1088,339 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 suites: package.suites().to_vec(),
                 settings: package.manifest.clone(),
                 guidance: package.guidance().to_string(),
-                status: InstallStatus::Active,
+                status,
                 installed_by: "conformance".into(),
                 installed_at: (chrono::Utc::now() + chrono::Duration::seconds(at_secs)).trunc_subsecs(6),
                 replaces,
-                progress: None,
             };
-            let change = |set: Vec<(Uuid, InstallStatus, InstallStatus)>, insert: Option<TemplateInstall>| TemplateChange { set, insert, ..TemplateChange::new(&tenant) };
+            // A suite under `name` whose content, and so whose hash, depends on `k`.
+            let suite = |of: &str, name: &str, k: usize| {
+                let suite = Suite { name: name.into(), k, ..package.suites()[0].clone() };
+                StoredSuite { tenant: of.to_string(), name: name.into(), hash: suite.hash(), suite, created_by: "conformance".into(), created_at: chrono::Utc::now().trunc_subsecs(6) }
+            };
+            let propose = |version: u32| PolicyWrite::Propose {
+                version,
+                name: format!("kit-policy-{version}"),
+                spec: serde_json::json!({ "name": format!("kit-policy-{version}"), "kit": version }),
+                spec_hash: format!("kit-hash-{version}"),
+                note: Some("conformance".into()),
+                compiled: format!("policy-v{version}-kit"),
+                conflicts: None,
+            };
+            let conflict = |r: anyhow::Result<()>| r.err().is_some_and(|e| memhouse_core::error::coded(&e) == Some(memhouse_core::error::ErrorCode::Conflict));
             let store_ref = &store;
             let status = |id: Uuid| async move { anyhow::Ok(store_ref.template_install_get(t, id).await?.map(|i| i.status)) };
-            let conflict = |r: anyhow::Result<()>| r.err().is_some_and(|e| memhouse_core::error::coded(&e) == Some(memhouse_core::error::ErrorCode::Conflict));
-            use InstallStatus::*;
+            // Everything a template command can write for a tenant, as one comparable value.
+            let snap = |of: String| async move {
+                let installs: Vec<(Uuid, InstallStatus)> = store_ref.template_installs(&of, 1000).await?.into_iter().map(|i| (i.id, i.status)).collect();
+                let specs: Vec<(u32, String)> = store_ref.policy_specs(&of).await?.into_iter().map(|s| (s.version, s.status.as_str().to_string())).collect();
+                let history: Vec<(Option<u32>, String)> = store_ref.policy_history(&of, 1000).await?.into_iter().map(|a| (a.version, a.action)).collect();
+                let suites: Vec<(String, String)> = store_ref.eval_suites(&of).await?.into_iter().map(|s| (s.name, s.hash)).collect();
+                let events = store_ref.audit_log(&of, 100_000).await?.len();
+                // The active version of every layer, the team and agent layers included.
+                let layers: Vec<u32> = store_ref.policy_active_layers(&of).await?.into_iter().map(|s| s.version).collect();
+                anyhow::Ok((installs, specs, history, suites, events, layers))
+            };
+            let active_policy = |of: String| async move { anyhow::Ok(store_ref.policy_active(&of).await?.map(|s| s.version)) };
 
-            let a = row("1.0.0", 0, None);
-            store.template_install_apply(&change(vec![], Some(a.clone())), &audit("template.install", "1.0.0")).await?;
-            let roundtrip = store.template_install_active(t).await?.as_ref() == Some(&a)
+            // 1. A first install: the policy, the suite, the row and two audit events, together.
+            let a = row(t, "1.0.0", 0, None, Active);
+            let s1 = suite(t, "kit-tpl.s", 5);
+            let first = TemplateCommit {
+                if_suites: vec![(s1.name.clone(), None)],
+                policy: Some(propose(1)),
+                suites_put: vec![s1.clone()],
+                insert: Some(a.clone()),
+                audit: vec![audit("policy.approve", "1.0.0"), audit("template.install", "1.0.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&first).await?;
+            let spec1 = store.policy_spec(t, 1).await?;
+            let whole = store.template_install_active(t).await?.as_ref() == Some(&a)
                 && store.template_install_get(t, a.id).await?.as_ref() == Some(&a)
-                && store.audit_find(t, "template.install", "version", "1.0.0").await?;
-            // A second active install, with nothing superseded.
-            let b = TemplateInstall { policy_prior: Some(3), policy_version: None, ..row("1.1.0", 1, Some(a.id)) };
-            let second = store.template_install_apply(&change(vec![], Some(b.clone())), &audit("template.install", "1.1.0")).await;
-            let one_active = conflict(second) && store.template_installs(t, 10).await?.len() == 1 && !store.audit_find(t, "template.install", "version", "1.1.0").await?;
-            // Superseding the first with the second, in one change.
-            store.template_install_apply(&change(vec![(a.id, Active, Superseded)], Some(b.clone())), &audit("template.upgrade", "1.1.0")).await?;
+                && spec1.as_ref().is_some_and(|s| s.status.as_str() == "approved" && s.proposed_by == "conformance" && s.approved_by.as_deref() == Some("conformance") && s.spec_hash == "kit-hash-1")
+                && active_policy(tenant.clone()).await? == Some(1)
+                && store.policy_history(t, 10).await?.iter().map(|h| (h.version, h.action.as_str(), h.compiled.as_str())).collect::<Vec<_>>() == [(Some(1), "approve", "policy-v1-kit")]
+                && store.eval_suites(t).await?.iter().map(|s| (s.name.as_str(), s.hash.as_str())).collect::<Vec<_>>() == [("kit-tpl.s", s1.hash.as_str())]
+                && store.audit_find(t, "template.install", "version", "1.0.0").await?
+                && store.audit_find(t, "policy.approve", "version", "1.0.0").await?;
+
+            // 2. Each condition by itself. The commit writes one suite under a free name and
+            // one audit event, and nothing an index or a row's state could refuse: only the
+            // condition under test can, so an adapter that drops it writes the suite.
+            let probe = suite(t, "kit-tpl.probe", 5);
+            let right = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: Some(1),
+                if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(s1.hash.clone()))],
+                suites_put: vec![probe.clone()],
+                audit: vec![audit("kit.probe", "probe")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            let mut held = vec![];
+            for (what, wrong) in [
+                ("the active install: none expected", TemplateCommit { if_active: None, ..right.clone() }),
+                ("the active install: another expected", TemplateCommit { if_active: Some(Uuid::new_v4()), ..right.clone() }),
+                ("the active policy: the default expected", TemplateCommit { if_policy: None, ..right.clone() }),
+                ("the active policy: another version expected", TemplateCommit { if_policy: Some(2), ..right.clone() }),
+                ("a suite: none expected where one is", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), None)], ..right.clone() }),
+                ("a suite: another content expected", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
+                ("a suite: one expected where none is", TemplateCommit { if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
+            ] {
+                let refused = conflict(store.template_commit(&wrong).await);
+                if !refused || snap(tenant.clone()).await? != before {
+                    held.push(what);
+                }
+            }
+            // With every condition right the same commit is written: nothing else refused it.
+            store.template_commit(&right).await?;
+            let probed = store.eval_suites(t).await?.iter().any(|s| s.name == probe.name) && store.audit_find(t, "kit.probe", "version", "probe").await?;
+            // And a suite is removed under the condition of what it is.
+            let unprobe = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: Some(1),
+                if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))],
+                suites_delete: vec![probe.name.clone()],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&unprobe).await?;
+            let conditions = held.is_empty() && probed && !store.eval_suites(t).await?.iter().any(|s| s.name == probe.name);
+
+            // 3. A suite the tenant registered itself since (the ordinary write, outside any
+            // template command) is not what the command read: refused, and the suite stays.
+            let mine = suite(t, "kit-tpl.s", 9);
+            store.eval_suite_put(&mine).await?;
+            let b = TemplateInstall { policy_version: Some(2), policy_prior: Some(1), ..row(t, "1.1.0", 1, Some(a.id), Active) };
+            let s1b = suite(t, "kit-tpl.s", 6);
+            let upgrade = |suite_now: &str| TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: Some(1),
+                if_suites: vec![(s1.name.clone(), Some(suite_now.to_string()))],
+                policy: Some(propose(2)),
+                suites_put: vec![s1b.clone()],
+                retire: Some((a.id, Superseded)),
+                insert: Some(b.clone()),
+                audit: vec![audit("template.upgrade", "1.1.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            // (A whole upgrade that fails on the last of its conditions.)
+            let stale = store.template_commit(&upgrade(&s1.hash)).await;
+            let owned = conflict(stale) && snap(tenant.clone()).await? == before && before.3 == [("kit-tpl.s".to_string(), mine.hash.clone())];
+
+            // 4. The upgrade, from what the tenant has now.
+            store.template_commit(&upgrade(&mine.hash)).await?;
             let listed: Vec<Uuid> = store.template_installs(t, 10).await?.iter().map(|i| i.id).collect();
-            let superseded = store.template_install_active(t).await?.as_ref() == Some(&b)
+            let upgraded = store.template_install_active(t).await?.as_ref() == Some(&b)
                 && status(a.id).await? == Some(Superseded)
                 && listed == [b.id, a.id]
-                && store.template_installs(t, 1).await?.len() == 1;
-            // A change that expects a status the row no longer has: all of it is taken back.
-            let c = row("1.2.0", 2, Some(b.id));
-            let stale = store.template_install_apply(&change(vec![(b.id, Active, Superseded), (a.id, Active, RolledBack)], Some(c.clone())), &audit("template.upgrade", "1.2.0")).await;
-            let unknown = store.template_install_apply(&change(vec![(Uuid::new_v4(), Active, Superseded)], None), &audit("template.rollback", "0.0.0")).await;
-            let atomic = conflict(stale)
-                && conflict(unknown)
-                && status(b.id).await? == Some(Active)
-                && status(a.id).await? == Some(Superseded)
-                && store.template_install_get(t, c.id).await?.is_none()
-                && !store.audit_find(t, "template.upgrade", "version", "1.2.0").await?;
-            // A rollback: the second is taken back and the first is active again.
-            store.template_install_apply(&change(vec![(b.id, Active, RolledBack), (a.id, Superseded, Active)], None), &audit("template.rollback", "1.1.0")).await?;
+                && store.template_installs(t, 1).await?.iter().map(|i| i.id).collect::<Vec<_>>() == [b.id]
+                && active_policy(tenant.clone()).await? == Some(2)
+                && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1b.hash.clone()]
+                && store.audit_find(t, "template.upgrade", "version", "1.1.0").await?;
+
+            // 5. Refused after its other writes were made: all of them are taken back. Each
+            // commit has every condition right, a policy version to store, a suite to
+            // replace and one to register, and an audit event; what refuses it is its last
+            // write, or the policy's number.
+            let s2 = suite(t, "kit-tpl.s2", 5);
+            let c = row(t, "1.2.0", 2, Some(b.id), Active);
+            let full = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: Some(2),
+                if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone())), (s2.name.clone(), None)],
+                policy: Some(propose(3)),
+                suites_put: vec![suite(t, "kit-tpl.s", 7), s2.clone()],
+                audit: vec![audit("template.upgrade", "1.2.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            let mut kept = vec![];
+            for (what, bad) in [
+                // The tenant would have two active installs: nothing is retired.
+                ("a second active install by an insert", TemplateCommit { insert: Some(c.clone()), ..full.clone() }),
+                ("a second active install by a revival", TemplateCommit { revive: Some(a.id), ..full.clone() }),
+                ("the retirement of an install that is not the active one", TemplateCommit { retire: Some((a.id, RolledBack)), insert: Some(c.clone()), ..full.clone() }),
+                ("the revival of an install that is not superseded", TemplateCommit { retire: Some((b.id, RolledBack)), revive: Some(Uuid::new_v4()), ..full.clone() }),
+                ("a policy version number that is not the tenant's next", TemplateCommit { policy: Some(propose(5)), retire: Some((b.id, Superseded)), insert: Some(c.clone()), ..full.clone() }),
+            ] {
+                let refused = conflict(store.template_commit(&bad).await);
+                if !refused || snap(tenant.clone()).await? != before {
+                    kept.push(what);
+                }
+            }
+            // A version that is not approved is not activated (POL-03), in this transaction
+            // as anywhere: an error, with nothing written.
+            let proposed = store.policy_propose(t, "kit-proposed", &serde_json::json!({ "name": "kit-proposed" }), "kit-hash-p", "conformance", None).await?;
+            let before_unapproved = snap(tenant.clone()).await?;
+            let unapproved = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: Some(2),
+                policy: Some(PolicyWrite::Activate { version: Some(proposed.version), compiled: "policy-kit".into() }),
+                retire: Some((b.id, RolledBack)),
+                revive: Some(a.id),
+                audit: vec![audit("template.rollback", "9.9.9")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let atomic = kept.is_empty() && store.template_commit(&unapproved).await.is_err() && snap(tenant.clone()).await? == before_unapproved;
+
+            // 6. Another tenant, while this one has an active install, a policy and a suite:
+            // it reads none of them, its conditions are judged on its own rows, and its
+            // writes reach its own rows only.
+            let mine_now = snap(tenant.clone()).await?;
+            let unseen = store.template_install_active(o).await?.is_none()
+                && store.template_installs(o, 10).await?.is_empty()
+                && store.template_install_get(o, b.id).await?.is_none()
+                && active_policy(other.clone()).await?.is_none();
+            let theirs = row(o, "1.0.0", 5, None, Active);
+            let their_suite = suite(o, "kit-tpl.s", 5);
+            let their_first = TemplateCommit {
+                if_suites: vec![(their_suite.name.clone(), None)],
+                policy: Some(propose(1)),
+                suites_put: vec![their_suite.clone()],
+                insert: Some(theirs.clone()),
+                audit: vec![audit("template.install", "other")],
+                ..TemplateCommit::new(o, "conformance")
+            };
+            // This tenant's active install, policy version and suite are not the other's.
+            let borrowed = [
+                TemplateCommit { if_active: Some(b.id), ..their_first.clone() },
+                TemplateCommit { if_policy: Some(2), ..their_first.clone() },
+                TemplateCommit { if_suites: vec![(their_suite.name.clone(), Some(s1b.hash.clone()))], ..their_first.clone() },
+            ];
+            let mut not_borrowed = true;
+            for wrong in &borrowed {
+                not_borrowed &= conflict(store.template_commit(wrong).await) && store.template_installs(o, 10).await?.is_empty();
+            }
+            // With this tenant's rows there, the other's first install is a first install.
+            store.template_commit(&their_first).await?;
+            let own = store.template_install_active(o).await?.as_ref() == Some(&theirs) && active_policy(other.clone()).await? == Some(1);
+            // And it cannot retire, revive or register for this tenant.
+            let reach = [
+                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), retire: Some((b.id, RolledBack)), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), retire: Some((theirs.id, RolledBack)), revive: Some(a.id), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), suites_put: vec![suite(t, "kit-tpl.reach", 5)], ..TemplateCommit::new(o, "conformance") },
+            ];
+            let mut no_reach = true;
+            for wrong in &reach {
+                no_reach &= store.template_commit(wrong).await.is_err();
+            }
+            let bound = unseen && not_borrowed && own && no_reach && snap(tenant.clone()).await? == mine_now && store.template_install_active(o).await?.as_ref() == Some(&theirs);
+
+            // 7. A rollback: the earlier policy is activated again, the install is taken back
+            // and the one it replaced is active, the suite goes back.
+            let back = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: Some(2),
+                if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone()))],
+                policy: Some(PolicyWrite::Activate { version: Some(1), compiled: "policy-v1-kit".into() }),
+                suites_put: vec![s1.clone()],
+                retire: Some((b.id, RolledBack)),
+                revive: Some(a.id),
+                audit: vec![audit("template.rollback", "1.1.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&back).await?;
+            let last = store.policy_history(t, 1).await?;
             let rolled = store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
                 && status(b.id).await? == Some(RolledBack)
+                && active_policy(tenant.clone()).await? == Some(1)
+                && last.first().map(|h| (h.version, h.action.as_str())) == Some((Some(1), "rollback"))
+                && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1.hash.clone()]
                 && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
-            // A status change that would make a second install active is a conflict too (the
-            // index refuses it), not a failure of the database: `a` is active, `b` is not.
-            let twice = store.template_install_apply(&change(vec![(b.id, RolledBack, Active)], None), &audit("template.rollback", "9.9.9")).await;
-            let index = conflict(twice) && status(b.id).await? == Some(RolledBack) && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id);
-
-            // An install under way: claimed before anything else is changed.
-            let begun = |version: &str, at_secs: i64, replaces: Option<Uuid>| {
-                let attempt = Uuid::new_v4();
-                let progress = InstallProgress { action: "upgrade".into(), policy_before: Some(3), policy_reused: false, attempt, by: "conformance".into(), at: chrono::Utc::now().trunc_subsecs(6) };
-                (TemplateInstall { status: Installing, policy_version: None, progress: Some(progress), ..row(version, at_secs, replaces) }, attempt)
+            // To the default policy, with no template left.
+            let none = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: Some(1),
+                if_suites: vec![(s1.name.clone(), Some(s1.hash.clone()))],
+                policy: Some(PolicyWrite::Activate { version: None, compiled: "gov-kit".into() }),
+                suites_delete: vec![s1.name.clone()],
+                retire: Some((a.id, RolledBack)),
+                ..TemplateCommit::new(t, "conformance")
             };
-            let claim = |row: &TemplateInstall, active: Option<Uuid>| TemplateChange { if_under_way: UnderWay::None, if_active: Some(active), insert: Some(row.clone()), ..TemplateChange::new(&tenant) };
-            let (d, d_attempt) = begun("2.0.0", 3, Some(a.id));
-            // Over another active install than the tenant has (the command read an older state).
-            let stale_claim = store.template_install_apply(&claim(&d, Some(b.id)), &audit("template.begin", "2.0.0")).await;
-            let no_active = store.template_install_apply(&claim(&d, None), &audit("template.begin", "2.0.0")).await;
-            let refused_claims = conflict(stale_claim) && conflict(no_active) && store.template_install_under_way(t).await?.is_none() && !store.audit_find(t, "template.begin", "version", "2.0.0").await?;
-            store.template_install_apply(&claim(&d, Some(a.id)), &audit("template.begin", "2.0.0")).await?;
-            let claimed = store.template_install_under_way(t).await?.as_ref() == Some(&d)
-                && store.template_install_get(t, d.id).await?.as_ref() == Some(&d)
-                && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
-                && store.template_installs(t, 10).await?.first().map(|i| (i.id, i.status)) == Some((d.id, Installing));
-            // A second claim while one is under way; a status change of the row under way; a
-            // write by a command that does not hold it (another attempt); a plain change that
-            // requires that nothing is under way.
-            let (e2, _) = begun("3.0.0", 4, Some(a.id));
-            let second_claim = store.template_install_apply(&claim(&e2, Some(a.id)), &audit("template.begin", "3.0.0")).await;
-            let by_status = store.template_install_apply(&change(vec![(d.id, RolledBack, Active)], None), &audit("template.rollback", "8.8.8")).await;
-            let done = TemplateInstall { status: Active, progress: None, policy_version: Some(4), policy_prior: Some(3), ..d.clone() };
-            let finish = |held: UnderWay| TemplateChange { if_under_way: held, set: vec![(a.id, Active, Superseded)], replace: Some(done.clone()), ..TemplateChange::new(&tenant) };
-            let not_held = store.template_install_apply(&finish(UnderWay::Is(d.id, Uuid::new_v4())), &audit("template.upgrade", "2.0.0")).await;
-            let wrong_row = store.template_install_apply(&finish(UnderWay::Is(Uuid::new_v4(), d_attempt)), &audit("template.upgrade", "2.0.0")).await;
-            let nothing_under_way = store.template_install_apply(&finish(UnderWay::None), &audit("template.upgrade", "2.0.0")).await;
-            let held = conflict(second_claim)
-                && conflict(by_status)
-                && conflict(not_held)
-                && conflict(wrong_row)
-                && conflict(nothing_under_way)
-                && store.template_install_get(t, e2.id).await?.is_none()
-                && store.template_install_get(t, d.id).await?.as_ref() == Some(&d)
-                && status(a.id).await? == Some(Active)
-                && !store.audit_find(t, "template.upgrade", "version", "2.0.0").await?;
-            // Completed by the command that holds it: the old install is superseded and the
-            // row is the active one, in one change.
-            store.template_install_apply(&finish(UnderWay::Is(d.id, d_attempt)), &audit("template.upgrade", "2.0.0")).await?;
-            let completed = store.template_install_active(t).await?.as_ref() == Some(&done)
-                && store.template_install_under_way(t).await?.is_none()
-                && status(a.id).await? == Some(Superseded)
-                && store.audit_find(t, "template.upgrade", "version", "2.0.0").await?;
-            // A rollback marks the active install, and takes it out of `active` before the
-            // one it replaced becomes active again.
-            let back_attempt = Uuid::new_v4();
-            let marked = TemplateInstall {
-                progress: Some(InstallProgress { action: "rollback".into(), policy_before: Some(4), policy_reused: false, attempt: back_attempt, by: "conformance".into(), at: chrono::Utc::now().trunc_subsecs(6) }),
-                ..done.clone()
-            };
-            let mark = TemplateChange { if_under_way: UnderWay::None, if_active: Some(Some(d.id)), replace: Some(marked.clone()), ..TemplateChange::new(&tenant) };
-            store.template_install_apply(&mark, &audit("template.begin", "2.0.0-back")).await?;
-            let marked_active = store.template_install_active(t).await?.as_ref() == Some(&marked) && store.template_install_under_way(t).await?.as_ref() == Some(&marked);
-            let gone = TemplateInstall { status: RolledBack, progress: None, ..done.clone() };
-            let back = TemplateChange { if_under_way: UnderWay::Is(d.id, back_attempt), set: vec![(a.id, Superseded, Active)], replace: Some(gone.clone()), ..TemplateChange::new(&tenant) };
-            store.template_install_apply(&back, &audit("template.rollback", "2.0.0")).await?;
-            let unmarked = marked_active
-                && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
-                && store.template_install_get(t, d.id).await?.as_ref() == Some(&gone)
-                && store.template_install_under_way(t).await?.is_none();
-            let under_way = refused_claims && claimed && held && completed && unmarked;
+            store.template_commit(&none).await?;
+            let emptied = store.template_install_active(t).await?.is_none() && active_policy(tenant.clone()).await?.is_none() && store.eval_suites(t).await?.is_empty();
 
-            let other = format!("{tenant}-other");
-            let bound = store.template_install_active(&other).await?.is_none()
-                && store.template_installs(&other, 10).await?.is_empty()
-                && store.template_install_get(&other, a.id).await?.is_none()
-                && store.template_install_under_way(&other).await?.is_none();
-            Ok(unless(roundtrip && one_active && superseded && atomic && rolled && index && under_way && bound, || {
+            // 8. The list: the newest rows, and the active one however old it is.
+            let d = row(t, "2.0.0", 6, None, Active);
+            store.template_commit(&TemplateCommit { insert: Some(d.clone()), audit: vec![audit("template.install", "2.0.0")], ..TemplateCommit::new(t, "conformance") }).await?;
+            for n in 0..3 {
+                let later = row(t, &format!("2.{n}.1"), 10 + n, Some(d.id), RolledBack);
+                store.template_commit(&TemplateCommit { if_active: Some(d.id), insert: Some(later), ..TemplateCommit::new(t, "conformance") }).await?;
+            }
+            let newest = store.template_installs(t, 2).await?;
+            let list = newest.len() == 3
+                && newest[..2].iter().all(|i| i.status == RolledBack && i.version.ends_with(".1"))
+                && newest[2] == d
+                && store.template_installs(t, 100).await?.len() == 6;
+
+            // 9. Layers (POL-06). A template's policy is the tenant-wide one, the org layer:
+            // the active version of a team layer is not the tenant's active policy version,
+            // and is a condition of its own, judged only when the commit names it.
+            let team = store.policy_propose(t, "kit-team", &serde_json::json!({ "name": "kit-team", "scope": { "team": "kit" } }), "kit-hash-t", "conformance", None).await?;
+            store.policy_approve_in(t, "team:kit", team.version, "conformance", "policy-kit-team").await?;
+            let flag = suite(t, "kit-tpl.layers", 5);
+            let layered = TemplateCommit {
+                if_active: Some(d.id),
+                if_layers: Some(vec![("team:kit".to_string(), team.version)]),
+                if_suites: vec![(flag.name.clone(), None)],
+                suites_put: vec![flag.clone()],
+                audit: vec![audit("kit.probe", "layers")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            let mut layers_held = vec![];
+            for (what, wrong) in [
+                ("the layers: none expected where a team layer is active", TemplateCommit { if_layers: Some(vec![]), ..layered.clone() }),
+                ("the layers: another version of the team layer expected", TemplateCommit { if_layers: Some(vec![("team:kit".to_string(), team.version + 1)]), ..layered.clone() }),
+                ("the layers: one more layer expected", TemplateCommit { if_layers: Some(vec![("agent:kit".to_string(), team.version), ("team:kit".to_string(), team.version)]), ..layered.clone() }),
+                ("the active policy: the team layer's version is not the tenant-wide policy's", TemplateCommit { if_policy: Some(team.version), ..layered.clone() }),
+            ] {
+                let refused = conflict(store.template_commit(&wrong).await);
+                if !refused || snap(tenant.clone()).await? != before {
+                    layers_held.push(what);
+                }
+            }
+            store.template_commit(&layered).await?;
+            // A policy version is stored with the conflicts its proposal found, and is
+            // activated in the org layer: the team layer keeps its own.
+            let found = vec![memhouse_core::policy::PolicyConflict {
+                path: "kit.setting".into(),
+                upper: "org".into(),
+                upper_value: serde_json::json!(1),
+                lower: "team:kit".into(),
+                lower_value: serde_json::json!(2),
+                rule: memhouse_core::policy::ConflictRule::Strictest,
+                winner: "team:kit".into(),
+                effective: serde_json::json!(2),
+                reason: "conformance".into(),
+            }];
+            let next = team.version + 1;
+            let with_conflicts = TemplateCommit {
+                if_active: Some(d.id),
+                // Not named: the layers are not looked at.
+                if_layers: None,
+                policy: Some(match propose(next) {
+                    PolicyWrite::Propose { version, name, spec, spec_hash, note, compiled, .. } => {
+                        PolicyWrite::Propose { version, name, spec, spec_hash, note, compiled, conflicts: Some(serde_json::to_value(&found)?) }
+                    }
+                    other => other,
+                }),
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&with_conflicts).await?;
+            let layers = layers_held.is_empty()
+                && store.eval_suites(t).await?.iter().any(|s| s.name == flag.name)
+                && store.policy_spec(t, next).await?.is_some_and(|s| s.conflicts == found && s.status.as_str() == "approved")
+                && active_policy(tenant.clone()).await? == Some(next)
+                && store.policy_history_in(t, "", 1).await?.first().and_then(|h| h.version) == Some(next)
+                && store.policy_history_in(t, "team:kit", 10).await?.iter().map(|h| h.version).collect::<Vec<_>>() == [Some(team.version)];
+
+            let _ = e.forget_by(ForgetRequest { tenant: Some(other.clone()), all: true, confirm: Some(other.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
+            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && emptied && list && layers, || {
                 format!(
-                    "a second active install by a status change refused as a conflict: {index}; an install under way (stale claims refused: {refused_claims}, claimed and not active: {claimed}, held against a second claim, a status change and another attempt: {held}, completed in one change: {completed}, a rollback marked and completed: {unmarked}); row read back whole with its audit event: {roundtrip}; a second active install refused as a conflict with nothing written: {one_active}; superseded in one change and listed newest first: {superseded} ({listed:?}); a stale change taken back whole: {atomic}; rolled back: {rolled}; another tenant sees nothing: {bound}"
+                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}; layer conditions that did not refuse the commit by themselves: {layers_held:?} (a policy stored with its conflicts and activated in the org layer only: {layers})"
                 )
             }))
         }
