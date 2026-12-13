@@ -390,8 +390,8 @@ The policy and suite steps write their own events under the same operator (`poli
 ## Limits
 
 - The registry is a local directory. There is no remote registry and no upload over HTTP.
-- One template per tenant at a time; a tenant's policy is one layer (layers by org, team and
-  agent are later work of the same roadmap goal).
+- One template per tenant at a time. A template's policy is the tenant's org layer; team and
+  agent layers ([policy.md](policy.md)) are not installed by a template.
 - An install row is not memory: it is not in a Memory Format export. It moves with `memhouse
   migrate` and is removed when its tenant is erased ([schema.md](schema.md#template-install)).
 - A key is trusted or not: there is no expiry, no revocation list and no threshold of several
