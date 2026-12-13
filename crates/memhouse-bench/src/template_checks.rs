@@ -10,7 +10,9 @@
 //!   published version of the registry is never replaced by other content;
 //! - `template_install_versioned` (TPL-01, POL-08): install, upgrade and rollback leave the
 //!   policy history, the running policy, the suites and the install rows in step, each step
-//!   audited under the operator; a package's policy cannot loosen governance;
+//!   audited under the operator; a package's policy cannot loosen governance; an install
+//!   over a suite the tenant registered itself is refused with nothing changed, and a policy
+//!   the operator activated itself (the package's exact spec) survives the install's rollback;
 //! - `template_tenant_bound` (TPL-01, GOV-02): installing, upgrading or rolling back a
 //!   template for one tenant changes nothing for another.
 
@@ -40,7 +42,7 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "template_install_versioned",
             "TPL-01 / POL-08 (G24)",
-            "Install, upgrade and rollback of a template each leave the policy history, the running policy, the registered suites and the install rows in step, each audited under the operator who ran it; a package's policy cannot loosen governance",
+            "Install, upgrade and rollback of a template each leave the policy history, the running policy, the registered suites and the install rows in step, each audited under the operator who ran it; a package's policy cannot loosen governance; a suite the tenant registered itself is not replaced by a package's, and a policy the operator activated itself is not taken back by a rollback",
             scratched(engine, "tplver", versioned).await,
         ),
         (
@@ -206,8 +208,8 @@ async fn signature(base: &Engine, url: String) -> Outcome {
     // The registry keeps one digest per version, and serves what was published.
     let registry = Registry::new(&registry_dir);
     let published = (|| {
-        registry.publish(&signed)?;
-        let other = registry.publish(&altered[0].1);
+        registry.publish(&signed, &[])?;
+        let other = registry.publish(&altered[0].1, &[]);
         let reread = registry.load("govdesk", "1.0.0")?;
         anyhow::Ok((other.is_err(), reread.digest() == signed.digest() && reread.trust(&e.cfg.templates.keys()?).is_ok()))
     })();
@@ -349,12 +351,57 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
             more.push(format!("{action} events: {got:?}"));
         }
     }
+
+    // What the tenant did itself is not a template's to replace or to take back.
+    // A suite it registered under the name a package's suite would get: the install is
+    // refused before anything is changed, and the suite stays as it is.
+    let mut own = v1.suites()[0].clone();
+    own.k = 7;
+    let mine = e.eval_suite_put(T, &own, "ops:dee").await?.hash;
+    let before = state(&e, T).await?;
+    refusal(e.template_install(T, &v1, "ops:ada", STRICT).await, "an install over a suite the tenant registered itself", "registered govdesk.tier itself", &mut more);
+    let kept = e.store.eval_suites(T).await?.into_iter().find(|s| s.name == "govdesk.tier").map(|s| s.hash);
+    let refusals = events(&e, T, "template.refuse").await?;
+    if state(&e, T).await? != before || kept.as_deref() != Some(mine.as_str()) || refusals.last().map(|(_, d)| d["reason"].clone()) != Some("suite_collision".into()) {
+        more.push(format!("the install over the tenant's own suite changed the tenant, or the suite (now {kept:?}), or was audited as {:?}", refusals.last()));
+    }
+    e.eval_suite_delete(T, "govdesk.tier", "ops:dee").await?;
+    // A policy the operator activated itself, with the very spec the package brings: the
+    // install proposes no second version of it, and a rollback of the install leaves it
+    // running, as it ran before the install.
+    let spec = v1.policy_spec(T)?.ok_or_else(|| anyhow::anyhow!("the package has no policy"))?;
+    let theirs = e.policy_propose(T, &spec, "ops:dee", None).await?;
+    e.policy_approve(T, theirs.version, "ops:dee").await?;
+    let before = state(&e, T).await?;
+    let installed = e.template_install(T, &v1, "ops:ada", STRICT).await?;
+    let during = state(&e, T).await?;
+    let back = e.template_rollback(T, "govdesk", "ops:cy").await?;
+    let after = state(&e, T).await?;
+    if installed.policy != "reused"
+        || during.specs != before.specs
+        || during.active_policy != Some(theirs.version)
+        || back.policy != "unchanged"
+        || after.active_policy != Some(theirs.version)
+        || after.activations != before.activations
+        || after.running != before.running
+        || after.active.is_some()
+        || !after.suites.is_empty()
+    {
+        more.push(format!(
+            "a policy the operator activated itself: the install's policy was {} and the rollback's {}; before {before:?}, installed {during:?}, rolled back {after:?}",
+            installed.policy, back.policy
+        ));
+    }
     if e.store.audit_verify().await?.1.is_some() {
         more.push("the audit chain does not verify".into());
     }
     drop(expect);
     problems.extend(more);
-    verdict(problems, "4 of 4 steps consistent".into(), "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler")
+    verdict(
+        problems,
+        "4 of 4 steps consistent".into(),
+        "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler; a suite the tenant registered itself was not replaced, and a policy the operator activated itself was not taken back",
+    )
 }
 
 /// TPL-01 / GOV-02: a template is a tenant's own.

@@ -1050,7 +1050,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "template_installs",
-        "a template install reads back whole with its audit event, a tenant has one active install (a second is a conflict that writes nothing), a status change that finds another status than it expects is a conflict that takes back the whole change, superseding and rolling back move the active install, the list is newest first, and another tenant sees none of it",
+        "a template install reads back whole with its audit event, an install under way is claimed once per tenant (a second claim, a claim over another active install than the one named and a write by a command that no longer holds the row are conflicts that write nothing) and is no active install until it is completed, a tenant has one active install (a second is a conflict that writes nothing), a status change that finds another status than it expects is a conflict that takes back the whole change, superseding and rolling back move the active install, the list is newest first, and another tenant sees none of it",
         async {
             use chrono::SubsecRound;
             use memhouse_core::intake::AuditEntry;
@@ -1088,8 +1088,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 installed_by: "conformance".into(),
                 installed_at: (chrono::Utc::now() + chrono::Duration::seconds(at_secs)).trunc_subsecs(6),
                 replaces,
+                progress: None,
             };
-            let change = |set: Vec<(Uuid, InstallStatus, InstallStatus)>, insert: Option<TemplateInstall>| TemplateChange { tenant: tenant.clone(), set, insert };
+            let change = |set: Vec<(Uuid, InstallStatus, InstallStatus)>, insert: Option<TemplateInstall>| TemplateChange { set, insert, ..TemplateChange::new(&tenant) };
             let store_ref = &store;
             let status = |id: Uuid| async move { anyhow::Ok(store_ref.template_install_get(t, id).await?.map(|i| i.status)) };
             let conflict = |r: anyhow::Result<()>| r.err().is_some_and(|e| memhouse_core::error::coded(&e) == Some(memhouse_core::error::ErrorCode::Conflict));
@@ -1126,11 +1127,82 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let rolled = store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
                 && status(b.id).await? == Some(RolledBack)
                 && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
+            // A status change that would make a second install active is a conflict too (the
+            // index refuses it), not a failure of the database: `a` is active, `b` is not.
+            let twice = store.template_install_apply(&change(vec![(b.id, RolledBack, Active)], None), &audit("template.rollback", "9.9.9")).await;
+            let index = conflict(twice) && status(b.id).await? == Some(RolledBack) && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id);
+
+            // An install under way: claimed before anything else is changed.
+            let begun = |version: &str, at_secs: i64, replaces: Option<Uuid>| {
+                let attempt = Uuid::new_v4();
+                let progress = InstallProgress { action: "upgrade".into(), policy_before: Some(3), policy_reused: false, attempt, by: "conformance".into(), at: chrono::Utc::now().trunc_subsecs(6) };
+                (TemplateInstall { status: Installing, policy_version: None, progress: Some(progress), ..row(version, at_secs, replaces) }, attempt)
+            };
+            let claim = |row: &TemplateInstall, active: Option<Uuid>| TemplateChange { if_under_way: UnderWay::None, if_active: Some(active), insert: Some(row.clone()), ..TemplateChange::new(&tenant) };
+            let (d, d_attempt) = begun("2.0.0", 3, Some(a.id));
+            // Over another active install than the tenant has (the command read an older state).
+            let stale_claim = store.template_install_apply(&claim(&d, Some(b.id)), &audit("template.begin", "2.0.0")).await;
+            let no_active = store.template_install_apply(&claim(&d, None), &audit("template.begin", "2.0.0")).await;
+            let refused_claims = conflict(stale_claim) && conflict(no_active) && store.template_install_under_way(t).await?.is_none() && !store.audit_find(t, "template.begin", "version", "2.0.0").await?;
+            store.template_install_apply(&claim(&d, Some(a.id)), &audit("template.begin", "2.0.0")).await?;
+            let claimed = store.template_install_under_way(t).await?.as_ref() == Some(&d)
+                && store.template_install_get(t, d.id).await?.as_ref() == Some(&d)
+                && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
+                && store.template_installs(t, 10).await?.first().map(|i| (i.id, i.status)) == Some((d.id, Installing));
+            // A second claim while one is under way; a status change of the row under way; a
+            // write by a command that does not hold it (another attempt); a plain change that
+            // requires that nothing is under way.
+            let (e2, _) = begun("3.0.0", 4, Some(a.id));
+            let second_claim = store.template_install_apply(&claim(&e2, Some(a.id)), &audit("template.begin", "3.0.0")).await;
+            let by_status = store.template_install_apply(&change(vec![(d.id, RolledBack, Active)], None), &audit("template.rollback", "8.8.8")).await;
+            let done = TemplateInstall { status: Active, progress: None, policy_version: Some(4), policy_prior: Some(3), ..d.clone() };
+            let finish = |held: UnderWay| TemplateChange { if_under_way: held, set: vec![(a.id, Active, Superseded)], replace: Some(done.clone()), ..TemplateChange::new(&tenant) };
+            let not_held = store.template_install_apply(&finish(UnderWay::Is(d.id, Uuid::new_v4())), &audit("template.upgrade", "2.0.0")).await;
+            let wrong_row = store.template_install_apply(&finish(UnderWay::Is(Uuid::new_v4(), d_attempt)), &audit("template.upgrade", "2.0.0")).await;
+            let nothing_under_way = store.template_install_apply(&finish(UnderWay::None), &audit("template.upgrade", "2.0.0")).await;
+            let held = conflict(second_claim)
+                && conflict(by_status)
+                && conflict(not_held)
+                && conflict(wrong_row)
+                && conflict(nothing_under_way)
+                && store.template_install_get(t, e2.id).await?.is_none()
+                && store.template_install_get(t, d.id).await?.as_ref() == Some(&d)
+                && status(a.id).await? == Some(Active)
+                && !store.audit_find(t, "template.upgrade", "version", "2.0.0").await?;
+            // Completed by the command that holds it: the old install is superseded and the
+            // row is the active one, in one change.
+            store.template_install_apply(&finish(UnderWay::Is(d.id, d_attempt)), &audit("template.upgrade", "2.0.0")).await?;
+            let completed = store.template_install_active(t).await?.as_ref() == Some(&done)
+                && store.template_install_under_way(t).await?.is_none()
+                && status(a.id).await? == Some(Superseded)
+                && store.audit_find(t, "template.upgrade", "version", "2.0.0").await?;
+            // A rollback marks the active install, and takes it out of `active` before the
+            // one it replaced becomes active again.
+            let back_attempt = Uuid::new_v4();
+            let marked = TemplateInstall {
+                progress: Some(InstallProgress { action: "rollback".into(), policy_before: Some(4), policy_reused: false, attempt: back_attempt, by: "conformance".into(), at: chrono::Utc::now().trunc_subsecs(6) }),
+                ..done.clone()
+            };
+            let mark = TemplateChange { if_under_way: UnderWay::None, if_active: Some(Some(d.id)), replace: Some(marked.clone()), ..TemplateChange::new(&tenant) };
+            store.template_install_apply(&mark, &audit("template.begin", "2.0.0-back")).await?;
+            let marked_active = store.template_install_active(t).await?.as_ref() == Some(&marked) && store.template_install_under_way(t).await?.as_ref() == Some(&marked);
+            let gone = TemplateInstall { status: RolledBack, progress: None, ..done.clone() };
+            let back = TemplateChange { if_under_way: UnderWay::Is(d.id, back_attempt), set: vec![(a.id, Superseded, Active)], replace: Some(gone.clone()), ..TemplateChange::new(&tenant) };
+            store.template_install_apply(&back, &audit("template.rollback", "2.0.0")).await?;
+            let unmarked = marked_active
+                && store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
+                && store.template_install_get(t, d.id).await?.as_ref() == Some(&gone)
+                && store.template_install_under_way(t).await?.is_none();
+            let under_way = refused_claims && claimed && held && completed && unmarked;
+
             let other = format!("{tenant}-other");
-            let bound = store.template_install_active(&other).await?.is_none() && store.template_installs(&other, 10).await?.is_empty() && store.template_install_get(&other, a.id).await?.is_none();
-            Ok(unless(roundtrip && one_active && superseded && atomic && rolled && bound, || {
+            let bound = store.template_install_active(&other).await?.is_none()
+                && store.template_installs(&other, 10).await?.is_empty()
+                && store.template_install_get(&other, a.id).await?.is_none()
+                && store.template_install_under_way(&other).await?.is_none();
+            Ok(unless(roundtrip && one_active && superseded && atomic && rolled && index && under_way && bound, || {
                 format!(
-                    "row read back whole with its audit event: {roundtrip}; a second active install refused as a conflict with nothing written: {one_active}; superseded in one change and listed newest first: {superseded} ({listed:?}); a stale change taken back whole: {atomic}; rolled back: {rolled}; another tenant sees nothing: {bound}"
+                    "a second active install by a status change refused as a conflict: {index}; an install under way (stale claims refused: {refused_claims}, claimed and not active: {claimed}, held against a second claim, a status change and another attempt: {held}, completed in one change: {completed}, a rollback marked and completed: {unmarked}); row read back whole with its audit event: {roundtrip}; a second active install refused as a conflict with nothing written: {one_active}; superseded in one change and listed newest first: {superseded} ({listed:?}); a stale change taken back whole: {atomic}; rolled back: {rolled}; another tenant sees nothing: {bound}"
                 )
             }))
         }

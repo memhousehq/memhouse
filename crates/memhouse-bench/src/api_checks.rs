@@ -50,7 +50,7 @@ async fn run_all(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         for version in ["1.0.0", "1.1.0"] {
             let manifest = format!("name: gov-api\nversion: {version}\ntitle: Contract check\nsubject_hint: \"gov:<id>\"\ndefault_subject: \"gov:api\"\nredact: [secret]\n");
             let files = [("template.yaml".to_string(), manifest.into_bytes()), ("guidance.md".to_string(), b"Recall before answering.\n".to_vec())];
-            registry.publish(&memhouse_core::template_pkg::Package::from_files(files.into_iter().collect())?)?;
+            registry.publish(&memhouse_core::template_pkg::Package::from_files(files.into_iter().collect())?, &[])?;
         }
         let e = e.reconfigure(cfg);
         e.store.principal_put(&memhouse_core::identity::Principal::new("agent:gov-api", "default", memhouse_core::identity::PrincipalKind::Agent, "bench")).await?;

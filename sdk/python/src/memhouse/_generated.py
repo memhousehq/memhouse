@@ -651,7 +651,7 @@ class IngestResult(_IngestResultRequired, total=False):
 
 
 # Where an install stands. A tenant has at most one `active` install.
-InstallStatus = Literal["active", "superseded", "rolled_back"]
+InstallStatus = Literal["active", "installing", "superseded", "rolled_back"]
 
 
 class _KeyCreatedRequired(TypedDict):
@@ -2188,6 +2188,11 @@ class _TemplateInstallInfoRequired(TypedDict):
 class TemplateInstallInfo(_TemplateInstallInfoRequired, total=False):
     """An install as the API shows it: without the content of its suites."""
 
+    # Set while a command is under way on the install, or stopped half-way: `install` or
+    # `upgrade` (the status is `installing`), or `rollback` (of the active install). The
+    # same command again completes it.
+    in_progress: Optional[str]
+
     # The policy version the install activated, if its package has a policy.
     policy_version: Optional[int]
 
@@ -2214,7 +2219,7 @@ class _TemplateListRequired(TypedDict):
     # The built-in templates and the packages of the server's registry.
     available: List[TemplateAvailable]
 
-    # The tenant's installs, newest first (at most 50).
+    # The tenant's installs, newest first (at most 50), with one that is `installing`.
     installs: List[TemplateInstallInfo]
     tenant: str
 

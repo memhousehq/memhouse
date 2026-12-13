@@ -65,7 +65,15 @@ impl TemplatesConfig {
     /// The trusted keys, parsed. A key that does not read is an error, never a key left out:
     /// an operator must not believe a key is trusted (or not) when it is not.
     pub fn keys(&self) -> anyhow::Result<Vec<crate::template_pkg::PublicKey>> {
-        self.trusted_keys.iter().map(|k| crate::template_pkg::PublicKey::parse(k).map_err(|e| anyhow::anyhow!("templates.trusted_keys: {e}"))).collect()
+        // The entry is named by its place, never by its value ([`PublicKey::parse`] says why).
+        self.trusted_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                crate::template_pkg::PublicKey::parse(k)
+                    .map_err(|e| anyhow::anyhow!("templates.trusted_keys[{i}] (entry {} of MEMHOUSE_TEMPLATE_KEYS, when that variable sets the list): {e}", i + 1))
+            })
+            .collect()
     }
 }
 

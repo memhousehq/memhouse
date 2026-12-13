@@ -3431,14 +3431,16 @@ hosted checks; what changed:
     of G08 under the operator's name, so the regression gate runs and the policy history
     shows it as `template.<name>-<version>`; its suites are registered as
     `<template>.<suite>`; the install row (schema v14, `mh_template_install`, one active
-    install per tenant by a partial unique index) and the audit event (`template.install`,
-    `template.upgrade`, `template.rollback`; `template.refuse` for a refusal) are written in
-    one transaction. An unsigned package or one signed by an untrusted key installs only
+    install per tenant by a partial unique index) is written first, as `installing`, and
+    made `active` last, each with its audit event in one transaction (`template.begin`,
+    `template.install`, `template.upgrade`, `template.rollback`, `template.abandon`;
+    `template.refuse` for a refusal). An unsigned package or one signed by an untrusted key installs only
     with `--allow-unsigned`, which the audit event records; a signature that does not verify
     is always refused. A rollback makes the replaced install active again with its suites and
     guidance and the policy that ran before, without needing the package. A command that
-    stops between the policy step and the row is completed by running it again (the active
-    policy is recognised by its hash).
+    stops half-way leaves its row `installing`: the same command again completes it, and a
+    rollback or an install with `--replace` takes it back (corrected after review: the
+    first version wrote the row last and recognised its policy by its hash).
   - **At run time** an agent's MCP `instructions` are the installed template's guidance for
     its tenant (`Engine::template_active`, read at `initialize`), else the configured
     template's. Routes, preview: `GET /v1/templates`, `POST /v1/templates/{name}/install`,
