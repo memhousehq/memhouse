@@ -562,6 +562,16 @@ END $$;
 CREATE OR REPLACE TRIGGER mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation FOR EACH ROW EXECUTE FUNCTION mh_policy_activation_guard();
 "#;
 
+/// Schema v15 (G24, POL-06). Expand-only: two columns and an index. An activation says which
+/// layer of the tenant it is of; rows from before are the tenant-wide policy's (the empty key),
+/// which is what every earlier statement meant. A spec keeps the conflicts with other layers
+/// that its proposal found, for the approver.
+const SCHEMA_V15_DDL: &str = r#"
+ALTER TABLE mh_policy_activation ADD COLUMN IF NOT EXISTS layer text NOT NULL DEFAULT '';
+ALTER TABLE mh_policy_spec ADD COLUMN IF NOT EXISTS conflicts jsonb;
+CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
+"#;
+
 impl PgStore {
     /// One probe's recall statement (the `db.search` span is the caller's).
     async fn search_one(&self, q: &SearchQuery) -> anyhow::Result<Vec<Hit>> {
@@ -575,7 +585,7 @@ impl PgStore {
     }
 }
 
-const SPEC_COLS: &str = "tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, approved_by, approved_at";
+const SPEC_COLS: &str = "tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, approved_by, approved_at, conflicts";
 
 fn row_to_spec(r: &PgRow) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
     let status: String = r.try_get("status")?;
@@ -592,6 +602,8 @@ fn row_to_spec(r: &PgRow) -> anyhow::Result<memhouse_core::policy::PolicySpecRec
         proposed_at: r.try_get("proposed_at")?,
         approved_by: r.try_get("approved_by")?,
         approved_at: r.try_get("approved_at")?,
+        // What the proposal found (POL-06); absent on specs from before layers.
+        conflicts: r.try_get::<Option<serde_json::Value>, _>("conflicts")?.map(serde_json::from_value).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -1845,6 +1857,8 @@ impl Store for PgStore {
         sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
         // v14 (G24): template installs.
         sqlx::raw_sql(template::SCHEMA_V14_DDL).execute(&self.pool).await?;
+        // v15 (G24): policy layers.
+        sqlx::raw_sql(SCHEMA_V15_DDL).execute(&self.pool).await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -3334,7 +3348,7 @@ impl Store for PgStore {
         Ok(sqlx::query_scalar("SELECT body FROM mh_policy WHERE version = $1").bind(version).fetch_optional(&self.pool).await?)
     }
 
-    async fn policy_propose(
+    async fn policy_propose_with(
         &self,
         tenant: &str,
         name: &str,
@@ -3342,13 +3356,14 @@ impl Store for PgStore {
         spec_hash: &str,
         by: &str,
         note: Option<&str>,
+        conflicts: Option<&serde_json::Value>,
     ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
         let sql = trusted_sql!(
-            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by) \
-             SELECT $1, coalesce(max(version), 0) + 1, $2, $3, $4, 'proposed', $5, $6 FROM mh_policy_spec WHERE tenant = $1 \
+            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, conflicts) \
+             SELECT $1, coalesce(max(version), 0) + 1, $2, $3, $4, 'proposed', $5, $6, $7 FROM mh_policy_spec WHERE tenant = $1 \
              RETURNING {SPEC_COLS}"
         );
-        let r = sqlx::query(sql).bind(tenant).bind(name).bind(spec).bind(spec_hash).bind(note).bind(by).fetch_one(&self.pool).await?;
+        let r = sqlx::query(sql).bind(tenant).bind(name).bind(spec).bind(spec_hash).bind(note).bind(by).bind(conflicts).fetch_one(&self.pool).await?;
         row_to_spec(&r)
     }
 
@@ -3363,7 +3378,7 @@ impl Store for PgStore {
         sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         let n = sqlx::query("UPDATE mh_policy_spec SET status = 'approved', approved_by = $3, approved_at = now() WHERE tenant = $1 AND version = $2 AND status = 'proposed'")
             .bind(tenant)
@@ -3375,24 +3390,26 @@ impl Store for PgStore {
         if n == 0 {
             return Ok(false);
         }
-        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom) VALUES ($1, $2, $3, 'approve', $4)")
+        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, 'approve', $4, $5)")
             .bind(tenant)
             .bind(version as i32)
             .bind(compiled)
             .bind(approver)
+            .bind(layer)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(true)
     }
 
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom) VALUES ($1, $2, $3, $4, $5)")
+    async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, $4, $5, $6)")
             .bind(tenant)
             .bind(version.map(|v| v as i32))
             .bind(compiled)
             .bind(action)
             .bind(by)
+            .bind(layer)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -3400,7 +3417,7 @@ impl Store for PgStore {
 
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
         let sql = trusted_sql!(
-            "SELECT {} FROM (SELECT version FROM mh_policy_activation WHERE tenant = $1 ORDER BY id DESC LIMIT 1) a \
+            "SELECT {} FROM (SELECT version FROM mh_policy_activation WHERE tenant = $1 AND layer = '' ORDER BY id DESC LIMIT 1) a \
              JOIN mh_policy_spec s ON s.tenant = $1 AND s.version = a.version",
             SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ")
         );
@@ -3408,18 +3425,32 @@ impl Store for PgStore {
         r.as_ref().map(row_to_spec).transpose()
     }
 
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
-        let rows = sqlx::query("SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = $1 ORDER BY id DESC LIMIT $2")
-            .bind(tenant)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
-            .await?;
+    async fn policy_active_layers(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::policy::PolicySpecRecord>> {
+        // The last activation of each layer; one that activated nothing (a rollback to the
+        // default) has no version and drops out of the join.
+        let sql = trusted_sql!(
+            "SELECT {} FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
+             WHERE a.tenant = $1 AND a.id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = $1 GROUP BY layer) ORDER BY s.version",
+            SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ")
+        );
+        sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
+    }
+
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
+        let rows =
+            sqlx::query("SELECT id, tenant, version, compiled, action, by_whom, at, layer FROM mh_policy_activation WHERE tenant = $1 AND layer = $3 ORDER BY id DESC LIMIT $2")
+                .bind(tenant)
+                .bind(limit as i64)
+                .bind(layer)
+                .fetch_all(&self.pool)
+                .await?;
         rows.iter()
             .map(|r| {
                 let version: Option<i32> = r.try_get("version")?;
                 Ok(memhouse_core::policy::PolicyActivation {
                     id: r.try_get("id")?,
                     tenant: r.try_get("tenant")?,
+                    layer: Some(r.try_get::<String, _>("layer")?).filter(|l| !l.is_empty()),
                     version: version.map(|v| v as u32),
                     compiled: r.try_get("compiled")?,
                     action: r.try_get("action")?,

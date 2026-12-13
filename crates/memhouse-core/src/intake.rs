@@ -630,7 +630,7 @@ impl Engine {
                 let rules = if !dead {
                     None
                 } else {
-                    match self.policy_for(&p.tenant).await {
+                    match self.policy_for_actor(&p.tenant, Some(&p.actor)).await {
                         Ok(policy) => Some(policy.policy.redaction.rules()),
                         Err(pe) => {
                             tracing::error!("poison proposal {} is not set aside yet: the tenant's policy could not be read ({pe:#}); it is tried again", p.id);
@@ -730,7 +730,9 @@ impl Engine {
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
     pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
-        let policy = self.policy_for(&p.tenant).await?;
+        // The policy of the writer's layers (POL-06): the gate holds a queued write to what its
+        // author's team and agent layers require, as the request was when it was accepted.
+        let policy = self.policy_for_actor(&p.tenant, Some(&p.actor)).await?;
         let mut items: Vec<Item> = p
             .records
             .iter()

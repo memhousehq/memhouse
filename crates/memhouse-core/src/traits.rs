@@ -332,7 +332,10 @@ pub trait Store: Send + Sync {
     async fn policy_put(&self, policy: &crate::format::PolicyLine) -> anyhow::Result<()>;
     /// A compiled policy body by version (`None` if never recorded).
     async fn policy_body(&self, version: &str) -> anyhow::Result<Option<serde_json::Value>>;
-    // Policy specs (G08): numbered versions per tenant, approval and activations.
+    // Policy specs (G08): numbered versions per tenant, approval and activations. From G24 a
+    // spec is for one layer of its tenant (POL-06) and an activation says which: the empty key
+    // is the tenant-wide policy, `team:<id>` and `agent:<id>` the layers under it
+    // (`policy::Layer::key`). The methods without a layer are the tenant-wide policy's.
     /// Store a spec as the tenant's next version, `proposed`.
     async fn policy_propose(
         &self,
@@ -342,20 +345,49 @@ pub trait Store: Send + Sync {
         spec_hash: &str,
         by: &str,
         note: Option<&str>,
+    ) -> anyhow::Result<crate::policy::PolicySpecRecord> {
+        self.policy_propose_with(tenant, name, spec, spec_hash, by, note, None).await
+    }
+    /// [`Store::policy_propose`], keeping the conflicts with other layers found at the proposal.
+    #[allow(clippy::too_many_arguments)]
+    async fn policy_propose_with(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+        conflicts: Option<&serde_json::Value>,
     ) -> anyhow::Result<crate::policy::PolicySpecRecord>;
     async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<crate::policy::PolicySpecRecord>>;
-    /// Every spec version of a tenant, oldest first.
+    /// Every spec version of a tenant, of every layer, oldest first.
     async fn policy_specs(&self, tenant: &str) -> anyhow::Result<Vec<crate::policy::PolicySpecRecord>>;
     /// Mark a `proposed` version approved and activate it, in one transaction. False if it
     /// was not `proposed`.
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+        self.policy_approve_in(tenant, "", version, approver, compiled).await
+    }
+    /// [`Store::policy_approve`], activating the version in a layer.
+    async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
     /// Activate an approved version, or the default policy (`None`). The store refuses a
     /// version that is not approved.
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
-    /// The spec activated last, if a spec (not the default policy) is active.
+    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        self.policy_activate_in(tenant, "", version, compiled, action, by).await
+    }
+    /// [`Store::policy_activate`] in a layer; `None` leaves a team or agent layer without a policy.
+    async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
+    /// The tenant-wide spec activated last, if a spec (not the default policy) is active.
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<crate::policy::PolicySpecRecord>>;
-    /// Activations, newest first.
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>>;
+    /// The spec activated last in each layer of the tenant that has one active, the
+    /// tenant-wide one included, in version order.
+    async fn policy_active_layers(&self, tenant: &str) -> anyhow::Result<Vec<crate::policy::PolicySpecRecord>>;
+    /// Activations of the tenant-wide policy, newest first.
+    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>> {
+        self.policy_history_in(tenant, "", limit).await
+    }
+    /// Activations of one layer, newest first.
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>>;
     /// Add a link between two subjects (an existing one is left as it is).
     async fn link_put(&self, link: &Link) -> anyhow::Result<()>;
     async fn links(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<Link>>;

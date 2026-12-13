@@ -469,7 +469,7 @@ impl Engine {
 
     /// A write that says where its code references come from ([`Refs`]).
     pub(crate) async fn remember_taking(&self, req: RememberRequest, entry: Entry, refs: Refs) -> anyhow::Result<RememberResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.remember", &policy, &req.actor, &req.subject);
         retryable(self.traced("remember", span, self.remember_untraced(req, entry, refs, &policy)).await)
     }
@@ -681,7 +681,7 @@ impl Engine {
     }
 
     pub(crate) async fn ingest_with(&self, req: IngestRequest, entry: Entry) -> anyhow::Result<IngestResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.ingest", &policy, &req.actor, &req.subject);
         retryable(self.traced("ingest", span, self.ingest_untraced(req, entry, &policy)).await)
     }
@@ -900,7 +900,7 @@ impl Engine {
         let budget = self.cfg.memory.recall_timeout_ms;
         let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
         // Resolved before the span opens: a refresh read is not part of the recall's statement.
-        let policy = match within(deadline, self.policy_for(&self.tenant(&req.tenant))).await {
+        let policy = match within(deadline, self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref())).await {
             Ok(p) => p,
             Err(e) => return degraded(e, t0, "recall"),
         };
@@ -1487,7 +1487,7 @@ impl Engine {
     }
 
     pub(crate) async fn revise_with(&self, req: ReviseRequest, entry: Entry) -> anyhow::Result<RememberResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.revise", &policy, &req.actor, &None);
         retryable(self.traced("revise", span, self.revise_untraced(req, entry, &policy)).await)
     }

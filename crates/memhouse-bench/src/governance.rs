@@ -1150,6 +1150,10 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // policy versioning, and that a template is a tenant's own (G24).
     checks.extend(crate::template_checks::run(engine).await);
 
+    // Layered policies: a team's or agent's layer only tightens, every conflict between layers
+    // is reported with its winning rule, and an override of a lower layer is acknowledged (G24).
+    checks.extend(crate::policy2_checks::run(engine).await);
+
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
         engine.forget_subject(None, &s(name), Some("bench".into())).await?;

@@ -216,7 +216,11 @@ memhouse template list                        # the tenant's installs, newest fi
    stricter: a policy that would loosen it is refused by the compiler with every problem
    listed, as any [policy spec](policy.md) is (PR-1). Up to here nothing is written;
 3. proposes the policy as the tenant's next policy version and approves it, both under the
-   operator's name. The version is named `template.<name>-<version>` and its note carries the
+   operator's name. It is the tenant-wide policy, the org [layer](policy.md#layers-tenant-team-agent):
+   a package has no team or agent layer, and those a tenant has stay as they are, merged over
+   the package's policy. If the package's policy would override a setting of such a layer, the
+   approval is refused as any such approval is without `--accept-conflicts`, which an install
+   does not have: change the layer first. The version is named `template.<name>-<version>` and its note carries the
    package's digest. The [regression gate](evaluation.md#the-regression-gate) runs against the
    suites the tenant has, and a policy that degrades them is refused: the install stops, and
    the version stays in the policy history as `proposed`, as after any refused approval;

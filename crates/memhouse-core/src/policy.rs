@@ -30,6 +30,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod layers;
+pub use layers::{ConflictRule, EffectiveField, Layer, LayerRef, LayerStatus, PolicyConflict, PolicyConflictReport, PolicyEffective};
+
 /// The spec format this build reads.
 pub const SPEC_FORMAT: u32 = 1;
 /// How long an engine trusts its cached policy before it asks the store which version is active.
@@ -83,12 +86,20 @@ pub struct SpecLanguage {
     pub enabled: Option<Vec<String>>,
 }
 
-/// What the policy governs. v1: one tenant (layers by org, team and agent come in G24).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// What the policy governs: a tenant, and within it one layer (POL-06). With neither `team`
+/// nor `agent` the spec is the tenant-wide policy, the org layer; with one of them it is that
+/// team's or that agent's layer, which may only tighten the layers above it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "PolicySpecScope")]
 pub struct SpecScope {
     pub tenant: String,
+    /// The team the layer is for: the `team` attribute of a principal. Not with `agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// The agent the layer is for: a principal id, e.g. `agent:support-bot`. Not with `team`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -672,22 +683,28 @@ pub struct CompiledBody {
     /// The languages the tenant's text is detected among; absent means every enabled one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages: Option<Vec<String>>,
+    /// The team and agent layers merged over the tenant's policy (POL-06), in the order they
+    /// were applied. Absent for the tenant-wide policy, whose hash is therefore what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerRef>,
 }
 
 /// A compiled policy and the version records and traces are stamped with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CompiledPolicy {
     /// `gov-<hash>` for the default policy, `policy-v<n>-<hash>` for an approved spec,
-    /// `draft-<hash>` for one only validated. The hash is of the body, so equal policies get
-    /// equal versions on every node.
+    /// `draft-<hash>` for one only validated, `layers-<hash>` for a tenant's policy with a team
+    /// or agent layer merged over it. The hash is of the body, so equal policies get equal
+    /// versions on every node.
     pub version: String,
     pub policy: CompiledBody,
 }
 
 impl CompiledPolicy {
-    fn new(body: CompiledBody) -> CompiledPolicy {
+    pub(crate) fn new(body: CompiledBody) -> CompiledPolicy {
         let hash = &content_hash(&serde_json::to_string(&body).unwrap_or_default())[..12];
         let version = match &body.spec {
+            _ if !body.layers.is_empty() => format!("layers-{hash}"),
             None => format!("gov-{hash}"),
             Some(SpecRef { version: Some(n), .. }) => format!("policy-v{n}-{hash}"),
             Some(_) => format!("draft-{hash}"),
@@ -785,6 +802,7 @@ fn governance(cfg: &Config, tenant: &str) -> CompiledBody {
         ranking: Ranking::from_config(&cfg.memory),
         decisions: json!({}),
         languages: None,
+        layers: vec![],
     }
 }
 
@@ -820,6 +838,32 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
     }
     if spec.scope.tenant != tenant {
         err("scope.tenant", "scope", format!("the spec is for tenant {:?}, not {tenant:?}", spec.scope.tenant));
+    }
+    // POL-06: a spec is for one layer. What a team or agent layer may not set at all is refused
+    // here, from the spec alone; what it sets is compared with the layers above it when it is
+    // validated, proposed or approved (`layers`).
+    if spec.scope.team.is_some() && spec.scope.agent.is_some() {
+        err("scope", "scope", "names a team and an agent; a spec is for one layer: the tenant (neither), one team or one agent".into());
+    }
+    for (path, id) in [("scope.team", &spec.scope.team), ("scope.agent", &spec.scope.agent)] {
+        if id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 128 || id.chars().any(|c| c.is_control() || c.is_whitespace())) {
+            err(path, "range", "an id is 1 to 128 characters without spaces".into());
+        }
+    }
+    if spec.scope.team.is_some() || spec.scope.agent.is_some() {
+        // Retention runs for the tenant, over records and their scopes, not for a caller: a
+        // layer that set it would promise what the purge does not do.
+        let by_scope = "retention is set in the tenant's policy; for one team's or agent's records use [[retention.scopes]] there";
+        let r = spec.retention.as_ref();
+        if r.is_some_and(|r| r.episodic_days.is_some() || r.working_ttl_secs.is_some() || !r.scopes.is_empty()) {
+            err("retention", "layer", by_scope.into());
+        }
+        for kind in MemoryKind::ALL {
+            let t = spec.types.as_ref().and_then(|t| t.of(kind));
+            if t.is_some_and(|t| t.retention_days.is_some() || t.ttl_secs.is_some()) {
+                err(&format!("types.{}", kind.as_str()), "layer", by_scope.into());
+            }
+        }
     }
 
     if let Some(allowed) = spec.memory_types.as_ref().and_then(|m| m.allowed.as_ref()) {
@@ -1170,20 +1214,22 @@ pub struct PolicyChange {
     pub to: Value,
 }
 
-/// The settings that differ, by dotted path, in path order.
-pub fn diff(a: &CompiledBody, b: &CompiledBody) -> Vec<PolicyChange> {
-    fn flatten(prefix: &str, v: &Value, out: &mut BTreeMap<String, Value>) {
-        match v {
-            Value::Object(o) if !o.is_empty() => {
-                for (k, x) in o {
-                    flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, x, out);
-                }
-            }
-            _ => {
-                out.insert(prefix.to_string(), v.clone());
+/// A JSON value as its leaves by dotted path; arrays and empty objects are leaves.
+pub(crate) fn flatten(prefix: &str, v: &Value, out: &mut BTreeMap<String, Value>) {
+    match v {
+        Value::Object(o) if !o.is_empty() => {
+            for (k, x) in o {
+                flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, x, out);
             }
         }
+        _ => {
+            out.insert(prefix.to_string(), v.clone());
+        }
     }
+}
+
+/// The settings that differ, by dotted path, in path order.
+pub fn diff(a: &CompiledBody, b: &CompiledBody) -> Vec<PolicyChange> {
     let (mut fa, mut fb) = (BTreeMap::new(), BTreeMap::new());
     flatten("", &serde_json::to_value(a).unwrap_or_default(), &mut fa);
     flatten("", &serde_json::to_value(b).unwrap_or_default(), &mut fb);
@@ -1225,7 +1271,7 @@ impl SpecStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicySpecRecord {
     pub tenant: String,
-    /// 1, 2, 3… per tenant.
+    /// 1, 2, 3… per tenant, over all its layers: a number names one spec.
     pub version: u32,
     pub name: String,
     pub spec: Value,
@@ -1239,6 +1285,10 @@ pub struct PolicySpecRecord {
     pub approved_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_at: Option<DateTime<Utc>>,
+    /// Where the spec and another layer set one field differently when it was proposed, each
+    /// with the rule that decides and the layer that wins (POL-06): what an approver reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<PolicyConflict>,
 }
 
 /// One activation: what ran from then on.
@@ -1246,7 +1296,10 @@ pub struct PolicySpecRecord {
 pub struct PolicyActivation {
     pub id: i64,
     pub tenant: String,
-    /// The spec version activated; absent for the default policy.
+    /// The layer the activation is of (`team:<id>`, `agent:<id>`); absent for the tenant's policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// The spec version activated; absent for the default policy (for a layer: no policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// The compiled policy version records were stamped with from then on.
@@ -1273,6 +1326,12 @@ pub struct PolicyStatus {
     pub specs: Vec<PolicySpecRecord>,
     /// Newest first.
     pub history: Vec<PolicyActivation>,
+    /// The layer this status is of (`team:<id>`, `agent:<id>`); absent for the tenant's policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    /// With the tenant's policy: its team and agent layers that have an active version (POL-06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerStatus>,
 }
 
 /// `POST /v1/policies` (propose) and `POST /v1/policies/validate`.
@@ -1292,13 +1351,17 @@ pub struct PolicyValidation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiled: Option<CompiledPolicy>,
     pub violations: Vec<Violation>,
+    /// Where the spec and another layer set one field differently, with the rule that decides
+    /// and the layer that wins (POL-06). A `refused` entry is also a violation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<PolicyConflict>,
 }
 
 impl PolicyValidation {
     pub fn of(r: Result<CompiledPolicy, Vec<Violation>>) -> PolicyValidation {
         match r {
-            Ok(c) => PolicyValidation { valid: true, compiled: Some(c), violations: vec![] },
-            Err(v) => PolicyValidation { valid: false, compiled: None, violations: v },
+            Ok(c) => PolicyValidation { valid: true, compiled: Some(c), violations: vec![], conflicts: vec![] },
+            Err(v) => PolicyValidation { valid: false, compiled: None, violations: v, conflicts: vec![] },
         }
     }
 }
@@ -1316,6 +1379,12 @@ pub struct PolicyDiffRequest {
     /// A spec to compare, compiled but not stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<PolicySpec>,
+    /// Compare within a team's layer: `from` defaults to what runs for that team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// Compare within an agent's layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// The settings that differ between two compiled policies.
@@ -1334,6 +1403,13 @@ pub struct RollbackRequest {
     /// `default` or an approved version; absent: the policy active before the current one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Roll back a team's layer instead of the tenant's policy; `default` then leaves the team
+    /// without a layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    /// Roll back an agent's layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// Which policy: a spec version or the default (`default`, `3` or `v3`).
@@ -1384,18 +1460,47 @@ impl std::fmt::Display for PolicyTarget {
 #[async_trait::async_trait]
 pub trait PolicySource: Send + Sync {
     /// Store a spec as the tenant's next version, `proposed`.
-    async fn propose(&self, tenant: &str, name: &str, spec: &Value, spec_hash: &str, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord>;
+    async fn propose(&self, tenant: &str, name: &str, spec: &Value, spec_hash: &str, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
+        self.propose_with(tenant, name, spec, spec_hash, by, note, None).await
+    }
+    /// [`PolicySource::propose`], keeping the conflicts with other layers found then (POL-06).
+    #[allow(clippy::too_many_arguments)]
+    async fn propose_with(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+        conflicts: Option<&Value>,
+    ) -> anyhow::Result<PolicySpecRecord>;
     async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>>;
-    /// Every version, oldest first.
+    /// Every version, of every layer, oldest first.
     async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>>;
     /// Approve a `proposed` version and activate it, atomically; false if it was not `proposed`.
-    async fn approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
+    async fn approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+        self.approve_in(tenant, "", version, approver, compiled).await
+    }
+    /// [`PolicySource::approve`] in a layer, named by its [`Layer::key`].
+    async fn approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
     /// Activate an approved version, or the default policy (`None`); must refuse anything else.
-    async fn activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
-    /// The spec activated last, if a spec (not the default policy) is active.
+    async fn activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        self.activate_in(tenant, "", version, compiled, action, by).await
+    }
+    /// [`PolicySource::activate`] in a layer; `None` leaves a team or an agent without a policy
+    /// of its own.
+    async fn activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
+    /// The tenant-wide spec activated last, if a spec (not the default policy) is active.
     async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>>;
-    /// Activations, newest first.
-    async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>>;
+    /// The spec activated last in each layer that has one active, the tenant's own included.
+    async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>>;
+    /// Activations of the tenant-wide policy, newest first.
+    async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        self.history_in(tenant, "", limit).await
+    }
+    /// Activations of one layer, newest first.
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>>;
 }
 
 /// Policy specs in the memory store's own database.
@@ -1403,8 +1508,17 @@ pub struct StorePolicies(pub Arc<dyn crate::Store>);
 
 #[async_trait::async_trait]
 impl PolicySource for StorePolicies {
-    async fn propose(&self, tenant: &str, name: &str, spec: &Value, spec_hash: &str, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
-        self.0.policy_propose(tenant, name, spec, spec_hash, by, note).await
+    async fn propose_with(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+        conflicts: Option<&Value>,
+    ) -> anyhow::Result<PolicySpecRecord> {
+        self.0.policy_propose_with(tenant, name, spec, spec_hash, by, note, conflicts).await
     }
     async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
         self.0.policy_spec(tenant, version).await
@@ -1412,17 +1526,20 @@ impl PolicySource for StorePolicies {
     async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
         self.0.policy_specs(tenant).await
     }
-    async fn approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
-        self.0.policy_approve(tenant, version, approver, compiled).await
+    async fn approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+        self.0.policy_approve_in(tenant, layer, version, approver, compiled).await
     }
-    async fn activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        self.0.policy_activate(tenant, version, compiled, action, by).await
+    async fn activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        self.0.policy_activate_in(tenant, layer, version, compiled, action, by).await
     }
     async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
         self.0.policy_active(tenant).await
     }
-    async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
-        self.0.policy_history(tenant, limit).await
+    async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        self.0.policy_active_layers(tenant).await
+    }
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        self.0.policy_history_in(tenant, layer, limit).await
     }
 }
 
@@ -1430,6 +1547,8 @@ impl PolicySource for StorePolicies {
 #[derive(Default)]
 pub struct PolicyCache {
     entries: Mutex<HashMap<String, Cached>>,
+    /// Each tenant's active layers and the policies merged from them (POL-06).
+    layered: Mutex<HashMap<String, layers::Layered>>,
 }
 
 struct Cached {
@@ -1463,7 +1582,20 @@ impl PolicyCache {
         if let Ok(mut m) = self.entries.lock() {
             m.remove(tenant);
         }
+        // An activation in any layer changes what its callers run under.
+        if let Ok(mut m) = self.layered.lock() {
+            m.remove(tenant);
+        }
     }
+}
+
+/// A policy change that was refused, for its audit event.
+struct Refusal<'a> {
+    version: Option<u32>,
+    reason: &'a str,
+    violations: &'a [Violation],
+    layer: &'a Layer,
+    conflicts: &'a [PolicyConflict],
 }
 
 impl Engine {
@@ -1518,41 +1650,72 @@ impl Engine {
         compile(&spec, &self.cfg, &r.tenant, Some(r.version)).map_err(|v| violations_error(&v))
     }
 
-    /// Compile a spec for a tenant without storing anything (`validate`).
+    /// Compile a spec for a tenant without storing anything (`validate`), against the
+    /// configuration alone. A team's or agent's spec is also compared with the layers above it
+    /// by [`Engine::policy_check`], which reads them from the store.
     pub fn policy_validate(&self, tenant: &str, spec: &PolicySpec) -> Result<CompiledPolicy, Vec<Violation>> {
         compile(spec, &self.cfg, tenant, None)
     }
 
+    /// Compile a spec for its layer as the layers stand now, without storing anything: what
+    /// would run, every violation, and every conflict with another layer (POL-06).
+    pub async fn policy_check(&self, tenant: &str, spec: &PolicySpec) -> anyhow::Result<PolicyValidation> {
+        let c = self.layer_check(tenant, spec, None).await?;
+        Ok(PolicyValidation { valid: c.violations.is_empty(), compiled: c.compiled.filter(|_| c.violations.is_empty()), violations: c.violations, conflicts: c.conflicts })
+    }
+
     /// Audit and count a refused policy change (POL-03, POL-04).
-    async fn policy_refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, violations: &[Violation]) {
-        crate::metrics::inc("memhouse_refused_total", &[("kind", "policy"), ("reason", reason)], 1.0);
-        let detail = json!({
-            "version": version,
-            "reason": reason,
-            "violations": violations.iter().map(|v| json!({ "path": v.path, "rule": v.rule })).collect::<Vec<_>>(),
+    async fn policy_refused(&self, tenant: &str, by: &str, r: Refusal<'_>) {
+        crate::metrics::inc("memhouse_refused_total", &[("kind", "policy"), ("reason", r.reason)], 1.0);
+        let mut detail = json!({
+            "version": r.version,
+            "reason": r.reason,
+            "layer": r.layer.label(),
+            "violations": r.violations.iter().map(|v| json!({ "path": v.path, "rule": v.rule })).collect::<Vec<_>>(),
         });
+        if !r.conflicts.is_empty() {
+            detail["conflicts"] = layers::audit_conflicts(r.conflicts);
+        }
         if let Err(e) = self.store.audit(by, "policy.reject", tenant, None, None, detail).await {
             tracing::error!("audit of a refused policy change failed: {e:#}");
         }
     }
 
-    /// Store a spec as the tenant's next version, if it compiles. It runs only once approved.
+    /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
+    /// approved. The conflicts with other layers found now are kept with it (POL-06).
     pub async fn policy_propose(&self, tenant: &str, spec: &PolicySpec, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
-        if let Err(v) = compile(spec, &self.cfg, tenant, None) {
-            self.policy_refused(tenant, by, None, "does_not_compile", &v).await;
-            return Err(violations_error(&v));
+        let layer = Layer::of(&spec.scope);
+        // A spec that does not compile on its own is refused before anything is read.
+        let check = match compile(spec, &self.cfg, tenant, None) {
+            Err(v) => layers::LayerCheck { compiled: None, violations: v, conflicts: vec![] },
+            Ok(_) => self.layer_check(tenant, spec, None).await?,
+        };
+        if !check.violations.is_empty() {
+            self.policy_refused(tenant, by, Refusal { version: None, reason: "does_not_compile", violations: &check.violations, layer: &layer, conflicts: &check.conflicts }).await;
+            return Err(violations_error(&check.violations));
         }
         let value = serde_json::to_value(spec)?;
         let hash = content_hash(&value.to_string());
         let note = note.map(str::trim).filter(|n| !n.is_empty());
-        let rec = self.policy_source.propose(tenant, &spec.name, &value, &hash, by, note).await?;
-        self.store.audit(by, "policy.propose", tenant, None, None, json!({ "version": rec.version, "name": rec.name, "spec_hash": rec.spec_hash })).await?;
+        let conflicts = (!check.conflicts.is_empty()).then(|| serde_json::to_value(&check.conflicts)).transpose()?;
+        let rec = self.policy_source.propose_with(tenant, &spec.name, &value, &hash, by, note, conflicts.as_ref()).await?;
+        let mut detail = json!({ "version": rec.version, "name": rec.name, "spec_hash": rec.spec_hash, "layer": layer.label() });
+        if !check.conflicts.is_empty() {
+            detail["conflicts"] = layers::audit_conflicts(&check.conflicts);
+        }
+        self.store.audit(by, "policy.propose", tenant, None, None, detail).await?;
         Ok(rec)
     }
 
     /// Approve a proposed version and activate it. The approver is named in the record and the
     /// audit log; the spec is compiled again under the governance in force now.
     pub async fn policy_approve(&self, tenant: &str, version: u32, approver: &str) -> anyhow::Result<CompiledPolicy> {
+        self.policy_approve_with(tenant, version, approver, false).await
+    }
+
+    /// [`Engine::policy_approve`], saying whether the approver accepts that the version overrides
+    /// settings of layers below it (POL-06). Without that, such a version is not approved.
+    pub async fn policy_approve_with(&self, tenant: &str, version: u32, approver: &str, accept_conflicts: bool) -> anyhow::Result<CompiledPolicy> {
         let approver = approver.trim();
         if approver.is_empty() || approver.len() > 120 || approver.chars().any(char::is_control) {
             return Err(error::invalid("approving a policy needs the approver's name (1 to 120 characters)"));
@@ -1562,17 +1725,44 @@ impl Engine {
             return Err(error::conflict(format!("policy v{version} is already approved; activate it again with a rollback to v{version}")));
         }
         let spec: PolicySpec = serde_json::from_value(rec.spec.clone())?;
-        let compiled = match compile(&spec, &self.cfg, tenant, Some(version)) {
-            Ok(c) => c,
-            Err(v) => {
-                self.policy_refused(tenant, approver, Some(version), "does_not_compile", &v).await;
-                return Err(violations_error(&v));
+        let layer = Layer::of(&spec.scope);
+        // Compiled again now: under the governance in force, and against the layers as they are
+        // active at this moment, which may not be what they were when it was proposed.
+        let check = match compile(&spec, &self.cfg, tenant, Some(version)) {
+            Err(v) => layers::LayerCheck { compiled: None, violations: v, conflicts: vec![] },
+            Ok(_) => self.layer_check(tenant, &spec, Some(version)).await?,
+        };
+        let compiled = match check.compiled {
+            Some(c) if check.violations.is_empty() => c,
+            _ => {
+                self.policy_refused(
+                    tenant,
+                    approver,
+                    Refusal { version: Some(version), reason: "does_not_compile", violations: &check.violations, layer: &layer, conflicts: &check.conflicts },
+                )
+                .await;
+                return Err(violations_error(&check.violations));
             }
         };
+        // POL-06: a version that makes settings of lower layers void is approved only by someone
+        // who was shown them and said so. The stricter value wins either way.
+        let overridden: Vec<PolicyConflict> = check.conflicts.iter().filter(|c| c.rule == ConflictRule::Overridden).cloned().collect();
+        if !overridden.is_empty() && !accept_conflicts {
+            self.policy_refused(tenant, approver, Refusal { version: Some(version), reason: "overrides_lower_layers", violations: &[], layer: &layer, conflicts: &overridden })
+                .await;
+            let lines: Vec<String> = overridden.iter().map(|c| format!("  - {c}")).collect();
+            return Err(error::conflict(format!(
+                "policy v{version} is not approved: it overrides {} setting{} of lower layers:\n{}\nChange those layers, or approve with --accept-conflicts (`accept_conflicts=true`): the stricter value of the {} layer then wins and they are shown as overridden",
+                overridden.len(),
+                if overridden.len() == 1 { "" } else { "s" },
+                lines.join("\n"),
+                layer.label()
+            )));
+        }
         self.store.policy_put(&compiled.line()).await?;
         // QUAL-05: a policy that degrades the tenant's suites is not promoted.
         if let Some(report) = self.eval_gate_policy(tenant, Arc::new(compiled.clone())).await? {
-            let detail = json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
+            let detail = json!({ "version": version, "layer": layer.label(), "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
             if !report.passed {
                 self.store.audit(approver, "policy.refuse", tenant, None, None, json!({ "version": version, "reason": "regression_gate", "gate": detail })).await?;
                 return Err(error::conflict(format!("policy v{version} is not approved: {}", report.text(false))));
@@ -1588,11 +1778,18 @@ impl Engine {
             }
             self.store.audit(approver, "policy.gate", tenant, None, None, detail).await?;
         }
-        if !self.policy_source.approve(tenant, version, approver, &compiled.version).await? {
+        if !self.policy_source.approve_in(tenant, &layer.key(), version, approver, &compiled.version).await? {
             return Err(error::conflict(format!("policy v{version} was approved meanwhile")));
         }
         self.policies.invalidate(tenant);
-        self.store.audit(approver, "policy.approve", tenant, None, None, json!({ "version": version, "compiled": compiled.version, "proposed_by": rec.proposed_by })).await?;
+        let mut detail = json!({ "version": version, "compiled": compiled.version, "proposed_by": rec.proposed_by, "layer": layer.label() });
+        if !check.conflicts.is_empty() {
+            detail["conflicts"] = layers::audit_conflicts(&check.conflicts);
+        }
+        if !overridden.is_empty() {
+            detail["accepted_conflicts"] = layers::audit_conflicts(&overridden);
+        }
+        self.store.audit(approver, "policy.approve", tenant, None, None, detail).await?;
         Ok(compiled)
     }
 
@@ -1600,7 +1797,14 @@ impl Engine {
     /// approved version (or the default) can be activated, and only if it compiles under the
     /// governance in force now.
     pub async fn policy_rollback(&self, tenant: &str, to: Option<PolicyTarget>, by: &str) -> anyhow::Result<CompiledPolicy> {
-        let history = self.policy_source.history(tenant, 1000).await?;
+        self.policy_rollback_layer(tenant, &Layer::Org, to, by).await
+    }
+
+    /// [`Engine::policy_rollback`] for one layer. For a team or an agent, `default` leaves it
+    /// without a layer, and a version is activated only if it still tightens the layers above
+    /// it as they are now (POL-06).
+    pub async fn policy_rollback_layer(&self, tenant: &str, layer: &Layer, to: Option<PolicyTarget>, by: &str) -> anyhow::Result<CompiledPolicy> {
+        let history = self.policy_source.history_in(tenant, &layer.key(), 1000).await?;
         let current = history.first().and_then(|a| a.version);
         let target = match to {
             Some(t) => t,
@@ -1611,65 +1815,119 @@ impl Engine {
                 None => return Err(error::invalid("there is no earlier policy to roll back to")),
             },
         };
-        let compiled = match target {
-            PolicyTarget::Default => default_policy(&self.cfg, tenant),
+        let (compiled, conflicts) = match target {
+            PolicyTarget::Default if *layer == Layer::Org => (default_policy(&self.cfg, tenant), vec![]),
+            // What the layer's callers run under without it: the layers above.
+            PolicyTarget::Default => (self.layer_without(tenant, layer).await?, vec![]),
             PolicyTarget::Version(n) => {
-                let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
+                let rec = self.policy_source.spec(tenant, n).await?.filter(|r| layers::layer_of(r) == *layer).ok_or_else(|| match layer {
+                    Layer::Org => error::not_found(format!("policy v{n} not found")),
+                    l => error::not_found(format!("policy v{n} not found in the {} layer", l.label())),
+                })?;
                 if rec.status != SpecStatus::Approved {
-                    self.policy_refused(tenant, by, Some(n), "not_approved", &[]).await;
+                    self.policy_refused(tenant, by, Refusal { version: Some(n), reason: "not_approved", violations: &[], layer, conflicts: &[] }).await;
                     return Err(error::forbidden(format!("policy v{n} is not approved, and only approved policies execute (POL-03); approve it first")));
                 }
-                match self.compile_record(&rec) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.policy_refused(tenant, by, Some(n), "does_not_compile", &[]).await;
-                        return Err(error::invalid(format!("policy v{n} no longer compiles under the current governance: {e:#}")));
+                let spec: PolicySpec = serde_json::from_value(rec.spec.clone()).map_err(|e| error::invalid(format!("stored spec v{n} can't be read: {e}")))?;
+                let check = match compile(&spec, &self.cfg, tenant, Some(n)) {
+                    Err(v) => layers::LayerCheck { compiled: None, violations: v, conflicts: vec![] },
+                    Ok(_) => self.layer_check(tenant, &spec, Some(n)).await?,
+                };
+                match check.compiled {
+                    Some(c) if check.violations.is_empty() => (c, check.conflicts),
+                    _ => {
+                        self.policy_refused(
+                            tenant,
+                            by,
+                            Refusal { version: Some(n), reason: "does_not_compile", violations: &check.violations, layer, conflicts: &check.conflicts },
+                        )
+                        .await;
+                        let under = if *layer == Layer::Org { "the current governance" } else { "the current governance and the layers above it" };
+                        return Err(error::invalid(format!("policy v{n} no longer compiles under {under}: {:#}", violations_error(&check.violations))));
                     }
                 }
             }
         };
         self.store.policy_put(&compiled.line()).await?;
-        self.policy_source.activate(tenant, target.version(), &compiled.version, "rollback", by).await?;
+        self.policy_source.activate_in(tenant, &layer.key(), target.version(), &compiled.version, "rollback", by).await?;
         self.policies.invalidate(tenant);
-        self.store.audit(by, "policy.rollback", tenant, None, None, json!({ "from": current, "to": target.version(), "compiled": compiled.version })).await?;
+        let mut detail = json!({ "from": current, "to": target.version(), "compiled": compiled.version, "layer": layer.label() });
+        // A rollback is not held up by what it overrides below it: the stricter value wins, and
+        // the audit event says which settings of lower layers that makes void.
+        let overridden: Vec<PolicyConflict> = conflicts.into_iter().filter(|c| c.rule == ConflictRule::Overridden).collect();
+        if !overridden.is_empty() {
+            detail["overridden"] = layers::audit_conflicts(&overridden);
+        }
+        self.store.audit(by, "policy.rollback", tenant, None, None, detail).await?;
         Ok(compiled)
     }
 
-    /// A stored version or the default, compiled under the governance in force now.
+    /// A stored version or the default, compiled under the governance in force now. A team's or
+    /// agent's version is compiled over the layers above it as they are active now.
     pub async fn policy_resolve(&self, tenant: &str, target: PolicyTarget) -> anyhow::Result<CompiledPolicy> {
         match target {
             PolicyTarget::Default => Ok(default_policy(&self.cfg, tenant)),
             PolicyTarget::Version(n) => {
                 let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
-                self.compile_record(&rec)
+                if layers::layer_of(&rec) == Layer::Org {
+                    return self.compile_record(&rec);
+                }
+                let spec: PolicySpec = serde_json::from_value(rec.spec.clone()).map_err(|e| error::invalid(format!("stored spec v{n} can't be read: {e}")))?;
+                self.layer_compiled(tenant, &spec, Some(n)).await
             }
         }
     }
 
     /// The changed settings between two policies, each compiled under the governance in force now.
     pub async fn policy_diff(&self, tenant: &str, req: &PolicyDiffRequest) -> anyhow::Result<PolicyDiff> {
-        let from = match &req.from {
-            Some(f) => self.policy_resolve(tenant, PolicyTarget::parse(f)?).await?,
-            None => self.policy_status(tenant).await?.running,
-        };
         let to = match (&req.to, &req.spec) {
             (Some(t), None) => self.policy_resolve(tenant, PolicyTarget::parse(t)?).await?,
-            (None, Some(s)) => compile(s, &self.cfg, tenant, None).map_err(|v| violations_error(&v))?,
+            (None, Some(s)) if Layer::of(&s.scope) == Layer::Org => compile(s, &self.cfg, tenant, None).map_err(|v| violations_error(&v))?,
+            (None, Some(s)) => self.layer_compiled(tenant, s, None).await?,
             _ => return Err(error::invalid("name exactly one of `to` and `spec`")),
+        };
+        // What runs now in the layer being compared: the one the request names, else the one
+        // the spec is for.
+        let layer = match Layer::new(req.team.as_deref(), req.agent.as_deref())? {
+            Layer::Org => match (&req.spec, &req.to) {
+                (Some(s), _) => Layer::of(&s.scope),
+                (None, Some(t)) => match PolicyTarget::parse(t)? {
+                    PolicyTarget::Version(n) => self.policy_source.spec(tenant, n).await?.map(|r| layers::layer_of(&r)).unwrap_or(Layer::Org),
+                    PolicyTarget::Default => Layer::Org,
+                },
+                _ => Layer::Org,
+            },
+            l => l,
+        };
+        let from = match &req.from {
+            Some(f) => self.policy_resolve(tenant, PolicyTarget::parse(f)?).await?,
+            None => self.policy_status_layer(tenant, &layer).await?.running,
         };
         Ok(PolicyDiff { from: from.version, to: to.version, changes: diff(&from.policy, &to.policy) })
     }
 
-    /// The tenant's running policy (read from the store now, not the cache), specs and history.
+    /// The tenant's running policy (read from the store now, not the cache), specs and history,
+    /// and its team and agent layers.
     pub async fn policy_status(&self, tenant: &str) -> anyhow::Result<PolicyStatus> {
+        self.policy_status_layer(tenant, &Layer::Org).await
+    }
+
+    /// [`Engine::policy_status`] of one layer: what runs for its callers, its versions and its
+    /// activations.
+    pub async fn policy_status_layer(&self, tenant: &str, layer: &Layer) -> anyhow::Result<PolicyStatus> {
         self.policies.invalidate(tenant);
-        let running = (*self.policy_for(tenant).await?).clone();
-        let history = self.policy_source.history(tenant, 50).await?;
+        let org = (*self.policy_for(tenant).await?).clone();
+        let history = self.policy_source.history_in(tenant, &layer.key(), 50).await?;
         let active = history.first().and_then(|a| a.version);
+        let specs: Vec<PolicySpecRecord> = self.policy_source.specs(tenant).await?.into_iter().filter(|r| layers::layer_of(r) == *layer).collect();
+        if *layer != Layer::Org {
+            let (running, warning) = self.layer_running(tenant, layer).await?;
+            return Ok(PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history, layer: Some(layer.label()), layers: vec![] });
+        }
         let warning = active
-            .filter(|n| running.policy.spec.as_ref().and_then(|s| s.version) != Some(*n))
+            .filter(|n| org.policy.spec.as_ref().and_then(|s| s.version) != Some(*n))
             .map(|n| format!("v{n} is active but no longer compiles under the current governance, so the default policy runs; roll back or propose a new version"));
-        Ok(PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs: self.policy_source.specs(tenant).await?, history })
+        Ok(PolicyStatus { tenant: tenant.to_string(), active, running: org, warning, specs, history, layer: None, layers: self.layer_statuses(tenant).await? })
     }
 }
 

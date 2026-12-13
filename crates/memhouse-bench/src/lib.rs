@@ -23,6 +23,7 @@ pub mod metrics;
 mod migrate_checks;
 mod migration_bench;
 mod pack_checks;
+mod policy2_checks;
 mod policy_checks;
 mod provider_checks;
 mod quality_checks;

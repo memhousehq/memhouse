@@ -355,7 +355,7 @@ async fn rollback(base: &Engine, e: &Engine, url: &str, db: &Db) -> anyhow::Resu
     let p = e
         .policy_propose(t, &spec(t, "[ranking]\nrecency_weight = 3.0\nrecency_half_life_days = 7\nkeyword_weight = 0.3\nvector_weight = 2.0")?, "bench", Some("favour recent"))
         .await?;
-    let d = e.policy_diff(t, &PolicyDiffRequest { from: None, to: Some(format!("v{}", p.version)), spec: None }).await?;
+    let d = e.policy_diff(t, &PolicyDiffRequest { to: Some(format!("v{}", p.version)), ..Default::default() }).await?;
     if !d.changes.iter().any(|c| c.path == "ranking.recency_weight") {
         problems.push(format!("the diff does not show the ranking change: {:?}", d.changes.iter().map(|c| &c.path).collect::<Vec<_>>()));
     }

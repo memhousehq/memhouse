@@ -284,6 +284,8 @@ CREATE TABLE IF NOT EXISTS mh_policy_spec (
   proposed_at INTEGER NOT NULL,
   approved_by TEXT,
   approved_at INTEGER,
+  -- The conflicts with other layers found at the proposal (POL-06, schema v15), as JSON.
+  conflicts   TEXT,
   PRIMARY KEY (tenant, version),
   CHECK ((status = 'approved') = (approved_by IS NOT NULL AND approved_at IS NOT NULL))
 ) WITHOUT ROWID;
@@ -296,9 +298,13 @@ CREATE TABLE IF NOT EXISTS mh_policy_activation (
   action   TEXT NOT NULL,
   by_whom  TEXT NOT NULL,
   at       INTEGER NOT NULL,
+  -- The layer the activation is of (POL-06, schema v15): '' the tenant-wide policy,
+  -- 'team:<id>', 'agent:<id>'.
+  layer    TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (tenant, version) REFERENCES mh_policy_spec (tenant, version)
 );
 CREATE INDEX IF NOT EXISTS mh_policy_activation_tenant_idx ON mh_policy_activation (tenant, id DESC);
+CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
 -- Only approved policies execute (POL-03), whoever writes the row.
 CREATE TRIGGER IF NOT EXISTS mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation
 WHEN NEW.version IS NOT NULL AND NOT EXISTS (

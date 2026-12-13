@@ -31,7 +31,7 @@ const SUPERSEDE_SQL: &str = "UPDATE mh_memory SET status = 'superseded', superse
      updated_at = max(?4, created_at) \
      WHERE tenant = ?1 AND id = ?2 AND status = 'committed'";
 
-const SPEC_COLS: &str = "tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, approved_by, approved_at";
+const SPEC_COLS: &str = "tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, approved_by, approved_at, conflicts";
 
 /// A row count or page size as SQLite's integer.
 fn audit_event_of(r: &Row) -> anyhow::Result<AuditEvent> {
@@ -72,6 +72,8 @@ fn spec_of(r: &Row) -> anyhow::Result<PolicySpecRecord> {
         proposed_at: at(r.get("proposed_at")?),
         approved_by: r.get("approved_by")?,
         approved_at: opt_at(r, "approved_at")?,
+        // What the proposal found (POL-06); absent on specs from before layers.
+        conflicts: r.get::<_, Option<String>>("conflicts")?.map(|c| serde_json::from_str(&c)).transpose()?.unwrap_or_default(),
     })
 }
 
@@ -1396,14 +1398,23 @@ impl Store for SqliteStore {
         first(&self.conn(), "SELECT body FROM mh_policy WHERE version = ?1", [version], |r| value(&r.get::<_, String>(0)?))
     }
 
-    async fn policy_propose(&self, tenant: &str, name: &str, spec: &serde_json::Value, spec_hash: &str, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
+    async fn policy_propose_with(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+        conflicts: Option<&serde_json::Value>,
+    ) -> anyhow::Result<PolicySpecRecord> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = first(&tx, "SELECT coalesce(max(version), 0) + 1 FROM mh_policy_spec WHERE tenant = ?1", [tenant], |r| Ok(r.get(0)?))?.unwrap_or(1);
         exec(
             &tx,
-            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at) VALUES (?1, ?2, ?3, ?4, ?5, 'proposed', ?6, ?7, ?8)",
-            params![tenant, version, name, spec.to_string(), spec_hash, note, by, now()],
+            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, conflicts) VALUES (?1, ?2, ?3, ?4, ?5, 'proposed', ?6, ?7, ?8, ?9)",
+            params![tenant, version, name, spec.to_string(), spec_hash, note, by, now(), conflicts.map(|c| c.to_string())],
         )?;
         let spec = first(&tx, &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 AND version = ?2"), params![tenant, version], spec_of)?;
         tx.commit()?;
@@ -1418,7 +1429,7 @@ impl Store for SqliteStore {
         rows(&self.conn(), &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 ORDER BY version"), [tenant], spec_of)
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now();
@@ -1432,19 +1443,19 @@ impl Store for SqliteStore {
         }
         exec(
             &tx,
-            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at) VALUES (?1, ?2, ?3, 'approve', ?4, ?5)",
-            params![tenant, version, compiled, approver, now],
+            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, 'approve', ?4, ?5, ?6)",
+            params![tenant, version, compiled, approver, now, layer],
         )?;
         tx.commit()?;
         Ok(true)
     }
 
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
         let c = self.conn();
         exec(
             &c,
-            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![tenant, version, compiled, action, by, now()],
+            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![tenant, version, compiled, action, by, now(), layer],
         )
         .map_err(|e| self.explain(&c, e))?;
         Ok(())
@@ -1455,7 +1466,7 @@ impl Store for SqliteStore {
         first(
             &self.conn(),
             &format!(
-                "SELECT {cols} FROM (SELECT version FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT 1) a \
+                "SELECT {cols} FROM (SELECT version FROM mh_policy_activation WHERE tenant = ?1 AND layer = '' ORDER BY id DESC LIMIT 1) a \
                  JOIN mh_policy_spec s ON s.tenant = ?1 AND s.version = a.version"
             ),
             [tenant],
@@ -1463,12 +1474,38 @@ impl Store for SqliteStore {
         )
     }
 
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+    async fn policy_active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        // The last activation of each layer; one that activated nothing has no version and
+        // drops out of the join.
+        let cols = SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
         rows(
             &self.conn(),
-            "SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT ?2",
-            params![tenant, lim(limit)],
-            |r| Ok(PolicyActivation { id: r.get(0)?, tenant: r.get(1)?, version: r.get(2)?, compiled: r.get(3)?, action: r.get(4)?, by: r.get(5)?, at: at(r.get(6)?) }),
+            &format!(
+                "SELECT {cols} FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
+                 WHERE a.tenant = ?1 AND a.id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY s.version"
+            ),
+            [tenant],
+            spec_of,
+        )
+    }
+
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        rows(
+            &self.conn(),
+            "SELECT id, tenant, version, compiled, action, by_whom, at, layer FROM mh_policy_activation WHERE tenant = ?1 AND layer = ?3 ORDER BY id DESC LIMIT ?2",
+            params![tenant, lim(limit), layer],
+            |r| {
+                Ok(PolicyActivation {
+                    id: r.get(0)?,
+                    tenant: r.get(1)?,
+                    version: r.get(2)?,
+                    compiled: r.get(3)?,
+                    action: r.get(4)?,
+                    by: r.get(5)?,
+                    at: at(r.get(6)?),
+                    layer: Some(r.get::<_, String>(7)?).filter(|l| !l.is_empty()),
+                })
+            },
         )
     }
 

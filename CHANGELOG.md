@@ -310,6 +310,26 @@ path from 0.x data other than export and import.
   `init` works as before. An agent's MCP instructions come from the template installed for
   its tenant, when one is. New routes, as preview: `GET /v1/templates` and
   `POST /v1/templates/{name}/install`, `/upgrade` and `/rollback`. Not in this change: a
-  remote registry, new template content, and layered policies. The governance suite has 110
-  checks (105 apply on Lite): `template_signature`, `template_install_versioned` and
-  `template_tenant_bound` are new.
+  remote registry and new template content. Three governance checks are new:
+  `template_signature`, `template_install_versioned` and `template_tenant_bound`.
+- Policy layers (API 1.16.0, schema version 15; `docs/policy.md`): under the tenant's policy
+  (the org layer) a team and an agent can each have a layer of their own, a spec whose `scope`
+  names a `team` (the `team` attribute of principals) or an `agent` (a principal id). A layer
+  is proposed, approved, activated and rolled back like the tenant's policy
+  (`memhouse policy … --team <id> | --agent <id>`), and may only tighten what is above it:
+  for a caller the engine merges the layers field by field, the strictest value for
+  governance settings and the most specific layer's for tuning settings (ranking, the
+  duplicate threshold); retention stays the tenant's. Conflicts are found when a layer is
+  compiled: every field two layers set differently is reported with both values, the rule
+  that decides and the layer that wins. A layer that would loosen a layer above it is refused;
+  a change of an upper layer that overrides a setting of a lower one is reported with its
+  proposal and approved only with `--accept-conflicts`, which the audit event records.
+  `memhouse policy conflicts` lists the conflicts between the active layers, and
+  `memhouse policy effective --principal <id>` the merged policy with the layer each setting
+  comes from. Records written under layers name the merged policy (`layers-<hash>`). New
+  routes, as preview: `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; the
+  existing policy routes take `team` and `agent`, and an approval `accept_conflicts`. A tenant
+  without layers runs exactly the policy it ran before. The schema change is expand-only
+  (`mh_policy_activation.layer`, `mh_policy_spec.conflicts`). The governance suite has 113
+  checks (108 apply on Lite): `policy_layers_tighten_only`, `policy_conflicts_reported` and
+  `policy_override_acknowledged` are new.

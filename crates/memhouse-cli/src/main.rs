@@ -170,6 +170,12 @@ enum Cmd {
         /// Tenant (default: the configured one)
         #[arg(long, global = true)]
         tenant: Option<String>,
+        /// A team's layer of the tenant's policy instead of the tenant-wide policy
+        #[arg(long, global = true)]
+        team: Option<String>,
+        /// An agent's layer (a principal id, e.g. agent:support-bot)
+        #[arg(long, global = true)]
+        agent: Option<String>,
         #[command(subcommand)]
         cmd: policy::PolicyCmd,
     },
@@ -729,10 +735,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Key { cmd: Some(c) } => principals::key(&engine(Config::load(cfg_path.as_deref())?).await?, c).await?,
         Cmd::Principal { cmd } => principals::principal(&engine(Config::load(cfg_path.as_deref())?).await?, cmd).await?,
-        Cmd::Policy { tenant, cmd: policy::PolicyCmd::Validate { file } } => policy::validate(&Config::load(cfg_path.as_deref())?, tenant, &file)?,
+        // The tenant-wide policy compiles against the configuration alone; a team's or agent's
+        // layer that compiles on its own is then compared with the layers above it, which are
+        // in the database.
+        Cmd::Policy { tenant, team, agent, cmd: policy::PolicyCmd::Validate { file } } => {
+            let cfg = Config::load(cfg_path.as_deref())?;
+            if !policy::validate(&cfg, tenant.clone(), &team, &agent, &file)? {
+                policy::run(&engine(cfg).await?, tenant, team, agent, policy::PolicyCmd::Validate { file }).await?
+            }
+        }
         Cmd::Lang { cmd } => lang::run(cfg_path.as_deref(), cmd)?,
         Cmd::Eval { tenant, cmd } => eval::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
-        Cmd::Policy { tenant, cmd } => policy::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
+        Cmd::Policy { tenant, team, agent, cmd } => policy::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, team, agent, cmd).await?,
         Cmd::Template { tenant, cmd } => template::run(cfg_path.as_deref(), tenant, cmd).await?,
         Cmd::Grant { cmd } => principals::grant(&engine(Config::load(cfg_path.as_deref())?).await?, cmd).await?,
         Cmd::Remember { content, subject, kind, tags, session, files } => {

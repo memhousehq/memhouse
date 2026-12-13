@@ -340,5 +340,8 @@ request they make, the headers they are served with, and their text.
 - The console does not start an evaluation replay, edit labels, manage grants between agents
   or erase a subject; the API and the command line do.
 - The memory list shows one subject at a time, 50 records a page.
+- The Policies page shows the tenant-wide policy. A team's or an agent's
+  [layer](policy.md#layers-tenant-team-agent), the conflict report and the effective policy
+  of a principal are read and changed with `memhouse policy` or the API.
 - The advisor counts on demand. On a large Standard database its counts read the whole
   memory table.
