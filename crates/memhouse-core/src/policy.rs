@@ -1639,7 +1639,18 @@ impl Engine {
         if let Some(p) = self.policies.confirm(tenant, n) {
             return Ok(p);
         }
-        let compiled = match &active {
+        let compiled = self.policy_running(tenant, active.as_ref());
+        self.store.policy_put(&compiled.line()).await?;
+        let p = Arc::new(compiled);
+        self.policies.put(tenant, n, p.clone());
+        Ok(p)
+    }
+
+    /// The policy that runs for a tenant whose active spec is `active` (`None`: no spec is
+    /// active): that spec compiled under the current governance, or the default policy when
+    /// there is none or it no longer compiles (logged as an error: governance always wins).
+    pub(crate) fn policy_running(&self, tenant: &str, active: Option<&PolicySpecRecord>) -> CompiledPolicy {
+        match active {
             None => default_policy(&self.cfg, tenant),
             Some(r) => match self.compile_record(r) {
                 Ok(c) => c,
@@ -1648,11 +1659,7 @@ impl Engine {
                     default_policy(&self.cfg, tenant)
                 }
             },
-        };
-        self.store.policy_put(&compiled.line()).await?;
-        let p = Arc::new(compiled);
-        self.policies.put(tenant, n, p.clone());
-        Ok(p)
+        }
     }
 
     /// The running policy, read from the policy source now (not from this node's cache).

@@ -234,6 +234,42 @@ fn keys_are_not_echoed_links_are_refused_and_a_signature_is_published_for_conten
     );
     assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
 
+    // Finding: a signature in the registry that does not verify (here one made for other
+    // content) is not called an untrusted one, and no --allow-unsigned is suggested for a
+    // copy no install accepts. Publishing the unsigned package takes the bad signature away
+    // and says so; the registry's copy is then the unsigned one, which does install on the
+    // operator's word.
+    let other = tmp.path().join("other");
+    write_package(&other);
+    std::fs::write(other.join("guidance.md"), "Other content.\n").unwrap();
+    let (ok, _, stderr) = memhouse(&home, &["template", "sign", other.to_str().unwrap(), "--key", key_arg], &[]);
+    assert!(ok, "{stderr}");
+    let stored_sig = home.join("templates/helpdesk/1.0.0/template.sig");
+    let break_it = || std::fs::copy(other.join("template.sig"), &stored_sig).unwrap();
+    break_it();
+    let (ok, stdout, _) = memhouse(&home, &["template", "list", "--available"], &trusted);
+    assert!(ok && stdout.lines().any(|l| l.contains("helpdesk@1.0.0") && l.contains("REFUSED") && l.contains("does not verify")), "{stdout}");
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg, "--allow-unsigned"], &trusted);
+    assert!(
+        ok && stdout.contains("a signature that does not verify")
+            && stdout.contains("the bad template.sig is removed")
+            && stdout.contains("not signed")
+            && !stdout.contains("not a trusted key's")
+            && !stdout.contains("still installs only with --allow-unsigned"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(!stored_sig.exists(), "the signature that does not verify is still in the registry");
+    let (ok, stdout, _) = memhouse(&home, &["template", "list", "--available"], &trusted);
+    assert!(ok && stdout.lines().any(|l| l.contains("helpdesk@1.0.0") && l.contains("needs --allow-unsigned (unsigned)")), "{stdout}");
+    // A correctly signed package replaces a signature that does not verify.
+    break_it();
+    let (ok, _, stderr) = memhouse(&home, &["template", "sign", pkg_arg, "--key", key_arg], &[]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg], &trusted);
+    assert!(ok && stdout.contains("its signature is now this package's (signed by trusted key"), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(&stored_sig).unwrap(), std::fs::read(pkg.join("template.sig")).unwrap());
+    std::fs::remove_file(pkg.join("template.sig")).unwrap();
+
     // 64 files without a signature: `sign` refuses to write the 65th, and the package still packs.
     for i in 0..60 {
         std::fs::write(

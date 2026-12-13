@@ -1559,6 +1559,12 @@ impl PgStore {
 /// the last step of a tenant erasure counts what is left and records the erasure as complete.)
 pub const SUBJECT_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock_shared(7270006, hashtext($1)), pg_advisory_xact_lock(7270002, hashtext($1 || chr(31) || $2))";
 
+/// The tenant's erasure lock as the last step of a tenant erasure takes it: exclusively,
+/// until its transaction ends (`$1` is the tenant). Every write of the tenant's rows holds
+/// it shared, a template command's commit and a suite's registration included. Public for
+/// a check that holds it where an erasure would, and sees that such a write waits.
+pub const TENANT_ERASE_LOCK_SQL: &str = governance::TENANT_ERASE_EXCLUSIVE;
+
 const SUPERSEDE_SQL: &str = "UPDATE mh_memory SET status = 'superseded', superseded_by = $3, \
      valid_to = least(COALESCE(valid_to, 'infinity'), greatest(COALESCE((SELECT n.valid_from FROM mh_memory n WHERE n.tenant = $1 AND n.id = $3), now()), valid_from)), \
      updated_at = greatest(now(), created_at) \
@@ -1895,6 +1901,19 @@ pub(crate) async fn policy_active_versions_on(tx: &mut sqlx::PgConnection, tenan
     .fetch_all(&mut *tx)
     .await?;
     Ok(rows.into_iter().map(|(layer, version)| (layer, version as u32)).collect())
+}
+
+/// The last activation of the tenant-wide policy (the org layer), its id and the version
+/// it activated (`None` for the default policy); `None` for a tenant with no such activation.
+pub(crate) async fn policy_base_on(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    let last: Option<(i64, Option<i32>)> =
+        sqlx::query_as("SELECT id, version FROM mh_policy_activation WHERE tenant = $1 AND layer = '' ORDER BY id DESC LIMIT 1").bind(tenant).fetch_optional(&mut *tx).await?;
+    last.map(|(activation, version)| {
+        let version =
+            version.map(|v| u32::try_from(v).map_err(|_| anyhow::anyhow!("policy activation {activation} names version {v}, which is not a policy version"))).transpose()?;
+        Ok(memhouse_core::template_install::PolicyBase { activation, version })
+    })
+    .transpose()
 }
 
 pub(crate) async fn suite_put_on(tx: &mut sqlx::PgConnection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
@@ -3558,7 +3577,10 @@ impl Store for PgStore {
                     id: r.try_get("id")?,
                     tenant: r.try_get("tenant")?,
                     layer: Some(r.try_get::<String, _>("layer")?).filter(|l| !l.is_empty()),
-                    version: version.map(|v| v as u32),
+                    version: version
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| anyhow::anyhow!("a policy activation of tenant {tenant} names a version that is not a policy version"))?,
                     compiled: r.try_get("compiled")?,
                     action: r.try_get("action")?,
                     by: r.try_get("by_whom")?,

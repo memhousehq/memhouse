@@ -71,12 +71,22 @@ fn a_dry_run_of_a_spec_that_does_not_compile_fails_without_a_database() {
     let (ok, help, _) = memhouse(&home, &["policy", "propose", "--help"]);
     assert!(ok && help.contains("--dry-run"), "{help}");
     // Nobody answers at this address: a command that gets as far as the database fails there.
+    // The embedder is one that is reached over HTTP at the same address and is asked nothing
+    // before the database is open, so starting the engine fetches no model: this test
+    // leaves the machine for nothing.
     let nowhere = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_memhouse"))
             .args(args)
             .env("MEMHOUSE_HOME", &home)
             .env_remove("MEMHOUSE_CONFIG")
             .env("MEMHOUSE_DATABASE_URL", "postgres://127.0.0.1:1/nobody-answers")
+            .env("MEMHOUSE_EMBEDDING_PROVIDER", "openai")
+            .env("MEMHOUSE_EMBEDDING_BASE_URL", "http://127.0.0.1:1/v1")
+            .env_remove("MEMHOUSE_EMBEDDING_API_KEY_ENV")
+            .env("MEMHOUSE_RERANK", "0")
+            .env("MEMHOUSE_ENRICH", "0")
+            // Where a local model would be fetched to, if one were.
+            .env("HF_HOME", home.join("hub"))
             .output()
             .expect("run memhouse");
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
@@ -97,7 +107,9 @@ fn a_dry_run_of_a_spec_that_does_not_compile_fails_without_a_database() {
     let fine = tmp.path().join("fine.toml");
     std::fs::write(&fine, "name = \"desk\"\n[scope]\ntenant = \"default\"\n[ranking]\nrecency_weight = 0.3\n").unwrap();
     let (ok, stderr) = nowhere(&["policy", "dry-run", fine.to_str().unwrap(), "--since", "36h", "--no-gate"]);
-    assert!(!ok && stderr.contains("starting the memory engine"), "{stderr}");
+    assert!(!ok && stderr.contains("starting the memory engine") && stderr.contains("cannot connect to Postgres"), "{stderr}");
+    // No model was fetched for it: the home holds no model cache.
+    assert!(!home.join("hub").exists() && !stderr.to_lowercase().contains("download"), "{stderr}");
 }
 
 /// `memhouse policy draft` and `propose --from-draft` (POL-02): the commands and their flags

@@ -798,6 +798,9 @@ pub trait Store: Send + Sync {
     /// that is taken and a second active install for the tenant are each a conflict that
     /// leaves every table as it was. The statements are the ones the policy and suite
     /// methods of this trait run, in this transaction; those methods wait for the same lock.
+    /// A store that erases a tenant in more than one statement outside one such lock makes
+    /// the erasure and this transaction exclude each other, so that none of what a command
+    /// wrote is left behind for an erased tenant.
     async fn template_commit(&self, _commit: &crate::template_install::TemplateCommit) -> anyhow::Result<()> {
         anyhow::bail!("this store keeps no template installs")
     }
