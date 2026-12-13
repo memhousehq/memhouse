@@ -998,7 +998,54 @@ impl Syncer {
                 self.map_put(run, &[Self::row(run, &item.object, &old.facet, &old.subject, (None, None, status), item.updated_at)]).await?;
             }
         }
-        self.map_put(run, &touched).await
+        self.map_put(run, &touched).await?;
+        // After the object's facts: what its state settles (TR-TPL-05).
+        self.settle(run, &item.object, &subject, item.settles, None).await
+    }
+
+    /// What the state of an outside object means for the commitments that name it
+    /// (TR-TPL-05): fulfilled, cancelled, or, for one that is open again after it fulfilled
+    /// something, a note. Only for a type its provider declares as settling: a settlement
+    /// that comes with any other type is left out and counted as skipped.
+    ///
+    /// The change is the provider's own, like every write of a sync: made through
+    /// [`Caller`] as its principal as it is stored now, so a commitment in a subject that
+    /// principal may not use is refused by the authorizer, audited there and left as it is;
+    /// and written in one store transaction that looks at the lease this run holds, so a
+    /// run that lost its provider or its lease settles nothing.
+    async fn settle(&self, run: &mut Run<'_>, o: &ObjectRef, home: &str, settlement: Option<Settlement>, reason: Option<&str>) -> anyhow::Result<()> {
+        let Some(kind) = run.objects.get(o.object.as_str()).cloned() else { return Ok(()) };
+        if !kind.settles {
+            if settlement.is_some() {
+                run.counts.skipped += 1;
+            }
+            return Ok(());
+        }
+        let req = memhouse_core::commitment::SettleRequest {
+            reference: memhouse_core::commitment::CommitmentRef::new(&run.rec.name, &o.object, &o.id),
+            own_subject: kind.owns_subject.then(|| Self::subject(run.rec, o)),
+            home_subject: home.to_string(),
+            settlement,
+            reason: reason.map(String::from),
+        };
+        // A read first: most objects settle nothing, and then nothing is written or guarded.
+        let linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
+        if linked.is_empty() {
+            return Ok(());
+        }
+        self.guard(run).await?;
+        let fence = memhouse_core::commitment::ProviderFence { provider: run.rec.name.clone(), lease: run.lease };
+        let report = match run.caller.commitments_settle(&req, linked, Some(&fence)).await {
+            Ok(r) => r,
+            // The store found the lease gone in the transaction that would have written.
+            Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
+                return Err(Stop("error", format!("the lease on provider {} is no longer held by this sync: it settled no commitment", run.rec.name)).into())
+            }
+            Err(e) => return Err(e.context(format!("settling the commitments of {} {}", o.object, o.id))),
+        };
+        run.counts.settled += report.changed();
+        run.counts.denied += report.refused;
+        Ok(())
     }
 
     /// A fact whose object belongs to another owner than when it was written (a ticket given
@@ -1386,6 +1433,13 @@ impl Syncer {
         if !id_ok(&o.id) {
             run.counts.skipped += 1;
             return Ok(());
+        }
+        // TR-TPL-05: what was promised about an object that is gone will not be done through
+        // it. The open commitments that name it are cancelled, whether or not the object's
+        // records are deleted here; one never synced can still have been named.
+        if kind.settles {
+            let gone = Settlement { outcome: Outcome::Cancelled, at: None };
+            self.settle(run, o, "", Some(gone), Some("object_deleted")).await?;
         }
         if !run.rec.config.propagate_deletions {
             return Ok(());

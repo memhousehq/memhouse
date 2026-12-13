@@ -1263,6 +1263,18 @@ pub struct Hit {
     /// ranked against the query.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub working: bool,
+    /// Set on a commitment that is held until it is fulfilled (TPL-02, TR-TPL-05): `open` (a
+    /// promise not yet confirmed: the record is a `candidate` and must not be read as done),
+    /// `fulfilled` (its connector confirmed it) or `expired` (not confirmed by its due date,
+    /// or cancelled). Open and recently overdue commitments of the subject are listed in every
+    /// recall, first, soonest due first, not ranked against the query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment: Option<crate::commitment::CommitmentState>,
+    /// From the org partition (`recall.org_subjects` of the policy, TPL-02): the
+    /// organisation's own knowledge, such as a help-centre article, not a memory of the
+    /// recall's subject. `memory.subject` names where it is kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub org: bool,
     /// The record's vector, kept inside the engine for near-duplicate removal; never returned.
     #[serde(skip)]
     #[schemars(skip)]
@@ -1515,7 +1527,9 @@ pub enum ReviewAction {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewResult {
     pub id: Uuid,
-    /// `committed`, or `rejected` (also when a revision's predecessor is no longer current).
+    /// `committed`, or `rejected` (also when a revision's predecessor is no longer current);
+    /// `candidate` for a commitment held until fulfilled that the approval accepted as an
+    /// open promise.
     pub status: MemoryStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded: Option<Uuid>,

@@ -35,6 +35,14 @@ response fields are in the [API reference](api.md), the settings in [policy.md](
 The injection screen and redaction are not part of a type's gate: they apply to every write of
 every type (security baseline).
 
+A policy can hold `commitment` memory until it is fulfilled: every commitment is then a
+candidate with a due date, committed only when the connector of the ticket it names confirms
+it, and recalled as what it is (open, overdue or fulfilled). That is
+[`types.commitment.hold_until_fulfilled`](policy.md#commitments-held-until-fulfilled), which
+the support template sets. `document` memory in a subject the policy names as its
+[org partition](policy.md#the-org-partition) (help-centre articles) is read in recalls of
+other subjects too.
+
 **Gates**, loosest first:
 
 | Gate | What a write must pass |

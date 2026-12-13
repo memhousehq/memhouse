@@ -1,6 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-# What the "support" template sets through the tenant's policy when it is installed: newer
-# memories rank a little higher. The name and the scope of the spec are set at install.
-description: "Ranking of the support template: a small bonus for recent memories."
+# What the "support" template sets through the tenant's policy when it is installed (TPL-02).
+# The name and the scope of the spec are set at install.
+description: "Support template 2: commitments held until the ticketing connector confirms them, twelve months of conversations, PII redacted, help-centre articles as organisation knowledge."
 ranking:
+  # Newer memories rank a little higher.
   recency_weight: 0.05
+retention:
+  # Conversations are kept for twelve months.
+  episodic_days: 365
+redaction:
+  # PII redaction is on: e-mail addresses and telephone numbers, beside the secrets and
+  # payment details that are always redacted.
+  categories: [secret, card, ssn, iban, email, phone]
+recall:
+  # The org partition: where the Zendesk connector keeps help-centre articles when it is
+  # added under its default name (`memhouse provider add zendesk ... --object article`).
+  # A recall for a customer also searches it, for a caller who may read that subject.
+  org_subjects: ["zendesk:help_center:articles"]
+types:
+  commitment:
+    # A promise to a customer is a candidate with a due date until the ticket it names is
+    # solved (TR-TPL-05); not confirmed by its due date, it expires and is recalled as overdue.
+    hold_until_fulfilled: true
+    default_due_days: 14
+    manual_fulfilment: false

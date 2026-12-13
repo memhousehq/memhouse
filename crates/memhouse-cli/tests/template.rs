@@ -105,7 +105,7 @@ fn a_package_is_packed_signed_verified_and_published_without_a_database() {
     assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
     let (ok, stdout, stderr) = memhouse(&home, &["template", "list", "--available"], &trusted);
     assert!(ok, "{stderr}");
-    for expected in ["personal@1.0.0", "coding@1.0.0", "support@1.0.0", "sales@1.0.0", "success@1.0.0", "helpdesk@1.0.0"] {
+    for expected in ["personal@1.0.0", "coding@1.0.0", "support@2.0.0", "sales@1.0.0", "success@1.0.0", "helpdesk@1.0.0"] {
         assert!(stdout.contains(expected), "{expected} is missing:\n{stdout}");
     }
     assert!(stdout.lines().any(|l| l.contains("helpdesk@1.0.0") && l.contains("registry") && l.contains("trusted (")), "{stdout}");
@@ -135,10 +135,15 @@ fn a_package_is_packed_signed_verified_and_published_without_a_database() {
 #[test]
 fn the_built_in_templates_are_shown_and_up_still_takes_them_by_name() {
     let tmp = tempfile::tempdir().unwrap();
-    let (ok, stdout, stderr) = memhouse(tmp.path(), &["template", "show", "support@1.0.0"], &[]);
+    let (ok, stdout, stderr) = memhouse(tmp.path(), &["template", "show", "support@2.0.0"], &[]);
     assert!(ok, "{stderr}");
-    assert!(stdout.contains("support@1.0.0  Customer support") && stdout.contains("built in (trusted)") && stdout.contains("customer:<account-or-contact-id>"), "{stdout}");
+    assert!(stdout.contains("support@2.0.0  Customer support") && stdout.contains("built in (trusted)") && stdout.contains("customer:<account-or-contact-id>"), "{stdout}");
     assert!(stdout.contains("recency_weight: 0.05") && stdout.contains("every promise made to the customer as `commitment`"), "{stdout}");
+    // Version 2 (TPL-02): what it sets is in the policy it shows.
+    assert!(stdout.contains("hold_until_fulfilled: true") && stdout.contains("episodic_days: 365") && stdout.contains("org_subjects"), "{stdout}");
+    // Version 1 is no longer built in: a tenant that runs it keeps it in its install row.
+    let (ok, _, stderr) = memhouse(tmp.path(), &["template", "show", "support@1.0.0"], &[]);
+    assert!(!ok && stderr.contains("not found"), "{stderr}");
     let (ok, _, stderr) = memhouse(tmp.path(), &["template", "show", "support@9.9.9"], &[]);
     assert!(!ok && stderr.contains("not found"), "{stderr}");
     let (ok, stdout, _) = memhouse(tmp.path(), &["agents"], &[]);

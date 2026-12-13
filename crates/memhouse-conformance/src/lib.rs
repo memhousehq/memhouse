@@ -39,7 +39,7 @@ mod store;
 
 pub use authorizer::run_authorizer_kit;
 pub use models::{run_chat_kit, run_embedder_kit, run_reranker_kit};
-pub use provider::{run_provider_kit, ProviderFixture};
+pub use provider::{run_provider_kit, ProviderFixture, SettlingFixture};
 pub use queue::run_intake_queue_kit;
 pub use store::{run_store_kit, DIM as STORE_KIT_DIM};
 

@@ -352,7 +352,7 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                     (None, Some(e)) if e != said => format!("event {e}; said {said}"),
                     _ => format!("said {said}"),
                 };
-                let held = unconfirmed(m).map(|s| format!("; unconfirmed {s}")).unwrap_or_default();
+                let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default();
                 let old = earlier.get(&m.id).map(|d| format!("; earlier statement, see the one said {d}")).unwrap_or_default();
                 let mut from: Vec<usize> = sources(m).iter().filter_map(|id| number.get(id).copied()).collect();
                 from.sort();
@@ -370,7 +370,7 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
             .map(|(i, h)| {
                 let m = &h.memory;
                 let at = when(m);
-                let held = unconfirmed(m).map(|s| format!(", unconfirmed {s}")).unwrap_or_default();
+                let held = standing(m).map(|s| format!(", {s}")).unwrap_or_default() + org_mark(h);
                 let session = if h.working { ", this session" } else { "" };
                 let pack = m.language.as_deref().and_then(|l| langs.pack(l)).unwrap_or(langs.default_pack());
                 // A round is dated by when it was said; what it says happened "last week" is
@@ -450,6 +450,22 @@ fn unconfirmed(m: &Memory) -> Option<&str> {
     (m.status == MemoryStatus::Candidate).then(|| m.metadata.get("statement").and_then(|s| s.as_str()).unwrap_or("candidate"))
 }
 
+/// What a hit is when it is not simply a confirmed memory: a held plan or guess (PR-7), or a
+/// commitment held until fulfilled, which is said in full (TPL-02): an open or an overdue
+/// promise must not read as something that was done.
+fn standing(m: &Memory) -> Option<String> {
+    crate::commitment::words(m).or_else(|| unconfirmed(m).map(|s| format!("unconfirmed {s}")))
+}
+
+/// The mark of a hit from the org partition: the organisation's knowledge, not the subject's.
+fn org_mark(h: &Hit) -> &'static str {
+    if h.org {
+        ", organisation knowledge"
+    } else {
+        ""
+    }
+}
+
 fn render_plain(subject: &str, hits: &[Hit]) -> String {
     if hits.is_empty() {
         return format!("No relevant memories found for {subject}.");
@@ -460,7 +476,7 @@ fn render_plain(subject: &str, hits: &[Hit]) -> String {
             let m = &h.memory;
             let tags = if m.tags.is_empty() { String::new() } else { format!(" #{}", m.tags.join(" #")) };
             // A held plan or guess (`include_candidates`) must not read as a fact (PR-7).
-            let held = unconfirmed(m).map(|s| format!(", unconfirmed {s}")).unwrap_or_default();
+            let held = standing(m).map(|s| format!(", {s}")).unwrap_or_default() + org_mark(h);
             // The session's own scratchpad is context, not a ranked match.
             let session = if h.working { ", this session" } else { "" };
             format!("- [{}] ({}, {}{tags}{held}{session}) {}", m.id, m.kind, date(m), m.content.replace('\n', "\n  "))
@@ -480,7 +496,7 @@ fn render_markdown(subject: &str, hits: &[Hit]) -> String {
         .map(|(i, h)| {
             let m = &h.memory;
             let tags: String = m.tags.iter().map(|t| format!(" `#{t}`")).collect();
-            let held = unconfirmed(m).map(|s| format!(" · _unconfirmed {s}_")).unwrap_or_default();
+            let held = standing(m).map(|s| format!(" · _{s}_")).unwrap_or_default() + if h.org { " · _organisation knowledge_" } else { "" };
             let session = if h.working { " · _this session_" } else { "" };
             format!("{}. **{}** · {}{tags}{held}{session} · `{}`\n   {}", i + 1, m.kind, date(m), m.id, m.content.replace('\n', "\n   "))
         })
@@ -513,7 +529,10 @@ fn render_xml(subject: &str, hits: &[Hit]) -> String {
         .map(|h| {
             let m = &h.memory;
             let tags = if m.tags.is_empty() { String::new() } else { format!(" tags=\"{}\"", xml_escape(&m.tags.join(","))) };
-            let held = unconfirmed(m).map(|s| format!(" unconfirmed=\"{}\"", xml_escape(s))).unwrap_or_default();
+            let held = match crate::commitment::state(m) {
+                Some(c) => format!(" commitment=\"{}\" standing=\"{}\"", c.as_str(), xml_escape(&crate::commitment::words(m).unwrap_or_default())),
+                None => unconfirmed(m).map(|s| format!(" unconfirmed=\"{}\"", xml_escape(s))).unwrap_or_default(),
+            } + if h.org { " org=\"true\"" } else { "" };
             let session = if h.working { " session=\"this\"" } else { "" };
             format!("<memory id=\"{}\" kind=\"{}\" date=\"{}\"{tags}{held}{session}>{}</memory>", m.id, m.kind, date(m), xml_escape(&m.content))
         })
@@ -558,7 +577,20 @@ mod tests {
             language: None,
             stale_since: None,
         };
-        Hit { memory, score, keyword_rank: None, vector_rank: None, similarity: None, rerank_score: None, exact: false, working: false, embedding: None, features: None }
+        Hit {
+            memory,
+            score,
+            keyword_rank: None,
+            vector_rank: None,
+            similarity: None,
+            rerank_score: None,
+            exact: false,
+            working: false,
+            commitment: None,
+            org: false,
+            embedding: None,
+            features: None,
+        }
     }
 
     #[test]

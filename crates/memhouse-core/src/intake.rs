@@ -1033,6 +1033,25 @@ impl Engine {
             } else {
                 MemoryStatus::Committed
             };
+            if m.kind == MemoryKind::Commitment {
+                // What a commitment says of itself is its due date and the object that
+                // settles it; that it was fulfilled or expired is never a writer's to say
+                // (TR-TPL-05), whichever way the record came in.
+                crate::commitment::clean(&mut m.metadata);
+                // TPL-02: under the policy's hold a commitment is a candidate with a due date
+                // whoever wrote it and whatever the statement gate read it as. Quarantine and
+                // rejection stand. One that would also have waited for a reviewer (an
+                // untrusted source, a proposal under review) still does, as a promise.
+                if let Some(rules) = policy.of(MemoryKind::Commitment).commitments.as_ref().filter(|_| matches!(m.status, MemoryStatus::Committed | MemoryStatus::Candidate)) {
+                    crate::commitment::hold(m, rules, untrusted || reviewed);
+                    let due = crate::commitment::due_at(m).map(crate::commitment::stamp).unwrap_or_default();
+                    it.note = Some(if untrusted || reviewed {
+                        format!("held as an open commitment, due {due}; it waits for a reviewer to accept it as a promise, and is fulfilled only when its connector confirms it (TR-TPL-05)")
+                    } else {
+                        format!("held as an open commitment, due {due}: it is fulfilled only when its connector confirms it (TR-TPL-05)")
+                    });
+                }
+            }
         }
         Ok(())
     }

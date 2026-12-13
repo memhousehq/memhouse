@@ -248,7 +248,7 @@ enum Class {
     Approver,
     /// No order of strictness: the most specific layer wins.
     Tuning,
-    /// Retention: the org layer's alone.
+    /// Retention, how commitments are held and the org partition: the org layer's alone.
     OrgOnly,
 }
 
@@ -261,11 +261,12 @@ fn class(path: &str) -> Class {
         "write_gate.quarantine_injection" | "recall.audit_reads" => Class::On,
         p if p.starts_with("redaction.actions.") => Class::Action,
         p if p.starts_with("retention.") => Class::OrgOnly,
+        "recall.org_subjects" => Class::OrgOnly,
         p if p.starts_with("types.") => match p.rsplit('.').next().unwrap_or_default() {
             "gate" => Class::Gate,
             "agent_private" => Class::On,
             "approver" => Class::Approver,
-            "retention_days" | "ttl_secs" => Class::OrgOnly,
+            "retention_days" | "ttl_secs" | "hold_until_fulfilled" | "default_due_days" | "manual_fulfilment" => Class::OrgOnly,
             _ => Class::Tuning,
         },
         _ => Class::Tuning,

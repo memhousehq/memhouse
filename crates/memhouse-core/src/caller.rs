@@ -500,12 +500,27 @@ impl Caller {
             req.kinds = Some(d.kinds.clone());
         }
         req.actor = Some(self.who.id().into());
+        // TPL-02, the org partition: the subjects the policy names are searched too, each
+        // only when the authorizer lets this caller recall it, with that decision's labels.
+        // Not being let is not a refusal of this recall, so nothing is audited as one: the
+        // caller asked for its subject and gets it.
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
+        let mut org = vec![];
+        for o in policy.policy.recall.org_subjects.iter().filter(|o| Some(*o) != req.subject.as_ref()) {
+            let mut a = AccessRequest::new(Operation::Recall).subject(o);
+            a.kinds = req.kinds.clone().unwrap_or_default();
+            let od = self.engine.authorizer.authorize(&self.who, &a).await;
+            if od.allowed && od.tenant == d.tenant {
+                org.push(crate::engine::OrgRead { subject: o.clone(), denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy) });
+            }
+        }
         let ctx = crate::engine::RecallContext {
             principal: self.who.id().into(),
             user: self.who.user.clone(),
             denied_labels: d.denied_labels,
             authorizer: self.engine.authorizer.name().into(),
             shared_agents: d.shared_agents,
+            org: Some(org),
         };
         self.engine.recall_with(req, ctx).await
     }
@@ -531,6 +546,7 @@ impl Caller {
             denied_labels: d.denied_labels.clone(),
             authorizer: self.engine.authorizer.name().into(),
             shared_agents: d.shared_agents.clone(),
+            org: Some(vec![]),
         };
         self.engine.file_touched_with(req, &d, ctx, mark).await
     }
@@ -720,6 +736,29 @@ impl Caller {
             ReviewAction::Reject => (self.engine.reject(self.tenant(), m.id, self.who.id(), req.reason.as_deref().unwrap_or("rejected by a reviewer")).await?, None),
         };
         Ok(ReviewResult { id: m.id, status, superseded, rephrased_from: None })
+    }
+
+    /// Apply what a connector reported about an outside object to the commitments that name
+    /// it (TR-TPL-05), as this caller: each commitment is changed only if the authorizer lets
+    /// the caller write in its subject, under its labels and scope, as it would a revision.
+    /// One the caller may not change is left as it is and counted in `refused`; the refusal
+    /// is audited by the authorizer (`access.denied`), as every refused write is. `found` is
+    /// what [`Engine::commitments_linked`] read for `req`.
+    pub async fn commitments_settle(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        found: Vec<Memory>,
+        fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<crate::commitment::SettleReport> {
+        let mut allowed = vec![];
+        for m in found.iter().filter(|m| m.tenant == self.tenant()) {
+            match self.decide(&AccessRequest::new(Operation::Revise).record(m)).await {
+                Ok(_) => allowed.push(m.id),
+                Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, &found).await
     }
 
     /// The records waiting for a reviewer (GOV-11): candidates and quarantined records of the

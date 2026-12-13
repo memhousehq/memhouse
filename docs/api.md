@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.18.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.19.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 the policy dry run: `POST /v1/policies/dry-run` and `dry_run` on a spec version; 1.18 the policy draft: `POST /v1/policies/draft`). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 the policy dry run: `POST /v1/policies/dry-run` and `dry_run` on a spec version; 1.18 the policy draft: `POST /v1/policies/draft`; 1.19 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -211,7 +211,7 @@ Body (`RememberRequest`):
 | `kind` | kind | | defaults to `semantic`. `working`, `episodic`, `semantic`, `preference`, `procedural`, `commitment`, `document` or `taxonomic`; each [type has its own gate](memory-types.md#the-types) |
 | `tags` | string[] | | used as recall filters |
 | `occurred_at` | time | | event time; defaults to now |
-| `valid_to` | time | | when it stops being true, e.g. an expiry or due date |
+| `valid_to` | time | | when it stops being true, e.g. an expiry or due date. For a [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled) it is read as the due date and not kept as `valid_to` |
 | `expires_at` | time | | when it stops being recalled; `working` memory defaults to now + `[memory] working_ttl_secs` |
 | `labels` | string[] | | sensitivity labels; `[governance] denied_labels` keeps them out of recall |
 | `scope` | object | | `{org, team, agent, user, session}`: where the memory applies. `session` ties it to a session: `working` memory in a session is that session's scratchpad and is returned only to recalls that name it; a record of another type is hidden from other sessions but, in API v1, still returned to a recall that names no session ([working memory](memory-types.md#working-memory-and-sessions)) |
@@ -220,7 +220,7 @@ Body (`RememberRequest`):
 | `structured` | `{record_type, attrs}` | | the queryable form of a record (an order, a ticket); same id as the text |
 | `code_refs` | `{path, blob_hash}[]` | | files the memory is about, each with its content hash (the git blob hash, `git hash-object <path>`). When a file changes, the memory is [stale](#code). Paths are stored relative to the repository root with `/` separators (`./src//a.rs` becomes `src/a.rs`); a path that leaves the repository (`..`) is refused. At most 200 |
 | `source` | string | | defaults to the actor |
-| `metadata` | object | | stored as given |
+| `metadata` | object | | stored as given, with one exception since 1.19: of `metadata.commitment` on a `commitment` only `due_at` (RFC 3339) and `ref` (`{provider, object, id}` or `"provider:object:id"`) are the writer's; every other key of it is the server's and is dropped, and one of the two that cannot be read is a `400` |
 | `supersedes` | uuid | | replace this memory; prefer [`revise`](#post-v1revise-supersede-a-memory) |
 | `wait` | bool | | wait for the write gate (at most `[intake] wait_timeout_ms`, 10 s) and answer with its decision; default `false` |
 | `tenant`, `actor` | string | | |
@@ -434,6 +434,8 @@ How to read a hit:
 | `plan.windows` | time phrases the query analysis found, and the window each was read as |
 | `plan.exact` | record identifiers in the query ("A-1001", "#4521") looked up exactly |
 | `exact` | the hit is a structured record matched exactly (HYB-02), not by similarity; exact hits come first |
+| `commitment` | since 1.19, on a [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `open` (a promise not yet confirmed; `memory.status` is `candidate`), `expired` (not confirmed by its due date) or `fulfilled` (its connector confirmed it). Under a policy that holds commitments, the subject's open commitments and those overdue for at most 30 days are listed first, soonest due first, not ranked against the query, in at most half of `k` and at most 5 places. **An `open` or `expired` hit is not a fact:** it says what was promised, not what was done. Absent on every other hit |
+| `org` | since 1.19: the hit is from the [org partition](policy.md#the-org-partition) the tenant's policy names (`recall.org_subjects`), such as a help-centre article: the organisation's knowledge, not a memory of the recall's subject. `memory.subject` says where it is kept. Org hits take the last places, at most a quarter of `k`, and only for a caller who may recall that subject. Absent otherwise |
 | `working` | the hit is working memory of the recall's session (`scope.session`): listed before everything else, newest first, not ranked against the query. With `"kinds": ["working"]` the whole answer comes from the session cache |
 | `degraded` | set when retrieval failed or overran `[memory] recall_timeout_ms` (450 ms, so the answer comes within 500 ms): `hits` is then empty and not a real answer (PERF-07). Carry on without memory; don't retry in a loop. |
 
@@ -797,6 +799,22 @@ new record keeps the reviewed record's `structured` form and `code_refs`.
 
 **A quarantined record** can be rejected, or rephrased and approved. It is never committed as
 it stands: `commit` without `content` answers `409`.
+
+**A commitment held until fulfilled** (since 1.19, where the tenant's policy sets
+`types.commitment.hold_until_fulfilled`) is not committed by a review: its
+[connector confirms it](policy.md#commitments-held-until-fulfilled). `commit` on an open
+commitment answers `409` (and is audited as `commitment.refuse`), unless the policy sets
+`manual_fulfilment`, in which case the record is committed with the reviewer in
+`metadata.commitment.fulfilled_by`. `commit` on one that waits for a reviewer accepts it as
+an open promise: the answer's `status` is `candidate`, and recall lists it from then on.
+`commit` with `content` replaces it with the new wording, which is an open commitment with
+the same due date and reference (`status: "candidate"`). `reject` works as for any candidate.
+
+```bash
+curl -s localhost:7077/v1/review -H "authorization: Bearer $KEY" -H "content-type: application/json" \
+  -d '{"id":"01a2707e-5c1b-7d23-9a44-0b6f1e2d3c4a","action":"commit"}'
+# {"error":"memory 01a2707e-… is an open commitment: it is fulfilled when the connector of its ticket confirms it, not by a reviewer (types.commitment.manual_fulfilment is off); reject it if it was a mistake","code":"conflict"}
+```
 
 ```bash
 curl -s localhost:7077/v1/review -H "authorization: Bearer $KEY" -H "content-type: application/json" \
@@ -1306,7 +1324,7 @@ curl -s -X POST http://127.0.0.1:7077/v1/templates/support/install \
   "active": {
     "id": "0d0c4a8e-7c0f-4c57-9d0f-3f6f1c0a9b1e",
     "name": "support",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "title": "Customer support",
     "digest": "<64 hex characters>",
     "signer": "builtin",

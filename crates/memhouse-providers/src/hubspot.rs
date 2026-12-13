@@ -191,9 +191,9 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         kind: KIND,
         objects: vec![
-            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported },
-            ObjectType { name: "company", owns_subject: true, deletions: Deletions::Reported },
-            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported },
+            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "company", owns_subject: true, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported, settles: false },
         ],
         default_base_url: Some(DEFAULT_BASE_URL),
     }
@@ -286,7 +286,14 @@ pub fn item_of(kind: &str, o: &Value, owner: Option<String>) -> Option<ExternalI
         }
         _ => return None,
     }
-    Some(ExternalItem { object: ObjectRef::new(kind, id), owner: owner.map(|c| ObjectRef::new("contact", c)), updated_at: time(o, "updatedAt"), facts, partial: false })
+    Some(ExternalItem {
+        object: ObjectRef::new(kind, id),
+        owner: owner.map(|c| ObjectRef::new("contact", c)),
+        updated_at: time(o, "updatedAt"),
+        facts,
+        partial: false,
+        settles: None,
+    })
 }
 
 impl HubSpot {

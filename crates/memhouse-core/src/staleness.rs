@@ -440,7 +440,20 @@ pub(crate) fn recallable_now(m: &Memory, reader: &Decision, now: DateTime<Utc>) 
 }
 
 fn unranked(memory: Memory) -> Hit {
-    Hit { memory, score: 0.0, keyword_rank: None, vector_rank: None, similarity: None, rerank_score: None, exact: false, working: false, embedding: None, features: None }
+    Hit {
+        memory,
+        score: 0.0,
+        keyword_rank: None,
+        vector_rank: None,
+        similarity: None,
+        rerank_score: None,
+        exact: false,
+        working: false,
+        commitment: None,
+        org: false,
+        embedding: None,
+        features: None,
+    }
 }
 
 impl Engine {
@@ -594,6 +607,8 @@ impl Engine {
                 denied_labels: ctx.denied_labels.clone(),
                 authorizer: ctx.authorizer.clone(),
                 shared_agents: ctx.shared_agents.clone(),
+                // A file's related memories are the repository's own.
+                org: Some(vec![]),
             };
             let linked_ids: HashSet<Uuid> = result.memories.iter().chain(&result.needs_revalidation).map(|l| l.memory.id).collect();
             result.related = self.recall_with(ask, ctx).await?.hits.into_iter().map(|h| h.memory).filter(|m| !linked_ids.contains(&m.id)).collect();
@@ -630,7 +645,14 @@ impl Engine {
             propose_only: false,
             shared_agents: vec![],
         };
-        let ctx = RecallContext { principal: req.actor.clone().unwrap_or_else(|| "api".into()), user: None, denied_labels, authorizer: "operator".into(), shared_agents: vec![] };
+        let ctx = RecallContext {
+            principal: req.actor.clone().unwrap_or_else(|| "api".into()),
+            user: None,
+            denied_labels,
+            authorizer: "operator".into(),
+            shared_agents: vec![],
+            org: Some(vec![]),
+        };
         self.file_touched_with(req, &reader, ctx, true).await
     }
 
