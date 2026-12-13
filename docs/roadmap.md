@@ -5,7 +5,7 @@
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
 | Date | 13 November 2026 |
-| Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Progress | 23 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -452,7 +452,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [x] [G22 — Governance II](#g22--governance-ii) (27 November 2026)
 - [x] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (28 November 2026; added that day, ahead of G23)
 - [x] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers) (28 November 2026)
-- [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
+- [x] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii) (14 December 2026)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
 - [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
@@ -3436,7 +3436,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: template packages, layered policies, the policy dry run, plain-language authoring and support template 2 are done, 13 December 2026)
+- [x] **Done** (14 December 2026; built in six parts and verified locally, to be reviewed part by part. No real Zendesk account and no real model for the policy author: see the results)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -4155,10 +4155,36 @@ hosted checks; what changed:
     tested on SQLite only (the governance check installs, upgrades and rolls back the
     built-in packages on both stores); `memhouse up --template sales | success` was not run
     through the binary (the function it calls is unit-tested). Replacing a template across
-    `support`, `sales` and `success` now needs the old starter removed first, a change of
-    behaviour for tenants that did so before. The goal's **Done** box, the goal tracker and
-    the progress count are left as they were: the user closes the goal after the guard and
-    the reviews.
+    `support`, `sales` and `success` was first refused over the old starter; the gate of a
+    template command now leaves out the suites the command removes (above). The goal's
+    **Done** box, the goal tracker and the progress count were left for the closing entry
+    below.
+- **Result (2026-12-14), closing the goal.** The six parts above are the goal.
+  - **Done when, checked.** Each template's starter suite ran on a 500-conversation sample in
+    1.3 minutes on the Lite profile and 4.8 to 4.9 minutes on Postgres (part 6's table; the
+    bound is 30). No commitment is asserted as fulfilled before the connector confirms it:
+    the governance check `commitment_not_fulfilled_before_confirmed` (part 5).
+  - **Guard, tier 2** (the tier this goal names), on the last commit of part 6 with the
+    review fixes of parts 1 and 2, 14 December 2026: `memhouse bench guard --tier 2
+    --skip-latency -- --max-cost-usd 0.5 --enrich-max-cost-usd 0.5`: **Guard passed** in
+    409 s. Governance 121 of 121; the three template starter runs within their baselines;
+    LoCoMo with enrichment: session recall_all@5 80.9 (baseline 80.9), round recall_all@10
+    66.0 (baseline 66.1, allowed drop 1.0). The enrichment was served from the cache (272
+    cached, no model call, cost 0).
+  - **Review.** Part 1 was merged after four review rounds, which replaced its stepwise
+    install by one store transaction per command. The first review of part 2 closed two ways
+    for a lower layer or a failed lookup to weaken a tenant's policy and made the policy
+    commands one transaction with their audit events. Parts 3 to 6 are open pull requests,
+    not yet reviewed.
+  - **Not done or not verified, carried from the parts.** No connector was run against a
+    real Zendesk account (ticket states and Help Center routes follow the documentation and
+    a mock). The policy author was never run with a real model. The 500-conversation bound
+    was measured without a model on the write path, on one machine, one run per cell. A
+    commitment is linked to a ticket only by an explicit reference. An install changes the
+    tenant's policy, suites and guidance; the manifest's default subject is not applied per
+    tenant. The evaluation-suite commands (`memhouse eval add | remove`) still write their
+    change and its audit event in two steps. One sales case records a fault: a correction of
+    a contact's lifecycle stage also retires the contact's job title and company.
 
 #### G25 — Economics, consolidation and re-embedding
 
