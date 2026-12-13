@@ -536,6 +536,34 @@ async fn shopify_deletions_are_found_by_comparison_and_an_incomplete_listing_era
 }
 
 #[tokio::test]
+async fn allowing_deletions_compares_again_although_no_comparison_is_due() {
+    // An hour between comparisons: after the first sync none is due.
+    let w = world(|c| c.providers.reconcile_interval_secs = 3600).await;
+    w.add("shopify").await;
+    for i in 0..10 {
+        w.account.create("customer", json!({ "first_name": format!("C{i}"), "last_name": "Roe" }));
+    }
+    assert_eq!(w.sync("shopify").await.state.status, "ok");
+    w.account.cap_listing(Some(3));
+    let opts = RunOptions::of(&w.engine.cfg.providers);
+    let blocked = w.syncer.sync(None, "shopify", RunOptions { reconcile: true, ..opts }).await.unwrap();
+    assert_eq!((blocked.state.status.as_str(), blocked.state.last.erased), ("blocked", 0), "{:?}", blocked.state.error);
+    // The retry the refusal names, without `--reconcile`: it is not skipped as not due.
+    let allowed = w.syncer.sync(None, "shopify", RunOptions { allow_mass_delete: true, ..opts }).await.unwrap();
+    assert_eq!((allowed.state.status.as_str(), allowed.state.last.erased), ("ok", 7), "{:?}", allowed.state.error);
+}
+
+#[tokio::test]
+async fn a_credential_too_short_to_be_cut_from_an_error_is_not_used() {
+    let w = world(|_| {}).await;
+    w.add("hubspot").await;
+    let short = w.syncer.clone().with_env(HashMap::from([("CRM_TOKEN".to_string(), "abc".to_string())]));
+    let r = short.sync(None, "hubspot", RunOptions::of(&w.engine.cfg.providers)).await.unwrap();
+    assert_eq!(r.state.status, "error");
+    assert!(r.state.error.as_deref().is_some_and(|e| e.contains("CRM_TOKEN") && e.contains("fewer than 4") && !e.contains("abc")), "{:?}", r.state.error);
+}
+
+#[tokio::test]
 async fn a_rate_limit_in_the_middle_of_the_listing_of_ids_does_not_start_it_over() {
     let w = world(|_| {}).await;
     w.add("shopify").await;

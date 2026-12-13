@@ -435,6 +435,10 @@ impl Syncer {
             return Err("the stored configuration names no valid environment variable for the credential".into());
         }
         let secret = (self.env)(name).ok_or_else(|| format!("the environment variable {name} is not set: it holds this provider's credential"))?;
+        // A value too short to be cut from an echoed error is not used at all (GOV-13).
+        if secret.len() < memhouse_core::provider::MIN_SECRET_LEN {
+            return Err(format!("the environment variable {name} holds fewer than {} characters: that is not this provider's credential", memhouse_core::provider::MIN_SECRET_LEN));
+        }
         crate::build(&rec.kind, &rec.config, Secret::new(secret), self.http.clone()).map_err(|e| format!("{e:#}"))
     }
 
@@ -624,7 +628,10 @@ impl Syncer {
         }
         let mut blocked = None;
         if failure.is_none() && done && rec.config.propagate_deletions {
+            // `--allow-deletions` answers a blocked comparison, which leaves `reconciled_at` as
+            // it was: the retry compares again whatever the interval says.
             let due = opts.reconcile
+                || opts.allow_mass_delete
                 || self.engine.cfg.providers.reconcile_interval_secs == 0
                 || rec.state.reconciled_at.is_none_or(|t| (started - t).num_seconds() >= self.engine.cfg.providers.reconcile_interval_secs as i64);
             let compared: Vec<&ObjectType> = d.objects.iter().filter(|o| o.deletions == Deletions::Snapshot).collect();

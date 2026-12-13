@@ -149,8 +149,10 @@ A provider's settings hold the **name of an environment variable**, never a cred
 - A variable that is not set ends the sync with `the environment variable HUBSPOT_TOKEN is not
   set`.
 - Whatever the outside system sends back in an error is cut to 200 characters, and the
-  credential (also in its Base64 form, as HTTP Basic sends it) is replaced by `[secret]`
-  before the text is kept.
+  credential (also its Base64 form, and for HTTP Basic the Base64 of `user:credential` that is
+  sent) is replaced by `[secret]` before the text is kept.
+- A variable that holds fewer than 4 characters ends the sync with an error: so short a value
+  could not be cut from an error without garbling it, and is no credential of these systems.
 - A provider follows no redirect, and follows a "next page" URL only on its own base URL's
   host.
 - The base URL is `https://`. Plain `http://` is accepted only for this machine itself
@@ -309,7 +311,8 @@ it lists every customer id that exists and deletes the mapped ones that are gone
 a comparison that would delete more than `max_delete_fraction` of the mapped customers (20%;
 at least one is always allowed) deletes nothing, ends the sync `blocked`, and writes a
 `provider.reconcile_refused` audit event. If the deletions are real, run
-`memhouse provider sync <name> --allow-deletions`.
+`memhouse provider sync <name> --allow-deletions`. That run compares the ids again whether or
+not a comparison is due: a blocked comparison is not counted as done.
 
 ## The external-id map
 
