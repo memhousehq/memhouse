@@ -2,7 +2,7 @@
 //! Template installs on Postgres (G24, schema v14). Every value from a caller is bound.
 
 use crate::PgStore;
-use crate::{policy_activate_on, policy_active_versions_on, policy_approve_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
+use crate::{policy_activate_on, policy_active_versions_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
 use sqlx::Row;
 use uuid::Uuid;
@@ -33,17 +33,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS mh_template_install_active_idx ON mh_template_
 CREATE INDEX IF NOT EXISTS mh_template_install_tenant_idx ON mh_template_install (tenant, installed_at DESC);
 "#;
 
+/// A policy version an install row names. The column is wider than a version: a value that
+/// is none (a row written by something else than this store) is an error that names the
+/// row, never another version (a rollback would activate it).
+fn version_of(r: &sqlx::postgres::PgRow, id: Uuid, column: &str) -> anyhow::Result<Option<u32>> {
+    r.try_get::<Option<i64>, _>(column)?.map(|v| memhouse_core::template_install::policy_version_of(id, column, v)).transpose()
+}
+
 fn install_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<TemplateInstall> {
     let status: String = r.try_get("status")?;
+    let id: Uuid = r.try_get("id")?;
     Ok(TemplateInstall {
-        id: r.try_get("id")?,
+        id,
         tenant: r.try_get("tenant")?,
         name: r.try_get("name")?,
         version: r.try_get("version")?,
         digest: r.try_get("digest")?,
         signer: r.try_get("signer")?,
-        policy_version: r.try_get::<Option<i64>, _>("policy_version")?.map(|v| v as u32),
-        policy_prior: r.try_get::<Option<i64>, _>("policy_prior")?.map(|v| v as u32),
+        policy_version: version_of(r, id, "policy_version")?,
+        policy_prior: version_of(r, id, "policy_prior")?,
         suites: serde_json::from_value(r.try_get("suites")?)?,
         settings: serde_json::from_value(r.try_get("settings")?)?,
         guidance: r.try_get("guidance")?,
@@ -60,7 +68,14 @@ fn install_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<TemplateInstall> {
 /// `policy_approve`, `policy_activate`, `eval_suite_put`, `eval_suite_delete`), and held
 /// until the transaction ends: under it the conditions of a commit are read and its rows
 /// written with no other such write in between.
+///
+/// Before it, the tenant's erasure lock, shared, as every write of a tenant's rows takes it
+/// (`TENANT_ERASE_SHARED`): the last step of a tenant erasure holds that lock exclusively
+/// while it removes the tenant's suites and installs table by table, so a commit is whole
+/// before that step or whole after it, never between two of its deletes. Always in this
+/// order, and the erasure takes only the first: the two cannot wait for each other.
 pub(crate) async fn tenant_lock(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<()> {
+    sqlx::query(crate::governance::TENANT_ERASE_SHARED).bind(tenant).execute(&mut *tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(7270007, hashtext($1))").bind(tenant).execute(&mut *tx).await?;
     Ok(())
 }
@@ -77,9 +92,11 @@ impl PgStore {
         if active != c.if_active {
             return Err(changed("the tenant's active template install"));
         }
-        // The last activation of each layer: the tenant-wide policy's, then the layers under it.
-        let (org, mut under): (Vec<_>, Vec<_>) = policy_active_versions_on(&mut tx, tenant).await?.into_iter().partition(|(layer, _)| layer.is_empty());
-        if org.first().map(|(_, version)| *version) != c.if_policy {
+        // The tenant-wide policy: the last activation itself, not only its version (a
+        // version that was left and activated again since is not what the command's policy
+        // was compared with). Then the layers under it, by the version each has active.
+        let mut under: Vec<_> = policy_active_versions_on(&mut tx, tenant).await?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
+        if policy_base_on(&mut tx, tenant).await? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
         }
         if let Some(expected) = &c.if_layers {
@@ -93,6 +110,13 @@ impl PgStore {
         for (name, expected) in &c.if_suites {
             if suite_hash_on(&mut tx, tenant, name).await? != *expected {
                 return Err(changed(&format!("the registered suite {name}")));
+            }
+        }
+        // The whole set the regression gate replayed, before this commit changes any of it.
+        if let Some(gated) = &c.if_gate_suites {
+            let now: Vec<(String, String)> = sqlx::query_as("SELECT name, hash FROM mh_eval_suite WHERE tenant = $1").bind(tenant).fetch_all(&mut *tx).await?;
+            if !memhouse_core::template_install::same_suites(gated, &now) {
+                return Err(changed("the set of the tenant's registered suites"));
             }
         }
 

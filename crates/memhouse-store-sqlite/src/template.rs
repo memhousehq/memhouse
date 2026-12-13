@@ -3,24 +3,32 @@
 //! store's.
 
 use crate::records::audit_in;
-use crate::store::{policy_activate_in, policy_active_versions_in, policy_approve_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
+use crate::store::{policy_activate_in, policy_active_versions_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
 use crate::util::*;
 use crate::SqliteStore;
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
 use rusqlite::{params, Row, TransactionBehavior};
 use uuid::Uuid;
 
+/// A policy version an install row names. The column holds any integer (a migration writes
+/// what its source had): one that is no version is an error that names the row, never
+/// another version (a rollback would activate it).
+fn version_of(r: &Row, id: Uuid, column: &str) -> anyhow::Result<Option<u32>> {
+    r.get::<_, Option<i64>>(column)?.map(|v| memhouse_core::template_install::policy_version_of(id, column, v)).transpose()
+}
+
 fn install_of(r: &Row) -> anyhow::Result<TemplateInstall> {
     let status: String = r.get("status")?;
+    let id = uuid_of(&r.get::<_, String>("id")?)?;
     Ok(TemplateInstall {
-        id: uuid_of(&r.get::<_, String>("id")?)?,
+        id,
         tenant: r.get("tenant")?,
         name: r.get("name")?,
         version: r.get("version")?,
         digest: r.get("digest")?,
         signer: r.get("signer")?,
-        policy_version: r.get::<_, Option<i64>>("policy_version")?.map(|v| v as u32),
-        policy_prior: r.get::<_, Option<i64>>("policy_prior")?.map(|v| v as u32),
+        policy_version: version_of(r, id, "policy_version")?,
+        policy_prior: version_of(r, id, "policy_prior")?,
         suites: serde_json::from_str(&r.get::<_, String>("suites")?)?,
         settings: serde_json::from_str(&r.get::<_, String>("settings")?)?,
         guidance: r.get("guidance")?,
@@ -58,9 +66,11 @@ impl SqliteStore {
         if active != c.if_active.map(|u| u.to_string()) {
             return Err(changed("the tenant's active template install"));
         }
-        // The last activation of each layer: the tenant-wide policy's, then the layers under it.
-        let (org, mut under): (Vec<_>, Vec<_>) = policy_active_versions_in(&tx, tenant)?.into_iter().partition(|(layer, _)| layer.is_empty());
-        if org.first().map(|(_, version)| *version) != c.if_policy {
+        // The tenant-wide policy: the last activation itself, not only its version (a
+        // version that was left and activated again since is not what the command's policy
+        // was compared with). Then the layers under it, by the version each has active.
+        let mut under: Vec<_> = policy_active_versions_in(&tx, tenant)?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
+        if policy_base_in(&tx, tenant)? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
         }
         if let Some(expected) = &c.if_layers {
@@ -74,6 +84,13 @@ impl SqliteStore {
         for (name, expected) in &c.if_suites {
             if suite_hash_in(&tx, tenant, name)? != *expected {
                 return Err(changed(&format!("the registered suite {name}")));
+            }
+        }
+        // The whole set the regression gate replayed, before this commit changes any of it.
+        if let Some(gated) = &c.if_gate_suites {
+            let now: Vec<(String, String)> = rows(&tx, "SELECT name, hash FROM mh_eval_suite WHERE tenant = ?1", [tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if !memhouse_core::template_install::same_suites(gated, &now) {
+                return Err(changed("the set of the tenant's registered suites"));
             }
         }
 

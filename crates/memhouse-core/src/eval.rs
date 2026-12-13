@@ -1177,10 +1177,35 @@ impl Engine {
             return Ok(None);
         }
         let active = self.policy_for(tenant).await?;
+        self.eval_gate_over(tenant, active, candidate, &suites, record).await
+    }
+
+    /// The regression gate between two policies the caller names, over the suites the caller
+    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
+    /// or registered for the tenant by now. For a caller that commits the change under the
+    /// condition that both still are the tenant's (a template command). `None` when `suites`
+    /// is empty or the gate is turned off.
+    pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+        self.eval_gate_over(tenant, active, candidate, suites, true).await
+    }
+
+    /// The gate's comparison of `candidate` with `active` on `suites`; with `record`, its
+    /// replays are stored.
+    async fn eval_gate_over(
+        &self,
+        tenant: &str,
+        active: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+        record: bool,
+    ) -> anyhow::Result<Option<GateReport>> {
+        if !self.cfg.eval.gate || suites.is_empty() {
+            return Ok(None);
+        }
         let limits = self.cfg.eval.limits();
         let fingerprint = self.fingerprint();
         let (mut findings, mut replays) = (vec![], vec![]);
-        for s in &suites {
+        for s in suites {
             // The active policy's replay of these items by this engine is reused when it exists.
             let known = self.store.eval_runs(tenant, Some(&s.name), 50).await?;
             let reusable = |r: &EvalRun| r.suite_hash == s.hash && r.policy_version == active.version && r.fingerprint == fingerprint && r.gate_passed != Some(false);
