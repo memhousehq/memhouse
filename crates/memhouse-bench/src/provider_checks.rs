@@ -35,6 +35,8 @@ use memhouse_providers::testing::MockAccount;
 use memhouse_store_postgres::PgOptions;
 use serde_json::json;
 use std::collections::HashMap;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::layer::SubscriberExt;
 
 type Outcome = anyhow::Result<(bool, String, String)>;
 
@@ -106,10 +108,13 @@ struct World {
 async fn world(base: &Engine, url: &str, tweak: impl FnOnce(&mut memhouse_core::Config)) -> anyhow::Result<World> {
     let e = engine_on(base, url, PgOptions::default(), |c| {
         c.providers.reconcile_interval_secs = 0;
+        // The installation's own page budget would end the fixtures' syncs `partial`.
+        c.providers.max_pages_per_run = memhouse_core::config::ProvidersConfig::default().max_pages_per_run;
         tweak(c)
     })
     .await?;
-    let account = MockAccount::start(TOKEN).await;
+    // A port that cannot be bound is the check's error, reported after the scratch is dropped.
+    let account = MockAccount::try_start(TOKEN).await?;
     let syncer = Syncer::new(e.clone())?.with_env(HashMap::from([(ENV.to_string(), TOKEN.to_string())]));
     Ok(World { e, account, syncer })
 }
@@ -154,9 +159,11 @@ async fn principal_gate(base: &Engine, url: String) -> Outcome {
         problems.push(format!("the first sync ended {}: {:?}", first.state.status, first.state.error));
     }
     let mut written = 0;
+    let mut stored = vec![];
     for id in [&plain, &injected, &card] {
         for m in w.records(&format!("hubspot:contact:{id}")).await? {
             written += 1;
+            stored.push(m.id);
             if m.provenance.agent.as_deref() != Some(rec.principal_id.as_str()) || m.source != "provider:hubspot" {
                 problems.push(format!("record {} was written by {:?} with source {}", m.id, m.provenance.agent, m.source));
             }
@@ -188,6 +195,11 @@ async fn principal_gate(base: &Engine, url: String) -> Outcome {
     let foreign: Vec<&AuditEvent> = log.iter().filter(|a| a.action.starts_with("memory.") && a.actor != rec.principal_id).collect();
     if !foreign.is_empty() || !log.iter().any(|a| a.action.starts_with("memory.") && a.actor == rec.principal_id) {
         problems.push(format!("{} write events are not the provider principal's", foreign.len()));
+    }
+    // Each stored record has its own write event: one audited write does not stand for another.
+    let unaudited = stored.iter().filter(|id| !log.iter().any(|a| a.action.starts_with("memory.") && a.memory_id == Some(**id) && a.actor == rec.principal_id)).count();
+    if unaudited > 0 {
+        problems.push(format!("{unaudited} of {} stored records have no write event of the provider principal", stored.len()));
     }
 
     // The scope: narrowed by an administrator, the provider writes and erases nothing.
@@ -399,7 +411,15 @@ async fn deletion_hold(base: &Engine, url: String) -> Outcome {
     if w.e.store.deletions(T, None, 50).await?.iter().filter(|d| d.value == subject).count() != 1 || waiting.state.last.created != 0 {
         problems.push("a sync during the hold asked for the deletion again, or wrote something".into());
     }
-    w.e.hold_release(T, hold.id, "counsel").await?;
+    let (_, _, unfinished) = w.e.hold_release(T, hold.id, "counsel").await?;
+    if let Some(why) = unfinished {
+        problems.push(format!("the release did not carry out the held deletion: {why}"));
+    }
+    // The same request, completed: rows that are gone do not show that.
+    let requests: Vec<DeletionStatus> = w.e.store.deletions(T, None, 50).await?.into_iter().filter(|d| d.value == subject).map(|d| d.status).collect();
+    if requests != [DeletionStatus::Completed] {
+        problems.push(format!("after the release the deletion requests of the subject are {requests:?}, not one completed"));
+    }
     let left = w.records(&subject).await?.len();
     w.sync("hubspot").await?;
     let rows = w.e.store.external_ids_of(T, "hubspot", "contact", &id).await?;
@@ -432,10 +452,28 @@ async fn secret_hygiene(base: &Engine, url: String) -> Outcome {
     }
     // A credential the account refuses and echoes back.
     let wrong = "gov-wrong-credential-0c7d5e21";
-    let refused = w.syncer.clone().with_env(HashMap::from([(ENV.to_string(), wrong.to_string())])).sync(None, "hubspot", opts).await?;
+    // The log lines of the refusal are read too: the sync warns with the error's text.
+    let logs = crate::telemetry_checks::Capture::default();
+    let refused = w
+        .syncer
+        .clone()
+        .with_env(HashMap::from([(ENV.to_string(), wrong.to_string())]))
+        .sync(None, "hubspot", opts)
+        .with_subscriber(tracing_subscriber::registry().with(logs.clone()))
+        .await?;
     if refused.state.status != "unauthorized" {
         problems.push(format!("a refused credential ended the sync {}", refused.state.status));
     }
+    let logged = logs.text();
+    if !logged.contains("provider sync") {
+        problems.push("the refused sync logged nothing, so its log line was not read".into());
+    }
+    // What the refusal saved, read before a later sync writes over it.
+    let saved = w.e.store.provider_get(T, "hubspot").await?;
+    if !saved.as_ref().is_some_and(|p| p.state.status == "unauthorized" && p.state.error.is_some()) {
+        problems.push("the refusal was not saved with its error".into());
+    }
+    let saved = serde_json::to_string(&saved)?;
     w.account.throttle(1, 30);
     let limited = w.sync("hubspot").await?;
     let ok = w.sync("hubspot").await?;
@@ -449,6 +487,8 @@ async fn secret_hygiene(base: &Engine, url: String) -> Outcome {
         ("what the API lists", serde_json::to_string(&w.e.provider_infos(T).await?)?),
         ("the sync results", format!("{unset:?}{refused:?}{limited:?}{ok:?}")),
         ("the stored records", serde_json::to_string(&w.e.list(None, None, None, 1000, 0, true).await?)?),
+        ("the state the refusal saved", saved),
+        ("the log lines of the refusal", logged),
     ];
     for (place, text) in &places {
         for secret in [TOKEN, wrong] {
@@ -575,9 +615,16 @@ async fn import_bound(base: &Engine, url: String) -> Outcome {
     let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
     let mut problems = vec![];
     let mut ratios = vec![];
-    for (format, text) in [(Format::Mem0, reference::MEM0), (Format::Zep, reference::ZEP), (Format::Chatlog, reference::CHATLOG), (Format::Chatlog, reference::CONVERSATIONS)] {
+    // The record counts are those of the files (docs/importers.md), not what a report says of
+    // itself: a mapper that drops a record before counting it would report 100%.
+    for (format, text, records) in
+        [(Format::Mem0, reference::MEM0, 412), (Format::Zep, reference::ZEP, 620), (Format::Chatlog, reference::CHATLOG, 201), (Format::Chatlog, reference::CONVERSATIONS, 24)]
+    {
         let r = import::run(&e, format, text, &Options { dry_run: true, ..Default::default() }, "gov").await?;
         ratios.push(format!("{} {:.2}%", format.as_str(), r.mapped_ratio * 100.0));
+        if r.total != records {
+            problems.push(format!("{}: the report counts {} records, the file has {records}", format.as_str(), r.total));
+        }
         if r.mapped_ratio < 0.99 || r.mapped + r.unmapped.len() != r.total {
             problems.push(format!("{}: {} of {} records mapped", format.as_str(), r.mapped, r.total));
         }
