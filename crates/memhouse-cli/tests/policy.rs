@@ -128,17 +128,29 @@ fn a_draft_is_checked_from_its_arguments_before_a_database_is_opened() {
     }
     let (ok, help, _) = memhouse(&home, &["policy", "propose", "--help"]);
     assert!(ok && help.contains("--from-draft") && help.contains("--accept-gaps"), "{help}");
+    // Nobody answers at the database's address, and the embedder is an HTTP one at the same
+    // address that is asked nothing before the database is open: the two commands below that
+    // go on to the engine fetch no model, and this test leaves the machine for nothing.
     let nowhere = |args: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_memhouse"))
             .args(args)
             .env("MEMHOUSE_HOME", &home)
             .env_remove("MEMHOUSE_CONFIG")
             .env("MEMHOUSE_DATABASE_URL", "postgres://127.0.0.1:1/nobody-answers")
+            .env("MEMHOUSE_EMBEDDING_PROVIDER", "openai")
+            .env("MEMHOUSE_EMBEDDING_BASE_URL", "http://127.0.0.1:1/v1")
+            .env_remove("MEMHOUSE_EMBEDDING_API_KEY_ENV")
+            .env("MEMHOUSE_RERANK", "0")
+            .env("MEMHOUSE_ENRICH", "0")
+            .env("HF_HOME", home.join("hub"))
             .output()
             .expect("run memhouse");
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
     let opened = |stderr: &str| stderr.contains("starting the memory engine");
+    // It got as far as the database, and no further; no model was fetched on the way.
+    let at_the_database =
+        |stderr: &str| opened(stderr) && stderr.contains("cannot connect to Postgres") && !stderr.to_lowercase().contains("download") && !home.join("hub").exists();
     // A text is needed, from one place, within the limit.
     let (ok, stderr) = nowhere(&["policy", "draft"]);
     assert!(!ok && stderr.contains("--text") && !opened(&stderr), "{stderr}");
@@ -157,7 +169,7 @@ fn a_draft_is_checked_from_its_arguments_before_a_database_is_opened() {
     assert!(!ok && stderr.contains("name a team or an agent, not both") && !opened(&stderr), "{stderr}");
     // A text within bounds is taken on to the engine.
     let (ok, stderr) = nowhere(&["policy", "draft", "--file", words.to_str().unwrap(), "--no-llm", "--team", "support"]);
-    assert!(!ok && opened(&stderr), "{stderr}");
+    assert!(!ok && at_the_database(&stderr), "{stderr}");
 
     // `propose` takes a spec file or a saved draft, not both and not neither; the
     // acknowledgement belongs to a draft.
@@ -192,5 +204,5 @@ fn a_draft_is_checked_from_its_arguments_before_a_database_is_opened() {
     let saved = tmp.path().join("draft.json");
     std::fs::write(&saved, draft("drafted", serde_json::json!({"name": "drafted", "scope": {"tenant": "default"}, "retention": {"episodic_days": 90}}))).unwrap();
     let (ok, stderr) = nowhere(&["policy", "propose", "--from-draft", saved.to_str().unwrap()]);
-    assert!(!ok && opened(&stderr), "{stderr}");
+    assert!(!ok && at_the_database(&stderr), "{stderr}");
 }
