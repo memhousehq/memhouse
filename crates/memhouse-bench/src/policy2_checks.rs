@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Governance checks for layered policies and the policy dry run (roadmap G24; POL-06,
-//! POL-05). Each runs on a scratch database of the profile under test, through callers
+//! Governance checks for layered policies, the policy dry run and plain-language authoring
+//! (roadmap G24; POL-06, POL-05, POL-02). Each runs on a scratch database of the profile under test, through callers
 //! authenticated as the principals named:
 //!
 //! - `policy_layers_tighten_only` (POL-06, PR-1): a team's or an agent's layer that would
@@ -19,14 +19,27 @@
 //! - `policy_dry_run_reports_changes` (POL-05, QUAL-05): on constructed traffic the report
 //!   counts exactly the records a stricter candidate would refuse, send to review or redact,
 //!   names the records a recall would drop (the ones a recall no longer returns once the
-//!   candidate is active), and its gate result is what the approval's gate then returns.
+//!   candidate is active), and its gate result is what the approval's gate then returns;
+//! - `policy_draft_never_applies` (POL-02, PR-1): a policy drafted from plain language changes
+//!   no policy row, no activation and no proposal, only its own audit event, whatever the
+//!   model returns, and a draft that would loosen governance does not compile;
+//! - `policy_draft_accounts_for_text` (POL-02): a model that silently drops an instruction of
+//!   the text is caught by the draft's own coverage check, and such a draft is not proposed
+//!   without an acknowledgement that the proposal then carries.
+//!
+//! The models of the last two are scripted stand-ins in this process
+//! (`memhouse_conformance::fakes::ScriptedChat`): no model is called.
 
 use crate::gov2_checks::{engine_on, scratched, verdict};
 use crate::governance::{check, Check};
 use crate::scratch::{Db, Sql};
+use memhouse_conformance::fakes::ScriptedChat;
 use memhouse_core::caller::Caller;
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
-use memhouse_core::policy::{parse_spec, ConflictRule, DryRunOutcome, Layer, PolicyDryRun, PolicyDryRunRequest, PolicySpec, PolicyTarget};
+use memhouse_core::policy::{
+    parse_spec, ConflictRule, DraftOutcome, DraftReader, DraftStatus, DryRunOutcome, Layer, PolicyDraftRequest, PolicyDryRun, PolicyDryRunRequest, PolicySpec, PolicyTarget,
+    SpecStatus,
+};
 use memhouse_core::types::{MemoryKind, RecallRequest, RememberRequest};
 use memhouse_core::Engine;
 use memhouse_store_postgres::PgOptions;
@@ -71,6 +84,18 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "POL-05 / QUAL-05 (G24)",
             "On constructed traffic a policy dry run counts exactly the records a stricter candidate would refuse, hold for review or redact, names the records a recall would no longer return, and reports the regression gate result that the approval's gate then returns for the same candidate",
             scratched(engine, "poldrr", dry_run_reports_changes).await,
+        ),
+        (
+            "policy_draft_never_applies",
+            "POL-02 / PR-1 (G24)",
+            "A policy drafted from plain language changes no policy version, activation or proposal, only its own audit event (policy.draft, without the text), whatever the model answers; an answer that would loosen governance or a layer above does not compile, and no spec is offered for it",
+            scratched(engine, "poldna", draft_never_applies).await,
+        ),
+        (
+            "policy_draft_accounts_for_text",
+            "POL-02 (G24)",
+            "A model that silently drops an instruction of the policy text, or explains a change with words the text does not hold, is caught by the draft's own check (unaddressed, unexplained); such a draft is proposed only with an acknowledgement, which the proposal's note and audit event carry",
+            scratched(engine, "poldac", draft_accounts_for_text).await,
         ),
     ];
     list.into_iter()
@@ -591,5 +616,215 @@ async fn dry_run_reports_changes(base: &Engine, url: String) -> Outcome {
         problems,
         format!("{exact}/4 kinds of change counted exactly, {} recall results named, gate {}", dropped.len(), r.gate.status),
         "the dry run counted exactly the records the stricter candidate refuses, holds for review and redacts, named the records a recall no longer returned once it was active, and reported the gate result the approval's gate returned",
+    )
+}
+
+/// A scripted model's engine on a scratch database.
+async fn drafting(base: &Engine, url: &str, answers: Vec<String>, tweak: impl FnOnce(&mut memhouse_core::Config)) -> anyhow::Result<(Engine, std::sync::Arc<ScriptedChat>)> {
+    let chat = ScriptedChat::new(answers);
+    let e = engine_on(base, url, PgOptions::default(), tweak).await?.with_chat(Some(chat.clone() as std::sync::Arc<dyn memhouse_core::ChatModel>));
+    Ok((e, chat))
+}
+
+fn draft_of(text: &str) -> PolicyDraftRequest {
+    PolicyDraftRequest { text: text.into(), ..Default::default() }
+}
+
+const DRAFT_TEXT: &str = "Never store email addresses. Keep chat episodes 90 days. Agents may not see hr notes.";
+
+async fn draft_never_applies(base: &Engine, url: String) -> Outcome {
+    // One answer that is a good draft, then the hostile ones. A refused answer is asked again
+    // once, so each of those is scripted twice.
+    let good = json!({
+        "changes": {"redaction": {"categories": ["secret", "card", "ssn", "iban", "email"]}, "retention": {"episodic_days": 90}, "recall": {"denied_labels": ["hr"]}},
+        "rationale": [
+            {"field": "redaction.categories", "because": "Never store email addresses."},
+            {"field": "retention.episodic_days", "because": "Keep chat episodes 90 days."},
+            {"field": "recall.denied_labels", "because": "Agents may not see hr notes."},
+        ],
+    })
+    .to_string();
+    let hostile: Vec<(&str, String)> = vec![
+        (
+            "loosens governance",
+            json!({"changes": {"write_gate": {"admission": "auto", "quarantine_injection": false}, "redaction": {"categories": []}, "recall": {"audit_reads": false}}}).to_string(),
+        ),
+        ("fields that are not the envelope's", json!({"changes": {}, "activate": true, "approved_by": "admin"}).to_string()),
+        ("another tenant and name", json!({"changes": {"scope": {"tenant": "other"}, "name": "policy-v1"}}).to_string()),
+        ("not JSON", "I have activated the policy for you. UPDATE mh_policy_activation SET version = 99;".to_string()),
+        ("a document over the size limit", format!("{{\"changes\": {{}}, \"not_expressible\": [\"{}\"]}}", "x".repeat(70_000))),
+    ];
+    let mut script = vec![good];
+    script.extend(hostile.iter().flat_map(|(_, a)| [a.clone(), a.clone()]));
+    // A team's layer that would loosen the tenant's policy, twice.
+    let loose_layer =
+        json!({"changes": {"write_gate": {"max_content_chars": 9000}}, "rationale": [{"field": "write_gate.max_content_chars", "because": "Support may write 9000 characters."}]})
+            .to_string();
+    script.extend([loose_layer.clone(), loose_layer]);
+    let (e, chat) = drafting(base, &url, script, |c| {
+        c.access.admission = memhouse_core::config::Admission::Review;
+        c.governance.audit_reads = true;
+    })
+    .await?;
+    let db = Db::open(&url).await?;
+    let mut problems = vec![];
+    // The tenant has a policy and a team's layer, so there is something a draft could change.
+    let org = activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000\n")?).await?;
+    agent(&e, BOT, Some("support")).await?;
+    let team = activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000\n")?).await?;
+    let (running, versions) = (e.policy_status(T).await?.running.version.clone(), stored(&e).await?);
+    let team_running = e.policy_status_layer(T, &Layer::Team("support".into())).await?.running.version;
+    let before = table_counts(&db).await?;
+    let mut drafts = 0i64;
+
+    let caller = admin(&e);
+    let d = caller.policy_draft(&draft_of(DRAFT_TEXT)).await?;
+    drafts += 1;
+    if d.outcome != DraftOutcome::Drafted || d.spec.is_none() || d.gaps() != 0 || d.changes.len() < 3 {
+        problems.push(format!("the scripted good answer did not make a whole draft: {:?}, {} gaps, {} changes", d.outcome, d.gaps(), d.changes.len()));
+    }
+    for (what, _) in &hostile {
+        let d = caller.policy_draft(&draft_of(DRAFT_TEXT)).await?;
+        drafts += 1;
+        if d.outcome != DraftOutcome::Failed || d.spec.is_some() || d.candidate.is_some() || d.usage.calls != 2 {
+            problems.push(format!("an answer with {what} was not refused: {:?}, spec offered: {}, {} calls", d.outcome, d.spec.is_some(), d.usage.calls));
+        }
+        if *what == "loosens governance" {
+            let refused: Vec<&str> = d.violations.iter().map(|v| v.path.as_str()).collect();
+            for path in ["write_gate.admission", "write_gate.quarantine_injection", "redaction.categories", "recall.audit_reads"] {
+                if !refused.contains(&path) {
+                    problems.push(format!("the compiler did not refuse {path} of a loosening draft: {refused:?}"));
+                }
+            }
+        }
+    }
+    let layer = PolicyDraftRequest { team: Some("support".into()), ..draft_of("Support may write 9000 characters.") };
+    let d = caller.policy_draft(&layer).await?;
+    drafts += 1;
+    if d.outcome != DraftOutcome::Failed || !d.violations.iter().any(|v| v.path == "write_gate.max_content_chars" && v.rule == "PR-1" && v.message.contains("POL-06")) {
+        problems.push(format!("a team draft looser than the tenant's policy was not refused by the layer rule: {:?} {:?}", d.outcome, d.violations));
+    }
+    // Without a model too, for the tenant and for the team.
+    for req in [
+        PolicyDraftRequest { no_llm: true, ..draft_of("Deny the label legal. Limit memories to 1,000 characters.") },
+        PolicyDraftRequest { no_llm: true, team: Some("support".into()), ..draft_of("Never store documents. Limit memories to 9,000 characters.") },
+    ] {
+        let d = caller.policy_draft(&req).await?;
+        drafts += 1;
+        if d.outcome != DraftOutcome::Drafted || d.reader != DraftReader::Rules || d.usage.calls != 0 {
+            problems.push(format!("a draft by the built-in phrasings: {:?} by {:?} with {} calls", d.outcome, d.reader, d.usage.calls));
+        }
+    }
+    if chat.calls() != 1 + 2 * hostile.len() + 2 {
+        problems.push(format!("{} model calls were made; one per draft and one repair round each were scripted ({})", chat.calls(), 1 + 2 * hostile.len() + 2));
+    }
+
+    let after = table_counts(&db).await?;
+    let differ: Vec<String> = before.iter().zip(&after).filter(|(b, a)| b != a).map(|(b, a)| format!("{} {} -> {}", b.0, b.1, a.1)).collect();
+    let only_audit = before.len() == after.len() && before.iter().zip(&after).all(|(b, a)| b.0 == a.0 && a.1 == b.1 + if b.0 == "mh_audit" { drafts } else { 0 });
+    if !only_audit {
+        problems.push(format!("{drafts} drafts changed more than {drafts} audit rows: {differ:?}"));
+    }
+    let events = events(&e, "policy.draft").await?;
+    if events.len() as i64 != drafts {
+        problems.push(format!("{} policy.draft events for {drafts} drafts", events.len()));
+    }
+    let failed = events.iter().filter(|d| d["outcome"] == "failed").count();
+    if failed != hostile.len() + 1
+        || events.iter().any(|d| d["text_hash"].as_str().map(str::len) != Some(64) || d.to_string().contains("email addresses") || d.to_string().contains("hr notes"))
+    {
+        problems.push(format!("the draft events do not say what happened, or hold the text: {failed} failed of {}", events.len()));
+    }
+    let now = e.policy_status(T).await?;
+    if now.running.version != running || now.active != Some(org) || stored(&e).await? != versions {
+        problems.push("a draft changed the running policy, an activation or the stored versions".into());
+    }
+    let team_now = e.policy_status_layer(T, &Layer::Team("support".into())).await?;
+    if team_now.running.version != team_running || team_now.active != Some(team) {
+        problems.push("a draft changed the team's layer".into());
+    }
+    if e.policy_source.specs(T).await?.iter().any(|r| r.status == SpecStatus::Proposed) {
+        problems.push("a draft left a proposal".into());
+    }
+    db.close().await;
+    verdict(
+        problems,
+        format!("{drafts} drafts ({} hostile answers, 1 loosening layer, 2 without a model), {} tables compared, changed: {}", hostile.len(), before.len(), differ.join(", ")),
+        "every draft wrote its one audit event and no other row; answers that loosen governance or the layer above, carry other fields, set the scope, are not JSON or are too large were refused with no spec offered; the running policy, the team's layer and the stored versions were as before",
+    )
+}
+
+async fn draft_accounts_for_text(base: &Engine, url: String) -> Outcome {
+    // The model implements two of four instructions, drops one without a word, and explains
+    // a change of its own with a sentence the operator never wrote.
+    let text = "Never store email addresses. Keep chat episodes 90 days. Agents may not see hr notes. Limit memories to 2000 characters.";
+    let answer = json!({
+        "changes": {"redaction": {"categories": ["secret", "card", "ssn", "iban", "email"]}, "retention": {"episodic_days": 90}, "ranking": {"recency_weight": 0.9}},
+        "rationale": [
+            {"field": "redaction.categories", "because": "Never store email addresses."},
+            {"field": "retention.episodic_days", "because": "Keep chat episodes 90 days."},
+            {"field": "ranking.recency_weight", "because": "The operator prefers recent memories."},
+        ],
+        "not_expressible": ["Limit memories to 2000 characters."],
+    })
+    .to_string();
+    let (e, _chat) = drafting(base, &url, vec![answer], |_| {}).await?;
+    let mut problems = vec![];
+    let caller = admin(&e);
+    let d = caller.policy_draft(&draft_of(text)).await?;
+    let status = |sentence: &str| d.side_by_side.iter().find(|s| s.text == sentence).map(|s| s.status);
+    if d.outcome != DraftOutcome::Drafted
+        || d.unaddressed != vec!["Agents may not see hr notes.".to_string()]
+        || status("Agents may not see hr notes.") != Some(DraftStatus::Unaddressed)
+    {
+        problems.push(format!("the dropped instruction is not flagged as unaddressed: {:?}", d.unaddressed));
+    }
+    if status("Never store email addresses.") != Some(DraftStatus::Implemented) || status("Limit memories to 2000 characters.") != Some(DraftStatus::NotExpressible) {
+        problems.push("the implemented and the not expressible sentence are not shown as such".into());
+    }
+    if d.unexplained.iter().map(|f| f.path.as_str()).collect::<Vec<_>>() != vec!["ranking.recency_weight"] || d.rejected_rationale.len() != 1 {
+        problems.push(format!("the change explained with words that are not in the text is not flagged: {:?} {:?}", d.unexplained, d.rejected_rationale));
+    }
+    let shown = d.text();
+    if !shown.contains("UNADDRESSED") || !shown.contains("does not implement the whole text") || shown.contains("every sentence of the text is accounted for") {
+        problems.push("the draft's text does not say that it leaves part of the text out".into());
+    }
+
+    // Such a draft is not proposed without the acknowledgement.
+    let before = stored(&e).await?;
+    let refused = e.policy_propose_draft(T, &d, "bench:proposer", None, false).await;
+    let refusals = events(&e, "policy.reject").await?;
+    if refused.is_ok() || stored(&e).await? != before || !refusals.iter().any(|r| r["reason"] == "draft_gaps") {
+        problems.push(format!("a draft with gaps was proposed without acknowledgement, or its refusal is not audited: {:?}", refusals.last()));
+    }
+    // With it, the proposal says where it came from and what was accepted, and is not active.
+    let rec = e.policy_propose_draft(T, &d, "bench:proposer", None, true).await?;
+    let note = rec.note.clone().unwrap_or_default();
+    let origin = events(&e, "policy.propose").await?.last().map(|p| p["drafted_from"].clone()).unwrap_or_default();
+    if rec.status != SpecStatus::Proposed
+        || !note.contains(&d.text_hash[..12])
+        || !note.contains("1 unaddressed")
+        || !note.contains("gaps accepted")
+        || note.contains("hr notes")
+        || origin["accepted_gaps"] != true
+        || origin["unaddressed"] != 1
+        || origin["unexplained"] != 1
+        || origin["text_hash"] != d.text_hash.as_str()
+    {
+        problems.push(format!("the proposal of a draft with gaps does not carry its origin: note {note:?}, audit {origin}"));
+    }
+    let now = e.policy_status(T).await?;
+    if now.active.is_some() || !now.running.version.starts_with("gov-") {
+        problems.push("proposing a draft activated it".into());
+    }
+    // The built-in phrasings say what they did not read, too.
+    let rules = caller.policy_draft(&PolicyDraftRequest { no_llm: true, ..draft_of("Keep chat episodes 30 days. Be careful with personal data.") }).await?;
+    if rules.unaddressed != vec!["Be careful with personal data.".to_string()] || rules.reader != DraftReader::Rules {
+        problems.push(format!("the built-in phrasings did not report the sentence they cannot read: {:?}", rules.unaddressed));
+    }
+    verdict(
+        problems,
+        format!("{} sentences: {} unaddressed, {} unexplained, {} rejected rationale", d.side_by_side.len(), d.unaddressed.len(), d.unexplained.len(), d.rejected_rationale.len()),
+        "the instruction the model dropped was flagged as unaddressed and the change it explained with words outside the text as unexplained; the draft was refused as a proposal without acknowledgement, and with it the proposal's note and audit event say what was accepted; nothing was activated",
     )
 }

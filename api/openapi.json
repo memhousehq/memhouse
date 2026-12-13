@@ -2413,6 +2413,367 @@
         },
         "type": "object"
       },
+      "PolicyDraft": {
+        "description": "A drafted policy for review (POL-02). Nothing was stored or activated to make it.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "candidate": {
+            "description": "The compiled policy they would run under with the candidate active (`draft-…`,\n`layers-…`); absent for a failed draft.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changes": {
+            "description": "The settings that differ between `current` and `candidate`.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyChange"
+            },
+            "type": "array"
+          },
+          "conflicts": {
+            "description": "The conflicts of the candidate with other layers (POL-06).",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
+          "current": {
+            "description": "The compiled policy the layer's callers run under now.",
+            "type": "string"
+          },
+          "errors": {
+            "description": "Why the last answer could not be read; empty unless the draft failed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "layer": {
+            "description": "`org`, `team:<id>` or `agent:<id>`.",
+            "type": "string"
+          },
+          "loosens": {
+            "description": "The changes that make a governance setting looser than what runs now (still within the\nfloor, or the candidate would not compile).",
+            "items": {
+              "$ref": "#/components/schemas/PolicyChange"
+            },
+            "type": "array"
+          },
+          "model": {
+            "description": "The model that read the text; absent for the rules.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "not_expressible": {
+            "description": "What the text asks that a policy spec cannot say, as the reader listed it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PolicyDraftOutcome"
+          },
+          "reader": {
+            "$ref": "#/components/schemas/PolicyDraftReader"
+          },
+          "rejected_rationale": {
+            "description": "Rationale entries that were not accepted: a quote that is not in the text, or a field\nthat is not one of a spec.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDraftRejected"
+            },
+            "type": "array"
+          },
+          "repair": {
+            "description": "What the first answer was refused for, where a repair round was made.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "side_by_side": {
+            "description": "Each sentence of the text beside the fields it produced.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDraftSentence"
+            },
+            "type": "array"
+          },
+          "spec": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicySpec"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The candidate spec, in the form `policy validate`, `dry-run` and `propose` read; absent\nfor a failed draft."
+          },
+          "spec_hash": {
+            "description": "The hash a proposal of the candidate is stored with.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "text_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text_hash": {
+            "description": "SHA-256 of the text. The text itself is in `side_by_side`, and in no audit event.",
+            "type": "string"
+          },
+          "unaddressed": {
+            "description": "Sentences nothing in the draft accounts for. A gap: the draft does not implement the text.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "unexplained": {
+            "description": "Changed fields no accepted rationale explains. A gap: the draft does more than the text says.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDraftField"
+            },
+            "type": "array"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/PolicyDraftUsage"
+          },
+          "violations": {
+            "description": "Why the last answer did not compile; empty unless the draft failed.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyViolation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tenant",
+          "layer",
+          "outcome",
+          "text_hash",
+          "text_chars",
+          "reader",
+          "usage",
+          "current",
+          "changes",
+          "side_by_side",
+          "unaddressed",
+          "unexplained",
+          "not_expressible",
+          "at"
+        ],
+        "type": "object"
+      },
+      "PolicyDraftField": {
+        "description": "A field of the candidate spec and its value.",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "value": {
+            "description": "The value in the candidate; null where the draft removes the field."
+          }
+        },
+        "required": [
+          "path",
+          "value"
+        ],
+        "type": "object"
+      },
+      "PolicyDraftOutcome": {
+        "oneOf": [
+          {
+            "const": "drafted",
+            "description": "A candidate spec that compiles and differs from the layer's current one.",
+            "type": "string"
+          },
+          {
+            "const": "no_change",
+            "description": "The candidate compiles and is the layer's current spec: nothing in the text became a change.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "No compiling spec could be produced; `violations` and `errors` say why.",
+            "type": "string"
+          }
+        ]
+      },
+      "PolicyDraftReader": {
+        "description": "What read the text.",
+        "oneOf": [
+          {
+            "const": "model",
+            "description": "The configured chat model.",
+            "type": "string"
+          },
+          {
+            "const": "rules",
+            "description": "The phrasings of the language packs; no model was called.",
+            "type": "string"
+          }
+        ]
+      },
+      "PolicyDraftRejected": {
+        "description": "A rationale entry of the answer that was not accepted, and why.",
+        "properties": {
+          "because": {
+            "type": "string"
+          },
+          "field": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "because",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "PolicyDraftRequest": {
+        "additionalProperties": false,
+        "description": "`POST /v1/policies/draft`, `memhouse policy draft`.",
+        "properties": {
+          "agent": {
+            "description": "Draft an agent's layer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The name of the drafted spec, where the layer has no spec yet (default `drafted`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "no_llm": {
+            "default": false,
+            "description": "Read the text with the built-in phrasings only, also where a model is configured.",
+            "type": "boolean"
+          },
+          "team": {
+            "description": "Draft a team's layer instead of the tenant-wide policy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The policy in plain language. At most `[policy] draft_max_text_chars` characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "type": "object"
+      },
+      "PolicyDraftSentence": {
+        "description": "One row of the side-by-side view: a sentence of the text and the fields it produced.",
+        "properties": {
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyDraftField"
+            },
+            "type": "array"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/PolicyDraftStatus"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "status"
+        ],
+        "type": "object"
+      },
+      "PolicyDraftStatus": {
+        "description": "What the draft made of one sentence of the text.",
+        "oneOf": [
+          {
+            "const": "implemented",
+            "description": "At least one changed field is said to implement it.",
+            "type": "string"
+          },
+          {
+            "const": "already_in_force",
+            "description": "The fields said to implement it already have these values: the draft changes nothing for it.",
+            "type": "string"
+          },
+          {
+            "const": "not_expressible",
+            "description": "Listed as something a policy spec cannot say.",
+            "type": "string"
+          },
+          {
+            "const": "unaddressed",
+            "description": "Nothing in the draft accounts for it.",
+            "type": "string"
+          }
+        ]
+      },
+      "PolicyDraftUsage": {
+        "description": "The model calls of one draft: at most two.",
+        "properties": {
+          "calls": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost_usd": {
+            "description": "US dollars, where the model reported a cost or a price is configured.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "prompt_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "calls",
+          "prompt_tokens",
+          "completion_tokens"
+        ],
+        "type": "object"
+      },
       "PolicyDryRun": {
         "description": "The difference report of a policy dry run (POL-05).",
         "properties": {
@@ -7258,7 +7619,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.17.0"
+    "version": "1.18.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -10345,6 +10706,106 @@
           "policy"
         ],
         "x-stability": "stable"
+      }
+    },
+    "/v1/policies/draft": {
+      "post": {
+        "description": "Preview (1.18, POL-02). Reads a policy written in plain language (`text`) and returns a candidate spec for the tenant's policy, or for a team's or agent's layer (`team`, `agent`), with what a reviewer needs: the settings that differ from what runs now, each sentence of the text beside the fields it produced (`side_by_side`), the conflicts with other layers, and the flags `unaddressed` (sentences nothing in the draft accounts for), `unexplained` (changed fields no sentence is given for), `not_expressible`, `rejected_rationale` and `loosens`. Nothing is stored or activated: the one row written is the audit event `policy.draft`, which holds the hash of the text, not the text. The text is read by the server's configured chat model (at most two calls per draft), or by built-in phrasings where none is configured or with `no_llm`; the model's answer is parsed strictly and compiled like any spec, so a draft cannot loosen governance. `outcome` is `failed`, with `violations` or `errors` and no `spec`, when no compiling spec could be produced; that is a `200`. A text that is empty or longer than `[policy] draft_max_text_chars` is `400`. Propose the returned `spec` with `POST /v1/policies`. Needs `policy:propose`.",
+        "operationId": "draftPolicy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDraft"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Draft a policy spec from plain language, for review",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/policies/dry-run": {

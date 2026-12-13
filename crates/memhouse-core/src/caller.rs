@@ -157,6 +157,14 @@ impl Caller {
         self.engine.policy_propose(self.tenant(), &req.spec, self.who.id(), req.note.as_deref()).await
     }
 
+    /// Draft a policy spec from plain language (POL-02): nothing is stored or activated, and
+    /// the caller is named in the draft's audit event. It needs what proposing the result
+    /// needs, `policy:propose`: the draft shows the layer's current spec and what runs.
+    pub async fn policy_draft(&self, req: &crate::policy::PolicyDraftRequest) -> anyhow::Result<crate::policy::PolicyDraft> {
+        self.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
+        self.engine.policy_draft(self.tenant(), req, self.who.id()).await
+    }
+
     /// Evaluate a spec against the tenant's recent traffic and its suites without changing
     /// anything (POL-05). It needs what a proposal needs, `policy:propose`: the report tells
     /// what the tenant wrote and asked, in counts and record ids. Content is shown only with

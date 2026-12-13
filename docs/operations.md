@@ -1040,7 +1040,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_rerank_skipped_total` | reason: deadline, failed | recalls that asked for reranking and returned the fused results without it (`[rerank] timeout_ms` passed, or the reranker failed) |
 | `memhouse_refused_total` | kind: auth, access; reason | 401s by reason, 403s by rule |
 | `memhouse_enrich_jobs`, `memhouse_enrich_queue_lag_seconds` | state | queue depth and the age of the oldest pending job |
-| `memhouse_enrich_cost_usd_total`, `memhouse_enrich_tokens_total` | type | LLM spend |
+| `memhouse_enrich_cost_usd_total`, `memhouse_enrich_tokens_total` | type; purpose | LLM spend. The series without `purpose` are enrichment's; `purpose="policy_draft"` are the calls of [`memhouse policy draft`](policy.md#authoring-in-plain-language) |
 | `memhouse_enrich_tier_total` | tier: rules, small, large | sessions by the tier that produced their facts |
 | `memhouse_enrich_tier_capped_total` | | escalations held back by the tenant's share |
 | `memhouse_build_info` | version, api_version | |

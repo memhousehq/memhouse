@@ -82,6 +82,77 @@
         }
       ]
     },
+    "PolicyPhrases": {
+      "additionalProperties": false,
+      "description": "The phrasings the policy author reads without a model (POL-02): an operator's sentence such\nas \"Keep chat episodes 90 days\" that says one setting of a policy spec unambiguously.\nPatterns (whole expressions), each matched against one whole sentence of the text; the\nnamed groups say what the sentence is about. A sentence no pattern matches is reported as\nnot addressed, never guessed. This reads an operator's authoring text on request only: it\nis not part of any write or recall.",
+      "properties": {
+        "categories": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "What a redaction category is called: the phrase, lower case, and the category\n(`secret`, `card`, `ssn`, `iban`, `email`, `phone`, `ip`).",
+          "type": "object"
+        },
+        "deny_label": {
+          "default": [],
+          "description": "\"nobody may see hr notes\": the group `label` is denied on recall.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "forbid_kind": {
+          "default": [],
+          "description": "\"never store documents\": the group `kind` (a key of `kinds`) is no longer allowed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kinds": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "What a memory type is called: the phrase, lower case, and the type (`episodic`,\n`semantic`, `preference`, `procedural`, `commitment`, `document`, `taxonomic`,\n`working`).",
+          "type": "object"
+        },
+        "max_chars": {
+          "default": [],
+          "description": "\"limit memories to 2000 characters\": the group `chars`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "redact": {
+          "default": [],
+          "description": "\"never store card numbers\": the group `category` (a key of `categories`) is redacted.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "retention": {
+          "default": [],
+          "description": "\"keep chat episodes 90 days\": the groups `kind` (a key of `kinds`) and `days`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "review": {
+          "default": [],
+          "description": "\"all writes wait for review\": admission becomes `review`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Query": {
       "additionalProperties": false,
       "description": "The words that split a question about several things into sub-queries (HYB-03).",
@@ -484,6 +555,20 @@
     "name": {
       "description": "The language's name, in English.",
       "type": "string"
+    },
+    "policy": {
+      "$ref": "#/$defs/PolicyPhrases",
+      "default": {
+        "categories": {},
+        "deny_label": [],
+        "forbid_kind": [],
+        "kinds": {},
+        "max_chars": [],
+        "redact": [],
+        "retention": [],
+        "review": []
+      },
+      "description": "How a policy written in plain language is read without a model (POL-02). Optional: a\npack without it leaves such a text to the model."
     },
     "query": {
       "$ref": "#/$defs/Query",

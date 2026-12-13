@@ -702,6 +702,34 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
         expect(r.status == 400 && r.body["code"] == "invalid_request", format!("dry run of {why}: {} {}", r.status, r.body));
     }
 
+    // Plain-language authoring (G24, API 1.18): a draft is a document for review and stores
+    // nothing. `no_llm` on every call here: this check never asks a model.
+    let specs_before = api.call("GET", "/v1/policies", "/v1/policies", None, &[]).await?.body["specs"].as_array().map(Vec::len);
+    let d = api.post("/v1/policies/draft", json!({"text": "Deny the label api-check-draft. Be kind to customers.", "no_llm": true})).await?;
+    expect(
+        d.status == 200
+            && d.body["layer"] == "org"
+            && d.body["outcome"] == "drafted"
+            && d.body["reader"] == "rules"
+            && d.body["usage"]["calls"] == 0
+            && d.body["spec"]["recall"]["denied_labels"].as_array().is_some_and(|l| l.iter().any(|x| x == "api-check-draft"))
+            && d.body["side_by_side"][0]["status"] == "implemented"
+            && d.body["unaddressed"] == json!(["Be kind to customers."])
+            && d.body["changes"].as_array().is_some_and(|c| c.iter().any(|c| c["path"] == "recall.denied_labels")),
+        format!("policy draft: {} {}", d.status, d.body),
+    );
+    let s = api.call("GET", "/v1/policies", "/v1/policies", None, &[]).await?;
+    expect(s.body.get("active").is_none() && s.body["specs"].as_array().map(Vec::len) == specs_before, format!("a draft stored or activated something: {}", s.body["specs"]));
+    for (bad, why) in [
+        (json!({"text": "", "no_llm": true}), "an empty text"),
+        (json!({"text": "x ".repeat(3000), "no_llm": true}), "a text over the limit"),
+        (json!({"text": "Deny the label x.", "no_llm": true, "team": "a", "agent": "b"}), "two layers"),
+        (json!({"text": "Deny the label x.", "no_llm": true, "approve": true}), "an unknown field"),
+    ] {
+        let r = api.post("/v1/policies/draft", bad).await?;
+        expect(r.status == 400 && r.body["code"] == "invalid_request", format!("policy draft of {why}: {} {}", r.status, r.body));
+    }
+
     // Policy layers (G24, API 1.16): a team's layer through the same routes, the conflict
     // report and the effective policy. The team has no principal, so no caller of this check
     // runs under it.
