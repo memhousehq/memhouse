@@ -1898,7 +1898,14 @@ pub(crate) async fn policy_active_versions_on(tx: &mut sqlx::PgConnection, tenan
     .bind(tenant)
     .fetch_all(&mut *tx)
     .await?;
-    Ok(rows.into_iter().map(|(layer, version)| (layer, version as u32)).collect())
+    // Checked, as the tenant-wide base below: a stored number that is no version is an error
+    // of the read, not another version.
+    rows.into_iter()
+        .map(|(layer, v)| match u32::try_from(v) {
+            Ok(version) if version > 0 => Ok((layer, version)),
+            _ => Err(anyhow::anyhow!("a policy activation of tenant {tenant} in layer {layer:?} names version {v}, which is not a policy version")),
+        })
+        .collect()
 }
 
 /// The last activation of the tenant-wide policy (the org layer), its id and the version
