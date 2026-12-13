@@ -331,6 +331,11 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/policies/diff", post(policy_diff))
         .route("/v1/policies/rollback", post(policy_rollback))
         .route("/v1/policies/{version}/approve", post(policy_approve))
+        // Template packages (G24): what is installed and available; install, upgrade, rollback.
+        .route("/v1/templates", get(templates))
+        .route("/v1/templates/{name}/install", post(template_install))
+        .route("/v1/templates/{name}/upgrade", post(template_upgrade))
+        .route("/v1/templates/{name}/rollback", post(template_rollback))
         // Pre-v1 aliases (see `openapi::DEPRECATED`)
         .route("/v1/memories", post(remember_legacy).get(list))
         .route("/v1/subjects/{subject}", axum::routing::delete(erase_subject))
@@ -600,6 +605,40 @@ async fn policy_approve(Who(c): Who, PathParam(version): PathParam<u32>) -> ApiR
 
 async fn policy_rollback(Who(c): Who, Body(req): Body<RollbackRequest>) -> ApiResult<CompiledPolicy> {
     Ok(Json(c.policy_rollback(&req).await?))
+}
+
+async fn templates(Who(c): Who) -> ApiResult<memhouse_core::template_install::TemplateList> {
+    Ok(Json(c.templates().await?))
+}
+
+/// An optional JSON body, read whole: the body of an install or an upgrade, without which
+/// the highest version is taken. A body the server does not read (over the size limit, or
+/// cut off) is refused in the error shape of every other route, as [`Body`] does, not in
+/// the extractor's own plain text.
+pub struct TemplateBody(pub memhouse_core::template_install::TemplateInstallRequest);
+
+impl<S: Send + Sync> FromRequest<S> for TemplateBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let body = axum::body::Bytes::from_request(req, state).await.map_err(|e| ApiError(error::invalid(e.body_text())))?;
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(TemplateBody(Default::default()));
+        }
+        serde_json::from_slice(&body).map(TemplateBody).map_err(|e| ApiError(error::invalid(e.to_string())))
+    }
+}
+
+async fn template_install(Who(c): Who, PathParam(name): PathParam<String>, TemplateBody(req): TemplateBody) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_install(&name, &req, false).await?))
+}
+
+async fn template_upgrade(Who(c): Who, PathParam(name): PathParam<String>, TemplateBody(req): TemplateBody) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_install(&name, &req, true).await?))
+}
+
+async fn template_rollback(Who(c): Who, PathParam(name): PathParam<String>) -> ApiResult<memhouse_core::template_install::TemplateResult> {
+    Ok(Json(c.template_rollback(&name).await?))
 }
 
 fn parse_kinds(list: &str) -> Result<Vec<MemoryKind>, ApiError> {

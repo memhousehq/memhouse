@@ -117,6 +117,30 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: true,
     },
+    // Template installs (G24): what a tenant has installed, and what a rollback brings back.
+    // Their policies travel as policy specs, their suites as evaluation suites.
+    Table {
+        name: "template_install",
+        cols: &[
+            ("id", Uuid),
+            ("tenant", Text),
+            ("name", Text),
+            ("version", Text),
+            ("digest", Text),
+            ("signer", Text),
+            ("policy_version", Int),
+            ("policy_prior", Int),
+            ("suites", Json),
+            ("settings", Json),
+            ("guidance", Text),
+            ("status", Text),
+            ("installed_by", Text),
+            ("installed_at", Time),
+            ("replaces", Uuid),
+        ],
+        key: &["id"],
+        serial: false,
+    },
     Table {
         name: "link",
         cols: &[("tenant", Text), ("subject", Text), ("linked_subject", Text), ("link_type", Text), ("memory_id", Uuid), ("created_by", Text), ("created_at", Time)],
@@ -781,6 +805,12 @@ pub async fn inspect(source: &dyn Store, target: Option<&dyn Store>, o: &Options
     if t.schema_version.is_some_and(|v| v > SCHEMA_VERSION) {
         attention.push(Attention::stop("the target was written by a newer MemHouse than this build".to_string()));
     }
+    // Rows the copy refuses (`refuse_unreadable`) block the plan, so a dry run fails on them
+    // and a run stops before it writes to the target. Only a source of this schema version
+    // is known to have the tables.
+    if s.schema_version == Some(SCHEMA_VERSION) {
+        attention.extend(unreadable_rows(source, o).await?.into_iter().map(Attention::stop));
+    }
     attention.extend(o.extra.iter().cloned());
 
     // The read half of the work, on a sample: records with their vectors, hashed.
@@ -1104,6 +1134,57 @@ pub async fn run(source: Arc<dyn Store>, target: Arc<dyn Store>, o: &Options) ->
     Ok(report)
 }
 
+/// A row the target would store as it is and then refuse to read is not copied: the
+/// migration stops at it and names it. (The columns of a table hold more than its values
+/// may be: a template install's policy versions are 64-bit integers in both stores.)
+fn refuse_unreadable(t: &Table, row: &serde_json::Value) -> anyhow::Result<()> {
+    if !checked_before_copy(t) {
+        return Ok(());
+    }
+    for column in ["policy_version", "policy_prior"] {
+        let v = &row[column];
+        if v.is_null() {
+            continue;
+        }
+        let id = row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_default();
+        match v.as_i64() {
+            Some(n) => drop(crate::template_install::policy_version_of(id, column, n).map_err(|e| e.context("the source holds a template install that cannot be migrated"))?),
+            None => anyhow::bail!("the source holds a template install that cannot be migrated: template install {id} names {column} {v}, which is not a policy version"),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `refuse_unreadable` looks at the rows of a table at all.
+fn checked_before_copy(t: &Table) -> bool {
+    t.name == "template_install"
+}
+
+/// What `refuse_unreadable` says of the source's rows, for the plan: the first few by name,
+/// then how many more. The copy checks each row again, in case the source changed since.
+async fn unreadable_rows(source: &dyn Store, o: &Options) -> anyhow::Result<Vec<String>> {
+    let (mut named, mut more) = (vec![], 0u64);
+    for t in TABLES.iter().filter(|t| checked_before_copy(t)) {
+        let mut after = None;
+        loop {
+            let page = source.migration_dump(t.name, after.as_ref(), o.page).await?;
+            let Some(last) = page.last().cloned() else { break };
+            for row in &page {
+                match refuse_unreadable(t, row) {
+                    Ok(()) => {}
+                    Err(e) if named.len() < NAMED => named.push(format!("{e:#}")),
+                    Err(_) => more += 1,
+                }
+            }
+            after = Some(last);
+        }
+    }
+    if more > 0 {
+        named.push(format!("{more} more rows of the source cannot be migrated"));
+    }
+    Ok(named)
+}
+
 /// Copy one table page by page. Returns the digest of the source's rows.
 async fn copy_table(source: &dyn Store, target: &dyn Store, t: &'static Table, o: &Options) -> anyhow::Result<TableDigest> {
     let mut d = TableDigest::default();
@@ -1112,6 +1193,7 @@ async fn copy_table(source: &dyn Store, target: &dyn Store, t: &'static Table, o
         let page = source.migration_dump(t.name, after.as_ref(), o.page).await?;
         let Some(last) = page.last().cloned() else { break };
         for row in &page {
+            refuse_unreadable(t, row)?;
             d.add(row);
         }
         target.migration_load(t.name, &page).await.map_err(|e| e.context(format!("writing {} rows to the target", t.name)))?;

@@ -779,7 +779,11 @@ configuration's governance. Compilation refuses a spec that would loosen governa
 rule it would break, and audits the refusal (PR-1, POL-04). A spec runs only once a named person
 approves it (POL-03); the database refuses to activate any other. Every version, its proposer and
 approver, and every activation and rollback are kept and audited (`policy.propose`,
-`policy.approve`, `policy.rollback`, `policy.reject`; POL-08). Every record, every write and
+`policy.approve`, `policy.rollback`, `policy.reject`; POL-08). A [template package](templates.md)
+brings its policy through the same steps, under the name of the operator who installed it,
+after its signature was checked, and in one transaction with its suites, its install row and
+the audit events of all of them (`template.install`, `template.upgrade`, `template.rollback`;
+`template.refuse` for a refusal; TPL-01). Every record, every write and
 recall span, and every recall explanation names the compiled policy version that admitted or
 ranked it (GOV-03).
 
@@ -810,7 +814,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-107 checks pass on the current release on Postgres; on the Lite profile 102 apply and pass, and 5
+110 checks pass on the current release on Postgres; on the Lite profile 105 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -902,6 +906,9 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `provider_secret_hygiene` | a credential given in place of its variable's name is refused without being repeated; with the variable unset the error names it; a refused credential the account echoes back, a rate limit and a good run leave neither credential in the provider rows, the id map, the audit log, the API's answer, the sync results or the records (GOV-13) |
 | `provider_ids_subject_bound` | a principal limited to one subject reads a provider's external-id map one row a page and gets the rows of that subject only, and no cursor is the key of a row of another subject; a principal of other subjects gets no row; of a provider whose subjects it may not all use, the listing gives a principal the status and the sizes of the map but neither the sync's cursor nor the text of its error; a principal of the provider's whole prefix reads all of it, one without `ops:read` nothing (GOV-02) |
 | `import_tenant_bound` | the reference Mem0 and Zep exports and chat logs map at 99% or more, every other record with a reason; a file that names another tenant at every level is written into the configured tenant only, its card number redacted and its instruction quarantined (PROF-10, TR-MIG-05) |
+| `template_signature` | ten bad [template packages](templates.md) (the trusted key's signature on an altered policy, manifest or suite, a digest rewritten without the key, an unsigned package, one signed by an untrusted key) are refused on install, the altered ones also with `allow_unsigned`, and the tenant has no install row, policy version, suite or install event afterwards, only the audited refusals; the unsigned and the untrusted-signer package install only with the flag, audited with `allow_unsigned: true` and the untrusted key's id; the registry refuses other content under a published version |
+| `template_install_versioned` | install, upgrade (1.0.0 to 1.10.0, by number), rollback and a second rollback each leave the install rows, the active policy version, the running policy, the registered suites and the guidance as that step defines; the policy history is the two approvals and the two rollbacks, each under the operator who ran the step, the regression gate ran on the upgrade, and each step has one audit event; a package whose policy drops a redaction category is refused by the compiler (PR-1) with nothing written; an install over a suite the tenant registered itself under a package suite's name is refused with nothing changed and the suite as it was; an install prepared before the tenant registered such a suite, and one prepared before the operator activated another policy, are refused at their commit with every table as it was (install rows, policy versions, activations, suites and audit events); a suite the tenant registered again over the template's is left as it is by an upgrade to a version without it and by a rollback, and reported as kept; when the operator had activated the package's exact policy itself, the install proposes no second version and its rollback leaves that policy running |
+| `template_tenant_bound` | an install, an upgrade and two rollbacks for one tenant change no install, policy version, running policy, suite or audit event of another tenant; a command for the other tenant cannot roll back or upgrade the first tenant's template; the other tenant's own install and rollback change nothing for the first |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 

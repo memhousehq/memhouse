@@ -22,6 +22,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 11, what: "console sessions", run: add_sessions },
     Step { to: 12, what: "legal holds, deletion requests and job runs", run: add_governance },
     Step { to: 13, what: "context providers and the external-id map", run: add_providers },
+    Step { to: 14, what: "template installs", run: add_template_installs },
 ];
 
 /// The oldest version the steps start from.
@@ -87,6 +88,12 @@ fn add_governance(_c: &Connection) -> anyhow::Result<()> {
 /// Version 13 (G23): context providers and the external-id map. New tables that start empty:
 /// `schema::DDL`, run after the steps, creates them.
 fn add_providers(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Version 14 (G24): template installs. A new table that starts empty: `schema::DDL`, run
+/// after the steps, creates it.
+fn add_template_installs(_c: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 

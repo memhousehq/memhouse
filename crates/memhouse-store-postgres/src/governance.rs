@@ -776,7 +776,19 @@ impl PgStore {
     /// What is left of a tenant without a record, removed once every subject is erased.
     pub(crate) async fn erase_tenant_rest(&self, tx: &mut PgConnection, tenant: &str) -> anyhow::Result<()> {
         // (A provider left behind would pull the tenant's data in again at its next sync.)
-        for table in ["mh_intake", "mh_link", "mh_grant", "mh_eval_suite", "mh_eval_run", "mh_request_key", "mh_session", "mh_recall", "mh_external_id", "mh_provider"] {
+        for table in [
+            "mh_intake",
+            "mh_link",
+            "mh_grant",
+            "mh_eval_suite",
+            "mh_eval_run",
+            "mh_request_key",
+            "mh_session",
+            "mh_recall",
+            "mh_external_id",
+            "mh_provider",
+            "mh_template_install",
+        ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE tenant = $1"))).bind(tenant).execute(&mut *tx).await?;
         }
         sqlx::query(

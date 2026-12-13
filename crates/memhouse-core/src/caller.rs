@@ -98,6 +98,65 @@ impl Caller {
         self.engine.policy_rollback(self.tenant(), to, self.who.id()).await
     }
 
+    /// The tenant's installed template, its installs and what can be installed (TPL-01).
+    /// Needs `policy:read`, as reading the policy does.
+    pub async fn templates(&self) -> anyhow::Result<crate::template_install::TemplateList> {
+        self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
+        self.engine.template_list(self.tenant()).await
+    }
+
+    /// A built-in package or one of the server's registry, read from disk.
+    async fn template_package(&self, name: &str, version: Option<String>) -> anyhow::Result<crate::template_pkg::Package> {
+        let (cfg, name) = (self.engine.cfg.clone(), name.to_string());
+        tokio::task::spawn_blocking(move || crate::template_install::resolve(&cfg, &name, version.as_deref())).await?
+    }
+
+    /// Install or upgrade a template for the caller's tenant. An install proposes and
+    /// approves the package's policy in one step, so it needs both `policy:propose` and
+    /// `policy:approve`; the caller is recorded as the one who did both.
+    pub async fn template_install(
+        &self,
+        name: &str,
+        req: &crate::template_install::TemplateInstallRequest,
+        upgrade: bool,
+    ) -> anyhow::Result<crate::template_install::TemplateResult> {
+        self.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
+        self.decide(&AccessRequest::new(Operation::PolicyApprove)).await?;
+        let opts = crate::template_install::InstallOptions { allow_unsigned: req.allow_unsigned, replace: req.replace };
+        if upgrade {
+            // The highest version available must be higher than the installed one; the engine says so if not.
+            if req.replace {
+                return Err(crate::error::invalid("`replace` is for an install: an upgrade moves the installed template to a higher version"));
+            }
+            let package = self.template_package(name, req.version.clone()).await?;
+            self.engine.template_upgrade(self.tenant(), &package, self.who.id(), opts).await
+        } else {
+            let package = self.template_package(name, req.version.clone()).await?;
+            self.engine.template_install(self.tenant(), &package, self.who.id(), opts).await
+        }
+    }
+
+    /// Take back the tenant's active install of a template. Needs `policy:approve`, as a
+    /// policy rollback does.
+    pub async fn template_rollback(&self, name: &str) -> anyhow::Result<crate::template_install::TemplateResult> {
+        self.decide(&AccessRequest::new(Operation::PolicyApprove)).await?;
+        self.engine.template_rollback(self.tenant(), name, self.who.id()).await
+    }
+
+    /// The MCP instructions for this caller: the guidance of the template installed for its
+    /// tenant, or of the configuration's template when none is installed (or the store
+    /// cannot be read: an agent is never left without instructions).
+    pub async fn guidance(&self) -> String {
+        match self.engine.template_active(self.tenant()).await {
+            Ok(Some(installed)) => crate::templates::guidance_of(&self.engine.cfg, &installed.template()),
+            Ok(None) => crate::templates::guidance(&self.engine.cfg),
+            Err(e) => {
+                tracing::warn!("the tenant's installed template could not be read, so the configured template's guidance is given: {e:#}");
+                crate::templates::guidance(&self.engine.cfg)
+            }
+        }
+    }
+
     async fn denied(&self, req: &AccessRequest, d: &Decision) {
         crate::metrics::inc("memhouse_refused_total", &[("kind", "access"), ("reason", d.rule.as_str())], 1.0);
         let detail = json!({ "op": req.op.map(|o| o.name()), "rule": d.rule, "reasons": d.reasons, "key": self.who.key_id, "authorizer": self.engine.authorizer.name() });

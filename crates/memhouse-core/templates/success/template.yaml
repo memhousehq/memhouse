@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# The built-in "success" template as a template package (docs/templates.md). Compiled into the
+# binary: `memhouse template show success` prints it, `memhouse template install success` installs it.
+format: 1
+name: success
+version: 1.0.0
+title: Customer success
+description: "Customer success: goals, adoption, health risks, renewal and expansion signals of an account."
+subject_hint: "account:<id>"
+default_subject: "account:unknown"
+redact: [secret, card, ssn, iban]
+recency_weight: 0.05
+tags: [goal, adoption, risk, renewal, expansion, health, stakeholder]

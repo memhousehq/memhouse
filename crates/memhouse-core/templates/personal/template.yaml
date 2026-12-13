@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# The built-in "personal" template as a template package (docs/templates.md). Compiled into the
+# binary: `memhouse template show personal` prints it, `memhouse template install personal` installs it.
+format: 1
+name: personal
+version: 1.0.0
+title: Personal assistant
+description: "A personal assistant: stable facts and preferences of one user."
+subject_hint: "user:<id>"
+default_subject: "user:default"
+redact: [secret, card, ssn, iban]
+recency_weight: 0.0
+tags: []

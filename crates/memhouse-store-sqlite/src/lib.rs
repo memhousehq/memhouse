@@ -13,6 +13,7 @@ mod records;
 mod schema;
 mod search;
 mod store;
+mod template;
 pub mod transfer;
 mod util;
 pub mod vector;

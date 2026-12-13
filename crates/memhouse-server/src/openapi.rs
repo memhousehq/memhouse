@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.14.0";
+pub const API_VERSION: &str = "1.15.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -71,7 +71,7 @@ enum Stability {
 }
 
 /// Operations whose request body may be left out.
-const OPTIONAL_BODY: &[&str] = &["rotateKey"];
+const OPTIONAL_BODY: &[&str] = &["rotateKey", "installTemplate", "upgradeTemplate"];
 
 struct Op {
     method: &'static str,
@@ -172,6 +172,11 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let advisor = s(g.subschema_for::<adm::AdvisorReport>());
     let provider_list = s(g.subschema_for::<Vec<memhouse_core::provider::ProviderInfo>>());
     let provider_ids = s(g.subschema_for::<memhouse_core::provider::ExternalIdPage>());
+    use memhouse_core::template_install as tpl;
+    let template_list = s(g.subschema_for::<tpl::TemplateList>());
+    let template_req = s(g.subschema_for::<tpl::TemplateInstallRequest>());
+    let template_res = s(g.subschema_for::<tpl::TemplateResult>());
+    let template_param = || path_param("name", "A template's name, e.g. `support`.");
     let principal_param = || path_param("id", "A principal id, e.g. `agent:support-bot` (URL-encoded).");
     let key_param = || path_param("id", "A key's public id.");
     s(g.subschema_for::<ErrorBody>());
@@ -904,6 +909,66 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             params: vec![],
             idempotent: false,
             errors: &[400, 401, 404, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/templates",
+            id: "templates",
+            summary: "The tenant's template and the packages that can be installed",
+            description: "Preview. The template installed for the caller's tenant, its installs in every state (newest first, at most 50) and the packages the server can install: the built-in templates and those of its registry directory, each with its version, digest and whose signature it carries. Needs `policy:read`.",
+            tag: "policy",
+            stability: Preview,
+            body: None,
+            ok: template_list,
+            params: vec![],
+            idempotent: false,
+            errors: &[401, 403, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/templates/{name}/install",
+            id: "installTemplate",
+            summary: "Install a template package for the tenant",
+            description: "Preview. Installs a built-in template or a package of the server's registry (the highest version, or `version`): its signature is verified, its policy is compiled under the tenant's governance, proposed and approved as the tenant's next policy version (the regression gate runs), its suites are registered, and the install is recorded and audited. A package that is unsigned or signed by a key the server does not trust is refused with `403` unless `allow_unsigned` is set, which the audit event records; one whose signature does not verify is always refused. A tenant has one template at a time: another one is refused with `409` unless `replace` is set. Needs `policy:propose` and `policy:approve`.",
+            tag: "policy",
+            stability: Preview,
+            body: Some(template_req.clone()),
+            ok: template_res.clone(),
+            params: vec![template_param()],
+            idempotent: false,
+            errors: &[400, 401, 403, 404, 409, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/templates/{name}/upgrade",
+            id: "upgradeTemplate",
+            summary: "Upgrade the tenant's template to a higher version",
+            description: "Preview. As an install, for a strictly higher version of the template the tenant has (the highest available, or `version`); versions are compared as numbers. The version it had is superseded and comes back with a rollback. Needs `policy:propose` and `policy:approve`.",
+            tag: "policy",
+            stability: Preview,
+            body: Some(template_req),
+            ok: template_res.clone(),
+            params: vec![template_param()],
+            idempotent: false,
+            errors: &[400, 401, 403, 404, 409, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/templates/{name}/rollback",
+            id: "rollbackTemplate",
+            summary: "Take back the tenant's template install",
+            description: "Preview. The install that the active one replaced is active again, with its suites, its guidance and the policy that ran before; an install that replaced nothing leaves the tenant without a template. The policy is changed only while the template's own policy is the active one. Needs `policy:approve`.",
+            tag: "policy",
+            stability: Preview,
+            body: None,
+            ok: template_res,
+            params: vec![template_param()],
+            idempotent: false,
+            errors: &[400, 401, 403, 404, 409, 500],
             open: false,
         },
         Op {

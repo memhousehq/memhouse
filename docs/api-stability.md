@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.14.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.15.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -32,7 +32,9 @@ policy spec and its compiled form; 1.12 added `rerank_skipped` on a recall's ans
 explanation (absent unless reranking was asked for and left out); 1.13 added `context` as a
 value of `render_format` on a recall and `instructions` on its answer (absent unless that format
 was asked for); 1.14 added, as preview, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
-for [context providers](providers.md). Its contract is [`api/openapi.json`](../api/openapi.json), served at
+for [context providers](providers.md); 1.15 added, as preview, `GET /v1/templates` and
+`POST /v1/templates/{name}/install`, `/upgrade` and `/rollback` for
+[template packages](templates.md). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions
@@ -80,7 +82,7 @@ Each operation in the OpenAPI document has `x-stability`:
 | Value | Meaning |
 |---|---|
 | `stable` | covered by this policy: `remember`, `recall`, `revise`, `forget`, `ingest`, get and list memories, `/health`, `/v1/openapi.json`, and the MCP tools of the same names |
-| `preview` | works and is tested, but may change in a minor release, announced in the release notes: `/v1/subjects`, `/v1/stats`, `/v1/audit`, `/v1/enrich/status`, `/metrics` (its metric names follow the Prometheus conventions and are listed in [operations.md](operations.md#traces-metrics-and-recall-explanations)). Also the console's read-outs added in 1.10: `/v1/eval/suites`, `/v1/eval/runs`, `/v1/eval/trend` and `/v1/advisor`. G20 built the [console](console.md) on the earlier five as they are; they stay preview until they get paging and filters. |
+| `preview` | works and is tested, but may change in a minor release, announced in the release notes: `/v1/subjects`, `/v1/stats`, `/v1/audit`, `/v1/enrich/status`, `/metrics` (its metric names follow the Prometheus conventions and are listed in [operations.md](operations.md#traces-metrics-and-recall-explanations)). Also the console's read-outs added in 1.10: `/v1/eval/suites`, `/v1/eval/runs`, `/v1/eval/trend` and `/v1/advisor`; the provider read-outs added in 1.14; and the template routes added in 1.15 (`/v1/templates` and its `install`, `upgrade` and `rollback`), which may change while the rest of their roadmap goal (layered policies) is built. G20 built the [console](console.md) on the earlier five as they are; they stay preview until they get paging and filters. |
 | `deprecated` | still works exactly as before, with a successor; see below |
 
 ## Known changes inside v1

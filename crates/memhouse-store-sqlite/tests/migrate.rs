@@ -521,3 +521,54 @@ async fn text_postgres_cannot_hold_is_found_before_anything_is_written() {
     let plan = migrate::inspect(&source, None, &o, false).await.unwrap();
     assert!(plan.attention.iter().any(|a| a.blocking && a.text.contains("2 records hold a NUL character")), "{:?}", plan.attention);
 }
+
+/// Finding: a template install whose policy reference is no policy version (the column holds
+/// any integer; 4294967297 would be read as version 1, and versions start at 1, so 0 is
+/// none) blocks the migration: the dry run fails and names the row, and the run refuses
+/// before it writes anything to the target.
+#[tokio::test]
+async fn a_template_install_with_a_policy_reference_that_is_no_version_is_not_migrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.db");
+    seeded(&a).await;
+    let id: String = rusqlite::Connection::open(&a).unwrap().query_row("SELECT id FROM mh_template_install WHERE status = 'active'", [], |r| r.get(0)).unwrap();
+    let set = |column: &str, value: Option<i64>| {
+        let writer = rusqlite::Connection::open(&a).unwrap();
+        assert_eq!(writer.execute(&format!("UPDATE mh_template_install SET {column} = ?1 WHERE id = ?2"), rusqlite::params![value, id]).unwrap(), 1);
+    };
+    let valid: Option<i64> = rusqlite::Connection::open(&a).unwrap().query_row("SELECT policy_version FROM mh_template_install WHERE id = ?1", [&id], |r| r.get(0)).unwrap();
+    for (n, (column, value)) in [("policy_prior", 4294967297_i64), ("policy_prior", 0), ("policy_version", 0)].into_iter().enumerate() {
+        set(column, Some(value));
+        let b = dir.path().join(format!("b{n}.db"));
+        let naming = format!("template install {id} names {column} {value}, which is not a policy version");
+        // The dry run (`memhouse migrate --dry-run`), with no target and with an empty one.
+        {
+            let (source, _lock) = SqliteStore::open_source(&a, "").unwrap();
+            let plan = migrate::inspect(&source, None, &options(&a, &b), false).await.unwrap();
+            assert!(plan.blocked() && plan.attention.iter().any(|x| x.blocking && x.text.contains(&naming) && x.text.contains("cannot be migrated")), "{:?}", plan.attention);
+        }
+        // The run refuses on the plan: no marker, no schema, no row in the target.
+        let err = format!("{:#}", migrate_files(&a, &b).await.unwrap_err());
+        assert!(err.contains("the migration cannot start") && err.contains(&naming) && err.contains("cannot be migrated"), "{err}");
+        {
+            let target = SqliteStore::open_read_only(&b, "").unwrap();
+            assert!(target.migration_marker().await.unwrap().is_none(), "the run began writing the target");
+            let summary = target.migration_summary().await.unwrap();
+            assert!(summary.is_empty() && summary.schema_version.is_none(), "the target was written to: {summary:?}");
+        }
+        // The source refuses to read it as well: the reference is never taken for a version.
+        let source = SqliteStore::open_read_only(&a, "").unwrap();
+        let read = format!("{:#}", source.template_install_active(TENANT).await.unwrap_err());
+        assert!(read.contains(&naming), "{read}");
+        drop(source);
+        set(column, if column == "policy_prior" { None } else { valid });
+    }
+    // With a version there, or nothing, the same file migrates, and its dry run passes.
+    let c = dir.path().join("c.db");
+    {
+        let (source, _lock) = SqliteStore::open_source(&a, "").unwrap();
+        let plan = migrate::inspect(&source, None, &options(&a, &c), false).await.unwrap();
+        assert!(!plan.blocked(), "{:?}", plan.attention);
+    }
+    assert!(migrate_files(&a, &c).await.unwrap().ran);
+}

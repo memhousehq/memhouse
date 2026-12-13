@@ -744,6 +744,37 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store cannot be migrated to")
     }
 
+    // ---- template installs (G24, schema v14) ----
+
+    /// The one transaction of a template command (TPL-01): under the tenant's lock, the
+    /// conditions of [`crate::template_install::TemplateCommit`] are checked against what is
+    /// stored now, and then its policy version (stored, approved and activated, or an earlier
+    /// one activated again), its suites, its install rows and its audit events are written,
+    /// in the order the type documents. Either all of it is written or none: a condition that
+    /// does not hold, a row in another state than the change names, a policy version number
+    /// that is taken and a second active install for the tenant are each a conflict that
+    /// leaves every table as it was. The statements are the ones the policy and suite
+    /// methods of this trait run, in this transaction; those methods wait for the same lock.
+    /// A store that erases a tenant in more than one statement outside one such lock makes
+    /// the erasure and this transaction exclude each other, so that none of what a command
+    /// wrote is left behind for an erased tenant.
+    async fn template_commit(&self, _commit: &crate::template_install::TemplateCommit) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no template installs")
+    }
+    /// The install that is active for a tenant, if one is.
+    async fn template_install_active(&self, _tenant: &str) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
+        Ok(None)
+    }
+    async fn template_install_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
+        Ok(None)
+    }
+    /// A tenant's installs in any state, newest first: the newest `limit`, and the active
+    /// one when it is older than those. Read by one statement, so that the active install
+    /// and the history are of one moment.
+    async fn template_installs(&self, _tenant: &str, _limit: usize) -> anyhow::Result<Vec<crate::template_install::TemplateInstall>> {
+        Ok(vec![])
+    }
+
     // ---- context providers (G23, schema v13) ----
 
     /// Store a provider's whole row, new or replaced (its configuration, principal, state,

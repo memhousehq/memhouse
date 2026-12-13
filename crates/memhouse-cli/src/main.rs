@@ -27,6 +27,7 @@ mod lang;
 mod policy;
 mod principals;
 mod provider;
+mod template;
 mod up;
 
 use anyhow::Context;
@@ -171,6 +172,14 @@ enum Cmd {
         tenant: Option<String>,
         #[command(subcommand)]
         cmd: policy::PolicyCmd,
+    },
+    /// Template packages: pack, sign, verify and publish them; install, upgrade and roll back a tenant's template
+    Template {
+        /// Tenant (default: the configured one)
+        #[arg(long, global = true)]
+        tenant: Option<String>,
+        #[command(subcommand)]
+        cmd: template::TemplateCmd,
     },
     /// Share one agent's agent-scoped memory with another: add, list and revoke grants
     Grant {
@@ -694,8 +703,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             for a in connect::AGENTS {
                 println!("  {:<15} {}", a.name, a.title);
             }
-            println!("\nTemplates (memhouse up --template <name>):");
-            for t in templates::TEMPLATES {
+            println!("\nTemplates (memhouse up --template <name>; for a tenant: memhouse template install <name>):");
+            for t in templates::TEMPLATES.iter() {
                 println!("  {:<15} {} — subjects like {}", t.name, t.title, t.subject_hint);
             }
         }
@@ -724,6 +733,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Lang { cmd } => lang::run(cfg_path.as_deref(), cmd)?,
         Cmd::Eval { tenant, cmd } => eval::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
         Cmd::Policy { tenant, cmd } => policy::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
+        Cmd::Template { tenant, cmd } => template::run(cfg_path.as_deref(), tenant, cmd).await?,
         Cmd::Grant { cmd } => principals::grant(&engine(Config::load(cfg_path.as_deref())?).await?, cmd).await?,
         Cmd::Remember { content, subject, kind, tags, session, files } => {
             let kind = MemoryKind::parse(&kind).ok_or_else(|| anyhow::anyhow!("unknown kind '{kind}'"))?;

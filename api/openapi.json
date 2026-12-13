@@ -1607,6 +1607,27 @@
         ],
         "type": "object"
       },
+      "InstallStatus": {
+        "description": "Where an install stands. A tenant has at most one `active` install.",
+        "oneOf": [
+          {
+            "enum": [
+              "active"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "superseded",
+            "description": "Replaced by a later install (an upgrade, or another template with `replace`).",
+            "type": "string"
+          },
+          {
+            "const": "rolled_back",
+            "description": "Taken back by a rollback.",
+            "type": "string"
+          }
+        ]
+      },
       "KeyCreated": {
         "description": "A new key. `key` is the only time its secret is shown: nothing stores it.",
         "properties": {
@@ -5430,6 +5451,23 @@
         ],
         "type": "object"
       },
+      "SuiteKept": {
+        "description": "A registered suite that a template command left as it found it, and why.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "`replaced_by_operator`: the template registered a suite under this name, and another\none was registered over it since (`memhouse eval add`). `registered_by_operator`: a\nrollback would bring back a suite under this name, which was registered meanwhile.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "reason"
+        ],
+        "type": "object"
+      },
       "SuiteTrend": {
         "description": "The quality metrics of one suite by policy version, oldest version first (QUAL-11).",
         "properties": {
@@ -5637,6 +5675,286 @@
             "description": "Every run."
           }
         },
+        "type": "object"
+      },
+      "TemplateAvailable": {
+        "description": "A package that can be installed: built into the binary, or in the server's registry.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "digest": {
+            "description": "SHA-256 of the package (hex); empty for a registry entry that could not be read.",
+            "type": "string"
+          },
+          "has_policy": {
+            "description": "Whether the package brings a policy.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why it cannot be installed, when it cannot.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requires_memhouse": {
+            "description": "The lowest MemHouse version it installs on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signer": {
+            "description": "`builtin`, the id of the trusted key that signed it, `untrusted:<key id>` (signed by a\nkey this server does not trust), `unsigned`, or `invalid` (it does not read, or its\nsignature does not verify: `problem` says which).",
+            "type": "string"
+          },
+          "source": {
+            "description": "`builtin` or `registry`.",
+            "type": "string"
+          },
+          "suites": {
+            "description": "The evaluation suites it registers.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "trusted": {
+            "description": "Whether it installs without `allow_unsigned`.",
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "title",
+          "source",
+          "digest",
+          "signer",
+          "trusted",
+          "has_policy",
+          "suites"
+        ],
+        "type": "object"
+      },
+      "TemplateInstallInfo": {
+        "description": "An install as the API shows it: without the content of its suites.",
+        "properties": {
+          "digest": {
+            "description": "SHA-256 of the installed package (hex).",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "installed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "installed_by": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy_version": {
+            "description": "The policy version the install activated, if its package has a policy.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "replaces": {
+            "description": "The install it replaced, which a rollback makes active again.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signer": {
+            "description": "The id of the trusted key that signed the package, `builtin`, or `unsigned`.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InstallStatus"
+          },
+          "suites": {
+            "description": "The names of the evaluation suites it registered.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "title",
+          "digest",
+          "signer",
+          "suites",
+          "status",
+          "installed_by",
+          "installed_at"
+        ],
+        "type": "object"
+      },
+      "TemplateInstallRequest": {
+        "additionalProperties": false,
+        "description": "The body of `POST /v1/templates/{name}/install` and `…/upgrade`. Every field is optional.",
+        "properties": {
+          "allow_unsigned": {
+            "default": false,
+            "description": "Install a package that is unsigned, or signed by a key the server does not trust. The\naudit event says so. A package whose signature does not verify is refused regardless.",
+            "type": "boolean"
+          },
+          "replace": {
+            "default": false,
+            "description": "Install although another template is installed for the tenant, which is superseded.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "The version to install. Default: the highest one available (for an upgrade, it must be\nhigher than the installed one).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "TemplateList": {
+        "description": "`GET /v1/templates`.",
+        "properties": {
+          "active": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplateInstallInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The template installed for the tenant now, if one is."
+          },
+          "available": {
+            "description": "The built-in templates and the packages of the server's registry.",
+            "items": {
+              "$ref": "#/components/schemas/TemplateAvailable"
+            },
+            "type": "array"
+          },
+          "installs": {
+            "description": "The tenant's installs, newest first: the newest 50, and the active one if it is older.",
+            "items": {
+              "$ref": "#/components/schemas/TemplateInstallInfo"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant",
+          "installs",
+          "available"
+        ],
+        "type": "object"
+      },
+      "TemplateResult": {
+        "description": "What a template command did.",
+        "properties": {
+          "action": {
+            "description": "`install`, `upgrade` or `rollback`.",
+            "type": "string"
+          },
+          "active": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplateInstallInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The install that is active now; none after rolling back a template that replaced nothing."
+          },
+          "policy": {
+            "description": "What happened to the tenant's policy: `activated` (a new version was proposed and\napproved), `reused` (the active version already is the package's policy),\n`rolled_back`, `unchanged` (the package has no policy, or a rollback found the policy\nalready where it belongs) or `kept` (a rollback found another policy active than the\ntemplate's, and left it).",
+            "type": "string"
+          },
+          "policy_version": {
+            "description": "The policy version active for the tenant afterwards; absent for the default policy.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "previous": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemplateInstallInfo"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The install that was active before."
+          },
+          "suites_kept": {
+            "description": "Suites the command left as they were, because they are not the template's own any\nmore: an operator registered them since.",
+            "items": {
+              "$ref": "#/components/schemas/SuiteKept"
+            },
+            "type": "array"
+          },
+          "suites_registered": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suites_removed": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "tenant",
+          "policy",
+          "suites_registered",
+          "suites_removed"
+        ],
         "type": "object"
       },
       "TimeWindow": {
@@ -5913,7 +6231,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.14.0"
+    "version": "1.15.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -11403,6 +11721,460 @@
           "memory"
         ],
         "x-stability": "stable"
+      }
+    },
+    "/v1/templates": {
+      "get": {
+        "description": "Preview. The template installed for the caller's tenant, its installs in every state (newest first, at most 50) and the packages the server can install: the built-in templates and those of its registry directory, each with its version, digest and whose signature it carries. Needs `policy:read`.",
+        "operationId": "templates",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "The tenant's template and the packages that can be installed",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
+      }
+    },
+    "/v1/templates/{name}/install": {
+      "post": {
+        "description": "Preview. Installs a built-in template or a package of the server's registry (the highest version, or `version`): its signature is verified, its policy is compiled under the tenant's governance, proposed and approved as the tenant's next policy version (the regression gate runs), its suites are registered, and the install is recorded and audited. A package that is unsigned or signed by a key the server does not trust is refused with `403` unless `allow_unsigned` is set, which the audit event records; one whose signature does not verify is always refused. A tenant has one template at a time: another one is refused with `409` unless `replace` is set. Needs `policy:propose` and `policy:approve`.",
+        "operationId": "installTemplate",
+        "parameters": [
+          {
+            "description": "A template's name, e.g. `support`.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TemplateInstallRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Install a template package for the tenant",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
+      }
+    },
+    "/v1/templates/{name}/rollback": {
+      "post": {
+        "description": "Preview. The install that the active one replaced is active again, with its suites, its guidance and the policy that ran before; an install that replaced nothing leaves the tenant without a template. The policy is changed only while the template's own policy is the active one. Needs `policy:approve`.",
+        "operationId": "rollbackTemplate",
+        "parameters": [
+          {
+            "description": "A template's name, e.g. `support`.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Take back the tenant's template install",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
+      }
+    },
+    "/v1/templates/{name}/upgrade": {
+      "post": {
+        "description": "Preview. As an install, for a strictly higher version of the template the tenant has (the highest available, or `version`); versions are compared as numbers. The version it had is superseded and comes back with a rollback. Needs `policy:propose` and `policy:approve`.",
+        "operationId": "upgradeTemplate",
+        "parameters": [
+          {
+            "description": "A template's name, e.g. `support`.",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TemplateInstallRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Upgrade the tenant's template to a higher version",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/tokens": {

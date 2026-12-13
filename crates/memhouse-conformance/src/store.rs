@@ -1048,6 +1048,350 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         }
         .await,
     );
+    r.outcome(
+        "template_installs",
+        "a template command is one transaction: its policy version (stored, approved and activated), its suites, its install rows and its audit events are written together and read back whole; each of its conditions (the tenant's active install, its last policy activation, by its id as well as its version, so that a version left and activated again is not the one a command read, each suite it names, and the whole set of suites the regression gate replayed, to which none was added, in which none was changed and from which none was removed, the empty set included) refuses it by itself, as a conflict that leaves every table as it was; so do a row in another state than the change names, a policy version number that is taken, and a second active install whatever the caller asked for, each after the other writes of the transaction were made; a rollback activates the earlier policy again and moves the active install; the list is the newest rows and the active one; and none of it reads or writes another tenant's rows",
+        async {
+            use chrono::SubsecRound;
+            use memhouse_core::eval::{StoredSuite, Suite};
+            use memhouse_core::intake::AuditEntry;
+            use memhouse_core::template_install::*;
+            use InstallStatus::*;
+            let other = format!("{tenant}-other");
+            let o = other.as_str();
+            let audit = |action: &str, version: &str| AuditEntry {
+                actor: "conformance".into(),
+                action: action.into(),
+                subject: None,
+                memory_id: None,
+                detail: serde_json::json!({ "template": "kit-tpl", "version": version }),
+            };
+            let package = memhouse_core::template_pkg::Package::from_files(
+                [
+                    ("template.yaml", "name: kit-tpl\nversion: 1.0.0\ntitle: Kit ☂\nsubject_hint: \"kit:<id>\"\ndefault_subject: \"kit:none\"\nredact: [secret, card]\nrecency_weight: 0.05\ntags: [a, b]\n"),
+                    ("guidance.md", "Kit guidance ☂.\n"),
+                    ("suites/s.yaml", "name: s\nconversations:\n  - id: c1\n    sessions:\n      - turns:\n          - { say: \"The kit is blue\", expect: commit, key: colour }\n        ask:\n          - { q: \"Which colour is the kit?\", key: colour }\n"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+                .collect(),
+            )?;
+            let row = |of: &str, version: &str, at_secs: i64, replaces: Option<Uuid>, status: InstallStatus| TemplateInstall {
+                id: Uuid::new_v4(),
+                tenant: of.to_string(),
+                name: "kit-tpl".into(),
+                version: version.into(),
+                digest: package.digest(),
+                signer: SIGNER_UNSIGNED.into(),
+                policy_version: Some(3),
+                policy_prior: None,
+                suites: package.suites().to_vec(),
+                settings: package.manifest.clone(),
+                guidance: package.guidance().to_string(),
+                status,
+                installed_by: "conformance".into(),
+                installed_at: (chrono::Utc::now() + chrono::Duration::seconds(at_secs)).trunc_subsecs(6),
+                replaces,
+            };
+            // A suite under `name` whose content, and so whose hash, depends on `k`.
+            let suite = |of: &str, name: &str, k: usize| {
+                let suite = Suite { name: name.into(), k, ..package.suites()[0].clone() };
+                StoredSuite { tenant: of.to_string(), name: name.into(), hash: suite.hash(), suite, created_by: "conformance".into(), created_at: chrono::Utc::now().trunc_subsecs(6) }
+            };
+            let propose = |version: u32| PolicyWrite::Propose {
+                version,
+                name: format!("kit-policy-{version}"),
+                spec: serde_json::json!({ "name": format!("kit-policy-{version}"), "kit": version }),
+                spec_hash: format!("kit-hash-{version}"),
+                note: Some("conformance".into()),
+                compiled: format!("policy-v{version}-kit"),
+            };
+            let conflict = |r: anyhow::Result<()>| r.err().is_some_and(|e| memhouse_core::error::coded(&e) == Some(memhouse_core::error::ErrorCode::Conflict));
+            let store_ref = &store;
+            let status = |id: Uuid| async move { anyhow::Ok(store_ref.template_install_get(t, id).await?.map(|i| i.status)) };
+            // Everything a template command can write for a tenant, as one comparable value.
+            let snap = |of: String| async move {
+                let installs: Vec<(Uuid, InstallStatus)> = store_ref.template_installs(&of, 1000).await?.into_iter().map(|i| (i.id, i.status)).collect();
+                let specs: Vec<(u32, String)> = store_ref.policy_specs(&of).await?.into_iter().map(|s| (s.version, s.status.as_str().to_string())).collect();
+                let history: Vec<(Option<u32>, String)> = store_ref.policy_history(&of, 1000).await?.into_iter().map(|a| (a.version, a.action)).collect();
+                let suites: Vec<(String, String)> = store_ref.eval_suites(&of).await?.into_iter().map(|s| (s.name, s.hash)).collect();
+                let events = store_ref.audit_log(&of, 100_000).await?.len();
+                anyhow::Ok((installs, specs, history, suites, events))
+            };
+            let active_policy = |of: String| async move { anyhow::Ok(store_ref.policy_active(&of).await?.map(|s| s.version)) };
+            // The tenant's last activation, as a command reads it for its `if_policy`.
+            let base = |of: String| async move { anyhow::Ok(PolicyBase::of(store_ref.policy_history(&of, 1).await?.first())) };
+
+            // 1. A first install: the policy, the suite, the row and two audit events, together.
+            let a = row(t, "1.0.0", 0, None, Active);
+            let s1 = suite(t, "kit-tpl.s", 5);
+            let first = TemplateCommit {
+                if_suites: vec![(s1.name.clone(), None)],
+                policy: Some(propose(1)),
+                suites_put: vec![s1.clone()],
+                insert: Some(a.clone()),
+                audit: vec![audit("policy.approve", "1.0.0"), audit("template.install", "1.0.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&first).await?;
+            let spec1 = store.policy_spec(t, 1).await?;
+            let whole = store.template_install_active(t).await?.as_ref() == Some(&a)
+                && store.template_install_get(t, a.id).await?.as_ref() == Some(&a)
+                && spec1.as_ref().is_some_and(|s| s.status.as_str() == "approved" && s.proposed_by == "conformance" && s.approved_by.as_deref() == Some("conformance") && s.spec_hash == "kit-hash-1")
+                && active_policy(tenant.clone()).await? == Some(1)
+                && store.policy_history(t, 10).await?.iter().map(|h| (h.version, h.action.as_str(), h.compiled.as_str())).collect::<Vec<_>>() == [(Some(1), "approve", "policy-v1-kit")]
+                && store.eval_suites(t).await?.iter().map(|s| (s.name.as_str(), s.hash.as_str())).collect::<Vec<_>>() == [("kit-tpl.s", s1.hash.as_str())]
+                && store.audit_find(t, "template.install", "version", "1.0.0").await?
+                && store.audit_find(t, "policy.approve", "version", "1.0.0").await?;
+
+            // 2. Each condition by itself. The commit writes one suite under a free name and
+            // one audit event, and nothing an index or a row's state could refuse: only the
+            // condition under test can, so an adapter that drops it writes the suite.
+            let probe = suite(t, "kit-tpl.probe", 5);
+            let base1 = base(tenant.clone()).await?;
+            let gated = |suites: &[(&str, &str)]| Some(suites.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect::<Vec<_>>());
+            let right = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: base1,
+                if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(s1.hash.clone()))],
+                if_gate_suites: gated(&[(&s1.name, &s1.hash)]),
+                suites_put: vec![probe.clone()],
+                audit: vec![audit("kit.probe", "probe")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            let mut held = vec![];
+            for (what, wrong) in [
+                ("the active install: none expected", TemplateCommit { if_active: None, ..right.clone() }),
+                ("the active install: another expected", TemplateCommit { if_active: Some(Uuid::new_v4()), ..right.clone() }),
+                ("the active policy: the default expected", TemplateCommit { if_policy: None, ..right.clone() }),
+                ("the active policy: another version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { version: Some(2), ..b }), ..right.clone() }),
+                ("the active policy: an earlier activation of the same version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { activation: b.activation - 1, ..b }), ..right.clone() }),
+                ("the active policy: a later activation of the same version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { activation: b.activation + 1, ..b }), ..right.clone() }),
+                ("the gate's suites: one was registered since (none expected)", TemplateCommit { if_gate_suites: gated(&[]), ..right.clone() }),
+                ("the gate's suites: one was changed since", TemplateCommit { if_gate_suites: gated(&[(&s1.name, &probe.hash)]), ..right.clone() }),
+                ("the gate's suites: one was removed since", TemplateCommit { if_gate_suites: gated(&[(&s1.name, &s1.hash), (&probe.name, &probe.hash)]), ..right.clone() }),
+                ("the gate's suites: one was removed and another registered since", TemplateCommit { if_gate_suites: gated(&[(&probe.name, &s1.hash)]), ..right.clone() }),
+                ("a suite: none expected where one is", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), None)], ..right.clone() }),
+                ("a suite: another content expected", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
+                ("a suite: one expected where none is", TemplateCommit { if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
+            ] {
+                let refused = conflict(store.template_commit(&wrong).await);
+                if !refused || snap(tenant.clone()).await? != before {
+                    held.push(what);
+                }
+            }
+            // With every condition right the same commit is written: nothing else refused it.
+            store.template_commit(&right).await?;
+            let probed = store.eval_suites(t).await?.iter().any(|s| s.name == probe.name) && store.audit_find(t, "kit.probe", "version", "probe").await?;
+            // And a suite is removed under the condition of what it is.
+            let unprobe = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: base1,
+                // (In another order than the store lists them: a set is compared.)
+                if_gate_suites: gated(&[(&s1.name, &s1.hash), (&probe.name, &probe.hash)]),
+                if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))],
+                suites_delete: vec![probe.name.clone()],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&unprobe).await?;
+            let conditions = held.is_empty() && probed && !store.eval_suites(t).await?.iter().any(|s| s.name == probe.name);
+
+            // 3. A suite the tenant registered itself since (the ordinary write, outside any
+            // template command) is not what the command read: refused, and the suite stays.
+            let mine = suite(t, "kit-tpl.s", 9);
+            store.eval_suite_put(&mine).await?;
+            let b = TemplateInstall { policy_version: Some(2), policy_prior: Some(1), ..row(t, "1.1.0", 1, Some(a.id), Active) };
+            let s1b = suite(t, "kit-tpl.s", 6);
+            let upgrade = |suite_now: &str| TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: base1,
+                if_suites: vec![(s1.name.clone(), Some(suite_now.to_string()))],
+                policy: Some(propose(2)),
+                suites_put: vec![s1b.clone()],
+                retire: Some((a.id, Superseded)),
+                insert: Some(b.clone()),
+                audit: vec![audit("template.upgrade", "1.1.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            // (A whole upgrade that fails on the last of its conditions.)
+            let stale = store.template_commit(&upgrade(&s1.hash)).await;
+            let owned = conflict(stale) && snap(tenant.clone()).await? == before && before.3 == [("kit-tpl.s".to_string(), mine.hash.clone())];
+
+            // 4. The upgrade, from what the tenant has now.
+            store.template_commit(&upgrade(&mine.hash)).await?;
+            let listed: Vec<Uuid> = store.template_installs(t, 10).await?.iter().map(|i| i.id).collect();
+            let upgraded = store.template_install_active(t).await?.as_ref() == Some(&b)
+                && status(a.id).await? == Some(Superseded)
+                && listed == [b.id, a.id]
+                && store.template_installs(t, 1).await?.iter().map(|i| i.id).collect::<Vec<_>>() == [b.id]
+                && active_policy(tenant.clone()).await? == Some(2)
+                && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1b.hash.clone()]
+                && store.audit_find(t, "template.upgrade", "version", "1.1.0").await?;
+
+            // 5. Refused after its other writes were made: all of them are taken back. Each
+            // commit has every condition right, a policy version to store, a suite to
+            // replace and one to register, and an audit event; what refuses it is its last
+            // write, or the policy's number.
+            let s2 = suite(t, "kit-tpl.s2", 5);
+            let c = row(t, "1.2.0", 2, Some(b.id), Active);
+            let base2 = base(tenant.clone()).await?;
+            let full = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: base2,
+                if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone())), (s2.name.clone(), None)],
+                policy: Some(propose(3)),
+                suites_put: vec![suite(t, "kit-tpl.s", 7), s2.clone()],
+                audit: vec![audit("template.upgrade", "1.2.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let before = snap(tenant.clone()).await?;
+            let mut kept = vec![];
+            for (what, bad) in [
+                // The tenant would have two active installs: nothing is retired.
+                ("a second active install by an insert", TemplateCommit { insert: Some(c.clone()), ..full.clone() }),
+                ("a second active install by a revival", TemplateCommit { revive: Some(a.id), ..full.clone() }),
+                ("the retirement of an install that is not the active one", TemplateCommit { retire: Some((a.id, RolledBack)), insert: Some(c.clone()), ..full.clone() }),
+                ("the revival of an install that is not superseded", TemplateCommit { retire: Some((b.id, RolledBack)), revive: Some(Uuid::new_v4()), ..full.clone() }),
+                ("a policy version number that is not the tenant's next", TemplateCommit { policy: Some(propose(5)), retire: Some((b.id, Superseded)), insert: Some(c.clone()), ..full.clone() }),
+            ] {
+                let refused = conflict(store.template_commit(&bad).await);
+                if !refused || snap(tenant.clone()).await? != before {
+                    kept.push(what);
+                }
+            }
+            // A version that is not approved is not activated (POL-03), in this transaction
+            // as anywhere: an error, with nothing written.
+            let proposed = store.policy_propose(t, "kit-proposed", &serde_json::json!({ "name": "kit-proposed" }), "kit-hash-p", "conformance", None).await?;
+            let before_unapproved = snap(tenant.clone()).await?;
+            let unapproved = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: base2,
+                policy: Some(PolicyWrite::Activate { version: Some(proposed.version), compiled: "policy-kit".into() }),
+                retire: Some((b.id, RolledBack)),
+                revive: Some(a.id),
+                audit: vec![audit("template.rollback", "9.9.9")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            let atomic = kept.is_empty() && store.template_commit(&unapproved).await.is_err() && snap(tenant.clone()).await? == before_unapproved;
+
+            // 6. Another tenant, while this one has an active install, a policy and a suite:
+            // it reads none of them, its conditions are judged on its own rows, and its
+            // writes reach its own rows only.
+            let mine_now = snap(tenant.clone()).await?;
+            let unseen = store.template_install_active(o).await?.is_none()
+                && store.template_installs(o, 10).await?.is_empty()
+                && store.template_install_get(o, b.id).await?.is_none()
+                && active_policy(other.clone()).await?.is_none();
+            let theirs = row(o, "1.0.0", 5, None, Active);
+            let their_suite = suite(o, "kit-tpl.s", 5);
+            let their_first = TemplateCommit {
+                if_suites: vec![(their_suite.name.clone(), None)],
+                // The empty set is a set: the other tenant has no suite, whatever this one has.
+                if_gate_suites: gated(&[]),
+                policy: Some(propose(1)),
+                suites_put: vec![their_suite.clone()],
+                insert: Some(theirs.clone()),
+                audit: vec![audit("template.install", "other")],
+                ..TemplateCommit::new(o, "conformance")
+            };
+            // This tenant's active install, policy version and suite are not the other's.
+            let borrowed = [
+                TemplateCommit { if_active: Some(b.id), ..their_first.clone() },
+                TemplateCommit { if_policy: base2, ..their_first.clone() },
+                TemplateCommit { if_gate_suites: gated(&[(&s1b.name, &s1b.hash)]), ..their_first.clone() },
+                TemplateCommit { if_suites: vec![(their_suite.name.clone(), Some(s1b.hash.clone()))], ..their_first.clone() },
+            ];
+            let mut not_borrowed = true;
+            for wrong in &borrowed {
+                not_borrowed &= conflict(store.template_commit(wrong).await) && store.template_installs(o, 10).await?.is_empty();
+            }
+            // With this tenant's rows there, the other's first install is a first install.
+            store.template_commit(&their_first).await?;
+            let own = store.template_install_active(o).await?.as_ref() == Some(&theirs) && active_policy(other.clone()).await? == Some(1);
+            let their_base = base(other.clone()).await?;
+            // And it cannot retire, revive or register for this tenant.
+            let reach = [
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, retire: Some((b.id, RolledBack)), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, retire: Some((theirs.id, RolledBack)), revive: Some(a.id), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, suites_put: vec![suite(t, "kit-tpl.reach", 5)], ..TemplateCommit::new(o, "conformance") },
+            ];
+            let mut no_reach = true;
+            for wrong in &reach {
+                no_reach &= store.template_commit(wrong).await.is_err();
+            }
+            let bound = unseen && not_borrowed && own && no_reach && snap(tenant.clone()).await? == mine_now && store.template_install_active(o).await?.as_ref() == Some(&theirs);
+
+            // 7. A rollback: the earlier policy is activated again, the install is taken back
+            // and the one it replaced is active, the suite goes back.
+            let back = TemplateCommit {
+                if_active: Some(b.id),
+                if_policy: base2,
+                if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone()))],
+                policy: Some(PolicyWrite::Activate { version: Some(1), compiled: "policy-v1-kit".into() }),
+                suites_put: vec![s1.clone()],
+                retire: Some((b.id, RolledBack)),
+                revive: Some(a.id),
+                audit: vec![audit("template.rollback", "1.1.0")],
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&back).await?;
+            let last = store.policy_history(t, 1).await?;
+            let rolled = store.template_install_active(t).await?.map(|i| i.id) == Some(a.id)
+                && status(b.id).await? == Some(RolledBack)
+                && active_policy(tenant.clone()).await? == Some(1)
+                && last.first().map(|h| (h.version, h.action.as_str())) == Some((Some(1), "rollback"))
+                && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1.hash.clone()]
+                && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
+            // To the default policy, with no template left.
+            // Version 1 is active again, by another activation than the first one: a commit
+            // that read the first one (its policy was compared with version 1 before version
+            // 2 came and went) is refused, and one that read this one is written.
+            let base3 = base(tenant.clone()).await?;
+            let before_stale = snap(tenant.clone()).await?;
+            let stale = TemplateCommit { if_active: Some(a.id), if_policy: base1, audit: vec![audit("kit.probe", "stale")], ..TemplateCommit::new(t, "conformance") };
+            let returned = base1.map(|b| b.version) == base3.map(|b| b.version)
+                && base1 != base3
+                && conflict(store.template_commit(&stale).await)
+                && snap(tenant.clone()).await? == before_stale
+                && !store.audit_find(t, "kit.probe", "version", "stale").await?;
+            let none = TemplateCommit {
+                if_active: Some(a.id),
+                if_policy: base3,
+                if_suites: vec![(s1.name.clone(), Some(s1.hash.clone()))],
+                policy: Some(PolicyWrite::Activate { version: None, compiled: "gov-kit".into() }),
+                suites_delete: vec![s1.name.clone()],
+                retire: Some((a.id, RolledBack)),
+                ..TemplateCommit::new(t, "conformance")
+            };
+            store.template_commit(&none).await?;
+            let emptied = store.template_install_active(t).await?.is_none() && active_policy(tenant.clone()).await?.is_none() && store.eval_suites(t).await?.is_empty();
+
+            // 8. The list: the newest rows, and the active one however old it is.
+            let d = row(t, "2.0.0", 6, None, Active);
+            // (The default policy runs by an activation, which is not the same as no activation.)
+            let base4 = base(tenant.clone()).await?;
+            store.template_commit(&TemplateCommit { if_policy: base4, insert: Some(d.clone()), audit: vec![audit("template.install", "2.0.0")], ..TemplateCommit::new(t, "conformance") }).await?;
+            for n in 0..3 {
+                let later = row(t, &format!("2.{n}.1"), 10 + n, Some(d.id), RolledBack);
+                store.template_commit(&TemplateCommit { if_active: Some(d.id), if_policy: base4, insert: Some(later), ..TemplateCommit::new(t, "conformance") }).await?;
+            }
+            let newest = store.template_installs(t, 2).await?;
+            let list = newest.len() == 3
+                && newest[..2].iter().all(|i| i.status == RolledBack && i.version.ends_with(".1"))
+                && newest[2] == d
+                && store.template_installs(t, 100).await?.len() == 6;
+
+            let _ = e.forget_by(ForgetRequest { tenant: Some(other.clone()), all: true, confirm: Some(other.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
+            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && returned && emptied && list, || {
+                format!(
+                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; a commit that read the first activation of a version that is active again is refused: {returned}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}"
+                )
+            }))
+        }
+        .await,
+    );
     // Leave the store as it was found, apart from its audit log.
     let _ = e.forget_by(ForgetRequest { tenant: Some(tenant.clone()), all: true, confirm: Some(tenant.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
     r

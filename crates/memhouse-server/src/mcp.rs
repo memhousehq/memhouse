@@ -553,7 +553,8 @@ pub async fn handle(c: &Caller, msg: Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "memhouse", "title": "MemHouse memory", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": memhouse_core::templates::guidance(&c.engine.cfg)
+                // The template installed for the caller's tenant, else the configured one (TPL-01).
+                "instructions": c.guidance().await
             }))
         }
         "ping" => Ok(json!({})),

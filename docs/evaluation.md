@@ -215,6 +215,10 @@ memhouse eval gate                     # after an engine or model change; exit s
 memhouse eval remove my-suite
 ```
 
+A [template package](templates.md) can bring suites: installing it registers each as
+`<template>.<suite>`, an upgrade or a rollback replaces them with those of the version that
+becomes active, and they gate the tenant's policy changes like any other suite.
+
 Every replay is kept in `mh_eval_run` with the suite's hash, the policy version it ran under,
 why it ran (`manual`, `policy_change`, `model_change`), whether a gate passed with it, and the
 engine's fingerprint (version, embedder, classifier, reranker, and a hash of the `[intake]`

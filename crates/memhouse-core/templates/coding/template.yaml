@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# The built-in "coding" template as a template package (docs/templates.md). Compiled into the
+# binary: `memhouse template show coding` prints it, `memhouse template install coding` installs it.
+format: 1
+name: coding
+version: 1.0.0
+title: Coding agent
+description: "A coding agent: conventions, commands, decisions and gotchas of a repository, linked to its files."
+subject_hint: "repo:<name>"
+default_subject: "repo:default"
+redact: [secret, card, ssn, iban]
+recency_weight: 0.0
+tags: [convention, decision, gotcha, command, architecture]

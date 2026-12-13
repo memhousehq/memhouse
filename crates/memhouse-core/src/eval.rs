@@ -487,6 +487,24 @@ pub struct StoredSuite {
     pub created_at: DateTime<Utc>,
 }
 
+impl StoredSuite {
+    /// The audit event of registering it (`eval.suite_put`).
+    pub(crate) fn put_event(&self, by: &str) -> crate::intake::AuditEntry {
+        crate::intake::AuditEntry {
+            actor: by.to_string(),
+            action: "eval.suite_put".into(),
+            subject: None,
+            memory_id: None,
+            detail: serde_json::json!({ "suite": self.name, "hash": self.hash, "conversations": self.suite.conversations.len(), "turns": self.suite.turns() }),
+        }
+    }
+}
+
+/// The audit event of removing a registered suite (`eval.suite_delete`).
+pub(crate) fn suite_delete_event(by: &str, name: &str) -> crate::intake::AuditEntry {
+    crate::intake::AuditEntry { actor: by.to_string(), action: "eval.suite_delete".into(), subject: None, memory_id: None, detail: serde_json::json!({ "suite": name }) }
+}
+
 /// The regression gate's limits (QUAL-05), in points (hundredths).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GateLimits {
@@ -1113,23 +1131,16 @@ impl Engine {
         suite.validate()?;
         let stored = StoredSuite { tenant: tenant.into(), name: suite.name.clone(), hash: suite.hash(), suite: suite.clone(), created_by: by.into(), created_at: Utc::now() };
         self.store.eval_suite_put(&stored).await?;
-        self.store
-            .audit(
-                by,
-                "eval.suite_put",
-                tenant,
-                None,
-                None,
-                serde_json::json!({ "suite": suite.name, "hash": stored.hash, "conversations": suite.conversations.len(), "turns": suite.turns() }),
-            )
-            .await?;
+        let event = stored.put_event(by);
+        self.store.audit(by, &event.action, tenant, None, None, event.detail).await?;
         Ok(stored)
     }
 
     pub async fn eval_suite_delete(&self, tenant: &str, name: &str, by: &str) -> anyhow::Result<bool> {
         let gone = self.store.eval_suite_delete(tenant, name).await?;
         if gone {
-            self.store.audit(by, "eval.suite_delete", tenant, None, None, serde_json::json!({ "suite": name })).await?;
+            let event = suite_delete_event(by, name);
+            self.store.audit(by, &event.action, tenant, None, None, event.detail).await?;
         }
         Ok(gone)
     }
@@ -1153,10 +1164,22 @@ impl Engine {
             return Ok(None);
         }
         let active = self.policy_for(tenant).await?;
+        self.eval_gate_between(tenant, active, candidate, &suites).await
+    }
+
+    /// The regression gate between two policies the caller names, over the suites the caller
+    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
+    /// or registered for the tenant by now. For a caller that commits the change under the
+    /// condition that both still are the tenant's (a template command). `None` when `suites`
+    /// is empty or the gate is turned off.
+    pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+        if !self.cfg.eval.gate || suites.is_empty() {
+            return Ok(None);
+        }
         let limits = self.cfg.eval.limits();
         let fingerprint = self.fingerprint();
         let (mut findings, mut replays) = (vec![], vec![]);
-        for s in &suites {
+        for s in suites {
             // The active policy's replay of these items by this engine is reused when it exists.
             let known = self.store.eval_runs(tenant, Some(&s.name), 50).await?;
             let reusable = |r: &EvalRun| r.suite_hash == s.hash && r.policy_version == active.version && r.fingerprint == fingerprint && r.gate_passed != Some(false);

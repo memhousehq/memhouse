@@ -40,6 +40,18 @@ async fn run_all(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         cfg.server.api_keys = vec![KEY.into()];
         cfg.server.mcp_legacy_tools = false;
         cfg.governance.audit_reads = false;
+        // A registry of this check's own, with two versions of an unsigned package that has
+        // no policy and no suite: the template routes are called without changing how the
+        // rest of the check's tenant behaves (G24).
+        let registry_dir = std::env::temp_dir().join(format!("memhouse-gov-api-templates-{}", uuid::Uuid::new_v4().simple()));
+        cfg.templates.registry_dir = registry_dir.display().to_string();
+        cfg.templates.trusted_keys = vec![];
+        let registry = memhouse_core::template_pkg::Registry::new(&registry_dir);
+        for version in ["1.0.0", "1.1.0"] {
+            let manifest = format!("name: gov-api\nversion: {version}\ntitle: Contract check\nsubject_hint: \"gov:<id>\"\ndefault_subject: \"gov:api\"\nredact: [secret]\n");
+            let files = [("template.yaml".to_string(), manifest.into_bytes()), ("guidance.md".to_string(), b"Recall before answering.\n".to_vec())];
+            registry.publish(&memhouse_core::template_pkg::Package::from_files(files.into_iter().collect())?, &[])?;
+        }
         let e = e.reconfigure(cfg);
         e.store.principal_put(&memhouse_core::identity::Principal::new("agent:gov-api", "default", memhouse_core::identity::PrincipalKind::Agent, "bench")).await?;
         e.store.principal_put(&memhouse_core::identity::Principal::new("agent:gov-api-peer", "default", memhouse_core::identity::PrincipalKind::Agent, "bench")).await?;
@@ -104,6 +116,7 @@ async fn run_all(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         }
         server.abort();
         db.close().await;
+        let _ = std::fs::remove_dir_all(&registry_dir);
         anyhow::Ok(out)
     }
     .await;
@@ -517,6 +530,41 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
     );
     let none = api.call("GET", "/v1/providers/{name}/ids", "/v1/providers/no-such/ids", None, &[]).await?;
     expect(none.status == 404, format!("ids of an unknown provider: {}", none.status));
+    // Template packages (G24, API 1.15): what is available, install, upgrade, rollback.
+    let listed = api.call("GET", "/v1/templates", "/v1/templates", None, &[]).await?;
+    let available = |name: &str, source: &str| listed.body["available"].as_array().is_some_and(|a| a.iter().any(|t| t["name"] == name && t["source"] == source));
+    expect(
+        listed.status == 200 && listed.body.get("active").is_none() && available("support", "builtin") && available("gov-api", "registry"),
+        format!("templates: {} {}", listed.status, listed.body),
+    );
+    let install = "/v1/templates/{name}/install";
+    let unsigned = api.call("POST", install, "/v1/templates/gov-api/install", Some(json!({"version": "1.0.0"})), &[]).await?;
+    expect(unsigned.status == 403, format!("install of an unsigned template without allow_unsigned: {} {}", unsigned.status, unsigned.body));
+    let installed = api.call("POST", install, "/v1/templates/gov-api/install", Some(json!({"version": "1.0.0", "allow_unsigned": true})), &[]).await?;
+    expect(
+        installed.status == 200 && installed.body["active"]["version"] == "1.0.0" && installed.body["active"]["signer"] == "unsigned" && installed.body["policy"] == "unchanged",
+        format!("install template: {} {}", installed.status, installed.body),
+    );
+    let other = api.call("POST", install, "/v1/templates/personal/install", None, &[]).await?;
+    expect(other.status == 409, format!("a second template without replace: {} {}", other.status, other.body));
+    let unknown = api.call("POST", install, "/v1/templates/no-such/install", None, &[]).await?;
+    expect(unknown.status == 404, format!("install of an unknown template: {}", unknown.status));
+    let upgraded = api.call("POST", "/v1/templates/{name}/upgrade", "/v1/templates/gov-api/upgrade", Some(json!({"allow_unsigned": true})), &[]).await?;
+    expect(
+        upgraded.status == 200 && upgraded.body["active"]["version"] == "1.1.0" && upgraded.body["previous"]["status"] == "superseded",
+        format!("upgrade template: {} {}", upgraded.status, upgraded.body),
+    );
+    let again = api.call("POST", "/v1/templates/{name}/upgrade", "/v1/templates/gov-api/upgrade", Some(json!({"allow_unsigned": true})), &[]).await?;
+    expect(again.status == 400, format!("an upgrade to the installed version: {} {}", again.status, again.body));
+    let back = api.call("POST", "/v1/templates/{name}/rollback", "/v1/templates/gov-api/rollback", None, &[]).await?;
+    expect(
+        back.status == 200 && back.body["active"]["version"] == "1.0.0" && back.body["previous"]["status"] == "rolled_back",
+        format!("roll back template: {} {}", back.status, back.body),
+    );
+    let gone = api.call("POST", "/v1/templates/{name}/rollback", "/v1/templates/gov-api/rollback", None, &[]).await?;
+    expect(gone.status == 200 && gone.body.get("active").is_none(), format!("roll back the first install: {} {}", gone.status, gone.body));
+    let none = api.call("POST", "/v1/templates/{name}/rollback", "/v1/templates/gov-api/rollback", None, &[]).await?;
+    expect(none.status == 404, format!("roll back with nothing installed: {}", none.status));
     let out = api.call("DELETE", "/v1/session", "/v1/session", None, &[("authorization", ""), ("cookie", cookie.as_str()), ("x-memhouse-csrf", csrf.as_str())]).await?;
     expect(out.status == 200 && out.body["closed"] == true, format!("close session: {} {}", out.status, out.body));
     let after = api.call("GET", "/v1/session", "/v1/session", None, &by_cookie).await?;

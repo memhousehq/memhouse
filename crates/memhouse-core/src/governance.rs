@@ -1146,6 +1146,9 @@ pub mod evidence {
         ("provider_secret_hygiene", "TPL-07 / GOV-13 (G23)"),
         ("provider_ids_subject_bound", "TPL-07 / GOV-02 (G23)"),
         ("import_tenant_bound", "PROF-10 / TR-MIG-05 / GOV-02 (G23)"),
+        ("template_signature", "TR-TPL-01 / PK-06 (G24)"),
+        ("template_install_versioned", "TPL-01 / POL-08 (G24)"),
+        ("template_tenant_bound", "TPL-01 / GOV-02 (G24)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

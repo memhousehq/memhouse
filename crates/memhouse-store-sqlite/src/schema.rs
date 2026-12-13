@@ -474,4 +474,27 @@ CREATE TABLE IF NOT EXISTS mh_external_id (
   PRIMARY KEY (tenant, provider, object, external_id, facet)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_external_id_record_idx ON mh_external_id (record_id) WHERE record_id IS NOT NULL;
+
+-- Schema 14 (G24). Template installs: which version of which template package a tenant has,
+-- what it brought (its suites, settings and guidance) and the policy version it activated.
+-- No memory and no key. At most one install of a tenant is active.
+CREATE TABLE IF NOT EXISTS mh_template_install (
+  id             TEXT PRIMARY KEY,
+  tenant         TEXT NOT NULL,
+  name           TEXT NOT NULL,
+  version        TEXT NOT NULL,
+  digest         TEXT NOT NULL,
+  signer         TEXT NOT NULL,
+  policy_version INTEGER,
+  policy_prior   INTEGER,
+  suites         TEXT NOT NULL DEFAULT '[]',
+  settings       TEXT NOT NULL DEFAULT '{}',
+  guidance       TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'rolled_back')),
+  installed_by   TEXT NOT NULL,
+  installed_at   INTEGER NOT NULL,
+  replaces       TEXT
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS mh_template_install_active_idx ON mh_template_install (tenant) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS mh_template_install_tenant_idx ON mh_template_install (tenant, installed_at DESC);
 "#;

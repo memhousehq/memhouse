@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 107 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 110 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -79,6 +79,12 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   `memhouse provider`, credentials by environment-variable name, the console's Providers
   page; importers for Mem0 and Zep exports and chat logs with a mapping report
   (`memhouse import --format`); a provider conformance kit;
+- template packages (G24 part 1, API 1.15, schema v14): a template is a versioned directory
+  (manifest, guidance, optional policy and suites) with a SHA-256 digest and an optional
+  Ed25519 signature; a local registry; `memhouse template install | upgrade | rollback` for a
+  tenant on both profiles, through the policy versioning and the regression gate, each step
+  audited; the five built-in templates as packages compiled into the binary
+  ([templates.md](templates.md));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -180,7 +186,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 107 / 107 (12 December 2026, G23) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 110 / 110 (13 December 2026, G24 part 1) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3387,18 +3393,104 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done**
+- [ ] **Done** (in progress: the first deliverable is done, 13 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
 - **Scope:** **TPL-01**, **TR-TPL-01**, **PK-06**, **TPL-02**, **TR-TPL-05**, **TPL-08**, **POL-02**,
   **POL-05**, **POL-06**, sales and success templates (built; now packaged with suites).
 - **Deliverables:**
-  - [ ] template package format, signing and registry (local directory first)
+  - [x] template package format, signing and registry (local directory first) (13 December 2026)
+  - [x] added: install, upgrade and rollback of a package for a tenant on both profiles (schema v14, `mh_template_install`), the `/v1/templates` routes (API 1.15, preview) and three governance checks (13 December 2026)
+  - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites)
+  - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
   - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
   - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
+- **Result (2026-12-13):** part 1 of the goal: templates as signed, versioned packages that
+  install, upgrade and roll back in one command (TPL-01, TR-TPL-01, PK-06). The other
+  requirements of the goal are not started.
+  - **Built.** A package is a directory ([templates.md](templates.md)): `template.yaml` (the
+    manifest, unknown fields refused), `guidance.md`, an optional `policy.yaml` (the sections
+    of a policy spec) and `suites/*.yaml`. Its digest is SHA-256 over the sorted file list
+    with each file's hash and length; `template.sig` is an Ed25519 signature over the digest
+    (`ed25519-dalek` 3; `cargo deny check` passes without an exception, where version 2
+    would have needed one for RUSTSEC-2026-0620 in `curve25519-dalek` 4). File names are a
+    fixed set: a path that leaves the package, an absolute path, a symbolic link, another
+    directory, an unknown file and anything over the size limits are refused. The five
+    built-in templates are such packages, embedded from `crates/memhouse-core/templates/`;
+    `find`, `apply`, `guidance` and `--template` on `up` and `init` are unchanged. The
+    registry is a local directory (`[templates] registry_dir`, default `templates` under the
+    MemHouse home) that never replaces a published version with other content. Trusted
+    public keys are `[templates] trusted_keys`. Commands: `memhouse template keygen | pack |
+    sign | verify | publish | list | show | install | upgrade | rollback`.
+  - **Install, upgrade, rollback** (`core/src/template_install.rs`), on Postgres and SQLite:
+    the package is verified; its policy is compiled under the tenant's governance (a
+    loosening policy is refused, PR-1), proposed and approved through the policy versioning
+    of G08 under the operator's name, so the regression gate runs and the policy history
+    shows it as `template.<name>-<version>`; its suites are registered as
+    `<template>.<suite>`; the install row (schema v14, `mh_template_install`, one active
+    install per tenant by a partial unique index) is written `active`. A command prepares
+    all of that without writing (the regression gate included) and then writes it in one
+    store transaction (`Store::template_commit`) that first checks that the tenant's active
+    install, its active policy version and each suite the command touches still are what
+    the command read: the policy version with its approval and activation, the suites, the
+    rows and every audit event of the command (`policy.propose`, `policy.gate`,
+    `policy.approve`, `policy.rollback`, `eval.suite_put`, `eval.suite_delete`,
+    `template.install`, `template.upgrade`, `template.rollback`), or nothing
+    (`template.refuse` for a refusal while it is prepared). An unsigned package or one signed by an untrusted key installs only
+    with `--allow-unsigned`, which the audit event records; a signature that does not verify
+    is always refused. A rollback makes the replaced install active again with its suites and
+    guidance and the policy that ran before, without needing the package. A command that
+    stops has changed nothing or is complete: an install row is `active`, `superseded` or
+    `rolled_back` (corrected after two reviews: the first version wrote the row last and
+    recognised its policy by its hash; the second made a command a sequence of separately
+    committed steps with a row `installing` in between, which the one transaction replaced).
+  - **At run time** an agent's MCP `instructions` are the installed template's guidance for
+    its tenant (`Engine::template_active`, read at `initialize`), else the configured
+    template's. Routes, preview: `GET /v1/templates`, `POST /v1/templates/{name}/install`,
+    `/upgrade`, `/rollback`, behind the policy permissions (API 1.15.0; the generated SDK
+    clients follow).
+  - **What differs from the plan, decided in the session that built it.** One template per
+    tenant at a time (another needs `--replace`). The manifest's `default_subject`,
+    `recency_weight` and `redact` are **not** applied per tenant by an install: the default
+    subject stays the configuration's, and recency and redaction take effect only through
+    the package's `policy.yaml` (the built-in `support`, `sales` and `success` packages set
+    `ranking.recency_weight` 0.05 that way; `personal` and `coding` have no policy). A
+    package that has no policy leaves the tenant's policy as it is, also when it replaces a
+    template that brought one. The HTTP routes install from the server's built-in packages
+    and registry directory only: a package is not uploaded. The registry is not remote.
+  - **Verified.** Unit tests of the digest, signatures, paths and symbolic links, versions,
+    keys and the registry (`template_pkg.rs`), of the built-in packages against the templates
+    as they were (`templates.rs`), of install, upgrade and rollback through the engine on
+    SQLite (`store-sqlite/tests/templates.rs`), of the routes and the MCP instructions
+    (`server/tests/templates.rs`) and of the commands that need no database
+    (`cli/tests/template.rs`); the store kit and the migration kit cover the new table.
+    Three governance checks, `template_signature`, `template_install_versioned` and
+    `template_tenant_bound`: **governance 110 of 110 checks on Postgres, and 105 of 105
+    applicable on a throwaway SQLite file** (5 not applicable, as before), both run on
+    13 December 2026 with this build; `min_checks` in `bench/baselines.json` is 110 (set by
+    hand, not by `bench guard --update`). The Postgres run also upgraded the local benchmark
+    database from schema 13 to 14, which is the only upgrade of an existing Postgres
+    database that was exercised.
+  - **Not done, not verified.** The benchmark guard (T1 or the T2 this goal names) and
+    `cargo xtask ci` were not run for this entry, nor the SDKs' own tests or the end-to-end
+    script: only the governance suite, the unit and integration tests of the crates touched,
+    clippy, the link check and the secret scan. Through the `memhouse` binary, `install`,
+    `install --replace`, `upgrade` and `rollback` were run once by hand on a throwaway SQLite
+    file with the built-in packages, and not on Postgres; the automated CLI test covers the
+    commands that need no database, and the engine functions the others call are what the
+    remaining tests run. Two template
+    commands for one tenant were tested as fixed interleavings of their two steps (both
+    prepared, then both committed: the second is a conflict that writes nothing), on SQLite
+    through the engine and on both stores through the store kit; they were not raced from two
+    processes. The registry was tested on macOS only; nothing was run on Windows, where the
+    key file's permissions are not checked. Signing keys have no expiry or revocation. The
+    console has no Templates page. Still open in this goal: layered policies with conflict
+    detection (POL-06), `memhouse policy dry-run` (POL-05), plain-language authoring
+    (POL-02), support v2 with commitments (TPL-02, TR-TPL-05), the sales and success v2
+    content (TPL-08), the starter suites inside the packages, and "Done when".
 
 #### G25 — Economics, consolidation and re-embedding
 

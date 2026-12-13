@@ -41,6 +41,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[telemetry]`](#telemetry): OTLP trace export, recall explanation retention
 - [`[siem]`](#siem): export of audit events to a SIEM
 - [`[providers]`](#providers): scheduling and limits of context-provider syncs
+- [`[templates]`](#templates-template-packages): trusted signing keys and the registry of template packages
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -171,6 +172,10 @@ http_timeout_secs = 30
 max_backoff_secs = 3600
 max_delete_fraction = 0.2            # a comparison of ids deletes at most 20% of what is mapped
 reconcile_interval_secs = 3600
+
+[templates]
+trusted_keys = []                    # public keys whose signature a template package is installed on
+registry_dir = ""                    # empty: `templates` under the MemHouse home
 ```
 
 ---
@@ -616,6 +621,17 @@ not here. No key of this section, and no setting of a provider, holds a credenti
 | `max_delete_fraction` | 0.2 | for providers that learn of deletions by comparing ids (Shopify): the largest share of a provider's mapped objects one comparison may delete; a larger share deletes nothing and ends the sync `blocked` ([providers.md](providers.md#deletions)). A fraction from 0 to 1, rounded down to whole objects (0.2 of six is one); one object is always allowed |
 | `reconcile_interval_secs` | 3600 | seconds between two such comparisons for one provider (each lists every id in the outside system); 0 compares at the end of every sync |
 
+## `[templates]`: template packages
+
+Whose signatures on [template packages](templates.md) this installation trusts, and where its
+registry is (TR-TPL-01, PK-06). Only public keys are configured: a signing key is read from
+the file named to `memhouse template sign --key`, and from nowhere else.
+
+| Key | Default | Notes |
+|---|---|---|
+| `trusted_keys` | `[]` | public keys, each written `ed25519:<64 hex characters>` as `memhouse template keygen` prints it. A package signed by one of them installs without `--allow-unsigned`. Empty: only the built-in templates are trusted. A key that cannot be read is an error when the configuration is loaded; the error names the entry by its place (`templates.trusted_keys[0]`) and never repeats its value |
+| `registry_dir` | `""` | the directory of the local registry (`<registry_dir>/<name>/<version>/`). Empty: `templates` under the MemHouse home. `memhouse template publish` writes into it; `memhouse template install` and the `/v1/templates` routes of `memhouse serve` read from it |
+
 ## `[siem]`
 
 `memhouse serve` sends every audit event to a SIEM within seconds of its being written
@@ -645,6 +661,8 @@ happens when a receiver is down.
 | `MEMHOUSE_API_KEY` | adds a bootstrap key to `server.api_keys` |
 | `MEMHOUSE_LANGUAGES` | `language.enabled`, comma separated (`en,de,fr`) |
 | `MEMHOUSE_LANGUAGE_PACKS_DIR` | `language.packs_dir` |
+| `MEMHOUSE_TEMPLATES_DIR` | `templates.registry_dir` |
+| `MEMHOUSE_TEMPLATE_KEYS` | `templates.trusted_keys`, comma separated (public keys only) |
 | `MEMHOUSE_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) | `telemetry.otlp_endpoint` |
 | `OTEL_EXPORTER_OTLP_HEADERS` | exporter headers, `k=v,k2=v2` (credentials go here) |
 | `OTEL_SERVICE_NAME` | `telemetry.service_name` |
@@ -680,6 +698,12 @@ receives over MCP `initialize`. Apply one with `memhouse up --template support` 
 `memhouse init --template sales …`. That writes `template`, `default_subject`, `recency_weight`
 and `redact` into the file, and you can edit them afterwards.
 
+A template can also be **installed for a tenant** as a versioned, signed package, with its
+policy, its evaluation suites and a history that can be rolled back: `memhouse template
+install support`. [templates.md](templates.md) describes packages, and
+[what an install changes](templates.md#what-an-install-changes-and-what-it-does-not) compared
+with `--template`. The five templates below are the built-in packages.
+
 | Template | Subject | Default subject | Recency | Suggested tags | What the agent is told to store |
 |---|---|---|---|---|---|
 | `personal` | `user:<id>` | `user:default` | 0 | — | facts about the user as `semantic`, likes as `preference` |
@@ -690,6 +714,7 @@ and `redact` into the file, and you can edit them afterwards.
 
 ```bash
 memhouse agents          # lists agents and templates
+memhouse template list --available   # the built-in packages and those of the registry
 ```
 
 ## Recipes

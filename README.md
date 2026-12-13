@@ -23,11 +23,11 @@ That's the whole setup. There are no API keys to obtain and no cloud account. Em
 |---|---|
 | **Easy** | One binary. `memhouse up` starts a managed Postgres in Docker, writes `~/.memhouse/config.toml`, downloads a small local embedding model and migrates the schema (about 15 seconds on a laptop). `memhouse connect <agent>` writes the agent's MCP config and verifies a real recall through it. |
 | **Governed** | Every write passes a deterministic write gate: secrets, card numbers, SSNs and IBANs are redacted before storage. Prompt-injection attempts are quarantined, never recalled. Writes, updates and deletions go into a hash-chained, tamper-evident audit log. Deletion removes the record, its cached embedding and every recall path, and is recorded in a deletion ledger. |
-| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 107 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
+| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 110 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
 | **Connected** | [Context providers](docs/providers.md) keep memory in step with HubSpot, Zendesk, Salesforce and Shopify: a change there supersedes the old fact, a deletion there erases the subject here, and everything they pull is written as the provider's own principal through the same write gate. [Importers](docs/importers.md) bring memory over from Mem0 and Zep exports and chat logs and report what could not be mapped. The connectors are tested against mock accounts, not yet against real ones. |
 | **Multilingual** | The rules that read statements, questions and injection attempts are data: one [language pack](docs/languages.md) per language. Packs for the 24 official EU languages are built in (English is reviewed; the others are drafts with test sets), several can be enabled at once, and you can add your own. |
 | **Yours** | Plain Postgres (16+) with pgvector. Point it at your own database with `memhouse init --database-url ...`. Export everything as JSONL at any time. |
-| **Made for customer-facing teams** | Templates for `support`, `sales` and `success` (plus `coding` and `personal`) set how subjects are named, what gets remembered and how the agent is instructed. |
+| **Made for customer-facing teams** | Templates for `support`, `sales` and `success` (plus `coding` and `personal`) set how subjects are named, what gets remembered and how the agent is instructed. A template is a [versioned, signed package](docs/templates.md) with its policy and evaluation suites: `memhouse template install`, `upgrade` and `rollback` apply one to a tenant in one command, and you can write and sign your own. |
 
 ## Quickstart
 
@@ -108,7 +108,8 @@ it, and a memory whose file changed is held back until it is checked
 
 The pre-v1 names (`memory_recall`, …) still work until 2027-11-02 ([deprecations](docs/api.md#deprecated-routes-and-tool-names)).
 
-The MCP `instructions` field tells the agent how to use memory for the active template.
+The MCP `instructions` field tells the agent how to use memory for the active template: the one
+[installed for the caller's tenant](docs/templates.md), or the configured one.
 
 ## Use it from code (REST)
 
@@ -138,6 +139,7 @@ API v1 ([reference](docs/api.md), OpenAPI 3.1 at `/v1/openapi.json`, [stability 
 | GET | `/v1/subjects/{subject}/preferences` | the preferences that apply to the caller: user over team over org |
 | GET, POST, DELETE | `/v1/grants`, `/v1/grants/{id}` | let one agent read another agent's own memory ([memory types](docs/memory-types.md)) |
 | GET, POST | `/v1/policies`, `…/validate`, `…/diff`, `…/{version}/approve`, `…/rollback` | behaviour policy: propose, approve, roll back ([policies](docs/policy.md)) |
+| GET, POST | `/v1/templates`, `…/{name}/install`, `…/{name}/upgrade`, `…/{name}/rollback` | template packages for the tenant: what is installed and available; install, upgrade, roll back ([templates](docs/templates.md)) |
 | POST | `/mcp` | MCP over streamable HTTP |
 
 Every write takes an `Idempotency-Key` header: a retry returns the first result and stores nothing more.
@@ -266,7 +268,7 @@ memhouse down                    # stop the container; data stays in the Docker 
 
 | Crate | Role |
 |---|---|
-| `memhouse-core` | Engine: types, config, write gate, ranking, templates, adapter traits |
+| `memhouse-core` | Engine: types, config, write gate, ranking, templates and template packages, adapter traits |
 | `memhouse-store-postgres` | Postgres adapter: schema, single-statement hybrid recall, audit chain, deletion ledger |
 | `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat client for the benchmark |
 | `memhouse-providers` | [Context providers](docs/providers.md): the sync engine and connectors for HubSpot, Zendesk, Salesforce and Shopify; [importers](docs/importers.md) for Mem0 and Zep exports and chat logs |
