@@ -1361,7 +1361,7 @@ impl PolicyTarget {
         v.map(PolicyTarget::Version).unwrap_or(PolicyTarget::Default)
     }
 
-    fn version(&self) -> Option<u32> {
+    pub(crate) fn version(&self) -> Option<u32> {
         match self {
             PolicyTarget::Default => None,
             PolicyTarget::Version(n) => Some(*n),

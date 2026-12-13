@@ -191,9 +191,25 @@ memhouse template show helpdesk@1.2.0
 - The signature is not part of the digest, so the same content can be published again with
   another signature: a package that was published unsigned and has been signed since gets
   its signature into the registry that way (`publish` says that the signature was updated,
-  and the registry's copy then installs without `--allow-unsigned`). A registry signature
-  made by a trusted key is never replaced by none or by one of a key that is not trusted:
-  `publish` says that the registry's signature stays.
+  and the registry's copy then installs without `--allow-unsigned`). `publish` says one of
+  five things:
+
+  | Outcome | When |
+  |---|---|
+  | published | the version was not in the registry |
+  | nothing changed | the registry holds this content with this signature |
+  | the signature was updated | the registry held this content with another signature or none, and this package's is a gain |
+  | the registry's signature stays, signed by a trusted key | the registry's signature is a trusted key's, and this package has none or one of a key that is not trusted: a trusted signature is never replaced by a lesser one |
+  | the registry's signature stays, not a trusted key's | the registry's signature is of a key that is not trusted (or does not verify), and this package has none to put in its place: the copy still installs only with `--allow-unsigned` |
+
+- Publishers of one version go one after the other: each holds the version's lock
+  (`<registry_dir>/.locks/<name>@<version>.lock`, created once and left there) from reading
+  what the registry has to replacing it, so none decides on a signature that another has
+  replaced meanwhile.
+- A signature is written into the registry only if the registry's copy stays within a
+  package's limits with it (the bytes as the registry writes them, which can be more than
+  the package's own `template.sig`). If it does not fit, `publish` is refused and the
+  registry's copy stays as it was.
 - A package is written beside its place and moved into it, so a reader never sees half of one.
 - The registry is trusted for nothing: every install verifies the package it reads from it.
   A directory that does not read, or holds another package than its name says, is listed with
@@ -222,34 +238,38 @@ memhouse template list                        # the tenant's installs, newest fi
 
 `--tenant <name>` chooses the tenant (default: the configured one).
 
-**Install** does, in this order:
+**Install** is two steps: it **prepares** the whole change without writing any of it, then
+writes it in **one transaction**.
+
+It prepares, in this order:
 
 1. verifies the package ([above](#signing-and-trust)) and its `requires_memhouse`;
 2. compiles its policy under the tenant's governance. A package can only make governance
    stricter: a policy that would loosen it is refused by the compiler with every problem
    listed, as any [policy spec](policy.md) is (PR-1);
 3. checks its suites' names against the suites the tenant has
-   ([whose suites they are](#whose-suites-they-are)). Up to here nothing is written;
-4. **claims the tenant**: writes its install row with the status `installing`, recording the
-   policy version that runs now and the suites it will register (audit event
-   `template.begin`). The claim is refused, as a conflict, if another template command is
-   under way for the tenant or the tenant's template is no longer the one the command read:
-   of two commands at once, one is refused here, before it has changed anything;
-5. proposes the policy as the tenant's next policy version and approves it, both under the
-   operator's name. The version is named `template.<name>-<version>` and its note carries the
-   package's digest. The [regression gate](evaluation.md#the-regression-gate) runs against the
-   suites the tenant has, and a policy that degrades them is refused: the install stops, and
-   the version stays in the policy history as `proposed`, as after any refused approval;
-6. registers the package's suites as `<template>.<suite>`, and removes the suites of the
-   install it replaces that the package no longer has;
-7. makes the install row `active` (and the replaced install `superseded`) with the audit
-   event `template.install`, in one transaction, if the row still is the command's own.
+   ([whose suites they are](#whose-suites-they-are));
+4. compiles the policy as the tenant's next policy version and runs the
+   [regression gate](evaluation.md#the-regression-gate) on it, against the suites the tenant
+   has and the policy that is active now. A policy that degrades them is refused.
 
-A step that fails after the claim (the regression gate refuses the policy, say) takes the
-claim back: the row is marked `rolled_back`, the audit event is `template.abandon`, and the
-tenant has the template, the policy and the suites it had.
+A command that is refused in one of these steps has written an audit event that says why
+(`template.refuse`) and nothing else: no install row, no policy version, no suite. (The gate
+keeps its replays as evidence, as it does for `memhouse policy approve`.)
 
-If the tenant's active policy already is the package's exact policy when the install begins
+Then it commits. In one database transaction, and only if the tenant still is what the
+command read, it writes together:
+
+- the policy, as the tenant's next policy version, proposed, approved and activated under
+  the operator's name. The version is named `template.<name>-<version>` and its note carries
+  the package's digest;
+- the package's suites, registered as `<template>.<suite>`, and the removal of the suites of
+  the install it replaces that the package no longer has;
+- the install row, `active`, and the replaced install, `superseded`;
+- every audit event of the command: `policy.propose`, `policy.gate`, `policy.approve`,
+  `eval.suite_delete`, `eval.suite_put` and `template.install`.
+
+If the tenant's active policy already is the package's exact policy
 (an operator proposed and approved the same spec), the install proposes nothing (`policy:
 reused`), and that version is not the install's to take back: a rollback of the install
 leaves it running.
@@ -265,10 +285,9 @@ version it had is marked `superseded`. A lower or equal version is refused: goin
 that install's suites and guidance, and the policy that ran when the rolled-back install's
 policy was activated. An install that replaced nothing leaves the tenant with no template.
 Rolling back twice goes back two steps. The rolled-back install is kept, marked `rolled_back`.
-A rollback claims the tenant as an install does, by marking the active install as being
-rolled back, before it changes the policy or a suite. If an install of the named template
-is under way or stopped half-way, the rollback takes that back instead and leaves the active
-install as it is.
+A rollback is prepared and committed as an install is: the policy's activation, the suites,
+the two rows and the audit events (`policy.rollback`, `eval.suite_delete`, `eval.suite_put`,
+`template.rollback`) are one transaction.
 
 - A rollback needs no package and no registry: an install row holds the suites, the settings
   and the guidance it brought, and its policy is a version of the tenant's policy history.
@@ -277,52 +296,64 @@ install as it is.
   rollback leaves it and says so (`policy: kept`).
 - The policy it goes back to must still compile under today's governance. If it does not,
   the rollback stops before anything is changed.
-- A suite that comes back does not replace one the tenant registered itself under its name
-  since: the rollback is refused until that suite is removed or renamed.
+- A suite is changed only while it is the template's own
+  ([whose suites they are](#whose-suites-they-are)). One the tenant registered since is left
+  as it is, and the rollback says so (`suites_kept`); the rollback is not refused over it.
 
-### A command that stops half-way
+### One transaction
 
-If the process is killed or the database goes away after the claim, the install row stays
-`installing` (for a rollback: the active install stays marked). `memhouse template list` and
-`GET /v1/templates` show it (`status: installing`, `in_progress`) and say how to go on.
-Meanwhile the tenant's template is the one it had: an `installing` row is never the active
-install, and its guidance is not what agents are told. The row records what the command
-needs to go on either way: the policy version that ran before it and the suites it meant
-to register; the policy version the install proposed carries the install's id in its note.
+A template command changes a tenant in one database transaction, on Postgres and on the Lite
+profile. Before it writes, under a lock that the tenant's template commands, policy
+changes and suite registrations all take, the transaction checks that the tenant still is
+what the command prepared for:
 
-- **Run the same command again** (the same package: name, version and digest). It takes the
-  row over and completes it: a policy version the install had proposed is approved, or found
-  active, and not proposed twice; suites are registered again as themselves; then the row
-  becomes `active` with its audit event.
-- **Or take it back**: `memhouse template rollback <name>` undoes what the install had done
-  (its policy goes back to the version that ran before, if the install's is the active one;
-  its suites go, and those of the active install are registered again) and marks the row
-  `rolled_back`. `memhouse template install <other> --replace` does the same before it
-  installs the other package, so an abandoned install never holds a tenant for good. Any
-  other template command for the tenant is refused with a conflict that names the install
-  under way.
-- A rollback that stopped is completed by the same rollback; other commands wait for it.
+| Condition | What it protects |
+|---|---|
+| the tenant's active install is the one the command read (or it still has none) | two template commands at once |
+| the tenant's active policy version is the one the command read | the regression gate compared the package's policy with that version, and a rollback goes back from it |
+| each suite the command replaces or removes is registered with the content the command read, and each name it registers anew is still free | a suite the operator registered or replaced meanwhile (`memhouse eval add`) |
+| the policy version number the package's policy was compiled under is still the tenant's next | a policy the operator proposed meanwhile |
 
-Two commands at once for one tenant: the second to claim is refused with a conflict and has
-changed nothing. A command that takes a row over (to complete it or to take it back) holds
-it from then on; the command that held it before, if it is in fact still running, checks
-before each step and stops at its next one, and its last write is refused. One window
-remains, since a policy approval and a suite registration are transactions of their own: if
-an operator takes back an install with `--replace` or `rollback` while its command is in the
-middle of such a step, that one step can land after the undo. Take over an install only
-when its command is no longer running; `memhouse template list` and `memhouse policy status`
-show what a tenant has.
+If one does not hold, the command is refused with a conflict (409) that names it, and
+nothing was written: run the command again, and it prepares from what the tenant has now.
+
+What follows from it:
+
+- **A command that stops** (the process is killed, the database goes away) before its
+  commit has changed nothing, and after its commit it is complete. There is no install that
+  is half made, nothing to resume and nothing to clean up: an install row is `active`,
+  `superseded` or `rolled_back`.
+- **Two commands at once** for one tenant: the one that commits second is refused, and has
+  written nothing.
+- **An operator's own change at the same time** (`memhouse policy approve`, `memhouse policy
+  rollback`, `memhouse eval add`, `memhouse eval remove`) goes before or after the command's
+  transaction, never into the middle of it. If it changes what the command read, the command
+  is refused; it is never applied over the operator's change.
+- **Audit**: the command's audit events are written by the same transaction as its changes,
+  so there is no change without its event and no event without its change.
+- **The same command again**: an install of the version that is installed says so (409,
+  `already installed`) and changes nothing; a rollback with nothing installed says that.
 
 ### Whose suites they are
 
-A package's suite is registered as `<template>.<suite>`, and the install row records the
-names. A suite the tenant registered itself (`memhouse eval add`) may have such a name too.
-It is never replaced: an install or upgrade whose suite name is taken by a suite that the
-install being replaced did not bring is refused before anything is changed (409, audit
-reason `suite_collision`), and so is a rollback that would bring a suite back over one.
-Remove or rename the tenant's own suite (`memhouse eval remove <name>`), then run the command
-again. What a template command replaces or removes is only what a template brought: the
-suites of the install it replaces, upgrades, completes or takes back.
+A package's suite is registered as `<template>.<suite>`, and the install row keeps the suites
+as it registered them. A registered suite is **the template's own** only while it still is,
+byte for byte, the suite of that name in the install that is active (the stored suite's hash
+is the hash of the install's). Any other suite under such a name is **the tenant's own**:
+one the tenant registered itself (`memhouse eval add`) under a free name, and also one it
+registered again over a suite a template had brought. Removing it and installing again, or
+registering the template's exact content again, makes the name the template's once more.
+
+A template command replaces and removes only the template's own suites:
+
+| The command would… | …and the suite under that name is the tenant's own |
+|---|---|
+| **register** a suite (install, upgrade) | the command is refused before anything is changed (409, audit reason `suite_collision`). Remove or rename the tenant's suite (`memhouse eval remove <name>`), then run it again |
+| **remove** a suite (an upgrade to a version without it, an install with `--replace`, a rollback) | the suite is left as it is; the result and the audit event list it under `suites_kept` with the reason `replaced_by_operator` |
+| **bring back** a suite (a rollback to an install that had it) | the suite is left as it is and listed under `suites_kept` (`replaced_by_operator`, or `registered_by_operator` for a name the rolled-back install did not have). A rollback is the way back, and is not refused over a suite |
+
+The rule is checked when the command is prepared and again inside its transaction, so a
+suite registered between the two is seen ([one transaction](#one-transaction)).
 
 ## What an install changes, and what it does not
 
@@ -350,8 +381,8 @@ Stated exactly, an install does **not** change:
   `coding`). If such a package replaces a template that brought a policy, that policy stays
   active until it is rolled back with `memhouse policy rollback`.
 - **suites the tenant registered itself**: a template's suites carry its name as a prefix,
-  and a command that would replace a suite the tenant registered under such a name is
-  refused ([whose suites they are](#whose-suites-they-are)).
+  and a suite the tenant registered under such a name is never replaced or removed by a
+  template command ([whose suites they are](#whose-suites-they-are)).
 
 The built-in packages in this release are the templates as they were (version 1.0.0): same
 guidance, same settings, no suites.
@@ -374,14 +405,15 @@ The caller's principal is recorded as who ran the command.
 
 | Action | When | Detail |
 |---|---|---|
-| `template.begin` | a command claimed the tenant (the install row written as `installing`, or the active install marked for a rollback), or took over a row that was under way (`resumed: true`, with `to`: `complete` or `take_back`) | `action` (`install`, `upgrade`, `rollback`), template, version, digest, the install's id, the policy version that ran before, the suites it will register |
-| `template.abandon` | an install under way was taken back (`reason`: `failed`, `replaced` by an install with `replace`, or `rollback`), or a rollback gave its claim back because its policy step failed | template, version, digest, the install's id, `reason`, who began it, what happened to the policy, suites |
-| `template.install`, `template.upgrade` | with the install row becoming `active`, in one transaction | template, version, digest, signer, `allow_unsigned`, `untrusted_key`, the install's id, what happened to the policy and its version, suites registered and removed, the install it replaced |
-| `template.rollback` | with the row changes, in one transaction | template, version, digest, the install that is active again, what happened to the policy, suites |
-| `template.refuse` | a command was refused before anything was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `suite_collision`) |
+| `template.install`, `template.upgrade` | an install or upgrade was committed | template, version, digest, signer, `allow_unsigned`, `untrusted_key`, the install's id, what happened to the policy and its version, suites registered, removed and kept (`suites_kept`, with the reason), the install it replaced |
+| `template.rollback` | a rollback was committed | template, version, digest, the install that is active again, what happened to the policy, suites registered, removed and kept |
+| `template.refuse` | a command was refused while it was prepared; nothing else was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `suite_collision`, `regression_gate` with the gate's findings) |
 
-The policy and suite steps write their own events under the same operator (`policy.propose`,
-`policy.gate`, `policy.approve`, `policy.rollback`, `eval.suite_put`, `eval.suite_delete`).
+The policy and suite changes of a command have their own events under the same operator
+(`policy.propose`, `policy.gate`, `policy.approve`, `policy.rollback`, `eval.suite_put`,
+`eval.suite_delete`), written by the command's one transaction together with its
+`template.*` event. A command refused at its commit, because the tenant changed meanwhile,
+writes no event.
 
 ## Limits
 
@@ -390,6 +422,12 @@ The policy and suite steps write their own events under the same operator (`poli
   agent are later work of the same roadmap goal).
 - An install row is not memory: it is not in a Memory Format export. It moves with `memhouse
   migrate` and is removed when its tenant is erased ([schema.md](schema.md#template-install)).
+- A suite is the template's own by its content, not by a mark on it: a suite the tenant
+  registers with exactly the content the active install registered is taken for the
+  template's, and is replaced or removed with it.
+- The one transaction covers the store's own policy tables. The regression gate runs before
+  it, so a gate takes as long as it takes without holding a lock; what it compared with is
+  one of the transaction's conditions.
 - A key is trusted or not: there is no expiry, no revocation list and no threshold of several
   signers. A signature says who signed a package, not that the package is good: read a
   package's `policy.yaml` and `guidance.md` (`memhouse template show`) before trusting it,

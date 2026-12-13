@@ -191,38 +191,24 @@ async fn templates_are_listed_installed_upgraded_and_rolled_back_over_http() {
     assert_eq!((count("template.install"), count("template.upgrade"), count("template.rollback")), (1, 2, 2));
     assert!(count("template.refuse") >= 2);
 
-    // An upgrade that is under way (its command stopped after it began): it is listed as
-    // `installing`, it is not the tenant's template nor what an agent is told, and the
-    // routes complete it or take it back.
+    // A command that was prepared and not carried out has left nothing: the list shows the
+    // installs that are, each in one of the three states, and the next command runs. Carried
+    // out after that one, it is a conflict that changes nothing.
     let tenant = engine.cfg.memory.tenant.clone();
     let opts = memhouse_core::template_install::InstallOptions::default();
-    let begin = || async { engine.template_claim(engine.template_plan(&tenant, &package("1.1.0", Some(&key)), "ops:cli", opts, true).await.unwrap()).await.unwrap() };
-    begin().await;
+    let prepared = engine.template_plan(&tenant, &package("1.1.0", Some(&key)), "ops:cli", opts, true).await.unwrap();
     let (_, list) = call(&router, "GET", "/v1/templates", BOOTSTRAP, None).await;
-    assert_eq!(
-        (list["installs"][0]["version"].as_str(), list["installs"][0]["status"].as_str(), list["installs"][0]["in_progress"].as_str(), list["active"]["version"].as_str()),
-        (Some("1.1.0"), Some("installing"), Some("upgrade"), Some("1.0.0")),
-        "{list}"
-    );
-    assert!(list["active"].get("in_progress").is_none() && instructions(&router, BOOTSTRAP).await.contains("version 1.0.0."));
-    // Another command waits for it, as a conflict that says how to go on.
-    let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "allow_unsigned": true }))).await;
-    assert_eq!((status, body["code"].as_str()), (409, Some("conflict")), "{body}");
-    assert!(body["error"].as_str().is_some_and(|e| e.contains("under way")), "{body}");
-    // A rollback takes it back; the active install stays.
-    let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/rollback", BOOTSTRAP, None).await;
-    assert_eq!(
-        (status, body["active"]["version"].as_str(), body["previous"]["version"].as_str(), body["previous"]["status"].as_str()),
-        (200, Some("1.0.0"), Some("1.1.0"), Some("rolled_back")),
-        "{body}"
-    );
-    // Begun again, the same upgrade over HTTP completes it.
-    let row = begin().await.row().map(|r| r.id.to_string());
+    let states = |list: &Value| -> Vec<String> {
+        list["installs"].as_array().unwrap().iter().map(|i| format!("{} {}", i["version"].as_str().unwrap(), i["status"].as_str().unwrap())).collect()
+    };
+    assert_eq!(states(&list), ["2.0.0 rolled_back", "1.1.0 rolled_back", "1.0.0 active"], "{list}");
+    assert!(list["installs"].as_array().unwrap().iter().all(|i| i.get("in_progress").is_none()));
     let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "version": "1.1.0" }))).await;
-    assert_eq!(
-        (status, body["active"]["version"].as_str(), body["active"]["status"].as_str(), body["active"]["id"].as_str().map(String::from)),
-        (200, Some("1.1.0"), Some("active"), row),
-        "{body}"
-    );
-    assert!(body["active"].get("in_progress").is_none() && instructions(&router, BOOTSTRAP).await.contains("version 1.1.0."));
+    assert_eq!((status, body["active"]["version"].as_str(), body["active"]["status"].as_str()), (200, Some("1.1.0"), Some("active")), "{body}");
+    let late = engine.template_commit(prepared).await.unwrap_err();
+    assert_eq!(memhouse_core::error::code_of(&late), memhouse_core::error::ErrorCode::Conflict, "{late:#}");
+    let (_, list) = call(&router, "GET", "/v1/templates", BOOTSTRAP, None).await;
+    assert_eq!(states(&list), ["1.1.0 active", "2.0.0 rolled_back", "1.1.0 rolled_back", "1.0.0 superseded"], "{list}");
+    assert_eq!(list["active"]["version"], "1.1.0");
+    assert!(instructions(&router, BOOTSTRAP).await.contains("version 1.1.0."));
 }

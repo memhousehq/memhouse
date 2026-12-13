@@ -3431,16 +3431,22 @@ hosted checks; what changed:
     of G08 under the operator's name, so the regression gate runs and the policy history
     shows it as `template.<name>-<version>`; its suites are registered as
     `<template>.<suite>`; the install row (schema v14, `mh_template_install`, one active
-    install per tenant by a partial unique index) is written first, as `installing`, and
-    made `active` last, each with its audit event in one transaction (`template.begin`,
-    `template.install`, `template.upgrade`, `template.rollback`, `template.abandon`;
-    `template.refuse` for a refusal). An unsigned package or one signed by an untrusted key installs only
+    install per tenant by a partial unique index) is written `active`. A command prepares
+    all of that without writing (the regression gate included) and then writes it in one
+    store transaction (`Store::template_commit`) that first checks that the tenant's active
+    install, its active policy version and each suite the command touches still are what
+    the command read: the policy version with its approval and activation, the suites, the
+    rows and every audit event of the command (`policy.propose`, `policy.gate`,
+    `policy.approve`, `policy.rollback`, `eval.suite_put`, `eval.suite_delete`,
+    `template.install`, `template.upgrade`, `template.rollback`), or nothing
+    (`template.refuse` for a refusal while it is prepared). An unsigned package or one signed by an untrusted key installs only
     with `--allow-unsigned`, which the audit event records; a signature that does not verify
     is always refused. A rollback makes the replaced install active again with its suites and
     guidance and the policy that ran before, without needing the package. A command that
-    stops half-way leaves its row `installing`: the same command again completes it, and a
-    rollback or an install with `--replace` takes it back (corrected after review: the
-    first version wrote the row last and recognised its policy by its hash).
+    stops has changed nothing or is complete: an install row is `active`, `superseded` or
+    `rolled_back` (corrected after two reviews: the first version wrote the row last and
+    recognised its policy by its hash; the second made a command a sequence of separately
+    committed steps with a row `installing` in between, which the one transaction replaced).
   - **At run time** an agent's MCP `instructions` are the installed template's guidance for
     its tenant (`Engine::template_active`, read at `initialize`), else the configured
     template's. Routes, preview: `GET /v1/templates`, `POST /v1/templates/{name}/install`,
@@ -3476,8 +3482,10 @@ hosted checks; what changed:
     file with the built-in packages, and not on Postgres; the automated CLI test covers the
     commands that need no database, and the engine functions the others call are what the
     remaining tests run. Two template
-    commands at the same moment for one tenant were tested at the store only (the second is a
-    conflict). The registry was tested on macOS only; nothing was run on Windows, where the
+    commands for one tenant were tested as fixed interleavings of their two steps (both
+    prepared, then both committed: the second is a conflict that writes nothing), on SQLite
+    through the engine and on both stores through the store kit; they were not raced from two
+    processes. The registry was tested on macOS only; nothing was run on Windows, where the
     key file's permissions are not checked. Signing keys have no expiry or revocation. The
     console has no Templates page. Still open in this goal: layered policies with conflict
     detection (POL-06), `memhouse policy dry-run` (POL-05), plain-language authoring

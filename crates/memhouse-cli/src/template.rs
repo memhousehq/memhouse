@@ -147,13 +147,18 @@ fn shell_word(s: &str) -> String {
     }
 }
 
-/// The command that takes a result's install back. It names the result's tenant: without it
-/// a copied command would act on the configured tenant, which may be another one.
-fn rollback_command(tenant: &str, name: &str) -> String {
-    format!("memhouse template rollback {} --tenant {}", shell_word(name), shell_word(tenant))
+/// The command that takes a result's install back, to copy and run. It names the tenant
+/// and the configuration file this command ran with: without them the copy would act on
+/// the default configuration's database, or on its tenant, which may be others. Every
+/// value is one shell word, and is given as `--option=value`, so that one that starts
+/// with `-` (a tenant `-beta`) is read as the value and not as an option; the template's
+/// name comes after `--` for the same reason.
+fn rollback_command(cfg_path: Option<&Path>, tenant: &str, name: &str) -> String {
+    let config = cfg_path.map(|p| format!(" --config={}", shell_word(&p.to_string_lossy()))).unwrap_or_default();
+    format!("memhouse{config} template --tenant={} rollback -- {}", shell_word(tenant), shell_word(name))
 }
 
-fn print_result(r: &TemplateResult) {
+fn print_result(cfg_path: Option<&Path>, r: &TemplateResult) {
     let label = |i: &template_install::TemplateInstallInfo| format!("{}@{}", i.name, i.version);
     match (r.action.as_str(), &r.active, &r.previous) {
         ("rollback", Some(a), Some(p)) => println!("✓ rolled back {} for tenant {}: {} is active again", label(p), r.tenant, label(a)),
@@ -162,7 +167,7 @@ fn print_result(r: &TemplateResult) {
             let verb = if action == "upgrade" { "upgraded to" } else { "installed" };
             println!("✓ {verb} {} for tenant {} (signer {}, digest {})", label(a), r.tenant, a.signer, &a.digest[..12.min(a.digest.len())]);
             if let Some(p) = previous {
-                println!("  replaced: {} (now {}); `{}` brings it back", label(p), p.status.as_str(), rollback_command(&r.tenant, &a.name));
+                println!("  replaced: {} (now {}); `{}` brings it back", label(p), p.status.as_str(), rollback_command(cfg_path, &r.tenant, &a.name));
             }
         }
         _ => println!("✓ {} for tenant {}", r.action, r.tenant),
@@ -174,6 +179,13 @@ fn print_result(r: &TemplateResult) {
     }
     if !r.suites_removed.is_empty() {
         println!("  suites:   removed {}", r.suites_removed.join(", "));
+    }
+    for k in &r.suites_kept {
+        let why = match k.reason.as_str() {
+            "replaced_by_operator" => "it was registered again since the template registered it, so it is the tenant's own now",
+            _ => "it was registered meanwhile, outside the template",
+        };
+        println!("  suites:   kept {} as it is ({why})", k.name);
     }
 }
 
@@ -271,6 +283,12 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
                         p.id()
                     )
                 }
+                PublishChange::UntrustedSignatureKept => {
+                    println!(
+                        "{} is in the registry with this content and a signature that is not a trusted key's; this package is {line} and has none to put in its place, so nothing changed in {to} (the registry's copy still installs only with --allow-unsigned)",
+                        p.id()
+                    )
+                }
             }
         }
         TemplateCmd::Show { package } => describe(&cfg, &locate(&cfg, &package)?)?,
@@ -307,18 +325,6 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
                     i.installed_by
                 );
             }
-            // A command that is under way, or that stopped half-way, and how to go on.
-            for i in list.installs.iter().chain(list.active.iter().filter(|a| !list.installs.iter().any(|i| i.id == a.id))) {
-                let label = format!("{}@{}", i.name, i.version);
-                match i.in_progress.as_deref() {
-                    Some("rollback") => println!("\n! a rollback of {label} is under way, or stopped half-way: `{}` completes it", rollback_command(&tenant, &i.name)),
-                    Some(action) => println!(
-                        "\n! the {action} of {label} is under way, or stopped half-way: run the same command again to complete it, or `{}` to take it back",
-                        rollback_command(&tenant, &i.name)
-                    ),
-                    None => {}
-                }
-            }
             println!("\navailable:");
             print_available(&list.available);
         }
@@ -326,7 +332,7 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
             let p = locate(&cfg, &package)?;
             let eng = crate::engine(cfg).await?;
             let r = eng.template_install(&tenant_of(&eng.cfg), &p, &operator(by), InstallOptions { allow_unsigned, replace }).await?;
-            print_result(&r);
+            print_result(cfg_path, &r);
         }
         TemplateCmd::Upgrade { name, to, from, allow_unsigned, by } => {
             let p = match from {
@@ -340,12 +346,12 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
             };
             let eng = crate::engine(cfg).await?;
             let r = eng.template_upgrade(&tenant_of(&eng.cfg), &p, &operator(by), InstallOptions { allow_unsigned, replace: false }).await?;
-            print_result(&r);
+            print_result(cfg_path, &r);
         }
         TemplateCmd::Rollback { name, by } => {
             let eng = crate::engine(cfg).await?;
             let r = eng.template_rollback(&tenant_of(&eng.cfg), &name, &operator(by)).await?;
-            print_result(&r);
+            print_result(cfg_path, &r);
         }
     }
     Ok(())
@@ -365,15 +371,73 @@ fn print_available(list: &[template_install::TemplateAvailable]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
+    /// The words a POSIX shell makes of a command line that uses only single quotes, as
+    /// `shell_word` writes them.
+    fn shell_split(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut open, mut quoted) = (vec![], String::new(), false, false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    quoted = !quoted;
+                    open = true;
+                }
+                '\\' if !quoted => {
+                    word.extend(chars.next());
+                    open = true;
+                }
+                ' ' if !quoted => {
+                    if open {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    open = false;
+                }
+                c => {
+                    word.push(c);
+                    open = true;
+                }
+            }
+        }
+        if open {
+            words.push(word);
+        }
+        words
+    }
+
+    /// Finding: the printed command is the one this command's own parser reads back as a
+    /// rollback of that template, for that tenant, on that configuration.
     #[test]
-    fn the_rollback_command_names_the_tenant_as_a_shell_reads_it() {
-        assert_eq!(rollback_command("beta", "helpdesk"), "memhouse template rollback helpdesk --tenant beta");
-        assert_eq!(rollback_command("org:acme/eu-1", "sales"), "memhouse template rollback sales --tenant org:acme/eu-1");
+    fn the_rollback_command_reads_back_as_the_rollback_it_names() {
+        let cases: &[(Option<&str>, &str, &str)] = &[
+            (None, "beta", "helpdesk"),
+            (Some("beta.toml"), "beta", "helpdesk"),
+            (Some("/etc/mem house/it's.toml"), "org:acme/eu-1", "sales"),
+            // A tenant, a file and a name that start with `-` are values, not options.
+            (Some("-beta.toml"), "-beta", "helpdesk"),
+            (Some("--config"), "--tenant", "--by"),
+            (None, "acme corp", "sales"),
+            (None, "a'b; rm -rf $HOME", "sales"),
+            (None, "$(id)", "sales"),
+            (None, "", "sales"),
+        ];
+        for (config, tenant, name) in cases {
+            let line = rollback_command(config.map(Path::new), tenant, name);
+            let cli = crate::Cli::try_parse_from(shell_split(&line)).unwrap_or_else(|e| panic!("{line:?} does not parse: {e}"));
+            // (Without the option the parser falls back to $MEMHOUSE_CONFIG, as the command would.)
+            if config.is_some() {
+                assert_eq!(cli.config.as_deref(), config.map(Path::new), "{line}");
+            }
+            match cli.cmd {
+                crate::Cmd::Template { tenant: Some(t), cmd: TemplateCmd::Rollback { name: n, by: None } } => assert_eq!((t.as_str(), n.as_str()), (*tenant, *name), "{line}"),
+                _ => panic!("{line:?} is not a template rollback with a tenant"),
+            }
+        }
+        assert_eq!(rollback_command(None, "beta", "helpdesk"), "memhouse template --tenant=beta rollback -- helpdesk");
+        assert_eq!(rollback_command(Some(Path::new("beta.toml")), "-beta", "sales"), "memhouse --config=beta.toml template --tenant='-beta' rollback -- sales");
         // Anything a shell would split, expand or run is inside single quotes.
-        assert_eq!(rollback_command("acme corp", "sales"), "memhouse template rollback sales --tenant 'acme corp'");
-        assert_eq!(rollback_command("a'b; rm -rf $HOME", "sales"), "memhouse template rollback sales --tenant 'a'\\''b; rm -rf $HOME'");
-        assert_eq!(rollback_command("$(id)", "sales"), "memhouse template rollback sales --tenant '$(id)'");
+        assert_eq!(rollback_command(None, "a'b; rm -rf $HOME", "sales"), "memhouse template --tenant='a'\\''b; rm -rf $HOME' rollback -- sales");
         assert_eq!((shell_word(""), shell_word("--force")), ("''".to_string(), "'--force'".to_string()));
     }
 }

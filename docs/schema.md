@@ -328,28 +328,22 @@ exported in the Memory Format, moves with `memhouse migrate` and goes when its t
   before (none: the default policy), which a rollback of the install activates again.
   `suites` holds the evaluation suites the install registered, in full and under the names
   they were registered with (`<template>.<suite>`); `settings` the package's manifest;
-  `guidance` the text agents of the tenant are given. `status` is `installing` (begun and
-  not complete), `active`, `superseded` (replaced by a later install) or `rolled_back`.
+  `guidance` the text agents of the tenant are given. `status` is `active`, `superseded`
+  (replaced by a later install) or `rolled_back`.
   `replaces` is the install this one superseded, which a rollback makes active again.
-  `progress` is set while a command is under way on the row (an install or upgrade that is
-  not complete, or a rollback of the active install): `{action, policy_before,
-  policy_reused, attempt, by, at}`, what the command needs to be completed or taken back
-  ([templates.md](templates.md#a-command-that-stops-half-way)).
 
 A tenant has at most one `active` install: on Postgres and on SQLite a partial unique index
-(`mh_template_install_active_idx`) holds that under two commands at once. A tenant also has
-at most one install that a command is under way on: every change of a tenant's installs is
-one transaction that first takes the tenant's template lock (an advisory lock on Postgres,
-the write lock on SQLite) and checks what the command expects to find. A row change and its
-audit event (`template.begin`, `template.install`, `template.upgrade`, `template.rollback`,
-`template.abandon`) are written in that one transaction.
-
-How the two are stored: the `status` column of version 14 takes `active`, `superseded` and
-`rolled_back`. An install that is `installing` is stored with `rolled_back` in that column
-and its `progress` under the key `in_progress` of the `settings` column, beside the
-manifest; a rollback under way is the `active` row with the same key. A query on the column
-alone therefore sees an install under way as `rolled_back`: not the tenant's template, which
-is what it is until it is completed.
+(`mh_template_install_active_idx`) holds that whatever a caller asks for. Every change of a
+tenant's installs is one transaction (`Store::template_commit`) that takes the tenant's lock
+(an advisory lock on Postgres, the write lock on SQLite), checks that the tenant's active
+install, its active policy version and each suite the command replaces or removes still are
+what the command read, and then writes the command's policy version with its approval and
+activation (`mh_policy_spec`, `mh_policy_activation`), its suites (`mh_eval_suite`), its
+install rows and all of its audit events, or nothing
+([templates.md](templates.md#one-transaction)). On Postgres the policy and suite writes of
+`memhouse policy` and `memhouse eval` take the same lock, so they go before or after such a
+transaction. A registered suite carries no mark of who registered it: it is a template's
+own while its `hash` is that of the suite of its name in the tenant's active install.
 
 Version 14 changes no column of a record and no existing table. The change is expand-only,
 and as with every version an older build refuses a database a newer one has opened: stop or
