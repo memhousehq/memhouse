@@ -238,6 +238,10 @@ async fn conflicts_reported(base: &Engine, url: String) -> Outcome {
     // (field, upper layer, lower layer, rule, winner, effective value)
     let expected = [
         ("memory_types.allowed", "org", bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(["semantic", "preference"])),
+        // The tenant's layer and the agent's are a pair of their own where the team's is
+        // between them: every pair of layers that differ is in the report.
+        ("ranking.default_k", "org", bot.as_str(), ConflictRule::MostSpecific, bot.as_str(), json!(4)),
+        ("write_gate.max_content_chars", "org", bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(2000)),
         ("ranking.default_k", team.as_str(), bot.as_str(), ConflictRule::MostSpecific, bot.as_str(), json!(4)),
         ("write_gate.max_content_chars", team.as_str(), bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(2000)),
         ("ranking.default_k", "org", team.as_str(), ConflictRule::MostSpecific, team.as_str(), json!(12)),
@@ -289,8 +293,8 @@ async fn conflicts_reported(base: &Engine, url: String) -> Outcome {
     }
     // One layer's conflicts: those it is part of.
     let of_agent = admin(&e).policy_conflicts(Some(&Layer::Agent(BOT.into()))).await?.conflicts.len();
-    if of_agent != 3 {
-        problems.push(format!("{of_agent} conflicts reported for the agent's layer, 3 constructed"));
+    if of_agent != 5 {
+        problems.push(format!("{of_agent} conflicts reported for the agent's layer, 5 constructed"));
     }
     verdict(
         problems,

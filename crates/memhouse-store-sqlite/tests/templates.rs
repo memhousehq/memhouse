@@ -1040,3 +1040,104 @@ async fn an_install_needs_the_dry_run_an_approval_needs() {
     let plain = package("helpdesk", "1.1.0", None, &["basics"], Some(&key));
     e.template_upgrade(T, &plain, "ops:ada", STRICT).await.unwrap();
 }
+
+/// The store's policy source, counting the reads of the tenant's active layers and, when
+/// told to, answering one of them as if the team layers were away: a team layer that left
+/// and came back between two reads of one command.
+struct LayerReads {
+    inner: memhouse_core::policy::StorePolicies,
+    reads: std::sync::atomic::AtomicUsize,
+    /// The read (counted from 1) that sees no team or agent layer; 0 for none.
+    away_on: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::policy::PolicySource for LayerReads {
+    async fn propose(&self, p: &memhouse_core::policy::PolicyProposal) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+        self.inner.propose(p).await
+    }
+    async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.spec(tenant, version).await
+    }
+    async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.specs(tenant).await
+    }
+    async fn commit(&self, c: &memhouse_core::policy::PolicyCommit) -> anyhow::Result<bool> {
+        self.inner.commit(c).await
+    }
+    async fn active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.active(tenant).await
+    }
+    async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::policy::PolicySpecRecord>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.reads.fetch_add(1, SeqCst) + 1;
+        let mut all = self.inner.active_layers(tenant).await?;
+        if n == self.away_on.load(SeqCst) {
+            all.retain(|r| memhouse_core::policy::layer_key_of(&r.spec).is_empty());
+        }
+        Ok(all)
+    }
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
+        self.inner.history_in(tenant, layer, limit).await
+    }
+}
+
+/// Findings 4906373803 and 4906373809: a template command takes the layer versions its
+/// commit is held to from the read its conflicts were found in. With two reads, a team
+/// layer that was away for one of them would pass the commit unchecked (an install) or
+/// leave the rollback's audit without what it overrides.
+#[tokio::test]
+async fn a_template_commands_layer_condition_is_of_the_read_its_conflicts_are_from() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut e, key) = keyed(dir.path()).await;
+    let reads = Arc::new(LayerReads { inner: memhouse_core::policy::StorePolicies(e.store.clone()), reads: Default::default(), away_on: Default::default() });
+    e.policy_source = reads.clone();
+    let arm = |away_on: usize| {
+        reads.reads.store(0, SeqCst);
+        reads.away_on.store(away_on, SeqCst);
+    };
+    let team =
+        |chars: u32| memhouse_core::policy::parse_spec(&format!("name = \"t\"\n[scope]\ntenant = \"{T}\"\nteam = \"support\"\n[write_gate]\nmax_content_chars = {chars}")).unwrap();
+    // A first install whose policy sets what the team will set, while the team has no layer.
+    let v1 = package("helpdesk", "1.0.0", Some("write_gate:\n  max_content_chars: 4000\n"), &["basics"], Some(&key));
+    let org1 = e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap().policy_version.unwrap();
+    let rec = e.policy_propose(T, &team(3000), "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
+
+    // An upgrade whose policy would override the team's setting. The team layer is away for
+    // a second read of the layers, if the command makes one: it makes none, so the conflict
+    // is found against the layer that is there, and the upgrade is refused.
+    let strict = package("helpdesk", "2.0.0", Some("write_gate:\n  max_content_chars: 2000\n"), &["basics"], Some(&key));
+    let before = state(&e, T).await;
+    arm(2);
+    says(e.template_plan(T, &strict, "ops:ada", STRICT, true).await.map(|_| ()), "overrides 1 setting of lower layers");
+    assert_eq!(reads.reads.load(SeqCst), 1, "the layers were read more than once: the condition and the conflicts are of different reads");
+    assert_eq!(state(&e, T).await.rows, before.rows);
+    // The other way round: the one read misses the team layer, so no conflict is found, and
+    // the commit is held to that same read (no team layer) and refused.
+    arm(1);
+    let plan = e.template_plan(T, &strict, "ops:ada", STRICT, true).await.unwrap();
+    assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![])));
+    says(e.template_commit(plan).await, "the tenant's team and agent policy layers changed");
+
+    // An upgrade the team's layer does not conflict with, then its rollback: the target
+    // (the first policy, 4000) overrides nothing of the team's 3000.
+    let plain = package("helpdesk", "2.0.0", Some("write_gate:\n  max_content_chars: 3500\n"), &["basics"], Some(&key));
+    arm(0);
+    let plan = e.template_plan(T, &plain, "ops:ada", STRICT, true).await.unwrap();
+    assert_eq!(plan.commit.if_layers, Some(vec![("team:support".to_string(), rec.version)]));
+    e.template_commit(plan).await.unwrap();
+    // The rollback reads the layers once, for its conflicts and its condition; when that
+    // read missed the team layer, the commit is refused instead of written with an audit
+    // event that names nothing overridden.
+    arm(1);
+    let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![])));
+    says(e.template_commit(plan).await, "the tenant's team and agent policy layers changed");
+    arm(0);
+    let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
+    assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![("team:support".to_string(), rec.version)])));
+    let r = e.template_commit(plan).await.unwrap();
+    assert_eq!((r.policy.as_str(), r.policy_version), ("rolled_back", Some(org1)));
+}

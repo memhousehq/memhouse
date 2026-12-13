@@ -209,8 +209,10 @@ A tenant's policy has up to three layers (POL-06):
 "Org" is the tenant: MemHouse has no level above a tenant. A principal has one team, so a caller
 is under at most three layers (org, its team's, its own), and two team layers never apply to
 one request. A layer is an ordinary spec: it is validated, proposed, approved (the
-[regression gate](evaluation.md#the-regression-gate) runs on what its callers would run under),
-activated and rolled back like the tenant's policy, with its own activations. Version numbers
+[regression gate](evaluation.md#the-regression-gate) compares what its callers would run under
+with what they run under now: the tenant's policy with the layer's active version, not the
+tenant's policy alone), activated and rolled back like the tenant's policy, with its own
+activations. Version numbers
 are the tenant's, over all its layers, so `v7` names one spec.
 
 ### How layers merge
@@ -237,6 +239,14 @@ gives the tenant's policy against governance (PR-1). The merged fields are then 
 spec under governance, so every range check holds for the result. A field a layer leaves out
 keeps the value from the layer above.
 
+A value a layer sets by implication counts as set. A category listed in `redaction.categories`
+without an action is redacted in full, so a layer under it that sets that category's action to
+`mask` is compared with `redact`: it is `refused` when it is proposed and `overridden` if it is
+already active, as if the layer above had written `redact` itself; `reject` is still accepted.
+In the same way a governance field that no layer above set is compared with what runs above
+the layer (the configuration's value or the type's default), never taken as "nothing to
+compare with".
+
 The merged policy has its own version, `layers-<hash>`, names the org spec and the layers it
 was merged from (`policy.layers`), is kept in `mh_policy`, and is what a record's
 `provenance.policy_version` and the traces name. A tenant without team or agent layers, and a
@@ -244,8 +254,14 @@ caller under none of them, run the tenant's policy itself, with the version it a
 
 Where a layer applies: the write gate and the admission decision, the kinds, size, labels and
 redaction of a write (also when the queued write is processed later), the labels a read may
-return and how a recall ranks. It follows the authenticated principal. Background work that has
-no caller (enrichment, retention, staleness) runs under the tenant's policy.
+return and how a recall ranks. A queued record that is longer than the limit a layer has set
+since it was queued is rejected by the worker (`memory.reject`, with the limit in its reason),
+not committed; a queued round of a conversation is not, as its admission cuts a round to the
+limit instead of refusing it. A layer follows the authenticated principal. If the principal's
+team cannot be read (the store fails), the operation fails with the store's error instead of
+running under the tenant's policy without the team's layer, and the failure is not remembered:
+the next operation asks again. Background work that has no caller (enrichment, retention,
+staleness) runs under the tenant's policy.
 
 ### Conflicts
 
@@ -285,6 +301,24 @@ The conflicts found at a proposal are kept with the version (`conflicts` of the 
 shown by `memhouse policy show 7` and `policy status`), so the approver reads them. Approval
 compiles again against the layers as they are then.
 
+The report of the active layers (`memhouse policy conflicts`, and the `conflicts` of
+`policy effective`) has every pair of layers that set a field differently: with a team's layer
+between them, the tenant's value and the agent's are a pair of their own. Such a pair carries
+the rule between the two, and as `winner` and `effective` what runs for the caller under all
+its layers.
+
+An approval is one transaction: the approval, the activation and their audit events
+(`policy.gate`, `policy.approve` with the conflicts and what was accepted) are written
+together or not at all, and only while the tenant's active layers are the ones the check
+read. If another layer was approved or rolled back in between, the approval answers `409`,
+changes nothing, and is made again against the layers as they are, so a version never becomes
+active over a setting it overrides without that acknowledgement. A proposal and its
+`policy.propose` event are written together too, and so are a rollback and its
+`policy.rollback` event: a rollback is written only over the activation it was prepared from,
+so of two rollbacks prepared from the same state the second is refused and told what is
+active now, instead of going back from what the first one activated. The store activates a
+version only in the layer its spec is for.
+
 **When an upper layer changes.** A new version of the tenant's policy (or of a team's layer
 with agents under it) can make a setting of a lower layer void: the tenant lowers
 `max_content_chars` to 1,500 while the support team's layer says 2,000. The proposal reports
@@ -315,7 +349,11 @@ the conflict report carry a warning.
 ### Commands for layers
 
 Every `memhouse policy` command takes `--team <id>` or `--agent <principal id>` and then works
-on that layer; a spec file that names no layer in its `[scope]` takes the flag's.
+on that layer; a spec file that names no layer in its `[scope]` takes the flag's. A `--team`
+or `--agent` that is given and empty is refused (`400` for the same field or parameter over
+REST): only a command with neither is about the tenant's policy. In `policy diff` within a
+layer, `default` on either side is that layer removed (what its callers run under without it);
+for the tenant's policy it is the configured default.
 
 ```bash
 memhouse policy validate support.toml --team support       # compiled over the tenant's policy; needs the database
@@ -447,8 +485,9 @@ more. The questions come from three sources:
 Your own queries always run; the other two share what `--max-probes` leaves.
 
 **The regression gate.** The [gate](evaluation.md#the-regression-gate) an approval runs is run
-for the candidate, on the same suites with the same limits, and its report is part of the dry
-run's. It is not recorded as a run: `memhouse eval runs` and the quality trend show what
+for the candidate, on the same suites with the same limits and against the same reference
+(for a team's or agent's candidate: what that layer's callers run under now), and its report
+is part of the dry run's. It is not recorded as a run: `memhouse eval runs` and the quality trend show what
 approvals and operators ran, and a dry run's replays never become a reference for a later
 comparison.
 
