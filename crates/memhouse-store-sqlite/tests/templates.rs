@@ -845,8 +845,8 @@ async fn a_kept_suite_that_changed_or_went_since_the_plan_refuses_the_command() 
 
 /// Finding: the policy versions of an install row are read with a checked conversion. A
 /// stored number that is no version (4294967297 would wrap to version 1, which a rollback
-/// would activate) is an error that names the row, on every read of it; nothing and a
-/// version are read as they are.
+/// would activate; 0 and below, where versions start at 1) is an error that names the row,
+/// on every read of it; nothing and a version are read as they are.
 #[tokio::test]
 async fn a_policy_reference_that_is_no_version_is_an_error_and_never_another_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -863,7 +863,7 @@ async fn a_policy_reference_that_is_no_version_is_an_error_and_never_another_ver
     let set =
         |column: &str, value: i64| raw.execute(&format!("UPDATE mh_template_install SET {column} = ?1 WHERE id = ?2"), rusqlite::params![value, active.id.to_string()]).unwrap();
     let before = state(&e, T).await;
-    for (column, value) in [("policy_prior", 4294967297_i64), ("policy_version", 4294967298), ("policy_prior", -1)] {
+    for (column, value) in [("policy_prior", 4294967297_i64), ("policy_version", 4294967298), ("policy_prior", -1), ("policy_prior", 0), ("policy_version", 0)] {
         assert_eq!(set(column, value), 1);
         let naming = format!("template install {} names {column} {value}, which is not a policy version", active.id);
         says(e.template_active(T).await, &naming);
