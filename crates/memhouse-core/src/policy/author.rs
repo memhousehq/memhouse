@@ -934,7 +934,7 @@ impl Engine {
             Err(e) => return Ok(Err(Refused::of(format!("changes do not form a policy spec: {e}")))),
         };
         let check = match compile(&spec, &self.cfg, tenant, None) {
-            Err(v) => layers::LayerCheck { compiled: None, violations: v, conflicts: vec![] },
+            Err(v) => layers::LayerCheck::failed(v),
             Ok(_) => self.layer_check(tenant, &spec, None).await?,
         };
         Ok(match check.compiled {

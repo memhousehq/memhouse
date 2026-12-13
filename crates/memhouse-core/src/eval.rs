@@ -1152,39 +1152,29 @@ impl Engine {
         Ok(run)
     }
 
-    /// The regression gate for a policy change (QUAL-05): replay every suite of the tenant under
-    /// the active policy and under `candidate`, on the same items, and compare. Both runs are
-    /// stored. `None` when the tenant has no suite or the gate is turned off.
-    pub async fn eval_gate_policy(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
-        self.eval_gate(tenant, candidate, true).await
-    }
-
-    /// The same gate for a policy dry run (POL-05): the same suites, limits and comparison, with
-    /// nothing recorded. The active policy's stored replay is reused when there is one; no
-    /// replay made here is kept, so none becomes a reference and the run history holds only
-    /// what approvals and operators ran. `None` when the tenant has no suite or the gate is
-    /// turned off.
-    pub async fn eval_gate_preview(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
-        self.eval_gate(tenant, candidate, false).await
-    }
-
-    async fn eval_gate(&self, tenant: &str, candidate: Arc<CompiledPolicy>, record: bool) -> anyhow::Result<Option<GateReport>> {
+    /// The gate of [`Engine::eval_gate_between`] for a policy dry run (POL-05): `candidate`
+    /// compared with `active`, the policy the caller says runs now for the layer the
+    /// candidate is of (as an approval of it would compare), on the tenant's suites, with the
+    /// same limits, and with nothing recorded. The reference's stored replay is reused when
+    /// there is one; no replay made here is kept, so none becomes a reference and the run
+    /// history holds only what approvals and operators ran. `None` when the tenant has no
+    /// suite or the gate is turned off.
+    pub async fn eval_gate_preview(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
         if !self.cfg.eval.gate {
             return Ok(None);
         }
         let suites = self.store.eval_suites(tenant).await?;
-        if suites.is_empty() {
-            return Ok(None);
-        }
-        let active = self.policy_for(tenant).await?;
-        self.eval_gate_over(tenant, active, candidate, &suites, record).await
+        self.eval_gate_over(tenant, active, candidate, &suites, false).await
     }
 
-    /// The regression gate between two policies the caller names, over the suites the caller
-    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
-    /// or registered for the tenant by now. For a caller that commits the change under the
-    /// condition that both still are the tenant's (a template command). `None` when `suites`
-    /// is empty or the gate is turned off.
+    /// The regression gate for a policy change (QUAL-05), between two policies the caller
+    /// names, over the suites the caller read: `candidate` is compared with `active` on
+    /// exactly `suites`, on the same items, whatever is active or registered for the tenant
+    /// by now, and the replays are stored. For a caller that commits the change under the
+    /// condition that the reference still is what runs (an approval, for the layer it is of;
+    /// a template command). A stored replay is reused as the reference only if it ran under
+    /// exactly `active`'s version, so one made under a layer's merged policy is never the
+    /// reference of another policy. `None` when `suites` is empty or the gate is turned off.
     pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
         self.eval_gate_over(tenant, active, candidate, suites, true).await
     }
@@ -1237,8 +1227,10 @@ impl Engine {
         let limits = self.cfg.eval.limits();
         let (mut findings, mut before_policy, mut replays) = (vec![], None, vec![]);
         for s in &suites {
-            // The reference: the last replay of these items that did not belong to a failed
-            // gate, however many failed ones came after it, so a failed gate fails again.
+            // The reference: the last replay of these items under the tenant-wide policy that
+            // did not belong to a failed gate, however many failed ones came after it, so a
+            // failed gate fails again. A replay a team's or agent's approval stored ran under
+            // that layer's merged policy and is no baseline of the engine (POL-06).
             let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?;
             let now = self.eval_replay(tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let compared = last.is_some();
