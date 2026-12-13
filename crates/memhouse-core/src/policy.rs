@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod layers;
+pub(crate) use layers::audit_conflicts;
 pub use layers::{ConflictRule, EffectiveField, Layer, LayerRef, LayerStatus, PolicyConflict, PolicyConflictReport, PolicyEffective};
 
 /// The spec format this build reads.
@@ -1437,7 +1438,7 @@ impl PolicyTarget {
         v.map(PolicyTarget::Version).unwrap_or(PolicyTarget::Default)
     }
 
-    fn version(&self) -> Option<u32> {
+    pub(crate) fn version(&self) -> Option<u32> {
         match self {
             PolicyTarget::Default => None,
             PolicyTarget::Version(n) => Some(*n),

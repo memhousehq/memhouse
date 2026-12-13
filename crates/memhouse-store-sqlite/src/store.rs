@@ -233,6 +233,99 @@ impl SqliteStore {
     }
 }
 
+// The statements of the policy and suite methods, on the caller's connection or transaction:
+// `template_commit` runs the same ones inside its own transaction (TPL-01).
+
+/// Store a spec as the tenant's next version, `proposed`, with the conflicts with other
+/// layers that its proposal found. The caller's transaction holds the write lock, so the
+/// number is the tenant's next.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn policy_propose_in(
+    c: &Connection,
+    tenant: &str,
+    name: &str,
+    spec: &serde_json::Value,
+    spec_hash: &str,
+    by: &str,
+    note: Option<&str>,
+    conflicts: Option<&serde_json::Value>,
+) -> anyhow::Result<PolicySpecRecord> {
+    let version: u32 = first(c, "SELECT coalesce(max(version), 0) + 1 FROM mh_policy_spec WHERE tenant = ?1", [tenant], |r| Ok(r.get(0)?))?.unwrap_or(1);
+    exec(
+        c,
+        "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, conflicts) VALUES (?1, ?2, ?3, ?4, ?5, 'proposed', ?6, ?7, ?8, ?9)",
+        params![tenant, version, name, spec.to_string(), spec_hash, note, by, now(), conflicts.map(|c| c.to_string())],
+    )?;
+    let spec = first(c, &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 AND version = ?2"), params![tenant, version], spec_of)?;
+    spec.ok_or_else(|| anyhow::anyhow!("the proposed policy was not stored"))
+}
+
+/// Mark a `proposed` version approved and activate it in a layer (the empty key: the
+/// tenant-wide policy); false, with nothing written, if it was not `proposed`. In the
+/// caller's transaction.
+pub(crate) fn policy_approve_in(c: &Connection, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    let now = now();
+    let n = exec(
+        c,
+        "UPDATE mh_policy_spec SET status = 'approved', approved_by = ?3, approved_at = ?4 WHERE tenant = ?1 AND version = ?2 AND status = 'proposed'",
+        params![tenant, version, approver, now],
+    )?;
+    if n == 0 {
+        return Ok(false);
+    }
+    exec(
+        c,
+        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, 'approve', ?4, ?5, ?6)",
+        params![tenant, version, compiled, approver, now, layer],
+    )?;
+    Ok(true)
+}
+
+/// Activate an approved version in a layer, or nothing (`None`: the default policy for the
+/// tenant-wide layer). The error of a version that is not approved is the guard's own: the
+/// caller explains it (`SqliteStore::explain`).
+pub(crate) fn policy_activate_in(c: &Connection, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    exec(
+        c,
+        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![tenant, version, compiled, action, by, now(), layer],
+    )?;
+    Ok(())
+}
+
+/// The version each layer's last activation activated, by layer key (the empty key: the
+/// tenant-wide policy), for the layers that have one: a layer whose last activation
+/// activated nothing (the default policy, or no layer) is left out, as is one with no
+/// activation.
+pub(crate) fn policy_active_versions_in(c: &Connection, tenant: &str) -> anyhow::Result<Vec<(String, u32)>> {
+    rows(
+        c,
+        "SELECT layer, version FROM mh_policy_activation WHERE tenant = ?1 AND version IS NOT NULL \
+         AND id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY layer",
+        [tenant],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+}
+
+pub(crate) fn suite_put_in(c: &Connection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
+    exec(
+        c,
+        "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (tenant, name) DO UPDATE SET hash = excluded.hash, suite = excluded.suite, created_by = excluded.created_by, created_at = excluded.created_at",
+        params![st.tenant, st.name, st.hash, json(&st.suite)?, st.created_by, us(st.created_at)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn suite_delete_in(c: &Connection, tenant: &str, name: &str) -> anyhow::Result<bool> {
+    Ok(exec(c, "DELETE FROM mh_eval_suite WHERE tenant = ?1 AND name = ?2", [tenant, name])? > 0)
+}
+
+/// The hash of the suite a tenant has registered under a name, if it has one.
+pub(crate) fn suite_hash_in(c: &Connection, tenant: &str, name: &str) -> anyhow::Result<Option<String>> {
+    first(c, "SELECT hash FROM mh_eval_suite WHERE tenant = ?1 AND name = ?2", [tenant, name], |r| Ok(r.get(0)?))
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -818,16 +911,12 @@ impl Store for SqliteStore {
         self.external_live_objects(tenant, provider, object, after, limit)
     }
 
-    async fn template_install_apply(&self, change: &memhouse_core::template_install::TemplateChange, audit: &AuditEntry) -> anyhow::Result<()> {
-        self.template_apply(change, audit)
+    async fn template_commit(&self, commit: &memhouse_core::template_install::TemplateCommit) -> anyhow::Result<()> {
+        self.template_commit_tx(commit)
     }
 
     async fn template_install_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
         self.template_active(tenant)
-    }
-
-    async fn template_install_under_way(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
-        self.template_under_way(tenant)
     }
 
     async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
@@ -967,13 +1056,7 @@ impl Store for SqliteStore {
     }
 
     async fn eval_suite_put(&self, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
-        exec(
-            &self.conn(),
-            "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT (tenant, name) DO UPDATE SET hash = excluded.hash, suite = excluded.suite, created_by = excluded.created_by, created_at = excluded.created_at",
-            params![st.tenant, st.name, st.hash, json(&st.suite)?, st.created_by, us(st.created_at)],
-        )?;
-        Ok(())
+        suite_put_in(&self.conn(), st)
     }
 
     async fn eval_suites(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::eval::StoredSuite>> {
@@ -990,7 +1073,7 @@ impl Store for SqliteStore {
     }
 
     async fn eval_suite_delete(&self, tenant: &str, name: &str) -> anyhow::Result<bool> {
-        Ok(exec(&self.conn(), "DELETE FROM mh_eval_suite WHERE tenant = ?1 AND name = ?2", [tenant, name])? > 0)
+        suite_delete_in(&self.conn(), tenant, name)
     }
 
     async fn eval_run_put(&self, r: &memhouse_core::eval::EvalRun) -> anyhow::Result<()> {
@@ -1414,15 +1497,9 @@ impl Store for SqliteStore {
     ) -> anyhow::Result<PolicySpecRecord> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version: u32 = first(&tx, "SELECT coalesce(max(version), 0) + 1 FROM mh_policy_spec WHERE tenant = ?1", [tenant], |r| Ok(r.get(0)?))?.unwrap_or(1);
-        exec(
-            &tx,
-            "INSERT INTO mh_policy_spec (tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, conflicts) VALUES (?1, ?2, ?3, ?4, ?5, 'proposed', ?6, ?7, ?8, ?9)",
-            params![tenant, version, name, spec.to_string(), spec_hash, note, by, now(), conflicts.map(|c| c.to_string())],
-        )?;
-        let spec = first(&tx, &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 AND version = ?2"), params![tenant, version], spec_of)?;
+        let spec = policy_propose_in(&tx, tenant, name, spec, spec_hash, by, note, conflicts)?;
         tx.commit()?;
-        spec.ok_or_else(|| anyhow::anyhow!("the proposed policy was not stored"))
+        Ok(spec)
     }
 
     async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
@@ -1436,33 +1513,16 @@ impl Store for SqliteStore {
     async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let now = now();
-        let n = exec(
-            &tx,
-            "UPDATE mh_policy_spec SET status = 'approved', approved_by = ?3, approved_at = ?4 WHERE tenant = ?1 AND version = ?2 AND status = 'proposed'",
-            params![tenant, version, approver, now],
-        )?;
-        if n == 0 {
+        if !policy_approve_in(&tx, tenant, layer, version, approver, compiled)? {
             return Ok(false);
         }
-        exec(
-            &tx,
-            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, 'approve', ?4, ?5, ?6)",
-            params![tenant, version, compiled, approver, now, layer],
-        )?;
         tx.commit()?;
         Ok(true)
     }
 
     async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
         let c = self.conn();
-        exec(
-            &c,
-            "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![tenant, version, compiled, action, by, now(), layer],
-        )
-        .map_err(|e| self.explain(&c, e))?;
-        Ok(())
+        policy_activate_in(&c, tenant, layer, version, compiled, action, by).map_err(|e| self.explain(&c, e))
     }
 
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {

@@ -10,8 +10,11 @@
 //!   published version of the registry is never replaced by other content;
 //! - `template_install_versioned` (TPL-01, POL-08): install, upgrade and rollback leave the
 //!   policy history, the running policy, the suites and the install rows in step, each step
-//!   audited under the operator; a package's policy cannot loosen governance; an install
-//!   over a suite the tenant registered itself is refused with nothing changed, and a policy
+//!   audited under the operator; a package's policy cannot loosen governance; a command is
+//!   one transaction (one that is refused, at its checks or at its commit because the tenant
+//!   changed meanwhile, leaves every table as it was); a suite is a template's own only
+//!   while it is what the install registered (one the tenant registered itself, or
+//!   registered again over the template's, is neither replaced nor removed), and a policy
 //!   the operator activated itself (the package's exact spec) survives the install's rollback;
 //! - `template_tenant_bound` (TPL-01, GOV-02): installing, upgrading or rolling back a
 //!   template for one tenant changes nothing for another.
@@ -42,7 +45,7 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "template_install_versioned",
             "TPL-01 / POL-08 (G24)",
-            "Install, upgrade and rollback of a template each leave the policy history, the running policy, the registered suites and the install rows in step, each audited under the operator who ran it; a package's policy cannot loosen governance; a suite the tenant registered itself is not replaced by a package's, and a policy the operator activated itself is not taken back by a rollback",
+            "Install, upgrade and rollback of a template each leave the policy history, the running policy, the registered suites and the install rows in step, each audited under the operator who ran it; a package's policy cannot loosen governance; a command is one transaction, and one that is refused leaves every table as it was; a suite the tenant registered itself, or registered again over a template's, is neither replaced nor removed by a template command, and a policy the operator activated itself is not taken back by a rollback",
             scratched(engine, "tplver", versioned).await,
         ),
         (
@@ -103,6 +106,10 @@ struct State {
     running: String,
     recency: f32,
     suites: Vec<String>,
+    /// The content of each registered suite.
+    hashes: Vec<String>,
+    /// The tenant's audit events, but those of a refusal (the one thing a refused command writes).
+    events: usize,
 }
 
 async fn state(e: &Engine, tenant: &str) -> anyhow::Result<State> {
@@ -112,6 +119,7 @@ async fn state(e: &Engine, tenant: &str) -> anyhow::Result<State> {
     // Read from the store now, not from this engine's cache of a moment ago.
     e.policies.invalidate(tenant);
     let running = e.policy_for(tenant).await?;
+    let suites = e.store.eval_suites(tenant).await?;
     Ok(State {
         installs: installs.iter().map(|i| (i.label(), i.status)).collect(),
         active: active.as_ref().map(|a| a.label()),
@@ -121,7 +129,9 @@ async fn state(e: &Engine, tenant: &str) -> anyhow::Result<State> {
         activations: e.policy_source.history(tenant, 1000).await?.len(),
         running: running.version.clone(),
         recency: running.policy.ranking.recency_weight,
-        suites: e.store.eval_suites(tenant).await?.into_iter().map(|s| s.name).collect(),
+        suites: suites.iter().map(|s| s.name.clone()).collect(),
+        hashes: suites.into_iter().map(|s| s.hash).collect(),
+        events: e.store.audit_log(tenant, 100_000).await?.into_iter().filter(|a| a.action != "template.refuse").count(),
     })
 }
 
@@ -392,6 +402,60 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
             installed.policy, back.policy
         ));
     }
+
+    // One transaction: a command that was prepared before the tenant changed is refused at
+    // its commit, and every table is as it was (no install row, no policy version or
+    // activation, no suite changed, no audit event). Here the tenant registers a suite
+    // under the package's name between the two.
+    let plan = e.template_plan(T, &v1, "ops:ada", STRICT, false).await?;
+    let mine = e.eval_suite_put(T, &own, "ops:dee").await?.hash;
+    let before = state(&e, T).await?;
+    refusal(e.template_commit(plan).await, "an install prepared before the tenant registered a suite under its name", "the registered suite govdesk.tier changed", &mut more);
+    let after = state(&e, T).await?;
+    if after != before || after.hashes != [mine.clone()] {
+        more.push(format!("the install refused at its commit changed the tenant: {before:?} became {after:?}"));
+    }
+    // The same for a policy the operator activates meanwhile: the command's policy was
+    // compared with another one than runs now.
+    e.eval_suite_delete(T, "govdesk.tier", "ops:dee").await?;
+    let plan = e.template_plan(T, &v2, "ops:ada", STRICT, false).await?;
+    let other = memhouse_core::policy::parse_spec(&format!("name = \"own\"\n[scope]\ntenant = \"{T}\"\n[ranking]\nrecency_weight = 0.2\n"))?;
+    let theirs2 = e.policy_propose(T, &other, "ops:dee", None).await?;
+    e.policy_approve(T, theirs2.version, "ops:dee").await?;
+    let before = state(&e, T).await?;
+    refusal(e.template_commit(plan).await, "an install prepared before the operator activated a policy", "the tenant's active policy version changed", &mut more);
+    let after = state(&e, T).await?;
+    if after != before || after.active_policy != Some(theirs2.version) {
+        more.push(format!("the install refused over the operator's policy changed the tenant: {before:?} became {after:?}"));
+    }
+
+    // Whose suites: the tenant registers a suite again over the one the template
+    // registered. It is the tenant's own from then on: an upgrade to a version without it
+    // and a rollback leave it as it is, and say so.
+    e.template_install(T, &v1, "ops:ada", STRICT).await?;
+    let mine = e.eval_suite_put(T, &own, "ops:dee").await?.hash;
+    let v3 = package("govdesk", "3.0.0", None, &["plan"], Some(&key))?;
+    let up = e.template_upgrade(T, &v3, "ops:bo", STRICT).await?;
+    let tier = |e: Engine| async move { anyhow::Ok(e.store.eval_suites(T).await?.into_iter().find(|s| s.name == "govdesk.tier").map(|s| s.hash)) };
+    let after_upgrade = tier(e.clone()).await?;
+    let back = e.template_rollback(T, "govdesk", "ops:cy").await?;
+    let after_rollback = tier(e.clone()).await?;
+    let kept = |r: &memhouse_core::template_install::TemplateResult| r.suites_kept.iter().map(|k| k.name.clone()).collect::<Vec<_>>();
+    if after_upgrade.as_deref() != Some(mine.as_str())
+        || after_rollback.as_deref() != Some(mine.as_str())
+        || kept(&up) != ["govdesk.tier"]
+        || kept(&back) != ["govdesk.tier"]
+        || !up.suites_removed.is_empty()
+        || back.suites_removed != ["govdesk.plan"]
+    {
+        more.push(format!(
+            "a suite the tenant registered again over the template's: after the upgrade {after_upgrade:?}, after the rollback {after_rollback:?} (the tenant's is {mine}); kept {:?} and {:?}, removed {:?} and {:?}",
+            kept(&up),
+            kept(&back),
+            up.suites_removed,
+            back.suites_removed
+        ));
+    }
     if e.store.audit_verify().await?.1.is_some() {
         more.push("the audit chain does not verify".into());
     }
@@ -400,7 +464,7 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
     verdict(
         problems,
         "4 of 4 steps consistent".into(),
-        "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler; a suite the tenant registered itself was not replaced, and a policy the operator activated itself was not taken back",
+        "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler; commands refused at their checks or at their commit left every table as it was; a suite the tenant registered itself, or registered again over the template's, was neither replaced nor removed, and a policy the operator activated itself was not taken back",
     )
 }
 

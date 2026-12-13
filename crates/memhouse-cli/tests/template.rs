@@ -196,8 +196,12 @@ fn keys_are_not_echoed_links_are_refused_and_a_signature_is_published_for_conten
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&pkg, &link).unwrap();
         for cmd in ["pack", "verify"] {
-            let (ok, _, stderr) = memhouse(&home, &["template", cmd, link.to_str().unwrap()], &[]);
-            assert!(!ok && stderr.contains("is a symbolic link"), "{cmd}: {stderr}");
+            // Named as it is, and in the forms the system would follow to the directory.
+            for form in ["", "/", "/."] {
+                let arg = format!("{}{form}", link.to_str().unwrap());
+                let (ok, _, stderr) = memhouse(&home, &["template", cmd, &arg], &[]);
+                assert!(!ok && stderr.contains("is a symbolic link"), "{cmd} {arg}: {stderr}");
+            }
         }
     }
 
@@ -219,7 +223,15 @@ fn keys_are_not_echoed_links_are_refused_and_a_signature_is_published_for_conten
     assert!(ok && stdout.contains("nothing changed"), "{stdout}");
     std::fs::remove_file(pkg.join("template.sig")).unwrap();
     let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg, "--allow-unsigned"], &trusted);
-    assert!(ok && stdout.contains("the registry's signature stays"), "{stdout}\n{stderr}");
+    assert!(ok && stdout.contains("signed by a trusted key") && stdout.contains("the registry's signature stays"), "{stdout}\n{stderr}");
+    assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
+    // On a server that does not trust that key the registry's signature is kept too, and
+    // is not called a trusted one: the copy still installs only with --allow-unsigned.
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg, "--allow-unsigned"], &[]);
+    assert!(
+        ok && stdout.contains("a signature that is not a trusted key's") && stdout.contains("--allow-unsigned") && !stdout.contains("signed by a trusted key"),
+        "{stdout}\n{stderr}"
+    );
     assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
 
     // 64 files without a signature: `sign` refuses to write the 65th, and the package still packs.

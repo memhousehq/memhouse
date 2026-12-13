@@ -221,7 +221,7 @@ pub struct LayerStatus {
 
 /// Conflicts as an audit event keeps them: which field, between which layers, and who wins.
 /// The values stay in the specs.
-pub(super) fn audit_conflicts(c: &[PolicyConflict]) -> Value {
+pub(crate) fn audit_conflicts(c: &[PolicyConflict]) -> Value {
     Value::Array(c.iter().map(|c| json!({ "path": c.path, "upper": c.upper, "lower": c.lower, "rule": c.rule.as_str(), "winner": c.winner })).collect())
 }
 
@@ -626,6 +626,24 @@ pub(super) struct LayerCheck {
 }
 
 impl Engine {
+    /// A spec for the org layer compiled as `version` over the layers as they are active
+    /// now, for a command that stores, approves and activates it in one transaction
+    /// (a template package's policy, TPL-01): the compiled policy if it compiles, why not if
+    /// it does not, and what it sets differently from the layers under it.
+    pub(crate) async fn policy_candidate(&self, tenant: &str, spec: &PolicySpec, version: u32) -> anyhow::Result<(Option<CompiledPolicy>, Vec<Violation>, Vec<PolicyConflict>)> {
+        let check = self.layer_check(tenant, spec, Some(version)).await?;
+        Ok((check.compiled, check.violations, check.conflicts))
+    }
+
+    /// The active version of each team and agent layer of a tenant, by layer key, in key
+    /// order: what the conflicts of an org-layer candidate were found against.
+    pub(crate) async fn policy_layers_under(&self, tenant: &str) -> anyhow::Result<Vec<(String, u32)>> {
+        let mut under: Vec<(String, u32)> =
+            self.policy_source.active_layers(tenant).await?.iter().map(|rec| (layer_of(rec).key(), rec.version)).filter(|(key, _)| !key.is_empty()).collect();
+        under.sort();
+        Ok(under)
+    }
+
     /// The active spec of every layer of a tenant, read from the policy source now.
     async fn layers_now(&self, tenant: &str) -> anyhow::Result<Vec<Active>> {
         let mut out = vec![];
