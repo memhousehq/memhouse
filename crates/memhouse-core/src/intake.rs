@@ -757,11 +757,21 @@ impl Engine {
         }
         // The policy in force now decides, not the one the write was queued under: a kind it no
         // longer allows is rejected before any model (classifier, embedder) sees the content.
+        // So is a record longer than the limit is now, when the policy changed since it was
+        // queued (a layer lowered `max_content_chars`, POL-06): what the request's admission
+        // refuses, the worker does not embed and commit. Rejected, with its audit event: the
+        // outcome is final, so the proposal is not retried into the poison path. A round of
+        // a conversation is not refused for its length at admission either, but cut to it.
+        let max = policy.policy.write_gate.max_content_chars;
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
+            let chars = m.content.chars().count();
             if !policy.allows(m.kind) {
                 m.status = MemoryStatus::Rejected;
                 it.note = Some(format!("rejected: policy {} no longer allows {} memories", policy.version, m.kind.as_str()));
+            } else if it.policy_changed && p.op != Op::Ingest && chars > max && m.status != MemoryStatus::Rejected {
+                m.status = MemoryStatus::Rejected;
+                it.note = Some(format!("rejected: content is {chars} characters; the limit is now {max} (write_gate.max_content_chars of policy {})", policy.version));
             }
         }
         // A promotion whose source was erased while it was queued is not written (MEM-05, GOV-07):
