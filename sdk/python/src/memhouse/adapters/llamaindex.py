@@ -225,6 +225,9 @@ class MemHouseMemory(Memory):
         memory._hooks = block.hooks
         memory._memory_tools = memory_tools(client, subject, wait=wait)
         memory._tool_results = tool_results
+        # A history given here goes straight to the store, not through `aset`: it is not
+        # proposed, but a question it ends with is the one the next reply answers.
+        memory._restore(memory_options.get("chat_history") or [])
         return memory
 
     @property
@@ -252,9 +255,32 @@ class MemHouseMemory(Memory):
 
     async def aset(self, messages: List[ChatMessage]) -> None:
         await super().aset(messages)
-        # A history from outside is not proposed. When it ends with a user message, that is
-        # the one the next reply answers.
-        self._user = messages[-1].content if messages and messages[-1].role == MessageRole.USER else None
+        # A history from outside is not proposed. A question it leaves unanswered is the one
+        # the next reply answers.
+        self._restore(messages)
+
+    async def areset(self, status: Any = None) -> None:
+        await super().areset(status)
+        # What is left decides: a reset of the whole history leaves no question waiting, one
+        # of archived messages only leaves the conversation as it was.
+        self._restore(await self.aget_all())
+
+    def _restore(self, history: List[ChatMessage]) -> None:
+        """Take the state of a round under way from a history that was not put message by
+        message: the user message that has no reply yet, and the names of the tools called
+        since. Nothing of the history is proposed."""
+        self._user, self._calls = None, {}
+        for message in reversed(history):
+            if message.role == MessageRole.USER:
+                self._user = message.content
+                return
+            if _is_reply(message):
+                return
+            # A tool's result, or the assistant's call of one: the question is further back.
+            for block in getattr(message, "blocks", []):
+                if isinstance(block, ToolCallBlock) and block.tool_call_id:
+                    self._calls.setdefault(block.tool_call_id, block.tool_name)
+        self._calls = {}
 
     async def _propose(self, messages: List[ChatMessage]) -> None:
         hooks = self.hooks

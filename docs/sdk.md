@@ -279,7 +279,10 @@ The frameworks need **Python 3.10 or newer**, and so do the adapters; the tested
 Pydantic AI and LlamaIndex need **3.11 or newer**, so their extras install nothing on 3.10. The
 rest of the SDK keeps working on 3.9 and still has no dependencies. Importing an adapter
 without its framework raises an `ImportError` that names the extra. The versions in the table
-are the ones the adapters were tested with (on Python 3.12), and the lowest the extras accept.
+are the ones the adapters were tested with (on Python 3.12). An extra accepts its framework
+from that version on; the packages in brackets are what the framework brought with it in the
+tests, and the framework's own requirements, not the extra, decide which versions of them are
+installed.
 The extras `pydantic-ai` and `llamaindex` depend on `pydantic-ai-slim` and `llama-index-core`,
 the frameworks without any model provider's package: add the one for your model yourself.
 

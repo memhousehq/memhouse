@@ -237,6 +237,37 @@ def test_set_and_reset_change_the_chat_history_only():
     assert sent.requests[0]["body"]["messages"] == [{"role": "user", "content": "when does Acme renew?"}, {"role": "assistant", "content": "In March."}]
 
 
+def test_a_reset_leaves_no_question_waiting():
+    mh, sent = client(STORED)
+    memory = MemHouseMemory.from_client(mh, "customer:acme", "s-1")
+    memory.put(user("old"))
+    memory.reset()
+    memory.put(assistant("new"))
+    assert sent.calls == []
+
+
+def test_a_history_given_when_it_is_built_is_not_proposed_but_its_open_question_is_answered():
+    mh, sent = client(STORED)
+    memory = MemHouseMemory.from_client(mh, "customer:acme", "s-1", chat_history=[user("hello"), assistant("hi"), user("when does Acme renew?")])
+    assert sent.calls == []
+    memory.put(assistant("In March."))
+    assert [r["body"]["messages"] for r in sent.requests] == [[{"role": "user", "content": "when does Acme renew?"}, {"role": "assistant", "content": "In March."}]]
+
+
+def test_a_restored_history_that_ends_in_a_tool_call_keeps_its_question():
+    mh, sent = client(STORED)
+    memory = MemHouseMemory.from_client(mh, "customer:acme", "s-1", tool_results=False)
+    # A run resumed after a tool call: the restored messages are not proposed, the round is.
+    memory.set([user("hello"), assistant("hi"), user("when does Acme renew?"), tool_call("c1", "crm_lookup", name="acme"), tool_result("c1", "March")])
+    assert sent.calls == []
+    memory.put(assistant("In March."))
+    assert [r["body"]["messages"] for r in sent.requests] == [[{"role": "user", "content": "when does Acme renew?"}, {"role": "assistant", "content": "In March."}]]
+    # A history whose last question was answered leaves none.
+    memory.set([user("hello"), assistant("hi"), tool_result("c2", "late")])
+    memory.put(assistant("Anything else?"))
+    assert len(sent.requests) == 1
+
+
 def test_a_memory_built_without_a_client_says_how_to_build_it():
     with pytest.raises(ValueError, match="MemHouseMemory.from_client"):
         MemHouseMemory.from_defaults().put(user("hello"))
