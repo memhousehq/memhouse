@@ -618,19 +618,13 @@ What that means for a tenant with a template installed:
   without the hold on commitments (`contamination_rate` rises on `support.starter`); with
   any of the three, one that stops corrections from replacing what they correct
   (`stale_rate`).
-- **Replacing a template by another one is gated by the suite of the one that goes.**
-  `memhouse template install sales --replace` on a tenant that runs `support` is refused by
-  the regression gate: the sales policy does not hold commitments, which `support.starter`
-  expects. The same holds the other way round (under the support policy the next steps of
-  `sales.starter` are held, so they are no longer stored facts). If the replacement is what
-  you want, say that the old template's expectations go with it, then replace:
-
-  ```bash
-  memhouse eval remove support.starter      # audited; a rollback of the new install brings it back
-  memhouse template install sales --replace
-  ```
-
-  A rollback is not gated.
+- **Replacing a template by another one is not gated by the suite of the one that goes.**
+  `memhouse template install sales --replace` on a tenant that runs `support` removes
+  `support.starter` in the same transaction, so the regression gate does not replay it: its
+  expectations (commitments held) are the support template's and go with it. Every other
+  suite of the tenant, your own among them, is replayed as for any policy change. A suite of
+  the old template that you registered again yourself is yours: it is kept, and it gates the
+  replacement. A rollback is not gated.
 - A suite you register over `<template>.starter` is your own from then on
   ([whose suites they are](#whose-suites-they-are)).
 

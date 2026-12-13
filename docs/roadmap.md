@@ -4050,13 +4050,12 @@ hosted checks; what changed:
     approval makes one or two.
     The 500-conversation samples are in `bench/samples/`, not `bench/suites/`, whose folders
     are replayed whole by `memhouse bench run --suite <folder>`.
-    **Replacing a template by another one is gated by the suite of the one that goes**, as
-    an upgrade always was gated by the installed version's suites: `memhouse template
-    install sales --replace` over `support` is refused by the regression gate
-    (`contamination_rate` on `support.starter`) until the operator removes that suite
-    (`memhouse eval remove support.starter`). The gate's coverage was left as part 1 built
-    it; whether a replacement should pass over the suites it removes is a question for the
-    user.
+    **Replacing a template by another one is not gated by the suite of the one that goes**:
+    with starters in the packages, `memhouse template install sales --replace` over
+    `support` was first refused by the regression gate (`contamination_rate` on
+    `support.starter`), so the gate of a template command now leaves out the suites that
+    command removes; every suite that stays, the tenant's own among them, is replayed, and
+    an upgrade is still gated by the suite it replaces.
     Under a policy that holds commitments, a replay now looks for the first hit after the
     open and overdue commitments a recall lists first (`core/src/eval.rs`): they are a fixed
     list, and scoring them as a ranking fault lowered the support cases to 3 of 11 questions
@@ -4130,8 +4129,8 @@ hosted checks; what changed:
     By hand through the `memhouse` binary on a throwaway SQLite file with the local model:
     `template install support`, a policy approval with the starter registered (7.2 s for
     the first, two replays; 3.9 s for a refused one, one replay), `template install sales
-    --replace` refused and then carried out after `eval remove support.starter`, its
-    rollback; `eval sample`, `eval add` and `eval run` on a tenant of four records; and
+    --replace` (refused over `support.starter` before the gate left out removed suites; the
+    change itself is covered by the engine test, not by a hand run) and its rollback; `eval sample`, `eval add` and `eval run` on a tenant of four records; and
     `eval add bench/samples/support-500.yaml` with `eval run` under the installed support
     template (79 s, storage F1 95.5, retrieval F1 93.0, as the benchmark run).
   - **Not done, not verified.** The benchmark guard was not run, at T1 or at the T2 this

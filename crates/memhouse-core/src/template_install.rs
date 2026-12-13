@@ -868,7 +868,12 @@ impl Engine {
                     if self.cfg.eval.gate {
                         commit.if_gate_suites = Some(registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect());
                     }
-                    if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &registered).await? {
+                    // The suites this command removes are not replayed: they are the
+                    // expectations of the template that goes, and a replacement would always
+                    // be refused over them (QUAL-05 guards what stays). The commit still holds
+                    // the tenant to the whole set read above.
+                    let replayed: Vec<StoredSuite> = registered.iter().filter(|s| !suites.delete.contains(&s.name)).cloned().collect();
+                    if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &replayed).await? {
                         let gate = json!({ "version": version, "layer": "org", "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
                         if !report.passed {
                             self.template_refused(tenant, by, package, "regression_gate", json!({ "gate": gate })).await;

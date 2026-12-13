@@ -277,18 +277,15 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     let sales = memhouse_core::template_install::resolve(&e.cfg, "sales", None).unwrap();
     says(e.template_install(T, &sales, "ops:ada", STRICT).await, "one template at a time");
     let replace = InstallOptions { allow_unsigned: false, replace: true };
-    // The tenant's suites gate the replacement like any policy change, the starter suite of
-    // the template that goes among them: the sales policy does not hold commitments, which
-    // the support starter expects, so the regression gate refuses it and nothing is changed.
-    let before = state(&e, T).await;
-    let refused = says(e.template_install(T, &sales, "ops:ada", replace).await, "regression gate failed");
-    assert!(refused.contains("support.starter") && refused.contains("contamination_rate"), "{refused}");
-    assert_eq!(state(&e, T).await, before);
-    // The operator's word that the old template's expectations go with it: removing its suite.
-    assert!(e.eval_suite_delete(T, "support.starter", "ops:ada").await.unwrap());
+    // The starter suite of the template that goes is removed by the command and does not
+    // gate it: the sales policy does not hold commitments, which the support starter
+    // expects, and that expectation goes with the support template.
     let r = e.template_install(T, &sales, "ops:ada", replace).await.unwrap();
     assert_eq!((r.previous.as_ref().map(|p| p.name.as_str()), r.policy_version), (Some("support"), Some(2)));
-    assert_eq!((r.suites_registered.clone(), r.suites_removed.clone(), suites(&e, T).await), (vec!["sales.starter".to_string()], vec![], vec!["sales.starter".to_string()]));
+    assert_eq!(
+        (r.suites_registered.clone(), r.suites_removed.clone(), suites(&e, T).await),
+        (vec!["sales.starter".to_string()], vec!["support.starter".to_string()], vec!["sales.starter".to_string()])
+    );
     says(e.template_rollback(T, "support", "ops:ada").await, "sales@2.0.0 is");
     // A rollback is the way back and is not gated: the support template with its suite again.
     let r = e.template_rollback(T, "sales", "ops:ada").await.unwrap();
