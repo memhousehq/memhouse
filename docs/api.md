@@ -1172,10 +1172,13 @@ package is not uploaded.
 
 | Operation | Permission | Returns |
 |---|---|---|
-| `GET /v1/templates` | `policy:read` | `{tenant, active?, installs, available}`: the active install, the tenant's installs in every state (newest first, at most 50), and the built-in and registry packages with version, digest, `signer` and `trusted` |
-| `POST /v1/templates/{name}/install` `{"version"?, "allow_unsigned"?, "replace"?}` | `policy:propose` and `policy:approve` | what was done; the body may be left out. 403 for a package that is unsigned or signed by an untrusted key without `allow_unsigned`, and always for one whose signature does not verify; 409 when the template is installed already, when another one is and `replace` is not set, or when the regression gate refuses the package's policy; 400 when its policy does not compile; 404 for an unknown template or version |
+| `GET /v1/templates` | `policy:read` | `{tenant, active?, installs, available}`: the active install, the tenant's installs in every state (newest first, at most 50, and always one that is `installing`), and the built-in and registry packages with version, digest, `signer` and `trusted`. An install's `status` is `installing`, `active`, `superseded` or `rolled_back`; `in_progress` (`install`, `upgrade` or `rollback`) is set while a command is under way on it or stopped half-way ([templates.md](templates.md#a-command-that-stops-half-way)) |
+| `POST /v1/templates/{name}/install` `{"version"?, "allow_unsigned"?, "replace"?}` | `policy:propose` and `policy:approve` | what was done; the body may be left out. 403 for a package that is unsigned or signed by an untrusted key without `allow_unsigned`, and always for one whose signature does not verify; 409 when the template is installed already, when another one is and `replace` is not set, when another template command is under way for the tenant, when the tenant registered a suite itself under a name the package's suite would get, or when the regression gate refuses the package's policy; 400 when its policy does not compile; 404 for an unknown template or version |
 | `POST /v1/templates/{name}/upgrade` `{"version"?, "allow_unsigned"?}` | `policy:propose` and `policy:approve` | as install, for a strictly higher version of the installed template; 400 for a version that is not higher; 404 when the template is not installed |
-| `POST /v1/templates/{name}/rollback` | `policy:approve` | what was done: the install that is active again (absent when the rolled-back one replaced nothing); 404 when the template is not the tenant's active one |
+| `POST /v1/templates/{name}/rollback` | `policy:approve` | what was done: the install that is active again (absent when the rolled-back one replaced nothing). If an install of the template is under way, that is what is taken back, and the active install stays; 404 when the template is not the tenant's active one; 409 when another template's install is under way |
+
+A body the server does not read (over 2 MiB, or not JSON) is a 400 in the
+[error shape](#errors) of every route.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7077/v1/templates/support/install \

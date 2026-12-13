@@ -629,7 +629,7 @@ the file named to `memhouse template sign --key`, and from nowhere else.
 
 | Key | Default | Notes |
 |---|---|---|
-| `trusted_keys` | `[]` | public keys, each written `ed25519:<64 hex characters>` as `memhouse template keygen` prints it. A package signed by one of them installs without `--allow-unsigned`. Empty: only the built-in templates are trusted. A key that cannot be read is an error when the configuration is loaded |
+| `trusted_keys` | `[]` | public keys, each written `ed25519:<64 hex characters>` as `memhouse template keygen` prints it. A package signed by one of them installs without `--allow-unsigned`. Empty: only the built-in templates are trusted. A key that cannot be read is an error when the configuration is loaded; the error names the entry by its place (`templates.trusted_keys[0]`) and never repeats its value |
 | `registry_dir` | `""` | the directory of the local registry (`<registry_dir>/<name>/<version>/`). Empty: `templates` under the MemHouse home. `memhouse template publish` writes into it; `memhouse template install` and the `/v1/templates` routes of `memhouse serve` read from it |
 
 ## `[siem]`

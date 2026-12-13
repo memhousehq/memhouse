@@ -826,6 +826,10 @@ impl Store for SqliteStore {
         self.template_active(tenant)
     }
 
+    async fn template_install_under_way(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_under_way(tenant)
+    }
+
     async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
         self.template_one(tenant, id)
     }

@@ -65,9 +65,9 @@ async fn templates_are_listed_installed_upgraded_and_rolled_back_over_http() {
     cfg.templates.registry_dir = dir.path().join("registry").display().to_string();
     cfg.templates.trusted_keys = vec![key.public().to_string()];
     let registry = Registry::new(cfg.templates.registry());
-    registry.publish(&package("1.0.0", Some(&key))).unwrap();
-    registry.publish(&package("1.1.0", Some(&key))).unwrap();
-    registry.publish(&package("2.0.0", None)).unwrap();
+    registry.publish(&package("1.0.0", Some(&key)), &[]).unwrap();
+    registry.publish(&package("1.1.0", Some(&key)), &[]).unwrap();
+    registry.publish(&package("2.0.0", None), &[]).unwrap();
     let embedder = Arc::new(HashEmbedder::new(64));
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap());
     store.migrate(64, &embedder.id).await.unwrap();
@@ -148,6 +148,17 @@ async fn templates_are_listed_installed_upgraded_and_rolled_back_over_http() {
     assert_eq!(call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "version": "1.0.0" }))).await.0, 400);
     assert_eq!(call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "replace": true }))).await.0, 400);
     assert_eq!(call(&router, "POST", "/v1/templates/sales/rollback", BOOTSTRAP, None).await.0, 404);
+    // A body over the size limit is refused as every error is, in JSON with a code, not in
+    // the plain text of the framework.
+    for path in ["/v1/templates/helpdesk/install", "/v1/templates/helpdesk/upgrade"] {
+        let big = Request::builder().method("POST").uri(path).header("authorization", format!("Bearer {BOOTSTRAP}")).body(Body::from(vec![b' '; (2 << 20) + 1])).unwrap();
+        let resp = router.clone().oneshot(big).await.unwrap();
+        let status = resp.status().as_u16();
+        let text = String::from_utf8(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+        let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{path}: the refusal is not JSON: {text}"));
+        assert_eq!((status, body["code"].as_str()), (400, Some("invalid_request")), "{path}: {body}");
+        assert!(body["error"].as_str().is_some_and(|e| !e.is_empty()), "{body}");
+    }
 
     // Upgrade to a named version, then to the highest (unsigned: only on the caller's word).
     let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "version": "1.1.0" }))).await;
@@ -179,4 +190,39 @@ async fn templates_are_listed_installed_upgraded_and_rolled_back_over_http() {
     let count = |action: &str| log.iter().filter(|a| a.action == action && a.actor == "admin:bootstrap").count();
     assert_eq!((count("template.install"), count("template.upgrade"), count("template.rollback")), (1, 2, 2));
     assert!(count("template.refuse") >= 2);
+
+    // An upgrade that is under way (its command stopped after it began): it is listed as
+    // `installing`, it is not the tenant's template nor what an agent is told, and the
+    // routes complete it or take it back.
+    let tenant = engine.cfg.memory.tenant.clone();
+    let opts = memhouse_core::template_install::InstallOptions::default();
+    let begin = || async { engine.template_claim(engine.template_plan(&tenant, &package("1.1.0", Some(&key)), "ops:cli", opts, true).await.unwrap()).await.unwrap() };
+    begin().await;
+    let (_, list) = call(&router, "GET", "/v1/templates", BOOTSTRAP, None).await;
+    assert_eq!(
+        (list["installs"][0]["version"].as_str(), list["installs"][0]["status"].as_str(), list["installs"][0]["in_progress"].as_str(), list["active"]["version"].as_str()),
+        (Some("1.1.0"), Some("installing"), Some("upgrade"), Some("1.0.0")),
+        "{list}"
+    );
+    assert!(list["active"].get("in_progress").is_none() && instructions(&router, BOOTSTRAP).await.contains("version 1.0.0."));
+    // Another command waits for it, as a conflict that says how to go on.
+    let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "allow_unsigned": true }))).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("conflict")), "{body}");
+    assert!(body["error"].as_str().is_some_and(|e| e.contains("under way")), "{body}");
+    // A rollback takes it back; the active install stays.
+    let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/rollback", BOOTSTRAP, None).await;
+    assert_eq!(
+        (status, body["active"]["version"].as_str(), body["previous"]["version"].as_str(), body["previous"]["status"].as_str()),
+        (200, Some("1.0.0"), Some("1.1.0"), Some("rolled_back")),
+        "{body}"
+    );
+    // Begun again, the same upgrade over HTTP completes it.
+    let row = begin().await.row().map(|r| r.id.to_string());
+    let (status, body) = call(&router, "POST", "/v1/templates/helpdesk/upgrade", BOOTSTRAP, Some(json!({ "version": "1.1.0" }))).await;
+    assert_eq!(
+        (status, body["active"]["version"].as_str(), body["active"]["status"].as_str(), body["active"]["id"].as_str().map(String::from)),
+        (200, Some("1.1.0"), Some("active"), row),
+        "{body}"
+    );
+    assert!(body["active"].get("in_progress").is_none() && instructions(&router, BOOTSTRAP).await.contains("version 1.1.0."));
 }

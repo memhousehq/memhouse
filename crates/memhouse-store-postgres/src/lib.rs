@@ -2513,6 +2513,10 @@ impl Store for PgStore {
         self.template_active(tenant).await
     }
 
+    async fn template_install_under_way(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
+        self.template_under_way(tenant).await
+    }
+
     async fn template_install_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<memhouse_core::template_install::TemplateInstall>> {
         self.template_one(tenant, id).await
     }

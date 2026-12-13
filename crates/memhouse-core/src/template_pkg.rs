@@ -199,7 +199,16 @@ pub struct PublicKey([u8; 32]);
 
 impl PublicKey {
     pub fn parse(s: &str) -> anyhow::Result<PublicKey> {
-        let bad = || error::invalid(format!("{s:?} is not a template signing key (expected {KEY_PREFIX} followed by 64 hex characters)"));
+        // The message never repeats the value: what stands where a public key belongs may be
+        // a private key put there by mistake, and an error goes to a terminal and a log.
+        let bad = || {
+            let private = if s.trim().starts_with(PRIVATE_PREFIX) {
+                " The value is a private signing key: a server is given the public key only, and a private key that was in a configuration or an environment should be replaced."
+            } else {
+                ""
+            };
+            error::invalid(format!("not a template signing public key (expected {KEY_PREFIX} followed by 64 hex characters, as `memhouse template keygen` prints it; the value is not shown).{private}"))
+        };
         let bytes = hex::decode(s.trim().strip_prefix(KEY_PREFIX).ok_or_else(bad)?).map_err(|_| bad())?;
         let key: [u8; 32] = bytes.try_into().map_err(|_| bad())?;
         ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| bad())?;
@@ -401,7 +410,11 @@ impl Package {
         let mut suites = vec![];
         for (path, bytes) in files.iter().filter(|(p, _)| p.starts_with("suites/")) {
             let mut suite: Suite = serde_yaml_ng::from_str(text(path, bytes)?).map_err(|e| error::invalid(format!("{path} can't be read as an evaluation suite: {e}")))?;
-            // Registered under the template's name, so a tenant's own suites are never replaced.
+            // The suite's own name first: with the prefix an empty name would read as `helpdesk.`
+            // and pass. Then the name it is registered under, which has the length limit.
+            suite.validate().map_err(|e| error::invalid(format!("{path}: {e}")))?;
+            // Registered under the template's name. An install refuses a name the tenant
+            // registered itself (`template_install`), so a tenant's own suite is never replaced.
             suite.name = format!("{}.{}", manifest.name, suite.name);
             suite.validate().map_err(|e| error::invalid(format!("{path}: {e}")))?;
             if suites.iter().any(|s: &Suite| s.name == suite.name) {
@@ -517,6 +530,14 @@ impl Package {
     /// point outside the package, and what it points at is not what was signed), as is
     /// anything that is not a regular file of the package.
     pub fn load_dir(dir: &Path) -> anyhow::Result<Package> {
+        // The directory itself too: `read_dir` would follow a link and read what it points at.
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| error::invalid(format!("cannot read the template package directory {}: {e}", dir.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(error::invalid(format!("{} is a symbolic link: a template package is a directory of regular files, named itself", dir.display())));
+        }
+        if !meta.is_dir() {
+            return Err(error::invalid(format!("{} is not a directory: a template package is a directory", dir.display())));
+        }
         let mut files = BTreeMap::new();
         let mut total = 0usize;
         read_level(dir, "", &mut files, &mut total)?;
@@ -535,16 +556,30 @@ impl Package {
             std::fs::write(&to, bytes).map_err(|e| anyhow::anyhow!("writing {}: {e}", to.display()))?;
         }
         if let Some(sig) = &self.signature {
-            write_signature(dir, sig)?;
+            write_signature(dir, self, sig)?;
         }
         Ok(())
     }
 }
 
-/// Write `template.sig` into a package directory.
-pub fn write_signature(dir: &Path, sig: &Signature) -> anyhow::Result<()> {
+fn signature_text(sig: &Signature) -> anyhow::Result<String> {
+    Ok(format!("{}\n", serde_json::to_string_pretty(sig)?))
+}
+
+/// Write `template.sig` into the directory `package` was read from. Refused, with nothing
+/// written, when the signed package would be over a package's limits (the signature is one
+/// of its files): a package that `sign` accepted must read again. A signature that is there
+/// is replaced, so only the new one counts.
+pub fn write_signature(dir: &Path, package: &Package, sig: &Signature) -> anyhow::Result<()> {
+    let text = signature_text(sig)?;
+    let (files, bytes) = (package.files.len() + 1, package.files.values().map(Vec::len).sum::<usize>() + text.len());
+    if files > MAX_FILES || text.len() > MAX_FILE_BYTES || bytes > MAX_PACKAGE_BYTES {
+        return Err(error::invalid(format!(
+            "{SIGNATURE_FILE} would take the package over its limits ({files} files and {bytes} bytes with it; a template package has at most {MAX_FILES} files and {MAX_PACKAGE_BYTES} bytes): remove a file, then sign"
+        )));
+    }
     let to = dir.join(SIGNATURE_FILE);
-    std::fs::write(&to, format!("{}\n", serde_json::to_string_pretty(sig)?)).map_err(|e| anyhow::anyhow!("writing {}: {e}", to.display()))
+    std::fs::write(&to, text).map_err(|e| anyhow::anyhow!("writing {}: {e}", to.display()))
 }
 
 fn read_level(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>, total: &mut usize) -> anyhow::Result<()> {
@@ -635,8 +670,13 @@ impl Registry {
     }
 
     /// Copy a package into the registry. A version that is there is never replaced by other
-    /// content: a version names one digest for good. The same content again changes nothing.
-    pub fn publish(&self, package: &Package) -> anyhow::Result<PathBuf> {
+    /// content: a version names one digest for good. The same content with the same signature
+    /// changes nothing. The same content with another signature has its signature written in
+    /// place of the registry's, when that is a gain: `trusted` are the keys of
+    /// `[templates] trusted_keys`, and a registry signature made by one of them is never
+    /// replaced by none or by one of a key that is not trusted. (The caller has verified
+    /// `package`'s own signature.)
+    pub fn publish(&self, package: &Package, trusted: &[PublicKey]) -> anyhow::Result<Published> {
         let dir = self.dir(&package.manifest.name, &package.manifest.version)?;
         if dir.exists() {
             let there = Package::load_dir(&dir)?;
@@ -648,7 +688,27 @@ impl Registry {
                     &package.digest()[..12]
                 )));
             }
-            return Ok(dir);
+            if there.signature == package.signature {
+                return Ok(Published { dir, change: PublishChange::Unchanged });
+            }
+            // A signature in the registry that does not verify protects nothing: it is replaced.
+            let kept = matches!(there.trust(trusted), Ok(Trust::Signed { .. }));
+            let gain = matches!(package.trust(trusted)?, Trust::Signed { .. });
+            let Some(sig) = package.signature.as_ref().filter(|_| gain || !kept) else {
+                return Ok(Published { dir, change: PublishChange::SignatureKept });
+            };
+            // Written beside the package (never inside it, where a reader would refuse the
+            // package for an unknown file) and renamed over the old signature: a reader sees
+            // the old signature or the new one.
+            let staging = dir.parent().unwrap_or(&self.root).join(format!(".publishing-{}", uuid::Uuid::new_v4().simple()));
+            let to = dir.join(SIGNATURE_FILE);
+            let written = signature_text(sig)
+                .and_then(|text| std::fs::write(&staging, text).map_err(|e| anyhow::anyhow!("writing {}: {e}", staging.display())))
+                .and_then(|_| std::fs::rename(&staging, &to).map_err(|e| anyhow::anyhow!("writing {}: {e}", to.display())));
+            if written.is_err() {
+                let _ = std::fs::remove_file(&staging);
+            }
+            return written.map(|_| Published { dir, change: PublishChange::SignatureUpdated });
         }
         let parent = dir.parent().unwrap_or(&self.root).to_path_buf();
         std::fs::create_dir_all(&parent).map_err(|e| anyhow::anyhow!("creating the registry directory {}: {e}", parent.display()))?;
@@ -658,8 +718,29 @@ impl Registry {
         if written.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
         }
-        written.map(|_| dir)
+        written.map(|_| Published { dir, change: PublishChange::Added })
     }
+}
+
+/// What [`Registry::publish`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The package's directory in the registry.
+    pub dir: PathBuf,
+    pub change: PublishChange,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishChange {
+    /// The version was not in the registry.
+    Added,
+    /// The registry holds this content with this signature (or, for both, none).
+    Unchanged,
+    /// The registry held this content with another signature or none: now it holds this one.
+    SignatureUpdated,
+    /// The registry holds this content signed by a trusted key, and this package's signature
+    /// is none or one of a key that is not trusted: the registry's stays.
+    SignatureKept,
 }
 
 /// The names of a directory's subdirectories (links are not followed); none if it is missing.
@@ -891,6 +972,90 @@ mod tests {
         for bad in ["", "ed25519:zz", &key.public().to_string()[..40], &secret] {
             assert!(PublicKey::parse(bad).is_err(), "{bad:?} was read as a public key");
         }
+        // A private key line where a public key belongs (a paste into the trusted keys): the
+        // error says what it is and does not repeat any of it; nor is another bad value repeated.
+        let line = format!("{PRIVATE_PREFIX}{secret}");
+        let e = format!("{:#}", PublicKey::parse(&line).unwrap_err());
+        assert!(e.contains("private signing key") && !e.contains(&secret) && !e.contains(&secret[..8]), "{e}");
+        let e = format!("{:#}", PublicKey::parse("ed25519:not-hex-at-all").unwrap_err());
+        assert!(e.contains("not a template signing public key") && !e.contains("not-hex-at-all"), "{e}");
+        let cfg = crate::config::TemplatesConfig { trusted_keys: vec![key.public().to_string(), line], ..Default::default() };
+        let e = format!("{:#}", cfg.keys().unwrap_err());
+        assert!(e.contains("templates.trusted_keys[1]") && !e.contains(&secret[..8]), "{e}");
+    }
+
+    #[test]
+    fn a_suite_needs_a_name_of_its_own() {
+        refused(&[("suites/empty.yaml", &SUITE.replace("name: basics", "name: \"\""))], "the name must be 1 to 80");
+        let long = "s".repeat(75);
+        refused(&[("suites/long.yaml", &SUITE.replace("name: basics", &format!("name: {long}")))], "the name must be 1 to 80");
+    }
+
+    #[test]
+    fn signing_keeps_a_package_within_its_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = PrivateKey::generate();
+        // 64 files without a signature: the signature would be the 65th.
+        let mut full = files(&[]);
+        for i in 0..MAX_FILES - full.len() {
+            full.insert(format!("suites/s{i}.yaml"), SUITE.replace("basics", &format!("s{i}")).into_bytes());
+        }
+        let p = Package::from_files(full).unwrap();
+        let dir = tmp.path().join("full");
+        p.write_dir(&dir).unwrap();
+        let e = format!("{:#}", write_signature(&dir, &p, &key.sign(&p)).unwrap_err());
+        assert!(e.contains("over its limits") && !dir.join(SIGNATURE_FILE).exists(), "{e}");
+        assert!(Package::load_dir(&dir).is_ok(), "the package still reads");
+        // The total size: four files of just under 1 MiB leave no room for the signature.
+        let room = MAX_PACKAGE_BYTES - files(&[]).values().map(Vec::len).sum::<usize>();
+        let pad = |n: usize| format!("{SUITE}#{}\n", "x".repeat(n));
+        let each = room / 4 - pad(0).len();
+        let big: Vec<(String, String)> = (0..4).map(|i| (format!("suites/b{i}.yaml"), pad(each).replace("name: basics", &format!("name: b{i}")))).collect();
+        let big: Vec<(&str, &str)> = big.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let p = Package::from_files(files(&big)).unwrap();
+        let dir = tmp.path().join("big");
+        p.write_dir(&dir).unwrap();
+        assert!(format!("{:#}", write_signature(&dir, &p, &key.sign(&p)).unwrap_err()).contains("over its limits"));
+        // A signature that is there is replaced: only the new one counts.
+        let mut p = package();
+        p.signature = Some(key.sign(&p));
+        let dir = tmp.path().join("signed");
+        p.write_dir(&dir).unwrap();
+        let read = Package::load_dir(&dir).unwrap();
+        let other = PrivateKey::generate();
+        write_signature(&dir, &read, &other.sign(&read)).unwrap();
+        assert_eq!(Package::load_dir(&dir).unwrap().trust(&[other.public()]).unwrap(), Trust::Signed { key_id: other.public().id() });
+    }
+
+    #[test]
+    fn publishing_a_signature_for_content_that_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Registry::new(tmp.path().join("registry"));
+        let (key, other) = (PrivateKey::generate(), PrivateKey::generate());
+        let trusted = [key.public()];
+        let unsigned = package();
+        let mut signed = package();
+        signed.signature = Some(key.sign(&signed));
+        let mut foreign = package();
+        foreign.signature = Some(other.sign(&foreign));
+        let stored = || registry.load("helpdesk", "1.2.0").unwrap().trust(&trusted).unwrap();
+
+        assert_eq!(registry.publish(&unsigned, &trusted).unwrap().change, PublishChange::Added);
+        assert_eq!(stored(), Trust::Unsigned);
+        // Signed since by a key that is not trusted: better than nothing, so it is stored.
+        assert_eq!(registry.publish(&foreign, &trusted).unwrap().change, PublishChange::SignatureUpdated);
+        assert_eq!(stored(), Trust::Untrusted { key_id: other.public().id() });
+        // Signed by a trusted key: the registry's copy is the trusted one from now on.
+        assert_eq!(registry.publish(&signed, &trusted).unwrap().change, PublishChange::SignatureUpdated);
+        assert_eq!(stored(), Trust::Signed { key_id: key.public().id() });
+        assert_eq!(registry.publish(&signed, &trusted).unwrap().change, PublishChange::Unchanged);
+        // A trusted signature is never replaced by none, or by one of a key that is not trusted.
+        assert_eq!(registry.publish(&unsigned, &trusted).unwrap().change, PublishChange::SignatureKept);
+        assert_eq!(registry.publish(&foreign, &trusted).unwrap().change, PublishChange::SignatureKept);
+        assert_eq!(stored(), Trust::Signed { key_id: key.public().id() });
+        // Nothing staged is left in the registry, and the package holds only its files.
+        let names = |d: &Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&tmp.path().join("registry/helpdesk")), ["1.2.0"]);
     }
 
     #[test]
@@ -930,6 +1095,13 @@ mod tests {
             std::fs::create_dir(&elsewhere).unwrap();
             std::os::unix::fs::symlink(&elsewhere, dir.join("suites")).unwrap();
             assert!(format!("{:#}", Package::load_dir(&dir).unwrap_err()).contains("symbolic link"));
+            // The package directory itself given as a link to a good package.
+            let real = tmp.path().join("real");
+            p.write_dir(&real).unwrap();
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(Package::load_dir(&real).is_ok());
+            assert!(format!("{:#}", Package::load_dir(&link).unwrap_err()).contains("is a symbolic link"));
         }
     }
 
@@ -939,16 +1111,17 @@ mod tests {
         let registry = Registry::new(tmp.path().join("registry"));
         assert!(registry.list().unwrap().is_empty(), "a registry that does not exist yet is empty");
         let p = package();
-        let dir = registry.publish(&p).unwrap();
-        assert!(dir.ends_with("helpdesk/1.2.0"));
-        assert_eq!(registry.publish(&p).unwrap(), dir, "the same content again changes nothing");
+        let first = registry.publish(&p, &[]).unwrap();
+        let dir = first.dir.clone();
+        assert!(dir.ends_with("helpdesk/1.2.0") && first.change == PublishChange::Added);
+        assert_eq!(registry.publish(&p, &[]).unwrap(), Published { dir: dir.clone(), change: PublishChange::Unchanged }, "the same content again changes nothing");
         // Other content under the same version.
         let changed = Package::from_files(files(&[])).unwrap();
-        assert!(format!("{:#}", registry.publish(&changed).unwrap_err()).contains("another digest"));
+        assert!(format!("{:#}", registry.publish(&changed, &[]).unwrap_err()).contains("another digest"));
         assert_eq!(registry.load("helpdesk", "1.2.0").unwrap().digest(), p.digest());
         // Versions are listed lowest first, by number.
         for v in ["1.10.0", "1.9.0"] {
-            registry.publish(&Package::from_files(files(&[(MANIFEST_FILE, &MANIFEST.replace("1.2.0", v))])).unwrap()).unwrap();
+            registry.publish(&Package::from_files(files(&[(MANIFEST_FILE, &MANIFEST.replace("1.2.0", v))])).unwrap(), &[]).unwrap();
         }
         assert_eq!(registry.versions("helpdesk").unwrap(), ["1.2.0", "1.9.0", "1.10.0"]);
         assert_eq!(registry.list().unwrap().len(), 3);

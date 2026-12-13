@@ -5,7 +5,7 @@
 
 use clap::Subcommand;
 use memhouse_core::template_install::{self, InstallOptions, TemplateResult};
-use memhouse_core::template_pkg::{self, Package, PrivateKey, Registry, Trust};
+use memhouse_core::template_pkg::{self, Package, PrivateKey, PublishChange, Registry, Trust};
 use memhouse_core::Config;
 use std::path::{Path, PathBuf};
 
@@ -137,6 +137,22 @@ fn describe(cfg: &Config, p: &Package) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A word as a POSIX shell reads it back unchanged: as it is when it holds only characters
+/// no shell gives a meaning to, else in single quotes.
+fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:/@%+=,".contains(c)) && !s.starts_with('-') {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// The command that takes a result's install back. It names the result's tenant: without it
+/// a copied command would act on the configured tenant, which may be another one.
+fn rollback_command(tenant: &str, name: &str) -> String {
+    format!("memhouse template rollback {} --tenant {}", shell_word(name), shell_word(tenant))
+}
+
 fn print_result(r: &TemplateResult) {
     let label = |i: &template_install::TemplateInstallInfo| format!("{}@{}", i.name, i.version);
     match (r.action.as_str(), &r.active, &r.previous) {
@@ -146,7 +162,7 @@ fn print_result(r: &TemplateResult) {
             let verb = if action == "upgrade" { "upgraded to" } else { "installed" };
             println!("✓ {verb} {} for tenant {} (signer {}, digest {})", label(a), r.tenant, a.signer, &a.digest[..12.min(a.digest.len())]);
             if let Some(p) = previous {
-                println!("  replaced: {} (now {}); `memhouse template rollback {}` brings it back", label(p), p.status.as_str(), a.name);
+                println!("  replaced: {} (now {}); `{}` brings it back", label(p), p.status.as_str(), rollback_command(&r.tenant, &a.name));
             }
         }
         _ => println!("✓ {} for tenant {}", r.action, r.tenant),
@@ -223,7 +239,8 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
             let p = Package::load_dir(&dir)?;
             let key = read_key(&key)?;
             let sig = key.sign(&p);
-            template_pkg::write_signature(&dir, &sig)?;
+            // Refused before anything is written if the signature would not fit the package.
+            template_pkg::write_signature(&dir, &p, &sig)?;
             println!("✓ signed {} with key {} (digest {})", p.id(), sig.key_id, sig.digest);
         }
         TemplateCmd::Verify { dir } => {
@@ -242,8 +259,19 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
                 anyhow::bail!("{} is {line}: sign it with a trusted key, or pass --allow-unsigned to publish it as it is (it will still need --allow-unsigned to install)", p.id());
             }
             let registry = Registry::new(cfg.templates.registry());
-            let to = registry.publish(&p)?;
-            println!("✓ published {} ({line}) to {}", p.id(), to.display());
+            let done = registry.publish(&p, &cfg.templates.keys()?)?;
+            let to = done.dir.display();
+            match done.change {
+                PublishChange::Added => println!("✓ published {} ({line}) to {to}", p.id()),
+                PublishChange::Unchanged => println!("✓ {} is in the registry with this content and this signature ({line}): nothing changed in {to}", p.id()),
+                PublishChange::SignatureUpdated => println!("✓ {} was in the registry with this content: its signature is now this package's ({line}) in {to}", p.id()),
+                PublishChange::SignatureKept => {
+                    println!(
+                        "{} is in the registry with this content, signed by a trusted key; this package is {line}, so the registry's signature stays and nothing changed in {to}",
+                        p.id()
+                    )
+                }
+            }
         }
         TemplateCmd::Show { package } => describe(&cfg, &locate(&cfg, &package)?)?,
         TemplateCmd::List { available: true, json } => {
@@ -278,6 +306,18 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
                     format!("{}@{}", i.name, i.version),
                     i.installed_by
                 );
+            }
+            // A command that is under way, or that stopped half-way, and how to go on.
+            for i in list.installs.iter().chain(list.active.iter().filter(|a| !list.installs.iter().any(|i| i.id == a.id))) {
+                let label = format!("{}@{}", i.name, i.version);
+                match i.in_progress.as_deref() {
+                    Some("rollback") => println!("\n! a rollback of {label} is under way, or stopped half-way: `{}` completes it", rollback_command(&tenant, &i.name)),
+                    Some(action) => println!(
+                        "\n! the {action} of {label} is under way, or stopped half-way: run the same command again to complete it, or `{}` to take it back",
+                        rollback_command(&tenant, &i.name)
+                    ),
+                    None => {}
+                }
             }
             println!("\navailable:");
             print_available(&list.available);
@@ -319,5 +359,21 @@ fn print_available(list: &[template_install::TemplateAvailable]) {
             (false, _) => format!("needs --allow-unsigned ({})", t.signer),
         };
         println!("  {:<28} {:<9} {:<22} {trust}", format!("{}@{}", t.name, t.version), t.source, t.title);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rollback_command_names_the_tenant_as_a_shell_reads_it() {
+        assert_eq!(rollback_command("beta", "helpdesk"), "memhouse template rollback helpdesk --tenant beta");
+        assert_eq!(rollback_command("org:acme/eu-1", "sales"), "memhouse template rollback sales --tenant org:acme/eu-1");
+        // Anything a shell would split, expand or run is inside single quotes.
+        assert_eq!(rollback_command("acme corp", "sales"), "memhouse template rollback sales --tenant 'acme corp'");
+        assert_eq!(rollback_command("a'b; rm -rf $HOME", "sales"), "memhouse template rollback sales --tenant 'a'\\''b; rm -rf $HOME'");
+        assert_eq!(rollback_command("$(id)", "sales"), "memhouse template rollback sales --tenant '$(id)'");
+        assert_eq!((shell_word(""), shell_word("--force")), ("''".to_string(), "'--force'".to_string()));
     }
 }

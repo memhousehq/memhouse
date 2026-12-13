@@ -10,16 +10,25 @@
 //! - the package's **suites**, registered under the template's name (QUAL-04);
 //! - the package's **guidance**, which the tenant's agents get over MCP.
 //!
-//! The steps of one command are written in this order: policy, suites, then the row with its
-//! audit event in one transaction. The row is what says a template is installed, so a command
-//! that stops half-way has installed nothing, and running the same command again completes
-//! it: the policy that is already active is recognised by its hash and not proposed twice,
-//! and registering a suite again replaces it with itself.
+//! A command claims the tenant before it changes anything: an install writes its row first,
+//! as `installing`, in a transaction that is refused when another command is under way for
+//! the tenant or its active install is not the one the command read (a rollback marks the
+//! active row the same way). Then the policy, then the suites, then the row is made `active`
+//! with the command's audit event, in one transaction. So of two commands at once one is
+//! refused before it has changed a policy or a suite, and a command that stops half-way
+//! leaves a row that says what was begun, what ran before it and what it meant to register:
+//! running the same command again completes it, and a rollback (or an install of another
+//! package with `replace`) takes it back.
+//!
+//! Schema v14 allows three values in the `status` column, so an install under way is stored
+//! with `rolled_back` there and its [`InstallProgress`] under [`PROGRESS_KEY`] in the
+//! `settings` column: [`TemplateInstall::columns`] and [`TemplateInstall::of_columns`] are
+//! the one place that knows.
 
 use crate::error;
 use crate::eval::Suite;
 use crate::intake::AuditEntry;
-use crate::policy::{compile, violations_error, PolicyTarget};
+use crate::policy::{compile, violations_error, PolicySpec, PolicySpecRecord, PolicyTarget, SpecStatus};
 use crate::template_pkg::{Manifest, Package, Registry, Trust, Version};
 use crate::templates::Template;
 use crate::Engine;
@@ -33,6 +42,10 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallStatus {
+    /// Begun and not complete: the command is running, or it stopped half-way. Nothing reads
+    /// such an install as the tenant's template. The same command again completes it; a
+    /// rollback, or an install of another package with `replace`, takes it back.
+    Installing,
     Active,
     /// Replaced by a later install (an upgrade, or another template with `replace`).
     Superseded,
@@ -43,6 +56,7 @@ pub enum InstallStatus {
 impl InstallStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            InstallStatus::Installing => "installing",
             InstallStatus::Active => "active",
             InstallStatus::Superseded => "superseded",
             InstallStatus::RolledBack => "rolled_back",
@@ -50,8 +64,45 @@ impl InstallStatus {
     }
 
     pub fn parse(s: &str) -> Option<InstallStatus> {
-        [InstallStatus::Active, InstallStatus::Superseded, InstallStatus::RolledBack].into_iter().find(|x| x.as_str() == s)
+        [InstallStatus::Installing, InstallStatus::Active, InstallStatus::Superseded, InstallStatus::RolledBack].into_iter().find(|x| x.as_str() == s)
     }
+
+    /// What the `status` column holds for it. The column of schema v14 takes `active`,
+    /// `superseded` and `rolled_back`: an install under way is kept as `rolled_back`, which is
+    /// what it is to anything that reads the column alone (not the tenant's template, and
+    /// never brought back by a rollback), with its progress in the `settings` column.
+    pub fn column(&self) -> &'static str {
+        match self {
+            InstallStatus::Installing => InstallStatus::RolledBack.as_str(),
+            other => other.as_str(),
+        }
+    }
+}
+
+/// The key of the `settings` column under which a row holds its [`InstallProgress`].
+pub const PROGRESS_KEY: &str = "in_progress";
+
+/// What a command that is under way on an install row recorded when it began, before it
+/// changed a policy or a suite: enough to complete the command or to take it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallProgress {
+    /// `install` or `upgrade` (the row is `installing`), or `rollback` (the row is the
+    /// active install, being taken back).
+    pub action: String,
+    /// The policy version that was active when the command began (none: the default policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_before: Option<u32>,
+    /// The package's policy already was the active one when the install began: the install
+    /// activates nothing, and a rollback of it leaves that policy active.
+    #[serde(default)]
+    pub policy_reused: bool,
+    /// Who holds the row: a new value each time a command begins on it, or takes it over to
+    /// complete it or to take it back. Every later write of that command names the value it
+    /// set, so a command whose row was taken over meanwhile writes nothing more.
+    pub attempt: Uuid,
+    pub by: String,
+    pub at: DateTime<Utc>,
 }
 
 /// The signer of a built-in package, and of one installed without a trusted signature.
@@ -86,9 +137,45 @@ pub struct TemplateInstall {
     pub installed_at: DateTime<Utc>,
     /// The install this one replaced, which a rollback makes active again.
     pub replaces: Option<Uuid>,
+    /// Set while a command is under way on the row: an install or upgrade that is not
+    /// complete (`installing`), or a rollback of the active install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<InstallProgress>,
 }
 
 impl TemplateInstall {
+    /// The `status` and `settings` columns of the row. An error for a row whose status and
+    /// progress do not belong together.
+    pub fn columns(&self) -> anyhow::Result<(&'static str, serde_json::Value)> {
+        let fits = match (&self.status, self.progress.as_ref().map(|p| p.action.as_str())) {
+            (InstallStatus::Installing, Some("install" | "upgrade")) | (InstallStatus::Active, Some("rollback")) => true,
+            (status, None) => *status != InstallStatus::Installing,
+            _ => false,
+        };
+        if !fits {
+            return Err(error::invalid(format!("template install {} is {} with progress {:?}", self.id, self.status.as_str(), self.progress.as_ref().map(|p| &p.action))));
+        }
+        let mut settings = serde_json::to_value(&self.settings)?;
+        if let Some(p) = &self.progress {
+            settings[PROGRESS_KEY] = serde_json::to_value(p)?;
+        }
+        Ok((self.status.column(), settings))
+    }
+
+    /// The status, manifest and progress of a row from its `status` and `settings` columns.
+    pub fn of_columns(status: &str, mut settings: serde_json::Value) -> anyhow::Result<(InstallStatus, Manifest, Option<InstallProgress>)> {
+        let progress: Option<InstallProgress> = settings.as_object_mut().and_then(|m| m.remove(PROGRESS_KEY)).map(serde_json::from_value).transpose()?;
+        let status = match (status, progress.as_ref().map(|p| p.action.as_str())) {
+            ("rolled_back", Some("install" | "upgrade")) => InstallStatus::Installing,
+            ("active", Some("rollback")) => InstallStatus::Active,
+            (s, None) => {
+                InstallStatus::parse(s).filter(|x| *x != InstallStatus::Installing).ok_or_else(|| anyhow::anyhow!("unknown template install status '{s}' in the database"))?
+            }
+            (s, Some(action)) => anyhow::bail!("a template install in the database is '{s}' with a {action} under way"),
+        };
+        Ok((status, serde_json::from_value(settings)?, progress))
+    }
+
     pub fn template(&self) -> Template {
         Template::of(&self.settings, &self.guidance)
     }
@@ -112,19 +199,51 @@ impl TemplateInstall {
             installed_by: self.installed_by.clone(),
             installed_at: self.installed_at,
             replaces: self.replaces,
+            in_progress: self.progress.as_ref().map(|p| p.action.clone()),
         }
     }
 }
 
-/// One store transaction of a template command: status changes of existing rows, then a new
-/// row, with the audit event. A status change names the status it expects to find, so of two
-/// commands at once the second changes nothing and is told so.
+/// What a [`TemplateChange`] requires of the tenant's install that a command is under way on
+/// (a row with [`TemplateInstall::progress`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderWay {
+    /// Not looked at.
+    Any,
+    /// The tenant has none.
+    None,
+    /// It is this install and no other, held by this attempt ([`InstallProgress::attempt`]).
+    Is(Uuid, Uuid),
+}
+
+/// One store transaction of a template command, with its audit event. The store takes the
+/// tenant's template lock, checks `if_under_way` and `if_active`, then writes: the status
+/// changes of `set` in order, `replace`, `insert`. A condition that does not hold, a status
+/// change that finds another status than it names, and a second active install are each a
+/// conflict that writes nothing: of two commands at once the second changes nothing and is
+/// told so.
 #[derive(Debug, Clone)]
 pub struct TemplateChange {
     pub tenant: String,
-    /// `(install, the status it has, the status it gets)`, applied in order.
+    pub if_under_way: UnderWay,
+    /// When set: the tenant's active install must be this one (or, for `Some(None)`, the
+    /// tenant must have none).
+    pub if_active: Option<Option<Uuid>>,
+    /// `(install, the status it has, the status it gets)`, applied in order. For rows no
+    /// command is under way on, and never from or to `installing`.
     pub set: Vec<(Uuid, InstallStatus, InstallStatus)>,
+    /// A row written whole over the one with its id (every column but `id` and `tenant`).
+    /// It is written after `set`, unless it takes its row out of `active`: then before, so
+    /// that the tenant never has two active installs within the transaction.
+    pub replace: Option<TemplateInstall>,
     pub insert: Option<TemplateInstall>,
+}
+
+impl TemplateChange {
+    /// A change that requires nothing and writes nothing yet.
+    pub fn new(tenant: &str) -> TemplateChange {
+        TemplateChange { tenant: tenant.to_string(), if_under_way: UnderWay::Any, if_active: None, set: vec![], replace: None, insert: None }
+    }
 }
 
 /// An install as the API shows it: without the content of its suites.
@@ -149,6 +268,11 @@ pub struct TemplateInstallInfo {
     /// The install it replaced, which a rollback makes active again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<Uuid>,
+    /// Set while a command is under way on the install, or stopped half-way: `install` or
+    /// `upgrade` (the status is `installing`), or `rollback` (of the active install). The
+    /// same command again completes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_progress: Option<String>,
 }
 
 /// A package that can be installed: built into the binary, or in the server's registry.
@@ -188,7 +312,7 @@ pub struct TemplateList {
     /// The template installed for the tenant now, if one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<TemplateInstallInfo>,
-    /// The tenant's installs, newest first (at most 50).
+    /// The tenant's installs, newest first (at most 50), with one that is `installing`.
     pub installs: Vec<TemplateInstallInfo>,
     /// The built-in templates and the packages of the server's registry.
     pub available: Vec<TemplateAvailable>,
@@ -330,27 +454,83 @@ fn actor_of(by: &str) -> anyhow::Result<&str> {
     Ok(by)
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Install,
     Upgrade,
 }
 
+impl Mode {
+    fn action(self) -> &'static str {
+        match self {
+            Mode::Install => "install",
+            Mode::Upgrade => "upgrade",
+        }
+    }
+}
+
+/// An install or upgrade that has passed every check: what [`Engine::template_plan`] read
+/// and decided, for [`Engine::template_claim`] and then [`Engine::template_complete`] to
+/// carry out. The three are one command ([`Engine::template_install`]); they are apart so
+/// that a test can put another command between a command's steps, or stop it after one.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct TemplatePlan {
+    tenant: String,
+    by: String,
+    mode: Mode,
+    package: Package,
+    /// The tenant's active install as the command read it.
+    active: Option<TemplateInstall>,
+    /// The tenant's install under way as the command read it: this package's (the command
+    /// completes it) or another's (the command takes it back first, having `replace`).
+    under_way: Option<TemplateInstall>,
+    signer: String,
+    untrusted_key: Option<String>,
+    spec: Option<PolicySpec>,
+    /// The install row once the command holds it ([`Engine::template_claim`]).
+    row: Option<TemplateInstall>,
+}
+
+impl TemplatePlan {
+    /// The row the command holds, once it has claimed the tenant.
+    pub fn row(&self) -> Option<&TemplateInstall> {
+        self.row.as_ref()
+    }
+}
+
+/// The condition of a write by the command that holds `row`.
+fn held_of(row: &TemplateInstall) -> anyhow::Result<UnderWay> {
+    row.progress.as_ref().map(|p| UnderWay::Is(row.id, p.attempt)).ok_or_else(|| error::conflict(CHANGED))
+}
+
+const CHANGED: &str = "the tenant's template was changed by another command meanwhile; nothing was changed by this one, look at `memhouse template list` and run the command again";
+
 impl Engine {
-    /// The template installed for a tenant now, if one is.
+    /// The template installed for a tenant now, if one is. An install that is under way is
+    /// not one.
     pub async fn template_active(&self, tenant: &str) -> anyhow::Result<Option<TemplateInstall>> {
         self.store.template_install_active(tenant).await
     }
 
     /// What a tenant has installed and what can be installed.
     pub async fn template_list(&self, tenant: &str) -> anyhow::Result<TemplateList> {
-        let installs = self.store.template_installs(tenant, 50).await?;
+        let mut installs = self.store.template_installs(tenant, 50).await?;
+        // Read by itself: the active install may be older than the newest 50 rows (the
+        // history is by when an install was first made, and a rollback brings an old one back).
+        let active = self.store.template_install_active(tenant).await?;
+        // An install under way is always shown, for the same reason.
+        if let Some(u) = self.store.template_install_under_way(tenant).await? {
+            if u.status == InstallStatus::Installing && !installs.iter().any(|i| i.id == u.id) {
+                installs.insert(0, u);
+            }
+        }
         let cfg = self.cfg.clone();
         // The registry is read from disk.
         let available = tokio::task::spawn_blocking(move || available(&cfg)).await??;
         Ok(TemplateList {
             tenant: tenant.to_string(),
-            active: installs.iter().find(|i| i.status == InstallStatus::Active).map(TemplateInstall::info),
+            active: active.as_ref().map(TemplateInstall::info),
             installs: installs.iter().map(TemplateInstall::info).collect(),
             available,
         })
@@ -369,21 +549,39 @@ impl Engine {
 
     /// Install a package for a tenant that has no template, or (with `replace`) another one.
     pub async fn template_install(&self, tenant: &str, package: &Package, by: &str, opts: InstallOptions) -> anyhow::Result<TemplateResult> {
-        self.template_apply(tenant, package, by, opts, Mode::Install).await
+        let plan = self.template_plan(tenant, package, by, opts, false).await?;
+        let plan = self.template_claim(plan).await?;
+        self.template_complete(plan).await
     }
 
     /// Install a strictly higher version of the template the tenant has; the version it had
     /// is superseded, and a rollback brings it back.
     pub async fn template_upgrade(&self, tenant: &str, package: &Package, by: &str, opts: InstallOptions) -> anyhow::Result<TemplateResult> {
-        self.template_apply(tenant, package, by, opts, Mode::Upgrade).await
+        let plan = self.template_plan(tenant, package, by, opts, true).await?;
+        let plan = self.template_claim(plan).await?;
+        self.template_complete(plan).await
     }
 
-    async fn template_apply(&self, tenant: &str, package: &Package, by: &str, opts: InstallOptions, mode: Mode) -> anyhow::Result<TemplateResult> {
+    /// The reads and checks of an install (or, with `upgrade`, an upgrade). Nothing is
+    /// written but the audit event of a refusal.
+    #[doc(hidden)]
+    pub async fn template_plan(&self, tenant: &str, package: &Package, by: &str, opts: InstallOptions, upgrade: bool) -> anyhow::Result<TemplatePlan> {
+        let mode = if upgrade { Mode::Upgrade } else { Mode::Install };
         let by = actor_of(by)?;
         // Also refuses the reserved tenant names of evaluation replays.
         self.policy_for(tenant).await?;
         let label = package.id();
         let active = self.store.template_install_active(tenant).await?;
+        let under_way = self.store.template_install_under_way(tenant).await?;
+        if let Some(u) = under_way.as_ref().filter(|u| u.status != InstallStatus::Installing) {
+            return Err(error::conflict(format!(
+                "a rollback of template {} is under way for tenant {tenant}, or stopped half-way: run `memhouse template rollback {}` again to complete it, then this command",
+                u.label(),
+                u.name
+            )));
+        }
+        // This package's own install, begun by a command that is still running or that stopped.
+        let own = |u: &TemplateInstall| u.name == package.name() && u.version == package.manifest.version && u.digest == package.digest();
         match (mode, &active) {
             (Mode::Install, Some(a)) if a.name == package.name() && a.version == package.manifest.version => {
                 return Err(error::conflict(format!("template {label} is already installed for tenant {tenant}")));
@@ -417,6 +615,16 @@ impl Engine {
                 }
             }
             _ => {}
+        }
+        // Another package's install is under way, or stopped half-way. It does not hold the
+        // tenant for good: an install with `replace` takes it back first, as a rollback does.
+        if let Some(u) = under_way.as_ref().filter(|u| !own(u) && !(mode == Mode::Install && opts.replace)) {
+            let at = u.progress.as_ref().map(|p| format!(", begun by {} at {}", p.by, p.at.format("%Y-%m-%d %H:%M:%S UTC"))).unwrap_or_default();
+            return Err(error::conflict(format!(
+                "an install of template {} is under way for tenant {tenant}, or stopped half-way{at}: run that command again to complete it, take it back with `memhouse template rollback {}`, or install {label} in its place with --replace (`replace: true` over the API)",
+                u.label(),
+                u.name
+            )));
         }
 
         // 1. Whose word the package comes with (TR-TPL-01). Nothing is written before this.
@@ -462,53 +670,172 @@ impl Engine {
             }
         }
 
-        // 3. The policy, through the tenant's policy versioning: proposed and approved under
-        // the operator's name, gated by the suites the tenant has now (QUAL-05).
-        let (mut policy, mut policy_version, mut policy_prior) = ("unchanged", None, None);
-        if let Some(spec) = &spec {
-            let hash = crate::engine::content_hash(&serde_json::to_value(spec)?.to_string());
-            let running = self.policy_source.active(tenant).await?;
-            match &running {
-                // The same command ran before and stopped after this step: not proposed twice.
-                // What ran before that step is the activation before the newest one.
-                Some(a) if a.spec_hash == hash => {
-                    policy = "reused";
-                    policy_version = Some(a.version);
-                    policy_prior = self.policy_source.history(tenant, 2).await?.get(1).and_then(|h| h.version);
-                }
-                _ => {
-                    policy_prior = running.as_ref().map(|a| a.version);
-                    let note = format!("template {label}, digest {}, signer {signer}", package.digest());
-                    let rec = self.policy_propose(tenant, spec, by, Some(&note)).await?;
-                    self.policy_approve(tenant, rec.version, by).await?;
-                    policy = "activated";
-                    policy_version = Some(rec.version);
-                }
-            }
+        // 3. The suites: a suite the tenant has under one of the package's names is replaced
+        // only if a template brought it, namely the install this one replaces or the install
+        // under way that this command completes or takes back. Any other was registered by
+        // the tenant itself (`memhouse eval add`), and is the tenant's to keep.
+        let owners = [active.as_ref(), under_way.as_ref()];
+        let theirs = |name: &str| owners.iter().flatten().any(|i| i.suites.iter().any(|s| s.name == name));
+        let taken = self.template_suites_taken(tenant, package.suites(), &theirs).await?;
+        if !taken.is_empty() {
+            self.template_refused(tenant, by, package, "suite_collision", json!({ "suites": taken })).await;
+            return Err(error::conflict(format!(
+                "tenant {tenant} has registered {} itself, outside a template, and template package {label} would replace {}: remove or rename the tenant's own (`memhouse eval remove <name>`), then install",
+                taken.join(", "),
+                if taken.len() == 1 { "it" } else { "them" }
+            )));
         }
+        Ok(TemplatePlan { tenant: tenant.to_string(), by: by.to_string(), mode, package: package.clone(), active, under_way, signer, untrusted_key, spec, row: None })
+    }
 
-        // 4. The suites: the replaced install's that the package does not have are removed.
-        let (registered, removed) = self.template_suites(tenant, active.as_ref().map(|a| a.suites.as_slice()).unwrap_or(&[]), package.suites(), by).await?;
+    /// The names of `wanted` that the tenant has registered and that `theirs` does not say a
+    /// template brought.
+    async fn template_suites_taken(&self, tenant: &str, wanted: &[Suite], theirs: &(dyn Fn(&str) -> bool + Sync)) -> anyhow::Result<Vec<String>> {
+        if wanted.is_empty() {
+            return Ok(vec![]);
+        }
+        let registered: std::collections::HashSet<String> = self.store.eval_suites(tenant).await?.into_iter().map(|s| s.name).collect();
+        Ok(wanted.iter().filter(|s| registered.contains(&s.name) && !theirs(&s.name)).map(|s| s.name.clone()).collect())
+    }
 
-        // 5. The row and its audit event, in one transaction.
+    /// The claim of a plan: the tenant is held for this command by its install row, written
+    /// as `installing` before a policy or a suite is changed. A conflict, with nothing
+    /// changed, if the tenant is not as the plan read it.
+    #[doc(hidden)]
+    pub async fn template_claim(&self, mut plan: TemplatePlan) -> anyhow::Result<TemplatePlan> {
+        let TemplatePlan { tenant, by, mode, package, active, under_way, signer, spec, .. } = &plan;
+        let (tenant, by, mode) = (tenant.as_str(), by.as_str(), *mode);
+        let own = |u: &TemplateInstall| u.name == package.name() && u.version == package.manifest.version && u.digest == package.digest();
+
+        // 4. The claim. Another package's install under way is taken back first (the plan
+        // allowed it only with `replace`); this package's own is completed.
+        let row = match under_way.clone() {
+            Some(u) if own(&u) => {
+                if u.replaces != active.as_ref().map(|a| a.id) {
+                    return Err(error::conflict(CHANGED));
+                }
+                // Taken over: if the command that began it is still running, it stops at its
+                // next step, and only this one completes the install.
+                self.template_take(tenant, &u, by, "complete").await?
+            }
+            other => {
+                if let Some(u) = other {
+                    self.template_abandon(tenant, &u, active.as_ref(), by, "replaced").await?;
+                }
+                let running = self.policy_source.active(tenant).await?;
+                let hash = spec.as_ref().map(|s| anyhow::Ok(crate::engine::content_hash(&serde_json::to_value(s)?.to_string()))).transpose()?;
+                let now = Utc::now().trunc_subsecs(6);
+                let row = TemplateInstall {
+                    id: Uuid::new_v4(),
+                    tenant: tenant.to_string(),
+                    name: package.name().to_string(),
+                    version: package.manifest.version.clone(),
+                    digest: package.digest(),
+                    signer: signer.clone(),
+                    policy_version: None,
+                    policy_prior: None,
+                    suites: package.suites().to_vec(),
+                    settings: package.manifest.clone(),
+                    guidance: package.guidance().to_string(),
+                    status: InstallStatus::Installing,
+                    installed_by: by.to_string(),
+                    installed_at: now,
+                    replaces: active.as_ref().map(|a| a.id),
+                    progress: Some(InstallProgress {
+                        action: mode.action().into(),
+                        policy_before: running.as_ref().map(|r| r.version),
+                        // The package's policy is what runs already (an operator activated
+                        // the same spec): the install activates nothing, and is not what a
+                        // rollback of it may take back.
+                        policy_reused: hash.is_some() && running.as_ref().map(|r| &r.spec_hash) == hash.as_ref(),
+                        attempt: Uuid::new_v4(),
+                        by: by.to_string(),
+                        at: now,
+                    }),
+                };
+                let audit = AuditEntry {
+                    actor: by.to_string(),
+                    action: "template.begin".into(),
+                    subject: None,
+                    memory_id: None,
+                    detail: json!({
+                        "action": mode.action(),
+                        "template": row.name,
+                        "version": row.version,
+                        "digest": row.digest,
+                        "install": row.id,
+                        "policy_before": row.progress.as_ref().and_then(|p| p.policy_before),
+                        "suites": row.suites.iter().map(|s| &s.name).collect::<Vec<_>>(),
+                        "replaces": row.replaces,
+                    }),
+                };
+                // Refused, with nothing changed, if a command is under way for the tenant or
+                // its active install is no longer the one this command read and checked.
+                let mut claim = TemplateChange::new(tenant);
+                claim.if_under_way = UnderWay::None;
+                claim.if_active = Some(active.as_ref().map(|a| a.id));
+                claim.insert = Some(row.clone());
+                self.store.template_install_apply(&claim, &audit).await?;
+                row
+            }
+        };
+        plan.row = Some(row);
+        Ok(plan)
+    }
+
+    /// The rest of a claimed plan: the policy, the suites, then the row is made active.
+    #[doc(hidden)]
+    pub async fn template_complete(&self, plan: TemplatePlan) -> anyhow::Result<TemplateResult> {
+        let TemplatePlan { tenant, by, mode, package, active, signer, untrusted_key, spec, row, .. } = plan;
+        let (tenant, by) = (tenant.as_str(), by.as_str());
+        let label = package.id();
+        let row = row.ok_or_else(|| error::invalid("the plan was not claimed"))?;
+
+        // 5 and 6. The policy, then the suites. A step that fails (the regression gate
+        // refuses the policy, say) takes the claim back, so a refused install leaves the
+        // tenant as it was. If that cannot be done either, the row stays `installing`, and
+        // the same command again or a rollback deals with it.
+        let held = held_of(&row)?;
+        let steps = async {
+            self.template_held(tenant, &row).await?;
+            let policy = match &spec {
+                Some(spec) => self.template_policy(tenant, spec, &row, &format!("template {label}, digest {}, signer {signer}", row.digest), by).await?,
+                None => ("unchanged", None, None),
+            };
+            // The replaced install's suites that the package does not have are removed.
+            self.template_held(tenant, &row).await?;
+            let suites = self.template_suites(tenant, active.as_ref().map(|a| a.suites.as_slice()).unwrap_or(&[]), package.suites(), by).await?;
+            anyhow::Ok((policy, suites))
+        };
+        let ((policy, policy_version, policy_prior), (registered, removed)) = match steps.await {
+            Ok(done) => done,
+            Err(e) => {
+                return Err(match self.template_abandon(tenant, &row, active.as_ref(), by, "failed").await {
+                    Ok(_) => e,
+                    Err(undo) => {
+                        tracing::error!("the install of {label} for tenant {tenant} failed and could not be taken back: {undo:#}");
+                        e.context(format!(
+                            "the install of {label} was begun and could not be taken back: run the same command again to complete it, or `memhouse template rollback {}` to take it back",
+                            row.name
+                        ))
+                    }
+                });
+            }
+        };
+
+        // 7. The row becomes the active one, with the audit event, in one transaction: only
+        // if it still is this tenant's install under way.
         let install = TemplateInstall {
-            id: Uuid::new_v4(),
-            tenant: tenant.to_string(),
-            name: package.name().to_string(),
-            version: package.manifest.version.clone(),
-            digest: package.digest(),
             signer: signer.clone(),
             policy_version,
             policy_prior,
-            suites: package.suites().to_vec(),
-            settings: package.manifest.clone(),
-            guidance: package.guidance().to_string(),
             status: InstallStatus::Active,
             installed_by: by.to_string(),
             installed_at: Utc::now().trunc_subsecs(6),
-            replaces: active.as_ref().map(|a| a.id),
+            progress: None,
+            ..row.clone()
         };
-        let action = if mode == Mode::Upgrade { "upgrade" } else { "install" };
+        let action = mode.action();
         let audit = AuditEntry {
             actor: by.to_string(),
             action: format!("template.{action}"),
@@ -529,11 +856,10 @@ impl Engine {
                 "replaces": active.as_ref().map(|a| json!({ "install": a.id, "template": a.name, "version": a.version })),
             }),
         };
-        let change = TemplateChange {
-            tenant: tenant.to_string(),
-            set: active.iter().map(|a| (a.id, InstallStatus::Active, InstallStatus::Superseded)).collect(),
-            insert: Some(install.clone()),
-        };
+        let mut change = TemplateChange::new(tenant);
+        change.if_under_way = held;
+        change.set = active.iter().map(|a| (a.id, InstallStatus::Active, InstallStatus::Superseded)).collect();
+        change.replace = Some(install.clone());
         self.store.template_install_apply(&change, &audit).await?;
         Ok(TemplateResult {
             action: action.into(),
@@ -548,6 +874,41 @@ impl Engine {
             suites_registered: registered,
             suites_removed: removed,
         })
+    }
+
+    /// The policy version an install proposed, if it did: the one whose note names the
+    /// install. That is the install's durable record of what it activated itself, as
+    /// against a policy with the same content that an operator activated.
+    async fn template_policy_of(&self, tenant: &str, install: Uuid) -> anyhow::Result<Option<PolicySpecRecord>> {
+        let mark = format!("install {install}");
+        Ok(self.policy_source.specs(tenant).await?.into_iter().filter(|s| s.note.as_deref().is_some_and(|n| n.ends_with(&mark))).max_by_key(|s| s.version))
+    }
+
+    /// The policy step of an install, through the tenant's policy versioning: proposed and
+    /// approved under the operator's name, gated by the suites the tenant has now (QUAL-05).
+    /// Returns what happened, the install's policy version and the version a rollback of the
+    /// install goes back to.
+    async fn template_policy(&self, tenant: &str, spec: &PolicySpec, row: &TemplateInstall, note: &str, by: &str) -> anyhow::Result<(&'static str, Option<u32>, Option<u32>)> {
+        let progress = row.progress.as_ref().ok_or_else(|| error::conflict(CHANGED))?;
+        let before = progress.policy_before;
+        if progress.policy_reused {
+            // Its own prior: a rollback of the install finds nothing of its own to take back.
+            return Ok(("reused", before, before));
+        }
+        let version = match self.template_policy_of(tenant, row.id).await? {
+            // The command ran before and stopped after this step: not proposed twice.
+            Some(rec) if rec.status == SpecStatus::Approved => rec.version,
+            Some(rec) => {
+                self.policy_approve(tenant, rec.version, by).await?;
+                rec.version
+            }
+            None => {
+                let rec = self.policy_propose(tenant, spec, by, Some(&format!("{note}, install {}", row.id))).await?;
+                self.policy_approve(tenant, rec.version, by).await?;
+                rec.version
+            }
+        };
+        Ok(("activated", Some(version), before))
     }
 
     /// Make the tenant's registered template suites those of `now`: remove the ones of `before`
@@ -568,47 +929,248 @@ impl Engine {
         Ok((registered, removed))
     }
 
+    /// Take over a row a command is under way on, as it was read: it is held by this command
+    /// from then on ([`InstallProgress::attempt`]). A conflict if it is no longer as read.
+    async fn template_take(&self, tenant: &str, row: &TemplateInstall, by: &str, to: &str) -> anyhow::Result<TemplateInstall> {
+        let before = row.progress.as_ref().ok_or_else(|| error::conflict(CHANGED))?;
+        let mine =
+            TemplateInstall { progress: Some(InstallProgress { attempt: Uuid::new_v4(), by: by.to_string(), at: Utc::now().trunc_subsecs(6), ..before.clone() }), ..row.clone() };
+        let audit = AuditEntry {
+            actor: by.to_string(),
+            action: "template.begin".into(),
+            subject: None,
+            memory_id: None,
+            detail: json!({ "action": before.action, "template": row.name, "version": row.version, "digest": row.digest, "install": row.id, "resumed": true, "to": to, "begun_by": before.by }),
+        };
+        let mut change = TemplateChange::new(tenant);
+        change.if_under_way = UnderWay::Is(row.id, before.attempt);
+        change.replace = Some(mine.clone());
+        self.store.template_install_apply(&change, &audit).await?;
+        Ok(mine)
+    }
+
+    /// A conflict unless `row` still is the tenant's row under way, held by this command.
+    /// Asked before each step that changes a policy or a suite: the last write of a command
+    /// is refused by the store if its row was taken over, and this keeps a command from
+    /// doing the steps before it in vain.
+    async fn template_held(&self, tenant: &str, row: &TemplateInstall) -> anyhow::Result<()> {
+        let attempt = |r: &TemplateInstall| r.progress.as_ref().map(|p| p.attempt);
+        match self.store.template_install_get(tenant, row.id).await? {
+            Some(now) if attempt(&now).is_some() && attempt(&now) == attempt(row) => Ok(()),
+            _ => Err(error::conflict(CHANGED)),
+        }
+    }
+
+    /// Take back an install that is under way (`row`, as it was read): the policy it
+    /// activated goes back to the one that ran before it, its suites go and those of the
+    /// active install (`active`) are registered again, and the row is marked `rolled_back`
+    /// with the audit event `template.abandon`. Nothing is done, and `None` returned, if the
+    /// row is no longer under way as it was read (it was completed, taken back or taken over
+    /// meanwhile). Every step can be run again after a failure.
+    async fn template_abandon(
+        &self,
+        tenant: &str,
+        row: &TemplateInstall,
+        active: Option<&TemplateInstall>,
+        by: &str,
+        reason: &str,
+    ) -> anyhow::Result<Option<(&'static str, Vec<String>, Vec<String>)>> {
+        let now = self
+            .store
+            .template_install_get(tenant, row.id)
+            .await?
+            .filter(|r| r.status == InstallStatus::Installing && r.progress.as_ref().map(|p| p.attempt) == row.progress.as_ref().map(|p| p.attempt));
+        let Some(now) = now else { return Ok(None) };
+        // Held from here on: a command that is still running on the row stops at its next step.
+        let row = self.template_take(tenant, &now, by, "take_back").await?;
+        let Some(progress) = row.progress.clone() else { return Ok(None) };
+        // Only a policy this install activated itself, and only while it is the active one.
+        let own = if progress.policy_reused { None } else { self.template_policy_of(tenant, row.id).await?.filter(|r| r.status == SpecStatus::Approved) };
+        let policy = match &own {
+            None => "unchanged",
+            Some(rec) if self.policy_source.active(tenant).await?.map(|a| a.version) == Some(rec.version) => {
+                let target = progress.policy_before.map_or(PolicyTarget::Default, PolicyTarget::Version);
+                self.policy_rollback(tenant, Some(target), by).await.map_err(|e| {
+                    e.context(format!(
+                        "taking back the install of {} that is under way: activate a policy that compiles (`memhouse policy approve`), then run the command again",
+                        row.label()
+                    ))
+                })?;
+                "rolled_back"
+            }
+            Some(_) => "kept",
+        };
+        let (registered, removed) = self.template_suites(tenant, &row.suites, active.map(|a| a.suites.as_slice()).unwrap_or(&[]), by).await?;
+        let taken_back = TemplateInstall {
+            status: InstallStatus::RolledBack,
+            progress: None,
+            policy_version: own.as_ref().map(|r| r.version),
+            policy_prior: progress.policy_before,
+            ..row.clone()
+        };
+        let audit = AuditEntry {
+            actor: by.to_string(),
+            action: "template.abandon".into(),
+            subject: None,
+            memory_id: None,
+            detail: json!({
+                "action": progress.action,
+                "template": row.name,
+                "version": row.version,
+                "digest": row.digest,
+                "install": row.id,
+                "reason": reason,
+                "begun_by": progress.by,
+                "policy": policy,
+                "suites": registered,
+                "suites_removed": removed,
+            }),
+        };
+        let mut change = TemplateChange::new(tenant);
+        change.if_under_way = held_of(&row)?;
+        change.replace = Some(taken_back);
+        self.store.template_install_apply(&change, &audit).await?;
+        Ok(Some((policy, registered, removed)))
+    }
+
     /// Take back the tenant's active install of `name`: the install it replaced is active
     /// again, with its policy, its suites and its guidance. An install that replaced nothing
     /// leaves the tenant without a template, and the policy that ran before it runs again.
+    /// If an install of `name` is under way (or stopped half-way), that is what is taken
+    /// back, and the tenant's active install stays.
     ///
     /// The policy is touched only while the template's own policy is the active one: a policy
     /// an operator activated since is left as it is (`policy: "kept"` in the result).
     pub async fn template_rollback(&self, tenant: &str, name: &str, by: &str) -> anyhow::Result<TemplateResult> {
         let by = actor_of(by)?;
-        let current = match self.store.template_install_active(tenant).await? {
+        let active = self.store.template_install_active(tenant).await?;
+        let under_way = self.store.template_install_under_way(tenant).await?;
+        if let Some(u) = under_way.filter(|u| u.status == InstallStatus::Installing) {
+            if u.name != name {
+                return Err(error::conflict(format!(
+                    "an install of template {} is under way for tenant {tenant}, or stopped half-way: run that command again to complete it, or take it back with `memhouse template rollback {}`, then roll back {name}",
+                    u.label(),
+                    u.name
+                )));
+            }
+            let (policy, registered, removed) = self.template_abandon(tenant, &u, active.as_ref(), by, "rollback").await?.ok_or_else(|| error::conflict(CHANGED))?;
+            return Ok(TemplateResult {
+                action: "rollback".into(),
+                tenant: tenant.to_string(),
+                active: active.as_ref().map(TemplateInstall::info),
+                previous: Some(TemplateInstall { status: InstallStatus::RolledBack, progress: None, ..u }.info()),
+                policy: policy.into(),
+                policy_version: self.policy_source.active(tenant).await?.map(|a| a.version),
+                suites_registered: registered,
+                suites_removed: removed,
+            });
+        }
+        let current = match active {
             Some(a) if a.name == name => a,
             Some(a) => return Err(error::not_found(format!("template {name} is not installed for tenant {tenant} ({} is)", a.label()))),
             None => return Err(error::not_found(format!("template {name} is not installed for tenant {tenant}"))),
         };
+        // A rollback of this install that stopped half-way is completed.
+        let resumed = current.progress.is_some();
+        let mut current = current;
         // Only an install this one superseded comes back.
         let previous = match current.replaces {
             Some(id) => self.store.template_install_get(tenant, id).await?.filter(|p| p.status == InstallStatus::Superseded),
             None => None,
         };
+        let back: &[Suite] = previous.as_ref().map(|p| p.suites.as_slice()).unwrap_or(&[]);
 
-        // 1. The policy: back to the one that ran when this install's was activated (the
-        // previous install's, unless an operator had activated another since).
+        // What the policy step will do: back to the policy that ran when this install's was
+        // activated (the previous install's, unless an operator had activated another since).
         let running = self.policy_source.active(tenant).await?.map(|a| a.version);
+        let target = current.policy_prior.map_or(PolicyTarget::Default, PolicyTarget::Version);
         let policy = match current.policy_version {
             None => "unchanged",
+            // Rolled back before the command stopped.
+            Some(own) if running != Some(own) && resumed && running == current.policy_prior && current.policy_prior != Some(own) => "rolled_back",
             Some(own) if running != Some(own) => "kept",
             Some(own) if current.policy_prior == Some(own) => "unchanged",
-            Some(_) => {
-                // It must still compile under today's governance, or the rollback stops here
-                // with nothing changed.
-                let target = current.policy_prior.map_or(PolicyTarget::Default, PolicyTarget::Version);
-                self.policy_rollback(tenant, Some(target), by).await?;
-                "rolled_back"
+            Some(_) => "roll_back",
+        };
+        if !resumed {
+            // Before anything is changed. The policy must still compile under today's
+            // governance; and a suite that comes back does not replace one the tenant
+            // registered itself under its name since.
+            if policy == "roll_back" {
+                self.policy_resolve(tenant, target)
+                    .await
+                    .map_err(|e| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label())))?;
             }
+            let taken = self.template_suites_taken(tenant, back, &|n| current.suites.iter().any(|s| s.name == n)).await?;
+            if !taken.is_empty() {
+                return Err(error::conflict(format!(
+                    "tenant {tenant} has registered {} itself since, and the rollback of {} would replace {}: remove or rename the tenant's own (`memhouse eval remove <name>`), then roll back",
+                    taken.join(", "),
+                    current.label(),
+                    if taken.len() == 1 { "it" } else { "them" }
+                )));
+            }
+            // The claim: the active install is marked as being rolled back, which is refused
+            // if another command is under way or the active install is no longer this one.
+            let marked = TemplateInstall {
+                progress: Some(InstallProgress {
+                    action: "rollback".into(),
+                    policy_before: running,
+                    policy_reused: false,
+                    attempt: Uuid::new_v4(),
+                    by: by.to_string(),
+                    at: Utc::now().trunc_subsecs(6),
+                }),
+                ..current.clone()
+            };
+            let audit = AuditEntry {
+                actor: by.to_string(),
+                action: "template.begin".into(),
+                subject: None,
+                memory_id: None,
+                detail: json!({ "action": "rollback", "template": current.name, "version": current.version, "digest": current.digest, "install": current.id, "policy_before": running }),
+            };
+            let mut claim = TemplateChange::new(tenant);
+            claim.if_under_way = UnderWay::None;
+            claim.if_active = Some(Some(current.id));
+            claim.replace = Some(marked.clone());
+            self.store.template_install_apply(&claim, &audit).await?;
+            current = marked;
+        } else {
+            current = self.template_take(tenant, &current, by, "complete").await?;
+        }
+        let held = held_of(&current)?;
+
+        // 1. The policy.
+        let policy = if policy == "roll_back" {
+            if let Err(e) = self.policy_rollback(tenant, Some(target), by).await {
+                // Nothing was changed: the claim is given back, so the tenant is as it was.
+                let audit = AuditEntry {
+                    actor: by.to_string(),
+                    action: "template.abandon".into(),
+                    subject: None,
+                    memory_id: None,
+                    detail: json!({ "action": "rollback", "template": current.name, "version": current.version, "digest": current.digest, "install": current.id, "reason": "failed" }),
+                };
+                let mut unclaim = TemplateChange::new(tenant);
+                unclaim.if_under_way = held;
+                unclaim.replace = Some(TemplateInstall { progress: None, ..current.clone() });
+                if let Err(undo) = self.store.template_install_apply(&unclaim, &audit).await {
+                    tracing::error!("the rollback of {} for tenant {tenant} failed and its claim could not be given back: {undo:#}", current.label());
+                }
+                return Err(e);
+            }
+            "rolled_back"
+        } else {
+            policy
         };
 
-        // 2. The suites.
-        let (registered, removed) = self.template_suites(tenant, &current.suites, previous.as_ref().map(|p| p.suites.as_slice()).unwrap_or(&[]), by).await?;
+        // 2. The suites. (A failure from here on leaves the rollback under way: the same
+        // command again completes it.)
+        self.template_held(tenant, &current).await?;
+        let (registered, removed) = self.template_suites(tenant, &current.suites, back, by).await?;
 
         // 3. The rows and the audit event, in one transaction.
-        let mut set = vec![(current.id, InstallStatus::Active, InstallStatus::RolledBack)];
-        set.extend(previous.iter().map(|p| (p.id, InstallStatus::Superseded, InstallStatus::Active)));
         let audit = AuditEntry {
             actor: by.to_string(),
             action: "template.rollback".into(),
@@ -625,9 +1187,14 @@ impl Engine {
                 "suites_removed": removed,
             }),
         };
-        self.store.template_install_apply(&TemplateChange { tenant: tenant.to_string(), set, insert: None }, &audit).await?;
+        let mut change = TemplateChange::new(tenant);
+        change.if_under_way = held;
+        change.replace = Some(TemplateInstall { status: InstallStatus::RolledBack, progress: None, ..current.clone() });
+        change.set = previous.iter().map(|p| (p.id, InstallStatus::Superseded, InstallStatus::Active)).collect();
+        self.store.template_install_apply(&change, &audit).await?;
         let info = |mut i: TemplateInstall, status| {
             i.status = status;
+            i.progress = None;
             i.info()
         };
         Ok(TemplateResult {
@@ -640,5 +1207,72 @@ impl Engine {
             suites_registered: registered,
             suites_removed: removed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: InstallStatus, action: Option<&str>) -> TemplateInstall {
+        let package = &crate::templates::packages()[0];
+        TemplateInstall {
+            id: Uuid::new_v4(),
+            tenant: "acme".into(),
+            name: package.name().into(),
+            version: package.manifest.version.clone(),
+            digest: package.digest(),
+            signer: SIGNER_BUILTIN.into(),
+            policy_version: None,
+            policy_prior: None,
+            suites: vec![],
+            settings: package.manifest.clone(),
+            guidance: package.guidance().into(),
+            status,
+            installed_by: "ops".into(),
+            installed_at: Utc::now().trunc_subsecs(6),
+            replaces: None,
+            progress: action.map(|a| InstallProgress {
+                action: a.into(),
+                policy_before: Some(3),
+                policy_reused: false,
+                attempt: Uuid::new_v4(),
+                by: "ops".into(),
+                at: Utc::now().trunc_subsecs(6),
+            }),
+        }
+    }
+
+    /// Schema v14's `status` column takes three values: an install under way is kept within
+    /// them, and reads back as what it is.
+    #[test]
+    fn an_install_under_way_is_stored_in_the_columns_schema_14_has() {
+        use InstallStatus::*;
+        for (status, action, column) in [
+            (Installing, Some("install"), "rolled_back"),
+            (Installing, Some("upgrade"), "rolled_back"),
+            (Active, Some("rollback"), "active"),
+            (Active, None, "active"),
+            (Superseded, None, "superseded"),
+            (RolledBack, None, "rolled_back"),
+        ] {
+            let r = row(status, action);
+            let (stored, settings) = r.columns().unwrap();
+            assert_eq!(stored, column);
+            assert!(["active", "superseded", "rolled_back"].contains(&stored), "{stored} is not a value the column takes");
+            assert_eq!(settings.get(PROGRESS_KEY).is_some(), action.is_some());
+            let (back, manifest, progress) = TemplateInstall::of_columns(stored, settings).unwrap();
+            assert_eq!((back, &manifest, &progress), (status, &r.settings, &r.progress));
+        }
+        // A status and a progress that do not belong together are written by no one, and
+        // not read as something else.
+        for (status, action) in [(Installing, None), (Installing, Some("rollback")), (Active, Some("install")), (Superseded, Some("upgrade")), (RolledBack, Some("rollback"))] {
+            assert!(row(status, action).columns().is_err(), "{status:?} with {action:?} was written");
+        }
+        let (_, with_rollback) = row(Active, Some("rollback")).columns().unwrap();
+        assert!(TemplateInstall::of_columns("superseded", with_rollback).is_err());
+        assert!(TemplateInstall::of_columns("installing", serde_json::to_value(&row(Active, None).settings).unwrap()).is_err());
+        // The API names the status as it is.
+        assert_eq!(serde_json::to_value(row(Installing, Some("install")).info()).unwrap()["status"], "installing");
     }
 }

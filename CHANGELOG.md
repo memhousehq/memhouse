@@ -301,7 +301,11 @@ path from 0.x data other than export and import.
   package's policy is compiled under the tenant's governance, proposed and approved as a
   version of the tenant's policy (the regression gate runs), its suites are registered, and
   the install is recorded and audited; a rollback brings the previous install back with its
-  policy, suites and guidance. A package is installed only if it is built in, signed by a key
+  policy, suites and guidance. A command claims the tenant before it changes anything (its
+  install row is written first, as `installing`): of two commands at once one is refused
+  having changed nothing, and a command that stopped half-way is completed by running it
+  again or taken back by a rollback. A suite the tenant registered itself is never replaced
+  by a package's suite. A package is installed only if it is built in, signed by a key
   of `[templates] trusted_keys`, or allowed for that command with `--allow-unsigned` (which
   the audit event records); one whose signature does not verify is always refused.
   `memhouse template keygen | pack | sign | verify | publish | list | show` make, check and

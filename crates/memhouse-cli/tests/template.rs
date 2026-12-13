@@ -151,3 +151,89 @@ fn the_built_in_templates_are_shown_and_up_still_takes_them_by_name() {
     let (_, stdout, _) = memhouse(tmp.path(), &["template", "sign", "--help"], &[]);
     assert!(stdout.contains("--key <KEY>") && stdout.contains("private key file"), "{stdout}");
 }
+
+/// Review findings on the commands that need no database: a private key given where a public
+/// key belongs is not printed, a linked package directory is refused, `sign` does not write
+/// a signature that takes the package over its limits, and publishing a signature for
+/// content the registry has unsigned updates the registry's copy.
+#[test]
+fn keys_are_not_echoed_links_are_refused_and_a_signature_is_published_for_content_that_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let pkg = tmp.path().join("pkg");
+    write_package(&pkg);
+    let pkg_arg = pkg.to_str().unwrap();
+    let key_file = tmp.path().join("signing.key");
+    let key_arg = key_file.to_str().unwrap();
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "keygen", "--out", key_arg], &[]);
+    assert!(ok, "{stderr}");
+    let public = stdout.lines().find_map(|l| l.strip_prefix("Public key: ")).unwrap().trim().to_string();
+    let private_line = std::fs::read_to_string(&key_file).unwrap().lines().find(|l| l.starts_with("ed25519-private:")).unwrap().to_string();
+    let secret = private_line.strip_prefix("ed25519-private:").unwrap();
+
+    // The private key line pasted into the trusted keys, after a good one: the error names
+    // the entry by its place and says what it is, and prints none of it.
+    let pasted = format!("{public},{private_line}");
+    for args in [vec!["template", "verify", pkg_arg], vec!["template", "list", "--available"], vec!["template", "show", "support"]] {
+        let (ok, stdout, stderr) = memhouse(&home, &args, &[("MEMHOUSE_TEMPLATE_KEYS", pasted.as_str())]);
+        assert!(!ok && stderr.contains("templates.trusted_keys[1]") && stderr.contains("private signing key"), "{args:?}: {stderr}");
+        assert!(!stderr.contains(&secret[..12]) && !stdout.contains(&secret[..12]) && !stderr.contains(&secret[secret.len() - 12..]), "{args:?} printed the key: {stderr}");
+    }
+    // The same from the configuration file.
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), format!("[templates]\ntrusted_keys = [\"{private_line}\"]\n")).unwrap();
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "verify", pkg_arg], &[]);
+    assert!(!ok && stderr.contains("templates.trusted_keys[0]"), "{stderr}");
+    assert!(!stderr.contains(&secret[..12]) && !stdout.contains(&secret[..12]), "the key was printed: {stderr}");
+    std::fs::remove_file(home.join("config.toml")).unwrap();
+    // Any other value that is not a key is not repeated either.
+    let (ok, _, stderr) = memhouse(&home, &["template", "verify", pkg_arg], &[("MEMHOUSE_TEMPLATE_KEYS", "hunter2-not-a-key")]);
+    assert!(!ok && stderr.contains("templates.trusted_keys[0]") && !stderr.contains("hunter2"), "{stderr}");
+
+    // A package directory that is a symbolic link is not read through.
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&pkg, &link).unwrap();
+        for cmd in ["pack", "verify"] {
+            let (ok, _, stderr) = memhouse(&home, &["template", cmd, link.to_str().unwrap()], &[]);
+            assert!(!ok && stderr.contains("is a symbolic link"), "{cmd}: {stderr}");
+        }
+    }
+
+    // Published unsigned on the operator's word, then signed and published again: the
+    // registry's copy carries the signature from then on, and the output says so.
+    let trusted = [("MEMHOUSE_TEMPLATE_KEYS", public.as_str())];
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg, "--allow-unsigned"], &trusted);
+    assert!(ok && stdout.contains("published helpdesk@1.0.0 (not signed)"), "{stdout}\n{stderr}");
+    assert!(!home.join("templates/helpdesk/1.0.0/template.sig").exists());
+    let (ok, _, stderr) = memhouse(&home, &["template", "sign", pkg_arg, "--key", key_arg], &[]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg], &trusted);
+    assert!(ok && stdout.contains("its signature is now this package's (signed by trusted key") && !stdout.contains("✓ published"), "{stdout}\n{stderr}");
+    assert_eq!(std::fs::read(home.join("templates/helpdesk/1.0.0/template.sig")).unwrap(), std::fs::read(pkg.join("template.sig")).unwrap());
+    let (ok, stdout, _) = memhouse(&home, &["template", "list", "--available"], &trusted);
+    assert!(ok && stdout.lines().any(|l| l.contains("helpdesk@1.0.0") && l.contains("trusted (")), "{stdout}");
+    // The same again changes nothing; and the unsigned content does not take the signature away.
+    let (ok, stdout, _) = memhouse(&home, &["template", "publish", pkg_arg], &trusted);
+    assert!(ok && stdout.contains("nothing changed"), "{stdout}");
+    std::fs::remove_file(pkg.join("template.sig")).unwrap();
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "publish", pkg_arg, "--allow-unsigned"], &trusted);
+    assert!(ok && stdout.contains("the registry's signature stays"), "{stdout}\n{stderr}");
+    assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
+
+    // 64 files without a signature: `sign` refuses to write the 65th, and the package still packs.
+    for i in 0..60 {
+        std::fs::write(
+            pkg.join(format!("suites/s{i}.yaml")),
+            format!("name: s{i}\nconversations:\n  - id: c1\n    sessions:\n      - turns:\n          - {{ say: \"The printer is on floor two\", expect: commit, key: printer }}\n        ask:\n          - {{ q: \"Where is the printer?\", key: printer }}\n"),
+        )
+        .unwrap();
+    }
+    let (ok, stdout, stderr) = memhouse(&home, &["template", "pack", pkg_arg], &[]);
+    assert!(ok && stdout.matches(" bytes  ").count() == 64, "{stdout}\n{stderr}");
+    let (ok, _, stderr) = memhouse(&home, &["template", "sign", pkg_arg, "--key", key_arg], &[]);
+    assert!(!ok && stderr.contains("over its limits") && !pkg.join("template.sig").exists(), "{stderr}");
+    let (ok, _, stderr) = memhouse(&home, &["template", "pack", pkg_arg], &[]);
+    assert!(ok, "{stderr}");
+}

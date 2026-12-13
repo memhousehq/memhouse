@@ -778,15 +778,24 @@ pub trait Store: Send + Sync {
 
     // ---- template installs (G24, schema v14) ----
 
-    /// One transaction of a template command (TPL-01): the status changes of `change.set`, in
-    /// order, then the new row, then the audit event. A status change names the status the
-    /// row must have: if a row has another (a command ran meanwhile), or a tenant would have
-    /// two active installs, nothing is written and the error is a conflict.
+    /// One transaction of a template command (TPL-01), serialised per tenant: the conditions
+    /// of the change (`if_under_way`, `if_active`) are checked, then its status changes, its
+    /// replaced row and its new row are written as [`crate::template_install::TemplateChange`]
+    /// orders them, then the audit event. A status change names the status the row must
+    /// have: if a condition does not hold, a row has another status (a command ran
+    /// meanwhile), a row to replace is not there, or a tenant would have two active installs,
+    /// nothing is written and the error is a conflict.
     async fn template_install_apply(&self, _change: &crate::template_install::TemplateChange, _audit: &crate::intake::AuditEntry) -> anyhow::Result<()> {
         anyhow::bail!("this store keeps no template installs")
     }
     /// The install that is active for a tenant, if one is.
     async fn template_install_active(&self, _tenant: &str) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
+        Ok(None)
+    }
+    /// The install of a tenant that a command is under way on (a row with `progress`): one
+    /// that is `installing`, or the active one while it is rolled back. A tenant has at
+    /// most one.
+    async fn template_install_under_way(&self, _tenant: &str) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {
         Ok(None)
     }
     async fn template_install_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<crate::template_install::TemplateInstall>> {

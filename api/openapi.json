@@ -1624,6 +1624,11 @@
             "type": "string"
           },
           {
+            "const": "installing",
+            "description": "Begun and not complete: the command is running, or it stopped half-way. Nothing reads\nsuch an install as the tenant's template. The same command again completes it; a\nrollback, or an install of another package with `replace`, takes it back.",
+            "type": "string"
+          },
+          {
             "const": "superseded",
             "description": "Replaced by a later install (an upgrade, or another template with `replace`).",
             "type": "string"
@@ -6058,6 +6063,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "in_progress": {
+            "description": "Set while a command is under way on the install, or stopped half-way: `install` or\n`upgrade` (the status is `installing`), or `rollback` (of the active install). The\nsame command again completes it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "installed_at": {
             "format": "date-time",
             "type": "string"
@@ -6166,7 +6178,7 @@
             "type": "array"
           },
           "installs": {
-            "description": "The tenant's installs, newest first (at most 50).",
+            "description": "The tenant's installs, newest first (at most 50), with one that is `installing`.",
             "items": {
               "$ref": "#/components/schemas/TemplateInstallInfo"
             },

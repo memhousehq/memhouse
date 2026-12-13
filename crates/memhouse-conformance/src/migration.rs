@@ -499,6 +499,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             installed_by: "ops".into(),
             installed_at: t(hours).trunc_subsecs(6),
             replaces,
+            progress: None,
         };
         let event = |action: &str, version: &str| AuditEntry {
             actor: "ops".into(),
@@ -508,10 +509,26 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             detail: json!({ "template": "desk", "version": version }),
         };
         let first = row("1.0.0", 30, None, None);
-        store.template_install_apply(&TemplateChange { tenant: TENANT.into(), set: vec![], insert: Some(first.clone()) }, &event("template.install", "1.0.0")).await?;
+        store.template_install_apply(&TemplateChange { insert: Some(first.clone()), ..TemplateChange::new(TENANT) }, &event("template.install", "1.0.0")).await?;
         let second = row("1.1.0", 20, None, Some(first.id));
-        let change = TemplateChange { tenant: TENANT.into(), set: vec![(first.id, InstallStatus::Active, InstallStatus::Superseded)], insert: Some(second) };
+        let change = TemplateChange { set: vec![(first.id, InstallStatus::Active, InstallStatus::Superseded)], insert: Some(second.clone()), ..TemplateChange::new(TENANT) };
         store.template_install_apply(&change, &event("template.upgrade", "1.1.0")).await?;
+        // And an install that is under way (a command stopped half-way): it travels as it
+        // is, and the target completes it or takes it back.
+        let begun = TemplateInstall {
+            status: InstallStatus::Installing,
+            progress: Some(InstallProgress {
+                action: "upgrade".into(),
+                policy_before: Some(1),
+                policy_reused: false,
+                attempt: Uuid::new_v4(),
+                by: "ops".into(),
+                at: t(10).trunc_subsecs(6),
+            }),
+            ..row("1.2.0", 10, None, Some(second.id))
+        };
+        let claim = TemplateChange { if_under_way: UnderWay::None, if_active: Some(Some(second.id)), insert: Some(begun), ..TemplateChange::new(TENANT) };
+        store.template_install_apply(&claim, &event("template.begin", "1.2.0")).await?;
     }
 
     // Audit events of several shapes (the grants above wrote three more).
