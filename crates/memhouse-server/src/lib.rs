@@ -22,8 +22,8 @@ use memhouse_core::caller::Caller;
 use memhouse_core::error::{self, ErrorBody, ErrorCode};
 use memhouse_core::identity::Identity;
 use memhouse_core::policy::{
-    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyEffective, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation,
-    RollbackRequest,
+    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyDryRun, PolicyDryRunRequest, PolicyEffective, PolicySpecRecord, PolicySpecRequest,
+    PolicyStatus, PolicyValidation, RollbackRequest,
 };
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
@@ -332,6 +332,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/policies", get(policies).post(policy_propose))
         .route("/v1/policies/validate", post(policy_validate))
         .route("/v1/policies/diff", post(policy_diff))
+        .route("/v1/policies/dry-run", post(policy_dry_run))
         .route("/v1/policies/rollback", post(policy_rollback))
         .route("/v1/policies/conflicts", get(policy_conflicts))
         .route("/v1/policies/effective", get(policy_effective))
@@ -615,6 +616,11 @@ async fn policy_validate(Who(c): Who, Body(req): Body<PolicySpecRequest>) -> Api
 
 async fn policy_diff(Who(c): Who, Body(req): Body<PolicyDiffRequest>) -> ApiResult<PolicyDiff> {
     Ok(Json(c.policy_diff(&req).await?))
+}
+
+/// POL-05: the candidate against recent traffic and the suites; one audit event, no other change.
+async fn policy_dry_run(Who(c): Who, Body(req): Body<PolicyDryRunRequest>) -> ApiResult<PolicyDryRun> {
+    Ok(Json(c.policy_dry_run(&req).await?))
 }
 
 #[derive(Deserialize, Default)]

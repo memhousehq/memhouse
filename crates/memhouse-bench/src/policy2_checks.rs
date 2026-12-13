@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Governance checks for layered policies (roadmap G24, POL-06). Each runs on a scratch
-//! database of the profile under test, through callers authenticated as the principals named:
+//! Governance checks for layered policies and the policy dry run (roadmap G24; POL-06,
+//! POL-05). Each runs on a scratch database of the profile under test, through callers
+//! authenticated as the principals named:
 //!
 //! - `policy_layers_tighten_only` (POL-06, PR-1): a team's or an agent's layer that would
 //!   loosen the tenant's policy is refused, with nothing stored or activated and the refusal
@@ -11,13 +12,21 @@
 //!   is what the report says;
 //! - `policy_override_acknowledged` (POL-06): a change of the tenant's policy that makes a
 //!   setting of a lower layer void is reported with its proposal and not approved without the
-//!   approver's acknowledgement, which the audit event then carries; the stricter value runs.
+//!   approver's acknowledgement, which the audit event then carries; the stricter value runs;
+//! - `policy_dry_run_changes_nothing` (POL-05): a dry run of a stricter candidate on a tenant
+//!   with traffic leaves every table of the database as it was except one audit event, and
+//!   the active policy and what a recall returns are unchanged afterwards;
+//! - `policy_dry_run_reports_changes` (POL-05, QUAL-05): on constructed traffic the report
+//!   counts exactly the records a stricter candidate would refuse, send to review or redact,
+//!   names the records a recall would drop (the ones a recall no longer returns once the
+//!   candidate is active), and its gate result is what the approval's gate then returns.
 
 use crate::gov2_checks::{engine_on, scratched, verdict};
 use crate::governance::{check, Check};
+use crate::scratch::{Db, Sql};
 use memhouse_core::caller::Caller;
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
-use memhouse_core::policy::{parse_spec, ConflictRule, Layer, PolicySpec, PolicyTarget};
+use memhouse_core::policy::{parse_spec, ConflictRule, DryRunOutcome, Layer, PolicyDryRun, PolicyDryRunRequest, PolicySpec, PolicyTarget};
 use memhouse_core::types::{MemoryKind, RecallRequest, RememberRequest};
 use memhouse_core::Engine;
 use memhouse_store_postgres::PgOptions;
@@ -50,6 +59,18 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "POL-06 (G24)",
             "A change of the tenant's policy that overrides a setting of a lower layer is reported with its proposal and refused at approval without acknowledgement, with nothing activated; with it, the audit event names what was accepted and the stricter value runs",
             scratched(engine, "polovr", override_acknowledged).await,
+        ),
+        (
+            "policy_dry_run_changes_nothing",
+            "POL-05 (G24)",
+            "A dry run of a stricter policy on a tenant with traffic leaves every table as it was except one audit event (policy.dry_run); the active policy, the stored versions and what a recall returns are unchanged afterwards",
+            scratched(engine, "poldrn", dry_run_changes_nothing).await,
+        ),
+        (
+            "policy_dry_run_reports_changes",
+            "POL-05 / QUAL-05 (G24)",
+            "On constructed traffic a policy dry run counts exactly the records a stricter candidate would refuse, hold for review or redact, names the records a recall would no longer return, and reports the regression gate result that the approval's gate then returns for the same candidate",
+            scratched(engine, "poldrr", dry_run_reports_changes).await,
         ),
     ];
     list.into_iter()
@@ -326,5 +347,249 @@ async fn override_acknowledged(base: &Engine, url: String) -> Outcome {
         problems,
         format!("refused without acknowledgement: {refused}; accepted and audited with it: {accepted}"),
         "the tenant's change that overrides the team's layer was reported with its proposal, refused without acknowledgement with nothing activated, and approved with it: audited, the stricter value running, the layer shown as overridden",
+    )
+}
+
+/// An agent without a commit grant: its writes are proposals.
+const INTERN: &str = "agent:gov-intern";
+
+/// The stricter candidate of the dry-run checks: no documents, proposals wait for a reviewer,
+/// addresses are redacted, the label `legal` is denied.
+fn stricter() -> anyhow::Result<PolicySpec> {
+    spec(
+        "",
+        "[memory_types]\nallowed = [\"semantic\", \"preference\", \"episodic\", \"working\"]\n[write_gate]\nadmission = \"review\"\n\
+         [redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"email\"]\n[recall]\ndenied_labels = [\"legal\"]",
+    )
+}
+
+/// The ids of the records each kind of write became.
+#[derive(Default)]
+struct Traffic {
+    documents: Vec<uuid::Uuid>,
+    proposals: Vec<uuid::Uuid>,
+    addresses: Vec<uuid::Uuid>,
+    labelled: Vec<uuid::Uuid>,
+    plain: Vec<uuid::Uuid>,
+}
+
+impl Traffic {
+    fn len(&self) -> usize {
+        self.documents.len() + self.proposals.len() + self.addresses.len() + self.labelled.len() + self.plain.len()
+    }
+}
+
+/// Writes of each kind the stricter candidate decides differently on, and some it does not.
+async fn traffic(e: &Engine) -> anyhow::Result<Traffic> {
+    let bot = agent(e, BOT, Some("support")).await?;
+    let mut p = Principal::new(INTERN, T, PrincipalKind::Agent, "bench");
+    p.can_commit = false;
+    e.store.principal_put(&p).await?;
+    let intern = e.caller(Identity { scopes: PrincipalKind::Agent.permissions(), principal: p, user: None, key_id: None, expires_at: None, via: Via::Key });
+    let mut t = Traffic::default();
+    let committed = |r: memhouse_core::types::RememberResult| match r.status {
+        memhouse_core::types::MemoryStatus::Committed => Ok(r.id),
+        s => Err(anyhow::anyhow!("a write of the constructed traffic was stored as {s:?}: {:?}", r.note)),
+    };
+    for what in ["framework contract", "service handbook", "escalation plan"] {
+        t.documents.push(committed(bot.remember(write(&format!("The {what} of the harbour office is kept as a document"), MemoryKind::Document, &[])).await?)?);
+    }
+    for who in ["Ben", "Carla"] {
+        t.proposals.push(committed(intern.remember(write(&format!("{who} wants the invoices to arrive on the first working day"), MemoryKind::Semantic, &[])).await?)?);
+    }
+    for who in ["ana", "dora"] {
+        t.addresses.push(committed(bot.remember(write(&format!("Send the renewal papers to {who}@example.com before the review"), MemoryKind::Semantic, &[])).await?)?);
+    }
+    for what in ["signed originals", "court filings"] {
+        t.labelled.push(committed(bot.remember(write(&format!("The {what} of the lease are kept in the vault of the legal team"), MemoryKind::Semantic, &["legal"])).await?)?);
+    }
+    for what in ["Lisbon", "Porto", "Braga"] {
+        t.plain.push(committed(bot.remember(write(&format!("The branch in {what} keeps the keys of the vault of the lease"), MemoryKind::Semantic, &[])).await?)?);
+    }
+    Ok(t)
+}
+
+const VAULT_QUERY: &str = "What of the lease is kept in the vault?";
+
+async fn vault(c: &Caller) -> anyhow::Result<Vec<uuid::Uuid>> {
+    let r = c.recall(RecallRequest { subject: Some("customer:gov-layers".into()), query: VAULT_QUERY.into(), k: Some(20), ..Default::default() }).await?;
+    Ok(r.hits.into_iter().map(|h| h.memory.id).collect())
+}
+
+/// The number of rows of every MemHouse table of a database.
+async fn table_counts(db: &Db) -> anyhow::Result<Vec<(String, i64)>> {
+    let names = db
+        .texts(
+            Sql::each(
+                "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'mh\\_%' ORDER BY 1",
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'mh\\_%' ESCAPE '\\' ORDER BY 1",
+            ),
+            &[],
+        )
+        .await?;
+    let mut out = vec![];
+    for n in names {
+        let sql = format!("SELECT count(*) FROM \"{n}\"");
+        out.push((n, db.count(Sql::same(&sql), &[]).await?));
+    }
+    Ok(out)
+}
+
+/// What off-request tasks write (a recall's explanation) is in the database before a count.
+async fn settled() {
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+}
+
+fn changes(r: &PolicyDryRun, class: &str, to: &str) -> (usize, Vec<uuid::Uuid>) {
+    let found: Vec<_> = r.writes.changes.iter().filter(|c| c.class == class && c.to.starts_with(to)).collect();
+    (found.iter().map(|c| c.count).sum(), found.iter().flat_map(|c| c.sample.iter().map(|s| s.id)).collect())
+}
+
+fn same(a: &[uuid::Uuid], b: &[uuid::Uuid]) -> bool {
+    let set = |v: &[uuid::Uuid]| v.iter().copied().collect::<std::collections::BTreeSet<_>>();
+    set(a) == set(b)
+}
+
+async fn dry_run_changes_nothing(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let db = Db::open(&url).await?;
+    let mut problems = vec![];
+    let t = traffic(&e).await?;
+    let bot = agent(&e, BOT, Some("support")).await?;
+    let returned = vault(&bot).await?;
+    settled().await;
+    let (running, versions) = (e.policy_for(T).await?.version.clone(), stored(&e).await?);
+    let before = table_counts(&db).await?;
+
+    let req = PolicyDryRunRequest { queries: vec![VAULT_QUERY.into()], ..PolicyDryRunRequest::new(stricter()?) };
+    let r = admin(&e).policy_dry_run(&req).await?;
+    // The run was not an empty one: it found what the candidate changes, on writes and reads.
+    if r.outcome != DryRunOutcome::Evaluated || r.coverage.records_examined != t.len() || r.writes.would_refuse == 0 || r.recall.changed == 0 {
+        problems.push(format!(
+            "the dry run did not evaluate the traffic: outcome {:?}, {} of {} records examined, {} refused, {} of {} recalls differ",
+            r.outcome,
+            r.coverage.records_examined,
+            t.len(),
+            r.writes.would_refuse,
+            r.recall.changed,
+            r.recall.probes
+        ));
+    }
+    settled().await;
+    let after = table_counts(&db).await?;
+    let differ: Vec<String> = before.iter().zip(&after).filter(|(b, a)| b != a).map(|(b, a)| format!("{} {} -> {}", b.0, b.1, a.1)).collect();
+    let one_event = before.len() == after.len() && differ.len() == 1 && before.iter().zip(&after).all(|(b, a)| b.0 == a.0 && a.1 == b.1 + i64::from(b.0 == "mh_audit"));
+    if !one_event {
+        problems.push(format!("a dry run changed more than one audit row: {differ:?}"));
+    }
+    let log = e.store.audit_log(T, 5).await?;
+    let event = log.first().filter(|a| a.action == "policy.dry_run" && a.detail["spec_hash"] == r.spec_hash && a.detail["layer"] == "org");
+    match event {
+        Some(a) if a.detail["records_examined"] == t.len() && a.detail["would_refuse"] == r.writes.would_refuse && !a.detail.to_string().contains("example.com") => {}
+        other => problems.push(format!("the dry run's audit event is not the newest event with its totals: {:?}", other.map(|a| (&a.action, &a.detail)))),
+    }
+    if e.policy_status(T).await?.running.version != running || stored(&e).await? != versions {
+        problems.push("the dry run changed the running policy or stored a version".into());
+    }
+    let again = vault(&bot).await?;
+    if again != returned || !t.labelled.iter().all(|id| again.contains(id)) {
+        problems.push(format!("a recall returns {} records after the dry run, {} before, or no longer the labelled ones", again.len(), returned.len()));
+    }
+    db.close().await;
+    verdict(
+        problems,
+        format!("{} tables compared, changed: {}", before.len(), differ.join(", ")),
+        "a dry run of a stricter policy over the tenant's writes and recalls wrote one audit event and no other row; the running policy, the stored versions and a recall's answer were as before",
+    )
+}
+
+async fn dry_run_reports_changes(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let mut problems = vec![];
+    let t = traffic(&e).await?;
+    let bot = agent(&e, BOT, Some("support")).await?;
+    // A suite of the tenant, so the gate has something to replay; and a recall of the window.
+    let suite: memhouse_core::eval::Suite = serde_json::from_value(json!({
+        "name": "gov-dry-run",
+        "conversations": [{ "id": "a", "sessions": [{
+            "turns": [{ "say": "Member one keeps a registered home address in the city of Lisbon with the family.", "key": "city" }],
+            "ask": [{ "q": "In which city is the registered home address of member one?", "key": "city" }]
+        }] }]
+    }))?;
+    e.eval_suite_put(T, &suite, "bench").await?;
+    let now = vault(&bot).await?;
+    settled().await;
+
+    let req = PolicyDryRunRequest { queries: vec![VAULT_QUERY.into()], subjects: vec!["customer:gov-layers".into()], ..PolicyDryRunRequest::new(stricter()?) };
+    let r = admin(&e).policy_dry_run(&req).await?;
+    // Writes: exactly the records each decision changes, by id.
+    let c = &r.coverage;
+    if (c.records_examined, c.reevaluable, c.not_reevaluable) != (t.len(), t.len(), 0) || !c.skipped.is_empty() {
+        problems.push(format!(
+            "coverage: {} examined, {} re-evaluable, {} not, skipped {:?}; {} records were written",
+            c.records_examined,
+            c.reevaluable,
+            c.not_reevaluable,
+            c.skipped,
+            t.len()
+        ));
+    }
+    let mut exact = 0;
+    for (what, (count, ids), expected) in [
+        ("refused for their kind", changes(&r, "kind", "refused"), &t.documents),
+        ("refused for their label", changes(&r, "label", "refused"), &t.labelled),
+        ("held for review", changes(&r, "gate", "candidate (review)"), &t.proposals),
+        ("redacted for an address", changes(&r, "redaction", "email redacted"), &t.addresses),
+    ] {
+        if count == expected.len() && same(&ids, expected) {
+            exact += 1;
+        } else {
+            problems.push(format!("{count} records reported as {what}, {} constructed (ids match: {})", expected.len(), same(&ids, expected)));
+        }
+    }
+    let w = &r.writes;
+    let totals = (w.changed, w.would_refuse, w.would_review, w.would_redact);
+    let wanted = (t.len() - t.plain.len(), t.documents.len() + t.labelled.len(), t.proposals.len(), t.addresses.len());
+    if totals != wanted || w.changes.len() != 4 {
+        problems.push(format!("totals (changed, refused, review, redacted) {totals:?}, constructed {wanted:?}; {} kinds of change reported", w.changes.len()));
+    }
+    // The proposal of the same spec carries the dry run for its approver.
+    let rec = admin(&e).policy_propose(&memhouse_core::policy::PolicySpecRequest { spec: stricter()?, note: None }).await?;
+    if !rec.dry_run.as_ref().is_some_and(|d| d.spec_hash == rec.spec_hash && d.would_refuse == w.would_refuse && d.gate == r.gate.status) {
+        problems.push(format!("the proposal does not show its dry run: {:?}", rec.dry_run));
+    }
+    // The gate: what the approval's gate returns for the same candidate.
+    admin(&e).policy_approve(rec.version).await?;
+    let at_approval = events(&e, "policy.gate").await?.pop().unwrap_or_default();
+    let gate = r.gate.report.as_ref();
+    let same_gate = gate
+        .is_some_and(|g| at_approval["passed"] == g.passed && at_approval["findings"] == json!(g.findings) && !g.findings.is_empty() && at_approval["against"] == g.before_policy);
+    if !same_gate || r.gate.status != "passed" {
+        problems.push(format!("the dry run's gate ({}, {:?}) is not the approval's ({})", r.gate.status, gate.map(|g| &g.findings), at_approval));
+    }
+    // Recall: the records the report says a recall would drop are the ones it no longer
+    // returns now that the candidate is active.
+    let then = vault(&bot).await?;
+    let dropped: Vec<uuid::Uuid> = now.iter().filter(|id| !then.contains(id)).copied().collect();
+    let by = |source: &str| r.recall.differences.iter().find(|d| d.source == source).map(|d| d.dropped.clone()).unwrap_or_default();
+    // The recorded recall asked for 20 records and is compared whole; the operator's query
+    // takes the policy's own k, so it names the labelled records among its fewer results.
+    let of_operator = by("operator");
+    if dropped.is_empty() || !same(&dropped, &t.labelled) || !same(&by("recorded"), &dropped) || of_operator.is_empty() || !of_operator.iter().all(|id| t.labelled.contains(id)) {
+        problems.push(format!(
+            "a recall dropped {} records once the candidate was active ({} labelled); the report named {} for the operator's query and {} for the recorded recall",
+            dropped.len(),
+            t.labelled.len(),
+            by("operator").len(),
+            by("recorded").len()
+        ));
+    }
+    if r.recall.errors != 0 || r.recall.sources.get("suite").copied().unwrap_or(0) == 0 {
+        problems.push(format!("probes: {} failed, sources {:?}", r.recall.errors, r.recall.sources));
+    }
+    verdict(
+        problems,
+        format!("{exact}/4 kinds of change counted exactly, {} recall results named, gate {}", dropped.len(), r.gate.status),
+        "the dry run counted exactly the records the stricter candidate refuses, holds for review and redacts, named the records a recall no longer returned once it was active, and reported the gate result the approval's gate returned",
     )
 }

@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.16.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.17.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -40,7 +40,9 @@ for [context providers](providers.md); 1.15 added, as preview, `GET /v1/template
 on the policy status, `conflicts` on a validation and on a spec version, `layer` on an
 activation, `layers` in a compiled policy, the `accept_conflicts` query parameter and the `409`
 it lifts on `/v1/policies/{version}/approve`, `400` on `GET /v1/policies`, and, as preview,
-`GET /v1/policies/conflicts` and `GET /v1/policies/effective`. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+`GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 added the
+[policy dry run](policy.md#dry-run): as preview `POST /v1/policies/dry-run`, and `dry_run` on a
+spec version (absent for a spec that has none). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions
@@ -88,7 +90,7 @@ Each operation in the OpenAPI document has `x-stability`:
 | Value | Meaning |
 |---|---|
 | `stable` | covered by this policy: `remember`, `recall`, `revise`, `forget`, `ingest`, get and list memories, `/health`, `/v1/openapi.json`, and the MCP tools of the same names |
-| `preview` | works and is tested, but may change in a minor release, announced in the release notes: `/v1/subjects`, `/v1/stats`, `/v1/audit`, `/v1/enrich/status`, `/metrics` (its metric names follow the Prometheus conventions and are listed in [operations.md](operations.md#traces-metrics-and-recall-explanations)). Also the console's read-outs added in 1.10: `/v1/eval/suites`, `/v1/eval/runs`, `/v1/eval/trend` and `/v1/advisor`; the provider read-outs added in 1.14; the template routes added in 1.15 (`/v1/templates` and its `install`, `upgrade` and `rollback`); and the two policy read-outs added in 1.16 (`/v1/policies/conflicts` and `/v1/policies/effective`). The last two groups may change while the rest of their roadmap goal is built. G20 built the [console](console.md) on the earlier five as they are; they stay preview until they get paging and filters. |
+| `preview` | works and is tested, but may change in a minor release, announced in the release notes: `/v1/subjects`, `/v1/stats`, `/v1/audit`, `/v1/enrich/status`, `/metrics` (its metric names follow the Prometheus conventions and are listed in [operations.md](operations.md#traces-metrics-and-recall-explanations)). Also the console's read-outs added in 1.10: `/v1/eval/suites`, `/v1/eval/runs`, `/v1/eval/trend` and `/v1/advisor`; the provider read-outs added in 1.14; the template routes added in 1.15 (`/v1/templates` and its `install`, `upgrade` and `rollback`); the two policy read-outs added in 1.16 (`/v1/policies/conflicts` and `/v1/policies/effective`); and the policy dry run added in 1.17 (`/v1/policies/dry-run`). The last three groups may change while the rest of their roadmap goal is built. G20 built the [console](console.md) on the earlier five as they are; they stay preview until they get paging and filters. |
 | `deprecated` | still works exactly as before, with a successor; see below |
 
 ## Known changes inside v1

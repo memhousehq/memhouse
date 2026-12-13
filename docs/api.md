@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.16.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.17.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 the policy dry run: `POST /v1/policies/dry-run` and `dry_run` on a spec version). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -1123,7 +1123,8 @@ equivalents are in [policy.md](policy.md).
 | `POST /v1/policies/validate` `{"spec": {…}}` | `policy:read` | `{valid, compiled?, violations, conflicts?}`; stores nothing |
 | `POST /v1/policies/diff` `{"from"?, "to" \| "spec", "team"?, "agent"?}` | `policy:read` | the settings that differ, by dotted path |
 | `POST /v1/policies` `{"spec": {…}, "note"?}` | `policy:propose` | the stored version, `proposed`, with the `conflicts` found; a spec that doesn't compile is a 400 listing every violation |
-| `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), or if it overrides settings of lower layers and `accept_conflicts` is not set |
+| `POST /v1/policies/dry-run` `{"spec": {…}, "since_secs"?, "limit"?, "queries"?, "subjects"?, "max_probes"?, "budget_secs"?, "gate"?, "show_content"?}` | `policy:propose` (and `memory:read` with `show_content`) | the difference report of a [dry run](#policy-dry-run); 400 for a spec that doesn't compile or a bound out of range. Preview |
+| `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), if it overrides settings of lower layers and `accept_conflicts` is not set, or if the server requires a dry run (`[policy] require_dry_run`) and the spec has no recent one |
 | `POST /v1/policies/rollback` `{"to"?, "team"?, "agent"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved |
 | `GET /v1/policies/conflicts` (`?team=` or `?agent=`) | `policy:read` | `{tenant, conflicts, warnings?}`: every field two active layers set differently. Preview |
 | `GET /v1/policies/effective` (`?principal=`, or `?team=` and `?agent=`) | `policy:read` | `{tenant, team?, agent?, policy, fields, conflicts, warnings?}`: the merged policy of a caller. 404 for an unknown principal. Preview |
@@ -1162,6 +1163,58 @@ layer whose value runs, `effective` that value. In `GET /v1/policies/effective` 
 curl -s "http://127.0.0.1:7077/v1/policies/effective?principal=agent%3Asupport-bot" \
   -H "Authorization: Bearer $MEMHOUSE_KEY"
 ```
+
+### Policy dry run
+
+Since 1.17, preview. `POST /v1/policies/dry-run` evaluates a spec against the tenant's recent
+traffic and its evaluation suites and changes nothing but the audit log, which gets one
+`policy.dry_run` event (POL-05). What it evaluates, where the traffic comes from and what it
+cannot show are in [policy.md](policy.md#dry-run).
+
+```bash
+curl -s -X POST http://127.0.0.1:7077/v1/policies/dry-run \
+  -H "Authorization: Bearer $MEMHOUSE_KEY" -H "Content-Type: application/json" \
+  -d '{"spec": {"name": "no-documents", "scope": {"tenant": "default"},
+                "memory_types": {"allowed": ["semantic", "preference", "episodic", "working"]}},
+       "since_secs": 86400, "queries": ["Until when does the framework contract run?"]}'
+```
+
+```json
+{"tenant":"default","layer":"org","name":"no-documents","spec_hash":"6f0c…",
+ "current":"gov-5d0c1f0e7a21","candidate":"draft-9b1f6c1d2e40",
+ "settings":[{"path":"memory_types.allowed","from":["working","episodic","…"],"to":["semantic","preference","episodic","working"]}],
+ "outcome":"evaluated",
+ "coverage":{"since":"2026-12-12T09:12:00Z","until":"2026-12-13T09:12:00Z","limit":2000,
+   "records_read":214,"records_examined":214,"records_other_layers":0,
+   "reevaluable":214,"not_reevaluable":0,"not_reevaluable_reasons":{},"skipped":[],"notes":["…"],
+   "embedder":"bge-small-en-v1.5-onnx-Q"},
+ "writes":{"changed":9,"would_refuse":9,"would_review":0,"would_redact":0,
+   "changes":[{"class":"kind","from":"stored","to":"refused: kind not allowed","count":9,
+     "sample":[{"id":"0193b2a1-…","kind":"document"}]}]},
+ "recall":{"probes":14,"sources":{"operator":1,"recorded":13},"changed":0,"dropped":0,"added":0,
+   "reordered":0,"errors":0,"differences":[]},
+ "gate":{"status":"not_run","reason":"the tenant has no evaluation suite"},
+ "at":"2026-12-13T09:12:00Z","took_ms":412.7}
+```
+
+| Request field | Default | |
+|---|---|---|
+| `spec` | | the candidate; its `scope` names its [layer](#policy-layers), whose traffic is then the one evaluated |
+| `since_secs` | 604800 | how far back the traffic is read; at most 90 days |
+| `limit` | 2000 | records read, newest first; at most 20000 |
+| `queries`, `subjects` | | your own questions (at most 100) and the subjects they and the suites' questions are asked of (at most 10; default: the three the window wrote to most) |
+| `max_probes` | 50 | recalls asked under each policy; at most 200 |
+| `budget_secs` | 120 | seconds for the write and recall passes; at most 900. What is not reached is in `coverage.skipped` |
+| `gate` | true | `false` leaves the regression gate out, and with it every replay |
+| `show_content` | false | add the first 200 characters of each sampled record the caller may read; needs `memory:read` |
+
+Differences are the report, not an error. `outcome` is `evaluated`, `gate_failed` (the gate an
+approval runs would refuse the candidate) or `no_evidence` (no record, no probe and no suite:
+the report says nothing, and is not a pass). The request runs for as long as it takes, within
+`budget_secs` plus the gate's replays: give it a client timeout to match, or leave the gate out
+and run it with `memhouse policy dry-run`. A version's `dry_run` (on `GET /v1/policies` and on
+the answer of a proposal) is the newest dry run of the same spec: when, by whom, its window
+and its totals.
 
 ### Templates
 

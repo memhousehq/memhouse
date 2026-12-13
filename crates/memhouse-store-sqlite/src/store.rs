@@ -74,6 +74,8 @@ fn spec_of(r: &Row) -> anyhow::Result<PolicySpecRecord> {
         approved_at: opt_at(r, "approved_at")?,
         // What the proposal found (POL-06); absent on specs from before layers.
         conflicts: r.get::<_, Option<String>>("conflicts")?.map(|c| serde_json::from_str(&c)).transpose()?.unwrap_or_default(),
+        // Found in the audit log by the engine when the version is read (POL-05).
+        dry_run: None,
     })
 }
 
@@ -917,6 +919,10 @@ impl Store for SqliteStore {
         rows(&self.conn(), "SELECT * FROM mh_audit WHERE id > ?1 ORDER BY id LIMIT ?2", params![after, lim(limit)], audit_event_of)
     }
 
+    async fn audit_of_action(&self, tenant: &str, action: &str, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        rows(&self.conn(), "SELECT * FROM mh_audit WHERE tenant = ?1 AND action = ?2 ORDER BY id DESC LIMIT ?3", params![tenant, action, lim(limit)], audit_event_of)
+    }
+
     async fn audit_find(&self, tenant: &str, action: &str, key: &str, value: &str) -> anyhow::Result<bool> {
         // `detail` is JSON kept as text, read as `audit_log` reads it: the key is a field's
         // literal name (not a path), as on Postgres.
@@ -1630,6 +1636,12 @@ impl Store for SqliteStore {
 
     async fn recall_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         first(&self.conn(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND id = ?2", [tenant, id.to_string().as_str()], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
+    }
+
+    async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        rows(&self.read(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND at >= ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![tenant, us(since), lim(limit)], |r| {
+            Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)
+        })
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {

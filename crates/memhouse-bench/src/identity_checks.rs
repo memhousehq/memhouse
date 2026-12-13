@@ -233,7 +233,7 @@ async fn routes(api: &mut Api, keys: &Keys, db: &Db) -> anyhow::Result<Outcome> 
             "/v1/review" => json!({"id": id, "action": "commit"}),
             "/v1/tokens" => json!({}),
             "/v1/memories/{id}" => json!({"content": "x"}),
-            "/v1/policies" | "/v1/policies/validate" => json!({"spec": {"name": "x", "scope": {"tenant": "default"}}}),
+            "/v1/policies" | "/v1/policies/validate" | "/v1/policies/dry-run" => json!({"spec": {"name": "x", "scope": {"tenant": "default"}}}),
             "/v1/policies/diff" => json!({"to": "default"}),
             "/v1/policies/rollback" => json!({}),
             "/v1/promote" => json!({"sources": [id], "kind": "semantic"}),

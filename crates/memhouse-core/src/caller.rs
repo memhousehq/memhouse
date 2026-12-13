@@ -28,6 +28,52 @@ pub struct Caller {
     pub who: Identity,
 }
 
+/// How a write of a kind enters under a policy (MEM-01): the type's gate decides who commits,
+/// and the policy's admission whether ordinary proposals wait for review. `propose_only` is the
+/// access decision's (an agent without a commit grant); `approves` says whether the writer may
+/// commit a type whose gate is an approval. One function for the write path and for a policy
+/// dry run (POL-05), which asks it of the current policy and of the candidate.
+pub(crate) fn entry_under(policy: &CompiledPolicy, kind: MemoryKind, propose_only: bool, approves: impl Fn(Approver) -> bool) -> Entry {
+    let rules = policy.of(kind);
+    let proposed = match policy.policy.write_gate.admission {
+        Admission::Auto => Entry::ProposeAdmit,
+        Admission::Review => Entry::Propose,
+    };
+    match rules.gate {
+        // Committed as written or on a verified source: nothing for a reviewer to judge.
+        TypeGate::None | TypeGate::Source => {
+            if propose_only {
+                Entry::ProposeAdmit
+            } else {
+                Entry::Commit
+            }
+        }
+        TypeGate::Full | TypeGate::Explicit => {
+            if propose_only {
+                proposed
+            } else {
+                Entry::Commit
+            }
+        }
+        // A proposal waits for explicit confirmation, whatever the admission setting (MEM-02).
+        TypeGate::Confirmation => {
+            if propose_only {
+                Entry::Propose
+            } else {
+                Entry::Commit
+            }
+        }
+        // Only the type's approver commits; everyone else proposes (MEM-03).
+        TypeGate::Approval => {
+            if approves(rules.access.approver) {
+                Entry::Commit
+            } else {
+                Entry::Propose
+            }
+        }
+    }
+}
+
 impl Caller {
     fn tenant(&self) -> &str {
         &self.who.principal.tenant
@@ -109,6 +155,19 @@ impl Caller {
     pub async fn policy_propose(&self, req: &PolicySpecRequest) -> anyhow::Result<PolicySpecRecord> {
         self.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
         self.engine.policy_propose(self.tenant(), &req.spec, self.who.id(), req.note.as_deref()).await
+    }
+
+    /// Evaluate a spec against the tenant's recent traffic and its suites without changing
+    /// anything (POL-05). It needs what a proposal needs, `policy:propose`: the report tells
+    /// what the tenant wrote and asked, in counts and record ids. Content is shown only with
+    /// `show_content`, to a caller that holds `memory:read`, and only of the records its own
+    /// access decision lets it read; a recorded query's text is never shown over this path.
+    pub async fn policy_dry_run(&self, req: &crate::policy::PolicyDryRunRequest) -> anyhow::Result<crate::policy::PolicyDryRun> {
+        self.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
+        if req.show_content {
+            self.decide(&AccessRequest::new(Operation::Get)).await?;
+        }
+        self.engine.policy_dry_run_as(self.tenant(), req, self.who.id(), crate::policy::DryRunReader::Caller(&self.who)).await
     }
 
     /// Approve a proposed version; the caller is the named approver.
@@ -247,44 +306,7 @@ impl Caller {
     /// tenant's policy whether ordinary proposals wait for review.
     async fn entry(&self, d: &Decision, kind: MemoryKind) -> anyhow::Result<Entry> {
         let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
-        let rules = policy.of(kind);
-        let proposed = match policy.policy.write_gate.admission {
-            Admission::Auto => Entry::ProposeAdmit,
-            Admission::Review => Entry::Propose,
-        };
-        Ok(match rules.gate {
-            // Committed as written or on a verified source: nothing for a reviewer to judge.
-            TypeGate::None | TypeGate::Source => {
-                if d.propose_only {
-                    Entry::ProposeAdmit
-                } else {
-                    Entry::Commit
-                }
-            }
-            TypeGate::Full | TypeGate::Explicit => {
-                if d.propose_only {
-                    proposed
-                } else {
-                    Entry::Commit
-                }
-            }
-            // A proposal waits for explicit confirmation, whatever the admission setting (MEM-02).
-            TypeGate::Confirmation => {
-                if d.propose_only {
-                    Entry::Propose
-                } else {
-                    Entry::Commit
-                }
-            }
-            // Only the type's approver commits; everyone else proposes (MEM-03).
-            TypeGate::Approval => {
-                if self.approves(rules.access.approver) {
-                    Entry::Commit
-                } else {
-                    Entry::Propose
-                }
-            }
-        })
+        Ok(entry_under(&policy, kind, d.propose_only, |approver| self.approves(approver)))
     }
 
     /// A revision stays in its record's subject, so it may not turn the record into a type that

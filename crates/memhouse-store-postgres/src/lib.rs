@@ -604,6 +604,8 @@ fn row_to_spec(r: &PgRow) -> anyhow::Result<memhouse_core::policy::PolicySpecRec
         approved_at: r.try_get("approved_at")?,
         // What the proposal found (POL-06); absent on specs from before layers.
         conflicts: r.try_get::<Option<serde_json::Value>, _>("conflicts")?.map(serde_json::from_value).transpose()?.unwrap_or_default(),
+        // Found in the audit log by the engine when the version is read (POL-05).
+        dry_run: None,
     })
 }
 
@@ -2603,6 +2605,16 @@ impl Store for PgStore {
         rows.iter().map(row_to_audit).collect()
     }
 
+    async fn audit_of_action(&self, tenant: &str, action: &str, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        let rows = sqlx::query("SELECT * FROM mh_audit WHERE tenant = $1 AND action = $2 ORDER BY id DESC LIMIT $3")
+            .bind(tenant)
+            .bind(action)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_audit).collect()
+    }
+
     async fn audit_find(&self, tenant: &str, action: &str, key: &str, value: &str) -> anyhow::Result<bool> {
         // `detail` is JSON kept as text. It is read here as `audit_log` reads it, by the same
         // parser, not cast in the database: Postgres' `jsonb` refuses text the writer accepts.
@@ -2840,6 +2852,16 @@ impl Store for PgStore {
         let body: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&self.pool).await?;
         Ok(body.map(serde_json::from_value).transpose()?)
+    }
+
+    async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        let bodies: Vec<serde_json::Value> = sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND at >= $2 ORDER BY at DESC, id DESC LIMIT $3")
+            .bind(tenant)
+            .bind(since)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        bodies.into_iter().map(|b| Ok(serde_json::from_value(b)?)).collect()
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {

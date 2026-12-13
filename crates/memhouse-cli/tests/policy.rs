@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `memhouse policy` on the command line: what needs no database (G08; layers, G24). The
-//! tenant-wide policy validates against the configuration alone; the layer commands exist and
-//! take `--team` and `--agent`. Layers themselves are tested through the engine
-//! (`memhouse-store-sqlite/tests/policy_layers.rs`), over HTTP and in the governance suite.
+//! `memhouse policy` on the command line: what needs no database (G08; layers and the dry run,
+//! G24). The tenant-wide policy validates against the configuration alone; the layer commands
+//! exist and take `--team` and `--agent`; `dry-run` fails before it opens a database when its
+//! spec does not compile. Layers and dry runs themselves are tested through the engine
+//! (`memhouse-store-sqlite/tests/policy_layers.rs` and `policy_dry_run.rs`), over HTTP and in
+//! the governance suite.
 
 use std::path::Path;
 use std::process::Command;
@@ -51,4 +53,49 @@ fn the_layer_commands_and_flags_are_there() {
     assert!(ok && help.contains("--accept-conflicts"), "{help}");
     let (ok, help, _) = memhouse(tmp.path(), &["policy", "effective", "--help"]);
     assert!(ok && help.contains("--principal"), "{help}");
+}
+
+/// `memhouse policy dry-run` (POL-05): the command and its bounds are there, and a candidate
+/// that does not compile is a failure with the compiler's reasons, before any database is
+/// opened. A candidate that compiles goes on to the database (differences are not a failure:
+/// that part runs through the engine in `memhouse-store-sqlite/tests/policy_dry_run.rs`).
+#[test]
+fn a_dry_run_of_a_spec_that_does_not_compile_fails_without_a_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let (ok, help, _) = memhouse(&home, &["policy", "dry-run", "--help"]);
+    assert!(ok, "{help}");
+    for word in ["--since", "--limit", "--query", "--queries", "--subject", "--max-probes", "--budget-secs", "--no-gate", "--show-content", "--json", "--team", "--agent"] {
+        assert!(help.contains(word), "{word} is missing from:\n{help}");
+    }
+    let (ok, help, _) = memhouse(&home, &["policy", "propose", "--help"]);
+    assert!(ok && help.contains("--dry-run"), "{help}");
+    // Nobody answers at this address: a command that gets as far as the database fails there.
+    let nowhere = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_memhouse"))
+            .args(args)
+            .env("MEMHOUSE_HOME", &home)
+            .env_remove("MEMHOUSE_CONFIG")
+            .env("MEMHOUSE_DATABASE_URL", "postgres://127.0.0.1:1/nobody-answers")
+            .output()
+            .expect("run memhouse");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let loose = tmp.path().join("loose.toml");
+    std::fs::write(&loose, "name = \"loose\"\n[scope]\ntenant = \"default\"\n[write_gate]\nquarantine_injection = false\n").unwrap();
+    for args in [vec!["policy", "dry-run", loose.to_str().unwrap()], vec!["policy", "propose", loose.to_str().unwrap(), "--dry-run"]] {
+        let (ok, stderr) = nowhere(&args);
+        assert!(!ok && stderr.contains("the policy does not compile") && stderr.contains("write_gate.quarantine_injection"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("starting the memory engine"), "it opened the database first: {stderr}");
+    }
+    // A team's candidate with retention does not compile either, whichever way the layer is named.
+    let kept = tmp.path().join("kept.toml");
+    std::fs::write(&kept, "name = \"desk\"\n[scope]\ntenant = \"default\"\n[retention]\nepisodic_days = 7\n").unwrap();
+    let (ok, stderr) = nowhere(&["policy", "dry-run", kept.to_str().unwrap(), "--team", "support"]);
+    assert!(!ok && stderr.contains("retention is set in the tenant's policy"), "{stderr}");
+    // One that compiles is taken to the database.
+    let fine = tmp.path().join("fine.toml");
+    std::fs::write(&fine, "name = \"desk\"\n[scope]\ntenant = \"default\"\n[ranking]\nrecency_weight = 0.3\n").unwrap();
+    let (ok, stderr) = nowhere(&["policy", "dry-run", fine.to_str().unwrap(), "--since", "36h", "--no-gate"]);
+    assert!(!ok && stderr.contains("starting the memory engine"), "{stderr}");
 }

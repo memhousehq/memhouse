@@ -1145,6 +1145,19 @@ impl Engine {
     /// the active policy and under `candidate`, on the same items, and compare. Both runs are
     /// stored. `None` when the tenant has no suite or the gate is turned off.
     pub async fn eval_gate_policy(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
+        self.eval_gate(tenant, candidate, true).await
+    }
+
+    /// The same gate for a policy dry run (POL-05): the same suites, limits and comparison, with
+    /// nothing recorded. The active policy's stored replay is reused when there is one; no
+    /// replay made here is kept, so none becomes a reference and the run history holds only
+    /// what approvals and operators ran. `None` when the tenant has no suite or the gate is
+    /// turned off.
+    pub async fn eval_gate_preview(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
+        self.eval_gate(tenant, candidate, false).await
+    }
+
+    async fn eval_gate(&self, tenant: &str, candidate: Arc<CompiledPolicy>, record: bool) -> anyhow::Result<Option<GateReport>> {
         if !self.cfg.eval.gate {
             return Ok(None);
         }
@@ -1162,7 +1175,8 @@ impl Engine {
             let reusable = |r: &EvalRun| r.suite_hash == s.hash && r.policy_version == active.version && r.fingerprint == fingerprint && r.gate_passed != Some(false);
             let before = match known.into_iter().find(reusable) {
                 Some(r) => r,
-                None => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None if record => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None => self.eval_replay(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
             };
             let after = self.eval_replay(tenant, &s.suite, Some(candidate.clone()), EvalTrigger::PolicyChange).await?;
             findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
@@ -1171,7 +1185,7 @@ impl Engine {
         // The gate is one decision over all suites: every replay made for it carries that
         // decision, so none of a refused change's replays is a reference later.
         let passed = findings.iter().all(|f| f.passed);
-        for mut run in replays {
+        for mut run in replays.into_iter().filter(|_| record) {
             run.gate_passed = Some(passed);
             self.store.eval_run_put(&run).await?;
         }

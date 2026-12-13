@@ -423,6 +423,12 @@ pub trait Store: Send + Sync {
     async fn recall_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         Ok(None)
     }
+    /// The tenant's recall explanations written at or after `since`, newest first: the recent
+    /// recalls a policy dry run asks again (POL-05). They hold the query as it was asked, which
+    /// is why retention purges them after `telemetry.explanation_retention_days`.
+    async fn recalls_recent(&self, _tenant: &str, _since: chrono::DateTime<chrono::Utc>, _limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        Ok(vec![])
+    }
     /// Delete recall records of a tenant: all, or one acting user's, or those older than `days`.
     async fn recalls_delete(&self, _tenant: &str, _user: Option<&str>, _older_than_days: Option<u32>) -> anyhow::Result<u64> {
         Ok(0)
@@ -723,6 +729,11 @@ pub trait Store: Send + Sync {
     /// Whether the tenant has an event of `action` whose detail holds `value` under `key`.
     async fn audit_find(&self, _tenant: &str, _action: &str, _key: &str, _value: &str) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// The tenant's newest events of one action, newest first: how a policy's dry runs are found
+    /// again (POL-05), since the audit event is the only row a dry run writes.
+    async fn audit_of_action(&self, _tenant: &str, _action: &str, _limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        Ok(vec![])
     }
     /// Whether the store keeps the small durable state below, and with it the leases that keep
     /// two processes from doing one job at once. A store that does not has one process.

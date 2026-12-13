@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.16.0";
+pub const API_VERSION: &str = "1.17.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -157,6 +157,8 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let rollback_req = s(g.subschema_for::<pol::RollbackRequest>());
     let conflict_report = s(g.subschema_for::<pol::PolicyConflictReport>());
     let effective = s(g.subschema_for::<pol::PolicyEffective>());
+    let dry_run_req = s(g.subschema_for::<pol::PolicyDryRunRequest>());
+    let dry_run_res = s(g.subschema_for::<pol::PolicyDryRun>());
     // Which layer of the tenant's policy (POL-06); neither parameter is the tenant-wide policy.
     let layer_params = || {
         vec![
@@ -892,10 +894,25 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
         },
         Op {
             method: "post",
+            path: "/v1/policies/dry-run",
+            id: "dryRunPolicy",
+            summary: "Evaluate a spec against recent traffic and the suites",
+            description: "Preview (1.17, POL-05). Compiles the spec in its layer and, without changing anything but the audit log (one `policy.dry_run` event), reports what it would change: for the records written in the window, each decision of the write path that differs under the candidate (a kind or label refused, a text over the limit, a category redacted, a write held for review, another retention), counted by class with a sample of record ids, and the records that could not be re-evaluated, counted by reason; for the suites' questions, the recalls recorded in the window and the `queries` passed, the records a recall would no longer return, or return anew; and the result of the regression gate an approval would run, which is not recorded as a run. Differences are not an error; a spec that does not compile is `400`. `outcome` is `no_evidence` when there was no traffic, no probe and no suite. Content is shown only with `show_content`. Needs `policy:propose`, and `memory:read` with `show_content`.",
+            tag: "policy",
+            stability: Preview,
+            body: Some(dry_run_req),
+            ok: dry_run_res,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 403, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
             path: "/v1/policies/{version}/approve",
             id: "approvePolicy",
             summary: "Approve a proposed version and activate it",
-            description: "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Needs `policy:approve`.",
+            description: "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Where the server's configuration asks for it (`[policy] require_dry_run`), a version without a recent dry run of the same spec is refused with `409` too (1.17, POL-05). Needs `policy:approve`.",
             tag: "policy",
             stability: Stable,
             body: None,

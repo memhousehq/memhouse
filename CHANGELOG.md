@@ -337,3 +337,23 @@ path from 0.x data other than export and import.
   (`mh_policy_activation.layer`, `mh_policy_spec.conflicts`). The governance suite has 113
   checks (108 apply on Lite): `policy_layers_tighten_only`, `policy_conflicts_reported` and
   `policy_override_acknowledged` are new.
+- Policy dry run (API 1.17.0, no schema change; `docs/policy.md`): `memhouse policy dry-run
+  FILE` evaluates a spec against the tenant's recent traffic and its evaluation suites before
+  anyone approves it, and changes nothing but the audit log, which gets one `policy.dry_run`
+  event. For the records written in the window (seven days and 2,000 records by default) it
+  takes each policy-dependent decision of the write path under the running policy and under
+  the candidate, with the functions the write path uses, and counts what differs by class: a
+  kind or a label refused, a text over the limit, a category redacted, a write held for
+  review, another expiry or retention. Records it cannot re-evaluate are counted apart with
+  the reason (stored text is the text after redaction; no model is called). For recalls it
+  asks the recalls recorded in the window, the suites' questions and the queries passed with
+  `--query` under both policies and names the records a recall would drop or add. It runs the
+  regression gate an approval would run and reports its result without recording a run. A
+  team's or an agent's candidate (`--team`, `--agent`) is evaluated on that layer's traffic.
+  Content is shown only with `--show-content`. A version shows the newest dry run of its spec
+  (`memhouse policy status`, `show`, and before every `approve`; `dry_run` on a spec record),
+  and `[policy] require_dry_run` (default false) refuses an approval without a dry run
+  younger than `[policy] dry_run_max_age_secs`. `memhouse policy propose --dry-run` does both.
+  New route, as preview: `POST /v1/policies/dry-run` (`policy:propose`; `memory:read` for
+  content). The governance suite has 115 checks (110 apply on Lite):
+  `policy_dry_run_changes_nothing` and `policy_dry_run_reports_changes` are new.

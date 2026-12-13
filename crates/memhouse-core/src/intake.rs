@@ -925,7 +925,10 @@ impl Engine {
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
                     c = Classification { statement: h, confidence: c.confidence, reason: format!("extractor: {}", h.as_str()) };
                 }
-                metrics::inc("memhouse_gate_statements_total", &[("statement", c.statement.as_str())], 1.0);
+                // A dry run's gate decisions are not writes (POL-05).
+                if !self.probe {
+                    metrics::inc("memhouse_gate_statements_total", &[("statement", c.statement.as_str())], 1.0);
+                }
                 m.metadata["statement"] = json!(c.statement.as_str());
                 it.class = Some(c);
             }

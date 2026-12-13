@@ -237,6 +237,10 @@ the running policy and under the proposed one, and the two are compared:
 | contamination rate | rises by more than `max_contamination_rise` points (1) |
 | file-touched recall, stale memories withheld (suites with code) | falls by more than `max_f1_drop` points (2) |
 
+A [policy dry run](policy.md#dry-run) runs the same gate for a spec before it is proposed and
+puts the report in its own: nothing is recorded as a run, and none of its replays becomes a
+reference for a later comparison.
+
 A refused approval answers `409 conflict` with the report, writes a `policy.refuse` audit event
 with the reason `regression_gate` and every finding, and leaves the version `proposed`. A
 passed one writes a `policy.gate` event and activates the version. For example, a policy that

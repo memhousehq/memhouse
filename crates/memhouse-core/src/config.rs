@@ -35,6 +35,29 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Template packages: the keys whose signatures are trusted, and the registry (G24).
     pub templates: TemplatesConfig,
+    /// Policy changes: whether an approval needs a dry run of the spec (POL-05).
+    pub policy: PolicyConfig,
+}
+
+/// Policy changes (G24, POL-05). A dry run evaluates a proposed spec against the tenant's
+/// recent traffic and its evaluation suites without changing anything
+/// (`memhouse policy dry-run`); these keys say whether an approval may go without one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PolicyConfig {
+    /// Refuse to approve a policy version that has no dry run of the same spec younger than
+    /// `dry_run_max_age_secs`. Off by default: a dry run is then shown to the approver when
+    /// there is one, and not asked for.
+    pub require_dry_run: bool,
+    /// How old a dry run may be for `require_dry_run`, in seconds: traffic and the other
+    /// layers move on, so an old report says little about an approval made now.
+    pub dry_run_max_age_secs: u64,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        PolicyConfig { require_dry_run: false, dry_run_max_age_secs: 86_400 }
+    }
 }
 
 /// Template packages (G24; TPL-01, TR-TPL-01, PK-06): whose signatures this installation

@@ -39,6 +39,10 @@ pub struct Engine {
     /// One tenant run under a fixed policy whatever is active: the scratch tenant of an
     /// evaluation replay (QUAL-05).
     pub(crate) policy_pin: Option<Arc<(String, Arc<CompiledPolicy>)>>,
+    /// An engine a policy dry run asks with (POL-05): its recalls and gate decisions are
+    /// neither audited nor counted in the metrics, so the dry run's one audit event is all it
+    /// leaves. Set together with `policy_pin` and `explain_recalls = false`.
+    pub(crate) probe: bool,
     /// Record an explanation for every recall (GOV-04). Off only to measure what it costs.
     pub explain_recalls: bool,
     /// The latest recall records, so an explanation can be read before its row is written.
@@ -183,6 +187,7 @@ impl Engine {
             policies: Default::default(),
             policy_source,
             policy_pin: None,
+            probe: false,
             explain_recalls: true,
             recent: Default::default(),
             intake,
@@ -934,8 +939,11 @@ impl Engine {
                 error::code_of(e).as_str()
             }
         };
-        metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
-        metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], start.elapsed().as_secs_f64());
+        // A dry run's recalls are not traffic (POL-05).
+        if !self.probe {
+            metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
+            metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], start.elapsed().as_secs_f64());
+        }
         r
     }
 
@@ -1373,7 +1381,8 @@ impl Engine {
             &mut cut,
             &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds },
         );
-        if policy.policy.recall.audit_reads {
+        // A dry run's recalls are covered by its own audit event, `policy.dry_run` (POL-05).
+        if policy.policy.recall.audit_reads && !self.probe {
             // Inside the recall's deadline too: an audit that can't be written in time degrades
             // the answer to empty rather than returning unaudited reads late.
             within(

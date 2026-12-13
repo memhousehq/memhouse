@@ -31,6 +31,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[rerank]`](#rerank)
 - [`[memory]`](#memory): recall tuning
 - [`[eval]`](#eval): the regression gate
+- [`[policy]`](#policy): whether an approval needs a dry run
 - [`[language]`](#language): the enabled languages and your own language packs
 - [`[intake]`](#intake): the write pipeline: queue workers and the statement gate
 - [`[enrich]`](#enrich): asynchronous LLM fact extraction
@@ -375,6 +376,23 @@ max_contamination_rise = 1.0
 | `max_f1_drop` | 2.0 | points storage F1 or retrieval F1 may fall by on a suite (QUAL-05); for a suite with code, also file-touched recall and the share of stale memories withheld |
 | `max_stale_rise` | 1.0 | points the stale-fact rate may rise by |
 | `max_contamination_rise` | 1.0 | points the contamination rate (plans and guesses committed as facts) may rise by |
+
+## `[policy]`
+
+Policy changes ([policy.md](policy.md)). A [dry run](policy.md#dry-run) evaluates a proposed
+spec against the tenant's recent traffic and its evaluation suites without changing anything
+(`memhouse policy dry-run`, POL-05); these keys say whether an approval may go without one.
+
+```toml
+[policy]
+require_dry_run = false
+dry_run_max_age_secs = 86400
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `require_dry_run` | false | refuse to approve a policy version (`409`, audited as `policy.reject` with the reason `no_dry_run`) unless its spec has a dry run younger than `dry_run_max_age_secs`. Off: an approval shows the spec's dry run when there is one and asks for none. It applies to every approval, also the one a [template install](templates.md) makes: see [requiring a dry run](policy.md#requiring-a-dry-run) |
+| `dry_run_max_age_secs` | 86400 | how old a dry run may be for `require_dry_run`, in seconds. Traffic and the other layers move on, so an old report says little about an approval made now |
 
 ## `[language]`
 

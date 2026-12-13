@@ -746,7 +746,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Lang { cmd } => lang::run(cfg_path.as_deref(), cmd)?,
         Cmd::Eval { tenant, cmd } => eval::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
-        Cmd::Policy { tenant, team, agent, cmd } => policy::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, team, agent, cmd).await?,
+        Cmd::Policy { tenant, team, agent, cmd } => {
+            let cfg = Config::load(cfg_path.as_deref())?;
+            policy::compiles_alone(&cfg, &tenant, &team, &agent, &cmd)?;
+            policy::run(&engine(cfg).await?, tenant, team, agent, cmd).await?
+        }
         Cmd::Template { tenant, cmd } => template::run(cfg_path.as_deref(), tenant, cmd).await?,
         Cmd::Grant { cmd } => principals::grant(&engine(Config::load(cfg_path.as_deref())?).await?, cmd).await?,
         Cmd::Remember { content, subject, kind, tags, session, files } => {
