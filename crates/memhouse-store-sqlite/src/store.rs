@@ -307,6 +307,16 @@ pub(crate) fn policy_active_versions_in(c: &Connection, tenant: &str) -> anyhow:
     )
 }
 
+/// The last activation of the tenant-wide policy (the org layer), its id and the version
+/// it activated (`None` for the default policy); `None` for a tenant with no such
+/// activation. (A stored number that is no version is an error of the read, not another
+/// version.)
+pub(crate) fn policy_base_in(c: &Connection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    first(c, "SELECT id, version FROM mh_policy_activation WHERE tenant = ?1 AND layer = '' ORDER BY id DESC LIMIT 1", [tenant], |r| {
+        Ok(memhouse_core::template_install::PolicyBase { activation: r.get(0)?, version: r.get::<_, Option<u32>>(1)? })
+    })
+}
+
 pub(crate) fn suite_put_in(c: &Connection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
     exec(
         c,

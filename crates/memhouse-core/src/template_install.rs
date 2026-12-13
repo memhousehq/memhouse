@@ -14,10 +14,11 @@
 //! the package, compiles its policy, runs the regression gate and checks the suites, and it
 //! writes nothing of the tenant's state. The **commit** is one store transaction
 //! ([`crate::Store::template_commit`]) that checks, under the tenant's lock, that the tenant
-//! still is what the plan read (its active install, its active policy version, each suite
-//! the command writes or removes) and then writes the policy version with its approval and
-//! activation, the suites, the install rows and every audit event of the command together,
-//! or nothing. So a command that stops before its commit has changed nothing, one that
+//! still is what the plan read (its active install, its last policy activation, each suite
+//! the command writes, removes or reports as kept, and, when the regression gate passed the
+//! command's policy, the whole set of suites the gate replayed) and then writes the policy
+//! version with its approval and activation, the suites, the install rows and every audit
+//! event of the command together, or nothing. So a command that stops before its commit has changed nothing, one that
 //! stops after it is complete, and of two commands at once the second is refused having
 //! written nothing: there is no install that is half made, and nothing to resume.
 //!
@@ -27,7 +28,7 @@
 use crate::error;
 use crate::eval::{StoredSuite, Suite};
 use crate::intake::AuditEntry;
-use crate::policy::{audit_conflicts, compile, violations_error, ConflictRule, PolicyConflict, PolicySpec, PolicyTarget};
+use crate::policy::{audit_conflicts, compile, violations_error, ConflictRule, PolicyActivation, PolicyConflict, PolicySpec, PolicyTarget};
 use crate::template_pkg::{Manifest, Package, Registry, Trust, Version};
 use crate::templates::Template;
 use crate::Engine;
@@ -142,11 +143,30 @@ pub enum PolicyWrite {
     Activate { version: Option<u32>, compiled: String },
 }
 
+/// The tenant's last policy activation, as a command read it: the policy the command's own
+/// was compared with by the regression gate, and the one it is written over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyBase {
+    /// The id of the activation. Activations are only ever added, each with a higher id, so
+    /// while this is the tenant's last one nothing was activated since: a version that was
+    /// left and activated again is another activation, and not this one.
+    pub activation: i64,
+    /// The version it activated (`None`: the default policy).
+    pub version: Option<u32>,
+}
+
+impl PolicyBase {
+    /// Of the tenant's last activation (`None`: it has none, and the default policy runs).
+    pub fn of(last: Option<&PolicyActivation>) -> Option<PolicyBase> {
+        last.map(|a| PolicyBase { activation: a.id, version: a.version })
+    }
+}
+
 /// Everything a template command writes, with what the tenant must still be for it to be
 /// written: one store transaction ([`crate::Store::template_commit`]).
 ///
 /// Under the tenant's lock the store checks, in this order, `if_active`, `if_policy`,
-/// `if_layers` and `if_suites`, and then writes, in this order: `policy`, `suites_delete`, `suites_put`,
+/// `if_layers`, `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `suites_delete`, `suites_put`,
 /// `retire`, `revive`, `insert`, `audit`. A condition that does not hold is a conflict that
 /// names it; so is a `retire` or `revive` that finds its row in another state, a policy
 /// version number that was taken meanwhile, and a second active install for the tenant,
@@ -158,16 +178,26 @@ pub struct TemplateCommit {
     pub by: String,
     /// The tenant's active install (`None`: it has none).
     pub if_active: Option<Uuid>,
-    /// The active version of the tenant-wide policy, the org layer (`None`: the default
-    /// policy runs). It is what the regression gate compared the command's policy with.
-    pub if_policy: Option<u32>,
+    /// The last activation of the tenant-wide policy, the org layer (`None`: it has none,
+    /// and the default policy runs): both its id and its version must still be the last
+    /// one's. It is what the regression gate compared the command's policy with.
+    pub if_policy: Option<PolicyBase>,
     /// When set: the active version of each team and agent layer of the tenant, by layer
     /// key, and no other such layer is active. It is what the command's policy was checked
     /// against for conflicts (POL-06); a command that changes no policy leaves it unset.
+    /// (A version, not an activation: the check reads the layer's spec, which a version
+    /// names for good, and no replay ran under it.)
     pub if_layers: Option<Vec<(String, u32)>>,
     /// What the tenant has registered under a suite name: the suite's hash, or `None` for
-    /// no suite. One entry for every name of `suites_delete` and `suites_put`.
+    /// no suite. One entry for every name of `suites_delete` and `suites_put`, and for
+    /// every suite the command reports as kept.
     pub if_suites: Vec<(String, Option<String>)>,
+    /// Every suite the tenant has registered, as (name, hash) in any order: the exact set
+    /// the regression gate replayed the command's policy on, which may be empty. A suite
+    /// that was registered, replaced or removed since is a conflict. `None` is no condition:
+    /// the command writes no policy version (there was nothing to gate), or the gate is
+    /// turned off by configuration (`[eval] gate = false`).
+    pub if_gate_suites: Option<Vec<(String, String)>>,
     pub policy: Option<PolicyWrite>,
     pub suites_delete: Vec<String>,
     pub suites_put: Vec<StoredSuite>,
@@ -190,6 +220,7 @@ impl TemplateCommit {
             if_policy: None,
             if_layers: None,
             if_suites: vec![],
+            if_gate_suites: None,
             policy: None,
             suites_delete: vec![],
             suites_put: vec![],
@@ -199,6 +230,25 @@ impl TemplateCommit {
             audit: vec![],
         }
     }
+}
+
+/// Whether two sets of registered suites, each as (name, hash) in any order, are the same
+/// set: for a store's check of [`TemplateCommit::if_gate_suites`].
+pub fn same_suites(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    let sorted = |s: &[(String, String)]| {
+        let mut s = s.to_vec();
+        s.sort();
+        s
+    };
+    sorted(a) == sorted(b)
+}
+
+/// A policy version as an install row stores it (`column` of the install `id`), which holds
+/// any 64-bit integer: one that is no version is an error naming the row. Never truncated:
+/// 4294967297 is not version 1.
+pub fn policy_version_of(id: Uuid, column: &str, stored: i64) -> anyhow::Result<u32> {
+    u32::try_from(stored)
+        .map_err(|_| anyhow::anyhow!("template install {id} names {column} {stored}, which is not a policy version: the row was not written by MemHouse, or was changed since"))
 }
 
 /// The conflict of a [`TemplateCommit`] whose condition does not hold: `what` names it.
@@ -457,7 +507,8 @@ fn event(by: &str, action: &str, detail: serde_json::Value) -> AuditEntry {
 /// What a command does to the tenant's registered suites.
 #[derive(Debug, Default, PartialEq)]
 struct SuitePlan {
-    /// What each name the command writes or removes holds now ([`TemplateCommit::if_suites`]).
+    /// What each name the command writes, removes or keeps holds now
+    /// ([`TemplateCommit::if_suites`]).
     conditions: Vec<(String, Option<String>)>,
     delete: Vec<String>,
     put: Vec<Suite>,
@@ -488,8 +539,10 @@ fn plan_suites(stored: &HashMap<String, String>, from: &[Suite], to: &[Suite], k
                 plan.conditions.push((s.name.clone(), Some(h.clone())));
                 plan.put.push(s.clone());
             }
-            Some(_) if keep_taken => {
+            Some(h) if keep_taken => {
                 let reason = if own(&s.name).is_some() { "replaced_by_operator" } else { "registered_by_operator" };
+                // Kept as what it is now: the result says so only while it still is.
+                plan.conditions.push((s.name.clone(), Some(h.clone())));
                 plan.kept.push(SuiteKept { name: s.name.clone(), reason: reason.into() });
             }
             Some(_) => plan.taken.push(s.name.clone()),
@@ -503,10 +556,18 @@ fn plan_suites(stored: &HashMap<String, String>, from: &[Suite], to: &[Suite], k
                 plan.conditions.push((s.name.clone(), Some(h.clone())));
                 plan.delete.push(s.name.clone());
             }
-            Some(_) => plan.kept.push(SuiteKept { name: s.name.clone(), reason: "replaced_by_operator".into() }),
+            Some(h) => {
+                plan.conditions.push((s.name.clone(), Some(h.clone())));
+                plan.kept.push(SuiteKept { name: s.name.clone(), reason: "replaced_by_operator".into() });
+            }
         }
     }
     plan
+}
+
+/// Registered suites as name to hash.
+fn suites_by_name(registered: &[StoredSuite]) -> HashMap<String, String> {
+    registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect()
 }
 
 impl Engine {
@@ -575,9 +636,17 @@ impl Engine {
         Ok(plan.result)
     }
 
-    /// What the tenant has registered now: suite name to hash.
-    async fn template_suites_now(&self, tenant: &str) -> anyhow::Result<HashMap<String, String>> {
-        Ok(self.store.eval_suites(tenant).await?.into_iter().map(|s| (s.name, s.hash)).collect())
+    /// The tenant's last policy activation with the spec it activated, read together: the
+    /// base of a command's policy. A conflict if an activation came between the two reads.
+    async fn template_policy_base(&self, tenant: &str) -> anyhow::Result<(Option<PolicyBase>, Option<crate::policy::PolicySpecRecord>)> {
+        let last = self.policy_source.history(tenant, 1).await?;
+        let base = PolicyBase::of(last.first());
+        let spec = self.policy_source.active(tenant).await?;
+        let again = PolicyBase::of(self.policy_source.history(tenant, 1).await?.first());
+        if again != base || spec.as_ref().map(|r| r.version) != base.and_then(|b| b.version) {
+            return Err(changed("the tenant's active policy version"));
+        }
+        Ok((base, spec))
     }
 
     /// The suites part of a commit, with the audit events the evaluation harness writes for
@@ -603,8 +672,8 @@ impl Engine {
     pub async fn template_plan(&self, tenant: &str, package: &Package, by: &str, opts: InstallOptions, upgrade: bool) -> anyhow::Result<TemplatePlan> {
         let mode = if upgrade { Mode::Upgrade } else { Mode::Install };
         let by = actor_of(by)?;
-        // Also refuses the reserved tenant names of evaluation replays. Read from the store
-        // now: the regression gate compares with the policy this node believes is running.
+        // Refuses the reserved tenant names of evaluation replays, and leaves this node with
+        // the policy the store has now.
         self.policy_for_fresh(tenant).await?;
         let label = package.id();
         let active = self.store.template_install_active(tenant).await?;
@@ -697,8 +766,10 @@ impl Engine {
         // 3. The suites: those of the install this one replaces go, the package's come. A
         // suite the tenant registered itself under one of the package's names is the
         // tenant's to keep: the command is refused before anything is changed.
+        // Read once: what the plan decides on is what the regression gate replays below.
+        let registered = self.store.eval_suites(tenant).await?;
         let replaced: &[Suite] = active.as_ref().map(|a| a.suites.as_slice()).unwrap_or(&[]);
-        let suites = plan_suites(&self.template_suites_now(tenant).await?, replaced, package.suites(), false);
+        let suites = plan_suites(&suites_by_name(&registered), replaced, package.suites(), false);
         if !suites.taken.is_empty() {
             self.template_refused(tenant, by, package, "suite_collision", json!({ "suites": suites.taken })).await;
             return Err(error::conflict(format!(
@@ -709,13 +780,14 @@ impl Engine {
         }
 
         // 4. The policy: the tenant's next version, compiled under that number and passed
-        // by the regression gate against the policy that is active now (QUAL-05). The
-        // commit proposes, approves and activates it, if that policy still is the active
-        // one and the number is still free.
+        // by the regression gate against the plan's base, the policy of the tenant's last
+        // activation (QUAL-05). The commit proposes, approves and activates it, if that
+        // activation still is the tenant's last one, the suites the gate replayed still are
+        // the tenant's suites, and the number is still free.
         let install = Uuid::new_v4();
-        let base = self.policy_source.active(tenant).await?;
+        let (policy_base, base) = self.template_policy_base(tenant).await?;
         let before = base.as_ref().map(|r| r.version);
-        commit.if_policy = before;
+        commit.if_policy = policy_base;
         let (policy, policy_version, policy_prior) = match &spec {
             None => ("unchanged", None, None),
             Some(spec) => {
@@ -766,18 +838,19 @@ impl Engine {
                         approved["conflicts"] = found.clone();
                     }
                     commit.audit.push(event(by, "policy.propose", proposed));
-                    if let Some(report) = self.eval_gate_policy(tenant, Arc::new(compiled.clone())).await? {
+                    // The gate's reference is the base itself, compiled here, and not whatever
+                    // this node believes is running when the gate starts; its suites are the
+                    // ones read above. The commit holds the tenant to both.
+                    let reference = Arc::new(self.policy_running(tenant, base.as_ref()));
+                    self.store.policy_put(&reference.line()).await?;
+                    if self.cfg.eval.gate {
+                        commit.if_gate_suites = Some(registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect());
+                    }
+                    if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &registered).await? {
                         let gate = json!({ "version": version, "layer": "org", "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
                         if !report.passed {
                             self.template_refused(tenant, by, package, "regression_gate", json!({ "gate": gate })).await;
                             return Err(error::conflict(format!("the policy of template package {label} is not approved: {}", report.text(false))));
-                        }
-                        // The gate compared with the policy this node ran when it started. The
-                        // commit requires that the active version still is `before`; this
-                        // requires that the gate's reference was that version's policy.
-                        let running = self.policy_for_fresh(tenant).await?;
-                        if running.version != report.before_policy {
-                            return Err(changed("the running policy"));
                         }
                         commit.audit.push(event(by, "policy.gate", gate));
                     }
@@ -875,8 +948,9 @@ impl Engine {
         // 1. The policy: back to the one that ran when this install's was activated (the
         // previous install's, unless an operator had activated another since), and only
         // while this install's own policy is the active one.
-        let running = self.policy_source.active(tenant).await?.map(|a| a.version);
-        commit.if_policy = running;
+        let (policy_base, _) = self.template_policy_base(tenant).await?;
+        let running = policy_base.and_then(|b| b.version);
+        commit.if_policy = policy_base;
         let target = current.policy_prior.map_or(PolicyTarget::Default, PolicyTarget::Version);
         let (policy, after) = match current.policy_version {
             None => ("unchanged", running),
@@ -917,7 +991,7 @@ impl Engine {
         // 2. The suites: this install's go, those of the install that comes back are
         // registered again. One an operator registered since stays, and is reported.
         let back: &[Suite] = previous.as_ref().map(|p| p.suites.as_slice()).unwrap_or(&[]);
-        let suites = plan_suites(&self.template_suites_now(tenant).await?, &current.suites, back, true);
+        let suites = plan_suites(&suites_by_name(&self.store.eval_suites(tenant).await?), &current.suites, back, true);
         Self::template_suites_into(&mut commit, &suites, Utc::now().trunc_subsecs(6));
 
         // 3. The rows, and the command's own audit event.
@@ -996,6 +1070,8 @@ mod tests {
         assert_eq!(plan_suites(&stored(&[&a_theirs, &b]), &[a.clone(), b.clone()], std::slice::from_ref(&a2), false).taken, ["t.a"]);
         let p = plan_suites(&stored(&[&a_theirs, &b]), &[a.clone(), b.clone()], std::slice::from_ref(&b), false);
         assert_eq!((p.delete.is_empty(), p.kept.clone(), p.taken.is_empty()), (true, vec![kept("t.a", "replaced_by_operator")], true));
+        // A kept suite is kept as what it is now: a condition of the commit, like a written one.
+        assert_eq!(p.conditions, [("t.b".to_string(), Some(b.hash())), ("t.a".to_string(), Some(a_theirs.hash()))]);
         // The operator removed b since: nothing to remove, and no condition on it.
         let p = plan_suites(&stored(&[&a]), &[a.clone(), b.clone()], std::slice::from_ref(&a), false);
         assert!(p.delete.is_empty() && p.kept.is_empty() && p.conditions == [("t.a".to_string(), Some(a.hash()))]);
@@ -1005,6 +1081,7 @@ mod tests {
         let p = plan_suites(&stored(&[&a_theirs, &b_theirs, &c]), &[a2.clone(), c.clone()], &[a.clone(), b.clone()], true);
         assert_eq!((p.put.is_empty(), p.delete.clone(), p.taken.is_empty()), (true, vec!["t.c".to_string()], true));
         assert_eq!(p.kept, [kept("t.a", "replaced_by_operator"), kept("t.b", "registered_by_operator")]);
+        assert_eq!(p.conditions, [("t.a".to_string(), Some(a_theirs.hash())), ("t.b".to_string(), Some(b_theirs.hash())), ("t.c".to_string(), Some(c.hash()))]);
         // And c replaced by the operator is not removed by it either.
         let p = plan_suites(&stored(&[&a2, &c_theirs]), &[a2.clone(), c.clone()], std::slice::from_ref(&a), true);
         assert_eq!((p.put.clone(), p.delete.is_empty(), p.kept.clone()), (vec![a.clone()], true, vec![kept("t.c", "replaced_by_operator")]));

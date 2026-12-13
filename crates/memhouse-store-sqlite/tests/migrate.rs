@@ -521,3 +521,32 @@ async fn text_postgres_cannot_hold_is_found_before_anything_is_written() {
     let plan = migrate::inspect(&source, None, &o, false).await.unwrap();
     assert!(plan.attention.iter().any(|a| a.blocking && a.text.contains("2 records hold a NUL character")), "{:?}", plan.attention);
 }
+
+/// Finding: a template install whose policy reference is no policy version (the column holds
+/// any integer; 4294967297 would be read as version 1) is not copied: the migration stops
+/// at the row and names it, and the target holds no such install.
+#[tokio::test]
+async fn a_template_install_with_a_policy_reference_that_is_no_version_is_not_migrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+    seeded(&a).await;
+    let id: String = {
+        let writer = rusqlite::Connection::open(&a).unwrap();
+        let id = writer.query_row("SELECT id FROM mh_template_install WHERE status = 'active'", [], |r| r.get(0)).unwrap();
+        assert_eq!(writer.execute("UPDATE mh_template_install SET policy_prior = 4294967297 WHERE id = ?1", [&id]).unwrap(), 1);
+        id
+    };
+    let err = format!("{:#}", migrate_files(&a, &b).await.unwrap_err());
+    assert!(err.contains(&format!("template install {id} names policy_prior 4294967297, which is not a policy version")) && err.contains("cannot be migrated"), "{err}");
+    let target = rusqlite::Connection::open(&b).unwrap();
+    assert_eq!(target.query_row("SELECT count(*) FROM mh_template_install", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "the row was copied");
+    // The source refuses to read it as well: the reference is never taken for version 1.
+    let source = SqliteStore::open_read_only(&a, "").unwrap();
+    let read = format!("{:#}", source.template_install_active(TENANT).await.unwrap_err());
+    assert!(read.contains("policy_prior 4294967297"), "{read}");
+    drop((source, target));
+    // With a version there, or nothing, the same file migrates.
+    rusqlite::Connection::open(&a).unwrap().execute("UPDATE mh_template_install SET policy_prior = NULL WHERE id = ?1", [&id]).unwrap();
+    let c = dir.path().join("c.db");
+    assert!(migrate_files(&a, &c).await.unwrap().ran);
+}

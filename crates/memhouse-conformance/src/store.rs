@@ -1050,7 +1050,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "template_installs",
-        "a template command is one transaction: its policy version (stored, approved and activated), its suites, its install rows and its audit events are written together and read back whole; each of its conditions (the tenant's active install, its active policy version, each suite it writes or removes) refuses it by itself, as a conflict that leaves every table as it was; so do a row in another state than the change names, a policy version number that is taken, and a second active install whatever the caller asked for, each after the other writes of the transaction were made; a rollback activates the earlier policy again and moves the active install; the list is the newest rows and the active one; none of it reads or writes another tenant's rows; and the policy is the org layer's, stored with the conflicts found against the layers under it, whose active versions are a condition when the commit names them",
+        "a template command is one transaction: its policy version (stored, approved and activated), its suites, its install rows and its audit events are written together and read back whole; each of its conditions (the tenant's active install, its last policy activation, by its id as well as its version, so that a version left and activated again is not the one a command read, each suite it names, and the whole set of suites the regression gate replayed, to which none was added, in which none was changed and from which none was removed, the empty set included) refuses it by itself, as a conflict that leaves every table as it was; so do a row in another state than the change names, a policy version number that is taken, and a second active install whatever the caller asked for, each after the other writes of the transaction were made; a rollback activates the earlier policy again and moves the active install; the list is the newest rows and the active one; none of it reads or writes another tenant's rows; and the policy is the org layer's, stored with the conflicts found against the layers under it, whose active versions are a condition when the commit names them",
         async {
             use chrono::SubsecRound;
             use memhouse_core::eval::{StoredSuite, Suite};
@@ -1122,6 +1122,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 anyhow::Ok((installs, specs, history, suites, events, layers))
             };
             let active_policy = |of: String| async move { anyhow::Ok(store_ref.policy_active(&of).await?.map(|s| s.version)) };
+            // The tenant's last activation, as a command reads it for its `if_policy`.
+            let base = |of: String| async move { anyhow::Ok(PolicyBase::of(store_ref.policy_history(&of, 1).await?.first())) };
 
             // 1. A first install: the policy, the suite, the row and two audit events, together.
             let a = row(t, "1.0.0", 0, None, Active);
@@ -1149,10 +1151,13 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // one audit event, and nothing an index or a row's state could refuse: only the
             // condition under test can, so an adapter that drops it writes the suite.
             let probe = suite(t, "kit-tpl.probe", 5);
+            let base1 = base(tenant.clone()).await?;
+            let gated = |suites: &[(&str, &str)]| Some(suites.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect::<Vec<_>>());
             let right = TemplateCommit {
                 if_active: Some(a.id),
-                if_policy: Some(1),
+                if_policy: base1,
                 if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(s1.hash.clone()))],
+                if_gate_suites: gated(&[(&s1.name, &s1.hash)]),
                 suites_put: vec![probe.clone()],
                 audit: vec![audit("kit.probe", "probe")],
                 ..TemplateCommit::new(t, "conformance")
@@ -1163,7 +1168,13 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 ("the active install: none expected", TemplateCommit { if_active: None, ..right.clone() }),
                 ("the active install: another expected", TemplateCommit { if_active: Some(Uuid::new_v4()), ..right.clone() }),
                 ("the active policy: the default expected", TemplateCommit { if_policy: None, ..right.clone() }),
-                ("the active policy: another version expected", TemplateCommit { if_policy: Some(2), ..right.clone() }),
+                ("the active policy: another version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { version: Some(2), ..b }), ..right.clone() }),
+                ("the active policy: an earlier activation of the same version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { activation: b.activation - 1, ..b }), ..right.clone() }),
+                ("the active policy: a later activation of the same version expected", TemplateCommit { if_policy: base1.map(|b| PolicyBase { activation: b.activation + 1, ..b }), ..right.clone() }),
+                ("the gate's suites: one was registered since (none expected)", TemplateCommit { if_gate_suites: gated(&[]), ..right.clone() }),
+                ("the gate's suites: one was changed since", TemplateCommit { if_gate_suites: gated(&[(&s1.name, &probe.hash)]), ..right.clone() }),
+                ("the gate's suites: one was removed since", TemplateCommit { if_gate_suites: gated(&[(&s1.name, &s1.hash), (&probe.name, &probe.hash)]), ..right.clone() }),
+                ("the gate's suites: one was removed and another registered since", TemplateCommit { if_gate_suites: gated(&[(&probe.name, &s1.hash)]), ..right.clone() }),
                 ("a suite: none expected where one is", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), None)], ..right.clone() }),
                 ("a suite: another content expected", TemplateCommit { if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
                 ("a suite: one expected where none is", TemplateCommit { if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
@@ -1179,7 +1190,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // And a suite is removed under the condition of what it is.
             let unprobe = TemplateCommit {
                 if_active: Some(a.id),
-                if_policy: Some(1),
+                if_policy: base1,
+                // (In another order than the store lists them: a set is compared.)
+                if_gate_suites: gated(&[(&s1.name, &s1.hash), (&probe.name, &probe.hash)]),
                 if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))],
                 suites_delete: vec![probe.name.clone()],
                 ..TemplateCommit::new(t, "conformance")
@@ -1195,7 +1208,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let s1b = suite(t, "kit-tpl.s", 6);
             let upgrade = |suite_now: &str| TemplateCommit {
                 if_active: Some(a.id),
-                if_policy: Some(1),
+                if_policy: base1,
                 if_suites: vec![(s1.name.clone(), Some(suite_now.to_string()))],
                 policy: Some(propose(2)),
                 suites_put: vec![s1b.clone()],
@@ -1226,9 +1239,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // write, or the policy's number.
             let s2 = suite(t, "kit-tpl.s2", 5);
             let c = row(t, "1.2.0", 2, Some(b.id), Active);
+            let base2 = base(tenant.clone()).await?;
             let full = TemplateCommit {
                 if_active: Some(b.id),
-                if_policy: Some(2),
+                if_policy: base2,
                 if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone())), (s2.name.clone(), None)],
                 policy: Some(propose(3)),
                 suites_put: vec![suite(t, "kit-tpl.s", 7), s2.clone()],
@@ -1256,7 +1270,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let before_unapproved = snap(tenant.clone()).await?;
             let unapproved = TemplateCommit {
                 if_active: Some(b.id),
-                if_policy: Some(2),
+                if_policy: base2,
                 policy: Some(PolicyWrite::Activate { version: Some(proposed.version), compiled: "policy-kit".into() }),
                 retire: Some((b.id, RolledBack)),
                 revive: Some(a.id),
@@ -1277,6 +1291,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let their_suite = suite(o, "kit-tpl.s", 5);
             let their_first = TemplateCommit {
                 if_suites: vec![(their_suite.name.clone(), None)],
+                // The empty set is a set: the other tenant has no suite, whatever this one has.
+                if_gate_suites: gated(&[]),
                 policy: Some(propose(1)),
                 suites_put: vec![their_suite.clone()],
                 insert: Some(theirs.clone()),
@@ -1286,7 +1302,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // This tenant's active install, policy version and suite are not the other's.
             let borrowed = [
                 TemplateCommit { if_active: Some(b.id), ..their_first.clone() },
-                TemplateCommit { if_policy: Some(2), ..their_first.clone() },
+                TemplateCommit { if_policy: base2, ..their_first.clone() },
+                TemplateCommit { if_gate_suites: gated(&[(&s1b.name, &s1b.hash)]), ..their_first.clone() },
                 TemplateCommit { if_suites: vec![(their_suite.name.clone(), Some(s1b.hash.clone()))], ..their_first.clone() },
             ];
             let mut not_borrowed = true;
@@ -1296,11 +1313,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // With this tenant's rows there, the other's first install is a first install.
             store.template_commit(&their_first).await?;
             let own = store.template_install_active(o).await?.as_ref() == Some(&theirs) && active_policy(other.clone()).await? == Some(1);
+            let their_base = base(other.clone()).await?;
             // And it cannot retire, revive or register for this tenant.
             let reach = [
-                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), retire: Some((b.id, RolledBack)), ..TemplateCommit::new(o, "conformance") },
-                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), retire: Some((theirs.id, RolledBack)), revive: Some(a.id), ..TemplateCommit::new(o, "conformance") },
-                TemplateCommit { if_active: Some(theirs.id), if_policy: Some(1), suites_put: vec![suite(t, "kit-tpl.reach", 5)], ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, retire: Some((b.id, RolledBack)), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, retire: Some((theirs.id, RolledBack)), revive: Some(a.id), ..TemplateCommit::new(o, "conformance") },
+                TemplateCommit { if_active: Some(theirs.id), if_policy: their_base, suites_put: vec![suite(t, "kit-tpl.reach", 5)], ..TemplateCommit::new(o, "conformance") },
             ];
             let mut no_reach = true;
             for wrong in &reach {
@@ -1312,7 +1330,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // and the one it replaced is active, the suite goes back.
             let back = TemplateCommit {
                 if_active: Some(b.id),
-                if_policy: Some(2),
+                if_policy: base2,
                 if_suites: vec![(s1.name.clone(), Some(s1b.hash.clone()))],
                 policy: Some(PolicyWrite::Activate { version: Some(1), compiled: "policy-v1-kit".into() }),
                 suites_put: vec![s1.clone()],
@@ -1330,9 +1348,20 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1.hash.clone()]
                 && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
             // To the default policy, with no template left.
+            // Version 1 is active again, by another activation than the first one: a commit
+            // that read the first one (its policy was compared with version 1 before version
+            // 2 came and went) is refused, and one that read this one is written.
+            let base3 = base(tenant.clone()).await?;
+            let before_stale = snap(tenant.clone()).await?;
+            let stale = TemplateCommit { if_active: Some(a.id), if_policy: base1, audit: vec![audit("kit.probe", "stale")], ..TemplateCommit::new(t, "conformance") };
+            let returned = base1.map(|b| b.version) == base3.map(|b| b.version)
+                && base1 != base3
+                && conflict(store.template_commit(&stale).await)
+                && snap(tenant.clone()).await? == before_stale
+                && !store.audit_find(t, "kit.probe", "version", "stale").await?;
             let none = TemplateCommit {
                 if_active: Some(a.id),
-                if_policy: Some(1),
+                if_policy: base3,
                 if_suites: vec![(s1.name.clone(), Some(s1.hash.clone()))],
                 policy: Some(PolicyWrite::Activate { version: None, compiled: "gov-kit".into() }),
                 suites_delete: vec![s1.name.clone()],
@@ -1344,10 +1373,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
 
             // 8. The list: the newest rows, and the active one however old it is.
             let d = row(t, "2.0.0", 6, None, Active);
-            store.template_commit(&TemplateCommit { insert: Some(d.clone()), audit: vec![audit("template.install", "2.0.0")], ..TemplateCommit::new(t, "conformance") }).await?;
+            // (The default policy runs by an activation, which is not the same as no activation.)
+            let base4 = base(tenant.clone()).await?;
+            store.template_commit(&TemplateCommit { if_policy: base4, insert: Some(d.clone()), audit: vec![audit("template.install", "2.0.0")], ..TemplateCommit::new(t, "conformance") }).await?;
             for n in 0..3 {
                 let later = row(t, &format!("2.{n}.1"), 10 + n, Some(d.id), RolledBack);
-                store.template_commit(&TemplateCommit { if_active: Some(d.id), insert: Some(later), ..TemplateCommit::new(t, "conformance") }).await?;
+                store.template_commit(&TemplateCommit { if_active: Some(d.id), if_policy: base4, insert: Some(later), ..TemplateCommit::new(t, "conformance") }).await?;
             }
             let newest = store.template_installs(t, 2).await?;
             let list = newest.len() == 3
@@ -1361,8 +1392,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let team = store.policy_propose(t, "kit-team", &serde_json::json!({ "name": "kit-team", "scope": { "team": "kit" } }), "kit-hash-t", "conformance", None).await?;
             store.policy_approve_in(t, "team:kit", team.version, "conformance", "policy-kit-team").await?;
             let flag = suite(t, "kit-tpl.layers", 5);
+            let team_base = PolicyBase::of(store.policy_history_in(t, "team:kit", 1).await?.first());
             let layered = TemplateCommit {
                 if_active: Some(d.id),
+                // The team layer's activation is the newest of the tenant's, and is not the
+                // tenant-wide policy's last one.
+                if_policy: base4,
                 if_layers: Some(vec![("team:kit".to_string(), team.version)]),
                 if_suites: vec![(flag.name.clone(), None)],
                 suites_put: vec![flag.clone()],
@@ -1375,7 +1410,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 ("the layers: none expected where a team layer is active", TemplateCommit { if_layers: Some(vec![]), ..layered.clone() }),
                 ("the layers: another version of the team layer expected", TemplateCommit { if_layers: Some(vec![("team:kit".to_string(), team.version + 1)]), ..layered.clone() }),
                 ("the layers: one more layer expected", TemplateCommit { if_layers: Some(vec![("agent:kit".to_string(), team.version), ("team:kit".to_string(), team.version)]), ..layered.clone() }),
-                ("the active policy: the team layer's version is not the tenant-wide policy's", TemplateCommit { if_policy: Some(team.version), ..layered.clone() }),
+                ("the active policy: the team layer's version is not the tenant-wide policy's", TemplateCommit { if_policy: base4.map(|b| PolicyBase { version: Some(team.version), ..b }), ..layered.clone() }),
+                ("the active policy: the team layer's activation is not the tenant-wide policy's", TemplateCommit { if_policy: team_base, ..layered.clone() }),
             ] {
                 let refused = conflict(store.template_commit(&wrong).await);
                 if !refused || snap(tenant.clone()).await? != before {
@@ -1399,6 +1435,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let next = team.version + 1;
             let with_conflicts = TemplateCommit {
                 if_active: Some(d.id),
+                if_policy: base4,
                 // Not named: the layers are not looked at.
                 if_layers: None,
                 policy: Some(match propose(next) {
@@ -1411,6 +1448,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             };
             store.template_commit(&with_conflicts).await?;
             let layers = layers_held.is_empty()
+                && team_base.is_some_and(|b| base4.is_some_and(|o| b.activation > o.activation))
                 && store.eval_suites(t).await?.iter().any(|s| s.name == flag.name)
                 && store.policy_spec(t, next).await?.is_some_and(|s| s.conflicts == found && s.status.as_str() == "approved")
                 && active_policy(tenant.clone()).await? == Some(next)
@@ -1418,9 +1456,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.policy_history_in(t, "team:kit", 10).await?.iter().map(|h| h.version).collect::<Vec<_>>() == [Some(team.version)];
 
             let _ = e.forget_by(ForgetRequest { tenant: Some(other.clone()), all: true, confirm: Some(other.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
-            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && emptied && list && layers, || {
+            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && returned && emptied && list && layers, || {
                 format!(
-                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}; layer conditions that did not refuse the commit by themselves: {layers_held:?} (a policy stored with its conflicts and activated in the org layer only: {layers})"
+                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; a commit that read the first activation of a version that is active again is refused: {returned}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}; layer conditions that did not refuse the commit by themselves: {layers_held:?} (a policy stored with its conflicts and activated in the org layer only: {layers})"
                 )
             }))
         }

@@ -347,6 +347,8 @@ exported in the Memory Format, moves with `memhouse migrate` and goes when its t
   says so). `policy_version` is the version of the tenant's policy the install activated
   (none when the package has no policy), and `policy_prior` the version that was active just
   before (none: the default policy), which a rollback of the install activates again.
+  (Both columns are 64-bit integers; a stored number that is no policy version is refused
+  when the row is read, with the row named, and by `memhouse migrate` before it is copied.)
   `suites` holds the evaluation suites the install registered, in full and under the names
   they were registered with (`<template>.<suite>`); `settings` the package's manifest;
   `guidance` the text agents of the tenant are given. `status` is `active`, `superseded`
@@ -356,10 +358,12 @@ exported in the Memory Format, moves with `memhouse migrate` and goes when its t
 A tenant has at most one `active` install: on Postgres and on SQLite a partial unique index
 (`mh_template_install_active_idx`) holds that whatever a caller asks for. Every change of a
 tenant's installs is one transaction (`Store::template_commit`) that takes the tenant's lock
-(an advisory lock on Postgres, the write lock on SQLite), checks that the tenant's active
-install, its active policy version (and, for a command that changes the policy, the active
-version of each team and agent layer) and each suite the command replaces or removes still
-are what the command read, and then writes the command's policy version with its approval and
+(an advisory lock on Postgres, after the tenant's erasure lock, shared; the write lock on
+SQLite), checks that the tenant's active install, the last activation of its tenant-wide
+policy (`mh_policy_activation.id`, not only the version it names; and, for a command that
+changes the policy, the active version of each team and agent layer), each suite the command
+replaces, removes or keeps, and the set of suites the regression gate replayed still are
+what the command read, and then writes the command's policy version with its approval and
 activation in the org layer (`mh_policy_spec`, `mh_policy_activation`), its suites (`mh_eval_suite`), its
 install rows and all of its audit events, or nothing
 ([templates.md](templates.md#one-transaction)). On Postgres the policy and suite writes of

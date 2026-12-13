@@ -1129,6 +1129,27 @@ pub async fn run(source: Arc<dyn Store>, target: Arc<dyn Store>, o: &Options) ->
     Ok(report)
 }
 
+/// A row the target would store as it is and then refuse to read is not copied: the
+/// migration stops at it and names it. (The columns of a table hold more than its values
+/// may be: a template install's policy versions are 64-bit integers in both stores.)
+fn refuse_unreadable(t: &Table, row: &serde_json::Value) -> anyhow::Result<()> {
+    if t.name != "template_install" {
+        return Ok(());
+    }
+    for column in ["policy_version", "policy_prior"] {
+        let v = &row[column];
+        if v.is_null() {
+            continue;
+        }
+        let id = row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).unwrap_or_default();
+        match v.as_i64() {
+            Some(n) => drop(crate::template_install::policy_version_of(id, column, n).map_err(|e| e.context("the source holds a template install that cannot be migrated"))?),
+            None => anyhow::bail!("the source holds a template install that cannot be migrated: template install {id} names {column} {v}, which is not a policy version"),
+        }
+    }
+    Ok(())
+}
+
 /// Copy one table page by page. Returns the digest of the source's rows.
 async fn copy_table(source: &dyn Store, target: &dyn Store, t: &'static Table, o: &Options) -> anyhow::Result<TableDigest> {
     let mut d = TableDigest::default();
@@ -1137,6 +1158,7 @@ async fn copy_table(source: &dyn Store, target: &dyn Store, t: &'static Table, o
         let page = source.migration_dump(t.name, after.as_ref(), o.page).await?;
         let Some(last) = page.last().cloned() else { break };
         for row in &page {
+            refuse_unreadable(t, row)?;
             d.add(row);
         }
         target.migration_load(t.name, &page).await.map_err(|e| e.context(format!("writing {} rows to the target", t.name)))?;

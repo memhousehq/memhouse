@@ -192,7 +192,7 @@ memhouse template show helpdesk@1.2.0
   another signature: a package that was published unsigned and has been signed since gets
   its signature into the registry that way (`publish` says that the signature was updated,
   and the registry's copy then installs without `--allow-unsigned`). `publish` says one of
-  five things:
+  six things:
 
   | Outcome | When |
   |---|---|
@@ -200,7 +200,14 @@ memhouse template show helpdesk@1.2.0
   | nothing changed | the registry holds this content with this signature |
   | the signature was updated | the registry held this content with another signature or none, and this package's is a gain |
   | the registry's signature stays, signed by a trusted key | the registry's signature is a trusted key's, and this package has none or one of a key that is not trusted: a trusted signature is never replaced by a lesser one |
-  | the registry's signature stays, not a trusted key's | the registry's signature is of a key that is not trusted (or does not verify), and this package has none to put in its place: the copy still installs only with `--allow-unsigned` |
+  | the registry's signature stays, not a trusted key's | the registry's signature verifies and is of a key that is not trusted, and this package has none to put in its place: the copy still installs only with `--allow-unsigned` |
+  | the bad `template.sig` is removed | the registry's signature does not verify (it was made for other content, or was damaged), and this package has none: the registry's copy is unsigned from then on, and installs with `--allow-unsigned` |
+
+  A signature in the registry that does not verify is worth less than none: no install
+  accepts such a copy, with or without `--allow-unsigned` (`memhouse template list
+  --available` shows it as `REFUSED`). Publishing the package again repairs it: a package
+  that is signed puts its signature in the bad one's place (`the signature was updated`),
+  and an unsigned one, published with `--allow-unsigned`, takes the bad one away.
 
 - Publishers of one version go one after the other: each holds the version's lock
   (`<registry_dir>/.locks/<name>@<version>.lock`, created once and left there) from reading
@@ -251,7 +258,8 @@ It prepares, in this order:
    ([whose suites they are](#whose-suites-they-are));
 4. compiles the policy as the tenant's next policy version and runs the
    [regression gate](evaluation.md#the-regression-gate) on it, against the suites the tenant
-   has and the policy that is active now. A policy that degrades them is refused. It is the
+   has and the policy of the tenant's last activation, both as this command read them (not
+   as they are when the gate gets to them). A policy that degrades them is refused. It is the
    tenant-wide policy, the org [layer](policy.md#layers-tenant-team-agent): a package has no
    team or agent layer, and those a tenant has stay as they are, merged over the package's
    policy. If the package's policy would override a setting of such a layer, the install is
@@ -316,13 +324,29 @@ what the command prepared for:
 | Condition | What it protects |
 |---|---|
 | the tenant's active install is the one the command read (or it still has none) | two template commands at once |
-| the tenant's active policy version is the one the command read | the regression gate compared the package's policy with that version, and a rollback goes back from it |
+| the tenant's last policy activation is the one the command read: the same activation, not only the same version number | the regression gate compared the package's policy with that activation's policy, and a rollback goes back from it. A version that was left and activated again meanwhile (`memhouse policy rollback`, twice) is another activation, and refuses the command: another policy ran in between |
 | each suite the command replaces or removes is registered with the content the command read, and each name it registers anew is still free | a suite the operator registered or replaced meanwhile (`memhouse eval add`) |
 | the active version of each team and agent layer is the one the command read, and no other such layer is active (for a command that changes the policy) | the package's policy was checked against those layers for what it would override (POL-06) |
+| each suite the command reports as kept (`suites_kept`) is still registered with the content the command read | a result and an audit event that say "kept" of a suite that was removed or replaced meanwhile. An unchanged one is kept, and never refuses a rollback |
+| the tenant's registered suites are exactly the set the regression gate replayed, by name and content, the empty set included | a suite registered, replaced or removed meanwhile under any name, also one the package has nothing to do with: the gate has not replayed it, or replayed another one |
 | the policy version number the package's policy was compiled under is still the tenant's next | a policy the operator proposed meanwhile, in any layer |
 
 If one does not hold, the command is refused with a conflict (409) that names it, and
 nothing was written: run the command again, and it prepares from what the tenant has now.
+
+The condition on the whole set of suites is there when the gate passed a policy for the
+command: an install or upgrade whose package brings a policy that is not already the active
+one. A command that writes no policy version (a package without a policy, one whose policy
+runs already, a rollback) has no such condition, and neither has any command while the gate
+is turned off (`[eval] gate = false`): then nothing was replayed, and only the suites the
+command itself names are checked.
+
+On Postgres the transaction also holds the tenant's erasure lock, shared, as every write of
+a tenant's rows does (a suite registered with `memhouse eval add` too). The last step of a
+tenant erasure, which removes the tenant's suites and install rows, holds that lock
+exclusively: a command is written whole before that step, and is removed whole by it, or
+whole after it. On the Lite profile there is one writer at a time, and an erasure is one
+transaction.
 
 What follows from it:
 

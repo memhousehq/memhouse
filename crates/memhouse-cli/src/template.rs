@@ -283,6 +283,12 @@ pub async fn run(cfg_path: Option<&Path>, tenant: Option<String>, cmd: TemplateC
                         p.id()
                     )
                 }
+                PublishChange::InvalidSignatureRemoved => {
+                    println!(
+                        "✓ {} was in the registry with this content and a signature that does not verify (no install accepts such a copy, with or without --allow-unsigned): the bad template.sig is removed from {to}, and the registry's copy is {line} now. It installs with --allow-unsigned; to install it without, sign the package with a trusted key and publish it again",
+                        p.id()
+                    )
+                }
                 PublishChange::UntrustedSignatureKept => {
                     println!(
                         "{} is in the registry with this content and a signature that is not a trusted key's; this package is {line} and has none to put in its place, so nothing changed in {to} (the registry's copy still installs only with --allow-unsigned)",
