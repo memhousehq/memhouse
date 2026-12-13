@@ -499,7 +499,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             detail: json!({ "template": "desk", "version": version }),
         };
         // (The commits are conditional on the policy the seeded tenant has active.)
-        let policy = store.policy_active(TENANT).await?.map(|s| s.version);
+        let policy = PolicyBase::of(store.policy_history(TENANT, 1).await?.first());
         let first = row("1.0.0", 30, None, None);
         let install = TemplateCommit { if_policy: policy, insert: Some(first.clone()), audit: vec![event("template.install", "1.0.0")], ..TemplateCommit::new(TENANT, "ops") };
         store.template_commit(&install).await?;

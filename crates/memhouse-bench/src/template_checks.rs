@@ -429,6 +429,103 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
         more.push(format!("the install refused over the operator's policy changed the tenant: {before:?} became {after:?}"));
     }
 
+    // And for a policy the operator left and activated again: the version number is the
+    // one the install was prepared over, by another activation, and what ran in between
+    // is not what the install's policy was compared with.
+    let plan = e.template_plan(T, &v2, "ops:ada", STRICT, false).await?;
+    e.policy_rollback(T, Some(memhouse_core::policy::PolicyTarget::Default), "ops:dee").await?;
+    e.policy_rollback(T, Some(memhouse_core::policy::PolicyTarget::Version(theirs2.version)), "ops:dee").await?;
+    let before = state(&e, T).await?;
+    refusal(
+        e.template_commit(plan).await,
+        "an install prepared before the operator left its policy and activated it again",
+        "the tenant's active policy version changed",
+        &mut more,
+    );
+    if state(&e, T).await? != before || before.active_policy != Some(theirs2.version) {
+        more.push(format!("the install refused over a policy that was activated again changed the tenant: {before:?}"));
+    }
+    // The suites the regression gate replayed are the tenant's suites at the commit: one
+    // registered since under a name the package has nothing to do with, changed since, or
+    // removed since has not seen the install's policy, or is not what saw it.
+    let mut extra = own.clone();
+    extra.name = "ops.extra".into();
+    let mut gate_set = vec![];
+    for step in ["registered", "changed", "removed"] {
+        if step != "registered" {
+            extra.k = 7;
+            e.eval_suite_put(T, &extra, "ops:dee").await?;
+        }
+        let plan = e.template_plan(T, &v2, "ops:ada", STRICT, false).await?;
+        match step {
+            "removed" => drop(e.eval_suite_delete(T, "ops.extra", "ops:dee").await?),
+            _ => {
+                extra.k = 9;
+                e.eval_suite_put(T, &extra, "ops:dee").await?;
+            }
+        }
+        let before = state(&e, T).await?;
+        refusal(e.template_commit(plan).await, &format!("an install prepared before a suite was {step}"), "the set of the tenant's registered suites changed", &mut gate_set);
+        if state(&e, T).await? != before {
+            gate_set.push(format!("the install refused over a suite that was {step} changed the tenant"));
+        }
+        e.eval_suite_delete(T, "ops.extra", "ops:dee").await?;
+    }
+    more.extend(gate_set);
+
+    // On Postgres, where a tenant erasure removes what is left of a tenant table by table
+    // under its own lock: a template commit, and a suite's registration, wait for that
+    // lock, so neither lands between two of the erasure's deletes (a suite left behind for
+    // an erased tenant). Held here where the erasure's last step holds it.
+    if memhouse_server::sqlite_path(&url).is_none() {
+        let pool = sqlx::postgres::PgPoolOptions::new().max_connections(1).connect(&url).await?;
+        let wait = std::time::Duration::from_millis(750);
+        let plan = e.template_plan(T, &v2, "ops:ada", STRICT, false).await?;
+        let before = state(&e, T).await?;
+        let mut erasing = pool.begin().await?;
+        sqlx::query(memhouse_store_postgres::TENANT_ERASE_LOCK_SQL).bind(T).execute(&mut *erasing).await?;
+        // Another tenant's commit does not wait for this tenant's erasure.
+        let elsewhere = e.template_plan("tpl-elsewhere", &v2, "ops:ada", STRICT, false).await?;
+        if tokio::time::timeout(std::time::Duration::from_secs(30), e.template_commit(elsewhere)).await.is_err() {
+            more.push("another tenant's template commit waited for this tenant's erasure lock".into());
+        }
+        let commit = tokio::spawn({
+            let e = e.clone();
+            async move { e.template_commit(plan).await }
+        });
+        tokio::time::sleep(wait).await;
+        let waited = !commit.is_finished() && state(&e, T).await? == before;
+        erasing.rollback().await?;
+        // Once the erasure's step is over the commit is carried out, whole.
+        let done = commit.await?;
+        let after = state(&e, T).await?;
+        if !waited || done.is_err() || after.active.as_deref() != Some("govdesk@1.10.0") || after.suites != ["govdesk.plan", "govdesk.tier"] {
+            more.push(format!("a template commit under the tenant's erasure lock: waited {waited}, then {:?}; the tenant has {after:?}", done.map(|r| r.policy)));
+        }
+        e.template_rollback(T, "govdesk", "ops:cy").await?;
+        let mut erasing = pool.begin().await?;
+        sqlx::query(memhouse_store_postgres::TENANT_ERASE_LOCK_SQL).bind(T).execute(&mut *erasing).await?;
+        let put = tokio::spawn({
+            let (e, extra) = (e.clone(), extra.clone());
+            async move { e.eval_suite_put(T, &extra, "ops:dee").await.map(drop) }
+        });
+        tokio::time::sleep(wait).await;
+        let waited = !put.is_finished() && e.store.eval_suites(T).await?.is_empty();
+        erasing.rollback().await?;
+        let done = put.await?;
+        if !waited || done.is_err() || !e.eval_suite_delete(T, "ops.extra", "ops:dee").await? {
+            more.push(format!("a suite's registration under the tenant's erasure lock: waited {waited}, then {done:?}"));
+        }
+        // An install row's policy reference that is no policy version is an error of the
+        // read that names the row, not another version (4294967297 is not version 1).
+        let row: (uuid::Uuid, Option<i64>) =
+            sqlx::query_as("SELECT id, policy_prior FROM mh_template_install WHERE tenant = $1 ORDER BY installed_at LIMIT 1").bind(T).fetch_one(&pool).await?;
+        sqlx::query("UPDATE mh_template_install SET policy_prior = 4294967297 WHERE id = $1").bind(row.0).execute(&pool).await?;
+        let read = e.store.template_install_get(T, row.0).await;
+        sqlx::query("UPDATE mh_template_install SET policy_prior = $2 WHERE id = $1").bind(row.0).bind(row.1).execute(&pool).await?;
+        refusal(read, "the read of an install row whose policy reference is 4294967297", &format!("template install {} names policy_prior 4294967297", row.0), &mut more);
+    }
+
     // Whose suites: the tenant registers a suite again over the one the template
     // registered. It is the tenant's own from then on: an upgrade to a version without it
     // and a rollback leave it as it is, and say so.
@@ -464,7 +561,7 @@ async fn versioned(base: &Engine, url: String) -> Outcome {
     verdict(
         problems,
         "4 of 4 steps consistent".into(),
-        "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler; commands refused at their checks or at their commit left every table as it was; a suite the tenant registered itself, or registered again over the template's, was neither replaced nor removed, and a policy the operator activated itself was not taken back",
+        "install, upgrade and two rollbacks kept rows, policy history, running policy and suites in step, each audited under its operator; a loosening policy was refused by the compiler; commands refused at their checks or at their commit left every table as it was, among them one prepared over a policy that was left and activated again and one prepared before a suite was registered, changed or removed (and on Postgres a commit waited for the tenant's erasure lock); a suite the tenant registered itself, or registered again over the template's, was neither replaced nor removed, and a policy the operator activated itself was not taken back",
     )
 }
 

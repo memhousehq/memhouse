@@ -703,8 +703,10 @@ impl Registry {
     /// changes nothing. The same content with another signature has its signature written in
     /// place of the registry's, when that is a gain: `trusted` are the keys of
     /// `[templates] trusted_keys`, and a registry signature made by one of them is never
-    /// replaced by none or by one of a key that is not trusted. (The caller has verified
-    /// `package`'s own signature.)
+    /// replaced by none or by one of a key that is not trusted. A registry signature that
+    /// does not verify is worth less than none (the copy installs for nobody, whatever the
+    /// operator allows): it is replaced by this package's, or removed when this package has
+    /// none. (The caller has verified `package`'s own signature.)
     ///
     /// Publishers of one version go one after the other, from the read of what is stored
     /// to the rename that replaces it: none decides on a signature another has replaced since.
@@ -731,9 +733,18 @@ impl Registry {
                 return Ok(Published { dir, change: PublishChange::Unchanged });
             }
             // A signature in the registry that does not verify protects nothing: it is replaced.
-            let kept = matches!(there.trust(trusted), Ok(Trust::Signed { .. }));
+            let stored = there.trust(trusted);
+            let kept = matches!(stored, Ok(Trust::Signed { .. }));
             let gain = matches!(package.trust(trusted)?, Trust::Signed { .. });
             let Some(sig) = package.signature.as_ref().filter(|_| gain || !kept) else {
+                if stored.is_err() {
+                    // This package has none to put in its place: the registry's copy is the
+                    // unsigned one from now on, which at least installs on an operator's word.
+                    decided();
+                    let bad = dir.join(SIGNATURE_FILE);
+                    std::fs::remove_file(&bad).map_err(|e| anyhow::anyhow!("removing {}: {e}", bad.display()))?;
+                    return Ok(Published { dir, change: PublishChange::InvalidSignatureRemoved });
+                }
                 // Only a signature of a trusted key is reported as one.
                 return Ok(Published { dir, change: if kept { PublishChange::SignatureKept } else { PublishChange::UntrustedSignatureKept } });
             };
@@ -786,10 +797,15 @@ pub enum PublishChange {
     /// The registry holds this content signed by a trusted key, and this package's signature
     /// is none or one of a key that is not trusted: the registry's stays.
     SignatureKept,
-    /// The registry holds this content with a signature that is not a trusted key's (or
-    /// does not verify), and this package has none to put in its place: the registry's
-    /// stays, and the copy still installs only with `allow_unsigned`.
+    /// The registry holds this content with a signature that verifies and is not a trusted
+    /// key's, and this package has none to put in its place: the registry's stays, and the
+    /// copy still installs only with `allow_unsigned`.
     UntrustedSignatureKept,
+    /// The registry held this content with a signature that does not verify (a copy no
+    /// install accepts, with or without `allow_unsigned`), and this package has none: the
+    /// bad signature is removed, and the registry's copy is unsigned now. (A package that
+    /// has a signature replaces a bad one: [`PublishChange::SignatureUpdated`].)
+    InvalidSignatureRemoved,
 }
 
 /// The names of a directory's subdirectories (links are not followed); none if it is missing.
@@ -1130,7 +1146,17 @@ mod tests {
         broken.digest = "0".repeat(64);
         std::fs::write(dir.join(SIGNATURE_FILE), signature_text(&broken).unwrap()).unwrap();
         assert!(registry.load("helpdesk", "1.2.0").unwrap().trust(&trusted).is_err());
-        assert_eq!(registry.publish(&unsigned, &trusted).unwrap().change, PublishChange::UntrustedSignatureKept);
+        // It is not reported as an untrusted one, which would install on the operator's
+        // word: no install accepts it. An unsigned copy takes it away.
+        assert_eq!(registry.publish(&unsigned, &trusted).unwrap().change, PublishChange::InvalidSignatureRemoved);
+        assert!(!dir.join(SIGNATURE_FILE).exists());
+        assert_eq!(registry.load("helpdesk", "1.2.0").unwrap().trust(&trusted).unwrap(), Trust::Unsigned);
+        assert_eq!(registry.publish(&unsigned, &trusted).unwrap().change, PublishChange::Unchanged);
+        // A signed copy, of a key that is trusted or not, replaces a signature that does not verify.
+        std::fs::write(dir.join(SIGNATURE_FILE), signature_text(&broken).unwrap()).unwrap();
+        assert_eq!(registry.publish(&foreign, &trusted).unwrap().change, PublishChange::SignatureUpdated);
+        assert_eq!(registry.load("helpdesk", "1.2.0").unwrap().trust(&trusted).unwrap(), Trust::Untrusted { key_id: other.public().id() });
+        std::fs::write(dir.join(SIGNATURE_FILE), signature_text(&broken).unwrap()).unwrap();
         // Once a trusted key's signature is there, that is what is said.
         let mut signed = package();
         signed.signature = Some(key.sign(&signed));

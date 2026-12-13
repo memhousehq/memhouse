@@ -286,10 +286,13 @@ pub(crate) fn policy_activate_in(c: &Connection, tenant: &str, version: Option<u
     Ok(())
 }
 
-/// The version the tenant's last activation activated: `None` for the default policy, and
-/// for a tenant with no activation.
-pub(crate) fn policy_active_version_in(c: &Connection, tenant: &str) -> anyhow::Result<Option<u32>> {
-    Ok(first(c, "SELECT version FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT 1", [tenant], |r| Ok(r.get::<_, Option<u32>>(0)?))?.flatten())
+/// The tenant's last activation, its id and the version it activated (`None` for the
+/// default policy); `None` for a tenant with no activation. (A stored number that is no
+/// version is an error of the read, not another version.)
+pub(crate) fn policy_base_in(c: &Connection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    first(c, "SELECT id, version FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT 1", [tenant], |r| {
+        Ok(memhouse_core::template_install::PolicyBase { activation: r.get(0)?, version: r.get::<_, Option<u32>>(1)? })
+    })
 }
 
 pub(crate) fn suite_put_in(c: &Connection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
