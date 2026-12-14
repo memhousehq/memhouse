@@ -813,6 +813,15 @@ async fn a_layers_gate_compares_with_the_layer_and_leaves_the_tenants_reference_
     let after = written(&e).await;
     assert_eq!((&after.0, &after.1, after.2), (&before.0, &before.1, before.2 + 1), "only the refusal's audit event was written");
     assert_eq!(e.policy_source.history_in(T, "team:support", 1).await.unwrap()[0].version, Some(better.version));
+    // A dry run of the same spec previews the same comparison (POL-05): against the team's
+    // running policy, and with nothing recorded.
+    let runs_before = e.store.eval_runs(T, Some("basics"), 100).await.unwrap().len();
+    let dry = e.policy_dry_run(T, &memhouse_core::policy::PolicyDryRunRequest::new(spec(TEAM, "[ranking]\ndefault_k = 9")), "cli:ada").await.unwrap();
+    assert_eq!(
+        (dry.gate.status.as_str(), dry.gate.report.as_ref().map(|r| r.before_policy.as_str()), dry.current.as_str()),
+        ("failed", Some(merged.version.as_str()), merged.version.as_str())
+    );
+    assert_eq!(e.store.eval_runs(T, Some("basics"), 100).await.unwrap().len(), runs_before);
 
     // The tenant's own gate is what it was: its reference is its own replay, not the better
     // one the team's approval stored, so nothing has regressed for the tenant.

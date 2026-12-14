@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `memhouse policy …`: behaviour policy specs (G08) and their layers (G24, POL-06). The CLI
+//! `memhouse policy …`: behaviour policy specs (G08), their layers (G24, POL-06) and the dry
+//! run of a spec against recent traffic (POL-05). The CLI
 //! holds the database credentials, so it acts as the operator; approvals and rollbacks still
 //! name the person who made them, and every change is audited.
 
 use clap::Subcommand;
-use memhouse_core::policy::{self, Layer, PolicyConflict, PolicyDiffRequest, PolicySpec, PolicyTarget, SpecStatus};
+use memhouse_core::policy::{self, Layer, PolicyConflict, PolicyDiffRequest, PolicyDryRunRequest, PolicyDryRunSummary, PolicySpec, PolicyTarget, SpecStatus};
 use memhouse_core::{Config, Engine};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,46 @@ pub enum PolicyCmd {
         #[arg(long)]
         note: Option<String>,
         /// Who proposes it (default: cli:$USER)
+        #[arg(long)]
+        by: Option<String>,
+        /// Run a dry run of the spec first (with its defaults) and keep its summary with the proposal
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Evaluate a spec against recent traffic and the evaluation suites; nothing changes but one audit event
+    DryRun {
+        file: PathBuf,
+        /// How far back the traffic is read: 7d, 36h, 90m or seconds (default 7d, at most 90d)
+        #[arg(long)]
+        since: Option<String>,
+        /// The most records read, newest first (default 2000, at most 20000)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// A query to ask under both policies, besides the suites' questions and the recorded recalls (repeatable)
+        #[arg(long = "query")]
+        query: Vec<String>,
+        /// A file of such queries, one a line
+        #[arg(long)]
+        queries: Option<PathBuf>,
+        /// A subject to ask them of (repeatable; default: the subjects the window wrote to most)
+        #[arg(long = "subject")]
+        subject: Vec<String>,
+        /// The most recalls asked under each policy (default 50, at most 200)
+        #[arg(long)]
+        max_probes: Option<usize>,
+        /// Seconds the write and recall passes may take (default 120, at most 900)
+        #[arg(long)]
+        budget_secs: Option<u64>,
+        /// Leave the regression gate out: no suite is replayed
+        #[arg(long)]
+        no_gate: bool,
+        /// Show the start of each sampled record and the text of recorded queries
+        #[arg(long)]
+        show_content: bool,
+        /// The whole report as JSON
+        #[arg(long)]
+        json: bool,
+        /// Who runs it, named in the audit event (default: cli:$USER)
         #[arg(long)]
         by: Option<String>,
     },
@@ -72,6 +113,56 @@ pub enum PolicyCmd {
 fn read_spec(file: &Path) -> anyhow::Result<PolicySpec> {
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
     policy::parse_spec(&text)
+}
+
+/// `7d`, `36h`, `90m`, `45s` or a number of seconds.
+fn seconds(s: &str) -> anyhow::Result<u64> {
+    let s = s.trim();
+    let (n, unit) = match s.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let per = match unit {
+        'd' => 86_400,
+        'h' => 3_600,
+        'm' => 60,
+        's' => 1,
+        _ => anyhow::bail!("{s:?} is not a duration: write 7d, 36h, 90m or a number of seconds"),
+    };
+    n.parse::<u64>().ok().and_then(|n| n.checked_mul(per)).ok_or_else(|| anyhow::anyhow!("{s:?} is not a duration: write 7d, 36h, 90m or a number of seconds"))
+}
+
+fn age(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7_200 => format!("{} min", s / 60),
+        s if s < 172_800 => format!("{} h", s / 3_600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+/// What an approver reads about a version's dry run.
+fn dry_run_line(d: Option<&PolicyDryRunSummary>) -> String {
+    match d {
+        Some(d) => format!("dry run {} ago by {}: {}", age(d.age_secs()), d.by, d.line()),
+        None => "no dry run of this spec (`memhouse policy dry-run FILE`)".into(),
+    }
+}
+
+fn operator(by: Option<String>) -> String {
+    by.unwrap_or_else(|| format!("cli:{}", std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "operator".into())))
+}
+
+/// For `dry-run` and `propose --dry-run`, before any database is opened: a spec that does not
+/// compile under the configuration alone is an error at once (the exit code a script reads).
+pub fn compiles_alone(cfg: &Config, tenant: &Option<String>, team: &Option<String>, agent: &Option<String>, cmd: &PolicyCmd) -> anyhow::Result<()> {
+    let file = match cmd {
+        PolicyCmd::DryRun { file, .. } | PolicyCmd::Propose { file, dry_run: true, .. } => file,
+        _ => return Ok(()),
+    };
+    let spec = in_layer(read_spec(file)?, &Layer::new(team.as_deref(), agent.as_deref())?)?;
+    let tenant = tenant.clone().unwrap_or_else(|| cfg.memory.tenant.clone());
+    policy::compile(&spec, cfg, &tenant, None).map(|_| ()).map_err(|v| policy::violations_error(&v))
 }
 
 fn version(s: &str) -> anyhow::Result<u32> {
@@ -185,6 +276,10 @@ pub async fn run(eng: &Engine, tenant: Option<String>, team: Option<String>, age
                 };
                 let mark = if s.active == Some(r.version) { "*" } else { " " };
                 let conflicts = if r.conflicts.is_empty() { String::new() } else { format!(", {} conflict(s) at proposal", r.conflicts.len()) };
+                let conflicts = match &r.dry_run {
+                    Some(d) => format!("{conflicts}, dry run {} ago (gate {})", age(d.age_secs()), d.gate.replace('_', " ")),
+                    None => conflicts,
+                };
                 println!(
                     "{mark} v{:<4} {:<9} {:<24} proposed by {} {}{approved}{conflicts}",
                     r.version,
@@ -229,24 +324,59 @@ pub async fn run(eng: &Engine, tenant: Option<String>, team: Option<String>, age
                 println!("  {}: {} → {}", c.path, c.from, c.to);
             }
         }
-        PolicyCmd::Propose { file, note, by } => {
+        PolicyCmd::DryRun { file, since, limit, query, queries, subject, max_probes, budget_secs, no_gate, show_content, json, by } => {
             let spec = in_layer(read_spec(&file)?, &layer)?;
-            let by = by.unwrap_or_else(|| format!("cli:{}", std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "operator".into())));
+            let mut all = query;
+            if let Some(f) = queries {
+                let text = std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?;
+                all.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+            }
+            let req = PolicyDryRunRequest {
+                since_secs: since.as_deref().map(seconds).transpose()?,
+                limit,
+                queries: all,
+                subjects: subject,
+                max_probes,
+                budget_secs,
+                gate: no_gate.then_some(false),
+                show_content,
+                ..PolicyDryRunRequest::new(spec)
+            };
+            // Differences are the report, not a failure: the command fails only when the
+            // candidate does not compile or the dry run could not be made.
+            let r = eng.policy_dry_run(&tenant, &req, &operator(by)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{}", r.text());
+                println!("\nNothing was changed; one audit event (policy.dry_run) records this run. Propose the spec with `memhouse policy propose {}`.", file.display());
+            }
+        }
+        PolicyCmd::Propose { file, note, by, dry_run } => {
+            let spec = in_layer(read_spec(&file)?, &layer)?;
+            let by = operator(by);
+            if dry_run {
+                let r = eng.policy_dry_run(&tenant, &PolicyDryRunRequest::new(spec.clone()), &by).await?;
+                println!("{}\n", r.text());
+            }
             let r = eng.policy_propose(&tenant, &spec, &by, note.as_deref()).await?;
             println!("proposed v{} ({}) for tenant {tenant}{}", r.version, r.name, of_layer(&Layer::of(&spec.scope)));
             if !r.conflicts.is_empty() {
                 println!("conflicts with other layers ({}), kept with the version for its approver:", r.conflicts.len());
                 print_conflicts(&r.conflicts);
             }
+            println!("{}", dry_run_line(r.dry_run.as_ref()));
             println!("Review it with `memhouse policy diff --to v{}`; activate it with `memhouse policy approve {} --approver <name>`", r.version, r.version);
         }
         PolicyCmd::Approve { version: v, approver, accept_conflicts } => {
             let n = version(&v)?;
             // The version names the spec, and the spec its layer; a flag that says otherwise is a mistake.
-            let r = eng.policy_source.spec(&tenant, n).await?.ok_or_else(|| anyhow::anyhow!("policy v{n} not found"))?;
+            let r = eng.policy_spec(&tenant, n).await?.ok_or_else(|| anyhow::anyhow!("policy v{n} not found"))?;
             let spec: PolicySpec = serde_json::from_value(r.spec)?;
             let own = Layer::of(&spec.scope);
             anyhow::ensure!(layer == Layer::Org || layer == own, "policy v{n} is not a version of the {} layer", layer.label());
+            // What the approver is approving on: said before the approval, whatever it answers.
+            println!("{}", dry_run_line(r.dry_run.as_ref()));
             let c = eng.policy_approve_with(&tenant, n, &approver, accept_conflicts).await?;
             println!("✓ v{n} approved by {approver} and active for tenant {tenant}{}: {}", of_layer(&own), c.version);
         }
@@ -266,10 +396,11 @@ pub async fn run(eng: &Engine, tenant: Option<String>, team: Option<String>, age
         }
         PolicyCmd::Show { version: Some(v) } => {
             let n = version(&v)?;
-            let r = eng.policy_source.spec(&tenant, n).await?.ok_or_else(|| anyhow::anyhow!("policy v{n} not found"))?;
+            let r = eng.policy_spec(&tenant, n).await?.ok_or_else(|| anyhow::anyhow!("policy v{n} not found"))?;
             let spec: PolicySpec = serde_json::from_value(r.spec)?;
             let state = if r.status == SpecStatus::Approved { format!("approved by {}", r.approved_by.unwrap_or_default()) } else { "proposed".into() };
             println!("# v{n}, {state}; proposed by {}{}", r.proposed_by, r.note.map(|n| format!(": {n}")).unwrap_or_default());
+            println!("# {}", dry_run_line(r.dry_run.as_ref()));
             for c in &r.conflicts {
                 println!("# conflict at proposal: {c}");
             }

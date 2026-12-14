@@ -792,6 +792,50 @@ fn chain(cfg: &Config, tenant: &str, active: &[Active], team: Option<&str>, agen
     effective(cfg, tenant, org, &links)
 }
 
+/// A tenant's active layers and a candidate spec for one of them (POL-05): what a caller runs
+/// under now, and what it would run under with the candidate active in its layer. Both are
+/// merged by [`effective`], as the running policy is.
+pub(super) struct Sides {
+    active: Vec<Active>,
+    layer: Layer,
+    spec: PolicySpec,
+}
+
+impl Sides {
+    /// Whether a caller in `team` with the id `agent` is under the candidate's layer.
+    pub fn applies(&self, team: Option<&str>, agent: Option<&str>) -> bool {
+        match &self.layer {
+            Layer::Org => true,
+            Layer::Team(t) => team == Some(t.as_str()),
+            Layer::Agent(a) => agent == Some(a.as_str()),
+        }
+    }
+
+    /// The team and agent a caller's policy is merged for: only those that have a layer, the
+    /// candidate's included, so every caller under no layer shares one policy.
+    pub fn key(&self, team: Option<&str>, agent: Option<&str>) -> (Option<String>, Option<String>) {
+        let has = |l: Layer| l == self.layer || find(&self.active, &l).is_some();
+        (team.filter(|t| has(Layer::Team(t.to_string()))).map(str::to_string), agent.filter(|a| has(Layer::Agent(a.to_string()))).map(str::to_string))
+    }
+
+    /// What the caller runs under now.
+    pub fn current(&self, cfg: &Config, tenant: &str, team: Option<&str>, agent: Option<&str>) -> CompiledPolicy {
+        chain(cfg, tenant, &self.active, team, agent).policy
+    }
+
+    /// What the caller would run under with the candidate active in its layer.
+    pub fn candidate(&self, cfg: &Config, tenant: &str, team: Option<&str>, agent: Option<&str>) -> CompiledPolicy {
+        let mine = |l: &Layer| (*l == self.layer).then(|| Link { label: l.label(), spec: &self.spec, version: None, mode: Mode::Active });
+        let org = match &self.layer {
+            Layer::Org => Some((&self.spec, None)),
+            _ => find(&self.active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version))),
+        };
+        let link = |l: Layer| mine(&l).or_else(|| find(&self.active, &l).map(|a| a.link(Mode::Active)));
+        let links: Vec<Link<'_>> = team.and_then(|t| link(Layer::Team(t.to_string()))).into_iter().chain(agent.and_then(|a| link(Layer::Agent(a.to_string())))).collect();
+        effective(cfg, tenant, org, &links).policy
+    }
+}
+
 fn dedup(conflicts: &mut Vec<PolicyConflict>) {
     let mut seen = std::collections::HashSet::new();
     conflicts.retain(|c| seen.insert((c.path.clone(), c.upper.clone(), c.lower.clone())));
@@ -1105,6 +1149,11 @@ impl Engine {
         let mut seen = std::collections::HashSet::new();
         violations.retain(|v| seen.insert((v.path.clone(), v.message.clone())));
         Ok(LayerCheck { compiled: Some(compiled), violations, conflicts, layers, running: Some(running), member })
+    }
+
+    /// The active layers, read now, with `spec` as the candidate of its layer (POL-05).
+    pub(super) async fn layer_sides(&self, tenant: &str, spec: &PolicySpec) -> anyhow::Result<Sides> {
+        Ok(Sides { active: self.layers_now(tenant).await?, layer: Layer::of(&spec.scope), spec: spec.clone() })
     }
 
     /// A team's or agent's spec compiled over the layers above it, or its violations as an error.

@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 113 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 115 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -90,6 +90,10 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   settings, most specific for tuning), with every conflict between layers reported at compile
   time with its winning rule; `memhouse policy … --team | --agent`, `policy conflicts`,
   `policy effective` ([policy.md](policy.md#layers-tenant-team-agent));
+- policy dry run (G24 part 3, API 1.17, no schema change): `memhouse policy dry-run` evaluates
+  a spec against the records and recalls of a recent window and the tenant's suites, reports
+  what would be stored and recalled differently and the regression gate's result, and writes
+  one audit event and nothing else ([policy.md](policy.md#dry-run));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -191,7 +195,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 113 / 113 (13 December 2026, G24 part 2) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 115 / 115 (13 December 2026, G24 part 3) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3398,7 +3402,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: template packages and layered policies are done, 13 December 2026)
+- [ ] **Done** (in progress: template packages, layered policies and the policy dry run are done, 13 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3410,7 +3414,8 @@ hosted checks; what changed:
   - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites)
   - [x] added: layered policies (org, team, agent) with conflict detection (POL-06): schema v15, API 1.16, `memhouse policy … --team | --agent`, `policy conflicts`, `policy effective`, three governance checks (13 December 2026)
   - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
-  - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
+  - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff — the dry-run half is done (the box below); the policy author is not started
+  - [x] added: `memhouse policy dry-run` (POL-05): a spec evaluated against the tenant's recent records and recalls and its suites, with a difference report and the regression gate's result, one audit event and no other change; API 1.17 (`POST /v1/policies/dry-run`), `[policy] require_dry_run`, two governance checks (13 December 2026)
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
 - **Result (2026-12-13):** part 1 of the goal: templates as signed, versioned packages that
@@ -3587,6 +3592,115 @@ hosted checks; what changed:
     lower layer. Still open in this goal: `memhouse policy dry-run` (POL-05), plain-language
     authoring (POL-02), support v2 with commitments (TPL-02, TR-TPL-05), the sales and
     success v2 content (TPL-08), the starter suites inside the packages, and "Done when".
+- **Result (2026-12-13), part 3:** the policy dry run (POL-05). The rest of the goal (POL-02,
+  TPL-02, TR-TPL-05, TPL-08, the suites) is not started.
+  - **Built.** `Engine::policy_dry_run` (`core/src/policy/dry_run.rs`) compiles a candidate
+    spec in its layer, with the conflict report of part 2, and evaluates it without changing
+    anything but the audit log ([policy.md](policy.md#dry-run)). **Writes:** every record
+    written in a window (seven days and 2,000 records by default, at most 90 days and 20,000),
+    in every state, read newest first 200 at a time; for each one the policy-dependent
+    decisions of the write path are taken under what its writer runs under now and under what
+    it would run under with the candidate active, by the functions the write path uses (the
+    allowed kinds, the denied labels, the length limit, the redaction detector with the
+    policy's rules, the entry decision, which was moved out of `Caller::entry` into
+    `entry_under` for this, the gate stage itself, the type's TTL, the matching retention rule,
+    agent-privacy and the author's partition). What differs is counted by class and by what
+    changes, with up to five record ids each. **Recalls:** the recalls recorded in the window,
+    the questions of the tenant's suites and the queries passed are asked under both policies
+    through the recall path on an engine with the policy pinned (the seam the evaluation
+    replays use) and a new `probe` mark that leaves out the read audit, the explanation and
+    the metrics; the report names the ids dropped, added and moved by two places or more.
+    **Gate:** `Engine::eval_gate_preview` runs the gate of an approval (the same function, with
+    recording off) and its report is part of the dry run's. One audit event, `policy.dry_run`,
+    with the spec's hash, the layer, the window and the totals. `memhouse policy dry-run FILE
+    [--team | --agent] [--since] [--limit] [--query | --queries] [--subject] [--max-probes]
+    [--budget-secs] [--no-gate] [--show-content] [--json]`, `policy propose --dry-run`, a line
+    about the spec's dry run in `policy status`, `policy show` and before every `policy
+    approve`; `[policy] require_dry_run` (default false) and `dry_run_max_age_secs`. API
+    1.17.0: `POST /v1/policies/dry-run` (preview; `policy:propose`, and `memory:read` for
+    content) and `dry_run` on a spec version; the generated SDK clients follow.
+  - **What "recent traffic" is, and is not.** Only what the store already holds: nothing is
+    recorded to feed a dry run. For writes, the stored records of the window; a write that was
+    refused before it was queued left no record, so a candidate that would accept it cannot
+    show that (a dry run measures a tightening, and a loosening only on what was stored). For
+    recalls, the recall explanations (`mh_recall`, GOV-04), which hold each query as asked and
+    are purged after `[telemetry] explanation_retention_days`; the audit log holds no query
+    text and is not a source. Counted as **not re-evaluable**, never guessed: a record whose
+    stored text was already redacted for a category the two policies treat differently
+    (`already_redacted`; a candidate that sets the category to `reject` is known all the same,
+    since the mark says the text held it), a length decision on such a text
+    (`length_unknown`), a statement the gate would have to classify with a model
+    (`needs_model`: the statement kept with the record is used again, the rules read a record
+    without one, a model is never asked), and a record whose content was removed. Not re-run
+    for stored records: deduplication, corrections and supersession, and structured
+    attributes. A writer is read as the principal is now.
+  - **Layers.** A team's candidate is evaluated on the records and recalls of the principals
+    whose `team` is that team, an agent's on that principal's, as the principals are now; the
+    rest of the window is counted as another layer's. Extracted facts are the tenant's. The
+    tenant's candidate is compared, per writer, with what that writer runs under.
+  - **What differs from the plan, decided in the session that built it.** No schema change:
+    the dry run of a proposal is not a column of the spec row but the dry run's own audit
+    event, found by the spec's hash when the version is read (the `conflicts` column is read
+    as a list by both stores, so it could not hold a combined document); two read methods
+    were added to the store trait (`recalls_recent`, `audit_of_action`), on both stores. A
+    spec file is TOML or JSON, as every policy command reads it, not YAML. "Exactly one row"
+    holds for a dry run without the gate; with the gate, the replays leave what every replay
+    of a suite leaves (the candidate's compiled body in `mh_policy`, the scratch tenants'
+    erasure in the deletion ledger, the deletion requests and the audit log under their own
+    names, embeddings in the embedding cache), and no run is recorded. `require_dry_run`
+    accepts any dry run of the spec, whatever it found, and also applies to the approval a
+    template install makes, which cannot be dry-run under the name the install gives it.
+    Over the API the text of a recorded query is never returned; `--show-content` on the
+    command line shows it to the operator. The time budget covers the write and recall
+    passes; a gate that has started is not interrupted.
+  - **Verified.** Unit tests of the comparison of two verdicts (one refusal is one
+    change and hides the rest, the order of refusals, already redacted text and an unknown
+    length counted apart), of the retention rule that matches a record, of the recall
+    difference and of the summary read back from its audit detail (`policy/dry_run.rs`).
+    Through the engine on SQLite (`store-sqlite/tests/policy_dry_run.rs`, eight tests): a
+    stricter candidate counted under each class (a forbidden kind, admission switched to
+    review, an added redaction category, a lower length limit, a denied label) with the
+    records' ids; the row count of every table unchanged except one audit row, also with
+    probes; content shown only to a reader who may read it; `already_redacted` and
+    `needs_model` counted apart and a `reject` known from the mark; the recall difference
+    with the operator's queries, a suite's questions and a recorded recall; a team's and an
+    agent's candidate held to their own traffic; the bounds and what they skipped; the gate
+    failing and passing as at the approval that followed, with no run recorded and the tables
+    a replay touches named; a proposal carrying its dry run, and `require_dry_run` with its
+    age. The route (`server/tests/policy_dry_run.rs`) and what the command does without a
+    database (`cli/tests/policy.rs`). Two governance checks,
+    `policy_dry_run_changes_nothing` (every table of the scratch database counted before and
+    after: 29 on Postgres, 35 on SQLite, one more audit row and nothing else) and
+    `policy_dry_run_reports_changes` (the counts by id, the records a recall no longer
+    returned once the candidate was approved, and the gate's findings equal to those the
+    approval recorded), and the new operation in `api_contract` and `route_authorization`:
+    **governance 115 of 115 checks on Postgres, and 110 of 110 applicable on a throwaway
+    SQLite file** (5 not applicable, as before), both run on 13 December 2026 with the build
+    of this change; `min_checks` in `bench/baselines.json` is 115 (set by hand). Through the
+    `memhouse` binary, once by hand on a throwaway SQLite file with the local embedding
+    model: `policy dry-run` (text and `--json`, `--since`, `--query`, `--no-gate`,
+    `--show-content`, `--team`), `propose --dry-run`, `status`, `show`, `approve`, and the
+    exit code 1 of a spec that does not compile.
+  - **Not done, not verified.** The benchmark guard (T1, or the T2 this goal names) and `cargo
+    xtask ci` were not run for this entry, nor the SDKs' own tests or the end-to-end script.
+    The `memhouse policy dry-run` command was not run against Postgres (the engine function
+    it calls is what the governance suite runs there), and its automated test covers only
+    what needs no database. Not exercised: the time budget running out (only its bounds are
+    tested), a window of thousands of records (no latency or memory measurement was made; the
+    largest window tested held twelve records), a remote embedder, a reranker, a model
+    classifier with stored statements, a dry run of a layer with the gate on a tenant that
+    has suites, and two dry runs at once. The recall difference of a recorded recall takes
+    the reader's denied labels from the principal as it is now and takes the policy's
+    `default_k` again only when the recorded `k` equals the running policy's, so a recall
+    that asked for that number by coincidence is read as having taken the default. A
+    candidate's effect on stored records' recall is measured only through labels and ranking:
+    a kind the candidate forbids stays recallable where it is already stored, as it does
+    after an approval. Whoever holds `policy:propose` learns counts, record ids and the
+    subjects of differing recalls for the whole tenant (threat model T27). The console has no
+    page for dry runs. Still open in this goal: plain-language authoring (POL-02, the other
+    half of the dry-run deliverable), support v2 with commitments (TPL-02, TR-TPL-05), the
+    sales and success v2 content (TPL-08), the starter suites inside the packages, and "Done
+    when".
 
 #### G25 — Economics, consolidation and re-embedding
 

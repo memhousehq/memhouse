@@ -265,6 +265,11 @@ It prepares, in this order:
    policy. If the package's policy would override a setting of such a layer, the install is
    refused (409, audit reason `overrides_lower_layers`), as an approval of such a policy is
    without `--accept-conflicts`, which an install does not have: change the layer first.
+   Where `[policy] require_dry_run` is set, the install is refused too (409, audit reason
+   `no_dry_run`) unless the package's policy has a recent enough
+   [dry run](policy.md#dry-run): an install approves its policy, and needs what an approval
+   needs. The dry run is of the spec the install proposes: the package's `policy.yaml`
+   (`memhouse template show`) as a spec named `template.<name>-<version>` for the tenant.
 
 A command that is refused in one of these steps has written an audit event that says why
 (`template.refuse`) and nothing else: no install row, no policy version, no suite. (The gate
@@ -438,7 +443,7 @@ The caller's principal is recorded as who ran the command.
 |---|---|---|
 | `template.install`, `template.upgrade` | an install or upgrade was committed | template, version, digest, signer, `allow_unsigned`, `untrusted_key`, the install's id, what happened to the policy and its version, suites registered, removed and kept (`suites_kept`, with the reason), the install it replaced |
 | `template.rollback` | a rollback was committed | template, version, digest, the install that is active again, what happened to the policy, suites registered, removed and kept |
-| `template.refuse` | a command was refused while it was prepared; nothing else was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `overrides_lower_layers` with the conflicts, `suite_collision`, `regression_gate` with the gate's findings) |
+| `template.refuse` | a command was refused while it was prepared; nothing else was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `overrides_lower_layers` with the conflicts, `no_dry_run`, `suite_collision`, `regression_gate` with the gate's findings) |
 
 The policy and suite changes of a command have their own events under the same operator
 (`policy.propose`, `policy.gate`, `policy.approve`, `policy.rollback`, `eval.suite_put`,

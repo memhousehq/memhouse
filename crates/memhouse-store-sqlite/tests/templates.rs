@@ -1011,6 +1011,36 @@ async fn a_templates_policy_is_the_org_layer_and_is_checked_against_the_layers_u
     assert_eq!(e.store.audit_verify().await.unwrap().1, None);
 }
 
+/// Where the configuration asks for a dry run before an approval (POL-05), an install
+/// approves its package's policy and so needs one of that same spec: without it the install
+/// is refused while it is prepared, with nothing written.
+#[tokio::test]
+async fn an_install_needs_the_dry_run_an_approval_needs() {
+    use memhouse_core::policy::PolicyDryRunRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::generate();
+    let e = engine(dir.path(), |c| {
+        c.templates.trusted_keys = vec![key.public().to_string()];
+        c.policy.require_dry_run = true;
+    })
+    .await;
+    let v1 = package("helpdesk", "1.0.0", Some("ranking:\n  recency_weight: 0.05\n"), &["basics"], Some(&key));
+    let before = state(&e, T).await;
+    let msg = says(e.template_install(T, &v1, "ops:ada", STRICT).await, "it has no dry run");
+    assert!(msg.contains("template.helpdesk-1.0.0") && msg.contains("require_dry_run"), "{msg}");
+    assert_eq!(state(&e, T).await, before, "the refused install left a policy version, a suite, a row or an audit event");
+    let refusal = audits(&e, T, "template.refuse").await;
+    assert_eq!((refusal.len(), refusal[0].1["reason"].as_str()), (1, Some("no_dry_run")));
+    // A dry run of the package's policy, as the install will propose it.
+    let spec = v1.policy_spec(T).unwrap().unwrap();
+    e.policy_dry_run(T, &PolicyDryRunRequest { gate: Some(false), ..PolicyDryRunRequest::new(spec) }, "ops:ada").await.unwrap();
+    let r = e.template_install(T, &v1, "ops:ada", STRICT).await.unwrap();
+    assert_eq!((r.policy.as_str(), r.policy_version), ("activated", Some(1)));
+    // A package without a policy approves nothing, and needs none.
+    let plain = package("helpdesk", "1.1.0", None, &["basics"], Some(&key));
+    e.template_upgrade(T, &plain, "ops:ada", STRICT).await.unwrap();
+}
+
 /// The store's policy source, counting the reads of the tenant's active layers and, when
 /// told to, answering one of them as if the team layers were away: a team layer that left
 /// and came back between two reads of one command.

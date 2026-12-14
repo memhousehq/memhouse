@@ -835,6 +835,24 @@ impl Engine {
                             lines.join("\n")
                         )));
                     }
+                    // POL-05: where the configuration asks for it, a policy is approved only
+                    // after a dry run of the same spec that is recent enough. An install
+                    // approves its policy, so it needs one as any approval does.
+                    if self.cfg.policy.require_dry_run {
+                        let max = self.cfg.policy.dry_run_max_age_secs;
+                        let found = self.policy_dry_run_of(tenant, &hash).await?;
+                        if !found.as_ref().is_some_and(|d| d.age_secs() <= max) {
+                            self.template_refused(tenant, by, package, "no_dry_run", json!({ "spec_hash": hash })).await;
+                            let why = match found {
+                                Some(d) => format!("its dry run is {} s old, and [policy] dry_run_max_age_secs is {max}", d.age_secs()),
+                                None => "it has no dry run".into(),
+                            };
+                            return Err(error::conflict(format!(
+                                "the policy of template package {label} is not approved: {why}. Run `memhouse policy dry-run` on the package's policy as it is installed (its `policy.yaml` as a spec named `{}` for tenant {tenant}; `POST /v1/policies/dry-run`), read its report and install again ([policy] require_dry_run)",
+                                spec.name
+                            )));
+                        }
+                    }
                     commit.if_layers = Some(under);
                     let found = (!conflicts.is_empty()).then(|| audit_conflicts(&conflicts));
                     // Recorded before a replay can stamp a record with its version; a

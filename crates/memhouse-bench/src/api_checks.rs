@@ -674,6 +674,34 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
     let r = api.post("/v1/policies/rollback", json!({"to": "default"})).await?;
     expect(r.status == 200 && r.body["version"].as_str().is_some_and(|v| v.starts_with("gov-")), format!("rollback to the default: {} {}", r.status, r.body["version"]));
 
+    // Policy dry run (G24, API 1.17): the report of what a candidate would change. The gate is
+    // left out here; the checks `policy_dry_run_*` run it.
+    let d = api
+        .post("/v1/policies/dry-run", json!({"spec": spec, "gate": false, "queries": ["what did the contract check write?"], "subjects": ["api-check-dry-run"], "limit": 50}))
+        .await?;
+    expect(
+        d.status == 200
+            && d.body["layer"] == "org"
+            && d.body["gate"]["status"] == "not_run"
+            && d.body["coverage"]["records_read"].is_u64()
+            && d.body["recall"]["sources"]["operator"] == 1
+            && d.body["settings"].as_array().is_some_and(|c| c.iter().any(|c| c["path"] == "recall.denied_labels")),
+        format!("dry run: {} {}", d.status, d.body),
+    );
+    let s = api.call("GET", "/v1/policies", "/v1/policies", None, &[]).await?;
+    expect(
+        s.body.get("active").is_none() && s.body["specs"][0]["dry_run"]["spec_hash"] == d.body["spec_hash"],
+        format!("a dry run activated nothing and shows with its spec: {}", s.body["specs"][0]["dry_run"]),
+    );
+    for (bad, why) in [
+        (json!({"spec": {"name": "loose", "scope": {"tenant": "default"}, "write_gate": {"quarantine_injection": false}}}), "a spec that does not compile"),
+        (json!({"spec": spec, "limit": 0}), "a limit of 0"),
+        (json!({"spec": spec, "window": "7d"}), "an unknown field"),
+    ] {
+        let r = api.post("/v1/policies/dry-run", bad).await?;
+        expect(r.status == 400 && r.body["code"] == "invalid_request", format!("dry run of {why}: {} {}", r.status, r.body));
+    }
+
     // Policy layers (G24, API 1.16): a team's layer through the same routes, the conflict
     // report and the effective policy. The team has no principal, so no caller of this check
     // runs under it.

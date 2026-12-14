@@ -1152,6 +1152,8 @@ pub mod evidence {
         ("policy_layers_tighten_only", "POL-06 / PR-1 (G24)"),
         ("policy_conflicts_reported", "POL-06 (G24)"),
         ("policy_override_acknowledged", "POL-06 (G24)"),
+        ("policy_dry_run_changes_nothing", "POL-05 (G24)"),
+        ("policy_dry_run_reports_changes", "POL-05 / QUAL-05 (G24)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

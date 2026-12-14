@@ -87,6 +87,7 @@ flowchart LR
 | Baseline floor (`secret` redaction, injection screen) | can't be turned off | — | start-up refuses a weaker config |
 | Behaviour policy that can only tighten governance; approved, versioned, rolled back | the configuration (no spec) | `memhouse policy`, `/v1/policies` | `policy_precedence`, `policy_approval`, `policy_rollback` checks; `policy.*` events |
 | Policy layers per team and per agent that can only tighten the tenant's policy, with every conflict between layers reported ([policy.md](policy.md#layers-tenant-team-agent)) | none (the tenant's policy applies to everyone) | `memhouse policy … --team \| --agent`, `policy conflicts`, `policy effective` | `policy_layers_tighten_only`, `policy_conflicts_reported`, `policy_override_acknowledged` checks; `policy.*` events name the layer |
+| Policy dry run: a proposed spec evaluated against recent traffic and the suites before approval, changing nothing ([policy.md](policy.md#dry-run)) | on request; not required for an approval | `memhouse policy dry-run`, `POST /v1/policies/dry-run`, `[policy] require_dry_run` | `policy_dry_run_changes_nothing`, `policy_dry_run_reports_changes` checks; `policy.dry_run` events |
 | Content size limit | 20,000 chars | `max_content_chars` | 400 response |
 | Git-aware staleness: a memory about a file that changed is left out of recall until revalidated or revised ([coding.md](coding.md)) | always on, for memories with `code_refs` | — | `code_staleness`, `stale_until_revalidated`, `file_touched_access` checks; `memory.stale` / `memory.fresh` / `memory.revalidate` events |
 | Procedural memory promoted only by a reviewer or by a repeated correction | on (3 repeats) | `[intake] procedural_corrections` (0: reviewer only) | `procedural_promotion` check; `memory.signal` / `memory.admit` events |
@@ -780,7 +781,10 @@ configuration's governance. Compilation refuses a spec that would loosen governa
 rule it would break, and audits the refusal (PR-1, POL-04). A spec runs only once a named person
 approves it (POL-03); the database refuses to activate any other. Every version, its proposer and
 approver, and every activation and rollback are kept and audited (`policy.propose`,
-`policy.approve`, `policy.rollback`, `policy.reject`; POL-08). A [template package](templates.md)
+`policy.approve`, `policy.rollback`, `policy.reject`; POL-08). Before an approval, a
+[dry run](policy.md#dry-run) shows what the spec would change in what is stored and recalled,
+from the tenant's recent traffic and its suites; it changes nothing and is audited as
+`policy.dry_run` (POL-05). A [template package](templates.md)
 brings its policy through the same steps, under the name of the operator who installed it,
 after its signature was checked, and in one transaction with its suites, its install row and
 the audit events of all of them (`template.install`, `template.upgrade`, `template.rollback`;
@@ -815,7 +819,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-113 checks pass on the current release on Postgres; on the Lite profile 108 apply and pass, and 5
+115 checks pass on the current release on Postgres; on the Lite profile 110 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -913,6 +917,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `policy_layers_tighten_only` | five [policy layers](policy.md#layers-tenant-team-agent) of a team and of an agent that would loosen the tenant's policy (a longer write limit, a dropped denied label, read audit turned off, a looser gate, retention) are refused by validation and by a proposal, with nothing stored or activated and each refusal audited with its layer; a proposed layer binds nobody; once approved, an agent under it has an over-long write, a kind it does not allow and a label it denies refused and does not read records with that label, while another agent of the tenant writes and reads all three; the agent's record names the merged policy, which is on record |
 | `policy_conflicts_reported` | in a tenant's policy, a team's layer and an agent's layer built to disagree on seven fields, every conflict is reported with both values, the rule (`strictest` or `most_specific`) and the winning layer, and nothing else is; each reported value is the field's value, from the reported layer, in the merged policy of a caller under both layers, which is the policy the engine runs for that principal; an agent outside the layers runs the tenant's policy |
 | `policy_override_acknowledged` | a new version of the tenant's policy that is stricter than a team's active layer reports the overridden setting with its proposal and keeps it with the version; its approval is refused without acknowledgement, with nothing activated and the refusal audited; with it, the audit event names what was accepted, the stricter value runs for the team, the layer is shown as overridden, and the overridden version cannot be activated again in its layer |
+| `policy_dry_run_changes_nothing` | a [dry run](policy.md#dry-run) of a stricter policy on a tenant with writes of five kinds and a recorded recall, asked through an authenticated caller with a query of its own, leaves the row count of every table of the database as it was except `mh_audit`, which has one more row: the `policy.dry_run` event with the spec's hash, the layer and the totals and no content; the running policy, the stored versions and what the same recall returns are unchanged |
+| `policy_dry_run_reports_changes` | on constructed traffic (three documents, two proposals of an agent without a commit grant, two texts with an address, two records with a label, three others) a dry run of a candidate that forbids documents, sends proposals to review, redacts addresses and denies the label counts exactly those records under each kind of change, by id, with nothing counted as not re-evaluable; the proposal of the same spec shows the dry run; its gate result is, finding for finding, what the approval's gate then records; and the records it said a recall would drop are the ones the recall no longer returns once the candidate is active |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 

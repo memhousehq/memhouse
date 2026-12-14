@@ -31,7 +31,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod dry_run;
 mod layers;
+pub(crate) use dry_run::Reader as DryRunReader;
+pub use dry_run::{
+    DryRunCoverage, DryRunGate, DryRunOutcome, DryRunProbe, DryRunRecall, DryRunSample, DryRunWriteChange, DryRunWrites, PolicyDryRun, PolicyDryRunRequest, PolicyDryRunSummary,
+};
 pub(crate) use layers::{audit_conflicts, LayerCheck};
 pub use layers::{layer_key_of, team_id};
 pub use layers::{ConflictRule, EffectiveField, Layer, LayerRef, LayerStatus, PolicyConflict, PolicyConflictReport, PolicyEffective};
@@ -1296,6 +1301,11 @@ pub struct PolicySpecRecord {
     /// with the rule that decides and the layer that wins (POL-06): what an approver reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<PolicyConflict>,
+    /// The newest dry run of this spec, if it has one (POL-05): its window and totals, for the
+    /// approver to read beside the conflicts. Not stored with the version: it is the dry run's
+    /// audit event, found by the spec's hash when the version is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<PolicyDryRunSummary>,
 }
 
 /// One activation: what ran from then on.
@@ -1858,7 +1868,16 @@ impl Engine {
             conflicts,
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
-        self.policy_source.propose(&proposal).await
+        let mut rec = self.policy_source.propose(&proposal).await?;
+        rec.dry_run = self.policy_dry_run_of(tenant, &rec.spec_hash).await?;
+        Ok(rec)
+    }
+
+    /// A stored version with the newest dry run of its spec (POL-05).
+    pub async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
+        let Some(mut rec) = self.policy_source.spec(tenant, version).await? else { return Ok(None) };
+        rec.dry_run = self.policy_dry_run_of(tenant, &rec.spec_hash).await?;
+        Ok(Some(rec))
     }
 
     /// Approve a proposed version and activate it. The approver is named in the record and the
@@ -1918,6 +1937,22 @@ impl Engine {
                 lines.join("\n"),
                 layer.label()
             )));
+        }
+        // POL-05: where the configuration asks for it, a version is approved only after a dry
+        // run of the same spec that is recent enough to still describe the traffic.
+        if self.cfg.policy.require_dry_run {
+            let max = self.cfg.policy.dry_run_max_age_secs;
+            let found = self.policy_dry_run_of(tenant, &rec.spec_hash).await?;
+            if !found.as_ref().is_some_and(|d| d.age_secs() <= max) {
+                self.policy_refused(tenant, approver, Refusal { version: Some(version), reason: "no_dry_run", violations: &[], layer: &layer, conflicts: &[] }).await;
+                let why = match found {
+                    Some(d) => format!("its dry run is {} s old, and [policy] dry_run_max_age_secs is {max}", d.age_secs()),
+                    None => "it has no dry run".into(),
+                };
+                return Err(error::conflict(format!(
+                    "policy v{version} is not approved: {why}. Run `memhouse policy dry-run` on the same spec (`POST /v1/policies/dry-run`), read its report and approve again ([policy] require_dry_run)"
+                )));
+            }
         }
         // Recorded before a replay can stamp a record with either version (GOV-03).
         self.store.policy_put(&compiled.line()).await?;
@@ -2149,7 +2184,12 @@ impl Engine {
         let org = (*self.policy_for(tenant).await?).clone();
         let history = self.policy_source.history_in(tenant, &layer.key(), 50).await?;
         let active = history.first().and_then(|a| a.version);
-        let specs: Vec<PolicySpecRecord> = self.policy_source.specs(tenant).await?.into_iter().filter(|r| layers::layer_of(r) == *layer).collect();
+        let mut specs: Vec<PolicySpecRecord> = self.policy_source.specs(tenant).await?.into_iter().filter(|r| layers::layer_of(r) == *layer).collect();
+        // Each version with the newest dry run of its spec (POL-05).
+        let dry_runs = self.policy_dry_runs(tenant).await?;
+        for r in specs.iter_mut() {
+            r.dry_run = dry_runs.get(&r.spec_hash).cloned();
+        }
         if *layer != Layer::Org {
             let (running, warning) = self.layer_running(tenant, layer).await?;
             return Ok(PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history, layer: Some(layer.label()), layers: vec![] });

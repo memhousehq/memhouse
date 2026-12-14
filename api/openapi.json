@@ -1272,6 +1272,75 @@
         ],
         "type": "string"
       },
+      "GateFinding": {
+        "description": "One metric of a gate decision, in points.",
+        "properties": {
+          "after": {
+            "format": "double",
+            "type": "number"
+          },
+          "before": {
+            "format": "double",
+            "type": "number"
+          },
+          "change": {
+            "description": "`after - before`.",
+            "format": "double",
+            "type": "number"
+          },
+          "limit": {
+            "description": "The largest change allowed in the bad direction.",
+            "format": "double",
+            "type": "number"
+          },
+          "metric": {
+            "type": "string"
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "suite": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "suite",
+          "metric",
+          "before",
+          "after",
+          "change",
+          "limit",
+          "passed"
+        ],
+        "type": "object"
+      },
+      "GateReport": {
+        "description": "The gate's decision on a change, with every metric it looked at.",
+        "properties": {
+          "after_policy": {
+            "type": "string"
+          },
+          "before_policy": {
+            "type": "string"
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/GateFinding"
+            },
+            "type": "array"
+          },
+          "passed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "passed",
+          "before_policy",
+          "after_policy",
+          "findings"
+        ],
+        "type": "object"
+      },
       "Grant": {
         "description": "One agent's agent-scoped memory made readable to another agent (INT-06). Without a grant an\nagent never reads records scoped to another agent.",
         "properties": {
@@ -2348,6 +2417,636 @@
         },
         "type": "object"
       },
+      "PolicyDryRun": {
+        "description": "The difference report of a policy dry run (POL-05).",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "candidate": {
+            "description": "What they would run under: the candidate compiled in its layer (a draft version).",
+            "type": "string"
+          },
+          "conflicts": {
+            "description": "The conflicts with other layers, as a validation reports them (POL-06).",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/PolicyDryRunCoverage"
+          },
+          "current": {
+            "description": "What the layer's callers run under now.",
+            "type": "string"
+          },
+          "gate": {
+            "$ref": "#/components/schemas/PolicyDryRunGate"
+          },
+          "layer": {
+            "description": "`org`, `team:<id>` or `agent:<id>`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PolicyDryRunOutcome"
+          },
+          "recall": {
+            "$ref": "#/components/schemas/PolicyDryRunRecall"
+          },
+          "settings": {
+            "description": "The settings that differ between the two.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyChange"
+            },
+            "type": "array"
+          },
+          "spec_hash": {
+            "description": "The hash a proposal of the same spec is stored with.",
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "took_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "writes": {
+            "$ref": "#/components/schemas/PolicyDryRunWrites"
+          }
+        },
+        "required": [
+          "tenant",
+          "layer",
+          "name",
+          "spec_hash",
+          "current",
+          "candidate",
+          "settings",
+          "outcome",
+          "coverage",
+          "writes",
+          "recall",
+          "gate",
+          "at",
+          "took_ms"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunCoverage": {
+        "description": "What the dry run looked at, and what it could not.",
+        "properties": {
+          "embedder": {
+            "description": "The embedder the probes' queries were embedded with: the one recall uses.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "The most records that would be read.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_reevaluable": {
+            "description": "Examined records with at least one decision that could not be taken.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_reevaluable_reasons": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Why, by reason (`already_redacted`, `length_unknown`, `needs_model`, `content_removed`);\na record with two reasons counts under both.",
+            "type": "object"
+          },
+          "notes": {
+            "description": "What a dry run never covers, and what it assumed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "records_examined": {
+            "description": "Of those, the records of the candidate's layer: the ones evaluated.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records_other_layers": {
+            "description": "Read, and written by callers the candidate's layer does not apply to.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records_read": {
+            "description": "Records of the window that were read.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reevaluable": {
+            "description": "Examined records every decision could be taken for.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "skipped": {
+            "description": "What a bound cut short: the record limit, the probe limit, the time budget.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "until",
+          "limit",
+          "records_read",
+          "records_examined",
+          "records_other_layers",
+          "reevaluable",
+          "not_reevaluable",
+          "not_reevaluable_reasons",
+          "skipped",
+          "notes",
+          "embedder"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunGate": {
+        "description": "The regression gate's result for the candidate (QUAL-05), as an approval would get it.",
+        "properties": {
+          "reason": {
+            "description": "Why it did not run, or the error.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GateReport"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Every metric compared, per suite: the report an approval's gate returns."
+          },
+          "status": {
+            "description": "`passed`, `failed`, `not_run` or `error`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunOutcome": {
+        "description": "A dry run's outcome in one word.",
+        "oneOf": [
+          {
+            "const": "evaluated",
+            "description": "Traffic, probes or suites were evaluated; the report says what would change.",
+            "type": "string"
+          },
+          {
+            "const": "gate_failed",
+            "description": "The regression gate would refuse the candidate at approval.",
+            "type": "string"
+          },
+          {
+            "const": "no_evidence",
+            "description": "No record, no probe and no suite: the report says nothing about the candidate, and is\nnot a pass.",
+            "type": "string"
+          }
+        ]
+      },
+      "PolicyDryRunProbe": {
+        "description": "One recall asked under both policies whose answer differs.",
+        "properties": {
+          "added": {
+            "description": "Returned under the candidate, not now.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "dropped": {
+            "description": "Returned now, not under the candidate.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "moved": {
+            "description": "Records returned under both that moved by two places or more.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query": {
+            "description": "The query; of a recorded recall only with `show_content`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recall_id": {
+            "description": "The recorded recall, whose explanation holds the query.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "returned_after": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "returned_before": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "description": "`suite`, `recorded` (a recall explanation of the window) or `operator`.",
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "subject",
+          "returned_before",
+          "returned_after",
+          "dropped",
+          "added",
+          "moved"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunRecall": {
+        "description": "What would be recalled differently (POL-05).",
+        "properties": {
+          "added": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changed": {
+            "description": "Probes whose answer differs.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "differences": {
+            "description": "The probes that differ, at most fifty.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDryRunProbe"
+            },
+            "type": "array"
+          },
+          "dropped": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errors": {
+            "description": "Probes that failed under one of the policies; they count as neither same nor different.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probes": {
+            "description": "Recalls asked under each policy.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reordered": {
+            "description": "Probes with the same records in another order.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sources": {
+            "additionalProperties": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "How many of them came from each source.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "probes",
+          "sources",
+          "changed",
+          "dropped",
+          "added",
+          "reordered",
+          "errors",
+          "differences"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunRequest": {
+        "additionalProperties": false,
+        "description": "`POST /v1/policies/dry-run`: a spec to evaluate, and the bounds of the evaluation.",
+        "properties": {
+          "budget_secs": {
+            "description": "Seconds the write and recall passes may take; what is not reached is reported as\nskipped (default 120, at most 900). The regression gate starts only within it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gate": {
+            "description": "`false` leaves the regression gate out: the dry run then replays no suite.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "The most records read, newest first (default 2000, at most 20000).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_probes": {
+            "description": "The most recalls asked under each policy (default 50, at most 200).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "queries": {
+            "description": "Queries to ask under both policies, besides the suites' questions and the recorded recalls.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "show_content": {
+            "description": "Show the start of each sampled record and the text of recorded queries. Needs\n`memory:read`; a record the caller may not read is still listed by id only.",
+            "type": "boolean"
+          },
+          "since_secs": {
+            "description": "How far back the traffic is read, in seconds (default 604800, seven days; at most 90 days).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/PolicySpec",
+            "description": "The candidate. Its `scope` names its layer, as for a proposal."
+          },
+          "subjects": {
+            "description": "The subjects the suites' questions and `queries` are asked of (default: the subjects\nthe window wrote to most, at most three).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunSample": {
+        "description": "A record named by a dry run: its id and kind, and its text only when asked for and allowed.",
+        "properties": {
+          "content": {
+            "description": "The first characters of the stored text (`show_content`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunSummary": {
+        "description": "A dry run as its audit event keeps it, and as a proposal of the same spec shows it.",
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          },
+          "gate": {
+            "description": "`passed`, `failed`, `not_run` or `error`.",
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "not_reevaluable": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PolicyDryRunOutcome"
+          },
+          "probes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probes_changed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records_changed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records_examined": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "spec_hash": {
+            "type": "string"
+          },
+          "until": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "would_redact": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "would_refuse": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "would_review": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at",
+          "by",
+          "spec_hash",
+          "layer",
+          "since",
+          "until",
+          "records_examined",
+          "not_reevaluable",
+          "records_changed",
+          "would_refuse",
+          "would_review",
+          "would_redact",
+          "probes",
+          "probes_changed",
+          "gate",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunWriteChange": {
+        "description": "Records for which one decision of the write path would differ in the same way.",
+        "properties": {
+          "class": {
+            "description": "`kind`, `label`, `length`, `redaction`, `gate`, `ttl`, `retention`, `agent_private`\nor `partition`.",
+            "type": "string"
+          },
+          "count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "description": "What the running policy decides, e.g. `stored`, `committed`, `email kept`, `365 days`.",
+            "type": "string"
+          },
+          "sample": {
+            "description": "Up to five of the records, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDryRunSample"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "What the candidate would decide, e.g. `refused: kind not allowed`, `candidate (review)`,\n`email redacted`, `90 days`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "class",
+          "from",
+          "to",
+          "count",
+          "sample"
+        ],
+        "type": "object"
+      },
+      "PolicyDryRunWrites": {
+        "description": "What would be stored differently (POL-05).",
+        "properties": {
+          "changed": {
+            "description": "Records with at least one change.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changes": {
+            "description": "By class, then by what changes.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyDryRunWriteChange"
+            },
+            "type": "array"
+          },
+          "would_redact": {
+            "description": "Records in which the candidate would redact, mask or refuse more.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "would_refuse": {
+            "description": "Records the running policy stores and the candidate would refuse.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "would_review": {
+            "description": "Records the running policy commits and the candidate would hold for a reviewer.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "changed",
+          "would_refuse",
+          "would_review",
+          "would_redact",
+          "changes"
+        ],
+        "type": "object"
+      },
       "PolicyEffective": {
         "description": "`GET /v1/policies/effective`: the policy a caller runs under, and where each setting is from.",
         "properties": {
@@ -3017,6 +3716,17 @@
               "$ref": "#/components/schemas/PolicyConflict"
             },
             "type": "array"
+          },
+          "dry_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyDryRunSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest dry run of this spec, if it has one (POL-05): its window and totals, for the\napprover to read beside the conflicts. Not stored with the version: it is the dry run's\naudit event, found by the spec's hash when the version is read."
           },
           "name": {
             "type": "string"
@@ -6552,7 +7262,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.16.0"
+    "version": "1.17.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -9641,6 +10351,106 @@
         "x-stability": "stable"
       }
     },
+    "/v1/policies/dry-run": {
+      "post": {
+        "description": "Preview (1.17, POL-05). Compiles the spec in its layer and, without changing anything but the audit log (one `policy.dry_run` event), reports what it would change: for the records written in the window, each decision of the write path that differs under the candidate (a kind or label refused, a text over the limit, a category redacted, a write held for review, another retention), counted by class with a sample of record ids, and the records that could not be re-evaluated, counted by reason; for the suites' questions, the recalls recorded in the window and the `queries` passed, the records a recall would no longer return, or return anew; and the result of the regression gate an approval would run, which is not recorded as a run. Differences are not an error; a spec that does not compile is `400`. `outcome` is `no_evidence` when there was no traffic, no probe and no suite. Content is shown only with `show_content`. Needs `policy:propose`, and `memory:read` with `show_content`.",
+        "operationId": "dryRunPolicy",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyDryRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDryRun"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Evaluate a spec against recent traffic and the suites",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
+      }
+    },
     "/v1/policies/effective": {
       "get": {
         "description": "Preview. The policy a caller runs under: the tenant-wide policy with the layer of its team and its own layer merged over it (POL-06), each setting with the layer it comes from (`config`, `org`, `team:<id>`, `agent:<id>`), and the conflicts between those layers. Name a `principal`, or a `team` and an `agent` directly. Needs `policy:read`.",
@@ -9977,7 +10787,7 @@
     },
     "/v1/policies/{version}/approve": {
       "post": {
-        "description": "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Needs `policy:approve`.",
+        "description": "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Where the server's configuration asks for it (`[policy] require_dry_run`), a version without a recent dry run of the same spec is refused with `409` too (1.17, POL-05). Needs `policy:approve`.",
         "operationId": "approvePolicy",
         "parameters": [
           {

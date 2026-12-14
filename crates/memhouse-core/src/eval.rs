@@ -1165,6 +1165,21 @@ impl Engine {
         Ok(run)
     }
 
+    /// The gate of [`Engine::eval_gate_between`] for a policy dry run (POL-05): `candidate`
+    /// compared with `active`, the policy the caller says runs now for the layer the
+    /// candidate is of (as an approval of it would compare), on the tenant's suites, with the
+    /// same limits, and with nothing recorded. The reference's stored replay is reused when
+    /// there is one; no replay made here is kept, so none becomes a reference and the run
+    /// history holds only what approvals and operators ran. `None` when the tenant has no
+    /// suite or the gate is turned off.
+    pub async fn eval_gate_preview(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
+        if !self.cfg.eval.gate {
+            return Ok(None);
+        }
+        let suites = self.store.eval_suites(tenant).await?;
+        self.eval_gate_over(tenant, active, candidate, &suites, false).await
+    }
+
     /// The regression gate for a policy change (QUAL-05), between two policies the caller
     /// names, over the suites the caller read: `candidate` is compared with `active` on
     /// exactly `suites`, on the same items, whatever is active or registered for the tenant
@@ -1174,6 +1189,19 @@ impl Engine {
     /// exactly `active`'s version, so one made under a layer's merged policy is never the
     /// reference of another policy. `None` when `suites` is empty or the gate is turned off.
     pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+        self.eval_gate_over(tenant, active, candidate, suites, true).await
+    }
+
+    /// The gate's comparison of `candidate` with `active` on `suites`; with `record`, its
+    /// replays are stored.
+    async fn eval_gate_over(
+        &self,
+        tenant: &str,
+        active: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+        record: bool,
+    ) -> anyhow::Result<Option<GateReport>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
         }
@@ -1186,7 +1214,8 @@ impl Engine {
             let reusable = |r: &EvalRun| r.suite_hash == s.hash && r.policy_version == active.version && r.fingerprint == fingerprint && r.gate_passed != Some(false);
             let before = match known.into_iter().find(reusable) {
                 Some(r) => r,
-                None => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None if record => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None => self.eval_replay(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
             };
             let after = self.eval_replay(tenant, &s.suite, Some(candidate.clone()), EvalTrigger::PolicyChange).await?;
             findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
@@ -1197,7 +1226,7 @@ impl Engine {
         // passed is a reference only once its policy is activated (`Store::eval_reference`):
         // the caller's commit may still be refused, and the replay stays for the record.
         let passed = findings.iter().all(|f| f.passed);
-        for mut run in replays {
+        for mut run in replays.into_iter().filter(|_| record) {
             run.gate_passed = Some(passed);
             self.store.eval_run_put(&run).await?;
         }
