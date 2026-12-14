@@ -21,7 +21,10 @@ use memhouse_core::admin::{AdvisorReport, EvalRunInfo, EvalSuiteInfo, EvalTrend,
 use memhouse_core::caller::Caller;
 use memhouse_core::error::{self, ErrorBody, ErrorCode};
 use memhouse_core::identity::Identity;
-use memhouse_core::policy::{CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation, RollbackRequest};
+use memhouse_core::policy::{
+    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyEffective, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation,
+    RollbackRequest,
+};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_postgres::PgStore;
@@ -330,6 +333,8 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/policies/validate", post(policy_validate))
         .route("/v1/policies/diff", post(policy_diff))
         .route("/v1/policies/rollback", post(policy_rollback))
+        .route("/v1/policies/conflicts", get(policy_conflicts))
+        .route("/v1/policies/effective", get(policy_effective))
         .route("/v1/policies/{version}/approve", post(policy_approve))
         // Template packages (G24): what is installed and available; install, upgrade, rollback.
         .route("/v1/templates", get(templates))
@@ -583,8 +588,21 @@ async fn whoami(Who(c): Who) -> ApiResult<WhoAmI> {
     Ok(Json(c.whoami().await?))
 }
 
-async fn policies(Who(c): Who) -> ApiResult<PolicyStatus> {
-    Ok(Json(c.policy_status().await?))
+/// Which layer of the tenant's policy a call is about (POL-06): neither is the tenant-wide policy.
+#[derive(Deserialize, Default)]
+struct LayerParams {
+    team: Option<String>,
+    agent: Option<String>,
+}
+
+impl LayerParams {
+    fn layer(&self) -> anyhow::Result<Layer> {
+        Layer::new(self.team.as_deref(), self.agent.as_deref())
+    }
+}
+
+async fn policies(Who(c): Who, QueryParams(p): QueryParams<LayerParams>) -> ApiResult<PolicyStatus> {
+    Ok(Json(c.policy_status_layer(&p.layer()?).await?))
 }
 
 async fn policy_propose(Who(c): Who, Body(req): Body<PolicySpecRequest>) -> ApiResult<PolicySpecRecord> {
@@ -599,12 +617,34 @@ async fn policy_diff(Who(c): Who, Body(req): Body<PolicyDiffRequest>) -> ApiResu
     Ok(Json(c.policy_diff(&req).await?))
 }
 
-async fn policy_approve(Who(c): Who, PathParam(version): PathParam<u32>) -> ApiResult<CompiledPolicy> {
-    Ok(Json(c.policy_approve(version).await?))
+#[derive(Deserialize, Default)]
+struct ApproveParams {
+    /// The approver accepts that the version overrides settings of lower layers.
+    accept_conflicts: Option<bool>,
+}
+
+async fn policy_approve(Who(c): Who, PathParam(version): PathParam<u32>, QueryParams(p): QueryParams<ApproveParams>) -> ApiResult<CompiledPolicy> {
+    Ok(Json(c.policy_approve_with(version, p.accept_conflicts.unwrap_or(false)).await?))
 }
 
 async fn policy_rollback(Who(c): Who, Body(req): Body<RollbackRequest>) -> ApiResult<CompiledPolicy> {
     Ok(Json(c.policy_rollback(&req).await?))
+}
+
+async fn policy_conflicts(Who(c): Who, QueryParams(p): QueryParams<LayerParams>) -> ApiResult<PolicyConflictReport> {
+    let layer = p.layer()?;
+    Ok(Json(c.policy_conflicts(Some(&layer).filter(|l| **l != Layer::Org)).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct EffectiveParams {
+    principal: Option<String>,
+    team: Option<String>,
+    agent: Option<String>,
+}
+
+async fn policy_effective(Who(c): Who, QueryParams(p): QueryParams<EffectiveParams>) -> ApiResult<PolicyEffective> {
+    Ok(Json(c.policy_effective(p.principal.as_deref(), p.team.as_deref(), p.agent.as_deref()).await?))
 }
 
 async fn templates(Who(c): Who) -> ApiResult<memhouse_core::template_install::TemplateList> {

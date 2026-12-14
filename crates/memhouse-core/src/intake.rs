@@ -103,7 +103,25 @@ pub struct PendingRecord {
     /// See [`NewMemory::refs_from`].
     #[serde(default)]
     pub refs_from: Option<Uuid>,
+    /// How many characters the content had when the request was admitted, before redaction:
+    /// the number `write_gate.max_content_chars` was checked against then, kept so the worker
+    /// can check it against the limit in force when the record is processed (a redaction
+    /// replaces a match with a marker of another length, so the stored text's length is not
+    /// that number). Only the count: the unredacted text is never queued (TR-IN-04). Absent
+    /// on a record queued before this was kept, and on a round of a conversation, which is
+    /// cut to the limit at admission instead of being refused for its length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<usize>,
 }
+
+/// The metadata key of a record the worker rejected because a policy in force when it was
+/// processed refused what the policy it was queued under had admitted, with the setting as
+/// its value ([`REJECTED_FOR_SIZE`]). Such a rejection is of the moment, not of the
+/// content: the same content submitted again is a new write, held to the policy in force
+/// then, and not answered with this record as its duplicate.
+pub const REJECTED_FOR: &str = "rejected_for";
+/// [`REJECTED_FOR`] of a record over `write_gate.max_content_chars`.
+pub const REJECTED_FOR_SIZE: &str = "write_gate.max_content_chars";
 
 impl Proposal {
     pub fn record_ids(&self) -> Vec<Uuid> {
@@ -630,7 +648,7 @@ impl Engine {
                 let rules = if !dead {
                     None
                 } else {
-                    match self.policy_for(&p.tenant).await {
+                    match self.policy_for_actor(&p.tenant, Some(&p.actor)).await {
                         Ok(policy) => Some(policy.policy.redaction.rules()),
                         Err(pe) => {
                             tracing::error!("poison proposal {} is not set aside yet: the tenant's policy could not be read ({pe:#}); it is tried again", p.id);
@@ -730,7 +748,9 @@ impl Engine {
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
     pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
-        let policy = self.policy_for(&p.tenant).await?;
+        // The policy of the writer's layers (POL-06): the gate holds a queued write to what its
+        // author's team and agent layers require, as the request was when it was accepted.
+        let policy = self.policy_for_actor(&p.tenant, Some(&p.actor)).await?;
         let mut items: Vec<Item> = p
             .records
             .iter()
@@ -755,12 +775,30 @@ impl Engine {
         }
         // The policy in force now decides, not the one the write was queued under: a kind it no
         // longer allows is rejected before any model (classifier, embedder) sees the content.
-        for it in items.iter_mut() {
+        // So is a record longer than the limit is now, when the policy changed since it was
+        // queued (a layer lowered `max_content_chars`, POL-06): what the request's admission
+        // refuses, the worker does not embed and commit. The length is the one admission
+        // measured, of the content before redaction (`PendingRecord::chars`), not of the
+        // redacted text held here: the two checks then agree on every record. A record queued
+        // without that count (before it was kept) is not checked again rather than measured
+        // in another way. Rejected, with its audit event: the outcome is final, so the
+        // proposal is not retried into the poison path; the record is marked
+        // ([`REJECTED_FOR`]) so the same content can be written again under a limit that
+        // allows it. A round of a conversation carries no count: it is not refused for its
+        // length at admission either, but cut to it, and cutting it here would change the
+        // content its hash is of.
+        let max = policy.policy.write_gate.max_content_chars;
+        for (it, queued) in items.iter_mut().zip(&p.records) {
             let m = &mut it.rec.memory;
             if !policy.allows(m.kind) {
                 m.status = MemoryStatus::Rejected;
                 it.note = Some(format!("rejected: policy {} no longer allows {} memories", policy.version, m.kind.as_str()));
+                continue;
             }
+            let Some(chars) = queued.chars.filter(|chars| it.policy_changed && p.op != Op::Ingest && *chars > max && m.status != MemoryStatus::Rejected) else { continue };
+            m.status = MemoryStatus::Rejected;
+            m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_SIZE);
+            it.note = Some(format!("rejected: content is {chars} characters; the limit is now {max} (write_gate.max_content_chars of policy {})", policy.version));
         }
         // A promotion whose source was erased while it was queued is not written (MEM-05, GOV-07):
         // rejected here, before any model sees its content, and checked again inside the insert.

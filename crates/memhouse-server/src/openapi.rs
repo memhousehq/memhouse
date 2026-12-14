@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.15.0";
+pub const API_VERSION: &str = "1.16.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -155,6 +155,15 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let diff_res = s(g.subschema_for::<pol::PolicyDiff>());
     let compiled = s(g.subschema_for::<pol::CompiledPolicy>());
     let rollback_req = s(g.subschema_for::<pol::RollbackRequest>());
+    let conflict_report = s(g.subschema_for::<pol::PolicyConflictReport>());
+    let effective = s(g.subschema_for::<pol::PolicyEffective>());
+    // Which layer of the tenant's policy (POL-06); neither parameter is the tenant-wide policy.
+    let layer_params = || {
+        vec![
+            query_param("team", "A team's layer: the `team` attribute of principals. Not with `agent`.", json!({"type": "string"})),
+            query_param("agent", "An agent's layer: a principal id, e.g. `agent:support-bot`. Not with `team`.", json!({"type": "string"})),
+        ]
+    };
     use memhouse_core::admin as adm;
     let session = s(g.subschema_for::<adm::SessionInfo>());
     let session_closed = s(g.subschema_for::<adm::SessionClosed>());
@@ -826,14 +835,14 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/policies",
             id: "policies",
             summary: "The tenant's policy: running, versions and history",
-            description: "The compiled policy that runs now, every spec version with its status, proposer and approver, and the activations, newest first (POL-08). Needs `policy:read`.",
+            description: "The compiled policy that runs now, every spec version with its status, proposer and approver, and the activations, newest first (POL-08); `layers` lists the tenant's team and agent layers that have an active version (1.16, POL-06). With `team` or `agent`: the same for that layer, where `running` is what its callers run under. Needs `policy:read`.",
             tag: "policy",
             stability: Stable,
             body: None,
             ok: policy_status,
-            params: vec![],
+            params: layer_params(),
             idempotent: false,
-            errors: &[401, 500],
+            errors: &[400, 401, 500],
             open: false,
         },
         Op {
@@ -841,7 +850,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/policies",
             id: "proposePolicy",
             summary: "Propose a policy spec",
-            description: "Stores the spec as the tenant's next version, `proposed`; it runs only once approved (POL-03). A spec that would loosen governance, or is otherwise invalid, is refused with every problem listed and the refusal is audited (POL-04). Needs `policy:propose`.",
+            description: "Stores the spec as the tenant's next version, `proposed`; it runs only once approved (POL-03). A spec that would loosen governance, or is otherwise invalid, is refused with every problem listed and the refusal is audited (POL-04). A spec whose `scope` names a `team` or an `agent` is that layer's (1.16, POL-06): it is refused too if it would loosen a layer above it, and the conflicts with other layers found now are kept with the version (`conflicts`). Needs `policy:propose`.",
             tag: "policy",
             stability: Stable,
             body: Some(spec_req.clone()),
@@ -856,7 +865,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/policies/validate",
             id: "validatePolicy",
             summary: "Compile a spec without storing it",
-            description: "Whether the spec compiles for the caller's tenant under its governance, and the compiled policy or the violations. Needs `policy:read`.",
+            description: "Whether the spec compiles for the caller's tenant under its governance, and the compiled policy or the violations. For a team's or agent's layer (1.16, POL-06) `compiled` is what its callers would run under, and `conflicts` lists every field the spec and another active layer set differently, with the rule that decides and the layer that wins. Needs `policy:read`.",
             tag: "policy",
             stability: Stable,
             body: Some(spec_req),
@@ -886,12 +895,15 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/policies/{version}/approve",
             id: "approvePolicy",
             summary: "Approve a proposed version and activate it",
-            description: "The caller is recorded as the named approver. The spec is compiled again under the governance in force now; engines run it within seconds, without a restart. Needs `policy:approve`.",
+            description: "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Needs `policy:approve`.",
             tag: "policy",
             stability: Stable,
             body: None,
             ok: compiled.clone(),
-            params: vec![path_param("version", "The spec version, e.g. `3`.")],
+            params: vec![
+                path_param("version", "The spec version, e.g. `3`."),
+                query_param("accept_conflicts", "Approve although the version overrides settings of lower layers.", json!({"type": "boolean"})),
+            ],
             idempotent: false,
             errors: &[400, 401, 404, 409, 500],
             open: false,
@@ -901,12 +913,46 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/policies/rollback",
             id: "rollbackPolicy",
             summary: "Activate an earlier policy",
-            description: "Activates an approved version, the default policy, or (with no `to`) the policy active before the current one, if it compiles under the governance in force now. An unapproved version is refused and the refusal audited (POL-03). Needs `policy:approve`.",
+            description: "Activates an approved version, the default policy, or (with no `to`) the policy active before the current one, if it compiles under the governance in force now. An unapproved version is refused and the refusal audited (POL-03). With `team` or `agent` (1.16) the layer is rolled back instead: `default` leaves it without a policy of its own. Needs `policy:approve`.",
             tag: "policy",
             stability: Stable,
             body: Some(rollback_req),
             ok: compiled,
             params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 404, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/policies/conflicts",
+            id: "policyConflicts",
+            summary: "The conflicts between the tenant's policy layers",
+            description: "Preview. Every field that two active layers of the tenant's policy (the tenant-wide policy, a team's layer, an agent's layer) set differently, with each layer's value, the rule that decides (`strictest` for governance settings, `most_specific` for tuning settings, `overridden` where an active lower layer is looser than a layer above it) and the layer that wins (POL-06). With `team` or `agent`: the conflicts that layer is part of. Needs `policy:read`.",
+            tag: "policy",
+            stability: Preview,
+            body: None,
+            ok: conflict_report,
+            params: layer_params(),
+            idempotent: false,
+            errors: &[400, 401, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/policies/effective",
+            id: "effectivePolicy",
+            summary: "The merged policy of a principal",
+            description: "Preview. The policy a caller runs under: the tenant-wide policy with the layer of its team and its own layer merged over it (POL-06), each setting with the layer it comes from (`config`, `org`, `team:<id>`, `agent:<id>`), and the conflicts between those layers. Name a `principal`, or a `team` and an `agent` directly. Needs `policy:read`.",
+            tag: "policy",
+            stability: Preview,
+            body: None,
+            ok: effective,
+            params: vec![
+                query_param("principal", "A principal id: its team's layer and its own are merged.", json!({"type": "string"})),
+                query_param("team", "A team, instead of a principal.", json!({"type": "string"})),
+                query_param("agent", "An agent (a principal id), with or without `team`.", json!({"type": "string"})),
+            ],
             idempotent: false,
             errors: &[400, 401, 404, 500],
             open: false,

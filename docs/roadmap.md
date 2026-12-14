@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 110 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 113 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -85,6 +85,11 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   tenant on both profiles, through the policy versioning and the regression gate, each step
   audited; the five built-in templates as packages compiled into the binary
   ([templates.md](templates.md));
+- policy layers (G24 part 2, API 1.16, schema v15): under the tenant's policy a layer per team
+  and per agent that may only tighten it, merged per caller (strictest for governance
+  settings, most specific for tuning), with every conflict between layers reported at compile
+  time with its winning rule; `memhouse policy … --team | --agent`, `policy conflicts`,
+  `policy effective` ([policy.md](policy.md#layers-tenant-team-agent));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -186,7 +191,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 110 / 110 (13 December 2026, G24 part 1) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 113 / 113 (13 December 2026, G24 part 2) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3393,7 +3398,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: the first deliverable is done, 13 December 2026)
+- [ ] **Done** (in progress: template packages and layered policies are done, 13 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3403,7 +3408,7 @@ hosted checks; what changed:
   - [x] template package format, signing and registry (local directory first) (13 December 2026)
   - [x] added: install, upgrade and rollback of a package for a tenant on both profiles (schema v14, `mh_template_install`), the `/v1/templates` routes (API 1.15, preview) and three governance checks (13 December 2026)
   - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites)
-  - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
+  - [x] added: layered policies (org, team, agent) with conflict detection (POL-06): schema v15, API 1.16, `memhouse policy … --team | --agent`, `policy conflicts`, `policy effective`, three governance checks (13 December 2026)
   - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
   - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
@@ -3491,6 +3496,97 @@ hosted checks; what changed:
     detection (POL-06), `memhouse policy dry-run` (POL-05), plain-language authoring
     (POL-02), support v2 with commitments (TPL-02, TR-TPL-05), the sales and success v2
     content (TPL-08), the starter suites inside the packages, and "Done when".
+- **Result (2026-12-13), part 2:** layered policies with conflict detection (POL-06). The
+  rest of the goal (POL-02, POL-05, TPL-02, TR-TPL-05, TPL-08, the suites) is not started.
+  - **Built.** A spec's `scope` may name a `team` or an `agent` beside the tenant
+    ([policy.md](policy.md#layers-tenant-team-agent)); it is then that layer of the tenant's
+    policy, and the tenant-wide policy (what existed, and what a template installs) is the
+    org layer. "Org" is the tenant: there is no level above it. A team is the `team`
+    attribute principals already had, an agent a principal id; a principal has one team, so
+    a caller is under at most three layers. Each layer has its own activations and rollback
+    through the functions and tables of G08; version numbers stay the tenant's. Schema v15,
+    expand-only: `mh_policy_activation.layer` (empty for the org layer, so every earlier row
+    is what it was) and `mh_policy_spec.conflicts`, on both stores, with the SQLite upgrade
+    step and the migration kit's table lists.
+  - **Merge** (`core/src/policy/layers.rs`): for a caller the fields the specs set are merged
+    from the org layer down, one rule per field, then compiled as one spec under governance.
+    Governance fields take the strictest value whatever the layers say (`memory_types.allowed`
+    and `language.enabled` the narrower list; denied labels, redaction categories and
+    untrusted sources the longer one; `admission`, `max_content_chars`, `audit_reads`,
+    `redaction.actions.<category>`, `types.<kind>.gate`, `agent_private` and `approver` by
+    their order). Tuning fields (`ranking.*`, `dedup_threshold`, `corrections`, a type's
+    `partition`) take the most specific layer that sets them. Retention is the org layer's:
+    a team's or agent's spec that sets it does not compile. The merged policy has the version
+    `layers-<hash>`, names its layers, is kept in `mh_policy` and is what records and traces
+    name. `Engine::policy_for_actor` resolves it from the authenticated principal on the
+    write path (also when a queued write is processed), in the access decision and on recall,
+    from a cache per (team, agent) that is dropped on any activation in the tenant and
+    confirmed against the store every 2 seconds, as the tenant's policy is.
+  - **Conflicts.** `Engine::policy_check` compiles a spec against the layers active at that
+    moment and reports every field it and another layer both set differently, with both
+    values, the rule (`strictest`, `most_specific`, `refused`, `overridden`) and the winning
+    layer. A lower layer that would loosen an upper one is a violation, refused and audited
+    as before. A new version of an upper layer that makes a setting of an active lower layer
+    void reports it as `overridden`; the conflicts are stored with the proposal, and the
+    approval is refused (`409`) without `--accept-conflicts` / `accept_conflicts=true`, which
+    the approval's audit event then records. `policy.propose`, `policy.approve`,
+    `policy.rollback` and `policy.reject` name their layer.
+  - **Commands and routes.** `--team` and `--agent` on every `memhouse policy` command,
+    `policy approve --accept-conflicts`, `policy conflicts`, `policy effective --principal`.
+    API 1.16.0: `team` and `agent` on `GET /v1/policies`, in the diff and rollback bodies,
+    `accept_conflicts` on the approval, `conflicts` on a validation and a spec version, and
+    as preview `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; the generated
+    SDK clients follow.
+  - **What differs from the plan, decided in the session that built it.** No report of
+    "sibling" team layers that disagree: a principal has one team in the identity model, so
+    two team layers never meet in one request, and a second team per principal was not added.
+    Retention cannot be set in a team's or agent's layer (it would promise what the tenant's
+    purge does not do; `[[retention.scopes]]` in the org layer is the way). A rollback of an
+    upper layer is not held up by what it overrides: its audit event names it. The two new
+    routes are `/v1/policies/conflicts` and `/v1/policies/effective`, beside the other policy
+    routes. Policy permissions stay per tenant: there is no permission per layer.
+  - **Verified.** Unit tests of the merge rule of each field class, of each kind of
+    conflict, of a layer that does not merge, and that no layer leaves the policy and its
+    version as they were (`policy/layers.rs`); through the engine on SQLite each layer's
+    history and rollback, refusals, a caller held to its layer and another not, the cache
+    after an activation, and an overriding change with and without acknowledgement
+    (`store-sqlite/tests/policy_layers.rs`); the upgrade of a version 14 SQLite file
+    (`store-sqlite/src/migrate.rs`); the routes (`server/tests/policy_layers.rs`); the
+    commands that need no database (`cli/tests/policy.rs`); the migration kit moves a layer's
+    activation and a spec's conflicts. Three governance checks,
+    `policy_layers_tighten_only`, `policy_conflicts_reported` and
+    `policy_override_acknowledged`, and the new operations in `api_contract`: **governance
+    113 of 113 checks on Postgres, and 108 of 108 applicable on a throwaway SQLite file** (5
+    not applicable, as before), both run on 13 December 2026 with this build, before a last
+    change to the line `memhouse policy approve` prints; `min_checks` in
+    `bench/baselines.json` is 113 (set by hand). The Postgres run upgraded the local
+    benchmark database from schema 14 to 15, the only upgrade of an existing Postgres
+    database that was exercised.
+  - **Not done, not verified.** The benchmark guard (T1, or the T2 this goal names) and
+    `cargo xtask ci` were not run for this entry, nor the SDKs' own tests or the end-to-end
+    script. No latency measurement of the layered path was made: a caller under a layer
+    costs one more cached lookup per operation, and one principal read per caller every 2
+    seconds where a team has a layer. The regression gate on a layer was first exercised with a
+    tenant that has suites after the review of this part (a layer's candidate is compared
+    with the layer's running policy; `store-sqlite/tests/policy_layers.rs`). The `memhouse policy` commands that open a database
+    (validate, propose, approve with and without `--accept-conflicts`, status, conflicts,
+    effective, diff, show, rollback, for a team and an agent) were run by hand once on a
+    throwaway SQLite file, not on Postgres; their automated test
+    covers what needs no database, and the engine functions they call are what the other
+    tests run. Two approvals in different layers at the same moment: since the review of this
+    part each is written only while the layers are the ones it was checked against (each by
+    its last activation; an agent's layer also only while the agent is in the team it was
+    checked in), so the second is refused with `409` and made again; the merge takes the
+    strictest value either way. A principal moved to another team is not a policy command and
+    is not gated: it runs under the strictest merge of its new layers at once, an upper
+    layer's approval having reported what it overrides in every agent's layer whoever is in
+    which team, and the combination is not replayed by the regression gate ([policy.md](policy.md#conflicts)).
+    Background work without a caller (enrichment, retention, staleness) and the choice of a
+    type's approver at review time follow the tenant's policy, not the author's layer. The
+    console shows the org layer only. A template install cannot acknowledge an override of a
+    lower layer. Still open in this goal: `memhouse policy dry-run` (POL-05), plain-language
+    authoring (POL-02), support v2 with commitments (TPL-02, TR-TPL-05), the sales and
+    success v2 content (TPL-08), the starter suites inside the packages, and "Done when".
 
 #### G25 — Economics, consolidation and re-embedding
 

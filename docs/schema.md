@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **14** (`mh_meta.schema_version`). Version 1 to 13 databases upgrade in place on
+Schema version **15** (`mh_meta.schema_version`). Version 1 to 14 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -24,7 +24,8 @@ opened by one build at a time, and an older build refuses a newer file. Version 
 three new tables, none of them memory. Version 13 added
 [context providers and their external-id map](#provider-and-external-id-map): two new tables,
 neither of them memory. Version 14 added [template installs](#template-install): one new
-table, which is not memory.
+table, which is not memory. Version 15 added [policy layers](#policy): the layer of a policy
+activation and the conflicts of a proposed spec, two columns on the policy tables of version 5.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -210,6 +211,26 @@ names the policy that admitted it; records from before v2 carry `legacy-v1`.
 The specs a compiled policy comes from, their approval and their activations are kept per tenant
 (v5) and are not exported: a spec is configuration, not memory.
 
+From version 15 (G24, POL-06) a tenant's policy has [layers](policy.md#layers-tenant-team-agent):
+the tenant-wide policy, one per team and one per agent. A spec says which layer it is for in its
+own `scope`, and its version number is the tenant's over all layers. Two things were added:
+
+- **the layer of an activation**: empty for the tenant-wide policy, `team:<id>` or `agent:<id>`
+  for a layer. The policy that runs in a layer is the one its last activation names. Every
+  activation written before version 15 has the empty layer, which is what it was: the
+  tenant-wide policy;
+- **the conflicts of a spec**: the fields the spec and another layer set differently when it
+  was proposed, each with both values, the rule that decides and the winning layer, as JSON.
+  Absent on specs proposed before version 15 and on those that had none.
+
+A compiled policy merged from layers has the version `layers-<hash>` and lists the layers in
+its body (`layers`); it is kept and exported like every compiled policy.
+
+Version 15 is expand-only: one column with a default and one nullable column, and an index.
+The statements of a version 14 build still fit it; as with every version, an older build
+refuses a database a newer one has opened, so stop or drain the older build first. To go back,
+restore the backup taken before the upgrade.
+
 ## Request key
 
 `{tenant, key, subject, operation, request_hash, response, created_at}`. A write with a key that
@@ -338,11 +359,12 @@ A tenant has at most one `active` install: on Postgres and on SQLite a partial u
 (`mh_template_install_active_idx`) holds that whatever a caller asks for. Every change of a
 tenant's installs is one transaction (`Store::template_commit`) that takes the tenant's lock
 (an advisory lock on Postgres, after the tenant's erasure lock, shared; the write lock on
-SQLite), checks that the tenant's active install, its last policy activation
-(`mh_policy_activation.id`, not only the version it names), each suite the command replaces,
-removes or keeps, and the set of suites the regression gate replayed still are what the
-command read, and then writes the command's policy version with its approval and
-activation (`mh_policy_spec`, `mh_policy_activation`), its suites (`mh_eval_suite`), its
+SQLite), checks that the tenant's active install, the last activation of its tenant-wide
+policy (`mh_policy_activation.id`, not only the version it names; and, for a command that
+changes the policy, the active version of each team and agent layer), each suite the command
+replaces, removes or keeps, and the set of suites the regression gate replayed still are
+what the command read, and then writes the command's policy version with its approval and
+activation in the org layer (`mh_policy_spec`, `mh_policy_activation`), its suites (`mh_eval_suite`), its
 install rows and all of its audit events, or nothing
 ([templates.md](templates.md#one-transaction)). On Postgres the policy and suite writes of
 `memhouse policy` and `memhouse eval` take the same lock, so they go before or after such a
@@ -373,7 +395,7 @@ rest. To go back, restore the backup taken before the upgrade.
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |
-| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom; a trigger refuses a version that is not approved) |
+| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom; a trigger refuses a version that is not approved). From v15: `mh_policy_activation.layer` (`text NOT NULL DEFAULT ''`, with the index `mh_policy_activation_layer_idx` on tenant, layer and id) and `mh_policy_spec.conflicts` (`jsonb`, nullable; `TEXT` holding JSON on SQLite) |
 | Intake queue (v6, not exported) | `mh_intake` (the proposal's id, a `seq` for per-subject order, tenant, subject, record ids, writer, user, source and scope for erasure, `status` `pending`, `running`, `done` or `dead`, attempts, lease, the redacted proposal as JSON until it is stored, its outcome, error, embedder with the same guard trigger as `mh_memory`); erased with the subject or tenant, by user, agent or source, pruned after `intake.keep_done_secs` |
 | Evaluation (v8, not exported) | `mh_eval_suite` (tenant, name, hash, the suite as JSON, who added it) and `mh_eval_run` (id, tenant, suite, suite hash, policy version, trigger, the run as JSON: counts, metrics, per-conversation counts, record outcomes, engine fingerprint); erased with the tenant ([evaluation.md](evaluation.md)) |
 | Grants (v7, not exported) | `mh_grant` (id, tenant, grantor and grantee agents, subject pattern, kinds, who created it, expiry, revocation); erased with the tenant. v7 also adds two partial indexes on `mh_memory`: on `metadata -> 'promoted_from'` (what was promoted from a record) and on `(tenant, subject, scope_session)` (a session's records) |

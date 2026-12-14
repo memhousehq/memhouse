@@ -16,7 +16,8 @@ use crate::error;
 use crate::identity::{perm, Identity, PrincipalKind, TokenResponse, Via};
 use crate::policy::{Approver, Partition, TypeGate};
 use crate::policy::{
-    CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget, PolicyValidation, RollbackRequest,
+    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyEffective, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget,
+    PolicyValidation, RollbackRequest,
 };
 use crate::types::*;
 use serde_json::json;
@@ -50,7 +51,7 @@ impl Caller {
     /// The tenant's policy narrows a decision further (G08): labels it denies are neither written
     /// nor read.
     async fn with_policy(&self, req: &AccessRequest, mut d: Decision) -> anyhow::Result<Decision> {
-        let policy = self.engine.policy_for(&d.tenant).await?;
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
         if let Some(l) = req.labels.iter().find(|l| policy.policy.recall.denied_labels.contains(l)) {
             d.allowed = false;
             d.rule = "policy".into();
@@ -66,18 +67,42 @@ impl Caller {
 
     /// The tenant's policies (G08).
     pub async fn policy_status(&self) -> anyhow::Result<PolicyStatus> {
-        self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
-        self.engine.policy_status(self.tenant()).await
+        self.policy_status_layer(&Layer::Org).await
     }
 
+    /// The policy of one layer of the tenant (POL-06): what runs for its callers, its versions
+    /// and its activations.
+    pub async fn policy_status_layer(&self, layer: &Layer) -> anyhow::Result<PolicyStatus> {
+        self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
+        self.engine.policy_status_layer(self.tenant(), layer).await
+    }
+
+    /// Compile a spec for its layer as the layers stand now; nothing is stored.
     pub async fn policy_validate(&self, spec: &PolicySpec) -> anyhow::Result<PolicyValidation> {
         self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
-        Ok(PolicyValidation::of(self.engine.policy_validate(self.tenant(), spec)))
+        self.engine.policy_check(self.tenant(), spec).await
     }
 
     pub async fn policy_diff(&self, req: &PolicyDiffRequest) -> anyhow::Result<PolicyDiff> {
         self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
         self.engine.policy_diff(self.tenant(), req).await
+    }
+
+    /// Every conflict between the tenant's active layers, or those of one layer (POL-06).
+    pub async fn policy_conflicts(&self, layer: Option<&Layer>) -> anyhow::Result<PolicyConflictReport> {
+        self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
+        self.engine.policy_conflicts(self.tenant(), layer).await
+    }
+
+    /// The merged policy of a principal of the tenant, or of a team and an agent named
+    /// directly, with the layer each setting comes from (POL-06).
+    pub async fn policy_effective(&self, principal: Option<&str>, team: Option<&str>, agent: Option<&str>) -> anyhow::Result<PolicyEffective> {
+        self.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
+        match principal {
+            Some(_) if team.is_some() || agent.is_some() => Err(error::invalid("name a principal, or a team and an agent, not both")),
+            Some(id) => self.engine.policy_effective_principal(self.tenant(), id).await,
+            None => self.engine.policy_effective(self.tenant(), team, agent).await,
+        }
     }
 
     /// Propose a spec; the caller is recorded as proposer.
@@ -88,14 +113,21 @@ impl Caller {
 
     /// Approve a proposed version; the caller is the named approver.
     pub async fn policy_approve(&self, version: u32) -> anyhow::Result<CompiledPolicy> {
+        self.policy_approve_with(version, false).await
+    }
+
+    /// Approve a proposed version, saying whether the caller accepts that it overrides settings
+    /// of lower layers (POL-06); the acceptance is in the approval's audit event.
+    pub async fn policy_approve_with(&self, version: u32, accept_conflicts: bool) -> anyhow::Result<CompiledPolicy> {
         self.decide(&AccessRequest::new(Operation::PolicyApprove)).await?;
-        self.engine.policy_approve(self.tenant(), version, self.who.id()).await
+        self.engine.policy_approve_with(self.tenant(), version, self.who.id(), accept_conflicts).await
     }
 
     pub async fn policy_rollback(&self, req: &RollbackRequest) -> anyhow::Result<CompiledPolicy> {
         self.decide(&AccessRequest::new(Operation::PolicyApprove)).await?;
         let to = req.to.as_deref().map(PolicyTarget::parse).transpose()?;
-        self.engine.policy_rollback(self.tenant(), to, self.who.id()).await
+        let layer = Layer::new(req.team.as_deref(), req.agent.as_deref())?;
+        self.engine.policy_rollback_layer(self.tenant(), &layer, to, self.who.id()).await
     }
 
     /// The tenant's installed template, its installs and what can be installed (TPL-01).
@@ -214,7 +246,7 @@ impl Caller {
     /// How a write of a kind enters (MEM-01): the type's gate decides who commits, and the
     /// tenant's policy whether ordinary proposals wait for review.
     async fn entry(&self, d: &Decision, kind: MemoryKind) -> anyhow::Result<Entry> {
-        let policy = self.engine.policy_for(&d.tenant).await?;
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
         let rules = policy.of(kind);
         let proposed = match policy.policy.write_gate.admission {
             Admission::Auto => Entry::ProposeAdmit,
@@ -258,7 +290,7 @@ impl Caller {
     /// A revision stays in its record's subject, so it may not turn the record into a type that
     /// is kept in its author's partition unless it is already there (ACC-10).
     async fn keeps_partition(&self, kind: MemoryKind, subject: &str) -> anyhow::Result<()> {
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         match &self.who.user {
             Some(u) if policy.of(kind).access.partition == Partition::Author && u != subject => {
                 Err(error::invalid(format!("{kind} memory is kept in its author's partition ({u}); a revision stays in its record's subject, so write it with remember")))
@@ -283,7 +315,7 @@ impl Caller {
 
     pub async fn remember(&self, mut req: RememberRequest) -> anyhow::Result<RememberResult> {
         let kind = req.kind.unwrap_or(MemoryKind::Semantic);
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         let mut subject = self.engine.subject(&req.subject);
         let mut a = AccessRequest::new(Operation::Remember);
         // ACC-10: a type kept in its author's partition is stored with the verified user it is
@@ -326,7 +358,7 @@ impl Caller {
         for id in &req.sources {
             sources.push(self.visible(Operation::Promote, *id).await?.0);
         }
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         // ACC-10: a type kept in its author's partition is not promoted into another subject's.
         if policy.of(kind).access.partition == Partition::Author {
             if let Some(u) = self.who.user.as_ref().filter(|u| **u != sources[0].subject) {
@@ -386,7 +418,7 @@ impl Caller {
         // A scope given with the revision is completed like a new write's: an agent's revision of
         // an agent-private type stays the agent's. Without one the old scope is inherited.
         if req.scope.is_some() {
-            let policy = self.engine.policy_for(self.tenant()).await?;
+            let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
             self.agent_private(&policy, kind, &mut req.scope);
         }
         let mut a = AccessRequest::new(Operation::Revise).record(&old).tenant(&req.tenant);
@@ -406,7 +438,7 @@ impl Caller {
 
     pub async fn ingest(&self, mut req: IngestRequest) -> anyhow::Result<IngestResult> {
         let subject = self.engine.subject(&req.subject);
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         self.agent_private(&policy, MemoryKind::Episodic, &mut req.scope);
         let mut a = AccessRequest::new(Operation::Ingest).subject(&subject).tenant(&req.tenant);
         a.kinds = vec![MemoryKind::Episodic];

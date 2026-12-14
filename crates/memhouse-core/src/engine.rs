@@ -469,7 +469,7 @@ impl Engine {
 
     /// A write that says where its code references come from ([`Refs`]).
     pub(crate) async fn remember_taking(&self, req: RememberRequest, entry: Entry, refs: Refs) -> anyhow::Result<RememberResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.remember", &policy, &req.actor, &req.subject);
         retryable(self.traced("remember", span, self.remember_untraced(req, entry, refs, &policy)).await)
     }
@@ -528,6 +528,8 @@ impl Engine {
             (None, Some((st, text))) => (text, Some(st)),
             _ => (req.content.clone(), req.structured.clone()),
         };
+        // What the limit was checked against: kept with the queued record, as a number.
+        let chars = content.chars().count();
         let (content, mut redactions) = self.redact(policy, &content).await?;
         let structured = match structured {
             Some(st) => Some(Structured { attrs: self.redact_attrs(policy, &st.attrs, &mut redactions).await?, record_type: st.record_type }),
@@ -566,6 +568,16 @@ impl Engine {
                 Some(id) => self.store.get(&tenant, id).await?,
                 None => None,
             };
+            // A record the worker rejected because the limit had been lowered while it was
+            // queued is no duplicate of this write: this request passed the limit in force
+            // now, so it is written. (The lookup prefers a committed or held record of the
+            // same content, so this is reached only when the rejected one is all there is.)
+            // Records rejected for what they hold or where they come from stay duplicates:
+            // the same content is rejected for the same reason again.
+            let size_rejected = stored.as_ref().is_some_and(|m| {
+                m.status == MemoryStatus::Rejected && m.metadata.get(crate::intake::REJECTED_FOR).and_then(|v| v.as_str()) == Some(crate::intake::REJECTED_FOR_SIZE)
+            });
+            let existing = existing.filter(|_| !size_rejected);
             // A held correction the gate recognised by its wording counts its repeats too.
             let counted = stored.as_ref().is_some_and(|m| m.status == MemoryStatus::Candidate && m.metadata.get("counted").is_some());
             if let Some(existing) = existing.filter(|_| !counted) {
@@ -643,7 +655,17 @@ impl Engine {
             source,
             op,
             entry,
-            records: vec![PendingRecord { memory: mem, content_hash: hash, redactions: redactions.clone(), focus: None, structured, code_refs, refs_inherited, refs_from }],
+            records: vec![PendingRecord {
+                memory: mem,
+                content_hash: hash,
+                redactions: redactions.clone(),
+                focus: None,
+                structured,
+                code_refs,
+                refs_inherited,
+                refs_from,
+                chars: Some(chars),
+            }],
             session_id: None,
             enqueued_at: now,
         };
@@ -681,7 +703,7 @@ impl Engine {
     }
 
     pub(crate) async fn ingest_with(&self, req: IngestRequest, entry: Entry) -> anyhow::Result<IngestResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.ingest", &policy, &req.actor, &req.subject);
         retryable(self.traced("ingest", span, self.ingest_untraced(req, entry, &policy)).await)
     }
@@ -794,6 +816,7 @@ impl Engine {
                 None => None,
             };
             records.push(PendingRecord {
+                chars: None,
                 memory: Memory {
                     id: Uuid::now_v7(),
                     tenant: tenant.clone(),
@@ -900,7 +923,7 @@ impl Engine {
         let budget = self.cfg.memory.recall_timeout_ms;
         let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
         // Resolved before the span opens: a refresh read is not part of the recall's statement.
-        let policy = match within(deadline, self.policy_for(&self.tenant(&req.tenant))).await {
+        let policy = match within(deadline, self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref())).await {
             Ok(p) => p,
             Err(e) => return degraded(e, t0, "recall"),
         };
@@ -1487,7 +1510,7 @@ impl Engine {
     }
 
     pub(crate) async fn revise_with(&self, req: ReviseRequest, entry: Entry) -> anyhow::Result<RememberResult> {
-        let policy = retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let policy = retryable(self.policy_for_actor(&self.tenant(&req.tenant), req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.revise", &policy, &req.actor, &None);
         retryable(self.traced("revise", span, self.revise_untraced(req, entry, &policy)).await)
     }

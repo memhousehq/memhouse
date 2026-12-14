@@ -1149,6 +1149,9 @@ pub mod evidence {
         ("template_signature", "TR-TPL-01 / PK-06 (G24)"),
         ("template_install_versioned", "TPL-01 / POL-08 (G24)"),
         ("template_tenant_bound", "TPL-01 / GOV-02 (G24)"),
+        ("policy_layers_tighten_only", "POL-06 / PR-1 (G24)"),
+        ("policy_conflicts_reported", "POL-06 (G24)"),
+        ("policy_override_acknowledged", "POL-06 (G24)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

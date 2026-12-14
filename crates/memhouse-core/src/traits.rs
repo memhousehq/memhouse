@@ -240,10 +240,25 @@ pub trait Store: Send + Sync {
     async fn eval_run_put(&self, _r: &crate::eval::EvalRun) -> anyhow::Result<()> {
         anyhow::bail!("this store keeps no evaluation runs")
     }
-    /// The newest replay of a suite's items (by hash) that did not belong to a failed gate: the
-    /// reference a gate compares with. Looked up as such, not within a page of recent runs.
+    /// The newest replay of a suite's items (by hash) under the tenant-wide policy that did
+    /// not belong to a failed gate: the reference an engine or model gate compares with.
+    /// Never a replay under a policy merged for a team or an agent (its `policy_version`
+    /// starts with `policy::LAYERED_PREFIX`): what a layer's approval measured is that
+    /// layer's, not the tenant's baseline. And never the replay of a policy change's
+    /// candidate (`eval::EvalRun::is_candidate`) whose policy was not activated: it is a
+    /// reference only if its `policy_version` is the compiled version of an activation of
+    /// the tenant-wide policy (`mh_policy_activation.compiled`, layer `''`). A gate that
+    /// passed and whose approval or template commit was then refused, or never asked for,
+    /// leaves its replay stored and not eligible. Looked up as such, not within a page of
+    /// recent runs.
     async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<crate::eval::EvalRun>> {
-        Ok(self.eval_runs(tenant, Some(suite), usize::MAX >> 1).await?.into_iter().find(|r| r.suite_hash == suite_hash && r.gate_passed != Some(false)))
+        let org = |r: &crate::eval::EvalRun| !r.policy_version.starts_with(crate::policy::LAYERED_PREFIX);
+        let activated: std::collections::HashSet<String> = self.policy_history_in(tenant, "", usize::MAX >> 1).await?.into_iter().map(|a| a.compiled).collect();
+        Ok(self
+            .eval_runs(tenant, Some(suite), usize::MAX >> 1)
+            .await?
+            .into_iter()
+            .find(|r| r.suite_hash == suite_hash && r.gate_passed != Some(false) && org(r) && (!r.is_candidate() || activated.contains(&r.policy_version))))
     }
     /// A tenant's replays, newest first, of one suite or of all.
     async fn eval_runs(&self, _tenant: &str, _suite: Option<&str>, _limit: usize) -> anyhow::Result<Vec<crate::eval::EvalRun>> {
@@ -332,7 +347,10 @@ pub trait Store: Send + Sync {
     async fn policy_put(&self, policy: &crate::format::PolicyLine) -> anyhow::Result<()>;
     /// A compiled policy body by version (`None` if never recorded).
     async fn policy_body(&self, version: &str) -> anyhow::Result<Option<serde_json::Value>>;
-    // Policy specs (G08): numbered versions per tenant, approval and activations.
+    // Policy specs (G08): numbered versions per tenant, approval and activations. From G24 a
+    // spec is for one layer of its tenant (POL-06) and an activation says which: the empty key
+    // is the tenant-wide policy, `team:<id>` and `agent:<id>` the layers under it
+    // (`policy::Layer::key`). The methods without a layer are the tenant-wide policy's.
     /// Store a spec as the tenant's next version, `proposed`.
     async fn policy_propose(
         &self,
@@ -342,20 +360,129 @@ pub trait Store: Send + Sync {
         spec_hash: &str,
         by: &str,
         note: Option<&str>,
-    ) -> anyhow::Result<crate::policy::PolicySpecRecord>;
+    ) -> anyhow::Result<crate::policy::PolicySpecRecord> {
+        self.policy_propose_with(tenant, name, spec, spec_hash, by, note, None).await
+    }
+    /// [`Store::policy_propose`], keeping the conflicts with other layers found at the proposal.
+    #[allow(clippy::too_many_arguments)]
+    async fn policy_propose_with(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+        conflicts: Option<&serde_json::Value>,
+    ) -> anyhow::Result<crate::policy::PolicySpecRecord> {
+        self.policy_propose_commit(&crate::policy::PolicyProposal {
+            tenant: tenant.to_string(),
+            name: name.to_string(),
+            spec: spec.clone(),
+            spec_hash: spec_hash.to_string(),
+            by: by.to_string(),
+            note: note.map(str::to_string),
+            conflicts: conflicts.cloned(),
+            audit: vec![],
+        })
+        .await
+    }
+    /// Store a spec as the tenant's next version, `proposed`, and write the proposal's audit
+    /// events, each with the version's number as `version` in its detail
+    /// ([`crate::policy::PolicyProposal::audit_for`]), in one transaction: both or neither.
+    async fn policy_propose_commit(&self, proposal: &crate::policy::PolicyProposal) -> anyhow::Result<crate::policy::PolicySpecRecord>;
     async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<crate::policy::PolicySpecRecord>>;
-    /// Every spec version of a tenant, oldest first.
+    /// Every spec version of a tenant, of every layer, oldest first.
     async fn policy_specs(&self, tenant: &str) -> anyhow::Result<Vec<crate::policy::PolicySpecRecord>>;
     /// Mark a `proposed` version approved and activate it, in one transaction. False if it
     /// was not `proposed`.
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+        self.policy_approve_in(tenant, "", version, approver, compiled).await
+    }
+    /// [`Store::policy_approve`], activating the version in a layer: [`Store::policy_commit`]
+    /// with no condition and no audit event.
+    async fn policy_approve_in(&self, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+        use crate::policy::{LayerChange, PolicyCommit};
+        let change = LayerChange::Approve { version };
+        self.policy_commit(&PolicyCommit {
+            tenant: tenant.into(),
+            layer: layer.into(),
+            change,
+            by: approver.into(),
+            compiled: compiled.into(),
+            if_last: None,
+            if_layers: None,
+            if_team: None,
+            audit: vec![],
+        })
+        .await
+    }
     /// Activate an approved version, or the default policy (`None`). The store refuses a
     /// version that is not approved.
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
-    /// The spec activated last, if a spec (not the default policy) is active.
+    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        self.policy_activate_in(tenant, "", version, compiled, action, by).await
+    }
+    /// [`Store::policy_activate`] in a layer; `None` leaves a team or agent layer without a
+    /// policy: [`Store::policy_commit`] with no condition and no audit event.
+    async fn policy_activate_in(&self, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        use crate::policy::{LayerChange, PolicyCommit};
+        let change = LayerChange::Activate { version, action: action.into() };
+        self.policy_commit(&PolicyCommit {
+            tenant: tenant.into(),
+            layer: layer.into(),
+            change,
+            by: by.into(),
+            compiled: compiled.into(),
+            if_last: None,
+            if_layers: None,
+            if_team: None,
+            audit: vec![],
+        })
+        .await?;
+        Ok(())
+    }
+    /// An approval or a rollback as one transaction ([`crate::policy::PolicyCommit`]). Under
+    /// the tenant's lock (the one [`Store::template_commit`] takes): check `if_last` (the
+    /// layer's last activation, id and version), `if_layers` (the last activation, id and
+    /// version, of every layer that has a version active, the tenant-wide one included) and
+    /// `if_team` (the team of the named principal of the tenant, read again inside the
+    /// transaction and compared with `policy::team_is`); check that the version's spec is
+    /// for the layer (`policy::layer_key_of` of its stored spec); then write the approval and
+    /// activation, or the activation, and every audit event. A condition that does not hold
+    /// is a conflict (`policy::activation_changed`, `policy::layers_changed`,
+    /// `policy::team_changed`). A store whose principal updates can run beside this
+    /// transaction makes them wait for it (Postgres: `principal_put` takes the tenant's
+    /// lock); a version of
+    /// another layer is `policy::wrong_layer`; a version that is not approved is not
+    /// activated. `Ok(false)` only for an approval of a version that is not `proposed`.
+    /// Whenever the result is not `Ok(true)`, nothing was written, the audit events included.
+    async fn policy_commit(&self, commit: &crate::policy::PolicyCommit) -> anyhow::Result<bool>;
+    /// The tenant-wide spec activated last, if a spec (not the default policy) is active.
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<crate::policy::PolicySpecRecord>>;
-    /// Activations, newest first.
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>>;
+    /// The spec activated last in each layer of the tenant that has one active, the
+    /// tenant-wide one included, in version order.
+    async fn policy_active_layers(&self, tenant: &str) -> anyhow::Result<Vec<crate::policy::PolicySpecRecord>>;
+    /// [`Store::policy_active_layers`] with the id of the activation each spec is active by,
+    /// from one read: what a policy command holds its commit to
+    /// (`PolicyCommit::if_layers`). Both stores read it in one statement; this default, for
+    /// a store that does not, reads each layer's last activation after the specs and fails
+    /// with `policy::layers_changed` if one is no longer of the spec read.
+    async fn policy_active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, crate::policy::PolicySpecRecord)>> {
+        let mut out = vec![];
+        for rec in self.policy_active_layers(tenant).await? {
+            match self.policy_history_in(tenant, &crate::policy::layer_key_of(&rec.spec), 1).await?.first() {
+                Some(a) if a.version == Some(rec.version) => out.push((a.id, rec)),
+                _ => return Err(crate::policy::layers_changed()),
+            }
+        }
+        Ok(out)
+    }
+    /// Activations of the tenant-wide policy, newest first.
+    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>> {
+        self.policy_history_in(tenant, "", limit).await
+    }
+    /// Activations of one layer, newest first.
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<crate::policy::PolicyActivation>>;
     /// Add a link between two subjects (an existing one is left as it is).
     async fn link_put(&self, link: &Link) -> anyhow::Result<()>;
     async fn links(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<Link>>;

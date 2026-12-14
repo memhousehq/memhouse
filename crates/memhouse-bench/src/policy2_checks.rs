@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Governance checks for layered policies (roadmap G24, POL-06). Each runs on a scratch
+//! database of the profile under test, through callers authenticated as the principals named:
+//!
+//! - `policy_layers_tighten_only` (POL-06, PR-1): a team's or an agent's layer that would
+//!   loosen the tenant's policy is refused, with nothing stored or activated and the refusal
+//!   audited; an agent under a stricter layer is held to it on writes and reads, and another
+//!   agent of the same tenant is not;
+//! - `policy_conflicts_reported` (POL-06): every conflict in a constructed set of layers is
+//!   reported with the rule that decides it and the layer that wins, and the policy that runs
+//!   is what the report says;
+//! - `policy_override_acknowledged` (POL-06): a change of the tenant's policy that makes a
+//!   setting of a lower layer void is reported with its proposal and not approved without the
+//!   approver's acknowledgement, which the audit event then carries; the stricter value runs.
+
+use crate::gov2_checks::{engine_on, scratched, verdict};
+use crate::governance::{check, Check};
+use memhouse_core::caller::Caller;
+use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
+use memhouse_core::policy::{parse_spec, ConflictRule, Layer, PolicySpec, PolicyTarget};
+use memhouse_core::types::{MemoryKind, RecallRequest, RememberRequest};
+use memhouse_core::Engine;
+use memhouse_store_postgres::PgOptions;
+use serde_json::json;
+
+type Outcome = anyhow::Result<(bool, String, String)>;
+
+/// The tenant of a scratch engine.
+const T: &str = "default";
+const BOT: &str = "agent:gov-support";
+const PEER: &str = "agent:gov-sales";
+const TEAM: &str = "team = \"support\"";
+
+pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
+    let list: Vec<(&str, &str, &str, Outcome)> = vec![
+        (
+            "policy_layers_tighten_only",
+            "POL-06 / PR-1 (G24)",
+            "A team's or an agent's policy layer that would loosen the tenant's policy is refused with nothing stored or activated, and the refusal is audited; an agent under a stricter layer is held to it on writes and reads while another agent of the tenant is not",
+            scratched(engine, "pollay", tighten_only).await,
+        ),
+        (
+            "policy_conflicts_reported",
+            "POL-06 (G24)",
+            "Every field that two policy layers (tenant, team, agent) set differently is reported with each layer's value, the rule that decides it and the layer that wins; the policy that runs for a caller under those layers is what the report says",
+            scratched(engine, "polcon", conflicts_reported).await,
+        ),
+        (
+            "policy_override_acknowledged",
+            "POL-06 (G24)",
+            "A change of the tenant's policy that overrides a setting of a lower layer is reported with its proposal and refused at approval without acknowledgement, with nothing activated; with it, the audit event names what was accepted and the stricter value runs",
+            scratched(engine, "polovr", override_acknowledged).await,
+        ),
+    ];
+    list.into_iter()
+        .map(|(id, req, title, result)| match result {
+            Ok((passed, value, detail)) => check(id, req, title, passed, value, "all", detail),
+            Err(e) => crate::governance::errored(id, req, title, "all", e),
+        })
+        .collect()
+}
+
+fn spec(scope: &str, extra: &str) -> anyhow::Result<PolicySpec> {
+    parse_spec(&format!("name = \"gov\"\n[scope]\ntenant = \"{T}\"\n{scope}\n{extra}"))
+}
+
+fn agent_scope(id: &str) -> String {
+    format!("agent = \"{id}\"")
+}
+
+/// An agent of the tenant, stored, and a caller authenticated as it.
+async fn agent(e: &Engine, id: &str, team: Option<&str>) -> anyhow::Result<Caller> {
+    let mut p = Principal::new(id, T, PrincipalKind::Agent, "bench");
+    p.team = team.map(str::to_string);
+    // The check is about the policy, not the review queue: the agents commit their writes.
+    p.can_commit = true;
+    e.store.principal_put(&p).await?;
+    Ok(e.caller(Identity { scopes: PrincipalKind::Agent.permissions(), principal: p, user: None, key_id: None, expires_at: None, via: Via::Key }))
+}
+
+fn admin(e: &Engine) -> Caller {
+    e.caller(Identity::operator(&e.cfg, "bench"))
+}
+
+async fn activate(e: &Engine, s: &PolicySpec) -> anyhow::Result<u32> {
+    let v = e.policy_propose(T, s, "bench:proposer", None).await?.version;
+    e.policy_approve(T, v, "bench:approver").await?;
+    Ok(v)
+}
+
+/// The audit details of an action for the tenant, oldest first.
+async fn events(e: &Engine, action: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    let mut all: Vec<_> = e.store.audit_log(T, 20_000).await?.into_iter().filter(|a| a.action == action).collect();
+    all.sort_by_key(|a| a.id);
+    Ok(all.into_iter().map(|a| a.detail).collect())
+}
+
+fn write(content: &str, kind: MemoryKind, labels: &[&str]) -> RememberRequest {
+    RememberRequest {
+        subject: Some("customer:gov-layers".into()),
+        content: content.into(),
+        kind: Some(kind),
+        labels: labels.iter().map(|l| l.to_string()).collect(),
+        wait: true,
+        ..Default::default()
+    }
+}
+
+/// What is stored and active of the tenant's policies, as one comparable value.
+async fn stored(e: &Engine) -> anyhow::Result<(usize, Vec<(String, u32)>)> {
+    let active = e.policy_status(T).await?;
+    let mut layers: Vec<(String, u32)> = active.layers.iter().map(|l| (l.layer.clone(), l.version)).collect();
+    layers.extend(active.active.map(|v| ("org".to_string(), v)));
+    Ok((e.policy_source.specs(T).await?.len(), layers))
+}
+
+async fn tighten_only(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let mut problems = vec![];
+    let (bot, peer) = (agent(&e, BOT, Some("support")).await?, agent(&e, PEER, None).await?);
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 400\n[recall]\ndenied_labels = [\"hr\"]\naudit_reads = true\n[types.semantic]\ngate = \"full\"")?).await?;
+    let before = stored(&e).await?;
+
+    // Every way a lower layer could loosen the tenant's policy, from a team and from an agent.
+    let loosening = [
+        (TEAM.to_string(), "[write_gate]\nmax_content_chars = 4000", "write_gate.max_content_chars"),
+        (TEAM.to_string(), "[recall]\ndenied_labels = [\"legal\"]", "recall.denied_labels"),
+        (agent_scope(BOT), "[recall]\naudit_reads = false", "recall.audit_reads"),
+        (agent_scope(BOT), "[types.semantic]\ngate = \"source\"", "types.semantic.gate"),
+        (agent_scope(BOT), "[retention]\nepisodic_days = 0", "retention"),
+    ];
+    let mut refused = 0;
+    for (scope, extra, path) in &loosening {
+        let s = spec(scope, extra)?;
+        let checked = e.policy_check(T, &s).await?;
+        if checked.valid || checked.compiled.is_some() || !checked.violations.iter().any(|v| v.path == *path) {
+            problems.push(format!("{scope} {path}: validation did not refuse it: {:?}", checked.violations));
+        }
+        match admin(&e).policy_propose(&memhouse_core::policy::PolicySpecRequest { spec: s, note: None }).await {
+            Err(err) if format!("{err:#}").contains(path) => refused += 1,
+            Err(err) => problems.push(format!("{scope} {path}: refused without naming the field: {err:#}")),
+            Ok(r) => problems.push(format!("{scope} {path}: stored as v{}", r.version)),
+        }
+    }
+    if stored(&e).await? != before {
+        problems.push(format!("a refused layer left something behind: {:?} then {:?}", before, stored(&e).await?));
+    }
+    let rejects = events(&e, "policy.reject").await?;
+    let named = rejects.iter().filter(|d| d["layer"].as_str().is_some_and(|l| l == "team:support" || l == format!("agent:{BOT}"))).count();
+    if rejects.len() != loosening.len() || named != loosening.len() {
+        problems.push(format!("{} of {} refusals audited, {named} naming their layer", rejects.len(), loosening.len()));
+    }
+
+    // A stricter layer for the agent: shorter writes, one kind, one more denied label.
+    let strict = spec(&agent_scope(BOT), "[write_gate]\nmax_content_chars = 80\n[memory_types]\nallowed = [\"semantic\"]\n[recall]\ndenied_labels = [\"hr\", \"finance\"]")?;
+    let v = e.policy_propose(T, &strict, "bench:proposer", None).await?.version;
+    // Proposed is not active (POL-03): nothing binds the agent yet.
+    let long = "The customer asked for the monthly invoice to go to the billing address on file, with the purchase order number quoted on it";
+    let held_early = bot.remember(write(long, MemoryKind::Semantic, &[])).await.is_err();
+    e.policy_approve(T, v, "bench:approver").await?;
+    let activated = events(&e, "policy.approve").await?.last().is_some_and(|d| d["layer"] == format!("agent:{BOT}") && d["version"] == v);
+    if held_early || !activated {
+        problems.push(format!("the layer bound its agent before approval ({held_early}), or its approval is not audited with its layer ({activated})"));
+    }
+
+    // Held: too long, a kind the layer does not allow, a label the layer denies.
+    let mut held = 0;
+    for (what, req) in [
+        ("a write over the layer's limit", write(&format!("{long} again"), MemoryKind::Semantic, &[])),
+        ("a kind the layer does not allow", write("The customer called about the invoice", MemoryKind::Episodic, &[])),
+        ("a label the layer denies", write("The customer's budget is confidential", MemoryKind::Semantic, &["finance"])),
+    ] {
+        match bot.remember(req.clone()).await {
+            Err(_) => held += 1,
+            Ok(r) => problems.push(format!("{what} was accepted from the agent under the layer ({:?})", r.status)),
+        }
+        // The same write from another agent of the tenant is under the tenant's policy only.
+        if let Err(err) = peer.remember(req).await {
+            problems.push(format!("{what} was refused to an agent outside the layer: {err:#}"));
+        }
+    }
+    // Reads: the peer's record labelled `finance` is not returned to the agent under the layer.
+    let ask = || RecallRequest { subject: Some("customer:gov-layers".into()), query: "What is the customer's budget?".into(), k: Some(20), ..Default::default() };
+    let seen = |r: &memhouse_core::types::RecallResult| r.hits.iter().filter(|h| h.memory.labels.iter().any(|l| l == "finance")).count();
+    let (mine, theirs) = (seen(&bot.recall(ask()).await?), seen(&peer.recall(ask()).await?));
+    if mine != 0 || theirs == 0 {
+        problems.push(format!("records labelled finance: {mine} returned to the agent under the layer (want 0), {theirs} to the other (want some)"));
+    }
+    // What the agent may still write is stamped with the merged policy, which is on record.
+    let ok = bot.remember(write("The customer's plan is called Falcon", MemoryKind::Semantic, &[])).await?;
+    let version = e.store.get(T, ok.id).await?.and_then(|m| m.provenance.policy_version).unwrap_or_default();
+    if !version.starts_with("layers-") || e.store.policy_body(&version).await?.is_none() {
+        problems.push(format!("the agent's record names policy {version:?}, which is not the merged policy on record"));
+    }
+    verdict(
+        problems,
+        format!("{refused}/{} loosening layers refused, {held}/3 writes held under the layer", loosening.len()),
+        "a team's and an agent's layer that loosen the tenant's policy were refused and audited with nothing stored; the agent under a stricter layer was held to it on writes and reads, the other agent was not",
+    )
+}
+
+async fn conflicts_reported(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let mut problems = vec![];
+    agent(&e, BOT, Some("support")).await?;
+    agent(&e, PEER, None).await?;
+    // Three layers that disagree on governance settings (each lower one stricter) and on
+    // tuning settings, and agree on one field, which is no conflict.
+    activate(
+        &e,
+        &spec("", "[write_gate]\nmax_content_chars = 4000\n[types.semantic]\ngate = \"full\"\n[recall]\ndenied_labels = [\"hr\"]\n[ranking]\ndefault_k = 8\nrecency_weight = 0.1\n[memory_types]\nallowed = [\"semantic\", \"preference\", \"episodic\"]")?,
+    )
+    .await?;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000\n[types.semantic]\ngate = \"confirmation\"\n[recall]\ndenied_labels = [\"hr\", \"legal\"]\n[ranking]\ndefault_k = 12\nrecency_weight = 0.1")?).await?;
+    activate(&e, &spec(&agent_scope(BOT), "[write_gate]\nmax_content_chars = 2000\n[ranking]\ndefault_k = 4\n[memory_types]\nallowed = [\"semantic\", \"preference\"]")?).await?;
+    let (team, bot) = ("team:support".to_string(), format!("agent:{BOT}"));
+    // (field, upper layer, lower layer, rule, winner, effective value)
+    let expected = [
+        ("memory_types.allowed", "org", bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(["semantic", "preference"])),
+        // The tenant's layer and the agent's are a pair of their own where the team's is
+        // between them: every pair of layers that differ is in the report.
+        ("ranking.default_k", "org", bot.as_str(), ConflictRule::MostSpecific, bot.as_str(), json!(4)),
+        ("write_gate.max_content_chars", "org", bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(2000)),
+        ("ranking.default_k", team.as_str(), bot.as_str(), ConflictRule::MostSpecific, bot.as_str(), json!(4)),
+        ("write_gate.max_content_chars", team.as_str(), bot.as_str(), ConflictRule::Strictest, bot.as_str(), json!(2000)),
+        ("ranking.default_k", "org", team.as_str(), ConflictRule::MostSpecific, team.as_str(), json!(12)),
+        ("recall.denied_labels", "org", team.as_str(), ConflictRule::Strictest, team.as_str(), json!(["hr", "legal"])),
+        ("types.semantic.gate", "org", team.as_str(), ConflictRule::Strictest, team.as_str(), json!("confirmation")),
+        ("write_gate.max_content_chars", "org", team.as_str(), ConflictRule::Strictest, team.as_str(), json!(3000)),
+    ];
+    let report = admin(&e).policy_conflicts(None).await?;
+    let mut found = 0;
+    for (path, upper, lower, rule, winner, effective) in &expected {
+        match report.conflicts.iter().find(|c| c.path == *path && c.upper == *upper && c.lower == *lower) {
+            Some(c) if c.rule == *rule && c.winner == *winner && c.effective == *effective && !c.reason.is_empty() => found += 1,
+            Some(c) => problems.push(format!("{path} between {upper} and {lower}: reported as {c}")),
+            None => problems.push(format!("{path} between {upper} and {lower} is not reported")),
+        }
+    }
+    if report.conflicts.len() != expected.len() {
+        problems.push(format!(
+            "{} conflicts reported, {} constructed: {:?}",
+            report.conflicts.len(),
+            expected.len(),
+            report.conflicts.iter().map(|c| c.to_string()).collect::<Vec<_>>()
+        ));
+    }
+    // The policy that runs is what the report says: for each conflict, the field's value in
+    // the merged policy of a caller under both layers is the reported one.
+    let under_agent = admin(&e).policy_effective(Some(BOT), None, None).await?;
+    let under_team = admin(&e).policy_effective(None, Some("support"), None).await?;
+    for c in &report.conflicts {
+        let merged = if c.lower == bot { &under_agent } else { &under_team };
+        let field = merged.fields.iter().find(|f| f.path == c.path);
+        if field.map(|f| &f.value) != Some(&c.effective) || field.map(|f| f.layer.as_str()) != Some(c.winner.as_str()) {
+            problems.push(format!("{}: the report says {} from {}, the merged policy has {:?}", c.path, c.effective, c.winner, field));
+        }
+    }
+    // And it is the policy the engine runs for that principal, not only a report.
+    let running = e.policy_for_actor(T, Some(BOT)).await?;
+    let p = &running.policy;
+    let as_reported = running.version == under_agent.policy.version
+        && (p.write_gate.max_content_chars, p.ranking.default_k, p.recall.denied_labels.len()) == (2000, 4, 2)
+        && p.memory_types.allowed == vec![MemoryKind::Semantic, MemoryKind::Preference]
+        && p.types.semantic.gate == memhouse_core::policy::TypeGate::Confirmation;
+    let untouched = e.policy_for_actor(T, Some(PEER)).await?.version == e.policy_for(T).await?.version;
+    if !as_reported || !untouched {
+        problems.push(format!(
+            "the engine runs {} for the agent (reported: {}), and an agent outside the layers is on the tenant's policy: {untouched}",
+            running.version, under_agent.policy.version
+        ));
+    }
+    // One layer's conflicts: those it is part of.
+    let of_agent = admin(&e).policy_conflicts(Some(&Layer::Agent(BOT.into()))).await?.conflicts.len();
+    if of_agent != 5 {
+        problems.push(format!("{of_agent} conflicts reported for the agent's layer, 5 constructed"));
+    }
+    verdict(
+        problems,
+        format!("{found}/{} conflicts reported with their winning rule", expected.len()),
+        "every conflict between the tenant's, the team's and the agent's layer was reported with the rule that decides it and the layer that wins, and the merged policy the engine runs has the reported values",
+    )
+}
+
+async fn override_acknowledged(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let mut problems = vec![];
+    agent(&e, BOT, Some("support")).await?;
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000")?).await?;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000")?).await?;
+    let before = e.policy_for(T).await?.version.clone();
+
+    // The tenant tightens below what the team set.
+    let rec = admin(&e).policy_propose(&memhouse_core::policy::PolicySpecRequest { spec: spec("", "[write_gate]\nmax_content_chars = 2000")?, note: None }).await?;
+    let reported = rec.conflicts.len() == 1 && rec.conflicts[0].rule == ConflictRule::Overridden && rec.conflicts[0].lower == "team:support" && rec.conflicts[0].winner == "org";
+    let kept = e.policy_source.spec(T, rec.version).await?.is_some_and(|r| r.conflicts == rec.conflicts);
+    if !reported || !kept {
+        problems.push(format!("the proposal does not report what it overrides ({reported}) or it is not kept with the version ({kept}): {:?}", rec.conflicts));
+    }
+    let unacknowledged = admin(&e).policy_approve(rec.version).await;
+    let status = e.policy_status(T).await?;
+    let refused = unacknowledged.as_ref().is_err_and(|err| format!("{err:#}").contains("write_gate.max_content_chars"));
+    if !refused || status.active != Some(1) || status.running.version != before || e.policy_source.spec(T, rec.version).await?.is_some_and(|r| r.approved_by.is_some()) {
+        problems.push(format!("approval without acknowledgement: refused {refused}, active {:?}, running {}", status.active, status.running.version));
+    }
+    let rejected = events(&e, "policy.reject").await?;
+    if !rejected.last().is_some_and(|d| d["reason"] == "overrides_lower_layers" && d["conflicts"][0]["lower"] == "team:support") {
+        problems.push(format!("the refusal is not audited with what it would override: {rejected:?}"));
+    }
+    // The team's callers still run what the team set.
+    let still = e.policy_for_actor(T, Some(BOT)).await?.policy.write_gate.max_content_chars;
+
+    admin(&e).policy_approve_with(rec.version, true).await?;
+    let approved = events(&e, "policy.approve").await?;
+    let accepted = approved.last().is_some_and(|d| {
+        d["version"] == rec.version && d["accepted_conflicts"][0]["path"] == "write_gate.max_content_chars" && d["accepted_conflicts"][0]["lower"] == "team:support"
+    });
+    let now = e.policy_for_actor(T, Some(BOT)).await?.policy.write_gate.max_content_chars;
+    let status = e.policy_status(T).await?;
+    let marked = status.layers.len() == 1 && status.layers[0].overridden.len() == 1;
+    if !accepted || (still, now) != (3000, 2000) || !marked {
+        problems.push(format!("with acknowledgement: audited {accepted}, the team's limit {still} then {now} (want 3000 then 2000), the layer shown as overridden: {marked}"));
+    }
+    // The overridden version no longer compiles in its layer: it cannot be activated again.
+    let again = e.policy_rollback_layer(T, &Layer::Team("support".into()), Some(PolicyTarget::Version(2)), "bench:approver").await;
+    if again.is_ok() {
+        problems.push("the overridden version of the team's layer was activated again under the stricter tenant policy".into());
+    }
+    verdict(
+        problems,
+        format!("refused without acknowledgement: {refused}; accepted and audited with it: {accepted}"),
+        "the tenant's change that overrides the team's layer was reported with its proposal, refused without acknowledgement with nothing activated, and approved with it: audited, the stricter value running, the layer shown as overridden",
+    )
+}

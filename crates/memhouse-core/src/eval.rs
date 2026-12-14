@@ -476,6 +476,19 @@ pub struct EvalRun {
     pub gate_passed: Option<bool>,
 }
 
+impl EvalRun {
+    /// Whether this is the replay of a policy change's candidate: made for a regression
+    /// gate between two policies (`policy_change`) and carrying that gate's decision. The
+    /// other replay of such a gate, of the policy that ran, carries none; a replay of
+    /// `memhouse eval gate` (`model_change`) ran under the running policy. A candidate may
+    /// never have been activated (its approval or template commit was refused after the
+    /// gate passed), so it is a later gate's reference only once its policy version is one
+    /// the tenant activated ([`crate::Store::eval_reference`]).
+    pub fn is_candidate(&self) -> bool {
+        self.trigger == EvalTrigger::PolicyChange && self.gate_passed.is_some()
+    }
+}
+
 /// A suite a tenant registered (QUAL-04): replayed on demand and before a policy is approved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StoredSuite {
@@ -1152,26 +1165,14 @@ impl Engine {
         Ok(run)
     }
 
-    /// The regression gate for a policy change (QUAL-05): replay every suite of the tenant under
-    /// the active policy and under `candidate`, on the same items, and compare. Both runs are
-    /// stored. `None` when the tenant has no suite or the gate is turned off.
-    pub async fn eval_gate_policy(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
-        if !self.cfg.eval.gate {
-            return Ok(None);
-        }
-        let suites = self.store.eval_suites(tenant).await?;
-        if suites.is_empty() {
-            return Ok(None);
-        }
-        let active = self.policy_for(tenant).await?;
-        self.eval_gate_between(tenant, active, candidate, &suites).await
-    }
-
-    /// The regression gate between two policies the caller names, over the suites the caller
-    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
-    /// or registered for the tenant by now. For a caller that commits the change under the
-    /// condition that both still are the tenant's (a template command). `None` when `suites`
-    /// is empty or the gate is turned off.
+    /// The regression gate for a policy change (QUAL-05), between two policies the caller
+    /// names, over the suites the caller read: `candidate` is compared with `active` on
+    /// exactly `suites`, on the same items, whatever is active or registered for the tenant
+    /// by now, and the replays are stored. For a caller that commits the change under the
+    /// condition that the reference still is what runs (an approval, for the layer it is of;
+    /// a template command). A stored replay is reused as the reference only if it ran under
+    /// exactly `active`'s version, so one made under a layer's merged policy is never the
+    /// reference of another policy. `None` when `suites` is empty or the gate is turned off.
     pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
@@ -1192,7 +1193,9 @@ impl Engine {
             replays.push(after);
         }
         // The gate is one decision over all suites: every replay made for it carries that
-        // decision, so none of a refused change's replays is a reference later.
+        // decision, so none of a refused change's replays is a reference later. One that
+        // passed is a reference only once its policy is activated (`Store::eval_reference`):
+        // the caller's commit may still be refused, and the replay stays for the record.
         let passed = findings.iter().all(|f| f.passed);
         for mut run in replays {
             run.gate_passed = Some(passed);
@@ -1210,8 +1213,10 @@ impl Engine {
         let limits = self.cfg.eval.limits();
         let (mut findings, mut before_policy, mut replays) = (vec![], None, vec![]);
         for s in &suites {
-            // The reference: the last replay of these items that did not belong to a failed
-            // gate, however many failed ones came after it, so a failed gate fails again.
+            // The reference: the last replay of these items under the tenant-wide policy that
+            // did not belong to a failed gate, however many failed ones came after it, so a
+            // failed gate fails again. A replay a team's or agent's approval stored ran under
+            // that layer's merged policy and is no baseline of the engine (POL-06).
             let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?;
             let now = self.eval_replay(tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let compared = last.is_some();

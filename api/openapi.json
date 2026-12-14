@@ -255,7 +255,7 @@
             "$ref": "#/components/schemas/CompiledPolicyBody"
           },
           "version": {
-            "description": "`gov-<hash>` for the default policy, `policy-v<n>-<hash>` for an approved spec,\n`draft-<hash>` for one only validated. The hash is of the body, so equal policies get\nequal versions on every node.",
+            "description": "`gov-<hash>` for the default policy, `policy-v<n>-<hash>` for an approved spec,\n`draft-<hash>` for one only validated, `layers-<hash>` for a tenant's policy with a team\nor agent layer merged over it. The hash is of the body, so equal policies get equal\nversions on every node.",
             "type": "string"
           }
         },
@@ -280,6 +280,13 @@
               "array",
               "null"
             ]
+          },
+          "layers": {
+            "description": "The team and agent layers merged over the tenant's policy (POL-06), in the order they\nwere applied. Absent for the tenant-wide policy, whose hash is therefore what it was.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyLayerRef"
+            },
+            "type": "array"
           },
           "memory_types": {
             "$ref": "#/components/schemas/PolicyMemoryTypes"
@@ -2124,11 +2131,18 @@
             "format": "int64",
             "type": "integer"
           },
+          "layer": {
+            "description": "The layer the activation is of (`team:<id>`, `agent:<id>`); absent for the tenant's policy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tenant": {
             "type": "string"
           },
           "version": {
-            "description": "The spec version activated; absent for the default policy.",
+            "description": "The spec version activated; absent for the default policy (for a layer: no policy).",
             "format": "uint32",
             "minimum": 0,
             "type": [
@@ -2164,6 +2178,106 @@
         ],
         "type": "object"
       },
+      "PolicyConflict": {
+        "description": "One field that two layers set differently, and what decides it (POL-06).",
+        "properties": {
+          "effective": {
+            "description": "What runs for a caller under both layers."
+          },
+          "lower": {
+            "description": "The layer below (`team:<id>`, `agent:<id>`) and what it sets.",
+            "type": "string"
+          },
+          "lower_value": true,
+          "path": {
+            "description": "The spec field, e.g. `write_gate.max_content_chars` or `redaction.actions.card`.",
+            "type": "string"
+          },
+          "potential": {
+            "description": "Set where the lower layer's agent is not a member of the upper layer's team now: the\nentry applies if the agent is or becomes a member. Reported with the team's proposal\nand recorded with its approval, which does not need the approver's word for it.",
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/PolicyConflictRule"
+          },
+          "upper": {
+            "description": "The layer above (`org`, `team:<id>`) and what it sets.",
+            "type": "string"
+          },
+          "upper_value": true,
+          "winner": {
+            "description": "The layer whose value decides.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "upper",
+          "upper_value",
+          "lower",
+          "lower_value",
+          "rule",
+          "winner",
+          "effective",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "PolicyConflictReport": {
+        "description": "`GET /v1/policies/conflicts`: every conflict between the tenant's active layers.",
+        "properties": {
+          "conflicts": {
+            "description": "In layer and path order.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "warnings": {
+            "description": "Layers that are active but not applied as written, and why.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tenant",
+          "conflicts"
+        ],
+        "type": "object"
+      },
+      "PolicyConflictRule": {
+        "description": "Which rule decides a conflict between two layers.",
+        "oneOf": [
+          {
+            "const": "strictest",
+            "description": "A governance field: the stricter value wins, here the lower layer's.",
+            "type": "string"
+          },
+          {
+            "const": "most_specific",
+            "description": "A tuning field: the most specific layer wins (agent, then team, then org).",
+            "type": "string"
+          },
+          {
+            "const": "refused",
+            "description": "The lower layer would loosen the upper one: its spec does not compile.",
+            "type": "string"
+          },
+          {
+            "const": "overridden",
+            "description": "An active lower layer is looser than the upper one: the upper value wins and the lower\nlayer's setting has no effect.",
+            "type": "string"
+          }
+        ]
+      },
       "PolicyDiff": {
         "description": "The settings that differ between two compiled policies.",
         "properties": {
@@ -2192,6 +2306,13 @@
         "additionalProperties": false,
         "description": "`POST /v1/policies/diff`: two policies to compare.",
         "properties": {
+          "agent": {
+            "description": "Compare within an agent's layer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "from": {
             "description": "`default` or a version (`3`, `v3`); absent: the policy running now.",
             "type": [
@@ -2210,6 +2331,13 @@
             ],
             "description": "A spec to compare, compiled but not stored."
           },
+          "team": {
+            "description": "Compare within a team's layer: `from` defaults to what runs for that team.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "to": {
             "description": "`default` or a version; give this or `spec`.",
             "type": [
@@ -2218,6 +2346,143 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PolicyEffective": {
+        "description": "`GET /v1/policies/effective`: the policy a caller runs under, and where each setting is from.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conflicts": {
+            "description": "The conflicts between the layers merged here.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyEffectiveField"
+            },
+            "type": "array"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/CompiledPolicy"
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tenant",
+          "policy",
+          "fields",
+          "conflicts"
+        ],
+        "type": "object"
+      },
+      "PolicyEffectiveField": {
+        "description": "One setting of a merged policy and the layer it comes from.",
+        "properties": {
+          "layer": {
+            "description": "`config` (the configuration and its governance), `org`, `team:<id>` or `agent:<id>`.",
+            "type": "string"
+          },
+          "path": {
+            "description": "A field of the compiled policy, e.g. `ranking.recency_weight`.",
+            "type": "string"
+          },
+          "value": true
+        },
+        "required": [
+          "path",
+          "value",
+          "layer"
+        ],
+        "type": "object"
+      },
+      "PolicyLayerRef": {
+        "description": "A team or agent layer merged into a compiled policy.",
+        "properties": {
+          "layer": {
+            "description": "`team:<id>` or `agent:<id>`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "spec_hash": {
+            "type": "string"
+          },
+          "version": {
+            "description": "The spec's version number; absent for a draft that was only validated.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "layer",
+          "name",
+          "spec_hash"
+        ],
+        "type": "object"
+      },
+      "PolicyLayerStatus": {
+        "description": "A team or agent layer with an active version, as the tenant's status lists it.",
+        "properties": {
+          "layer": {
+            "description": "`team:<id>` or `agent:<id>`.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "overridden": {
+            "description": "Settings of the layer that a stricter layer above it overrides.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The active spec version.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warning": {
+            "description": "Set when the layer is not applied as written.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "layer",
+          "version",
+          "name"
+        ],
         "type": "object"
       },
       "PolicyMemoryTypes": {
@@ -2746,6 +3011,13 @@
               "null"
             ]
           },
+          "conflicts": {
+            "description": "Where the spec and another layer set one field differently when it was proposed, each\nwith the rule that decides and the layer that wins (POL-06): what an approver reads.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
           },
@@ -2773,7 +3045,7 @@
             "type": "string"
           },
           "version": {
-            "description": "1, 2, 3… per tenant.",
+            "description": "1, 2, 3… per tenant, over all its layers: a number names one spec.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -2895,8 +3167,22 @@
       },
       "PolicySpecScope": {
         "additionalProperties": false,
-        "description": "What the policy governs. v1: one tenant (layers by org, team and agent come in G24).",
+        "description": "What the policy governs: a tenant, and within it one layer (POL-06). With neither `team`\nnor `agent` the spec is the tenant-wide policy, the org layer; with one of them it is that\nteam's or that agent's layer, which may only tighten the layers above it.",
         "properties": {
+          "agent": {
+            "description": "The agent the layer is for: a principal id, e.g. `agent:support-bot`. Not with `team`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team": {
+            "description": "The team the layer is for: the `team` attribute of a principal. Not with `agent`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "tenant": {
             "type": "string"
           }
@@ -3163,6 +3449,20 @@
             },
             "type": "array"
           },
+          "layer": {
+            "description": "The layer this status is of (`team:<id>`, `agent:<id>`); absent for the tenant's policy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "layers": {
+            "description": "With the tenant's policy: its team and agent layers that have an active version (POL-06).",
+            "items": {
+              "$ref": "#/components/schemas/PolicyLayerStatus"
+            },
+            "type": "array"
+          },
           "running": {
             "$ref": "#/components/schemas/CompiledPolicy",
             "description": "The compiled policy that runs now."
@@ -3300,6 +3600,13 @@
                 "type": "null"
               }
             ]
+          },
+          "conflicts": {
+            "description": "Where the spec and another layer set one field differently, with the rule that decides\nand the layer that wins (POL-06). A `refused` entry is also a violation.",
+            "items": {
+              "$ref": "#/components/schemas/PolicyConflict"
+            },
+            "type": "array"
           },
           "valid": {
             "type": "boolean"
@@ -5161,6 +5468,20 @@
         "additionalProperties": false,
         "description": "`POST /v1/policies/rollback`.",
         "properties": {
+          "agent": {
+            "description": "Roll back an agent's layer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "team": {
+            "description": "Roll back a team's layer instead of the tenant's policy; `default` then leaves the team\nwithout a layer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "to": {
             "description": "`default` or an approved version; absent: the policy active before the current one.",
             "type": [
@@ -6231,7 +6552,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.15.0"
+    "version": "1.16.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -8904,9 +9225,27 @@
     },
     "/v1/policies": {
       "get": {
-        "description": "The compiled policy that runs now, every spec version with its status, proposer and approver, and the activations, newest first (POL-08). Needs `policy:read`.",
+        "description": "The compiled policy that runs now, every spec version with its status, proposer and approver, and the activations, newest first (POL-08); `layers` lists the tenant's team and agent layers that have an active version (1.16, POL-06). With `team` or `agent`: the same for that layer, where `running` is what its callers run under. Needs `policy:read`.",
         "operationId": "policies",
         "parameters": [
+          {
+            "description": "A team's layer: the `team` attribute of principals. Not with `agent`.",
+            "in": "query",
+            "name": "team",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An agent's layer: a principal id, e.g. `agent:support-bot`. Not with `team`.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "$ref": "#/components/parameters/User"
           }
@@ -8921,6 +9260,16 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
           },
           "401": {
             "content": {
@@ -8979,7 +9328,7 @@
         "x-stability": "stable"
       },
       "post": {
-        "description": "Stores the spec as the tenant's next version, `proposed`; it runs only once approved (POL-03). A spec that would loosen governance, or is otherwise invalid, is refused with every problem listed and the refusal is audited (POL-04). Needs `policy:propose`.",
+        "description": "Stores the spec as the tenant's next version, `proposed`; it runs only once approved (POL-03). A spec that would loosen governance, or is otherwise invalid, is refused with every problem listed and the refusal is audited (POL-04). A spec whose `scope` names a `team` or an `agent` is that layer's (1.16, POL-06): it is refused too if it would loosen a layer above it, and the conflicts with other layers found now are kept with the version (`conflicts`). Needs `policy:propose`.",
         "operationId": "proposePolicy",
         "parameters": [
           {
@@ -9075,6 +9424,111 @@
           "policy"
         ],
         "x-stability": "stable"
+      }
+    },
+    "/v1/policies/conflicts": {
+      "get": {
+        "description": "Preview. Every field that two active layers of the tenant's policy (the tenant-wide policy, a team's layer, an agent's layer) set differently, with each layer's value, the rule that decides (`strictest` for governance settings, `most_specific` for tuning settings, `overridden` where an active lower layer is looser than a layer above it) and the layer that wins (POL-06). With `team` or `agent`: the conflicts that layer is part of. Needs `policy:read`.",
+        "operationId": "policyConflicts",
+        "parameters": [
+          {
+            "description": "A team's layer: the `team` attribute of principals. Not with `agent`.",
+            "in": "query",
+            "name": "team",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An agent's layer: a principal id, e.g. `agent:support-bot`. Not with `team`.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyConflictReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "The conflicts between the tenant's policy layers",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/policies/diff": {
@@ -9187,9 +9641,133 @@
         "x-stability": "stable"
       }
     },
+    "/v1/policies/effective": {
+      "get": {
+        "description": "Preview. The policy a caller runs under: the tenant-wide policy with the layer of its team and its own layer merged over it (POL-06), each setting with the layer it comes from (`config`, `org`, `team:<id>`, `agent:<id>`), and the conflicts between those layers. Name a `principal`, or a `team` and an `agent` directly. Needs `policy:read`.",
+        "operationId": "effectivePolicy",
+        "parameters": [
+          {
+            "description": "A principal id: its team's layer and its own are merged.",
+            "in": "query",
+            "name": "principal",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "A team, instead of a principal.",
+            "in": "query",
+            "name": "team",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "An agent (a principal id), with or without `team`.",
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyEffective"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "The merged policy of a principal",
+        "tags": [
+          "policy"
+        ],
+        "x-stability": "preview"
+      }
+    },
     "/v1/policies/rollback": {
       "post": {
-        "description": "Activates an approved version, the default policy, or (with no `to`) the policy active before the current one, if it compiles under the governance in force now. An unapproved version is refused and the refusal audited (POL-03). Needs `policy:approve`.",
+        "description": "Activates an approved version, the default policy, or (with no `to`) the policy active before the current one, if it compiles under the governance in force now. An unapproved version is refused and the refusal audited (POL-03). With `team` or `agent` (1.16) the layer is rolled back instead: `default` leaves it without a policy of its own. Needs `policy:approve`.",
         "operationId": "rollbackPolicy",
         "parameters": [
           {
@@ -9299,7 +9877,7 @@
     },
     "/v1/policies/validate": {
       "post": {
-        "description": "Whether the spec compiles for the caller's tenant under its governance, and the compiled policy or the violations. Needs `policy:read`.",
+        "description": "Whether the spec compiles for the caller's tenant under its governance, and the compiled policy or the violations. For a team's or agent's layer (1.16, POL-06) `compiled` is what its callers would run under, and `conflicts` lists every field the spec and another active layer set differently, with the rule that decides and the layer that wins. Needs `policy:read`.",
         "operationId": "validatePolicy",
         "parameters": [
           {
@@ -9399,7 +9977,7 @@
     },
     "/v1/policies/{version}/approve": {
       "post": {
-        "description": "The caller is recorded as the named approver. The spec is compiled again under the governance in force now; engines run it within seconds, without a restart. Needs `policy:approve`.",
+        "description": "The caller is recorded as the named approver. The spec is compiled again under the governance in force now, and against the layers active now; engines run it within seconds, without a restart. A version that would override settings of lower layers is refused with `409` unless `accept_conflicts=true` (1.16, POL-06): its stricter values then win, and the approval's audit event names what was accepted. Needs `policy:approve`.",
         "operationId": "approvePolicy",
         "parameters": [
           {
@@ -9409,6 +9987,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Approve although the version overrides settings of lower layers.",
+            "in": "query",
+            "name": "accept_conflicts",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

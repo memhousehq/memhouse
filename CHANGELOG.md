@@ -317,6 +317,49 @@ path from 0.x data other than export and import.
   `init` works as before. An agent's MCP instructions come from the template installed for
   its tenant, when one is. New routes, as preview: `GET /v1/templates` and
   `POST /v1/templates/{name}/install`, `/upgrade` and `/rollback`. Not in this change: a
-  remote registry, new template content, and layered policies. The governance suite has 110
-  checks (105 apply on Lite): `template_signature`, `template_install_versioned` and
-  `template_tenant_bound` are new.
+  remote registry and new template content. Three governance checks are new:
+  `template_signature`, `template_install_versioned` and `template_tenant_bound`.
+- Policy layers (API 1.16.0, schema version 15; `docs/policy.md`): under the tenant's policy
+  (the org layer) a team and an agent can each have a layer of their own, a spec whose `scope`
+  names a `team` (the `team` attribute of principals) or an `agent` (a principal id). A layer
+  is proposed, approved, activated and rolled back like the tenant's policy
+  (`memhouse policy … --team <id> | --agent <id>`), and may only tighten what is above it:
+  for a caller the engine merges the layers field by field, the strictest value for
+  governance settings and the most specific layer's for tuning settings (ranking, the
+  duplicate threshold); retention stays the tenant's. Conflicts are found when a layer is
+  compiled: every field two layers set differently is reported with both values, the rule
+  that decides and the layer that wins. A layer that would loosen a layer above it is refused;
+  a change of an upper layer that overrides a setting of a lower one is reported with its
+  proposal and approved only with `--accept-conflicts`, which the audit event records.
+  `memhouse policy conflicts` lists the conflicts between the active layers, and
+  `memhouse policy effective --principal <id>` the merged policy with the layer each setting
+  comes from. Records written under layers name the merged policy (`layers-<hash>`). New
+  routes, as preview: `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; the
+  existing policy routes take `team` and `agent`, and an approval `accept_conflicts`. A tenant
+  without layers runs exactly the policy it ran before. The schema change is expand-only
+  (`mh_policy_activation.layer`, `mh_policy_spec.conflicts`). The governance suite has 113
+  checks (108 apply on Lite): `policy_layers_tighten_only`, `policy_conflicts_reported` and
+  `policy_override_acknowledged` are new. A layer cannot loosen a value the layer above set
+  by implication either (a redaction category listed without an action is redacted: `mask`
+  under it is refused). A caller whose team cannot be read is refused with the store's error
+  instead of running without its team's layer, and a `team` or `agent` selector that is given
+  and empty is a `400`, not the tenant's policy. A proposal, an approval and a rollback are
+  each one transaction with their audit events; an approval is refused with `409` when a
+  layer changed since its check, and a rollback when the layer's activation did. A layer's
+  proposal is gated against the layer it replaces, and replays stored for a layer are not
+  the reference of `memhouse eval gate`, nor is the replay of a candidate whose approval or
+  template commit was refused after its gate passed (a candidate's replay is a reference only
+  once its policy is activated). The worker rejects a queued record of `remember`, `revise`
+  or a promotion over a limit that was lowered since, by the length admission measured
+  (before redaction); a queued round of a conversation is not checked again; and a record
+  rejected this way does not block a later write of the same content. `policy diff` within a
+  layer resolves `default` as the layer removed and refuses a version or a spec of another
+  layer. The conflict report has every pair of layers that declare a field differently
+  (validation and proposals too), each with what runs for the caller it is for. An approval
+  is held to every layer's last activation (not only its version) and, in an agent's layer,
+  to the agent's team, read again inside the commit; a layer's reset to `default` is held to
+  the layers its inherited policy was read from. An upper layer's override check no longer
+  depends on who is in which team: the tenant's policy is compared with every agent's layer
+  directly, and a team's proposal reports what it would override for agents outside the team
+  as `potential` (new optional field of a conflict). A principal's team is stored trimmed and
+  compared trimmed everywhere; a blank team is refused.

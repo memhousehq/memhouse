@@ -28,7 +28,7 @@
 use crate::error;
 use crate::eval::{StoredSuite, Suite};
 use crate::intake::AuditEntry;
-use crate::policy::{compile, violations_error, PolicyActivation, PolicyTarget};
+use crate::policy::{audit_conflicts, compile, violations_error, ConflictRule, PolicyActivation, PolicyConflict, PolicySpec, PolicyTarget};
 use crate::template_pkg::{Manifest, Package, Registry, Trust, Version};
 use crate::templates::Template;
 use crate::Engine;
@@ -132,11 +132,14 @@ impl TemplateInstall {
 /// The policy part of a [`TemplateCommit`].
 #[derive(Debug, Clone)]
 pub enum PolicyWrite {
-    /// Store `spec` as the tenant's next version, approve it and activate it. `version` is
-    /// the number the plan compiled it under (a compiled policy names its version): the
-    /// commit is a conflict if the tenant's next version is another one by then.
-    Propose { version: u32, name: String, spec: serde_json::Value, spec_hash: String, note: Option<String>, compiled: String },
-    /// Activate an approved version again, or the default policy (`None`), as a rollback.
+    /// Store `spec` as the tenant's next version, approve it and activate it as the
+    /// tenant-wide policy (the org layer). `version` is the number the plan compiled it
+    /// under (a compiled policy names its version): the commit is a conflict if the tenant's
+    /// next version is another one by then. `conflicts` is what its proposal found against
+    /// the layers under it (POL-06), kept with the spec.
+    Propose { version: u32, name: String, spec: serde_json::Value, spec_hash: String, note: Option<String>, compiled: String, conflicts: Option<serde_json::Value> },
+    /// Activate an approved version of the tenant-wide policy again, or the default policy
+    /// (`None`), as a rollback.
     Activate { version: Option<u32>, compiled: String },
 }
 
@@ -163,7 +166,7 @@ impl PolicyBase {
 /// written: one store transaction ([`crate::Store::template_commit`]).
 ///
 /// Under the tenant's lock the store checks, in this order, `if_active`, `if_policy`,
-/// `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `suites_delete`, `suites_put`,
+/// `if_layers`, `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `suites_delete`, `suites_put`,
 /// `retire`, `revive`, `insert`, `audit`. A condition that does not hold is a conflict that
 /// names it; so is a `retire` or `revive` that finds its row in another state, a policy
 /// version number that was taken meanwhile, and a second active install for the tenant,
@@ -175,10 +178,18 @@ pub struct TemplateCommit {
     pub by: String,
     /// The tenant's active install (`None`: it has none).
     pub if_active: Option<Uuid>,
-    /// The tenant's last policy activation (`None`: it has none, and the default policy
-    /// runs): both its id and its version must still be the last one's. It is what the
-    /// regression gate compared the command's policy with.
+    /// The last activation of the tenant-wide policy, the org layer (`None`: it has none,
+    /// and the default policy runs): both its id and its version must still be the last
+    /// one's. It is what the regression gate compared the command's policy with.
     pub if_policy: Option<PolicyBase>,
+    /// When set: the last activation (id and version) of each team and agent layer of the
+    /// tenant that has a version active, by layer key, and no other such layer is active.
+    /// It is what the command's policy was checked against for conflicts (POL-06); a
+    /// command that changes no policy leaves it unset. An activation, as `if_policy`: a
+    /// layer that was left and activated again since the check is not the layer it read.
+    /// The check compares the tenant-wide policy with each layer directly, whoever is in
+    /// which team, so these activations are all it depends on.
+    pub if_layers: Option<Vec<(String, PolicyBase)>>,
     /// What the tenant has registered under a suite name: the suite's hash, or `None` for
     /// no suite. One entry for every name of `suites_delete` and `suites_put`, and for
     /// every suite the command reports as kept.
@@ -209,6 +220,7 @@ impl TemplateCommit {
             by: by.to_string(),
             if_active: None,
             if_policy: None,
+            if_layers: None,
             if_suites: vec![],
             if_gate_suites: None,
             policy: None,
@@ -794,18 +806,47 @@ impl Engine {
                     ("reused", before, before)
                 } else {
                     let version = self.policy_source.specs(tenant).await?.iter().map(|s| s.version).max().unwrap_or(0) + 1;
-                    let compiled = match compile(spec, &self.cfg, tenant, Some(version)) {
-                        Ok(c) => c,
-                        Err(v) => {
-                            let (detail, e) = does_not_compile(&v);
+                    // It is the tenant-wide policy, the org layer: compiled over the team and
+                    // agent layers as they are active now, which the commit requires to be
+                    // the same then (POL-06). The versions the commit is held to are those of
+                    // the read the conflicts were found in, not of a second one: a layer that
+                    // went away and came back between two reads would pass both.
+                    let check = self.policy_candidate(tenant, spec, version).await?;
+                    let under = check.under();
+                    let (compiled, violations, conflicts) = (check.compiled, check.violations, check.conflicts);
+                    let compiled = match compiled {
+                        Some(c) if violations.is_empty() => c,
+                        _ => {
+                            let (detail, e) = does_not_compile(&violations);
                             self.template_refused(tenant, by, package, "policy_does_not_compile", detail).await;
                             return Err(e);
                         }
                     };
+                    // A policy that makes settings of lower layers void is approved only by
+                    // someone who was shown them and said so, which an install cannot be.
+                    let overridden: Vec<PolicyConflict> = conflicts.iter().filter(|c| c.rule == ConflictRule::Overridden).cloned().collect();
+                    if !overridden.is_empty() {
+                        self.template_refused(tenant, by, package, "overrides_lower_layers", json!({ "conflicts": audit_conflicts(&overridden) })).await;
+                        let lines: Vec<String> = overridden.iter().map(|c| format!("  - {c}")).collect();
+                        return Err(error::conflict(format!(
+                            "the policy of template package {label} is not approved: it overrides {} setting{} of lower layers:\n{}\nChange those layers, then install: a template's policy is the tenant's org layer, and an install cannot accept what it overrides",
+                            overridden.len(),
+                            if overridden.len() == 1 { "" } else { "s" },
+                            lines.join("\n")
+                        )));
+                    }
+                    commit.if_layers = Some(under);
+                    let found = (!conflicts.is_empty()).then(|| audit_conflicts(&conflicts));
                     // Recorded before a replay can stamp a record with its version; a
                     // compiled body is kept by its content and is no state of the tenant.
                     self.store.policy_put(&compiled.line()).await?;
-                    commit.audit.push(event(by, "policy.propose", json!({ "version": version, "name": spec.name, "spec_hash": hash })));
+                    let mut proposed = json!({ "version": version, "name": spec.name, "spec_hash": hash, "layer": "org" });
+                    let mut approved = json!({ "version": version, "compiled": compiled.version, "proposed_by": by, "layer": "org" });
+                    if let Some(found) = &found {
+                        proposed["conflicts"] = found.clone();
+                        approved["conflicts"] = found.clone();
+                    }
+                    commit.audit.push(event(by, "policy.propose", proposed));
                     // The gate's reference is the base itself, compiled here, and not whatever
                     // this node believes is running when the gate starts; its suites are the
                     // ones read above. The commit holds the tenant to both.
@@ -815,15 +856,14 @@ impl Engine {
                         commit.if_gate_suites = Some(registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect());
                     }
                     if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &registered).await? {
-                        let gate =
-                            json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
+                        let gate = json!({ "version": version, "layer": "org", "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
                         if !report.passed {
                             self.template_refused(tenant, by, package, "regression_gate", json!({ "gate": gate })).await;
                             return Err(error::conflict(format!("the policy of template package {label} is not approved: {}", report.text(false))));
                         }
                         commit.audit.push(event(by, "policy.gate", gate));
                     }
-                    commit.audit.push(event(by, "policy.approve", json!({ "version": version, "compiled": compiled.version, "proposed_by": by })));
+                    commit.audit.push(event(by, "policy.approve", approved));
                     commit.policy = Some(PolicyWrite::Propose {
                         version,
                         name: spec.name.clone(),
@@ -831,6 +871,7 @@ impl Engine {
                         spec_hash: hash,
                         note: Some(format!("template {label}, digest {}, signer {signer}, install {install}", package.digest())),
                         compiled: compiled.version.clone(),
+                        conflicts: (!conflicts.is_empty()).then(|| serde_json::to_value(&conflicts)).transpose()?,
                     });
                     ("activated", Some(version), before)
                 }
@@ -927,13 +968,34 @@ impl Engine {
             Some(own) if current.policy_prior == Some(own) => ("unchanged", running),
             Some(_) => {
                 // It must still compile under today's governance, and only an approved
-                // version executes (POL-03): the store refuses any other as well.
-                let compiled = self
-                    .policy_resolve(tenant, target)
-                    .await
-                    .map_err(|e| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label())))?;
+                // version executes (POL-03): the store refuses any other as well. A rollback
+                // is not held up by what it overrides in the layers under it: the stricter
+                // value wins, and the audit event says which of their settings that makes void.
+                let no_longer =
+                    |e: anyhow::Error| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label()));
+                // The layers the commit is held to are those the audit's `overridden` was
+                // found against: one read. The default policy overrides nothing (every layer
+                // compiles under governance), so its condition is the layers as read once.
+                let (compiled, overridden, under) = match target {
+                    PolicyTarget::Default => (self.policy_resolve(tenant, target).await.map_err(no_longer)?, vec![], self.policy_layers_under(tenant).await?),
+                    PolicyTarget::Version(n) => {
+                        let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
+                        let spec: PolicySpec = serde_json::from_value(rec.spec.clone()).map_err(|e| no_longer(e.into()))?;
+                        let check = self.policy_candidate(tenant, &spec, n).await?;
+                        let under = check.under();
+                        match check.compiled {
+                            Some(c) if check.violations.is_empty() => (c, check.conflicts.into_iter().filter(|c| c.rule == ConflictRule::Overridden).collect::<Vec<_>>(), under),
+                            _ => return Err(no_longer(violations_error(&check.violations))),
+                        }
+                    }
+                };
                 self.store.policy_put(&compiled.line()).await?;
-                commit.audit.push(event(by, "policy.rollback", json!({ "from": running, "to": target.version(), "compiled": compiled.version })));
+                let mut detail = json!({ "from": running, "to": target.version(), "compiled": compiled.version, "layer": "org" });
+                if !overridden.is_empty() {
+                    detail["overridden"] = audit_conflicts(&overridden);
+                }
+                commit.audit.push(event(by, "policy.rollback", detail));
+                commit.if_layers = Some(under);
                 commit.policy = Some(PolicyWrite::Activate { version: target.version(), compiled: compiled.version });
                 ("rolled_back", target.version())
             }

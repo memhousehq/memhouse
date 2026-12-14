@@ -23,6 +23,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 12, what: "legal holds, deletion requests and job runs", run: add_governance },
     Step { to: 13, what: "context providers and the external-id map", run: add_providers },
     Step { to: 14, what: "template installs", run: add_template_installs },
+    Step { to: 15, what: "policy layers", run: add_policy_layers },
 ];
 
 /// The oldest version the steps start from.
@@ -94,6 +95,19 @@ fn add_providers(_c: &Connection) -> anyhow::Result<()> {
 /// Version 14 (G24): template installs. A new table that starts empty: `schema::DDL`, run
 /// after the steps, creates it.
 fn add_template_installs(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Version 15 (G24, POL-06): the layer an activation is of, empty for the tenant-wide policy,
+/// which is what every activation written before was; and the conflicts a proposal found,
+/// absent on specs proposed before.
+fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
+    if !has_column(c, "mh_policy_activation", "layer")? {
+        exec(c, "ALTER TABLE mh_policy_activation ADD COLUMN layer TEXT NOT NULL DEFAULT ''", [])?;
+    }
+    if !has_column(c, "mh_policy_spec", "conflicts")? {
+        exec(c, "ALTER TABLE mh_policy_spec ADD COLUMN conflicts TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -262,6 +276,50 @@ mod tests {
         store.session_put(&session("hash-two")).await.unwrap();
         store.delete_tenant("acme", "test").await.unwrap();
         assert!(store.session_get("hash-two").await.unwrap().is_none());
+    }
+
+    /// Version 15 adds the layer of an activation and the conflicts of a proposal (POL-06): a
+    /// version 14 file is copied, and what it held is the tenant-wide policy, as it was.
+    #[tokio::test]
+    async fn a_version_14_file_gains_policy_layers() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memhouse.db");
+        let spec = json!({ "name": "desk", "scope": { "tenant": "acme" } });
+        {
+            let store = SqliteStore::open(&path, "").unwrap();
+            store.migrate(4, EMBEDDER).await.unwrap();
+            assert_eq!(store.policy_propose("acme", "desk", &spec, "h1", "cli:ada", None).await.unwrap().version, 1);
+            assert!(store.policy_approve("acme", 1, "Dana", "policy-v1-aaa").await.unwrap());
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX mh_policy_activation_layer_idx; ALTER TABLE mh_policy_activation DROP COLUMN layer; ALTER TABLE mh_policy_spec DROP COLUMN conflicts; \
+                 UPDATE mh_meta SET value = '14' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        let store = SqliteStore::open(&path, "").unwrap();
+        store.migrate(4, EMBEDDER).await.unwrap();
+        assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
+        let copies = snapshots(dir.path());
+        assert_eq!((copies.len(), version_of(&copies[0]).as_str()), (1, "14"));
+        // What was active is the tenant-wide policy, and its spec has no conflicts recorded.
+        let active = store.policy_active("acme").await.unwrap().unwrap();
+        assert_eq!((active.version, active.conflicts.len()), (1, 0));
+        let history = store.policy_history("acme", 10).await.unwrap();
+        assert_eq!((history.len(), history[0].layer.clone(), history[0].version), (1, None, Some(1)));
+        // A team's layer now has its own activations next to it.
+        let team = json!({ "name": "support", "scope": { "tenant": "acme", "team": "support" } });
+        let conflicts = json!([{ "path": "ranking.default_k", "upper": "org", "upper_value": 8, "lower": "team:support", "lower_value": 12, "rule": "most_specific", "winner": "team:support", "effective": 12, "reason": "r" }]);
+        let rec = store.policy_propose_with("acme", "support", &team, "h2", "cli:ada", None, Some(&conflicts)).await.unwrap();
+        assert_eq!((rec.version, rec.conflicts.len(), rec.conflicts[0].path.as_str()), (2, 1, "ranking.default_k"));
+        assert!(store.policy_approve_in("acme", "team:support", 2, "Dana", "layers-bbb").await.unwrap());
+        assert_eq!(store.policy_active("acme").await.unwrap().unwrap().version, 1);
+        assert_eq!(store.policy_active_layers("acme").await.unwrap().iter().map(|r| r.version).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(store.policy_history("acme", 10).await.unwrap().len(), 1);
+        let layer = store.policy_history_in("acme", "team:support", 10).await.unwrap();
+        assert_eq!((layer.len(), layer[0].layer.as_deref(), layer[0].version), (1, Some("team:support"), Some(2)));
     }
 
     fn snapshots(dir: &Path) -> Vec<PathBuf> {

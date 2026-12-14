@@ -674,6 +674,41 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
     let r = api.post("/v1/policies/rollback", json!({"to": "default"})).await?;
     expect(r.status == 200 && r.body["version"].as_str().is_some_and(|v| v.starts_with("gov-")), format!("rollback to the default: {} {}", r.status, r.body["version"]));
 
+    // Policy layers (G24, API 1.16): a team's layer through the same routes, the conflict
+    // report and the effective policy. The team has no principal, so no caller of this check
+    // runs under it.
+    let layer = json!({"name": "api-check-team", "scope": {"tenant": "default", "team": "api-check"}, "ranking": {"default_k": 7}});
+    let v = api.post("/v1/policies/validate", json!({"spec": layer})).await?;
+    expect(
+        v.status == 200 && v.body["valid"] == true && v.body["compiled"]["policy"]["layers"][0]["layer"] == "team:api-check",
+        format!("validate a team's layer: {} {}", v.status, v.body),
+    );
+    let v = api.post("/v1/policies/validate", json!({"spec": {"name": "both", "scope": {"tenant": "default", "team": "a", "agent": "agent:b"}}})).await?;
+    expect(v.status == 200 && v.body["valid"] == false && v.body["violations"][0]["rule"] == "scope", format!("validate a spec for two layers: {}", v.body));
+    let p = api.post("/v1/policies", json!({"spec": layer})).await?;
+    expect(p.status == 200 && p.body["status"] == "proposed", format!("propose a team's layer: {} {}", p.status, p.body));
+    let m = p.body["version"].as_u64().unwrap_or(0);
+    let a = api.call("POST", "/v1/policies/{version}/approve", &format!("/v1/policies/{m}/approve?accept_conflicts=false"), None, &[]).await?;
+    expect(a.status == 200 && a.body["version"].as_str().is_some_and(|v| v.starts_with("layers-")), format!("approve a team's layer: {} {}", a.status, a.body));
+    let s = api.call("GET", "/v1/policies", "/v1/policies?team=api-check", None, &[]).await?;
+    expect(s.status == 200 && s.body["active"] == m && s.body["layer"] == "team:api-check", format!("a layer's status: {} {}", s.status, s.body["active"]));
+    let s = api.call("GET", "/v1/policies", "/v1/policies?team=a&agent=agent%3Ab", None, &[]).await?;
+    expect(s.status == 400, format!("a status of two layers: {}", s.status));
+    let s = api.call("GET", "/v1/policies", "/v1/policies", None, &[]).await?;
+    expect(
+        s.status == 200 && s.body["layers"][0]["layer"] == "team:api-check" && s.body.get("active").is_none(),
+        format!("the tenant's status with a layer: {} {}", s.status, s.body["layers"]),
+    );
+    let c = api.call("GET", "/v1/policies/conflicts", "/v1/policies/conflicts", None, &[]).await?;
+    expect(c.status == 200 && c.body["conflicts"].as_array().is_some_and(Vec::is_empty), format!("conflicts: {} {}", c.status, c.body));
+    let e = api.call("GET", "/v1/policies/effective", "/v1/policies/effective?team=api-check", None, &[]).await?;
+    let from_layer = e.body["fields"].as_array().is_some_and(|f| f.iter().any(|f| f["path"] == "ranking.default_k" && f["value"] == 7 && f["layer"] == "team:api-check"));
+    expect(e.status == 200 && from_layer && e.body["policy"]["version"] == a.body["version"], format!("effective policy: {} {}", e.status, e.body["policy"]["version"]));
+    let e = api.call("GET", "/v1/policies/effective", "/v1/policies/effective?principal=agent%3Ano-such", None, &[]).await?;
+    expect(e.status == 404, format!("effective policy of an unknown principal: {}", e.status));
+    let r = api.post("/v1/policies/rollback", json!({"team": "api-check", "to": "default"})).await?;
+    expect(r.status == 200 && r.body["version"].as_str().is_some_and(|v| v.starts_with("gov-")), format!("roll back a team's layer: {} {}", r.status, r.body["version"]));
+
     // Operations, open routes and unknown routes.
     for path in ["/v1/subjects", "/v1/stats", "/v1/audit", "/v1/enrich/status"] {
         let r = api.call("GET", path, path, None, &[]).await?;

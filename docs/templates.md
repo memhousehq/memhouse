@@ -259,7 +259,12 @@ It prepares, in this order:
 4. compiles the policy as the tenant's next policy version and runs the
    [regression gate](evaluation.md#the-regression-gate) on it, against the suites the tenant
    has and the policy of the tenant's last activation, both as this command read them (not
-   as they are when the gate gets to them). A policy that degrades them is refused.
+   as they are when the gate gets to them). A policy that degrades them is refused. It is the
+   tenant-wide policy, the org [layer](policy.md#layers-tenant-team-agent): a package has no
+   team or agent layer, and those a tenant has stay as they are, merged over the package's
+   policy. If the package's policy would override a setting of such a layer, the install is
+   refused (409, audit reason `overrides_lower_layers`), as an approval of such a policy is
+   without `--accept-conflicts`, which an install does not have: change the layer first.
 
 A command that is refused in one of these steps has written an audit event that says why
 (`template.refuse`) and nothing else: no install row, no policy version, no suite. (The gate
@@ -268,9 +273,10 @@ keeps its replays as evidence, as it does for `memhouse policy approve`.)
 Then it commits. In one database transaction, and only if the tenant still is what the
 command read, it writes together:
 
-- the policy, as the tenant's next policy version, proposed, approved and activated under
-  the operator's name. The version is named `template.<name>-<version>` and its note carries
-  the package's digest;
+- the policy, as the tenant's next policy version, proposed, approved and activated in the
+  org layer under the operator's name. The version is named `template.<name>-<version>`,
+  its note carries the package's digest, and it keeps the conflicts with lower layers that
+  were found (those where the lower layer is the stricter one and wins);
 - the package's suites, registered as `<template>.<suite>`, and the removal of the suites of
   the install it replaces that the package no longer has;
 - the install row, `active`, and the replaced install, `superseded`;
@@ -320,9 +326,10 @@ what the command prepared for:
 | the tenant's active install is the one the command read (or it still has none) | two template commands at once |
 | the tenant's last policy activation is the one the command read: the same activation, not only the same version number | the regression gate compared the package's policy with that activation's policy, and a rollback goes back from it. A version that was left and activated again meanwhile (`memhouse policy rollback`, twice) is another activation, and refuses the command: another policy ran in between |
 | each suite the command replaces or removes is registered with the content the command read, and each name it registers anew is still free | a suite the operator registered or replaced meanwhile (`memhouse eval add`) |
+| the active version of each team and agent layer is the one the command read, and no other such layer is active (for a command that changes the policy) | the package's policy was checked against those layers for what it would override (POL-06) |
 | each suite the command reports as kept (`suites_kept`) is still registered with the content the command read | a result and an audit event that say "kept" of a suite that was removed or replaced meanwhile. An unchanged one is kept, and never refuses a rollback |
 | the tenant's registered suites are exactly the set the regression gate replayed, by name and content, the empty set included | a suite registered, replaced or removed meanwhile under any name, also one the package has nothing to do with: the gate has not replayed it, or replayed another one |
-| the policy version number the package's policy was compiled under is still the tenant's next | a policy the operator proposed meanwhile |
+| the policy version number the package's policy was compiled under is still the tenant's next | a policy the operator proposed meanwhile, in any layer |
 
 If one does not hold, the command is refused with a conflict (409) that names it, and
 nothing was written: run the command again, and it prepares from what the tenant has now.
@@ -431,7 +438,7 @@ The caller's principal is recorded as who ran the command.
 |---|---|---|
 | `template.install`, `template.upgrade` | an install or upgrade was committed | template, version, digest, signer, `allow_unsigned`, `untrusted_key`, the install's id, what happened to the policy and its version, suites registered, removed and kept (`suites_kept`, with the reason), the install it replaced |
 | `template.rollback` | a rollback was committed | template, version, digest, the install that is active again, what happened to the policy, suites registered, removed and kept |
-| `template.refuse` | a command was refused while it was prepared; nothing else was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `suite_collision`, `regression_gate` with the gate's findings) |
+| `template.refuse` | a command was refused while it was prepared; nothing else was written | template, version, digest, `reason` (`signature`, `unsigned`, `untrusted_key`, `requires_memhouse`, `policy_does_not_compile`, `overrides_lower_layers` with the conflicts, `suite_collision`, `regression_gate` with the gate's findings) |
 
 The policy and suite changes of a command have their own events under the same operator
 (`policy.propose`, `policy.gate`, `policy.approve`, `policy.rollback`, `eval.suite_put`,
@@ -442,8 +449,8 @@ writes no event.
 ## Limits
 
 - The registry is a local directory. There is no remote registry and no upload over HTTP.
-- One template per tenant at a time; a tenant's policy is one layer (layers by org, team and
-  agent are later work of the same roadmap goal).
+- One template per tenant at a time. A template's policy is the tenant's org layer; team and
+  agent layers ([policy.md](policy.md)) are not installed by a template.
 - An install row is not memory: it is not in a Memory Format export. It moves with `memhouse
   migrate` and is removed when its tenant is erased ([schema.md](schema.md#template-install)).
 - A suite is the template's own by its content, not by a mark on it: a suite the tenant

@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.15.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.16.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -1083,7 +1083,7 @@ before 1.10 does not). All of the caller's tenant; every change is audited.
 | Operation | Notes |
 |---|---|
 | `GET /v1/principals` | the tenant's agents, users and admins |
-| `PUT /v1/principals/{id}` | create, or replace the attributes: `name`, `subjects` (default `["*"]`), `kinds`, `denied_labels`, `org`, `team`, `can_commit` (agents), `act_as`. The kind is the id's prefix (`agent:`, `user:`, `admin:`). `principal.put` |
+| `PUT /v1/principals/{id}` | create, or replace the attributes: `name`, `subjects` (default `["*"]`), `kinds`, `denied_labels`, `org`, `team`, `can_commit` (agents), `act_as`. The kind is the id's prefix (`agent:`, `user:`, `admin:`). `team` is stored trimmed (the form a [policy layer](policy.md#layers-tenant-team-agent) names it in); empty is no team, and one of spaces only is a 400. `principal.put` |
 | `POST /v1/principals/{id}/disable`, `…/enable` | a disabled principal's keys, tokens and sessions are refused. Not oneself. `principal.disable`, `principal.enable` |
 | `GET /v1/keys?principal=` | ids, permissions and state (`active`, `expired`, `revoked`); never a secret |
 | `POST /v1/keys` | `{"principal", "scopes"?, "expires_in_secs"?}`: the answer's `key` is the only time the key is shown. `key.create` |
@@ -1119,14 +1119,54 @@ equivalents are in [policy.md](policy.md).
 
 | Operation | Permission | Returns |
 |---|---|---|
-| `GET /v1/policies` | `policy:read` | the running compiled policy, every spec version and the activations |
-| `POST /v1/policies/validate` `{"spec": {…}}` | `policy:read` | `{valid, compiled?, violations}`; stores nothing |
-| `POST /v1/policies/diff` `{"from"?, "to" \| "spec"}` | `policy:read` | the settings that differ, by dotted path |
-| `POST /v1/policies` `{"spec": {…}, "note"?}` | `policy:propose` | the stored version, `proposed`; a spec that doesn't compile is a 400 listing every violation |
-| `POST /v1/policies/{version}/approve` | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, or if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)) |
-| `POST /v1/policies/rollback` `{"to"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved |
+| `GET /v1/policies` (`?team=` or `?agent=`) | `policy:read` | the running compiled policy, every spec version and the activations; `layers` lists the tenant's team and agent layers that have an active version. With `team` or `agent`: the same for that layer (`layer` names it, `running` is what its callers run under); 400 for both, and for one that is given and empty (on every policy route that takes them, as a parameter or a body field) |
+| `POST /v1/policies/validate` `{"spec": {…}}` | `policy:read` | `{valid, compiled?, violations, conflicts?}`; stores nothing |
+| `POST /v1/policies/diff` `{"from"?, "to" \| "spec", "team"?, "agent"?}` | `policy:read` | the settings that differ, by dotted path. The comparison is within one layer (`team` or `agent`; without them the spec's, or the `to` version's, own): 400 for a version or a spec of another layer |
+| `POST /v1/policies` `{"spec": {…}, "note"?}` | `policy:propose` | the stored version, `proposed`, with the `conflicts` found; a spec that doesn't compile is a 400 listing every violation |
+| `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), or if it overrides settings of lower layers and `accept_conflicts` is not set, or if a policy was approved or rolled back in any layer of the tenant since this approval checked them (each layer is held to its last activation, so also when a layer was left and activated again), or, for an agent's layer, if the agent was moved to another team since (nothing was written: send it again) |
+| `POST /v1/policies/rollback` `{"to"?, "team"?, "agent"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved; 409 if the layer's active policy changed while the rollback was prepared (the message says what is active now), if another layer's did while a team's or agent's version or `default` was checked against the layers above it, or if an agent was moved to another team meanwhile (nothing was written) |
+| `GET /v1/policies/conflicts` (`?team=` or `?agent=`) | `policy:read` | `{tenant, conflicts, warnings?}`: every pair of active layers that set a field differently. Preview |
+| `GET /v1/policies/effective` (`?principal=`, or `?team=` and `?agent=`) | `policy:read` | `{tenant, team?, agent?, policy, fields, conflicts, warnings?}`: the merged policy of a caller. 404 for an unknown principal. Preview |
 
 `from` and `to` take `default` or a version (`3` or `v3`); `from` defaults to the running policy.
+
+### Policy layers
+
+Since 1.16 a spec whose `scope` names a `team` or an `agent` is that
+[layer](policy.md#layers-tenant-team-agent) of the tenant's policy: it may only tighten the
+layers above it, and it is proposed, approved and rolled back through the routes above. The
+merge rule of each field, and what a conflict is, are in [policy.md](policy.md#how-layers-merge).
+
+```bash
+curl -s -X POST http://127.0.0.1:7077/v1/policies/validate \
+  -H "Authorization: Bearer $MEMHOUSE_KEY" -H "Content-Type: application/json" \
+  -d '{"spec": {"name": "support", "scope": {"tenant": "default", "team": "support"},
+                "write_gate": {"max_content_chars": 8000}}}'
+```
+
+```json
+{"valid":false,
+ "violations":[{"path":"write_gate.max_content_chars","rule":"PR-1",
+   "message":"8000 would loosen what the org layer sets (4000); a team or agent layer may only make the layers above it stricter (PR-1, POL-06)"}],
+ "conflicts":[{"path":"write_gate.max_content_chars","upper":"org","upper_value":4000,
+   "lower":"team:support","lower_value":8000,"rule":"refused","winner":"org","effective":4000,
+   "reason":"a governance setting: the team:support layer would loosen what the org layer sets, and a lower layer may only tighten (PR-1), so the spec is refused"}]}
+```
+
+A conflict is a pair of layers that declare a field differently: `upper_value` and
+`lower_value` are what the two declare, `rule` is `strictest`, `most_specific`, `refused` or
+`overridden`; `winner` is the layer whose value runs for the caller the answer is for (in
+`GET /v1/policies/effective`, the caller's merged policy, which may be a third layer's),
+`effective` that value. `potential: true` (absent otherwise) marks what a team's version would
+override in the layer of an agent that is not in the team now: it applies if the agent
+becomes a member, and an approval does not need `accept_conflicts` for it. In `GET /v1/policies/effective` each entry of
+`fields` is a setting of the compiled policy with the `layer` it comes from: `config`, `org`,
+`team:<id>` or `agent:<id>`.
+
+```bash
+curl -s "http://127.0.0.1:7077/v1/policies/effective?principal=agent%3Asupport-bot" \
+  -H "Authorization: Bearer $MEMHOUSE_KEY"
+```
 
 ### Templates
 

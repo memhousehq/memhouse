@@ -100,6 +100,7 @@ fn proposal(subject: &str, content: &str, at: DateTime<Utc>) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: l.content_hash,
             memory,
             redactions: vec!["email".into()],
@@ -138,6 +139,15 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.policy_propose(TENANT, "stricter", &json!({ "name": "stricter" }), &hash_of("stricter"), "ada", None).await?;
     anyhow::ensure!(store.policy_approve(TENANT, v1.version, "dpo", "compiled-1").await?, "the first policy spec was not approved");
     store.policy_activate(TENANT, None, "compiled-default", "rollback", "dpo").await?;
+    // A team's layer (schema v15, POL-06): the layer of its activation and the conflicts its
+    // proposal found move with it.
+    let layer = json!({ "name": "support", "scope": { "tenant": TENANT, "team": "support" }, "ranking": { "default_k": 12 } });
+    let found = json!([{
+        "path": "ranking.default_k", "upper": "org", "upper_value": 8, "lower": "team:support", "lower_value": 12,
+        "rule": "most_specific", "winner": "team:support", "effective": 12, "reason": "a tuning setting: the most specific layer wins"
+    }]);
+    let v3 = store.policy_propose_with(TENANT, "support", &layer, &hash_of(&layer.to_string()), "ada", None, Some(&found)).await?;
+    anyhow::ensure!(store.policy_approve_in(TENANT, "team:support", v3.version, "dpo", "compiled-3").await?, "the team's policy spec was not approved");
 
     let mut rows = vec![];
     // Every optional field at once.
