@@ -1083,7 +1083,7 @@ before 1.10 does not). All of the caller's tenant; every change is audited.
 | Operation | Notes |
 |---|---|
 | `GET /v1/principals` | the tenant's agents, users and admins |
-| `PUT /v1/principals/{id}` | create, or replace the attributes: `name`, `subjects` (default `["*"]`), `kinds`, `denied_labels`, `org`, `team`, `can_commit` (agents), `act_as`. The kind is the id's prefix (`agent:`, `user:`, `admin:`). `principal.put` |
+| `PUT /v1/principals/{id}` | create, or replace the attributes: `name`, `subjects` (default `["*"]`), `kinds`, `denied_labels`, `org`, `team`, `can_commit` (agents), `act_as`. The kind is the id's prefix (`agent:`, `user:`, `admin:`). `team` is stored trimmed (the form a [policy layer](policy.md#layers-tenant-team-agent) names it in); empty is no team, and one of spaces only is a 400. `principal.put` |
 | `POST /v1/principals/{id}/disable`, `…/enable` | a disabled principal's keys, tokens and sessions are refused. Not oneself. `principal.disable`, `principal.enable` |
 | `GET /v1/keys?principal=` | ids, permissions and state (`active`, `expired`, `revoked`); never a secret |
 | `POST /v1/keys` | `{"principal", "scopes"?, "expires_in_secs"?}`: the answer's `key` is the only time the key is shown. `key.create` |
@@ -1121,11 +1121,11 @@ equivalents are in [policy.md](policy.md).
 |---|---|---|
 | `GET /v1/policies` (`?team=` or `?agent=`) | `policy:read` | the running compiled policy, every spec version and the activations; `layers` lists the tenant's team and agent layers that have an active version. With `team` or `agent`: the same for that layer (`layer` names it, `running` is what its callers run under); 400 for both, and for one that is given and empty (on every policy route that takes them, as a parameter or a body field) |
 | `POST /v1/policies/validate` `{"spec": {…}}` | `policy:read` | `{valid, compiled?, violations, conflicts?}`; stores nothing |
-| `POST /v1/policies/diff` `{"from"?, "to" \| "spec", "team"?, "agent"?}` | `policy:read` | the settings that differ, by dotted path |
+| `POST /v1/policies/diff` `{"from"?, "to" \| "spec", "team"?, "agent"?}` | `policy:read` | the settings that differ, by dotted path. The comparison is within one layer (`team` or `agent`; without them the spec's, or the `to` version's, own): 400 for a version or a spec of another layer |
 | `POST /v1/policies` `{"spec": {…}, "note"?}` | `policy:propose` | the stored version, `proposed`, with the `conflicts` found; a spec that doesn't compile is a 400 listing every violation |
 | `POST /v1/policies/dry-run` `{"spec": {…}, "since_secs"?, "limit"?, "queries"?, "subjects"?, "max_probes"?, "budget_secs"?, "gate"?, "show_content"?}` | `policy:propose` (and `memory:read` with `show_content`) | the difference report of a [dry run](#policy-dry-run); 400 for a spec that doesn't compile or a bound out of range. Preview |
-| `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), if it overrides settings of lower layers and `accept_conflicts` is not set, if the server requires a dry run (`[policy] require_dry_run`) and the spec has no recent one, or if a policy was approved or rolled back in any layer of the tenant since this approval checked them (nothing was written: send it again) |
-| `POST /v1/policies/rollback` `{"to"?, "team"?, "agent"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved; 409 if the layer's active policy changed while the rollback was prepared (the message says what is active now; nothing was written) |
+| `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), if it overrides settings of lower layers and `accept_conflicts` is not set, if the server requires a dry run (`[policy] require_dry_run`) and the spec has no recent one, or if a policy was approved or rolled back in any layer of the tenant since this approval checked them (each layer is held to its last activation, so also when a layer was left and activated again), or, for an agent's layer, if the agent was moved to another team since (nothing was written: send it again) |
+| `POST /v1/policies/rollback` `{"to"?, "team"?, "agent"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved; 409 if the layer's active policy changed while the rollback was prepared (the message says what is active now), if another layer's did while a team's or agent's version or `default` was checked against the layers above it, or if an agent was moved to another team meanwhile (nothing was written) |
 | `GET /v1/policies/conflicts` (`?team=` or `?agent=`) | `policy:read` | `{tenant, conflicts, warnings?}`: every pair of active layers that set a field differently. Preview |
 | `GET /v1/policies/effective` (`?principal=`, or `?team=` and `?agent=`) | `policy:read` | `{tenant, team?, agent?, policy, fields, conflicts, warnings?}`: the merged policy of a caller. 404 for an unknown principal. Preview |
 
@@ -1154,8 +1154,13 @@ curl -s -X POST http://127.0.0.1:7077/v1/policies/validate \
    "reason":"a governance setting: the team:support layer would loosen what the org layer sets, and a lower layer may only tighten (PR-1), so the spec is refused"}]}
 ```
 
-A conflict's `rule` is `strictest`, `most_specific`, `refused` or `overridden`; `winner` is the
-layer whose value runs, `effective` that value. In `GET /v1/policies/effective` each entry of
+A conflict is a pair of layers that declare a field differently: `upper_value` and
+`lower_value` are what the two declare, `rule` is `strictest`, `most_specific`, `refused` or
+`overridden`; `winner` is the layer whose value runs for the caller the answer is for (in
+`GET /v1/policies/effective`, the caller's merged policy, which may be a third layer's),
+`effective` that value. `potential: true` (absent otherwise) marks what a team's version would
+override in the layer of an agent that is not in the team now: it applies if the agent
+becomes a member, and an approval does not need `accept_conflicts` for it. In `GET /v1/policies/effective` each entry of
 `fields` is a setting of the compiled policy with the `layer` it comes from: `config`, `org`,
 `team:<id>` or `agent:<id>`.
 

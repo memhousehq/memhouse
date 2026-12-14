@@ -58,6 +58,7 @@ fn proposal(tenant: &str, subject: &str, content: &str) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: memhouse_core::engine::content_hash(content),
             memory: m,
             redactions: vec![],

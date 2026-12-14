@@ -231,7 +231,26 @@ async fn a_team_layer_applies_to_its_members() {
     assert_eq!(from("recall.denied_labels").1, "team:support");
     assert_eq!(from("ranking.vector_weight").1, "config");
     let report = e.policy_conflicts(T, None).await.unwrap();
-    assert_eq!(report.conflicts, eff.conflicts);
+    let pairs = |c: &[memhouse_core::policy::PolicyConflict]| {
+        c.iter().map(|c| (c.path.clone(), c.upper.clone(), c.lower.clone(), c.rule, c.upper_value.clone(), c.lower_value.clone())).collect::<Vec<_>>()
+    };
+    assert_eq!(pairs(&report.conflicts), pairs(&eff.conflicts));
+    // Finding 4906900977: for the agent, every pair's winner and value are the agent's
+    // policy's, the pair of the tenant and the team included; the tenant's report has
+    // that pair as it stands for the team.
+    let k = |c: &[memhouse_core::policy::PolicyConflict]| {
+        c.iter().filter(|c| c.path == "ranking.default_k").map(|c| (c.upper.clone(), c.lower.clone(), c.winner.clone(), c.effective.clone())).collect::<Vec<_>>()
+    };
+    let (bot_label, four) = ("agent:agent:support-bot".to_string(), serde_json::json!(4));
+    assert_eq!(
+        k(&eff.conflicts),
+        vec![
+            ("org".to_string(), bot_label.clone(), bot_label.clone(), four.clone()),
+            ("team:support".to_string(), bot_label.clone(), bot_label.clone(), four.clone()),
+            ("org".to_string(), "team:support".to_string(), bot_label.clone(), four.clone()),
+        ]
+    );
+    assert_eq!(k(&report.conflicts)[2], ("org".to_string(), "team:support".to_string(), "team:support".to_string(), serde_json::json!(12)));
     assert_eq!(
         report.conflicts.iter().map(|c| (c.path.as_str(), c.upper.as_str(), c.lower.as_str(), c.rule)).collect::<Vec<_>>(),
         vec![
@@ -322,6 +341,12 @@ enum Meanwhile {
     TeamApproved(Box<PolicySpec>),
     /// A rollback of the tenant-wide policy to a version.
     OrgRolledBack(u32),
+    /// The support team's layer left (no policy) and its version activated again.
+    TeamLeftAndBack(u32),
+    /// The support bot's principal updated: it is in this team now.
+    BotMoved(Option<&'static str>),
+    /// This engine's policy cache invalidated for the tenant, as after an activation.
+    Invalidated(Arc<memhouse_core::policy::PolicyCache>),
 }
 
 /// The policy source of the store, with something happening just before a command's one
@@ -332,11 +357,20 @@ struct Racing {
     store: Arc<dyn Store>,
     db: std::path::PathBuf,
     before_write: std::sync::Mutex<Vec<Meanwhile>>,
+    /// What happens after the next read of the active layers was made and before it is
+    /// returned: the read is of the tenant as it was before.
+    after_read: std::sync::Mutex<Vec<Meanwhile>>,
 }
 
 impl Racing {
     fn over(e: &mut Engine, dir: &std::path::Path) -> Arc<Racing> {
-        let r = Arc::new(Racing { inner: StorePolicies(e.store.clone()), store: e.store.clone(), db: dir.join("memhouse.db"), before_write: Default::default() });
+        let r = Arc::new(Racing {
+            inner: StorePolicies(e.store.clone()),
+            store: e.store.clone(),
+            db: dir.join("memhouse.db"),
+            before_write: Default::default(),
+            after_read: Default::default(),
+        });
         e.policy_source = r.clone();
         r
     }
@@ -345,8 +379,16 @@ impl Racing {
         self.before_write.lock().unwrap().push(m);
     }
 
+    fn after_read(&self, m: Meanwhile) {
+        self.after_read.lock().unwrap().push(m);
+    }
+
     async fn happen(&self) {
         let all: Vec<Meanwhile> = std::mem::take(&mut *self.before_write.lock().unwrap());
+        self.run(all).await
+    }
+
+    async fn run(&self, all: Vec<Meanwhile>) {
         for m in all {
             match m {
                 Meanwhile::Sql(sql) => sql_on(&self.db, &sql),
@@ -356,6 +398,16 @@ impl Racing {
                     assert!(self.store.policy_approve_in(T, &Layer::of(&spec.scope).key(), rec.version, "Eve", "layers-elsewhere").await.unwrap());
                 }
                 Meanwhile::OrgRolledBack(v) => self.store.policy_activate(T, Some(v), "policy-elsewhere", "rollback", "Eve").await.unwrap(),
+                Meanwhile::TeamLeftAndBack(v) => {
+                    self.store.policy_activate_in(T, "team:support", None, "policy-elsewhere", "rollback", "Eve").await.unwrap();
+                    self.store.policy_activate_in(T, "team:support", Some(v), "layers-elsewhere", "rollback", "Eve").await.unwrap();
+                }
+                Meanwhile::BotMoved(team) => {
+                    let mut bot = Principal::new(BOT, T, PrincipalKind::Agent, "test");
+                    bot.team = team.map(str::to_string);
+                    self.store.principal_put(&bot).await.unwrap();
+                }
+                Meanwhile::Invalidated(cache) => cache.invalidate(T),
             }
         }
     }
@@ -386,6 +438,12 @@ impl PolicySource for Racing {
     }
     async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
         self.inner.active_layers(tenant).await
+    }
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        let read = self.inner.active_layers_at(tenant).await?;
+        let all: Vec<Meanwhile> = std::mem::take(&mut *self.after_read.lock().unwrap());
+        self.run(all).await;
+        Ok(read)
     }
     async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
         self.inner.history_in(tenant, layer, limit).await
@@ -607,6 +665,45 @@ async fn a_diff_resolves_default_within_the_layer() {
     assert!(d.to.starts_with("gov-"));
 }
 
+/// Finding 4906900956: a comparison within a layer takes no version, and no draft, of
+/// another layer: the request is invalid and names both layers. Versions of the layer
+/// itself and its `default` stay valid.
+#[tokio::test]
+async fn a_diff_refuses_an_operand_of_another_layer() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let org = activate(&e, &spec("", "[write_gate]\nmax_content_chars = 3000")).await.to_string();
+    let first = activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000")).await.to_string();
+    let second = activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 1500")).await.to_string();
+    let team = || PolicyDiffRequest { team: Some("support".into()), ..Default::default() };
+    let own = |v: &String| Some(v.clone());
+    let invalid = |r: anyhow::Result<memhouse_core::policy::PolicyDiff>, of: &str, within: &str| {
+        let e = r.expect_err("a comparison across layers was answered");
+        assert_eq!(memhouse_core::error::coded(&e), Some(memhouse_core::error::ErrorCode::InvalidRequest), "{e:#}");
+        let text = format!("{e:#}");
+        assert!(text.contains(&format!("is of the {of} layer")) && text.contains(&format!("within the {within} layer")), "{text}");
+    };
+    // The tenant's version as either side of a comparison within the team's layer.
+    invalid(e.policy_diff(T, &PolicyDiffRequest { to: own(&org), ..team() }).await, "org", "team:support");
+    invalid(e.policy_diff(T, &PolicyDiffRequest { from: own(&org), to: own(&second), ..team() }).await, "org", "team:support");
+    // The team's version within an agent's layer, and with no selector against the layer
+    // the `to` version names.
+    invalid(e.policy_diff(T, &PolicyDiffRequest { to: own(&second), agent: Some(BOT.into()), ..Default::default() }).await, "team:support", "agent:agent:support-bot");
+    invalid(e.policy_diff(T, &PolicyDiffRequest { from: own(&org), to: own(&second), ..Default::default() }).await, "org", "team:support");
+    invalid(e.policy_diff(T, &PolicyDiffRequest { from: own(&second), to: own(&org), ..Default::default() }).await, "team:support", "org");
+    // A draft scoped to another team, or to the tenant, under a team's selector.
+    let sales = parse_spec(&format!("name = \"t\"\n[scope]\ntenant = \"{T}\"\nteam = \"sales\"\n[write_gate]\nmax_content_chars = 1000")).unwrap();
+    invalid(e.policy_diff(T, &PolicyDiffRequest { spec: Some(sales), ..team() }).await, "team:sales", "team:support");
+    invalid(e.policy_diff(T, &PolicyDiffRequest { spec: Some(spec("", "[write_gate]\nmax_content_chars = 1000")), ..team() }).await, "org", "team:support");
+    // Within the layer: its versions, its draft, and the layer removed.
+    let limit = |d: &memhouse_core::policy::PolicyDiff| d.changes.iter().find(|c| c.path == "write_gate.max_content_chars").map(|c| (c.from.clone(), c.to.clone()));
+    let j = |a: u32, b: u32| Some((serde_json::json!(a), serde_json::json!(b)));
+    assert_eq!(limit(&e.policy_diff(T, &PolicyDiffRequest { from: own(&first), to: own(&second), ..team() }).await.unwrap()), j(2000, 1500));
+    assert_eq!(limit(&e.policy_diff(T, &PolicyDiffRequest { from: own(&first), to: own(&second), ..Default::default() }).await.unwrap()), j(2000, 1500));
+    assert_eq!(limit(&e.policy_diff(T, &PolicyDiffRequest { from: own(&second), to: Some("default".into()), ..team() }).await.unwrap()), j(1500, 3000));
+    assert_eq!(limit(&e.policy_diff(T, &PolicyDiffRequest { spec: Some(spec(TEAM, "[write_gate]\nmax_content_chars = 1000")), ..team() }).await.unwrap()), j(1500, 1000));
+}
+
 /// Finding 4906373749: a record queued before a layer lowered `max_content_chars` is not
 /// embedded and committed over the limit by the worker: it ends rejected, with its audit
 /// event, and is not retried. A queued record within the limit is committed as before.
@@ -745,4 +842,393 @@ async fn a_layers_gate_compares_with_the_layer_and_leaves_the_tenants_reference_
     e.policy_approve(T, tuned.version, "Dana").await.unwrap();
     let gates = audits(&e, "policy.gate").await;
     assert_eq!((&gates.last().unwrap()["layer"], &gates.last().unwrap()["against"]), (&serde_json::json!("org"), &serde_json::json!(org_policy)));
+}
+
+/// Finding 4906900951: the replay of an approval's candidate is the reference of the engine
+/// gate only if that policy was activated. A gate that passed and whose approval was then
+/// refused (a layer was approved between its check and its commit) leaves its replay
+/// stored and the tenant's reference what it was; once the approval is run again and
+/// written, the replay of the policy that now runs is the reference.
+#[tokio::test]
+async fn a_refused_approvals_candidate_replay_is_no_gate_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine_with(dir.path(), |c| c.eval.gate = true).await;
+    let race = Racing::over(&mut e, dir.path());
+    activate(&e, &spec("", "[write_gate]\ncorrections = false")).await;
+    e.eval_suite_put(T, &corrections_suite(), "cli:ada").await.unwrap();
+    assert!(e.eval_gate_now(T).await.unwrap().is_none(), "nothing to compare with yet");
+    let org_policy = e.policy_for(T).await.unwrap().version.clone();
+    let hash = corrections_suite().hash();
+    let reference = |e: Engine| {
+        let hash = hash.clone();
+        async move { e.store.eval_reference(T, "basics", &hash).await.unwrap().unwrap() }
+    };
+    let stale = reference(e.clone()).await.metrics.stale_rate.unwrap();
+    assert!(stale > 0.5, "the tenant's policy returns superseded answers: {stale}");
+
+    // A candidate that improves the suite: its gate passes. A team's layer is approved
+    // before the approval is written, so the approval is refused.
+    let better = e.policy_propose(T, &spec("", "[write_gate]\ncorrections = true"), "cli:ada", None).await.unwrap();
+    race.next(Meanwhile::TeamApproved(Box::new(spec(TEAM, "[ranking]\ndefault_k = 9"))));
+    says(e.policy_approve(T, better.version, "Dana").await, "active policy layers changed since this command checked them");
+    assert_eq!(e.policy_source.spec(T, better.version).await.unwrap().unwrap().status.as_str(), "proposed");
+    // The candidate's replay is stored, as one that passed its gate, for diagnostics.
+    let runs = e.store.eval_runs(T, Some("basics"), 100).await.unwrap();
+    let candidate: Vec<_> = runs.iter().filter(|r| r.is_candidate() && r.gate_passed == Some(true)).collect();
+    assert_eq!(candidate.len(), 1, "{runs:?}");
+    assert_eq!(candidate[0].metrics.stale_rate, Some(0.0));
+    assert_ne!(candidate[0].policy_version, org_policy);
+    // It is not the reference: the policy never ran. The unchanged tenant policy is
+    // compared with its own replay and passes, instead of failing against an improvement
+    // that was never activated.
+    assert_eq!(reference(e.clone()).await.policy_version, org_policy);
+    let report = e.eval_gate_now(T).await.unwrap().expect("there is a reference");
+    assert!(report.passed, "{}", report.text(false));
+    assert_eq!((report.before_policy.as_str(), report.after_policy.as_str()), (org_policy.as_str(), org_policy.as_str()));
+
+    // Run again, the approval is written; the replay of the policy that now runs is the
+    // reference from then on.
+    let compiled = e.policy_approve(T, better.version, "Dana").await.unwrap();
+    assert_eq!(compiled.version, candidate[0].policy_version);
+    let now = reference(e.clone()).await;
+    assert_eq!((now.policy_version.as_str(), now.metrics.stale_rate), (compiled.version.as_str(), Some(0.0)));
+}
+
+/// Finding 4906900999: an approval is held to each layer's last activation, not only to the
+/// version it activated. A layer that was left and activated again between the check and
+/// the commit refuses the approval, although every layer has the version the check read.
+#[tokio::test]
+async fn an_approval_is_held_to_each_layers_activation_not_only_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let race = Racing::over(&mut e, dir.path());
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000")).await;
+    let team = activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000")).await;
+    let next = e.policy_propose(T, &spec("", "[write_gate]\nmax_content_chars = 3500"), "cli:ada", None).await.unwrap();
+    let before = written(&e).await;
+    race.next(Meanwhile::TeamLeftAndBack(team));
+    says(e.policy_approve(T, next.version, "Dana").await, "active policy layers changed since this command checked them");
+    assert_eq!(e.policy_source.active_layers(T).await.unwrap().iter().map(|r| r.version).collect::<Vec<_>>(), vec![1, team], "the versions are what the check read");
+    let after = written(&e).await;
+    assert_eq!((&after.0, after.2), (&before.0, before.2), "the refused approval wrote no version, approval or audit event");
+    assert_eq!(e.policy_status(T).await.unwrap().active, Some(1));
+    // With nothing in between it is written.
+    e.policy_approve(T, next.version, "Dana").await.unwrap();
+    assert_eq!(e.policy_status(T).await.unwrap().active, Some(next.version));
+}
+
+/// Findings 4906900947 and 4906900985: what an upper layer's approval overrides does not
+/// depend on who is in which team at that moment. The tenant's policy is compared with
+/// every agent's layer directly, and a team's with every agent's layer: for a member the
+/// override needs the approver's word, for another agent it is reported and recorded as
+/// `potential`. A move between teams afterwards finds nothing the approval did not report.
+#[tokio::test]
+async fn an_upper_layers_override_check_does_not_depend_on_team_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let other = format!("agent = \"{OTHER}\"");
+    let (bot_label, other_label) = (format!("agent:{BOT}"), format!("agent:{OTHER}"));
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000")).await;
+    // An agent outside the team sets 3500; the team sets 2000.
+    activate(&e, &spec(&other, "[write_gate]\nmax_content_chars = 3500")).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000")).await;
+    let limit = |c: &[memhouse_core::policy::PolicyConflict]| {
+        c.iter().filter(|c| c.path == "write_gate.max_content_chars").map(|c| (c.upper.clone(), c.lower.clone(), c.rule, c.potential)).collect::<Vec<_>>()
+    };
+
+    // The team proposes 3000. The other agent's 3500 would be overridden if it joined:
+    // reported with the proposal, marked, and no acknowledgement is asked for it.
+    let rec = e.policy_propose(T, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000"), "cli:ada", None).await.unwrap();
+    assert_eq!(
+        limit(&rec.conflicts),
+        vec![("team:support".to_string(), other_label.clone(), ConflictRule::Overridden, true), ("org".to_string(), "team:support".to_string(), ConflictRule::Strictest, false)]
+    );
+    let potential = rec.conflicts.iter().find(|c| c.potential).unwrap();
+    assert!(potential.reason.contains("is not in the team now") && potential.reason.contains("becomes a member"), "{}", potential.reason);
+    e.policy_approve(T, rec.version, "Dana").await.unwrap();
+    let approved = audits(&e, "policy.approve").await;
+    let last = approved.last().unwrap();
+    assert!(last.get("accepted_conflicts").is_none(), "{last}");
+    assert_eq!(
+        last["conflicts"].as_array().unwrap().iter().find(|c| c["lower"] == serde_json::json!(other_label)).unwrap(),
+        &serde_json::json!({ "path": "write_gate.max_content_chars", "upper": "team:support", "lower": other_label, "rule": "overridden", "winner": "team:support", "potential": true })
+    );
+
+    // A member's layer: the override applies now, and needs the approver's word. The
+    // potential one is still only recorded.
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 2500")).await;
+    let rec = e.policy_propose(T, &spec(TEAM, "[write_gate]\nmax_content_chars = 2200"), "cli:ada", None).await.unwrap();
+    let refused = says(e.policy_approve(T, rec.version, "Dana").await, "overrides 1 setting of lower layers");
+    assert!(refused.contains(&bot_label) && !refused.contains(&other_label), "{refused}");
+    e.policy_approve_with(T, rec.version, "Dana", true).await.unwrap();
+    let approved = audits(&e, "policy.approve").await;
+    let last = approved.last().unwrap();
+    assert_eq!(last["accepted_conflicts"].as_array().unwrap().iter().map(|c| c["lower"].clone()).collect::<Vec<_>>(), vec![serde_json::json!(bot_label)]);
+    assert_eq!(
+        last["conflicts"].as_array().unwrap().iter().filter(|c| c["potential"] == serde_json::json!(true)).map(|c| c["lower"].clone()).collect::<Vec<_>>(),
+        vec![serde_json::json!(other_label)]
+    );
+
+    // The other agent joins the team. Its 3500 is now void under the team's 2200, as the
+    // team's approvals recorded it could be; the status shows it.
+    let mut moved = Principal::new(OTHER, T, PrincipalKind::Agent, "test");
+    moved.team = Some("support".into());
+    e.store.principal_put(&moved).await.unwrap();
+    let s = e.policy_status(T).await.unwrap();
+    let of_other = s.layers.iter().find(|l| l.layer == other_label).unwrap();
+    assert_eq!(of_other.overridden.iter().map(|c| c.upper.as_str()).collect::<Vec<_>>(), vec!["team:support"]);
+
+    // The tenant's policy at 3000: the agent's 3500 is hidden behind its team's 2200 today.
+    // The check compares the tenant's policy with the agent's layer directly, so the
+    // override is found whichever team the agent is in, and the same for both.
+    let tighter = spec("", "[write_gate]\nmax_content_chars = 3000");
+    let inside = e.policy_check(T, &tighter).await.unwrap().conflicts;
+    assert_eq!(
+        limit(&inside),
+        vec![
+            ("org".to_string(), other_label.clone(), ConflictRule::Overridden, false),
+            ("org".to_string(), bot_label.clone(), ConflictRule::Strictest, false),
+            ("org".to_string(), "team:support".to_string(), ConflictRule::Strictest, false),
+        ]
+    );
+    let rec = e.policy_propose(T, &tighter, "cli:ada", None).await.unwrap();
+    let refused = says(e.policy_approve(T, rec.version, "Dana").await, "overrides 1 setting of lower layers");
+    assert!(refused.contains(&other_label), "{refused}");
+    // The agent leaves the team for one without a layer: the check answers the same, so
+    // an approval prepared before the move acknowledged exactly what applies after it.
+    moved.team = Some("sales".into());
+    e.store.principal_put(&moved).await.unwrap();
+    assert_eq!(e.policy_check(T, &tighter).await.unwrap().conflicts, inside);
+    e.policy_approve_with(T, rec.version, "Dana", true).await.unwrap();
+    let approved = audits(&e, "policy.approve").await;
+    assert_eq!(approved.last().unwrap()["accepted_conflicts"][0]["lower"], serde_json::json!(other_label));
+    assert_eq!(e.policy_for_actor(T, Some(OTHER)).await.unwrap().policy.write_gate.max_content_chars, 3000);
+}
+
+/// Follow-up on finding 4906373759: an agent's layer is approved, rolled back or reset
+/// only while the agent is in the team the command found it in. The team decides which
+/// layer is above the agent's: what its spec was compared with and what the gate's
+/// reference was merged from. A move between the check and the commit refuses the commit,
+/// with nothing written; run again, the command is checked against the new team's layer.
+#[tokio::test]
+async fn an_agents_layer_is_written_only_while_the_agent_is_in_the_team_it_was_checked_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let race = Racing::over(&mut e, dir.path());
+    let agent = Layer::Agent(BOT.into());
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000")).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000")).await;
+    activate(&e, &spec("team = \"sales\"", "[write_gate]\nmax_content_chars = 1000")).await;
+    // Under the support team's 3000 the agent's 2500 tightens.
+    let rec = e.policy_propose(T, &spec(AGENT, "[write_gate]\nmax_content_chars = 2500"), "cli:ada", None).await.unwrap();
+    let before = written(&e).await;
+    race.next(Meanwhile::BotMoved(Some("sales")));
+    let refused = says(e.policy_approve(T, rec.version, "Dana").await, "the team of agent:support-bot changed since this command checked it");
+    assert!(refused.contains(&format!("policy v{} is not approved", rec.version)), "{refused}");
+    assert_eq!(written(&e).await, before, "the refused approval wrote something");
+    // Run again: compared with the sales team's layer, which it would loosen.
+    says(e.policy_approve(T, rec.version, "Dana").await, "would loosen what the team:sales layer sets");
+    // Back in support it is approved; nothing happens in between.
+    race.run(vec![Meanwhile::BotMoved(Some("support"))]).await;
+    e.policy_approve(T, rec.version, "Dana").await.unwrap();
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().policy.write_gate.max_content_chars, 2500);
+
+    // A reset reads what the agent inherits (its team's policy) and answers with it: a
+    // move before the commit refuses it instead of recording the other team's policy.
+    let before = written(&e).await;
+    race.next(Meanwhile::BotMoved(None));
+    says(e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Default), "Dana").await, "the team of agent:support-bot changed since this command checked it");
+    assert_eq!(written(&e).await, before);
+    // Run again with the agent in no team: it inherits the tenant's policy.
+    let inherited = e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    assert_eq!((inherited.policy.write_gate.max_content_chars, inherited.version.as_str()), (4000, e.policy_for(T).await.unwrap().version.as_str()));
+    // A rollback to a version is checked the same way.
+    race.next(Meanwhile::BotMoved(Some("sales")));
+    says(e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Version(rec.version)), "Dana").await, "the team of agent:support-bot changed since this command checked it");
+}
+
+/// Finding 4906900955: a team's or agent's layer reset to `default` answers with the
+/// policy its callers inherit, and is written only while the layers that policy was read
+/// from are the ones active: the answer and the audit event are of what runs. A reset of
+/// the tenant's policy depends on no layer.
+#[tokio::test]
+async fn a_layers_reset_is_held_to_the_inherited_policy_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let race = Racing::over(&mut e, dir.path());
+    let team = Layer::Team("support".into());
+    let wide = activate(&e, &spec("", "[write_gate]\nmax_content_chars = 4000")).await;
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 3000")).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000")).await;
+    // The tenant's limit changes from 3000 to 4000 after the reset read the inherited
+    // policy and before it is written.
+    let before = written(&e).await;
+    race.next(Meanwhile::OrgRolledBack(wide));
+    says(e.policy_rollback_layer(T, &team, Some(PolicyTarget::Default), "Dana").await, "active policy layers changed since this command checked them");
+    let after = written(&e).await;
+    assert_eq!((&after.0, &after.1[1], after.2), (&before.0, &before.1[1], before.2), "the refused reset wrote nothing in the team's layer and no audit event");
+    // Run again: the answer and the audit event name the policy that runs for the team now.
+    let inherited = e.policy_rollback_layer(T, &team, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    let running = e.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!((inherited.policy.write_gate.max_content_chars, inherited.version.as_str()), (4000, running.version.as_str()));
+    let events = audits(&e, "policy.rollback").await;
+    assert_eq!((&events.last().unwrap()["layer"], &events.last().unwrap()["compiled"]), (&serde_json::json!("team:support"), &serde_json::json!(running.version)));
+    // The tenant's own reset is not held to the layers under it.
+    race.next(Meanwhile::TeamApproved(Box::new(spec(TEAM, "[write_gate]\nmax_content_chars = 2000"))));
+    e.policy_rollback(T, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    assert_eq!(e.policy_status(T).await.unwrap().active, None);
+}
+
+/// Finding 4906900967: a validation and a proposal report the spec against every layer
+/// above it, the tenant's policy as well as the team's, each with what runs for the agent.
+#[tokio::test]
+async fn a_validation_reports_the_spec_against_every_layer_above_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec("", "[ranking]\ndefault_k = 8")).await;
+    activate(&e, &spec(TEAM, "[ranking]\ndefault_k = 12")).await;
+    let draft = spec(AGENT, "[ranking]\ndefault_k = 4");
+    let label = format!("agent:{BOT}");
+    let rows = |c: &[memhouse_core::policy::PolicyConflict]| {
+        c.iter().map(|c| (c.upper.clone(), c.upper_value.clone(), c.lower.clone(), c.rule, c.winner.clone(), c.effective.clone())).collect::<Vec<_>>()
+    };
+    let expected = vec![
+        ("org".to_string(), serde_json::json!(8), label.clone(), ConflictRule::MostSpecific, label.clone(), serde_json::json!(4)),
+        ("team:support".to_string(), serde_json::json!(12), label.clone(), ConflictRule::MostSpecific, label.clone(), serde_json::json!(4)),
+    ];
+    let checked = e.policy_check(T, &draft).await.unwrap();
+    assert!(checked.valid);
+    assert_eq!(rows(&checked.conflicts), expected);
+    let rec = e.policy_propose(T, &draft, "cli:ada", None).await.unwrap();
+    assert_eq!(rows(&rec.conflicts), expected);
+    assert_eq!(rows(&e.policy_source.spec(T, rec.version).await.unwrap().unwrap().conflicts), expected, "kept with the version");
+}
+
+/// Finding 4906900974: a team has one form, trimmed. A principal stored with spaces around
+/// its team (from before the update trimmed it) runs under that team's layer, and its
+/// effective-policy report shows the same policy; a blank team is no team for both. The
+/// update stores the trimmed team and refuses a blank one.
+#[tokio::test]
+async fn a_team_has_one_form_for_the_running_policy_and_the_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 60")).await;
+    let org = e.policy_for(T).await.unwrap();
+    let mut spaced = Principal::new("agent:spaced", T, PrincipalKind::Agent, "test");
+    spaced.team = Some(" support ".into());
+    e.store.principal_put(&spaced).await.unwrap();
+    let mut blank = Principal::new("agent:blank", T, PrincipalKind::Agent, "test");
+    blank.team = Some("  ".into());
+    e.store.principal_put(&blank).await.unwrap();
+    // What runs, and what the report says runs.
+    let running = e.policy_for_actor(T, Some("agent:spaced")).await.unwrap();
+    assert_eq!(running.policy.write_gate.max_content_chars, 60);
+    let report = e.policy_effective_principal(T, "agent:spaced").await.unwrap();
+    assert_eq!((report.team.as_deref(), report.policy.version.as_str()), (Some("support"), running.version.as_str()));
+    says(
+        e.remember(write("agent:spaced", MemoryKind::Semantic, "The customer asked for the invoice to be sent to the billing address on file each month")).await,
+        "the limit is 60",
+    );
+    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some("agent:blank")).await.unwrap(), &org));
+    let report = e.policy_effective_principal(T, "agent:blank").await.unwrap();
+    assert_eq!((report.team, report.policy.version.as_str()), (None, org.version.as_str()));
+    // A team's proposal sees the spaced principal's layer as a member's.
+    activate(&e, &spec("agent = \"agent:spaced\"", "[write_gate]\nmax_content_chars = 50")).await;
+    let lower = e.policy_propose(T, &spec(TEAM, "[write_gate]\nmax_content_chars = 40"), "cli:ada", None).await.unwrap();
+    assert_eq!(lower.conflicts.iter().filter(|c| c.lower == "agent:agent:spaced").map(|c| (c.rule, c.potential)).collect::<Vec<_>>(), vec![(ConflictRule::Overridden, false)]);
+    // The update writes one form.
+    let put = |team: &str| memhouse_core::admin::PrincipalRequest { team: Some(team.into()), ..serde_json::from_value(serde_json::json!({})).unwrap() };
+    assert_eq!(e.principal_put(T, "agent:new", &put(" support "), "ops").await.unwrap().team.as_deref(), Some("support"));
+    assert_eq!(e.store.principal_get("agent:new").await.unwrap().unwrap().team.as_deref(), Some("support"));
+    says(e.principal_put(T, "agent:new", &put("   "), "ops").await, "team is blank");
+    assert_eq!(e.principal_put(T, "agent:new", &put(""), "ops").await.unwrap().team, None);
+}
+
+/// Findings 4906900940 and 4906900944: the worker checks a queued record against the limit
+/// in the length admission measured, the content's before redaction, so a record that
+/// passed admission is not rejected because its redaction marker is longer than what it
+/// replaced; a record queued without that count is not checked again; and a record the
+/// worker did reject for its size does not answer a later write of the same content as its
+/// duplicate once the limit allows it.
+#[tokio::test]
+async fn the_workers_limit_is_admissions_and_a_size_rejection_is_no_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let agent = Layer::Agent(BOT.into());
+    let queued = |content: &str| RememberRequest { wait: false, ..write(BOT, MemoryKind::Semantic, content) };
+    let drain = |e: Engine, keep_count: bool| async move {
+        loop {
+            let claimed = e.intake.claim(10, 60, None).await.unwrap();
+            if claimed.is_empty() {
+                break;
+            }
+            for mut job in claimed {
+                if !keep_count {
+                    // As a record queued before the count was kept.
+                    job.proposal.records.iter_mut().for_each(|r| r.chars = None);
+                }
+                assert!(e.process_job(job).await.unwrap());
+            }
+        }
+    };
+    // 60 characters, of which a number that is redacted to a longer marker.
+    let exact = "The number the customer gave on the call is 123-45-6789 fine";
+    assert_eq!(exact.chars().count(), 60);
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 60")).await;
+    let id = e.remember(queued(exact)).await.unwrap().id;
+    // Only the ranking changes while it waits: the limit is still 60.
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 60\n[ranking]\ndefault_k = 9")).await;
+    drain(e.clone(), true).await;
+    let stored = e.store.get(T, id).await.unwrap().unwrap();
+    assert!(stored.content.contains("[REDACTED:ssn]") && stored.content.chars().count() > 60, "{}", stored.content);
+    assert_eq!(stored.status.as_str(), "committed", "a write admission accepted was rejected for the length of its redaction");
+
+    // The limit is lowered while two long records wait. One carries its count and is
+    // rejected; one is as if queued before the count was kept, and is not checked again.
+    e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    let long = "The customer asked for the invoice to be sent to the billing address on file each month";
+    let older = e.remember(queued("The customer asked for a copy of every invoice to be kept at the head office address")).await.unwrap().id;
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 60")).await;
+    drain(e.clone(), false).await;
+    assert_eq!(e.store.get(T, older).await.unwrap().unwrap().status.as_str(), "committed");
+    e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    let over = e.remember(queued(long)).await.unwrap().id;
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 60")).await;
+    drain(e.clone(), true).await;
+    let rejected = e.store.get(T, over).await.unwrap().unwrap();
+    assert_eq!((rejected.status.as_str(), &rejected.metadata["rejected_for"]), ("rejected", &serde_json::json!("write_gate.max_content_chars")));
+    // While the limit stands, admission refuses the same content, as before.
+    says(e.remember(write(BOT, MemoryKind::Semantic, long)).await, "the limit is 60");
+    // The limit allows it again: a new write, not the rejected record as its duplicate.
+    e.policy_rollback_layer(T, &agent, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    let again = e.remember(write(BOT, MemoryKind::Semantic, long)).await.unwrap();
+    assert_eq!((again.status.as_str(), again.deduplicated), ("committed", false));
+    assert_ne!(again.id, over);
+    assert_eq!(e.store.get(T, over).await.unwrap().unwrap().status.as_str(), "rejected", "the rejected record stays as the record of that refusal");
+    // Committed records are deduplicated as before.
+    let third = e.remember(write(BOT, MemoryKind::Semantic, long)).await.unwrap();
+    assert_eq!((third.id, third.deduplicated), (again.id, true));
+}
+
+/// Finding 4906900969: a read of the layers that an invalidation overtook is not kept. An
+/// approval commits and invalidates the cache while a refresh, which read the layers just
+/// before the commit, is on its way back: the old layers are not stored with a fresh
+/// time, so the next request reads the new ones at once.
+#[tokio::test]
+async fn a_layer_read_overtaken_by_an_invalidation_is_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let race = Racing::over(&mut e, dir.path());
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000")).await;
+    // The refresh reads the team's layer at 2000; before it returns, a stricter version
+    // is approved in the team's layer and the cache is invalidated for it.
+    race.after_read(Meanwhile::TeamApproved(Box::new(spec(TEAM, "[write_gate]\nmax_content_chars = 60"))));
+    race.after_read(Meanwhile::Invalidated(e.policies.clone()));
+    let during = e.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!(during.policy.write_gate.max_content_chars, 2000, "the request that was reading is answered from its read");
+    // No wait: the overtaken read was not stored, so this request reads the layers again.
+    let after = e.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!(after.policy.write_gate.max_content_chars, 60, "the layers read before the approval were cached after it");
+    // A read nothing overtook is kept: the next request is answered from the cache.
+    assert!(Arc::ptr_eq(&after, &e.policy_for_actor(T, Some(BOT)).await.unwrap()));
 }

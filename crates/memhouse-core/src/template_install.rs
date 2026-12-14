@@ -182,12 +182,14 @@ pub struct TemplateCommit {
     /// and the default policy runs): both its id and its version must still be the last
     /// one's. It is what the regression gate compared the command's policy with.
     pub if_policy: Option<PolicyBase>,
-    /// When set: the active version of each team and agent layer of the tenant, by layer
-    /// key, and no other such layer is active. It is what the command's policy was checked
-    /// against for conflicts (POL-06); a command that changes no policy leaves it unset.
-    /// (A version, not an activation: the check reads the layer's spec, which a version
-    /// names for good, and no replay ran under it.)
-    pub if_layers: Option<Vec<(String, u32)>>,
+    /// When set: the last activation (id and version) of each team and agent layer of the
+    /// tenant that has a version active, by layer key, and no other such layer is active.
+    /// It is what the command's policy was checked against for conflicts (POL-06); a
+    /// command that changes no policy leaves it unset. An activation, as `if_policy`: a
+    /// layer that was left and activated again since the check is not the layer it read.
+    /// The check compares the tenant-wide policy with each layer directly, whoever is in
+    /// which team, so these activations are all it depends on.
+    pub if_layers: Option<Vec<(String, PolicyBase)>>,
     /// What the tenant has registered under a suite name: the suite's hash, or `None` for
     /// no suite. One entry for every name of `suites_delete` and `suites_put`, and for
     /// every suite the command reports as kept.

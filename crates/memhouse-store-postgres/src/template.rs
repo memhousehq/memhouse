@@ -2,7 +2,7 @@
 //! Template installs on Postgres (G24, schema v14). Every value from a caller is bound.
 
 use crate::PgStore;
-use crate::{policy_activate_on, policy_active_versions_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
+use crate::{policy_activate_on, policy_active_bases_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
 use sqlx::Row;
 use uuid::Uuid;
@@ -94,16 +94,13 @@ impl PgStore {
         }
         // The tenant-wide policy: the last activation itself, not only its version (a
         // version that was left and activated again since is not what the command's policy
-        // was compared with). Then the layers under it, by the version each has active.
-        let mut under: Vec<_> = policy_active_versions_on(&mut tx, tenant).await?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
+        // was compared with). Then the layers under it, each by its last activation too.
+        let under: Vec<_> = policy_active_bases_on(&mut tx, tenant).await?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
         if policy_base_on(&mut tx, tenant).await? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
         }
         if let Some(expected) = &c.if_layers {
-            let mut expected = expected.clone();
-            expected.sort();
-            under.sort();
-            if under != expected {
+            if !crate::same_bases(expected, &under) {
                 return Err(changed("the tenant's team and agent policy layers"));
             }
         }
