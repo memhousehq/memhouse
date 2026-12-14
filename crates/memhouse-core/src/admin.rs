@@ -450,7 +450,13 @@ impl Engine {
         p.kinds = req.kinds.clone();
         p.denied_labels = req.denied_labels.clone();
         p.org = req.org.clone().filter(|v| !v.is_empty());
-        p.team = req.team.clone().filter(|v| !v.is_empty());
+        // A team is stored in its one form, trimmed (`policy::team_id`): the form a policy
+        // layer's `scope.team` and every `--team` selector have. An empty team is no team, as
+        // before; one of spaces only is refused instead of being read as either.
+        if req.team.as_deref().is_some_and(|t| !t.is_empty() && t.trim().is_empty()) {
+            return Err(error::invalid("team is blank: name the team, or leave it out (or empty) for no team"));
+        }
+        p.team = crate::policy::team_id(req.team.as_deref()).map(str::to_string);
         p.can_commit = req.can_commit;
         p.act_as = req.act_as;
         p.name = req.name.clone().filter(|v| !v.is_empty()).or(p.name);

@@ -16,11 +16,19 @@
 //! The merged fields are then compiled as one spec, so the governance floor and every range
 //! check hold for the result exactly as for a single policy.
 //!
-//! **Conflicts.** Where two layers set one field differently, the merge records which layer
-//! wins and why. For the layer being validated, proposed or approved, an attempt to loosen is
-//! `refused` (a violation); for a layer that is already active under a layer that changes, it
-//! is `overridden` (reported with the upper layer's proposal, and its approval needs the
-//! approver's word).
+//! **Conflicts.** Where two layers declare one field differently, the merge records the pair:
+//! both declared values, the rule between the two, and the layer whose value runs for the
+//! caller the layers were merged for. For the layer being validated, proposed or approved, an
+//! attempt to loosen what runs above it is `refused` (a violation); for a layer that is
+//! already active under a layer that changes, it is `overridden` (reported with the upper
+//! layer's proposal, and its approval needs the approver's word).
+//!
+//! **What a check depends on.** A command's check reads the active layers once and holds its
+//! commit to them, each by its last activation. Who is in which team is not part of that
+//! read where it can be avoided: the tenant's policy is compared with every lower layer
+//! directly, a team's with every agent's layer (an override for an agent outside the team is
+//! `potential`). Only a command in an agent's own layer depends on the agent's team, which
+//! its commit reads again ([`LayerCheck::member`]).
 //!
 //! **At run time** a caller's merged policy is cached per (team, agent) next to the tenant's
 //! active layers, which are read again every [`REFRESH`] and at once after an activation in the
@@ -169,6 +177,11 @@ pub struct PolicyConflict {
     /// What runs for a caller under both layers.
     pub effective: Value,
     pub reason: String,
+    /// Set where the lower layer's agent is not a member of the upper layer's team now: the
+    /// entry applies if the agent is or becomes a member. Reported with the team's proposal
+    /// and recorded with its approval, which does not need the approver's word for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub potential: bool,
 }
 
 impl std::fmt::Display for PolicyConflict {
@@ -246,7 +259,17 @@ pub struct LayerStatus {
 /// Conflicts as an audit event keeps them: which field, between which layers, and who wins.
 /// The values stay in the specs.
 pub(crate) fn audit_conflicts(c: &[PolicyConflict]) -> Value {
-    Value::Array(c.iter().map(|c| json!({ "path": c.path, "upper": c.upper, "lower": c.lower, "rule": c.rule.as_str(), "winner": c.winner })).collect())
+    Value::Array(
+        c.iter()
+            .map(|c| {
+                let mut v = json!({ "path": c.path, "upper": c.upper, "lower": c.lower, "rule": c.rule.as_str(), "winner": c.winner });
+                if c.potential {
+                    v["potential"] = json!(true);
+                }
+                v
+            })
+            .collect(),
+    )
 }
 
 /// How a field of a lower layer is compared with the same field of a layer above it.
@@ -476,13 +499,13 @@ const CONFIG: &str = "config";
 /// What the layers merged so far set: each field's value and the layer it is from.
 #[derive(Debug, Clone, Default)]
 struct Stack {
+    /// The running value of each field: what compiles. A list may be the union or the
+    /// intersection of what several layers declared.
     fields: BTreeMap<String, (Value, String)>,
-    /// Every value a layer set itself, by field, in layer order: the running winner above is
-    /// what compiles, these are what the conflict report compares pair by pair.
+    /// Every value a layer declared itself, by field, in layer order: what the conflict
+    /// report compares pair by pair. Two layers that declare the same value do not conflict,
+    /// whatever a layer between them added to the running value.
     set: BTreeMap<String, Vec<(String, Value)>>,
-    /// The pairs of layers that set a field differently where the upper one is not the layer
-    /// the running value is from (org and agent, with the team between them).
-    pairs: Vec<PolicyConflict>,
 }
 
 impl Stack {
@@ -495,10 +518,20 @@ impl Stack {
     /// Merge a layer's fields over the layers above it, by each field's rule. Without `tuning`
     /// only its governance fields are merged. A field no layer above set is compared with its
     /// effective value there (`floor`): a lower layer never loosens what a layer above it
-    /// set by implication either (PR-1). Returns the conflicts with the layer each running
-    /// value is from; the other pairs are kept in `pairs`.
+    /// set by implication either (PR-1).
+    ///
+    /// Two things are decided here, from different values. Whether the layer loosens what is
+    /// above it (refused, or overridden) is decided against the running value: the effective
+    /// policy above the layer. The conflicts returned are pairs of layers, each from the two
+    /// layers' declared values: one entry for every layer above that declared the field
+    /// differently. Their `winner` and `effective` are filled in by [`Stack::settle`] once
+    /// every layer is merged.
     fn apply_over(&mut self, label: &str, fields: &BTreeMap<String, Value>, mode: Mode, org: bool, tuning: bool, floor: Floor<'_>) -> Vec<PolicyConflict> {
         let mut found = vec![];
+        let (loosening, what) = match mode {
+            Mode::Candidate => (ConflictRule::Refused, "so the spec is refused"),
+            Mode::Active => (ConflictRule::Overridden, "so the upper value wins and the lower layer's has no effect"),
+        };
         for (path, lower) in fields {
             let c = class(path);
             if (c == Class::OrgOnly && !org) || (c == Class::Tuning && !tuning && !org) {
@@ -506,6 +539,19 @@ impl Stack {
             }
             let earlier = self.set.get(path).cloned().unwrap_or_default();
             self.set.entry(path.clone()).or_default().push((label.to_string(), lower.clone()));
+            let pair = |upper: &str, upper_value: &Value, rule: ConflictRule, reason: String| PolicyConflict {
+                path: path.clone(),
+                upper: upper.to_string(),
+                upper_value: upper_value.clone(),
+                lower: label.to_string(),
+                lower_value: lower.clone(),
+                rule,
+                // Until the merge is settled: the pair's own.
+                winner: if matches!(rule, ConflictRule::Refused | ConflictRule::Overridden) { upper.to_string() } else { label.to_string() },
+                effective: lower.clone(),
+                reason,
+                potential: false,
+            };
             let Some((upper, from)) = self.fields.get(path).cloned() else {
                 // No layer above set it. What runs there is still an upper value: one the
                 // lower layer would loosen is kept, and the attempt is a conflict with the
@@ -518,106 +564,89 @@ impl Stack {
                 // The configuration's own values are held by the layer's compilation
                 // (`compile` refuses a spec that loosens governance); kept here all the same.
                 if from != CONFIG {
-                    let (rule, what) = match mode {
-                        Mode::Candidate => (ConflictRule::Refused, "so the spec is refused"),
-                        Mode::Active => (ConflictRule::Overridden, "so the upper value wins and the lower layer's has no effect"),
-                    };
-                    found.push(PolicyConflict {
-                        path: path.clone(),
-                        upper: from.clone(),
-                        upper_value: upper,
-                        lower: label.to_string(),
-                        lower_value: lower.clone(),
-                        rule,
-                        winner: from.clone(),
-                        effective: e.clone(),
-                        reason: format!(
+                    found.push(pair(
+                        &from,
+                        &upper,
+                        loosening,
+                        format!(
                             "a governance setting: the {from} layer sets it by implication (a redaction category listed without an action is redacted), the {label} layer would loosen that, and a lower layer may only tighten (PR-1), {what}"
                         ),
-                    });
+                    ));
                 }
                 self.fields.insert(path.clone(), (e, from));
                 continue;
             };
-            let conflict = |rule: ConflictRule, winner: &str, effective: &Value, reason: String| PolicyConflict {
-                path: path.clone(),
-                upper: from.clone(),
-                upper_value: upper.clone(),
-                lower: label.to_string(),
-                lower_value: lower.clone(),
-                rule,
-                winner: winner.to_string(),
-                effective: effective.clone(),
-                reason,
-            };
-            match compare(c, &upper, lower) {
+            // The decision, against what runs above the layer.
+            let running = compare(c, &upper, lower);
+            let loosens = matches!(running, Cmp::Looser(_));
+            match &running {
                 Cmp::Same => {}
                 Cmp::Tighter(e) => {
-                    found.push(conflict(
-                        ConflictRule::Strictest,
-                        label,
-                        &e,
-                        format!("a governance setting: the stricter value wins, and the {label} layer's is stricter than the {from} layer's"),
-                    ));
-                    self.fields.insert(path.clone(), (e, label.to_string()));
+                    self.fields.insert(path.clone(), (e.clone(), label.to_string()));
                 }
                 Cmp::Specific => {
-                    found.push(conflict(
-                        ConflictRule::MostSpecific,
-                        label,
-                        lower,
-                        format!("a tuning setting: the most specific layer wins, and the {label} layer is more specific than the {from} layer"),
-                    ));
                     self.fields.insert(path.clone(), (lower.clone(), label.to_string()));
                 }
                 Cmp::Looser(e) => {
-                    let (rule, reason) = match mode {
-                        Mode::Candidate => {
-                            (ConflictRule::Refused, format!("a governance setting: the {label} layer would loosen what the {from} layer sets, and a lower layer may only tighten (PR-1), so the spec is refused"))
-                        }
-                        Mode::Active => (
-                            ConflictRule::Overridden,
-                            format!("a governance setting: the {label} layer is looser than the {from} layer, so the {from} layer's value wins and the {label} layer's has no effect"),
-                        ),
-                    };
-                    found.push(conflict(rule, &from, &e, reason));
-                    self.fields.insert(path.clone(), (e, from.clone()));
+                    self.fields.insert(path.clone(), (e.clone(), from.clone()));
                 }
             }
-            // Every other layer above that set the field differently is a pair of its own in
-            // the report, with the rule between the two and what runs for the caller.
-            let (effective, winner) = self.fields.get(path).cloned().unwrap_or_else(|| (lower.clone(), label.to_string()));
-            for (other, value) in earlier.iter().filter(|(other, _)| *other != from) {
-                let (rule, why) = match compare(c, value, lower) {
+            // The report: this layer against every layer above that declared the field.
+            let mut pairs = vec![];
+            for (other, value) in &earlier {
+                let (rule, reason) = match compare(c, value, lower) {
                     Cmp::Same => continue,
-                    Cmp::Tighter(_) => {
-                        (ConflictRule::Strictest, format!("a governance setting: the stricter value wins, and the {label} layer's is stricter than the {other} layer's"))
-                    }
-                    Cmp::Specific => {
-                        (ConflictRule::MostSpecific, format!("a tuning setting: the most specific layer wins, and the {label} layer is more specific than the {other} layer"))
-                    }
-                    Cmp::Looser(_) => match mode {
+                    Cmp::Specific => (ConflictRule::MostSpecific, format!("a tuning setting: the most specific layer wins, and the {label} layer is more specific than the {other} layer")),
+                    Cmp::Tighter(_) => (ConflictRule::Strictest, format!("a governance setting: the stricter value wins, and the {label} layer's is stricter than the {other} layer's")),
+                    Cmp::Looser(_) if loosens => match mode {
                         Mode::Candidate => (
                             ConflictRule::Refused,
-                            format!("a governance setting: the {label} layer would loosen what the {other} layer sets, and a lower layer may only tighten (PR-1)"),
+                            format!("a governance setting: the {label} layer would loosen what the {other} layer sets, and a lower layer may only tighten (PR-1), so the spec is refused"),
                         ),
-                        Mode::Active => (ConflictRule::Overridden, format!("a governance setting: the {label} layer is looser than the {other} layer, so its value has no effect")),
+                        Mode::Active => (
+                            ConflictRule::Overridden,
+                            format!("a governance setting: the {label} layer is looser than the {other} layer, so the {other} layer's value wins and the {label} layer's has no effect"),
+                        ),
                     },
+                    // Looser than what that layer declared, which does not run itself (a
+                    // layer above it overrides it): against what does run above this layer,
+                    // this layer's value stands.
+                    Cmp::Looser(_) => (
+                        ConflictRule::Strictest,
+                        format!("a governance setting: the {other} layer's own value does not run (a layer above it overrides it), and the {label} layer's is not looser than what runs above it"),
+                    ),
                 };
-                self.pairs.push(PolicyConflict {
-                    path: path.clone(),
-                    upper: other.clone(),
-                    upper_value: value.clone(),
-                    lower: label.to_string(),
-                    lower_value: lower.clone(),
-                    rule,
-                    winner: winner.clone(),
-                    effective: effective.clone(),
-                    reason: format!("{why}; of the layers merged for the caller, the {winner} layer's value runs"),
-                });
+                pairs.push(pair(other, value, rule, reason));
             }
+            // The decision is never without its entry: where no declared value alone shows
+            // the loosening (the running value combines several), it is reported against the
+            // layer the running value is from, with that value.
+            if loosens && !pairs.iter().any(|p| p.rule == loosening) {
+                pairs.retain(|p| p.upper != from);
+                pairs.push(pair(
+                    &from,
+                    &upper,
+                    loosening,
+                    format!("a governance setting: the {label} layer would loosen what runs above it (from the {from} layer), and a lower layer may only tighten (PR-1), {what}"),
+                ));
+            }
+            found.extend(pairs);
         }
         found
+    }
+
+    /// Fill in each conflict's `winner` and `effective` from the merge as it ended: the layer
+    /// whose value runs for the caller the layers were merged for, and that value. The pair's
+    /// two values and its rule stay those of the pair.
+    fn settle(&self, conflicts: &mut [PolicyConflict]) {
+        for c in conflicts {
+            let Some((value, from)) = self.fields.get(&c.path) else { continue };
+            if *from != c.winner {
+                c.reason.push_str(&format!("; of the layers merged for the caller, the {from} layer's value runs"));
+            }
+            c.winner = from.clone();
+            c.effective = value.clone();
+        }
     }
 
     /// The merged fields as one spec for the tenant, to be compiled like any other.
@@ -669,10 +698,9 @@ pub(super) struct Effective {
     pub policy: CompiledPolicy,
     /// For each field of the compiled policy that a layer changed, the last layer that did.
     pub origins: BTreeMap<String, String>,
+    /// Every pair of the merged layers that declared a field differently, with the rule
+    /// between the two and, as `winner` and `effective`, what runs for the caller.
     pub conflicts: Vec<PolicyConflict>,
-    /// The other pairs of layers that set a field differently: an upper layer that is not
-    /// the one the value above the lower layer came from. For the report, not for approval.
-    pub pairs: Vec<PolicyConflict>,
     pub problems: Vec<Problem>,
 }
 
@@ -737,21 +765,39 @@ pub(super) fn effective(cfg: &Config, tenant: &str, org: Option<(&PolicySpec, Op
         current = c.policy;
         refs.push(LayerRef { layer: l.label.clone(), name: l.spec.name.clone(), version: l.version, spec_hash: content_hash(&serde_json::to_string(l.spec).unwrap_or_default()) });
     }
-    let pairs = std::mem::take(&mut stack.pairs);
+    stack.settle(&mut conflicts);
     if refs.is_empty() {
-        return Effective { policy: base, origins, conflicts, pairs, problems };
+        return Effective { policy: base, origins, conflicts, problems };
     }
     // The merged policy names the org spec it stands on and the layers over it.
     current.spec = base.policy.spec.clone();
     current.layers = refs;
-    Effective { policy: CompiledPolicy::new(current), origins, conflicts, pairs, problems }
+    Effective { policy: CompiledPolicy::new(current), origins, conflicts, problems }
 }
 
 /// An active spec of a tenant, read.
 pub(super) struct Active {
     layer: Layer,
+    /// The id of the activation that made it the layer's active spec.
+    activation: i64,
     rec: PolicySpecRecord,
     spec: PolicySpec,
+}
+
+/// The last activation of each active layer, by layer key, in key order: what a command
+/// that read the layers holds its commit to (`PolicyCommit::if_layers`).
+fn bases(active: &[Active]) -> Vec<(String, PolicyBase)> {
+    let mut out: Vec<(String, PolicyBase)> = active.iter().map(|a| (a.layer.key(), PolicyBase { activation: a.activation, version: Some(a.rec.version) })).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// A principal's team in its one form: trimmed, and none when nothing is left. Stored
+/// values are compared in this form everywhere (the caller's policy, the reports, a layer's
+/// key), so a team stored with spaces around it before the principal update trimmed it is
+/// the same team to all of them.
+pub fn team_id(team: Option<&str>) -> Option<&str> {
+    team.map(str::trim).filter(|t| !t.is_empty())
 }
 
 impl Active {
@@ -823,10 +869,32 @@ fn dedup(conflicts: &mut Vec<PolicyConflict>) {
     conflicts.sort_by(|a, b| (&a.lower, &a.upper, &a.path).cmp(&(&b.lower, &b.upper, &b.path)));
 }
 
+/// The layered part of an engine's policy cache: per tenant, the layers as last read, and how
+/// many times the tenant's entry was invalidated.
+#[derive(Default)]
+pub(super) struct LayeredCache {
+    tenants: HashMap<String, Layered>,
+    /// Counts [`LayeredCache::invalidate`] per tenant. A read of the layers that started
+    /// before an invalidation is not stored after it: it may be of the layers as they were
+    /// before the activation the invalidation was for.
+    generation: HashMap<String, u64>,
+}
+
+impl LayeredCache {
+    pub(super) fn invalidate(&mut self, tenant: &str) {
+        self.tenants.remove(tenant);
+        *self.generation.entry(tenant.to_string()).or_default() += 1;
+    }
+
+    fn generation(&self, tenant: &str) -> u64 {
+        self.generation.get(tenant).copied().unwrap_or(0)
+    }
+}
+
 /// A tenant's active layers as an engine last read them, and what it merged from them.
 pub(super) struct Layered {
-    /// Layer and version of each active spec: what the merged policies were built from.
-    sig: Vec<(String, u32)>,
+    /// Layer and last activation of each active spec: what the merged policies were built from.
+    sig: Vec<(String, PolicyBase)>,
     active: Arc<Vec<Active>>,
     /// The merged policy per (team, agent) that has a layer.
     effective: HashMap<(Option<String>, Option<String>), Arc<CompiledPolicy>>,
@@ -838,32 +906,55 @@ pub(super) struct Layered {
 /// Callers remembered per tenant between two reads of its layers.
 const MAX_CALLERS: usize = 4096;
 
+/// What a layer's callers run under without the layer, with what was read to say so.
+pub(super) struct Inherited {
+    pub policy: CompiledPolicy,
+    /// As [`LayerCheck::layers`].
+    pub layers: Vec<(String, PolicyBase)>,
+    /// As [`LayerCheck::member`].
+    pub member: Option<(String, Option<String>)>,
+}
+
 /// A spec compiled for its layer, as the layers stand: everything here is from one read of
 /// the tenant's active layers, so a command can hold its commit to that read (`layers`).
 pub(crate) struct LayerCheck {
     /// What would run for the layer's callers (for the org layer: the tenant's policy).
     pub compiled: Option<CompiledPolicy>,
     pub violations: Vec<Violation>,
+    /// Every pair of the spec's layer and another layer that declare a field differently.
+    /// For a team's spec this includes, marked `potential`, what it would override in the
+    /// layer of an agent that is not a member now.
     pub conflicts: Vec<PolicyConflict>,
-    /// The active version of every layer of the tenant as the check read them, by layer key
-    /// (the empty key: the tenant-wide policy), in key order.
-    pub layers: Vec<(String, u32)>,
+    /// The last activation (id and version) of every active layer of the tenant as the check
+    /// read them, by layer key (the empty key: the tenant-wide policy), in key order.
+    pub layers: Vec<(String, PolicyBase)>,
     /// What runs for the layer's callers now, before the spec: the tenant's policy with the
     /// layer's active version (and, for an agent, its team's) merged over it. The regression
     /// gate's reference (QUAL-05). Absent when the spec does not compile on its own.
     pub running: Option<CompiledPolicy>,
+    /// For an agent's layer: the agent's principal id and its team as the check read it
+    /// ([`team_id`]; none: no team, or no stored principal). The team decides which layer
+    /// is above the agent's, so the commit is held to it (`PolicyCommit::if_team`).
+    pub member: Option<(String, Option<String>)>,
 }
 
 impl LayerCheck {
     /// A spec that does not compile on its own: nothing was read.
     pub(crate) fn failed(violations: Vec<Violation>) -> LayerCheck {
-        LayerCheck { compiled: None, violations, conflicts: vec![], layers: vec![], running: None }
+        LayerCheck { compiled: None, violations, conflicts: vec![], layers: vec![], running: None, member: None }
     }
 
     /// The team and agent layers of [`LayerCheck::layers`]: what an org-layer candidate's
     /// conflicts were found against (`TemplateCommit::if_layers`).
-    pub(crate) fn under(&self) -> Vec<(String, u32)> {
+    pub(crate) fn under(&self) -> Vec<(String, PolicyBase)> {
         self.layers.iter().filter(|(key, _)| !key.is_empty()).cloned().collect()
+    }
+
+    /// The settings of lower layers the spec makes void for callers that are under both
+    /// layers now: what an approval needs the approver's word for (POL-06). An entry marked
+    /// `potential` is not one of them.
+    pub(crate) fn overridden(&self) -> Vec<PolicyConflict> {
+        self.conflicts.iter().filter(|c| c.rule == ConflictRule::Overridden && !c.potential).cloned().collect()
     }
 }
 
@@ -877,23 +968,20 @@ impl Engine {
         self.layer_check(tenant, spec, Some(version)).await
     }
 
-    /// The active version of each team and agent layer of a tenant, by layer key, in key
-    /// order, read now: the condition of a command whose policy is compared with no layer
-    /// (a rollback to the default policy). A command that checks a candidate takes the
-    /// versions from that check's own read ([`LayerCheck::under`]).
-    pub(crate) async fn policy_layers_under(&self, tenant: &str) -> anyhow::Result<Vec<(String, u32)>> {
-        let mut under: Vec<(String, u32)> =
-            self.policy_source.active_layers(tenant).await?.iter().map(|rec| (layer_of(rec).key(), rec.version)).filter(|(key, _)| !key.is_empty()).collect();
-        under.sort();
-        Ok(under)
+    /// The last activation of each team and agent layer of a tenant that has a version
+    /// active, by layer key, in key order, read now: the condition of a command whose policy
+    /// is compared with no layer (a rollback to the default policy). A command that checks a
+    /// candidate takes them from that check's own read ([`LayerCheck::under`]).
+    pub(crate) async fn policy_layers_under(&self, tenant: &str) -> anyhow::Result<Vec<(String, PolicyBase)>> {
+        Ok(bases(&self.layers_now(tenant).await?).into_iter().filter(|(key, _)| !key.is_empty()).collect())
     }
 
     /// The active spec of every layer of a tenant, read from the policy source now.
     async fn layers_now(&self, tenant: &str) -> anyhow::Result<Vec<Active>> {
         let mut out = vec![];
-        for rec in self.policy_source.active_layers(tenant).await? {
+        for (activation, rec) in self.policy_source.active_layers_at(tenant).await? {
             match serde_json::from_value::<PolicySpec>(rec.spec.clone()) {
-                Ok(spec) => out.push(Active { layer: Layer::of(&spec.scope), rec, spec }),
+                Ok(spec) => out.push(Active { layer: Layer::of(&spec.scope), activation, rec, spec }),
                 Err(e) => tracing::error!("tenant {tenant}: active policy v{} can't be read, so it is not applied: {e}", rec.version),
             }
         }
@@ -905,16 +993,24 @@ impl Engine {
         Ok(self.layers_now(tenant).await?.into_iter().find(|a| a.layer == *layer).map(|a| a.spec))
     }
 
-    /// The active layers, from this engine's cache while it is fresh.
+    /// The active layers, from this engine's cache while it is fresh. A read that an
+    /// invalidation overtook (an activation in the tenant, by this engine, between the read
+    /// and its return) is returned but not kept: the next request reads again.
     async fn layer_snapshot(&self, tenant: &str) -> anyhow::Result<Arc<Vec<Active>>> {
-        if let Some(a) = self.policies.layered.lock().ok().and_then(|m| m.get(tenant).filter(|l| l.checked.elapsed() < REFRESH).map(|l| l.active.clone())) {
-            return Ok(a);
-        }
+        let generation = {
+            let m = self.policies.layered.lock().map_err(|_| anyhow::anyhow!("the policy cache is poisoned"))?;
+            if let Some(a) = m.tenants.get(tenant).filter(|l| l.checked.elapsed() < REFRESH).map(|l| l.active.clone()) {
+                return Ok(a);
+            }
+            m.generation(tenant)
+        };
         let now = self.layers_now(tenant).await?;
-        let mut sig: Vec<(String, u32)> = now.iter().map(|a| (a.layer.key(), a.rec.version)).collect();
-        sig.sort();
+        let sig = bases(&now);
         let mut m = self.policies.layered.lock().map_err(|_| anyhow::anyhow!("the policy cache is poisoned"))?;
-        if let Some(l) = m.get_mut(tenant).filter(|l| l.sig == sig) {
+        if m.generation(tenant) != generation {
+            return Ok(Arc::new(now));
+        }
+        if let Some(l) = m.tenants.get_mut(tenant).filter(|l| l.sig == sig) {
             // Nothing was activated: the merged policies stand. A principal may have changed
             // teams, so who is in which team is read again.
             l.checked = Instant::now();
@@ -922,7 +1018,7 @@ impl Engine {
             return Ok(l.active.clone());
         }
         let active = Arc::new(now);
-        m.insert(tenant.to_string(), Layered { sig, active: active.clone(), effective: HashMap::new(), teams: HashMap::new(), checked: Instant::now() });
+        m.tenants.insert(tenant.to_string(), Layered { sig, active: active.clone(), effective: HashMap::new(), teams: HashMap::new(), checked: Instant::now() });
         Ok(active)
     }
 
@@ -931,18 +1027,18 @@ impl Engine {
     /// never "no team": the caller would run without its team's restrictions.
     async fn principal_team(&self, tenant: &str, id: &str) -> anyhow::Result<Option<String>> {
         let p = self.store.principal_get(id).await.map_err(|e| e.context(format!("the team of {id} could not be read, so the policy it runs under is not known")))?;
-        Ok(p.filter(|p| p.tenant == tenant).and_then(|p| p.team))
+        Ok(p.filter(|p| p.tenant == tenant).and_then(|p| team_id(p.team.as_deref()).map(str::to_string)))
     }
 
     /// [`Engine::principal_team`] for a caller, remembered between two reads of the layers.
     /// Only an answer is remembered: after a failed lookup the next request asks again.
     async fn caller_team(&self, tenant: &str, actor: &str) -> anyhow::Result<Option<String>> {
-        if let Some(t) = self.policies.layered.lock().ok().and_then(|m| m.get(tenant).and_then(|l| l.teams.get(actor).cloned())) {
+        if let Some(t) = self.policies.layered.lock().ok().and_then(|m| m.tenants.get(tenant).and_then(|l| l.teams.get(actor).cloned())) {
             return Ok(t);
         }
         let team = self.principal_team(tenant, actor).await?;
         if let Ok(mut m) = self.policies.layered.lock() {
-            if let Some(l) = m.get_mut(tenant) {
+            if let Some(l) = m.tenants.get_mut(tenant) {
                 if l.teams.len() >= MAX_CALLERS {
                     l.teams.clear();
                 }
@@ -978,7 +1074,7 @@ impl Engine {
             return Ok(org);
         }
         let key = (team, agent);
-        if let Some(p) = self.policies.layered.lock().ok().and_then(|m| m.get(tenant).and_then(|l| l.effective.get(&key).cloned())) {
+        if let Some(p) = self.policies.layered.lock().ok().and_then(|m| m.tenants.get(tenant).and_then(|l| l.effective.get(&key).cloned())) {
             return Ok(p);
         }
         let eff = chain(&self.cfg, tenant, &active, key.0.as_deref(), key.1.as_deref());
@@ -990,7 +1086,7 @@ impl Engine {
         let p = Arc::new(eff.policy);
         if let Ok(mut m) = self.policies.layered.lock() {
             // Kept only with the layers it was merged from.
-            if let Some(l) = m.get_mut(tenant).filter(|l| Arc::ptr_eq(&l.active, &active)) {
+            if let Some(l) = m.tenants.get_mut(tenant).filter(|l| Arc::ptr_eq(&l.active, &active)) {
                 l.effective.insert(key, p.clone());
             }
         }
@@ -1008,11 +1104,11 @@ impl Engine {
         };
         let cfg = &self.cfg;
         let active = self.layers_now(tenant).await?;
-        let mut layers: Vec<(String, u32)> = active.iter().map(|a| (a.layer.key(), a.rec.version)).collect();
-        layers.sort();
+        let layers = bases(&active);
         let org = find(&active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
         let me = Link { label: layer.label(), spec, version, mode: Mode::Candidate };
         let (mut conflicts, mut violations): (Vec<PolicyConflict>, Vec<Violation>) = (vec![], vec![]);
+        let mut member = None;
         let mut mine = |problems: &[Problem]| {
             for p in problems.iter().filter(|p| p.label == me.label) {
                 violations.extend(p.violations.iter().cloned());
@@ -1020,16 +1116,16 @@ impl Engine {
         };
         let (compiled, running) = match &layer {
             Layer::Org => {
-                // The candidate replaces the org layer: every active layer under it is merged
-                // over it, and what it would now override is reported.
+                // The candidate replaces the org layer, which is above every team's and every
+                // agent's layer whoever is in which team: each active layer under it is
+                // compared with it directly. An agent's layer is not looked at through its
+                // team's (which may hide what the candidate overrides in it today and would
+                // not after the agent changes teams), so the result does not depend on who
+                // is in which team, and the layers' activations are all the check read.
                 for a in active.iter().filter(|a| a.layer != Layer::Org) {
-                    let mut links = vec![];
-                    if let Layer::Agent(id) = &a.layer {
-                        let team = self.principal_team(tenant, id).await?;
-                        links.extend(team.and_then(|t| find(&active, &Layer::Team(t))).map(|t| t.link(Mode::Active)));
-                    }
-                    links.push(a.link(Mode::Active));
-                    conflicts.extend(effective(cfg, tenant, Some((spec, version)), &links).conflicts.into_iter().filter(|c| c.upper == "org"));
+                    let label = a.layer.label();
+                    let links = [a.link(Mode::Active)];
+                    conflicts.extend(effective(cfg, tenant, Some((spec, version)), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
                 }
                 (alone, chain(cfg, tenant, &active, None, None).policy)
             }
@@ -1037,22 +1133,36 @@ impl Engine {
                 let eff = effective(cfg, tenant, org, std::slice::from_ref(&me));
                 mine(&eff.problems);
                 conflicts.extend(eff.conflicts);
-                // The agents of this team that have a layer of their own are under the candidate.
+                // Every agent's layer is, or may come to be, under the candidate: an agent can
+                // be moved into the team later, with no policy command. What the candidate
+                // overrides in a member's layer needs the approver's word; what it would
+                // override in another agent's layer is reported and recorded as `potential`.
                 for a in &active {
                     let Layer::Agent(id) = &a.layer else { continue };
-                    if self.principal_team(tenant, id).await?.as_deref() == Some(t.as_str()) {
-                        let links = [Link { mode: Mode::Active, ..me.clone() }, a.link(Mode::Active)];
-                        conflicts.extend(effective(cfg, tenant, org, &links).conflicts.into_iter().filter(|c| c.upper == me.label));
+                    let member = self.principal_team(tenant, id).await?.as_deref() == Some(t.as_str());
+                    let label = a.layer.label();
+                    let links = [Link { mode: Mode::Active, ..me.clone() }, a.link(Mode::Active)];
+                    for mut c in effective(cfg, tenant, org, &links).conflicts.into_iter().filter(|c| c.upper == me.label && c.lower == label) {
+                        if !member {
+                            if c.rule != ConflictRule::Overridden {
+                                continue;
+                            }
+                            c.potential = true;
+                            c.reason.push_str(&format!("; {id} is not in the team now: this applies if it is or becomes a member"));
+                        }
+                        conflicts.push(c);
                     }
                 }
                 (eff.policy, chain(cfg, tenant, &active, Some(t), None).policy)
             }
             Layer::Agent(id) => {
                 let team = self.principal_team(tenant, id).await?;
+                member = Some((id.clone(), team.clone()));
                 let over = team.as_ref().and_then(|t| find(&active, &Layer::Team(t.clone())));
                 let links: Vec<Link<'_>> = over.map(|t| t.link(Mode::Active)).into_iter().chain([me.clone()]).collect();
                 let eff = effective(cfg, tenant, org, &links);
                 mine(&eff.problems);
+                // Against every layer above it: the tenant's policy and its team's.
                 conflicts.extend(eff.conflicts.into_iter().filter(|c| c.lower == me.label));
                 (eff.policy, chain(cfg, tenant, &active, team.as_deref(), Some(id)).policy)
             }
@@ -1070,7 +1180,7 @@ impl Engine {
         }
         let mut seen = std::collections::HashSet::new();
         violations.retain(|v| seen.insert((v.path.clone(), v.message.clone())));
-        Ok(LayerCheck { compiled: Some(compiled), violations, conflicts, layers, running: Some(running) })
+        Ok(LayerCheck { compiled: Some(compiled), violations, conflicts, layers, running: Some(running), member })
     }
 
     /// The active layers, read now, with `spec` as the candidate of its layer (POL-05).
@@ -1087,14 +1197,21 @@ impl Engine {
         }
     }
 
-    /// What a layer's callers run under while the layer itself has no policy.
-    pub(super) async fn layer_without(&self, tenant: &str, layer: &Layer) -> anyhow::Result<CompiledPolicy> {
+    /// What a layer's callers run under while the layer itself has no policy, and the
+    /// last activation of every layer as this read found them ([`LayerCheck::layers`]): a
+    /// command that answers with the policy holds its commit to them.
+    pub(super) async fn layer_without(&self, tenant: &str, layer: &Layer) -> anyhow::Result<Inherited> {
         let active = self.layers_now(tenant).await?;
-        let team = match layer {
-            Layer::Agent(id) => self.principal_team(tenant, id).await?,
-            _ => None,
+        let (team, member) = match layer {
+            Layer::Agent(id) => {
+                let team = self.principal_team(tenant, id).await?;
+                (team.clone(), Some((id.clone(), team)))
+            }
+            // A team's callers without its layer run the tenant's policy (and each its own
+            // layer, which is not this layer's).
+            _ => (None, None),
         };
-        Ok(chain(&self.cfg, tenant, &active, team.as_deref(), None).policy)
+        Ok(Inherited { policy: chain(&self.cfg, tenant, &active, team.as_deref(), None).policy, layers: bases(&active), member })
     }
 
     /// What a team's or agent's callers run under now, and a warning when the layer is not
@@ -1109,7 +1226,8 @@ impl Engine {
         let eff = chain(&self.cfg, tenant, &active, team.as_deref(), agent.as_deref());
         let label = layer.label();
         let mut warnings: Vec<String> = eff.problems.iter().filter(|p| p.label == label).map(Problem::text).collect();
-        let overridden: Vec<&str> = eff.conflicts.iter().filter(|c| c.lower == label && c.rule == ConflictRule::Overridden).map(|c| c.path.as_str()).collect();
+        let mut overridden: Vec<&str> = eff.conflicts.iter().filter(|c| c.lower == label && c.rule == ConflictRule::Overridden).map(|c| c.path.as_str()).collect();
+        overridden.dedup();
         if !overridden.is_empty() {
             warnings.push(format!(
                 "a stricter layer above overrides {} of this layer ({}); see `memhouse policy conflicts`",
@@ -1145,10 +1263,11 @@ impl Engine {
         Ok(out)
     }
 
-    /// Every pair of the tenant's active layers that set a field differently, each with the
-    /// rule that decides it and the layer whose value runs (POL-06): a layer against every
-    /// layer above it, not only the one the value above it came from. With `layer`, the pairs
-    /// that layer is part of.
+    /// Every pair of the tenant's active layers that declare a field differently, each with
+    /// the rule that decides it and the layer whose value runs for the callers of the pair's
+    /// lower layer (POL-06): a layer against every layer above it, not only the one the
+    /// value above it came from. An agent's layer is paired with its team's as the agent's
+    /// principal stands now. With `layer`, the pairs that layer is part of.
     pub async fn policy_conflicts(&self, tenant: &str, layer: Option<&Layer>) -> anyhow::Result<PolicyConflictReport> {
         let active = self.layers_now(tenant).await?;
         let (mut conflicts, mut warnings) = (vec![], vec![]);
@@ -1159,10 +1278,12 @@ impl Engine {
                 Layer::Org => (None, None),
             };
             let eff = chain(&self.cfg, tenant, &active, team.as_deref(), agent.as_deref());
-            conflicts.extend(eff.conflicts);
-            // Every pair of layers that set a field differently, not only each layer against
-            // the one the value above it came from.
-            conflicts.extend(eff.pairs);
+            // Every pair of layers that declare a field differently, each from the merge of
+            // its lower layer's callers: the tenant's policy against a team's as it stands
+            // for the team (an agent of the team may tune the field again, which is that
+            // agent's pair), any layer against an agent's as it stands for the agent.
+            let label = a.layer.label();
+            conflicts.extend(eff.conflicts.into_iter().filter(|c| c.lower == label));
             warnings.extend(eff.problems.iter().map(Problem::text));
         }
         dedup(&mut conflicts);
@@ -1179,6 +1300,11 @@ impl Engine {
     /// with the layer each setting comes from and the conflicts between the layers merged.
     pub async fn policy_effective(&self, tenant: &str, team: Option<&str>, agent: Option<&str>) -> anyhow::Result<PolicyEffective> {
         let (team, agent) = (selector("team", team)?, selector("agent", agent)?);
+        self.policy_effective_of(tenant, team, agent).await
+    }
+
+    /// [`Engine::policy_effective`] for a team and an agent already in their one form.
+    async fn policy_effective_of(&self, tenant: &str, team: Option<&str>, agent: Option<&str>) -> anyhow::Result<PolicyEffective> {
         let active = self.layers_now(tenant).await?;
         let eff = chain(&self.cfg, tenant, &active, team, agent);
         let mut body = plain(&eff.policy.policy);
@@ -1191,7 +1317,6 @@ impl Engine {
         flatten("", &body, &mut leaves);
         let fields = leaves.into_iter().map(|(path, value)| EffectiveField { layer: eff.origins.get(&path).cloned().unwrap_or_else(|| "config".into()), path, value }).collect();
         let mut conflicts = eff.conflicts;
-        conflicts.extend(eff.pairs);
         dedup(&mut conflicts);
         Ok(PolicyEffective {
             tenant: tenant.to_string(),
@@ -1207,7 +1332,10 @@ impl Engine {
     /// [`Engine::policy_effective`] for a principal: its team's layer and its own.
     pub async fn policy_effective_principal(&self, tenant: &str, id: &str) -> anyhow::Result<PolicyEffective> {
         let p = self.store.principal_get(id).await?.filter(|p| p.tenant == tenant).ok_or_else(|| error::not_found(format!("principal {id} not found")))?;
-        self.policy_effective(tenant, p.team.as_deref(), Some(id)).await
+        // The stored team in the form the caller's own requests are resolved with
+        // ([`team_id`]), not as a request's selector: the report is of what the principal runs
+        // under.
+        self.policy_effective_of(tenant, team_id(p.team.as_deref()), Some(id)).await
     }
 }
 
@@ -1394,13 +1522,13 @@ mod tests {
         assert_eq!((p.write_gate.dedup_threshold, p.write_gate.corrections, p.types.preference.access.partition), (0.95, false, Partition::Author));
         let c = rule_of(&e.conflicts, "ranking.default_k");
         assert_eq!((c.rule, c.winner.as_str(), c.upper.as_str()), (ConflictRule::MostSpecific, "team:support", "org"));
-        // The agent's weight is compared with the layer the value above it came from: the team.
-        let c = e.conflicts.iter().find(|c| c.path == "ranking.recency_weight" && c.lower == "agent:agent:bot").unwrap();
+        // The agent's weight is a pair with each layer above that sets one: the team here.
+        let c = e.conflicts.iter().find(|c| c.path == "ranking.recency_weight" && c.lower == "agent:agent:bot" && c.upper == "team:support").unwrap();
         assert_eq!(
             (c.rule, c.winner.as_str(), c.upper.as_str(), &c.upper_value, &c.effective),
             (ConflictRule::MostSpecific, "agent:agent:bot", "team:support", &json!(0.3), &json!(0.5))
         );
-        assert_eq!(e.conflicts.len(), 5, "{:#?}", e.conflicts);
+        assert_eq!(e.conflicts.len(), 6, "{:#?}", e.conflicts);
         assert_eq!(e.origins.get("ranking.recency_weight").map(String::as_str), Some("agent:agent:bot"));
         assert_eq!(e.origins.get("ranking.default_k").map(String::as_str), Some("team:support"));
         assert_eq!(e.origins.get("ranking.vector_weight").map(String::as_str), Some("org"));
@@ -1422,12 +1550,15 @@ mod tests {
         let mut all = stack.apply("org", &spec_fields(&org), Mode::Active, true, true);
         all.extend(stack.apply("team:support", &spec_fields(&team), Mode::Active, false, true));
         all.extend(stack.apply("agent:agent:bot", &spec_fields(&agent), Mode::Active, false, true));
-        assert_eq!(all.len(), 6, "{all:#?}");
-        // The last word on each path is what the stack holds, and its winner is where it is from.
+        // Every pair that declares a field differently: three for the limit and the weight
+        // (each of three layers sets one), one for the admission and one for the labels.
+        assert_eq!(all.len(), 8, "{all:#?}");
+        // Once the merge is settled, every entry says what the stack holds for its path, and
+        // its winner is the layer that value is from.
+        stack.settle(&mut all);
         for c in &all {
-            let later = all.iter().rev().find(|x| x.path == c.path).unwrap();
             let (value, from) = &stack.fields[&c.path];
-            assert_eq!((value, from), (&later.effective, &later.winner), "{}", c.path);
+            assert_eq!((value, from), (&c.effective, &c.winner), "{} between {} and {}", c.path, c.upper, c.lower);
         }
         let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active), link("agent:agent:bot", &agent, Mode::Active)]);
         assert_eq!(e.conflicts, all);
@@ -1639,36 +1770,103 @@ mod tests {
 
     /// Finding 4906373793: the report has every pair of layers that set a field differently,
     /// the org layer and the agent's too when the team is between them; what compiles is the
-    /// running winner, as before.
+    /// running winner, as before. Finding 4906900977: every pair's `winner` and `effective`
+    /// are those of the policy merged for the caller, so each layer's stack reports its own.
     #[test]
     fn every_pair_of_layers_that_differ_is_reported() {
         let cfg = Config::default();
-        let org = spec("", "[ranking]\nrecency_weight = 0.1\n[write_gate]\nmax_content_chars = 4000");
-        let team = spec(TEAM, "[ranking]\nrecency_weight = 0.2\n[write_gate]\nmax_content_chars = 3000");
-        let agent = spec(AGENT, "[ranking]\nrecency_weight = 0.3\n[write_gate]\nmax_content_chars = 3500");
+        let org = spec("", "[ranking]\nrecency_weight = 0.1\ndefault_k = 8\n[write_gate]\nmax_content_chars = 4000");
+        let team = spec(TEAM, "[ranking]\nrecency_weight = 0.2\ndefault_k = 12\n[write_gate]\nmax_content_chars = 3000");
+        let agent = spec(AGENT, "[ranking]\nrecency_weight = 0.3\ndefault_k = 4\n[write_gate]\nmax_content_chars = 3500");
         let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active), link("agent:agent:bot", &agent, Mode::Active)]);
-        assert_eq!((e.policy.policy.ranking.recency_weight, e.policy.policy.write_gate.max_content_chars), (0.3, 3000));
-        // Against the layer the value above came from: as before.
-        let running: Vec<_> = e.conflicts.iter().map(|c| (c.path.as_str(), c.upper.as_str(), c.lower.as_str())).collect();
-        assert_eq!(running.len(), 4, "{running:?}");
-        assert!(!running.iter().any(|(_, upper, lower)| *upper == "org" && *lower == "agent:agent:bot"));
-        // The org layer against the agent's: its own pair, with the rule between the two and
-        // what runs for the caller.
-        let pairs: Vec<_> = e.pairs.iter().map(|c| (c.path.as_str(), c.upper.as_str(), c.lower.as_str(), c.rule, c.winner.as_str(), c.effective.clone())).collect();
+        assert_eq!((e.policy.policy.ranking.recency_weight, e.policy.policy.ranking.default_k, e.policy.policy.write_gate.max_content_chars), (0.3, 4, 3000));
+        let all = |e: &Effective| -> Vec<(String, String, String, ConflictRule, String, Value)> {
+            let mut v: Vec<_> = e.conflicts.iter().map(|c| (c.path.clone(), c.upper.clone(), c.lower.clone(), c.rule, c.winner.clone(), c.effective.clone())).collect();
+            v.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+            v
+        };
+        let row = |path: &str, upper: &str, lower: &str, rule, winner: &str, effective: Value| {
+            (path.to_string(), upper.to_string(), lower.to_string(), rule, winner.to_string(), effective)
+        };
+        let (bot, support) = ("agent:agent:bot", "team:support");
+        // Three pairs a field, each with the rule between its two layers; the winner and the
+        // value are the agent's stack's in every one of them, the org and team pair included.
         assert_eq!(
-            pairs,
+            all(&e),
             vec![
-                ("ranking.recency_weight", "org", "agent:agent:bot", ConflictRule::MostSpecific, "agent:agent:bot", json!(0.3)),
+                row("ranking.default_k", "org", bot, ConflictRule::MostSpecific, bot, json!(4)),
+                row("ranking.default_k", "org", support, ConflictRule::MostSpecific, bot, json!(4)),
+                row("ranking.default_k", support, bot, ConflictRule::MostSpecific, bot, json!(4)),
+                row("ranking.recency_weight", "org", bot, ConflictRule::MostSpecific, bot, json!(0.3)),
+                row("ranking.recency_weight", "org", support, ConflictRule::MostSpecific, bot, json!(0.3)),
+                row("ranking.recency_weight", support, bot, ConflictRule::MostSpecific, bot, json!(0.3)),
                 // The agent is stricter than the tenant, and the team stricter than both.
-                ("write_gate.max_content_chars", "org", "agent:agent:bot", ConflictRule::Strictest, "team:support", json!(3000)),
+                row("write_gate.max_content_chars", "org", bot, ConflictRule::Strictest, support, json!(3000)),
+                row("write_gate.max_content_chars", "org", support, ConflictRule::Strictest, support, json!(3000)),
+                row("write_gate.max_content_chars", support, bot, ConflictRule::Overridden, support, json!(3000)),
             ]
         );
-        assert!(e.pairs.iter().all(|c| c.upper_value != c.lower_value && !c.reason.is_empty()));
+        assert!(e.conflicts.iter().all(|c| c.upper_value != c.lower_value && !c.reason.is_empty() && !c.potential));
+        // The pair's own values and rule are the pair's; where another layer's value runs,
+        // the reason says so.
+        let org_team = e.conflicts.iter().find(|c| c.path == "ranking.default_k" && c.upper == "org" && c.lower == support).unwrap();
+        assert_eq!((&org_team.upper_value, &org_team.lower_value), (&json!(8), &json!(12)));
+        assert!(org_team.reason.ends_with("the agent:agent:bot layer's value runs"), "{}", org_team.reason);
+        // The same pair for a caller under the team's layer only: the team's value runs.
+        let t = effective(&cfg, "acme", Some((&org, Some(1))), &[link(support, &team, Mode::Active)]);
+        assert!(all(&t).contains(&row("ranking.default_k", "org", support, ConflictRule::MostSpecific, support, json!(12))), "{:?}", all(&t));
         // Two layers that agree are no pair, whatever the third sets.
         let same = spec(AGENT, "[ranking]\nrecency_weight = 0.1");
-        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active), link("agent:agent:bot", &same, Mode::Active)]);
-        assert!(e.pairs.is_empty(), "{:?}", e.pairs);
-        assert_eq!(e.conflicts.iter().filter(|c| c.lower == "agent:agent:bot").count(), 1);
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link(support, &team, Mode::Active), link(bot, &same, Mode::Active)]);
+        let of_bot: Vec<_> = e.conflicts.iter().filter(|c| c.lower == bot).map(|c| c.upper.as_str()).collect();
+        assert_eq!(of_bot, vec![support], "{:?}", e.conflicts);
+    }
+
+    /// Finding 4906900962: a pair is of the two layers' declared values, not of the running
+    /// value above the lower one. The tenant and an agent that deny the same label do not
+    /// conflict because a team between them denies another; the union is what runs.
+    #[test]
+    fn a_pair_compares_what_the_two_layers_declare() {
+        let cfg = Config::default();
+        let org = spec("", "[recall]\ndenied_labels = [\"hr\"]");
+        let team = spec(TEAM, "[recall]\ndenied_labels = [\"hr\", \"legal\"]");
+        let agent = spec(AGENT, "[recall]\ndenied_labels = [\"hr\"]");
+        let (bot, support) = ("agent:agent:bot", "team:support");
+        let pairs =
+            |e: &Effective| -> Vec<(String, String, ConflictRule, Value)> { e.conflicts.iter().map(|c| (c.upper.clone(), c.lower.clone(), c.rule, c.effective.clone())).collect() };
+        // Without the team: the two agree, and nothing is reported.
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link(bot, &agent, Mode::Active)]);
+        assert!(e.conflicts.is_empty(), "{:?}", e.conflicts);
+        // With it: the agent is looser than the team, not than the tenant. The enforced
+        // list is the union, and it is the `effective` of both pairs.
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link(support, &team, Mode::Active), link(bot, &agent, Mode::Active)]);
+        assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr".to_string(), "legal".to_string()]);
+        assert_eq!(
+            pairs(&e),
+            vec![
+                ("org".to_string(), support.to_string(), ConflictRule::Strictest, json!(["hr", "legal"])),
+                (support.to_string(), bot.to_string(), ConflictRule::Overridden, json!(["hr", "legal"])),
+            ]
+        );
+        // As a candidate the agent's spec is refused, and the refusal names the team.
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link(support, &team, Mode::Active), link(bot, &agent, Mode::Candidate)]);
+        assert_eq!(
+            pairs(&e),
+            vec![
+                ("org".to_string(), support.to_string(), ConflictRule::Strictest, json!(["hr", "legal"])),
+                (support.to_string(), bot.to_string(), ConflictRule::Refused, json!(["hr", "legal"]))
+            ]
+        );
+        // A loosening no declared value shows alone is still reported, against the layer the
+        // running value is from: the team's list is overridden by the tenant's (it does not
+        // repeat it), the union runs, and an agent that repeats only the team's is looser
+        // than the union.
+        let apart = spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]");
+        let agent = spec(AGENT, "[recall]\ndenied_labels = [\"legal\", \"x\"]");
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link(support, &apart, Mode::Active), link(bot, &agent, Mode::Candidate)]);
+        assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr".to_string(), "legal".to_string(), "x".to_string()]);
+        let refused: Vec<_> = e.conflicts.iter().filter(|c| c.rule == ConflictRule::Refused).map(|c| (c.upper.as_str(), c.lower.as_str())).collect();
+        assert_eq!(refused, vec![("org", bot)], "{:?}", e.conflicts);
     }
 
     /// Finding 4906373787: a selector that was given and is empty is refused, never read as

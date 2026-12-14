@@ -107,6 +107,7 @@ fn proposal(records: Vec<Memory>) -> Proposal {
         records: records
             .into_iter()
             .map(|m| PendingRecord {
+                chars: None,
                 content_hash: memhouse_core::engine::content_hash(&m.content),
                 memory: m,
                 redactions: vec![],

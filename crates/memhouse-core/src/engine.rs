@@ -552,6 +552,8 @@ impl Engine {
             (None, Some((st, text))) => (text, Some(st)),
             _ => (req.content.clone(), req.structured.clone()),
         };
+        // What the limit was checked against: kept with the queued record, as a number.
+        let chars = content.chars().count();
         let (content, mut redactions) = self.redact(policy, &content).await?;
         let structured = match structured {
             Some(st) => Some(Structured { attrs: self.redact_attrs(policy, &st.attrs, &mut redactions).await?, record_type: st.record_type }),
@@ -610,6 +612,16 @@ impl Engine {
                 Some(id) => self.store.get(&tenant, id).await?,
                 None => None,
             };
+            // A record the worker rejected because the limit had been lowered while it was
+            // queued is no duplicate of this write: this request passed the limit in force
+            // now, so it is written. (The lookup prefers a committed or held record of the
+            // same content, so this is reached only when the rejected one is all there is.)
+            // Records rejected for what they hold or where they come from stay duplicates:
+            // the same content is rejected for the same reason again.
+            let size_rejected = stored.as_ref().is_some_and(|m| {
+                m.status == MemoryStatus::Rejected && m.metadata.get(crate::intake::REJECTED_FOR).and_then(|v| v.as_str()) == Some(crate::intake::REJECTED_FOR_SIZE)
+            });
+            let existing = existing.filter(|_| !size_rejected);
             // A held correction the gate recognised by its wording counts its repeats too.
             let counted = stored.as_ref().is_some_and(|m| m.status == MemoryStatus::Candidate && m.metadata.get("counted").is_some());
             if let Some(existing) = existing.filter(|_| !counted) {
@@ -687,7 +699,17 @@ impl Engine {
             source,
             op,
             entry,
-            records: vec![PendingRecord { memory: mem, content_hash: hash, redactions: redactions.clone(), focus: None, structured, code_refs, refs_inherited, refs_from }],
+            records: vec![PendingRecord {
+                memory: mem,
+                content_hash: hash,
+                redactions: redactions.clone(),
+                focus: None,
+                structured,
+                code_refs,
+                refs_inherited,
+                refs_from,
+                chars: Some(chars),
+            }],
             session_id: None,
             enqueued_at: now,
         };
@@ -838,6 +860,7 @@ impl Engine {
                 None => None,
             };
             records.push(PendingRecord {
+                chars: None,
                 memory: Memory {
                     id: Uuid::now_v7(),
                     tenant: tenant.clone(),
