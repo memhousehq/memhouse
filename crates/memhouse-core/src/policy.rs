@@ -210,6 +210,13 @@ pub struct SpecRecall {
     /// Audit every recall; can't be turned off where governance turns it on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_reads: Option<bool>,
+    /// The org partition (TPL-02): subjects that hold the organisation's own knowledge
+    /// (help-centre articles), not a customer's. A recall of any other subject also searches
+    /// them, for a caller who may read them, and marks what it found there (`org` on the hit).
+    /// At most 4 subjects, named exactly. In the tenant's policy only, not in a team's or an
+    /// agent's layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_subjects: Option<Vec<String>>,
 }
 
 /// Ranking weights (the meaning of each is in `[memory]` of the configuration reference).
@@ -386,6 +393,23 @@ pub struct TypePolicy {
     pub ttl_secs: Option<u64>,
     pub retrieval: Retrieval,
     pub access: TypeAccess,
+    /// `commitment` only, and only where the policy holds commitments until they are
+    /// fulfilled (TPL-02, TR-TPL-05). Absent otherwise, so a policy without it compiles to
+    /// what it compiled to before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitments: Option<CommitmentRules>,
+}
+
+/// How commitments are held where `types.commitment.hold_until_fulfilled` is on: every
+/// commitment is stored as a candidate with a due date and becomes `committed` only when the
+/// connector of the outside object it names confirms it ([`crate::commitment`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "PolicyCommitments")]
+pub struct CommitmentRules {
+    /// Days after which a commitment written without a due date is due.
+    pub default_due_days: u32,
+    /// Whether a reviewer's approval fulfils an open commitment. Off: only a connector does.
+    pub manual_fulfilment: bool,
 }
 
 /// The rules of every memory type.
@@ -437,6 +461,7 @@ impl TypePolicies {
             ttl_secs: None,
             retrieval,
             access: TypeAccess { agent_private: false, partition: Partition::Subject, approver: Approver::Reviewer },
+            commitments: None,
         };
         let mut working = t(TypeGate::None, Retrieval::SessionCache);
         working.ttl_secs = Some(working_ttl_secs);
@@ -477,6 +502,20 @@ pub struct SpecType {
     pub ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<SpecTypeAccess>,
+    /// `commitment` only (TPL-02, TR-TPL-05): every commitment is stored as a candidate with
+    /// a due date, whoever wrote it, and is committed only when the connector of the outside
+    /// object it names confirms it; one that is not confirmed by its due date expires. In the
+    /// tenant's policy only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_until_fulfilled: Option<bool>,
+    /// With `hold_until_fulfilled`: days after which a commitment written without a due date
+    /// is due (1 to 3650; 14 when left out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_due_days: Option<u32>,
+    /// With `hold_until_fulfilled`: a reviewer's approval fulfils an open commitment. Off by
+    /// default: only a connector's confirmation does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_fulfilment: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -605,6 +644,9 @@ impl Redaction {
 pub struct RecallRules {
     pub denied_labels: Vec<String>,
     pub audit_reads: bool,
+    /// The org partition: subjects a recall of any other subject also searches (TPL-02).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_subjects: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -815,7 +857,7 @@ fn governance(cfg: &Config, tenant: &str) -> CompiledBody {
             // Only what differs from plain redaction, and only for categories that are on.
             actions: g.actions.iter().filter(|(c, a)| redact.contains(c) && **a != crate::config::RedactAction::Redact).map(|(c, a)| (c.clone(), *a)).collect(),
         },
-        recall: RecallRules { denied_labels: sorted(&g.denied_labels), audit_reads: g.audit_reads },
+        recall: RecallRules { denied_labels: sorted(&g.denied_labels), audit_reads: g.audit_reads, org_subjects: vec![] },
         ranking: Ranking::from_config(&cfg.memory),
         decisions: json!({}),
         languages: None,
@@ -880,6 +922,21 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
             if t.is_some_and(|t| t.retention_days.is_some() || t.ttl_secs.is_some()) {
                 err(&format!("types.{}", kind.as_str()), "layer", by_scope.into());
             }
+            // How commitments are held is one rule per tenant: the pass that expires them
+            // and the connector that confirms them act for the tenant, not for a caller.
+            if t.is_some_and(|t| t.hold_until_fulfilled.is_some() || t.default_due_days.is_some() || t.manual_fulfilment.is_some()) {
+                err(
+                    &format!("types.{}", kind.as_str()),
+                    "layer",
+                    "how commitments are held (hold_until_fulfilled, default_due_days, manual_fulfilment) is set in the tenant's policy, not in a team's or an agent's layer"
+                        .into(),
+                );
+            }
+        }
+        // Which subjects are the organisation's is the tenant's to say; who may read them is
+        // the authorizer's (a principal's subjects), not a layer's.
+        if spec.recall.as_ref().is_some_and(|r| r.org_subjects.is_some()) {
+            err("recall.org_subjects", "layer", "the org partition is named in the tenant's policy, not in a team's or an agent's layer".into());
         }
     }
 
@@ -1021,6 +1078,22 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
         }
         if t.ttl_secs.is_some() && kind != MemoryKind::Working {
             err(&format!("types.{name}.ttl_secs"), "range", "only working memory has a ttl_secs; other types use retention_days".into());
+        }
+        if t.hold_until_fulfilled.is_some() || t.default_due_days.is_some() || t.manual_fulfilment.is_some() {
+            let hold = t.hold_until_fulfilled == Some(true);
+            if kind != MemoryKind::Commitment {
+                err(&format!("types.{name}.hold_until_fulfilled"), "range", "only commitment memory is held until it is fulfilled (types.commitment)".into());
+            } else if !hold && (t.default_due_days.is_some() || t.manual_fulfilment.is_some()) {
+                err(
+                    "types.commitment.hold_until_fulfilled",
+                    "range",
+                    "default_due_days and manual_fulfilment say how held commitments are treated; set hold_until_fulfilled = true with them".into(),
+                );
+            } else if t.default_due_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+                err("types.commitment.default_due_days", "range", format!("{} is outside 1 to 3650", t.default_due_days.unwrap_or_default()));
+            } else if hold {
+                slot.commitments = Some(CommitmentRules { default_due_days: t.default_due_days.unwrap_or(14), manual_fulfilment: t.manual_fulfilment.unwrap_or(false) });
+            }
         }
         if let Some(a) = &t.access {
             if let Some(p) = a.agent_private {
@@ -1166,6 +1239,12 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
                 err("recall.audit_reads", LOOSEN, format!("governance audits every recall ([governance] audit_reads = true); {pr1}"));
             }
             b.recall.audit_reads = a;
+        }
+        if let Some(o) = &r.org_subjects {
+            if o.len() > 4 || o.iter().any(|x| x.trim().is_empty() || x.len() > 200 || x.contains('*') || x.chars().any(char::is_control)) {
+                err("recall.org_subjects", "range", "at most 4 subjects, each named exactly: 1 to 200 characters, without * or control characters".into());
+            }
+            b.recall.org_subjects = sorted(o);
         }
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Mock accounts for provider tests, the provider conformance kit and the governance suite:
-//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk, Salesforce
-//! and Shopify APIs do, for the calls the providers make, over an in-memory account a test
+//! a local HTTP server on a loopback port that answers as the HubSpot, Zendesk (Support and
+//! Help Center), Salesforce and Shopify APIs do, for the calls the providers make, over an in-memory account a test
 //! creates, changes and deletes objects in. No test talks to a real service, and no real
 //! credential exists: the token is whatever the test made up.
 //!
@@ -456,6 +456,39 @@ fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: He
             let after = page.last().map(|(id, o)| format!("{}:{id}", o.updated)).or_else(|| q.get("cursor").cloned());
             answer(200, json!({ what.to_string(): items, "after_cursor": after, "end_of_stream": page.len() == rest.len() }))
         }
+        // ---- Zendesk Help Center v2 ----
+        // The incremental export: every article that exists and changed at or after
+        // `start_time` (whole seconds), oldest change first. A deleted article is not in it.
+        ("GET", ["api", "v2", "help_center", "incremental", "articles"]) => {
+            let since = q.get("start_time").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
+            let per_page = limit("per_page", 1000);
+            let rest: Vec<_> = s.sorted("article").into_iter().filter(|(_, o)| o.deleted.is_none() && o.updated / 1000 >= since).collect();
+            let page: Vec<Value> = rest.iter().take(per_page).map(|(id, o)| article(id, o)).collect();
+            let end_time = rest.iter().take(per_page).next_back().map(|(_, o)| o.updated / 1000).unwrap_or(since);
+            let next = (rest.len() > per_page).then(|| format!("{base}/api/v2/help_center/incremental/articles?start_time={end_time}&per_page={per_page}"));
+            answer(200, json!({ "articles": page, "count": page.len(), "end_time": end_time, "next_page": next }))
+        }
+        // Every article that exists now, drafts among them, by id, with cursor paging.
+        ("GET", ["api", "v2", "help_center", "articles"]) => {
+            let size = limit("page[size]", 30);
+            let after: u64 = q.get("page[after]").and_then(|a| a.parse().ok()).unwrap_or(0);
+            let mut all: Vec<_> = s.sorted("article").into_iter().filter(|(id, o)| o.deleted.is_none() && id.parse::<u64>().is_ok_and(|n| n > after)).collect();
+            all.sort_by_key(|(id, _)| id.parse::<u64>().unwrap_or(0));
+            if let Some(cap) = s.listing_cap {
+                all.truncate(cap);
+            }
+            let page: Vec<Value> = all.iter().take(size).map(|(id, o)| article(id, o)).collect();
+            let more = all.len() > size;
+            let last = all.iter().take(size).next_back().map(|(id, _)| (*id).clone());
+            answer(
+                200,
+                json!({
+                    "articles": page,
+                    "meta": { "has_more": more, "after_cursor": last.clone().filter(|_| more), "before_cursor": null },
+                    "links": { "next": last.filter(|_| more).map(|l| format!("{base}/api/v2/help_center/articles?page[size]={size}&page[after]={l}")), "prev": null },
+                }),
+            )
+        }
         ("GET", ["api", "v2", "tickets", id, "comments.json"]) => match s.objects.get(&("ticket".to_string(), id.to_string())) {
             Some(o) => answer(200, json!({ "comments": o.props.get("comments").cloned().unwrap_or_else(|| json!([])), "next_page": null, "count": 0 })),
             None => answer(404, json!({ "error": "RecordNotFound" })),
@@ -542,6 +575,23 @@ fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: He
         }
         _ => answer(404, json!({ "error": format!("the mock account has no route {} {path}", method.as_str()) })),
     }
+}
+
+/// A help-centre article as the Help Center API writes one. What the test did not set is
+/// what a published article for everyone has: `draft: false`, no user segment.
+fn article(id: &str, o: &Obj) -> Value {
+    let mut v = Value::Object(o.props.clone());
+    v["id"] = id_value(id);
+    v["created_at"] = json!(iso(o.created));
+    v["updated_at"] = json!(iso(o.updated));
+    v["edited_at"] = json!(iso(o.updated));
+    for (key, default) in [("draft", json!(false)), ("user_segment_id", Value::Null), ("locale", json!("en-us")), ("label_names", json!([])), ("outdated", json!(false))] {
+        if v.get(key).is_none() {
+            v[key] = default;
+        }
+    }
+    v["html_url"] = json!(format!("https://mock.example/hc/en-us/articles/{id}"));
+    v
 }
 
 fn decode_base64(s: &str) -> Option<String> {

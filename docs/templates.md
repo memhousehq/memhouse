@@ -411,8 +411,9 @@ Stated exactly, an install does **not** change:
   `recency_weight` and `redact` are what `--template` writes into the configuration. For a
   tenant they take effect through `policy.yaml` (`ranking.recency_weight`,
   `redaction.categories`), which is how the built-in `support`, `sales` and `success`
-  packages set their recency weight of 0.05. The built-in packages set no redaction
-  categories: the configuration's apply.
+  packages set their recency weight of 0.05. The built-in `sales` and `success` packages set
+  no redaction categories: the configuration's apply. `support` sets them
+  ([below](#the-support-template-version-2)).
 - **the tenant's policy, when the package has no `policy.yaml`** (the built-in `personal` and
   `coding`). If such a package replaces a template that brought a policy, that policy stays
   active until it is rolled back with `memhouse policy rollback`.
@@ -420,8 +421,60 @@ Stated exactly, an install does **not** change:
   and a suite the tenant registered under such a name is never replaced or removed by a
   template command ([whose suites they are](#whose-suites-they-are)).
 
-The built-in packages in this release are the templates as they were (version 1.0.0): same
-guidance, same settings, no suites.
+The built-in `personal`, `coding`, `sales` and `success` packages in this release are the
+templates as they were (version 1.0.0): same guidance, same settings, no suites. `support` is
+version 2.0.0.
+
+## The support template, version 2
+
+`support` 2.0.0 is the support template of TPL-02 and TR-TPL-05. The subject is the end
+customer; it remembers product, plan, issues, preferences and commitments. What it sets, all
+through the tenant's policy (`memhouse template show support` prints the files):
+
+| `policy.yaml` | What it does |
+|---|---|
+| `types.commitment.hold_until_fulfilled: true`, `default_due_days: 14`, `manual_fulfilment: false` | a commitment is a candidate with a due date until the ticketing connector confirms it, and expires when it is due ([commitments held until fulfilled](policy.md#commitments-held-until-fulfilled)) |
+| `recall.org_subjects: ["zendesk:help_center:articles"]` | help-centre articles are organisation knowledge, read in every customer conversation by a caller who may read that subject ([the org partition](policy.md#the-org-partition)) |
+| `redaction.categories: [secret, card, ssn, iban, email, phone]` | PII redaction is on: e-mail addresses and telephone numbers are redacted before anything is stored, beside secrets and payment details |
+| `retention.episodic_days: 365` | conversations are kept for twelve months |
+| `ranking.recency_weight: 0.05` | as in version 1 |
+
+Its guidance tells the agent to write every promise as a `commitment` with the due date in
+`metadata.commitment.due_at` and the ticket in `metadata.commitment.ref`, never to tell a
+customer that something promised was done unless recall shows it as fulfilled, and to bring up
+an overdue commitment itself.
+
+To have commitments confirmed and articles imported, add the ticketing connector
+([providers.md](providers.md#zendesk)):
+
+```bash
+memhouse template install support            # or: memhouse template upgrade support
+memhouse provider add zendesk --token-env ZENDESK_TOKEN --account agent@acme.example \
+  --base-url https://acme.zendesk.com --object user --object ticket --object article
+```
+
+- **Upgrade from 1.0.0.** `memhouse template upgrade support` installs 2.0.0: the name resolves
+  to the built-in package, which is now version 2. `memhouse template rollback support` brings
+  1.0.0 back with the policy that ran under it. The 1.0.0 package is no longer built in and
+  need not be anywhere: the install row holds its guidance and manifest, and the policy
+  history holds its policy. A fresh `memhouse template install support@1.0.0` is not possible
+  from the built-in packages.
+- **What the upgrade does not change:** records. Commitments committed under version 1 stay
+  committed and are not marked; from the upgrade on, a commitment is held. After a rollback,
+  commitments held under version 2 stay held, are still settled by their connector and still
+  expire when due.
+- **Where governance already purges episodic memory sooner than 365 days**
+  (`[governance] episodic_retention_days`), the package's policy would keep it longer than
+  governance allows and the install is refused, like any loosening policy.
+- **`memhouse up --template support` / `init --template support`** write the manifest's
+  `redact` list (now with `email` and `phone`) and recency weight into the configuration file
+  and install nothing: the hold on commitments and the org partition come only with the
+  installed package's policy.
+- The org subject in the policy is the one of a Zendesk provider with the default subject
+  prefix (`zendesk:`). A provider added under another name or prefix keeps its articles in
+  `<prefix>help_center:articles`: name that subject in the tenant's own policy
+  (`recall.org_subjects`).
+- No evaluation suite ships with the package yet.
 
 ## Over HTTP
 
@@ -469,4 +522,6 @@ writes no event.
   package's `policy.yaml` and `guidance.md` (`memhouse template show`) before trusting it,
   since the guidance is text your agents are told to follow.
 - Checks: `template_signature`, `template_install_versioned` and `template_tenant_bound` in the
-  [governance suite](governance.md#proving-it-the-governance-suite).
+  [governance suite](governance.md#proving-it-the-governance-suite); for the support
+  template, `commitment_not_fulfilled_before_confirmed`, `commitment_expires_when_due` and
+  `help_centre_org_partition`.

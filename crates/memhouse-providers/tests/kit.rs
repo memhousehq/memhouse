@@ -3,7 +3,7 @@
 //! account on a loopback port. No network beyond the machine, no real credential.
 
 use async_trait::async_trait;
-use memhouse_conformance::{run_provider_kit, ProviderFixture};
+use memhouse_conformance::{run_provider_kit, ProviderFixture, SettlingFixture};
 use memhouse_core::provider::{ContextProvider, ProviderConfig, Secret};
 use memhouse_providers::http::ReqwestClient;
 use memhouse_providers::testing::MockAccount;
@@ -86,13 +86,47 @@ impl ProviderFixture for Fixture {
     async fn fail(&self, requests: usize) {
         self.account.fail(requests);
     }
+
+    fn settling(&self) -> Option<&dyn SettlingFixture> {
+        // Zendesk tickets settle commitments (TR-TPL-05); the other connectors declare no
+        // settling object type.
+        (self.kind == "zendesk").then_some(self as &dyn SettlingFixture)
+    }
+}
+
+/// A Zendesk ticket in the mock account, moved between its statuses.
+#[async_trait]
+impl SettlingFixture for Fixture {
+    fn object(&self) -> &'static str {
+        "ticket"
+    }
+
+    async fn create(&self) -> String {
+        let requester = self.account.create("user", json!({ "name": "Ticket Owner", "role": "end-user" }));
+        let id = self.account.create("ticket", json!({ "subject": "Kit ticket", "description": "It does not start.", "status": "open", "priority": "normal" }));
+        self.account.set_owner("ticket", &id, &requester);
+        id
+    }
+
+    async fn touch(&self, id: &str) {
+        self.account.update("ticket", id, json!({ "status": "pending", "priority": "high" }));
+    }
+
+    async fn fulfil(&self, id: &str) {
+        self.account.update("ticket", id, json!({ "status": "solved" }));
+    }
+
+    async fn reopen(&self, id: &str) {
+        self.account.update("ticket", id, json!({ "status": "open" }));
+    }
 }
 
 async fn kit(kind: &'static str, object: &'static str) {
     let report = run_provider_kit(&Fixture::new(kind, object).await).await;
     println!("{}", report.summary());
     report.assert_passed();
-    assert_eq!(report.checks.len(), 11, "every check of the kit ran");
+    // Twelve for every provider; one more for one that declares settling objects.
+    assert_eq!(report.checks.len(), if kind == "zendesk" { 13 } else { 12 }, "every check of the kit ran");
 }
 
 #[tokio::test]

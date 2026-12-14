@@ -495,6 +495,9 @@ pub struct RetentionReport {
     pub deletions_failed: u64,
     /// Another retention pass of the tenant was running: this one did nothing.
     pub busy: bool,
+    /// Commitments held until fulfilled whose due date passed without a confirmation:
+    /// expired by this pass (TR-TPL-05), at most `commitment::EXPIRY_BATCH` of them.
+    pub commitments_expired: u64,
 }
 
 impl Engine {
@@ -913,6 +916,10 @@ impl Engine {
         if report.expired > 0 {
             self.store.audit("system", "retention.expire", &tenant, None, None, json!({ "records": report.expired })).await?;
         }
+        // TR-TPL-05: a commitment held until fulfilled that was not confirmed by its due date
+        // expires, each with its own event, written with the change. Bounded: what is left
+        // is the next pass's.
+        report.commitments_expired = self.commitments_expire_due(&tenant, Utc::now(), crate::commitment::EXPIRY_BATCH).await?;
         // Console sessions past their end or their idle limit (T3): no row outlives its use.
         let idle = self.cfg.server.session_idle_secs;
         let now = Utc::now();
@@ -981,7 +988,7 @@ impl Engine {
         let (resumed, failed) = self.resume_deletions_all(&tenant).await?;
         report.deletions_completed = resumed.iter().filter(|d| d.status == DeletionStatus::Completed).count() as u64;
         report.deletions_failed = failed.len() as u64;
-        if report.expired + report.purged + report.deletions_completed > 0 {
+        if report.expired + report.purged + report.deletions_completed + report.commitments_expired > 0 {
             self.working.clear();
         }
         Ok(report)
@@ -1156,6 +1163,9 @@ pub mod evidence {
         ("policy_dry_run_reports_changes", "POL-05 / QUAL-05 (G24)"),
         ("policy_draft_never_applies", "POL-02 / PR-1 (G24)"),
         ("policy_draft_accounts_for_text", "POL-02 (G24)"),
+        ("commitment_not_fulfilled_before_confirmed", "TR-TPL-05 / TPL-02 (G24)"),
+        ("commitment_expires_when_due", "TR-TPL-05 (G24)"),
+        ("help_centre_org_partition", "TPL-02 / GOV-02 (G24)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

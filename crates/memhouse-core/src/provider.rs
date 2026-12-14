@@ -17,6 +17,7 @@
 //! ([`ProviderConfig::secret_env`]), never the credential. The value is read when a sync
 //! starts, lives in a [`Secret`] and is cut out of every error text ([`scrub`]).
 
+pub use crate::commitment::{Outcome, Settlement};
 use crate::error;
 use crate::types::{MemoryKind, Structured};
 use async_trait::async_trait;
@@ -141,7 +142,8 @@ pub struct ProviderConfig {
     /// Subjects are `<subject_prefix><object>:<id>` (`hubspot:contact:123`); the provider's
     /// principal may use no other.
     pub subject_prefix: String,
-    /// The object types to pull; empty is every type the provider knows.
+    /// The object types to pull; empty is every type the provider pulls by default (a type
+    /// that is opt-in, such as Zendesk's `article`, is pulled only when named here).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub objects: Vec<String>,
     /// Seconds between scheduled syncs; `[providers] interval_secs` when absent.
@@ -224,6 +226,10 @@ pub struct SyncCounts {
     /// declare, an id that cannot be part of a subject).
     #[serde(default)]
     pub skipped: u64,
+    /// Commitments settled by the state of an outside object: fulfilled, cancelled, or
+    /// noted as reopened (TR-TPL-05).
+    #[serde(default)]
+    pub settled: u64,
 }
 
 impl SyncCounts {
@@ -240,6 +246,7 @@ impl SyncCounts {
         self.not_committed += o.not_committed;
         self.denied += o.denied;
         self.skipped += o.skipped;
+        self.settled += o.settled;
     }
 }
 
@@ -404,6 +411,11 @@ pub struct ObjectType {
     pub owns_subject: bool,
     /// How the provider learns of deletions of this type.
     pub deletions: Deletions,
+    /// Objects of this type settle commitments (TR-TPL-05): the provider reports when one
+    /// reached a state that fulfils or cancels what was promised about it
+    /// ([`ExternalItem::settles`]), and a deleted one cancels. A settlement reported for a
+    /// type that does not declare this is left out by the sync engine.
+    pub settles: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,7 +455,8 @@ pub struct ExternalFact {
     /// Stable within the object: the same facet next time is the same fact, changed or not.
     pub facet: String,
     pub content: String,
-    /// `semantic` for a property, `episodic` for something said (a ticket comment).
+    /// `semantic` for a property, `episodic` for something said (a ticket comment),
+    /// `document` for a text of the organisation's own (a help-centre article).
     pub kind: MemoryKind,
     pub occurred_at: Option<DateTime<Utc>>,
     pub structured: Option<Structured>,
@@ -471,6 +484,11 @@ pub struct ExternalItem {
     pub facts: Vec<ExternalFact>,
     /// The facts are additions (new comments), not the whole object: nothing is removed.
     pub partial: bool,
+    /// The object is, right now, in a state that settles the commitments that name it
+    /// (a ticket that is solved): only for a type that declares [`ObjectType::settles`], and
+    /// only the state the outside system returned, never one the provider concluded.
+    /// `None` while the object is in no such state (still open, or open again).
+    pub settles: Option<Settlement>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

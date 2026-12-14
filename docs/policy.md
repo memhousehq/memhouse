@@ -123,6 +123,7 @@ partition = "author"          # a user's own preferences are stored with the use
 | `redaction.categories` | `secret`, `card`, `ssn`, `iban`, `email`, `phone`, `ip` | must include `secret` and every governance category |
 | `recall.denied_labels` | labels never read, and refused on writes through the API | must include every `[governance] denied_labels` label |
 | `recall.audit_reads` | `true`, `false` | can't be `false` where governance audits reads |
+| `recall.org_subjects` | at most 4 subjects, named exactly (no `*`): [the org partition](#the-org-partition), searched by a recall of any other subject for a caller who may recall them | in the tenant's policy only; who may read a subject stays the authorizer's decision |
 | `ranking.*` | `default_k` (1–200), `candidates` (1–1000), `rrf_k` (above 0), `keyword_weight`, `vector_weight`, `recency_weight`, `relevance_weight`, `confidence_weight`, `validity_weight`, `window_weight`, `window_top_weight`, `subquery_weight` (0–100), `recency_half_life_days` (above 0), `window_top` (0–100), `query_analysis`, `dedup`, `dedup_cosine`, `dedup_overlap` (above 0, at most 1) | `keyword_weight` and `vector_weight` can't both be 0 |
 
 The meaning of each ranking weight is in the [configuration reference](configuration.md); how
@@ -145,6 +146,9 @@ tightens the rules of that type:
 | `types.<kind>.access.agent_private` | `true`: an agent's writes of the type are scoped to that agent and read by others only with a [grant](memory-types.md#sharing-across-agents) | can't be `false` for `working` |
 | `types.<kind>.access.partition` | `subject` (default), `author`: stored in the partition of the verified user the write is made for ([partitions](memory-types.md#partitions)) | |
 | `types.<kind>.access.approver` | `reviewer` (any principal with `memory:review`), `admin` | can't be `reviewer` for `taxonomic` |
+| `types.commitment.hold_until_fulfilled` | `true`: every commitment is stored as a candidate with a due date and committed only when its connector confirms it ([below](#commitments-held-until-fulfilled)) | `commitment` only; in the tenant's policy only |
+| `types.commitment.default_due_days` | 1 to 3650 (14 when left out): days after which a commitment written without a due date is due | only with `hold_until_fulfilled = true` |
+| `types.commitment.manual_fulfilment` | `true`: a reviewer's approval fulfils an open commitment. `false` (default): only a connector does | only with `hold_until_fulfilled = true` |
 
 The retrieval method of a type is fixed by the engine and shown in the compiled policy
 (`types.<kind>.retrieval`); a spec can't set it.
@@ -199,6 +203,133 @@ days = 0
 - Retention is by write time (`created_at`). Each rule that purged something writes a
   `retention.purge` audit event naming the rule.
 
+### Commitments held until fulfilled
+
+A commitment is a promise made to the subject ("we will refund the March invoice by Friday").
+By default it is a memory like any other: committed when it passes the gate. With
+
+```toml
+[types.commitment]
+hold_until_fulfilled = true
+default_due_days = 14        # for a commitment written without a due date
+manual_fulfilment = false    # a reviewer cannot fulfil; the default
+```
+
+a commitment is not a fact until something outside confirms it (TPL-02, TR-TPL-05). This is
+what the [support template](templates.md#the-support-template-version-2) sets.
+
+**What a write becomes.** Every `commitment`, whoever writes it (an operator, an agent that
+commits its writes, an agent that proposes, a fact extracted from a conversation) and whatever
+the statement gate reads it as, is stored with the status `candidate`. Injection quarantine
+and rejection apply first, as for every write. The record carries, in `metadata.commitment`:
+
+| Key | Set by | What |
+|---|---|---|
+| `held` | the server | `true`: the mark of a commitment governed here |
+| `due_at` | the writer, or the server | the due date, UTC (`2027-01-15T17:00:00Z`). From the write's `metadata.commitment.due_at`, else a `due_at` attribute of its `structured` form, else its `valid_to`, else the write time plus `default_due_days` |
+| `ref` | the writer | the outside object that settles it: `{ "provider": "zendesk", "object": "ticket", "id": "3301" }`, or the same as the text `zendesk:ticket:3301`. `provider` is the name of one of the tenant's [context providers](providers.md) |
+| `fulfilled_at`, `fulfilled_by` | the server | when it was confirmed, and by which object (or `{ "reviewer": … }` under `manual_fulfilment`) |
+| `expired_at`, `expired_reason`, `cancelled_by` | the server | when it expired and why: `due`, or what a connector reported (`object_deleted`) |
+| `reopened_at` | the server | the object that fulfilled it was opened again afterwards |
+
+A writer may state `due_at` and `ref` and nothing else: every other key of
+`metadata.commitment` is dropped from a write, with or without the hold, so no write can say of
+itself that it was fulfilled. A `due_at` or `ref` that cannot be read is a `400`. A held
+commitment is not written as a revision (`supersedes`, `POST /v1/revise` to the kind
+`commitment`): it would commit by superseding. Write it anew; one that was a mistake is
+rejected by a reviewer.
+
+The due date is not kept in `valid_to` or `expires_at`. Recall leaves out a record past either,
+so an overdue promise would vanish from recall when it matters and a fulfilled one at its due
+date; and the retention pass moves everything past `expires_at` to `expired` in one statement,
+without a reason or an event per record. A `valid_to` given with the write is read as the due
+date and cleared. The stores compare `due_at` as text inside the statement (it has one fixed
+form), without an index of its own: the scan is bounded by the tenant's commitments
+(`mh_memory_created_idx`, and `mh_memory_subject_idx` within a subject).
+
+**What ends that state.** Each is one store transaction that changes the record and writes its
+audit event together, and re-reads the record first: a change planned on a record that was
+settled, expired or rejected in between is not made.
+
+| Event | Result | Audit event |
+|---|---|---|
+| A [connector reports](providers.md#settling-commitments) that the object in `ref` reached a state that fulfils (a ticket solved) | `committed`, with `fulfilled_at` and `fulfilled_by` | `commitment.fulfil`, by the provider's principal |
+| A connector reports the object deleted | `expired`, `expired_reason: "object_deleted"` | `commitment.expire`, by the provider's principal |
+| The due date passes without a confirmation | `expired`, `expired_reason: "due"`, by the [retention pass](governance.md#retention) (`memhouse retention`, hourly in `memhouse serve`), at most 500 a pass, soonest due first | `commitment.expire`, by `system` |
+| A reviewer rejects it (`POST /v1/review`, `reject`) | `rejected` | `memory.reject` |
+| A reviewer approves it (`commit`) | refused with `409`: "it is fulfilled when the connector of its ticket confirms it". With `manual_fulfilment = true`: `committed`, `fulfilled_by: { "reviewer": … }` | `commitment.refuse`, or `commitment.fulfil` by the reviewer |
+| A reviewer approves it with another wording (`content`) | the new wording replaces the record and is an open commitment with the same due date and `ref` | `memory.rephrase` |
+
+A commitment that would also have waited for a reviewer without the hold (a write from an
+[untrusted source](governance.md), an agent's proposal under `admission = "review"`) still
+does: it is not recalled until a reviewer approves it, and that approval accepts it as an open
+promise (`commitment.accept`; the answer's `status` stays `candidate`), it does not fulfil it.
+
+A commitment whose object is opened again after it was fulfilled (a solved ticket reopened)
+**stays fulfilled** and gets `reopened_at` (`commitment.reopen`). The record says what was
+confirmed and when; the lifecycle has no way back from `committed` to `candidate`; and what
+is promised after a reopening is a new commitment. A confirmation that arrives after a
+commitment expired does not revive it either: `expired` is final.
+
+A commitment **without a `ref`** names nothing a connector could confirm. It is settled by a
+connector only if it was written in the subject of an object that itself settles (an object
+type with a subject of its own); a commitment in a requester's subject is not linked to "the
+requester's ticket", because a requester can have several, and confirming the wrong promise is
+what the hold exists to prevent. Such a commitment stays open until its due date and then
+expires as overdue. Name the ticket.
+
+**Recall.** A recall of a subject lists the subject's open commitments, and those that expired
+with the reason `due` in the last 30 days, **first**, soonest due first (open before overdue),
+not ranked against the query: at most 5, and at most half of `k`. Each hit carries
+`commitment`:
+
+| `commitment` | `memory.status` | In a rendered block |
+|---|---|---|
+| `open` | `candidate` | `open commitment, due 2027-01-15, not yet fulfilled` |
+| `expired` | `expired` | `overdue commitment, was due 2027-01-15, never confirmed as fulfilled` |
+| `fulfilled` | `committed` | `fulfilled commitment, confirmed 2027-01-12` (and `what confirmed it was opened again …` after a reopening) |
+
+A fulfilled commitment is found by the search like any committed memory and marked the same
+way. A cancelled one is not recalled. An open commitment that waits for a reviewer is left out
+unless the recall asks with `include_candidates`. The list is read in one statement of its own
+and is left out of a recall of other `kinds`, of a session's working memory alone, and of the
+past (`as_of`). `GET /v1/memories` lists every one with its status.
+
+Turning the hold on changes nothing stored: commitments committed before stay committed and
+carry no `commitment` mark. Turning it off (a template rollback) leaves what is held as it is:
+a held commitment carries its own mark and due date, is still settled by its connector, and
+still expires when due.
+
+### The org partition
+
+A subject is a partition, and a recall never crosses subjects. Some knowledge is nobody's
+memory in particular: a help-centre article is the organisation's. `recall.org_subjects` names
+the subjects that hold such knowledge (TPL-02):
+
+```toml
+[recall]
+org_subjects = ["zendesk:help_center:articles"]
+```
+
+- A recall of any other subject also searches each of them, in the same statement, with the
+  same query, scope, kinds, tags and validity, and only committed records.
+- **Who may read it is the authorizer's decision, per subject.** A caller gets a subject's
+  hits only if it may recall that subject itself (its principal's `subjects`, and the labels
+  it is denied there). A caller that may not is not refused: it gets its own subject's
+  memory and nothing of the org partition, and nothing is audited as denied.
+- The org partition's best hits take the **last places** of the answer: a quarter of `k`, and
+  at least one, never the only place (`k = 1` returns the subject's own hit). Each is marked
+  `org: true` on the hit (`organisation knowledge` in a rendered block), and its
+  `memory.subject` names where it is kept. The subject's own memory is what was asked for;
+  the organisation's is added to it, not ranked against it.
+- Anything can be written there by a principal that may use the subject: the
+  [Zendesk connector](providers.md#zendesk) keeps help-centre articles in
+  `<prefix>help_center:articles`, and an operator can `remember` into the same subject.
+
+The subjects are named exactly. The support template names the subject of a Zendesk provider
+added under its default name; a provider with another subject prefix needs the tenant's own
+policy to name its subject.
+
 ## Layers: tenant, team, agent
 
 A tenant's policy has up to three layers (POL-06):
@@ -234,6 +365,7 @@ the agent's. Each field has one rule:
 | `types.<kind>.gate` | **strictest**: the gate order of [per-type sections](#per-type-sections) (`explicit` is not replaced by `full`) | choose a stricter gate |
 | `types.<kind>.access.approver` | **strictest**: `admin` over `reviewer` | require an administrator |
 | `ranking.*`, `write_gate.dedup_threshold`, `write_gate.corrections`, `types.<kind>.access.partition` | **most specific**: agent, then team, then org | set its own value |
+| `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`, `recall.org_subjects` | **org only** | not set them: how commitments are held, and which subjects are the organisation's, is one rule per tenant |
 | `retention.*`, `types.<kind>.retention_days`, `types.<kind>.ttl_secs` | **org only** | not set them: a team's or agent's spec with retention does not compile. Retention runs for the tenant over records, not for a caller; for one team's or agent's records use [`[[retention.scopes]]`](#retention-per-type-and-scope) in the tenant's policy |
 
 The first eight rows are governance settings: the strictest value wins whatever the layers say,
@@ -933,4 +1065,12 @@ roll back to one that compiles. Rolling back to a version that no longer compile
 - An approver is a name: the authenticated principal over REST, `--approver` on the CLI. The
   engine doesn't require the approver to differ from the proposer. Enforce that through who holds
   `policy:approve`.
+- [Commitments held until fulfilled](#commitments-held-until-fulfilled): a commitment without a
+  `ref` is confirmed by no connector; the due date has no index of its own; a held commitment
+  cannot be revised; the expiry pass handles 500 commitments a run; only the Zendesk connector
+  reports settling objects; open commitments are candidates, so they are listed in the
+  [review queue](api.md#get-v1reviewqueue-what-waits-for-a-reviewer) for as long as they are
+  open, where they can be rejected and not approved; a recall of the past (`as_of`) lists no
+  open commitments. The [org partition](#the-org-partition) is a list of at most four
+  exactly named subjects, and its hits are placed, not ranked against the subject's own.
 - Retention runs for the configured tenant (`memhouse retention`, and hourly in `memhouse serve`).

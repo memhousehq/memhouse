@@ -1069,6 +1069,9 @@ impl Engine {
             denied_labels: p.denied_labels.clone(),
             authorizer: "policy-dry-run".into(),
             shared_agents: p.shared_agents.clone(),
+            // A probe asks about the subject's own records under two policies; whether its
+            // reader may read the org partition is not recorded with a recall.
+            org: Some(vec![]),
         };
         let r = e.recall_with(p.request.clone(), ctx).await?;
         if let Some(why) = r.degraded {

@@ -75,6 +75,25 @@ pub(crate) struct RecallContext {
     pub authorizer: String,
     /// Agents whose agent-scoped memory the caller was granted (`shared_key` values).
     pub shared_agents: Vec<String>,
+    /// The subjects of the org partition this reader may recall (TPL-02), as the authorizer
+    /// decided for each. `None` where no authorizer stands between the reader and the store
+    /// (the operator, the embedded engine): then every subject the policy names.
+    pub org: Option<Vec<OrgRead>>,
+}
+
+/// One subject of the org partition a recall also searches, and the labels its reader may
+/// not read there.
+#[derive(Debug, Clone)]
+pub(crate) struct OrgRead {
+    pub subject: String,
+    pub denied_labels: Vec<String>,
+}
+
+/// Places of a recall the org partition's best hits take, after the subject's own: a quarter,
+/// and at least one. The subject's memory is what the recall asked for; the organisation's
+/// knowledge is added to it, not ranked against it.
+fn org_places(k: usize) -> usize {
+    (k / 4).max(1)
 }
 
 /// The deduplication key of a single write: its kind and text, and its scope when it has one, so
@@ -546,6 +565,26 @@ impl Engine {
             Some(m) => self.redact_attrs(policy, m, &mut redactions).await?,
             None => serde_json::json!({}),
         };
+        if kind == MemoryKind::Commitment {
+            // A due date or a reference that cannot be read is the writer's to correct; what
+            // is the server's in `metadata.commitment` is dropped (TR-TPL-05).
+            crate::commitment::check(&metadata)?;
+            crate::commitment::clean(&mut metadata);
+            if type_policy.commitments.is_some() {
+                // A revision would commit by superseding: under the hold a commitment is
+                // written anew, and the one before it stays what it was.
+                if req.supersedes.is_some() {
+                    return Err(error::invalid(
+                        "a commitment held until it is fulfilled (types.commitment.hold_until_fulfilled) is not written as a revision: write it anew; an open one that was a mistake is rejected by a reviewer",
+                    ));
+                }
+                // A due date given with the record's structured form counts like one in the metadata.
+                let stated = structured.as_ref().and_then(|s| s.attrs.get("due_at")).and_then(|d| d.as_str()).and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+                if let Some(due) = stated.filter(|_| metadata.get("commitment").and_then(|c| c.get("due_at")).is_none()) {
+                    metadata["commitment"]["due_at"] = serde_json::json!(crate::commitment::stamp(due.with_timezone(&Utc)));
+                }
+            }
+        }
         // Code references as a writer may state them (TPL-04): repository paths in one form,
         // each once; the staleness marks are the server's.
         let code_refs = crate::staleness::written_refs(&req.code_refs)?;
@@ -916,6 +955,7 @@ impl Engine {
             denied_labels: self.cfg.governance.denied_labels.clone(),
             authorizer: "operator".into(),
             shared_agents: vec![],
+            org: None,
         };
         self.recall_with(req, ctx).await
     }
@@ -1146,15 +1186,45 @@ impl Engine {
                 probes.push((s, rank.subquery_weight));
             }
         }
+        // TPL-02, the org partition: the same query in each subject of the organisation's
+        // knowledge this reader may recall, in the same statement as the other probes. The
+        // labels are that subject's decision; scope, kinds, tags and validity are the recall's.
+        let org_reads: Vec<OrgRead> = if working_only {
+            vec![]
+        } else {
+            let named = &policy.policy.recall.org_subjects;
+            let readable: Vec<OrgRead> = match &ctx.org {
+                None => named.iter().map(|o| OrgRead { subject: o.clone(), denied_labels: ctx.denied_labels.clone() }).collect(),
+                Some(allowed) => allowed.iter().filter(|o| named.contains(&o.subject)).cloned().collect(),
+            };
+            readable.into_iter().filter(|o| o.subject != subject).collect()
+        };
+        let org_queries: Vec<SearchQuery> = org_reads
+            .iter()
+            .map(|o| {
+                let mut oq = q.clone();
+                oq.subject = o.subject.clone();
+                oq.denied_labels = o.denied_labels.clone();
+                oq.limit = org_places(k);
+                oq.per_retriever = oq.per_retriever.max(oq.limit);
+                // Held plans and proposals of the org subject are not the customer's to see.
+                oq.include_candidates = false;
+                oq.with_vectors = false;
+                oq
+            })
+            .collect();
         let t_search = Instant::now();
-        let n_probes = 1 + probes.len();
+        let n_probes = 1 + probes.len() + org_queries.len();
         let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes) };
-        let all: Vec<SearchQuery> = std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).collect();
+        let all: Vec<SearchQuery> = std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).collect();
         let mut lists = if working_only {
             vec![vec![]]
         } else {
             within(deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
         };
+        // The org subjects' lists are kept apart: they are added after the subject's own
+        // hits are ranked, and never fused with them.
+        let org_lists: Vec<Vec<Hit>> = if org_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(org_queries.len())) };
         // The exact probe (HYB-02/03): structured records matched on the request's attributes or
         // on identifiers in the question, never by similarity.
         let exact_values: Vec<String> = plan.as_ref().map(|p| p.exact.clone()).unwrap_or_default();
@@ -1366,11 +1436,75 @@ impl Engine {
                     rerank_score: None,
                     exact: false,
                     working: true,
+                    commitment: None,
+                    org: false,
                     embedding: None,
                     features: None,
                 })
                 .collect();
             hits.splice(0..0, first);
+        }
+        // TPL-02, TR-TPL-05: the subject's open commitments, and those that ran past their
+        // due date not long ago, are part of every recall of the subject: what was promised
+        // and is not done is what whoever talks to the subject next has to know. They are
+        // listed first, soonest due first, each marked for what it is (`commitment` on the
+        // hit), never as a fact; one that still waits for a reviewer is left out like any
+        // proposal. Read in one statement of its own, by the server's mark and the status.
+        let wants_commitments = policy.of(MemoryKind::Commitment).commitments.is_some()
+            && !working_only
+            && req.as_of.is_none()
+            && req.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Commitment));
+        if wants_commitments {
+            let cq = crate::commitment::CommitmentQuery {
+                tenant: tenant.clone(),
+                subject: Some(subject.clone()),
+                statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired],
+                limit: 100,
+                ..Default::default()
+            };
+            let held = within(deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
+            statements += 1;
+            let mut standing: Vec<Memory> = held
+                .into_iter()
+                .filter(|m| {
+                    !m.labels.iter().any(|l| ctx.denied_labels.contains(l))
+                        && scope.sees(&m.scope, m.kind, &ctx.shared_agents)
+                        && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
+                        && match crate::commitment::state(m) {
+                            Some(crate::commitment::CommitmentState::Open) => !crate::commitment::waits_for_review(m) || req.include_candidates,
+                            Some(crate::commitment::CommitmentState::Expired) => crate::commitment::overdue_in_recall(m, present),
+                            _ => false,
+                        }
+                })
+                .collect();
+            // Open before overdue; within each, soonest due first.
+            standing.sort_by_key(|m| (m.status != MemoryStatus::Candidate, crate::commitment::due_at(m), m.id));
+            standing.truncate(crate::commitment::RECALL_MAX.min((k / 2).max(1)));
+            if !standing.is_empty() {
+                let ids: std::collections::HashSet<Uuid> = standing.iter().map(|m| m.id).collect();
+                hits.retain(|h| !ids.contains(&h.memory.id));
+                let top = hits.first().map(|h| h.score).unwrap_or(0.0);
+                let n = standing.len();
+                let first: Vec<Hit> = standing
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, memory)| Hit {
+                        memory,
+                        score: top + 1.0 + (n - i) as f32,
+                        keyword_rank: None,
+                        vector_rank: None,
+                        similarity: None,
+                        rerank_score: None,
+                        exact: false,
+                        working: false,
+                        commitment: None,
+                        org: false,
+                        embedding: None,
+                        features: None,
+                    })
+                    .collect();
+                hits.splice(0..0, first);
+            }
         }
         // What the recall itself leaves out, for the explanation: near-duplicates, then below
         // k, then over the budget.
@@ -1382,6 +1516,27 @@ impl Engine {
             reserve.retain(|h| !ids.contains(&h.memory.id) && !keyed(h));
             crate::pack::score(&mut reserve, rank, req.as_of.unwrap_or(present), present);
             hits = crate::pack::dedup(hits, reserve, k, rank, &mut cut);
+        }
+        // The org partition's best hits take the last places (`org_places`), after the
+        // subject's own memories and never instead of all of them.
+        if org_lists.iter().any(|l| !l.is_empty()) {
+            let places = org_places(k).min(k.saturating_sub(1));
+            let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
+            let mut org = fuse(org_lists.into_iter().map(|l| (l, 1.0)).collect(), rank.rrf_k, places);
+            org.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
+            crate::pack::score(&mut org, rank, req.as_of.unwrap_or(present), present);
+            let at = hits.len().min(k - org.len().min(k));
+            let floor = hits[..at].last().map(|h| h.score).unwrap_or(1.0);
+            for (i, h) in org.iter_mut().enumerate() {
+                h.org = true;
+                // Below the subject's own hits that stay, in the org list's order.
+                h.score = floor - (i + 1) as f32 * 1e-4;
+            }
+            hits.splice(at..at, org);
+        }
+        // Every hit that is a commitment held until fulfilled says what it is.
+        for h in hits.iter_mut() {
+            h.commitment = crate::commitment::state(&h.memory);
         }
         if hits.len() > k {
             cut.extend(hits.split_off(k).iter().enumerate().map(|(i, h)| ExcludedRecord {
@@ -1595,6 +1750,12 @@ impl Engine {
         }
         if m.status != MemoryStatus::Candidate {
             return Err(error::conflict(format!("memory {id} is {}; only candidates are admitted", m.status.as_str())));
+        }
+        if crate::commitment::is_held(&m) {
+            // TR-TPL-05: no approval commits a commitment that is held until its connector
+            // confirms it. Here and not only in the review call: every way to admit a
+            // candidate ends in this function.
+            return self.commitment_approve(tenant, &m, by).await.map(|status| (status, None));
         }
         if let Some(old) = m.supersedes {
             if !self.store.set_superseded(tenant, old, id).await? {

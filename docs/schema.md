@@ -120,8 +120,14 @@ the record), `held` (`plan`, `speculation` or `signal`: why a candidate is held)
 `derived` with `source_ids` (an extracted fact and the rounds it came from), `promoted_from`
 with `promoted_from_kinds` and `promotion_reason` (a promoted record's sources, MEM-05),
 `pref_key` (a keyed preference's key), `ttl` (`session`: working memory that lives as long as
-its session), `quarantine_reasons`. A write can't set `promoted_from`, `held`, `signals` or
-`pref_key` itself.
+its session), `quarantine_reasons`, and `commitment` on a
+[commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `held`,
+`due_at`, `ref`, and after the fact `fulfilled_at` and `fulfilled_by`, `expired_at`,
+`expired_reason` and `cancelled_by`, `reopened_at` (with `held: "commitment"` while it is
+open). A write can't set `promoted_from`, `held`, `signals` or `pref_key` itself, and of
+`commitment` only `due_at` and `ref`. No column or table was added for it (the schema stays at
+version 15): the due date is a text of one fixed form in the metadata, compared inside the
+statement.
 
 ### Lifecycle (CORE-02)
 
@@ -153,7 +159,10 @@ then stores it as `committed`, `quarantined`, `rejected` (a near-duplicate, or a
 version that is no longer current), or keeps it `candidate`: a plan or speculation (QUAL-02,
 marked `metadata.held`), a plan committed when a completed event in its scope confirms it, and
 either `expired` at its `valid_to` or after `intake.plan_ttl_days`; or a proposal from an agent without a commit grant under `[access]
-admission = "review"` (GOV-08), which a reviewer commits or rejects.
+admission = "review"` (GOV-08), which a reviewer commits or rejects; or, where the policy
+holds commitments until they are fulfilled (TR-TPL-05), a `commitment`, which is `committed`
+when its connector confirms it and `expired` when its due date passes or its object is
+deleted, each in one transaction with its audit event.
 
 ### Working memory (MEM-01)
 
