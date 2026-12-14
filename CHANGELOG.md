@@ -347,6 +347,19 @@ path from 0.x data other than export and import.
   each one transaction with their audit events; an approval is refused with `409` when a
   layer changed since its check, and a rollback when the layer's activation did. A layer's
   proposal is gated against the layer it replaces, and replays stored for a layer are not
-  the reference of `memhouse eval gate`. The worker rejects a queued record over a limit that
-  was lowered since. `policy diff` within a layer resolves `default` as the layer removed,
-  and the conflict report has every pair of layers that differ.
+  the reference of `memhouse eval gate`, nor is the replay of a candidate whose approval or
+  template commit was refused after its gate passed (a candidate's replay is a reference only
+  once its policy is activated). The worker rejects a queued record of `remember`, `revise`
+  or a promotion over a limit that was lowered since, by the length admission measured
+  (before redaction); a queued round of a conversation is not checked again; and a record
+  rejected this way does not block a later write of the same content. `policy diff` within a
+  layer resolves `default` as the layer removed and refuses a version or a spec of another
+  layer. The conflict report has every pair of layers that declare a field differently
+  (validation and proposals too), each with what runs for the caller it is for. An approval
+  is held to every layer's last activation (not only its version) and, in an agent's layer,
+  to the agent's team, read again inside the commit; a layer's reset to `default` is held to
+  the layers its inherited policy was read from. An upper layer's override check no longer
+  depends on who is in which team: the tenant's policy is compared with every agent's layer
+  directly, and a team's proposal reports what it would override for agents outside the team
+  as `potential` (new optional field of a conflict). A principal's team is stored trimmed and
+  compared trimmed everywhere; a blank team is refused.

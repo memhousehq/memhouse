@@ -250,13 +250,35 @@ FAIL controlled: stale_rate 0.0 -> 100.0 (+100.0 points, limit 1.0)
 For a team's or agent's [layer](policy.md#layers-tenant-team-agent) the two policies are what
 the layer's callers run under now (the tenant's policy with the layer's active version merged
 over it) and what they would run under with the proposed version: a replacement is measured
-against the layer it replaces, not against the tenant's policy alone.
+against the layer it replaces, not against the tenant's policy alone. What each gate compares:
+
+| Proposal for | The two policies compared | Not replayed |
+|---|---|---|
+| the tenant's policy | the tenant's policy now and with the version | the policies merged for teams and agents under it |
+| a team's layer | the tenant's policy with the team's layer, now and with the version | each member's own agent layer merged over it: a member that has an agent layer runs under a policy this gate did not compare |
+| an agent's layer | the tenant's policy, the layer of the team the agent is in, and the agent's layer, now and with the version | other teams' layers |
 
 The running policy's replay is reused when the same items were already replayed under it by an
-engine with the same fingerprint. If another version is activated in any layer while the gate
-runs, the approval answers `409` and asks to be made again (the approval is written only over
-the activations it was compared with), so that the comparison is always with the policy that
-is running. A replay takes about two seconds per conversation on a laptop, so size a tenant's
+engine with the same fingerprint. The approval is written only if what it was compared with
+still stands when it commits; otherwise it answers `409`, changes nothing, and is made again:
+
+- every active layer of the tenant must still be under the **activation** the approval's
+  check read, not only have the same version active: a layer that changed from v1 to v2 and
+  back to v1 while the gate ran has a new activation, and refuses the approval;
+- the layer the approval is for must still have the last activation the gate's reference was
+  read under;
+- for an agent's layer, the agent must still be in the team the check found it in: the team's
+  layer is part of both policies compared, so an agent moved from one team to another while
+  the gate ran refuses the approval (the store reads the principal again inside the commit;
+  on Postgres a principal update waits for that commit or is whole before it, on Lite the
+  database has one writer).
+
+With that, an approval that is written was compared with the policy that ran for the layer's
+callers at the commit. What this does not cover is a principal moved **after** an approval: it
+runs under the strictest merge of its new layers at once, and every governance setting of
+those layers holds for it, but that combination (its own layer over the new team's) was not
+replayed by any gate. Check it with `memhouse policy effective --principal <id>` and, where
+it matters, propose the agent's layer again: its approval is gated against the new team. A replay takes about two seconds per conversation on a laptop, so size a tenant's
 gating suites with the approval in mind. The limits and the switch are in
 [`[eval]`](configuration.md#eval).
 
@@ -264,7 +286,11 @@ gating suites with the approval in mind. The limits and the switch are in
 with its last stored replay of the same items under the tenant's policy that did not belong
 to a failed gate (a gate is one decision over all the tenant's suites, so a failed gate fails
 again when it is run again, however often; a replay stored by the approval of a team's or
-agent's layer ran under that layer's merged policy and is never this reference); it exits with status 1 if a limit is passed, so a deployment
+agent's layer ran under that layer's merged policy and is never this reference; and the
+replay of a policy change's candidate, stored when its gate passed, is this reference only if
+that policy was then activated as the tenant's policy: where the approval, or a template
+install or upgrade, was refused after its gate passed, or a template was only planned, the
+replay is kept for the record and the reference stays the replay of a policy that ran); it exits with status 1 if a limit is passed, so a deployment
 script can stop on it. Run it after an upgrade, or after changing the embedder, the
 classifier or the reranker. The repository's own engine changes are gated by the benchmark
 guard, which replays `bench/suites/personal` against `bench/baselines.json`.

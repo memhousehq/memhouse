@@ -973,6 +973,7 @@ async fn promotion(e: &Engine, db: &Db) -> Outcome {
             op: memhouse_core::intake::Op::Promote,
             entry: memhouse_core::intake::Entry::Commit,
             records: vec![memhouse_core::intake::PendingRecord {
+                chars: None,
                 content_hash: format!("{:064x}", late.id.as_u128()),
                 memory: late.clone(),
                 redactions: vec![],

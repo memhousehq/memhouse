@@ -476,6 +476,19 @@ pub struct EvalRun {
     pub gate_passed: Option<bool>,
 }
 
+impl EvalRun {
+    /// Whether this is the replay of a policy change's candidate: made for a regression
+    /// gate between two policies (`policy_change`) and carrying that gate's decision. The
+    /// other replay of such a gate, of the policy that ran, carries none; a replay of
+    /// `memhouse eval gate` (`model_change`) ran under the running policy. A candidate may
+    /// never have been activated (its approval or template commit was refused after the
+    /// gate passed), so it is a later gate's reference only once its policy version is one
+    /// the tenant activated ([`crate::Store::eval_reference`]).
+    pub fn is_candidate(&self) -> bool {
+        self.trigger == EvalTrigger::PolicyChange && self.gate_passed.is_some()
+    }
+}
+
 /// A suite a tenant registered (QUAL-04): replayed on demand and before a policy is approved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StoredSuite {
@@ -1180,7 +1193,9 @@ impl Engine {
             replays.push(after);
         }
         // The gate is one decision over all suites: every replay made for it carries that
-        // decision, so none of a refused change's replays is a reference later.
+        // decision, so none of a refused change's replays is a reference later. One that
+        // passed is a reference only once its policy is activated (`Store::eval_reference`):
+        // the caller's commit may still be refused, and the replay stays for the record.
         let passed = findings.iter().all(|f| f.passed);
         for mut run in replays {
             run.gate_passed = Some(passed);

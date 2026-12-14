@@ -174,6 +174,7 @@ async fn queued_proposal_survives_a_restart() {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: memhouse_core::engine::content_hash(&m.content),
             memory: m,
             redactions: vec![],

@@ -124,7 +124,12 @@ fn print_conflicts(conflicts: &[PolicyConflict]) {
         println!("  {}", c.path);
         println!("    {:<24} {}", c.upper, c.upper_value);
         println!("    {:<24} {}", c.lower, c.lower_value);
-        println!("    {} wins ({}): {}", c.winner, c.rule.as_str(), c.effective);
+        if c.potential {
+            // The agent is not in the team now: nothing is overridden today.
+            println!("    {} would win ({}) if the agent is or becomes a member of the team: {}", c.winner, c.rule.as_str(), c.effective);
+        } else {
+            println!("    {} wins ({}): {}", c.winner, c.rule.as_str(), c.effective);
+        }
         println!("    {}", c.reason);
     }
 }
