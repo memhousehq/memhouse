@@ -100,6 +100,7 @@ fn proposal(subject: &str, content: &str, at: DateTime<Utc>) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: l.content_hash,
             memory,
             redactions: vec!["email".into()],

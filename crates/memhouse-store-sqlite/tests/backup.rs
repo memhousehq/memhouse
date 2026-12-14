@@ -278,6 +278,7 @@ async fn a_restore_does_not_write_again_a_queued_record_that_retention_purged() 
     let store = open(&db).await;
     let (purged, kept) = (record("user:ada", "Ada's one-time code"), record("user:ada", "Ada likes tea"));
     let pending = |n: &NewMemory| PendingRecord {
+        chars: None,
         content_hash: n.content_hash.clone(),
         memory: n.memory.clone(),
         redactions: vec![],
@@ -334,6 +335,7 @@ async fn a_restore_removes_a_record_deleted_while_queued_and_one_dated_after_its
     store.insert(std::slice::from_ref(&dated_ahead)).await.unwrap();
     let (forgotten, kept) = (record("user:ada", "Ada's PIN, forgotten before it was written"), record("user:ada", "Ada likes tea"));
     let pending = |n: &NewMemory| PendingRecord {
+        chars: None,
         content_hash: n.content_hash.clone(),
         memory: n.memory.clone(),
         redactions: vec![],

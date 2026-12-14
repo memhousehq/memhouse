@@ -21,6 +21,7 @@
 use crate::config::{Admission, Config, MemoryConfig};
 use crate::engine::{content_hash, Engine};
 use crate::error;
+use crate::template_install::PolicyBase;
 use crate::types::MemoryKind;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -41,8 +42,8 @@ pub(crate) use dry_run::Reader as DryRunReader;
 pub use dry_run::{
     DryRunCoverage, DryRunGate, DryRunOutcome, DryRunProbe, DryRunRecall, DryRunSample, DryRunWriteChange, DryRunWrites, PolicyDryRun, PolicyDryRunRequest, PolicyDryRunSummary,
 };
-pub use layers::layer_key_of;
 pub(crate) use layers::{audit_conflicts, LayerCheck};
+pub use layers::{layer_key_of, team_id};
 pub use layers::{ConflictRule, EffectiveField, Layer, LayerRef, LayerStatus, PolicyConflict, PolicyConflictReport, PolicyEffective};
 
 /// The spec format this build reads.
@@ -1540,11 +1541,20 @@ pub struct PolicyCommit {
     /// none). Both its id and its version must still be the layer's last. It is what a
     /// rollback goes back from, and what an approval's regression gate compared with.
     pub if_last: Option<Option<crate::template_install::PolicyBase>>,
-    /// When set: the active version of every layer of the tenant, the tenant-wide one
-    /// included (the empty key), exactly: what the command's conflict and override check
-    /// read ([`LayerCheck::layers`]). An approval whose check is no longer of the layers as
-    /// they are is refused, not evaluated again without its approver.
-    pub if_layers: Option<Vec<(String, u32)>>,
+    /// When set: the last activation (id and version) of every layer of the tenant that has
+    /// a version active, the tenant-wide one included (the empty key), exactly: what the
+    /// command's conflict and override check read ([`LayerCheck::layers`]). An approval
+    /// whose check is no longer of the layers as they are is refused, not evaluated again
+    /// without its approver. An activation, not only a version: a layer that was left and
+    /// activated again meanwhile is not the layer the check and the gate's replay read.
+    pub if_layers: Option<Vec<(String, PolicyBase)>>,
+    /// When set (a command in an agent's layer): the agent's principal id and its team as
+    /// the command read it, in its one form ([`team_id`]; `None`: no team, or no stored
+    /// principal of the tenant). The team decides which layer is above the agent's: what
+    /// its spec was compared with and what the regression gate's reference was merged from.
+    /// The store reads the principal again inside the transaction; another team is the
+    /// conflict [`team_changed`].
+    pub if_team: Option<(String, Option<String>)>,
     /// The audit events of the command, in order.
     pub audit: Vec<crate::intake::AuditEntry>,
 }
@@ -1565,6 +1575,20 @@ pub fn layers_changed() -> anyhow::Error {
     )
 }
 
+/// The conflict of a [`PolicyCommit`] whose `if_team` does not hold.
+pub fn team_changed(principal: &str) -> anyhow::Error {
+    error::conflict(format!(
+        "the team of {principal} changed since this command checked it (the principal was updated meanwhile), so the layers above its own are not the ones the command compared with; nothing was changed by it: run the command again"
+    ))
+}
+
+/// Whether a principal's team, as a store reads it inside a commit, is the one a command
+/// read (`PolicyCommit::if_team`): `stored` is the team of the principal with that id if it
+/// is a principal of the commit's tenant, compared in its one form ([`team_id`]).
+pub fn team_is(stored: Option<&str>, expected: Option<&str>) -> bool {
+    team_id(stored) == team_id(expected)
+}
+
 /// The conflict of a [`PolicyCommit`] whose `if_last` does not hold: `now` is the layer's
 /// last activation as the store found it.
 pub fn activation_changed(layer: &str, now: Option<crate::template_install::PolicyBase>) -> anyhow::Error {
@@ -1576,6 +1600,15 @@ pub fn activation_changed(layer: &str, now: Option<crate::template_install::Poli
     };
     error::conflict(format!(
         "the {layer} layer's active policy changed while this command was prepared ({active}); nothing was changed by it: look at `memhouse policy status` and run the command again if it is still wanted"
+    ))
+}
+
+/// The error of comparing, within one layer, a policy that is of another.
+fn other_layer(what: &str, of: &Layer, within: &Layer) -> anyhow::Error {
+    error::invalid(format!(
+        "{what} is of the {} layer and the comparison is within the {} layer: compare versions of one layer (`default` is that layer removed), or leave out the team or agent to compare within the policy's own layer",
+        of.label(),
+        within.label()
     ))
 }
 
@@ -1604,6 +1637,20 @@ pub trait PolicySource: Send + Sync {
     async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>>;
     /// The spec activated last in each layer that has one active, the tenant's own included.
     async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>>;
+    /// [`PolicySource::active_layers`] with the id of the activation each spec is active
+    /// by, from one read where the source can give it ([`crate::Store::policy_active_layers_at`]).
+    /// This default reads each layer's last activation after the specs and fails with a
+    /// conflict if one is no longer of the spec read.
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        let mut out = vec![];
+        for rec in self.active_layers(tenant).await? {
+            match self.history_in(tenant, &layer_key_of(&rec.spec), 1).await?.first() {
+                Some(a) if a.version == Some(rec.version) => out.push((a.id, rec)),
+                _ => return Err(layers_changed()),
+            }
+        }
+        Ok(out)
+    }
     /// Activations of the tenant-wide policy, newest first.
     async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
         self.history_in(tenant, "", limit).await
@@ -1635,6 +1682,9 @@ impl PolicySource for StorePolicies {
     async fn active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
         self.0.policy_active_layers(tenant).await
     }
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        self.0.policy_active_layers_at(tenant).await
+    }
     async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
         self.0.policy_history_in(tenant, layer, limit).await
     }
@@ -1645,7 +1695,7 @@ impl PolicySource for StorePolicies {
 pub struct PolicyCache {
     entries: Mutex<HashMap<String, Cached>>,
     /// Each tenant's active layers and the policies merged from them (POL-06).
-    layered: Mutex<HashMap<String, layers::Layered>>,
+    layered: Mutex<layers::LayeredCache>,
 }
 
 struct Cached {
@@ -1679,9 +1729,10 @@ impl PolicyCache {
         if let Ok(mut m) = self.entries.lock() {
             m.remove(tenant);
         }
-        // An activation in any layer changes what its callers run under.
+        // An activation in any layer changes what its callers run under. Counted, so a read
+        // of the layers that is under way does not put back what it read before this.
         if let Ok(mut m) = self.layered.lock() {
-            m.remove(tenant);
+            m.invalidate(tenant);
         }
     }
 }
@@ -1864,13 +1915,14 @@ impl Engine {
         let layer = Layer::of(&spec.scope);
         // The layer's last activation, read before the check: what the approval is written
         // over. An activation in this layer after this read refuses the commit.
-        let last = crate::template_install::PolicyBase::of(self.policy_source.history_in(tenant, &layer.key(), 1).await?.first());
+        let last = PolicyBase::of(self.policy_source.history_in(tenant, &layer.key(), 1).await?.first());
         // Compiled again now: under the governance in force, and against the layers as they are
         // active at this moment, which may not be what they were when it was proposed.
         let check = match compile(&spec, &self.cfg, tenant, Some(version)) {
             Err(v) => LayerCheck::failed(v),
             Ok(_) => self.layer_check(tenant, &spec, Some(version)).await?,
         };
+        let overridden = check.overridden();
         let (compiled, running) = match (check.compiled, check.running) {
             (Some(c), Some(r)) if check.violations.is_empty() => (c, r),
             _ => {
@@ -1884,8 +1936,10 @@ impl Engine {
             }
         };
         // POL-06: a version that makes settings of lower layers void is approved only by someone
-        // who was shown them and said so. The stricter value wins either way.
-        let overridden: Vec<PolicyConflict> = check.conflicts.iter().filter(|c| c.rule == ConflictRule::Overridden).cloned().collect();
+        // who was shown them and said so. The stricter value wins either way. That is asked
+        // for the callers under both layers now; what a team's version would override in the
+        // layer of an agent that is not a member (`potential`) is recorded with the approval
+        // below, in `conflicts`, and needs no acknowledgement.
         if !overridden.is_empty() && !accept_conflicts {
             self.policy_refused(tenant, approver, Refusal { version: Some(version), reason: "overrides_lower_layers", violations: &[], layer: &layer, conflicts: &overridden })
                 .await;
@@ -1942,9 +1996,12 @@ impl Engine {
         }
         audit.push(policy_event(approver, "policy.approve", detail));
         // The approval, the activation and their audit events, or nothing: written only while
-        // the layers are what the check above read (its conflicts are the ones that apply, and
-        // its acknowledgement is of them) and this layer's activation is the one the gate
-        // compared with. If either changed, the approver runs the command again.
+        // the layers are what the check above read, each by the activation it was read
+        // under (its conflicts are the ones that apply, and its acknowledgement is of them),
+        // this layer's activation is the one the gate compared with, and, for an agent's
+        // layer, the agent is in the team the check found it in (the layer above it, and so
+        // the gate's reference, are that team's). If any changed, the approver runs the
+        // command again.
         let commit = PolicyCommit {
             tenant: tenant.to_string(),
             layer: layer.key(),
@@ -1953,6 +2010,7 @@ impl Engine {
             compiled: compiled.version.clone(),
             if_last: Some(last),
             if_layers: Some(check.layers),
+            if_team: check.member,
             audit,
         };
         let done = self.policy_source.commit(&commit).await;
@@ -1980,7 +2038,7 @@ impl Engine {
         let history = self.policy_source.history_in(tenant, &layer.key(), 1000).await?;
         let current = history.first().and_then(|a| a.version);
         // What the rollback goes back from: the commit is written only over this activation.
-        let last = crate::template_install::PolicyBase::of(history.first());
+        let last = PolicyBase::of(history.first());
         let target = match to {
             Some(t) => t,
             None => match history.iter().skip(1).find(|a| a.version != current) {
@@ -1990,10 +2048,16 @@ impl Engine {
                 None => return Err(error::invalid("there is no earlier policy to roll back to")),
             },
         };
-        let (compiled, conflicts, read) = match target {
-            PolicyTarget::Default if *layer == Layer::Org => (default_policy(&self.cfg, tenant), vec![], None),
-            // What the layer's callers run under without it: the layers above.
-            PolicyTarget::Default => (self.layer_without(tenant, layer).await?, vec![], None),
+        let (compiled, conflicts, read, member) = match target {
+            // The tenant's default is the configuration's: it depends on no layer.
+            PolicyTarget::Default if *layer == Layer::Org => (default_policy(&self.cfg, tenant), vec![], None, None),
+            // What the layer's callers run under without it: the layers above, as read here.
+            // The commit is held to that read, so the policy answered and audited is the one
+            // that runs once it is written.
+            PolicyTarget::Default => {
+                let inherited = self.layer_without(tenant, layer).await?;
+                (inherited.policy, vec![], Some(inherited.layers), inherited.member)
+            }
             PolicyTarget::Version(n) => {
                 let rec = self.policy_source.spec(tenant, n).await?.filter(|r| layers::layer_of(r) == *layer).ok_or_else(|| match layer {
                     Layer::Org => error::not_found(format!("policy v{n} not found")),
@@ -2009,7 +2073,7 @@ impl Engine {
                     Ok(_) => self.layer_check(tenant, &spec, Some(n)).await?,
                 };
                 match check.compiled {
-                    Some(c) if check.violations.is_empty() => (c, check.conflicts, Some(check.layers)),
+                    Some(c) if check.violations.is_empty() => (c, check.conflicts, Some(check.layers), check.member),
                     _ => {
                         self.policy_refused(
                             tenant,
@@ -2027,6 +2091,7 @@ impl Engine {
         let mut detail = json!({ "from": current, "to": target.version(), "compiled": compiled.version, "layer": layer.label() });
         // A rollback is not held up by what it overrides below it: the stricter value wins, and
         // the audit event says which settings of lower layers that makes void.
+        // (Entries marked `potential` are of agents outside the team; they are recorded too.)
         let overridden: Vec<PolicyConflict> = conflicts.into_iter().filter(|c| c.rule == ConflictRule::Overridden).collect();
         if !overridden.is_empty() {
             detail["overridden"] = layers::audit_conflicts(&overridden);
@@ -2035,7 +2100,9 @@ impl Engine {
         // command read as the layer's current one: a second rollback that was prepared from
         // the same state (two operators, or a retry racing the first attempt) is refused and
         // told what is active now, instead of going back from what the first one activated.
-        // A version is also held to the layers its check read, which its `overridden` is of.
+        // A version is also held to the layers its check read, which its `overridden` is of;
+        // a team's or agent's reset to `default`, to the layers the inherited policy was
+        // read from; an agent's layer, to the team the agent was found in.
         let commit = PolicyCommit {
             tenant: tenant.to_string(),
             layer: layer.key(),
@@ -2044,6 +2111,7 @@ impl Engine {
             compiled: compiled.version.clone(),
             if_last: Some(last),
             if_layers: read,
+            if_team: member,
             audit: vec![policy_event(by, "policy.rollback", detail)],
         };
         let done = self.policy_source.commit(&commit).await;
@@ -2069,22 +2137,34 @@ impl Engine {
     }
 
     /// [`Engine::policy_resolve`] within a layer: for a team or an agent, `default` is the
-    /// layer removed (what its callers run under without it), not the configuration.
+    /// layer removed (what its callers run under without it), not the configuration. A
+    /// version of another layer is an invalid request that names both layers: comparing
+    /// across layers would answer a question nobody asked.
     async fn policy_resolve_in(&self, tenant: &str, layer: &Layer, target: PolicyTarget) -> anyhow::Result<CompiledPolicy> {
         match target {
-            PolicyTarget::Default if *layer != Layer::Org => self.layer_without(tenant, layer).await,
-            t => self.policy_resolve(tenant, t).await,
+            PolicyTarget::Default if *layer != Layer::Org => Ok(self.layer_without(tenant, layer).await?.policy),
+            PolicyTarget::Default => self.policy_resolve(tenant, target).await,
+            PolicyTarget::Version(n) => {
+                let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
+                let of = layers::layer_of(&rec);
+                if of != *layer {
+                    return Err(other_layer(&format!("policy v{n}"), &of, layer));
+                }
+                self.policy_resolve(tenant, target).await
+            }
         }
     }
 
     /// The changed settings between two policies, each compiled under the governance in force
     /// now. The comparison is within one layer: the one the request names, else the one the
     /// spec or the `to` version is for. There `default` on either side is the layer removed;
-    /// for the tenant's policy it is the configured default.
+    /// for the tenant's policy it is the configured default. A version, or a spec, of
+    /// another layer than the one compared within is an invalid request.
     pub async fn policy_diff(&self, tenant: &str, req: &PolicyDiffRequest) -> anyhow::Result<PolicyDiff> {
         let to_target = req.to.as_deref().map(PolicyTarget::parse).transpose()?;
+        // Without a selector the layer is the spec's or the `to` version's own.
         let layer = match Layer::new(req.team.as_deref(), req.agent.as_deref())? {
-            Layer::Org => match (&req.spec, to_target) {
+            Layer::Org if req.team.is_none() && req.agent.is_none() => match (&req.spec, to_target) {
                 (Some(s), _) => Layer::of(&s.scope),
                 (None, Some(PolicyTarget::Version(n))) => self.policy_source.spec(tenant, n).await?.map(|r| layers::layer_of(&r)).unwrap_or(Layer::Org),
                 _ => Layer::Org,
@@ -2093,7 +2173,8 @@ impl Engine {
         };
         let to = match (to_target, &req.spec) {
             (Some(t), None) => self.policy_resolve_in(tenant, &layer, t).await?,
-            (None, Some(s)) if Layer::of(&s.scope) == Layer::Org => compile(s, &self.cfg, tenant, None).map_err(|v| violations_error(&v))?,
+            (None, Some(s)) if Layer::of(&s.scope) != layer => return Err(other_layer("the spec", &Layer::of(&s.scope), &layer)),
+            (None, Some(s)) if layer == Layer::Org => compile(s, &self.cfg, tenant, None).map_err(|v| violations_error(&v))?,
             (None, Some(s)) => self.layer_compiled(tenant, s, None).await?,
             _ => return Err(error::invalid("name exactly one of `to` and `spec`")),
         };

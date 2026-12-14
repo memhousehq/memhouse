@@ -627,7 +627,8 @@ impl Engine {
         let spec_hash = content_hash(&serde_json::to_value(spec)?.to_string());
         let sides = self.layer_sides(tenant, spec).await?;
         let principals: HashMap<String, Principal> = self.store.principals(Some(tenant)).await?.into_iter().map(|p| (p.id.clone(), p)).collect();
-        let team_of = |id: &str| principals.get(id).and_then(|p| p.team.clone());
+        // A team in its one form, as the caller's own requests resolve it (`team_id`).
+        let team_of = |id: &str| principals.get(id).and_then(|p| team_id(p.team.as_deref()).map(str::to_string));
         // The callers the layer is for.
         let own: (Option<String>, Option<String>) = match &layer {
             Layer::Org => (None, None),

@@ -1067,6 +1067,12 @@ export interface PolicyConflict {
    * The spec field, e.g. `write_gate.max_content_chars` or `redaction.actions.card`.
    */
   path: string;
+  /**
+   * Set where the lower layer's agent is not a member of the upper layer's team now: the
+   * entry applies if the agent is or becomes a member. Reported with the team's proposal
+   * and recorded with its approval, which does not need the approver's word for it.
+   */
+  potential?: boolean;
   reason: string;
   rule: PolicyConflictRule;
   /**

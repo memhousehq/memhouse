@@ -3,7 +3,7 @@
 //! store's.
 
 use crate::records::audit_in;
-use crate::store::{policy_activate_in, policy_active_versions_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
+use crate::store::{policy_activate_in, policy_active_bases_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
 use crate::util::*;
 use crate::SqliteStore;
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
@@ -68,16 +68,13 @@ impl SqliteStore {
         }
         // The tenant-wide policy: the last activation itself, not only its version (a
         // version that was left and activated again since is not what the command's policy
-        // was compared with). Then the layers under it, by the version each has active.
-        let mut under: Vec<_> = policy_active_versions_in(&tx, tenant)?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
+        // was compared with). Then the layers under it, each by its last activation too.
+        let under: Vec<_> = policy_active_bases_in(&tx, tenant)?.into_iter().filter(|(layer, _)| !layer.is_empty()).collect();
         if policy_base_in(&tx, tenant)? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
         }
         if let Some(expected) = &c.if_layers {
-            let mut expected = expected.clone();
-            expected.sort();
-            under.sort();
-            if under != expected {
+            if !crate::store::same_bases(expected, &under) {
                 return Err(changed("the tenant's team and agent policy layers"));
             }
         }

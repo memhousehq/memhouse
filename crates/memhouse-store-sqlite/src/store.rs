@@ -317,18 +317,30 @@ pub(crate) fn policy_activate_in(c: &Connection, tenant: &str, layer: &str, vers
     Ok(())
 }
 
-/// The version each layer's last activation activated, by layer key (the empty key: the
-/// tenant-wide policy), for the layers that have one: a layer whose last activation
-/// activated nothing (the default policy, or no layer) is left out, as is one with no
-/// activation.
-pub(crate) fn policy_active_versions_in(c: &Connection, tenant: &str) -> anyhow::Result<Vec<(String, u32)>> {
+/// Each layer's last activation, its id and the version it activated, by layer key (the
+/// empty key: the tenant-wide policy), in key order, for the layers that have a version
+/// active: a layer whose last activation activated nothing (the default policy, or no
+/// layer) is left out, as is one with no activation.
+pub(crate) fn policy_active_bases_in(c: &Connection, tenant: &str) -> anyhow::Result<Vec<(String, memhouse_core::template_install::PolicyBase)>> {
     rows(
         c,
-        "SELECT layer, version FROM mh_policy_activation WHERE tenant = ?1 AND version IS NOT NULL \
+        "SELECT layer, id, version FROM mh_policy_activation WHERE tenant = ?1 AND version IS NOT NULL \
          AND id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY layer",
         [tenant],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, memhouse_core::template_install::PolicyBase { activation: r.get(1)?, version: Some(r.get::<_, u32>(2)?) })),
     )
+}
+
+/// Whether two readings of [`policy_active_bases_in`] are of the same layers under the same
+/// activations, in any order.
+pub(crate) fn same_bases(a: &[(String, memhouse_core::template_install::PolicyBase)], b: &[(String, memhouse_core::template_install::PolicyBase)]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+}
+
+/// The team of a principal of the tenant as stored (`None`: no such principal of the
+/// tenant, or it has no team), for a commit's `if_team`.
+pub(crate) fn principal_team_in(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<Option<String>> {
+    Ok(first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [id, tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?.flatten())
 }
 
 /// The last activation of the tenant-wide policy (the org layer), its id and the version
@@ -1130,11 +1142,17 @@ impl Store for SqliteStore {
 
     async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         // The newest replay that did not belong to a failed gate (`gate_passed` absent or true)
-        // and ran under the tenant-wide policy, not one merged for a team or an agent.
+        // and ran under the tenant-wide policy, not one merged for a team or an agent. The
+        // replay of a policy change's candidate (trigger `policy_change` with a gate
+        // decision) only if that policy was activated: its version is the compiled version
+        // of an activation of the tenant-wide policy.
         first(
             &self.conn(),
-            "SELECT run FROM mh_eval_run WHERE tenant = ?1 AND suite = ?2 AND suite_hash = ?3 AND json_extract(run, '$.gate_passed') IS NOT 0 \
-             AND substr(policy_version, 1, length(?4)) <> ?4 ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT run FROM mh_eval_run r WHERE tenant = ?1 AND suite = ?2 AND suite_hash = ?3 AND json_extract(run, '$.gate_passed') IS NOT 0 \
+             AND substr(policy_version, 1, length(?4)) <> ?4 \
+             AND (\"trigger\" <> 'policy_change' OR json_extract(run, '$.gate_passed') IS NULL \
+                  OR EXISTS (SELECT 1 FROM mh_policy_activation a WHERE a.tenant = r.tenant AND a.layer = '' AND a.compiled = r.policy_version)) \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
             [tenant, suite, suite_hash, memhouse_core::policy::LAYERED_PREFIX],
             |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?),
         )
@@ -1564,11 +1582,17 @@ impl Store for SqliteStore {
             }
         }
         if let Some(expected) = &c.if_layers {
-            let (mut expected, mut active) = (expected.clone(), policy_active_versions_in(&tx, tenant)?);
-            expected.sort();
-            active.sort();
-            if active != expected {
+            if !same_bases(expected, &policy_active_bases_in(&tx, tenant)?) {
                 return Err(memhouse_core::policy::layers_changed());
+            }
+        }
+        // The agent's team, read again here. This connection holds the database's one
+        // write lock from the transaction's first statement, so no principal update can
+        // land between this read and the commit: the read is of the team the activation
+        // is written under.
+        if let Some((principal, expected)) = &c.if_team {
+            if !memhouse_core::policy::team_is(principal_team_in(&tx, tenant, principal)?.as_deref(), expected.as_deref()) {
+                return Err(memhouse_core::policy::team_changed(principal));
             }
         }
         match &c.change {
@@ -1600,17 +1624,21 @@ impl Store for SqliteStore {
     }
 
     async fn policy_active_layers(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
-        // The last activation of each layer; one that activated nothing has no version and
-        // drops out of the join.
+        Ok(self.policy_active_layers_at(tenant).await?.into_iter().map(|(_, rec)| rec).collect())
+    }
+
+    async fn policy_active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        // The last activation of each layer, with its id, and the spec it activated, in one
+        // statement; one that activated nothing has no version and drops out of the join.
         let cols = SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
         rows(
             &self.conn(),
             &format!(
-                "SELECT {cols} FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
+                "SELECT {cols}, a.id AS activation_id FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
                  WHERE a.tenant = ?1 AND a.id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY s.version"
             ),
             [tenant],
-            spec_of,
+            |r| Ok((r.get("activation_id")?, spec_of(r)?)),
         )
     }
 

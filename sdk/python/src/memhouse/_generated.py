@@ -901,9 +901,7 @@ class PolicyActivation(_PolicyActivationRequired, total=False):
 PolicyChange = TypedDict("PolicyChange", {"from": Any, "path": str, "to": Any})
 
 
-class PolicyConflict(TypedDict):
-    """One field that two layers set differently, and what decides it (POL-06)."""
-
+class _PolicyConflictRequired(TypedDict):
     # What runs for a caller under both layers.
     effective: Any
 
@@ -922,6 +920,15 @@ class PolicyConflict(TypedDict):
 
     # The layer whose value decides.
     winner: str
+
+
+class PolicyConflict(_PolicyConflictRequired, total=False):
+    """One field that two layers set differently, and what decides it (POL-06)."""
+
+    # Set where the lower layer's agent is not a member of the upper layer's team now: the
+    # entry applies if the agent is or becomes a member. Reported with the team's proposal
+    # and recorded with its approval, which does not need the approver's word for it.
+    potential: bool
 
 
 class _PolicyConflictReportRequired(TypedDict):
