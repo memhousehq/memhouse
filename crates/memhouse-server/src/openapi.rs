@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.17.0";
+pub const API_VERSION: &str = "1.18.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -159,6 +159,8 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let effective = s(g.subschema_for::<pol::PolicyEffective>());
     let dry_run_req = s(g.subschema_for::<pol::PolicyDryRunRequest>());
     let dry_run_res = s(g.subschema_for::<pol::PolicyDryRun>());
+    let draft_req = s(g.subschema_for::<pol::PolicyDraftRequest>());
+    let draft_res = s(g.subschema_for::<pol::PolicyDraft>());
     // Which layer of the tenant's policy (POL-06); neither parameter is the tenant-wide policy.
     let layer_params = || {
         vec![
@@ -902,6 +904,21 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             stability: Preview,
             body: Some(dry_run_req),
             ok: dry_run_res,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 403, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/policies/draft",
+            id: "draftPolicy",
+            summary: "Draft a policy spec from plain language, for review",
+            description: "Preview (1.18, POL-02). Reads a policy written in plain language (`text`) and returns a candidate spec for the tenant's policy, or for a team's or agent's layer (`team`, `agent`), with what a reviewer needs: the settings that differ from what runs now, each sentence of the text beside the fields it produced (`side_by_side`), the conflicts with other layers, and the flags `unaddressed` (sentences nothing in the draft accounts for), `unexplained` (changed fields no sentence is given for), `not_expressible`, `rejected_rationale` and `loosens`. Nothing is stored or activated: the one row written is the audit event `policy.draft`, which holds the hash of the text, not the text. The text is read by the server's configured chat model (at most two calls per draft), or by built-in phrasings where none is configured or with `no_llm`; the model's answer is parsed strictly and compiled like any spec, so a draft cannot loosen governance. `outcome` is `failed`, with `violations` or `errors` and no `spec`, when no compiling spec could be produced; that is a `200`. A text that is empty or longer than `[policy] draft_max_text_chars` is `400`. Propose the returned `spec` with `POST /v1/policies`. Needs `policy:propose`.",
+            tag: "policy",
+            stability: Preview,
+            body: Some(draft_req),
+            ok: draft_res,
             params: vec![],
             idempotent: false,
             errors: &[400, 401, 403, 500],

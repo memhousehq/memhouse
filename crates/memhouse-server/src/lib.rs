@@ -22,8 +22,8 @@ use memhouse_core::caller::Caller;
 use memhouse_core::error::{self, ErrorBody, ErrorCode};
 use memhouse_core::identity::Identity;
 use memhouse_core::policy::{
-    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyDryRun, PolicyDryRunRequest, PolicyEffective, PolicySpecRecord, PolicySpecRequest,
-    PolicyStatus, PolicyValidation, RollbackRequest,
+    CompiledPolicy, Layer, PolicyConflictReport, PolicyDiff, PolicyDiffRequest, PolicyDraft, PolicyDraftRequest, PolicyDryRun, PolicyDryRunRequest, PolicyEffective,
+    PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation, RollbackRequest,
 };
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
@@ -333,6 +333,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/policies/validate", post(policy_validate))
         .route("/v1/policies/diff", post(policy_diff))
         .route("/v1/policies/dry-run", post(policy_dry_run))
+        .route("/v1/policies/draft", post(policy_draft))
         .route("/v1/policies/rollback", post(policy_rollback))
         .route("/v1/policies/conflicts", get(policy_conflicts))
         .route("/v1/policies/effective", get(policy_effective))
@@ -621,6 +622,13 @@ async fn policy_diff(Who(c): Who, Body(req): Body<PolicyDiffRequest>) -> ApiResu
 /// POL-05: the candidate against recent traffic and the suites; one audit event, no other change.
 async fn policy_dry_run(Who(c): Who, Body(req): Body<PolicyDryRunRequest>) -> ApiResult<PolicyDryRun> {
     Ok(Json(c.policy_dry_run(&req).await?))
+}
+
+/// POL-02: a spec drafted from plain language, for review; one audit event, no other change.
+/// An authoring call an operator makes: the configured chat model may be asked here, and
+/// nowhere on a write or a recall.
+async fn policy_draft(Who(c): Who, Body(req): Body<PolicyDraftRequest>) -> ApiResult<PolicyDraft> {
+    Ok(Json(c.policy_draft(&req).await?))
 }
 
 #[derive(Deserialize, Default)]

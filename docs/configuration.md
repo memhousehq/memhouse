@@ -382,17 +382,21 @@ max_contamination_rise = 1.0
 Policy changes ([policy.md](policy.md)). A [dry run](policy.md#dry-run) evaluates a proposed
 spec against the tenant's recent traffic and its evaluation suites without changing anything
 (`memhouse policy dry-run`, POL-05); these keys say whether an approval may go without one.
+`memhouse policy draft` drafts a spec from a policy written in
+[plain language](policy.md#authoring-in-plain-language) (POL-02); one key bounds its text.
 
 ```toml
 [policy]
 require_dry_run = false
 dry_run_max_age_secs = 86400
+draft_max_text_chars = 4000
 ```
 
 | Key | Default | Meaning |
 |---|---|---|
 | `require_dry_run` | false | refuse to approve a policy version (`409`, audited as `policy.reject` with the reason `no_dry_run`) unless its spec has a dry run younger than `dry_run_max_age_secs`. Off: an approval shows the spec's dry run when there is one and asks for none. It applies to every approval, also the one a [template install](templates.md) makes: see [requiring a dry run](policy.md#requiring-a-dry-run) |
 | `dry_run_max_age_secs` | 86400 | how old a dry run may be for `require_dry_run`, in seconds. Traffic and the other layers move on, so an old report says little about an approval made now |
+| `draft_max_text_chars` | 4000 | the longest text `memhouse policy draft` (`POST /v1/policies/draft`) reads, in characters; a longer one is refused before any model is asked. It bounds what one draft costs: the text is sent to the model once, and once more if its first answer has to be repaired. The model is the chat model of [`[enrich]`](#enrich) when `enabled = true`; without one, the built-in phrasings read the text |
 
 ## `[language]`
 

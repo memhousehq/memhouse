@@ -31,8 +31,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod author;
 mod dry_run;
 mod layers;
+pub use author::{
+    schema_description, sentences as draft_sentences, DraftField, DraftOutcome, DraftReader, DraftRejected, DraftSentence, DraftStatus, DraftUsage, PolicyDraft,
+    PolicyDraftRequest, SpecField, SPEC_FIELDS,
+};
 pub(crate) use dry_run::Reader as DryRunReader;
 pub use dry_run::{
     DryRunCoverage, DryRunGate, DryRunOutcome, DryRunProbe, DryRunRecall, DryRunSample, DryRunWriteChange, DryRunWrites, PolicyDryRun, PolicyDryRunRequest, PolicyDryRunSummary,
@@ -1839,6 +1844,12 @@ impl Engine {
     /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
     /// approved. The conflicts with other layers found now are kept with it (POL-06).
     pub async fn policy_propose(&self, tenant: &str, spec: &PolicySpec, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
+        self.policy_propose_from(tenant, spec, by, note, None).await
+    }
+
+    /// [`Engine::policy_propose`], with where the spec came from for the audit event: a spec
+    /// drafted from plain language says so (`drafted_from`, POL-02).
+    pub(crate) async fn policy_propose_from(&self, tenant: &str, spec: &PolicySpec, by: &str, note: Option<&str>, drafted_from: Option<Value>) -> anyhow::Result<PolicySpecRecord> {
         let layer = Layer::of(&spec.scope);
         // A spec that does not compile on its own is refused before anything is read.
         let check = match compile(spec, &self.cfg, tenant, None) {
@@ -1857,6 +1868,9 @@ impl Engine {
         let mut detail = json!({ "version": null, "name": spec.name, "spec_hash": hash, "layer": layer.label() });
         if !check.conflicts.is_empty() {
             detail["conflicts"] = layers::audit_conflicts(&check.conflicts);
+        }
+        if let Some(origin) = drafted_from {
+            detail["drafted_from"] = origin;
         }
         let proposal = PolicyProposal {
             tenant: tenant.to_string(),

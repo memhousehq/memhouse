@@ -97,6 +97,10 @@ pub struct PackFile {
     pub query: Query,
     #[serde(default)]
     pub injection: Injection,
+    /// How a policy written in plain language is read without a model (POL-02). Optional: a
+    /// pack without it leaves such a text to the model.
+    #[serde(default)]
+    pub policy: PolicyPhrases,
 }
 
 fn simple() -> String {
@@ -296,6 +300,64 @@ pub struct Injection {
     pub tool_directive: Vec<String>,
 }
 
+/// The phrasings the policy author reads without a model (POL-02): an operator's sentence such
+/// as "Keep chat episodes 90 days" that says one setting of a policy spec unambiguously.
+/// Patterns (whole expressions), each matched against one whole sentence of the text; the
+/// named groups say what the sentence is about. A sentence no pattern matches is reported as
+/// not addressed, never guessed. This reads an operator's authoring text on request only: it
+/// is not part of any write or recall.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyPhrases {
+    /// "never store documents": the group `kind` (a key of `kinds`) is no longer allowed.
+    #[serde(default)]
+    pub forbid_kind: Vec<String>,
+    /// "all writes wait for review": admission becomes `review`.
+    #[serde(default)]
+    pub review: Vec<String>,
+    /// "never store card numbers": the group `category` (a key of `categories`) is redacted.
+    #[serde(default)]
+    pub redact: Vec<String>,
+    /// "keep chat episodes 90 days": the groups `kind` (a key of `kinds`) and `days`.
+    #[serde(default)]
+    pub retention: Vec<String>,
+    /// "nobody may see hr notes": the group `label` is denied on recall.
+    #[serde(default)]
+    pub deny_label: Vec<String>,
+    /// "limit memories to 2000 characters": the group `chars`.
+    #[serde(default)]
+    pub max_chars: Vec<String>,
+    /// What a memory type is called: the phrase, lower case, and the type (`episodic`,
+    /// `semantic`, `preference`, `procedural`, `commitment`, `document`, `taxonomic`,
+    /// `working`).
+    #[serde(default)]
+    pub kinds: BTreeMap<String, String>,
+    /// What a redaction category is called: the phrase, lower case, and the category
+    /// (`secret`, `card`, `ssn`, `iban`, `email`, `phone`, `ip`).
+    #[serde(default)]
+    pub categories: BTreeMap<String, String>,
+}
+
+/// A pack's policy phrasings, compiled ([`PolicyPhrases`]).
+#[derive(Default)]
+pub(crate) struct PolicyRules {
+    pub forbid_kind: Vec<Regex>,
+    pub review: Vec<Regex>,
+    pub redact: Vec<Regex>,
+    pub retention: Vec<Regex>,
+    pub deny_label: Vec<Regex>,
+    pub max_chars: Vec<Regex>,
+    pub kinds: HashMap<String, crate::types::MemoryKind>,
+    pub categories: HashMap<String, String>,
+}
+
+impl PolicyRules {
+    /// Whether the pack reads any policy phrasing at all.
+    pub fn is_empty(&self) -> bool {
+        [&self.forbid_kind, &self.review, &self.redact, &self.retention, &self.deny_label, &self.max_chars].iter().all(|l| l.is_empty())
+    }
+}
+
 /// One thing wrong with a pack: where, and what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -417,6 +479,7 @@ pub struct Pack {
     pub(crate) time: TimeRules,
     pub(crate) query: QueryRules,
     pub(crate) injection: Vec<(&'static str, Regex)>,
+    pub(crate) policy: PolicyRules,
     detect_words: HashSet<String>,
     detect_letters: HashSet<char>,
     vocabulary: HashSet<String>,
@@ -715,6 +778,7 @@ impl Pack {
                 injection.push((*name, re));
             }
         }
+        let policy = Self::compile_policy(&mut c, &file.policy);
         if !c.problems.is_empty() {
             return Err(PackError(
                 c.problems.into_iter().map(|(path, message)| Problem { file: source.to_string(), line: line_of(src, &path), message: format!("{path}: {message}") }).collect(),
@@ -733,6 +797,7 @@ impl Pack {
             time,
             query,
             injection,
+            policy,
             detect_words: file.detect.words.iter().map(|w| w.to_lowercase()).collect(),
             vocabulary: [&file.values.stop, &file.values.value_stop, &file.values.identifier, &file.values.quantity, &file.relations.people, &file.time.month_names]
                 .into_iter()
@@ -846,6 +911,53 @@ impl Pack {
             lead: (!lead.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\b\s*", lead.join("|"))).ok()).flatten(),
             article: (!article.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\s+", article.join("|"))).ok()).flatten(),
         }
+    }
+
+    /// The policy phrasings (POL-02): each pattern is matched against one whole sentence and
+    /// must carry the named groups its list reads, so a sentence is never half understood.
+    fn compile_policy(c: &mut Check, p: &PolicyPhrases) -> PolicyRules {
+        let list = |c: &mut Check, name: &str, patterns: &[String], groups: &[&str]| -> Vec<Regex> {
+            let mut out = vec![];
+            for (i, pattern) in patterns.iter().enumerate() {
+                let at = format!("policy.{name}[{i}]");
+                if !c.pattern(&at, pattern) {
+                    continue;
+                }
+                let Ok(re) = Regex::new(&format!(r"(?i)^\s*(?:{pattern})\s*$")) else { continue };
+                let missing: Vec<&&str> = groups.iter().filter(|g| !re.capture_names().flatten().any(|n| n == **g)).collect();
+                if missing.is_empty() {
+                    out.push(re);
+                } else {
+                    c.err(&at, format!("the pattern has no group named {}", missing.iter().map(|g| format!("(?P<{g}>…)")).collect::<Vec<_>>().join(" and ")));
+                }
+            }
+            out
+        };
+        let mut rules = PolicyRules {
+            forbid_kind: list(c, "forbid_kind", &p.forbid_kind, &["kind"]),
+            review: list(c, "review", &p.review, &[]),
+            redact: list(c, "redact", &p.redact, &["category"]),
+            retention: list(c, "retention", &p.retention, &["kind", "days"]),
+            deny_label: list(c, "deny_label", &p.deny_label, &["label"]),
+            max_chars: list(c, "max_chars", &p.max_chars, &["chars"]),
+            ..Default::default()
+        };
+        for (phrase, kind) in &p.kinds {
+            match crate::types::MemoryKind::parse(kind) {
+                Some(k) if !phrase.trim().is_empty() => {
+                    rules.kinds.insert(phrase.trim().to_lowercase(), k);
+                }
+                _ => c.err("policy.kinds", format!("{phrase:?} = {kind:?}: an empty phrase, or not a memory type")),
+            }
+        }
+        for (phrase, category) in &p.categories {
+            if phrase.trim().is_empty() || !crate::gate::CATEGORIES.contains(&category.as_str()) {
+                c.err("policy.categories", format!("{phrase:?} = {category:?}: an empty phrase, or not a redaction category ({})", crate::gate::CATEGORIES.join(", ")));
+            } else {
+                rules.categories.insert(phrase.trim().to_lowercase(), category.clone());
+            }
+        }
+        rules
     }
 
     /// Reasons `text` reads as an instruction aimed at the agent, by this pack's phrases.
@@ -1193,6 +1305,27 @@ mod tests {
 
     fn minimal(extra: &str) -> String {
         format!("format = 1\nlanguage = \"xx\"\nname = \"Test\"\n{extra}\n[statements]\nspeculation = [\"maybe\"]\nplan = [\"plans? to\"]\n")
+    }
+
+    /// POL-02: the phrasings the policy author reads without a model are pack data, checked
+    /// when the pack loads. English has them; the other built-in packs leave it to the model.
+    #[test]
+    fn policy_phrasings_are_validated() {
+        let en = Pack::parse(BUILTIN[0].1, "built-in en").unwrap();
+        assert!(!en.policy.is_empty() && en.policy.kinds["chat episodes"] == crate::types::MemoryKind::Episodic && en.policy.categories["card numbers"] == "card");
+        for (code, src) in &BUILTIN[1..] {
+            assert!(Pack::parse(src, code).unwrap().policy.is_empty(), "{code}");
+        }
+        assert!(Pack::parse(&minimal(""), "t").unwrap().policy.is_empty());
+        let bad = format!(
+            "{}[policy]\nretention = [\"keep (?P<kind>\\\\w+) for a while\"]\nreview = [\"(\"]\n[policy.kinds]\n\"things\" = \"unicorn\"\n[policy.categories]\n\"papers\" = \"passport\"\n",
+            minimal("")
+        );
+        let problems: Vec<String> = Pack::parse(&bad, "t").err().unwrap().0.into_iter().map(|p| p.message).collect();
+        for want in ["policy.retention[0]: the pattern has no group named (?P<days>…)", "policy.review[0]: not a valid pattern", "not a memory type", "not a redaction category"]
+        {
+            assert!(problems.iter().any(|p| p.contains(want)), "{want} is not in {problems:?}");
+        }
     }
 
     #[test]

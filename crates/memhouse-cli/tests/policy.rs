@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `memhouse policy` on the command line: what needs no database (G08; layers and the dry run,
-//! G24). The tenant-wide policy validates against the configuration alone; the layer commands
+//! `memhouse policy` on the command line: what needs no database (G08; layers, the dry run
+//! and the draft from plain language, G24). The tenant-wide policy validates against the configuration alone; the layer commands
 //! exist and take `--team` and `--agent`; `dry-run` fails before it opens a database when its
 //! spec does not compile. Layers and dry runs themselves are tested through the engine
 //! (`memhouse-store-sqlite/tests/policy_layers.rs` and `policy_dry_run.rs`), over HTTP and in
@@ -110,4 +110,99 @@ fn a_dry_run_of_a_spec_that_does_not_compile_fails_without_a_database() {
     assert!(!ok && stderr.contains("starting the memory engine") && stderr.contains("cannot connect to Postgres"), "{stderr}");
     // No model was fetched for it: the home holds no model cache.
     assert!(!home.join("hub").exists() && !stderr.to_lowercase().contains("download"), "{stderr}");
+}
+
+/// `memhouse policy draft` and `propose --from-draft` (POL-02): the commands and their flags
+/// are there, and what can be refused from the arguments and the files alone is refused before
+/// any database is opened. A text within bounds goes on to the database. The drafts themselves
+/// are tested through the engine (`memhouse-store-sqlite/tests/policy_author.rs`), over HTTP
+/// and in the governance suite.
+#[test]
+fn a_draft_is_checked_from_its_arguments_before_a_database_is_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let (ok, help, _) = memhouse(&home, &["policy", "draft", "--help"]);
+    assert!(ok, "{help}");
+    for word in ["--text", "--file", "--out", "--save", "--json", "--no-llm", "--name", "--team", "--agent"] {
+        assert!(help.contains(word), "{word} is missing from:\n{help}");
+    }
+    let (ok, help, _) = memhouse(&home, &["policy", "propose", "--help"]);
+    assert!(ok && help.contains("--from-draft") && help.contains("--accept-gaps"), "{help}");
+    // Nobody answers at the database's address, and the embedder is an HTTP one at the same
+    // address that is asked nothing before the database is open: the two commands below that
+    // go on to the engine fetch no model, and this test leaves the machine for nothing.
+    let nowhere = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_memhouse"))
+            .args(args)
+            .env("MEMHOUSE_HOME", &home)
+            .env_remove("MEMHOUSE_CONFIG")
+            .env("MEMHOUSE_DATABASE_URL", "postgres://127.0.0.1:1/nobody-answers")
+            .env("MEMHOUSE_EMBEDDING_PROVIDER", "openai")
+            .env("MEMHOUSE_EMBEDDING_BASE_URL", "http://127.0.0.1:1/v1")
+            .env_remove("MEMHOUSE_EMBEDDING_API_KEY_ENV")
+            .env("MEMHOUSE_RERANK", "0")
+            .env("MEMHOUSE_ENRICH", "0")
+            .env("HF_HOME", home.join("hub"))
+            .output()
+            .expect("run memhouse");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let opened = |stderr: &str| stderr.contains("starting the memory engine");
+    // It got as far as the database, and no further; no model was fetched on the way.
+    let at_the_database =
+        |stderr: &str| opened(stderr) && stderr.contains("cannot connect to Postgres") && !stderr.to_lowercase().contains("download") && !home.join("hub").exists();
+    // A text is needed, from one place, within the limit.
+    let (ok, stderr) = nowhere(&["policy", "draft"]);
+    assert!(!ok && stderr.contains("--text") && !opened(&stderr), "{stderr}");
+    let words = tmp.path().join("policy.txt");
+    std::fs::write(&words, "Keep chat episodes 90 days.\n").unwrap();
+    let (ok, stderr) = nowhere(&["policy", "draft", "--text", "x", "--file", words.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("cannot be used with") && !opened(&stderr), "{stderr}");
+    let (ok, stderr) = nowhere(&["policy", "draft", "--text", "   "]);
+    assert!(!ok && stderr.contains("a policy text is 1 to 4000 characters") && !opened(&stderr), "{stderr}");
+    let long = "Keep chat episodes 90 days. ".repeat(200);
+    let (ok, stderr) = nowhere(&["policy", "draft", "--text", &long, "--no-llm"]);
+    assert!(!ok && stderr.contains("draft_max_text_chars") && stderr.contains("this one has 5599") && !opened(&stderr), "{stderr}");
+    let (ok, stderr) = nowhere(&["policy", "draft", "--file", tmp.path().join("missing.txt").to_str().unwrap()]);
+    assert!(!ok && stderr.contains("reading") && !opened(&stderr), "{stderr}");
+    let (ok, stderr) = nowhere(&["policy", "draft", "--text", "Keep chat episodes 90 days.", "--team", "a", "--agent", "b"]);
+    assert!(!ok && stderr.contains("name a team or an agent, not both") && !opened(&stderr), "{stderr}");
+    // A text within bounds is taken on to the engine.
+    let (ok, stderr) = nowhere(&["policy", "draft", "--file", words.to_str().unwrap(), "--no-llm", "--team", "support"]);
+    assert!(!ok && at_the_database(&stderr), "{stderr}");
+
+    // `propose` takes a spec file or a saved draft, not both and not neither; the
+    // acknowledgement belongs to a draft.
+    let spec = tmp.path().join("fine.toml");
+    std::fs::write(&spec, "name = \"desk\"\n[scope]\ntenant = \"default\"\n").unwrap();
+    let (ok, stderr) = nowhere(&["policy", "propose"]);
+    assert!(!ok && stderr.contains("required") && !opened(&stderr), "{stderr}");
+    let (ok, stderr) = nowhere(&["policy", "propose", spec.to_str().unwrap(), "--accept-gaps"]);
+    assert!(!ok && stderr.contains("--accept-gaps goes with --from-draft") && !opened(&stderr), "{stderr}");
+    let (ok, stderr) = nowhere(&["policy", "propose", spec.to_str().unwrap(), "--from-draft", spec.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("cannot be used with") && !opened(&stderr), "{stderr}");
+    // A file that is not a draft, and a failed draft, are refused from the file.
+    let (ok, stderr) = nowhere(&["policy", "propose", "--from-draft", spec.to_str().unwrap()]);
+    assert!(!ok && stderr.contains("is not a draft saved by") && !opened(&stderr), "{stderr}");
+    let draft = |outcome: &str, spec: serde_json::Value| {
+        let mut d = serde_json::json!({
+            "tenant": "default", "layer": "org", "outcome": outcome, "text_hash": "0".repeat(64), "text_chars": 27, "reader": "rules",
+            "usage": {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}, "current": "gov-0", "changes": [], "side_by_side": [],
+            "unaddressed": [], "unexplained": [], "not_expressible": [], "at": "2026-12-14T09:00:00Z",
+        });
+        if !spec.is_null() {
+            d["spec"] = spec;
+            d["spec_hash"] = serde_json::json!("0".repeat(64));
+        }
+        d.to_string()
+    };
+    let failed = tmp.path().join("failed.json");
+    std::fs::write(&failed, draft("failed", serde_json::Value::Null)).unwrap();
+    let (ok, stderr) = nowhere(&["policy", "propose", "--from-draft", failed.to_str().unwrap(), "--accept-gaps"]);
+    assert!(!ok && stderr.contains("has no compiling spec to propose") && !opened(&stderr), "{stderr}");
+    // A draft with a spec is taken on to the engine, which checks it.
+    let saved = tmp.path().join("draft.json");
+    std::fs::write(&saved, draft("drafted", serde_json::json!({"name": "drafted", "scope": {"tenant": "default"}, "retention": {"episodic_days": 90}}))).unwrap();
+    let (ok, stderr) = nowhere(&["policy", "propose", "--from-draft", saved.to_str().unwrap()]);
+    assert!(!ok && at_the_database(&stderr), "{stderr}");
 }

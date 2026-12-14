@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 115 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 117 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -94,6 +94,11 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   a spec against the records and recalls of a recent window and the tenant's suites, reports
   what would be stored and recalled differently and the regression gate's result, and writes
   one audit event and nothing else ([policy.md](policy.md#dry-run));
+- plain-language policy authoring (G24 part 4, API 1.18, no schema change): `memhouse policy
+  draft` turns a policy written in ordinary sentences into a candidate spec, compiled like any
+  spec and shown beside the text with every sentence it does not implement; it stores and
+  activates nothing. Tested with scripted stand-in models and built-in phrasings only: drafts
+  by a real model are not measured ([policy.md](policy.md#authoring-in-plain-language));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -195,7 +200,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 115 / 115 (13 December 2026, G24 part 3) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 117 / 117 (13 December 2026, G24 part 4) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3402,7 +3407,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: template packages, layered policies and the policy dry run are done, 13 December 2026)
+- [ ] **Done** (in progress: template packages, layered policies, the policy dry run and plain-language authoring are done, 13 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3414,8 +3419,9 @@ hosted checks; what changed:
   - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites)
   - [x] added: layered policies (org, team, agent) with conflict detection (POL-06): schema v15, API 1.16, `memhouse policy … --team | --agent`, `policy conflicts`, `policy effective`, three governance checks (13 December 2026)
   - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
-  - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff — the dry-run half is done (the box below); the policy author is not started
+  - [x] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff — the dry-run half is the box below; the policy author is the box after it (13 December 2026)
   - [x] added: `memhouse policy dry-run` (POL-05): a spec evaluated against the tenant's recent records and recalls and its suites, with a difference report and the regression gate's result, one audit event and no other change; API 1.17 (`POST /v1/policies/dry-run`), `[policy] require_dry_run`, two governance checks (13 December 2026)
+  - [x] added: `memhouse policy draft` (POL-02): a policy in plain language compiled to a candidate spec and shown side by side with the text, the diff, the conflicts and the coverage flags; one audit event and no other change; a reader without a model; `policy propose --from-draft`; API 1.18 (`POST /v1/policies/draft`), `[policy] draft_max_text_chars`, two governance checks. Exercised with scripted stand-in models only: no real model was called (13 December 2026)
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
 - **Result (2026-12-13):** part 1 of the goal: templates as signed, versioned packages that
@@ -3701,6 +3707,119 @@ hosted checks; what changed:
     half of the dry-run deliverable), support v2 with commitments (TPL-02, TR-TPL-05), the
     sales and success v2 content (TPL-08), the starter suites inside the packages, and "Done
     when".
+- **Result (2026-12-13), part 4:** plain-language policy authoring (POL-02). **No real model
+  was called for this part.** The author was exercised only with scripted stand-in models
+  (`memhouse_conformance::fakes::ScriptedChat`, which answers what a test wrote) and with the
+  built-in phrasings, so what is verified is everything around the model: what it is sent,
+  how its answer is read, bounded, compiled and checked against the text. **How good the
+  drafts of a real model are is unmeasured**: no model's answer to the prompt has been seen.
+  The rest of the goal (TPL-02, TR-TPL-05, TPL-08, the suites) is not started.
+  - **Built.** `Engine::policy_draft` (`core/src/policy/author.rs`) takes an operator's text
+    and a layer and returns a draft: the candidate spec, the settings that differ from what
+    runs (the existing `diff`), each sentence of the text beside the fields it produced, the
+    conflict report of part 2, the model id and token usage, and the spec's hash
+    ([policy.md](policy.md#authoring-in-plain-language)). It stores and activates nothing.
+    **The prompt** holds a description of every field a draft may set, generated from one
+    table (`SPEC_FIELDS`) that a unit test compares with the JSON Schema of `PolicySpec`
+    (paths, types, enumerated values, the same section for each memory type), the layer's
+    current spec, the lists in force, and the text between marker lines that carry a nonce
+    derived from the text. The model is asked for the fields to change only, in one envelope
+    (`changes`, `rationale`, `not_expressible`). **The answer is untrusted data:** at most
+    64 KiB, one JSON object with unknown fields refused, never `format`, `name`,
+    `description` or `scope`; its changes are merged onto the layer's current spec (null
+    removes) and the result goes through `compile` and the layer check like any spec, so a
+    draft cannot loosen governance or a layer above it. One repair round with the errors as
+    the compiler returns them, then the draft is `failed` with its violations and no spec.
+    **Coverage is checked without the model:** a rationale's quote must be a sentence of the
+    text (the sentence, more than it, or at least half of it); a changed field without an
+    accepted rationale is `unexplained`; a sentence nothing accounts for is `unaddressed`; a
+    rationale naming an unchanged field shows the sentence as already in force with the
+    value that runs; a governance setting looser than what runs is listed (`loosens`).
+    **Without a model** (none configured, or `--no-llm`) the text is read by phrasings in the
+    English language
+    pack, a new optional `[policy]` section of the pack format (forbid a memory type, send
+    writes to review, redact a category, keep a type for a number of days, deny a label,
+    limit the length of a write); every other sentence is reported as unaddressed, and a
+    setting the compiler refuses is taken out again and shown as not expressible. The same
+    merge, compile, diff and coverage path follows. One audit event, `policy.draft`: who, the
+    layer, the hash of the text and not the text, the reader, the model, calls, tokens and
+    cost, the outcome and the count of each flag. Model calls are counted in
+    `memhouse_enrich_tokens_total` and `memhouse_enrich_cost_usd_total` with
+    `purpose="policy_draft"`, and traced as `gen_ai.chat`. `memhouse policy draft [--team |
+    --agent] (--text | --file) [--out spec.toml] [--save draft.json] [--json] [--no-llm]
+    [--name]`, exit code 0 for a compiling draft whatever its gaps and 1 for none;
+    `memhouse policy propose --from-draft draft.json [--accept-gaps]`
+    (`Engine::policy_propose_draft`), which checks that the spec is the one drafted, refuses
+    a draft with gaps without the acknowledgement (`policy.reject`, `draft_gaps`), and writes
+    the origin into the version's note and the `policy.propose` event. `[policy]
+    draft_max_text_chars` (4000). API 1.18.0: `POST /v1/policies/draft` (preview,
+    `policy:propose`); the generated SDK clients follow. No schema change.
+  - **What differs from the plan, decided in the session that built it.** The model is the
+    chat model of `[enrich]`; there is no separate model setting for the author. Usage is in
+    enrichment's two metrics under a `purpose` label, but `[enrich] max_cost_usd` does not
+    count or stop a draft: that counter belongs to the enrichment workers, not to the
+    engine, and a draft is bounded per call instead (text length, two calls). A failed draft
+    carries no spec at all, also not the one that did not compile. A rationale that names a
+    field the draft does not change is shown as "already in force" with the running value
+    and is not a gap: only a reader can tell whether that is true. A loosening within
+    governance compiles and is flagged, not refused, and does not need `--accept-gaps`. The
+    phrasings do not read a sentence that names who it is about ("Support agents may not
+    see HR notes"): a tenant-wide setting would say more than the sentence, so it is
+    reported as unaddressed. Only the English pack has phrasings; the other 23 built-in packs
+    leave a text to the model. `--from-draft` exists on the command line only: over REST a
+    draft's spec is proposed like any spec, and its origin is then not recorded. A draft's
+    document for `--from-draft` is written with `--save` (or `--json`). A model call that
+    fails is a failed draft with its audit event, not an error of the request. The console
+    has no page for drafts.
+  - **Verified.** Unit tests (`policy/author.rs`, eleven): the field table against the
+    spec's schema, sentence splitting, which quotes stand for a sentence, the strict
+    envelope (prose around it, unknown fields, a list, a document over the limit, `scope`
+    and `name`), the merge, the prompt's markers, each phrasing of the fallback and what it
+    leaves, the rules' repair, the order used for `loosens`, and the text of a draft with
+    gaps; the pack section's validation (`lang.rs`). Through the engine on SQLite with
+    scripted models (`store-sqlite/tests/policy_author.rs`, eleven tests): a clean draft
+    with what the model was sent and the row count of every table unchanged except one
+    audit row; the repair round after prose and after a compile violation; failure after
+    repair and a model that cannot be reached; every coverage flag; a text that asks to set
+    admission to auto and disable redaction, with a model that obeys (refused by the
+    compiler under a governance that requires review; flagged as looser where it is within
+    governance; unread by the phrasings); eight hostile answers refused with one audit row
+    each, a loosening spec and rationale quoting sentences that are not in the text; the
+    bounds before any call and two calls at most; the fallback with and without a configured
+    model; a team's draft refused by the part 2 violation, a tightening one with its
+    conflict, retention in a team's layer shown as not expressible, an agent's layer; a
+    draft on top of an active spec; `propose --from-draft` with and without
+    `--accept-gaps`, an edited draft, and `require_dry_run` still holding. The route
+    (`server/tests/policy_draft.rs`) and what the commands refuse before a database is
+    opened (`cli/tests/policy.rs`). Two governance checks, `policy_draft_never_applies`
+    (nine drafts, five of them from hostile answers and one a loosening layer; every table
+    counted before and after: 29 on Postgres, 35 on SQLite, nine more audit rows and nothing
+    else) and `policy_draft_accounts_for_text` (the dropped instruction flagged, the
+    proposal refused without the acknowledgement), and the new operation in `api_contract`
+    and `route_authorization`: **governance 117 of 117 checks on Postgres, and 112 of 112
+    applicable on a throwaway SQLite file** (5 not applicable, as before), both run on
+    13 December 2026 with the build of this change; `min_checks` in `bench/baselines.json`
+    is 117 (set by hand). Through the `memhouse` binary, once by hand on a throwaway SQLite
+    file with the local embedding model and `--no-llm`: `policy draft --file --out --save`,
+    `policy propose --from-draft` refused (exit code 1) and accepted with `--accept-gaps`,
+    then `policy validate` of the written spec, `status` and `show`.
+  - **Not done, not verified.** No real model: not the prompt's effect on one, not whether
+    a model keeps to the envelope, quotes sentences exactly or lists what it cannot express,
+    not the cost of a draft in tokens, not a model that needs the repair round in practice.
+    The coverage check is about coverage, not meaning: a model that pairs a sentence with
+    the wrong field or a wrong value passes it, and the tests only show that such a pairing
+    is displayed. The sentence splitter is simple (it splits at an abbreviation followed by
+    a space, and does not split "A and B" into two instructions); a quote of half a sentence
+    counts for the whole sentence. The phrasings were written for this change and tested on
+    the examples in the tests, not on real operators' texts. The benchmark guard (T1, or the
+    T2 this goal names) and `cargo xtask ci` were not run for this entry, nor the SDKs' own
+    tests or the end-to-end script. `memhouse policy draft` was not run against Postgres by
+    hand (the engine function is what the governance suite runs there), never with a model
+    through the binary, and its automated test covers only what needs no database. Two
+    drafts at once, a text at the size limit with a real model, and a draft over a layer
+    whose active spec no longer compiles were not exercised. Still open in this goal:
+    support v2 with commitments (TPL-02, TR-TPL-05), the sales and success v2 content
+    (TPL-08), the starter suites inside the packages, and "Done when".
 
 #### G25 — Economics, consolidation and re-embedding
 

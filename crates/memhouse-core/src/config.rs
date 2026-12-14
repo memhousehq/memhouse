@@ -39,9 +39,10 @@ pub struct Config {
     pub policy: PolicyConfig,
 }
 
-/// Policy changes (G24, POL-05). A dry run evaluates a proposed spec against the tenant's
-/// recent traffic and its evaluation suites without changing anything
-/// (`memhouse policy dry-run`); these keys say whether an approval may go without one.
+/// Policy changes (G24, POL-05, POL-02). A dry run evaluates a proposed spec against the
+/// tenant's recent traffic and its evaluation suites without changing anything
+/// (`memhouse policy dry-run`); these keys say whether an approval may go without one, and how
+/// long a text the plain-language author (`memhouse policy draft`) reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyConfig {
@@ -52,11 +53,15 @@ pub struct PolicyConfig {
     /// How old a dry run may be for `require_dry_run`, in seconds: traffic and the other
     /// layers move on, so an old report says little about an approval made now.
     pub dry_run_max_age_secs: u64,
+    /// The longest text `memhouse policy draft` reads, in characters (POL-02). It bounds what
+    /// one draft costs: the text is sent to the model once, and once more if the first answer
+    /// has to be repaired.
+    pub draft_max_text_chars: usize,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        PolicyConfig { require_dry_run: false, dry_run_max_age_secs: 86_400 }
+        PolicyConfig { require_dry_run: false, dry_run_max_age_secs: 86_400, draft_max_text_chars: 4_000 }
     }
 }
 

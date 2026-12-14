@@ -65,3 +65,39 @@ impl ChatModel for EchoExtractor {
         Ok((serde_json::json!({ "facts": facts }).to_string(), LlmUsage::default()))
     }
 }
+
+/// A chat model that gives the answers it was scripted with, in order, and keeps what it was
+/// asked: the stand-in for a model whose answer a test decides, a hostile one included. An
+/// engine with it makes no call outside the process.
+pub struct ScriptedChat {
+    answers: std::sync::Mutex<std::collections::VecDeque<String>>,
+    asked: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl ScriptedChat {
+    pub fn new<S: Into<String>>(answers: impl IntoIterator<Item = S>) -> std::sync::Arc<ScriptedChat> {
+        std::sync::Arc::new(ScriptedChat { answers: std::sync::Mutex::new(answers.into_iter().map(Into::into).collect()), asked: Default::default() })
+    }
+
+    /// The (system, user) prompts of the calls made so far.
+    pub fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().expect("asked").clone()
+    }
+
+    pub fn calls(&self) -> usize {
+        self.asked.lock().expect("asked").len()
+    }
+}
+
+#[async_trait::async_trait]
+impl ChatModel for ScriptedChat {
+    fn id(&self) -> String {
+        "conformance:scripted".into()
+    }
+    /// Each call reports 100 prompt tokens, 20 completion tokens and a cost of $0.001.
+    async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        self.asked.lock().expect("asked").push((system.to_string(), user.to_string()));
+        let answer = self.answers.lock().expect("answers").pop_front().ok_or_else(|| anyhow::anyhow!("the scripted model has no answer left"))?;
+        Ok((answer, LlmUsage { prompt_tokens: 100, completion_tokens: 20, cost_usd: Some(0.001), cost_reported: true, ms: 0.0, attempts: 1 }))
+    }
+}

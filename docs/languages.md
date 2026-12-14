@@ -239,6 +239,8 @@ Two kinds of list appear:
 | | `between` | patterns, whole | two groups: "between (A) and (B)" |
 | | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles |
 | `[injection]` | `override`, `role_hijack`, `system_prompt`, `memory_directive`, `tool_directive` | patterns, whole | |
+| `[policy]` (optional) | `forbid_kind`, `review`, `redact`, `retention`, `deny_label`, `max_chars` | patterns, whole sentence | how [`memhouse policy draft`](policy.md#authoring-in-plain-language) reads a policy written in plain language without a model. Each pattern is matched against one whole sentence and names what it found with groups: `(?P<kind>…)` in `forbid_kind`; `(?P<category>…)` in `redact`; `(?P<kind>…)` and `(?P<days>…)` in `retention`; `(?P<label>…)` in `deny_label`; `(?P<chars>…)` in `max_chars` |
+| | `kinds`, `categories` | tables | what the words in those groups mean: a phrase and the memory type, or the redaction category, it stands for |
 
 Statement markers are joined as `\b(?:a|b|c)\b` and read in this order: speculation,
 correction, plan, preference, instruction, event. The first hit decides; a statement with no
@@ -252,8 +254,14 @@ lower-cased question, between word boundaries. German: `ago = ["vor\\s+{num}\\s+
 
 Packs are validated and compiled once, at start. A pack is refused when it is not valid TOML,
 has an unknown key, a pattern that does not compile or that matches empty text (it would match
-everything), no speculation or plan markers, a template with an unknown placeholder, or the
-wrong number of weekdays or months.
+everything), no speculation or plan markers, a template with an unknown placeholder, the
+wrong number of weekdays or months, a policy phrasing without the group its list reads, or a
+`policy.kinds` or `policy.categories` entry that names no memory type or redaction category.
+
+The `[policy]` section is read only when an operator drafts a policy; it takes no part in
+writes or recalls. Only the English pack has one: a policy text in another language is read by
+the model. A pack may add its own, with phrasings that are unambiguous in that language; a
+sentence that no phrasing reads is reported as not addressed.
 
 ## Writing and testing a pack
 

@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.17.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.18.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 the policy dry run: `POST /v1/policies/dry-run` and `dry_run` on a spec version). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 policy layers: `team` and `agent` in a spec's `scope` and on the policy routes, `conflicts` on a validation and a spec version, `accept_conflicts` on an approval, `GET /v1/policies/conflicts` and `GET /v1/policies/effective`; 1.17 the policy dry run: `POST /v1/policies/dry-run` and `dry_run` on a spec version; 1.18 the policy draft: `POST /v1/policies/draft`). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -1123,6 +1123,7 @@ equivalents are in [policy.md](policy.md).
 | `POST /v1/policies/validate` `{"spec": {…}}` | `policy:read` | `{valid, compiled?, violations, conflicts?}`; stores nothing |
 | `POST /v1/policies/diff` `{"from"?, "to" \| "spec", "team"?, "agent"?}` | `policy:read` | the settings that differ, by dotted path. The comparison is within one layer (`team` or `agent`; without them the spec's, or the `to` version's, own): 400 for a version or a spec of another layer |
 | `POST /v1/policies` `{"spec": {…}, "note"?}` | `policy:propose` | the stored version, `proposed`, with the `conflicts` found; a spec that doesn't compile is a 400 listing every violation |
+| `POST /v1/policies/draft` `{"text", "team"?, "agent"?, "no_llm"?, "name"?}` | `policy:propose` | a [draft](#policy-draft) of a spec from plain language, for review; stores nothing; 200 with `outcome: "failed"` when no compiling spec could be produced; 400 for a text that is empty or over the limit. Preview |
 | `POST /v1/policies/dry-run` `{"spec": {…}, "since_secs"?, "limit"?, "queries"?, "subjects"?, "max_probes"?, "budget_secs"?, "gate"?, "show_content"?}` | `policy:propose` (and `memory:read` with `show_content`) | the difference report of a [dry run](#policy-dry-run); 400 for a spec that doesn't compile or a bound out of range. Preview |
 | `POST /v1/policies/{version}/approve` (`?accept_conflicts=true`) | `policy:approve` | the compiled policy now running; the caller is recorded as approver; 409 if already approved, if the tenant's evaluation suites degrade under it past the `[eval]` limits (the message is the gate's report; [evaluation.md](evaluation.md#the-regression-gate)), if it overrides settings of lower layers and `accept_conflicts` is not set, if the server requires a dry run (`[policy] require_dry_run`) and the spec has no recent one, or if a policy was approved or rolled back in any layer of the tenant since this approval checked them (each layer is held to its last activation, so also when a layer was left and activated again), or, for an agent's layer, if the agent was moved to another team since (nothing was written: send it again) |
 | `POST /v1/policies/rollback` `{"to"?, "team"?, "agent"?}` | `policy:approve` | the compiled policy now running; 403 for a version that is not approved; 409 if the layer's active policy changed while the rollback was prepared (the message says what is active now), if another layer's did while a team's or agent's version or `default` was checked against the layers above it, or if an agent was moved to another team meanwhile (nothing was written) |
@@ -1168,6 +1169,66 @@ becomes a member, and an approval does not need `accept_conflicts` for it. In `G
 curl -s "http://127.0.0.1:7077/v1/policies/effective?principal=agent%3Asupport-bot" \
   -H "Authorization: Bearer $MEMHOUSE_KEY"
 ```
+
+### Policy draft
+
+Since 1.18, preview. `POST /v1/policies/draft` reads a policy written in plain language and
+returns a candidate spec with what a reviewer needs to check it against the text (POL-02).
+It stores and activates nothing: the one row written is the audit event `policy.draft`, which
+holds the hash of the text and not the text. Who reads the text, what is checked and what the
+flags mean are in [policy.md](policy.md#authoring-in-plain-language).
+
+```bash
+curl -s -X POST http://127.0.0.1:7077/v1/policies/draft \
+  -H "Authorization: Bearer $MEMHOUSE_KEY" -H "Content-Type: application/json" \
+  -d '{"text": "Never store email addresses. Support agents may not see HR notes. Keep chat episodes 90 days.",
+       "no_llm": true}'
+```
+
+```json
+{"tenant":"default","layer":"org","outcome":"drafted",
+ "text_hash":"80dc1f81ec69e38ed328e75e95bd6a9b74759f948983c8bbbc6fc0973d4f8bbc","text_chars":93,
+ "reader":"rules","usage":{"calls":0,"prompt_tokens":0,"completion_tokens":0},
+ "current":"gov-98b6b32cf36e","candidate":"draft-048a074d5c1b",
+ "spec":{"format":1,"name":"drafted","scope":{"tenant":"default"},
+   "retention":{"episodic_days":90},"redaction":{"categories":["secret","card","ssn","iban","email"]}},
+ "spec_hash":"475afc711bf7e70a70e04ba45f4b4d1597f619c89a1f65b14aa486f5abb5568b",
+ "changes":[{"path":"redaction.categories","from":["secret","card","ssn","iban"],"to":["secret","card","ssn","iban","email"]},
+   {"path":"retention.episodic_days","from":0,"to":90},
+   {"path":"types.episodic.retention_days","from":0,"to":90}],
+ "side_by_side":[
+   {"text":"Never store email addresses.","status":"implemented",
+    "fields":[{"path":"redaction.categories","value":["secret","card","ssn","iban","email"]}]},
+   {"text":"Support agents may not see HR notes.","status":"unaddressed"},
+   {"text":"Keep chat episodes 90 days.","status":"implemented",
+    "fields":[{"path":"retention.episodic_days","value":90}]}],
+ "unaddressed":["Support agents may not see HR notes."],"unexplained":[],"not_expressible":[],
+ "at":"2026-12-13T15:22:33.710175Z"}
+```
+
+| Request field | Default | |
+|---|---|---|
+| `text` | | the policy in plain language; at most `[policy] draft_max_text_chars` characters (4,000) |
+| `team`, `agent` | | draft that [layer](#policy-layers) instead of the tenant-wide policy; at most one of them |
+| `no_llm` | false | read the text with the built-in phrasings only, also where the server has a model |
+| `name` | `drafted` | the name of the drafted spec where the layer has no spec yet |
+
+| Response field | |
+|---|---|
+| `outcome` | `drafted`; `no_change` (the candidate is the layer's current spec); `failed` (no compiling spec: `violations` and `errors` say why, and `spec` is absent) |
+| `reader`, `model`, `usage` | `model` or `rules`; the model's id; the calls (at most two), tokens and cost |
+| `current`, `candidate` | the compiled policy the layer's callers run under now, and would run under |
+| `spec`, `spec_hash` | the candidate, in the form `POST /v1/policies/validate`, `/dry-run` and `POST /v1/policies` take, and the hash a proposal of it is stored with |
+| `changes` | the settings that differ between `current` and `candidate` |
+| `side_by_side` | each sentence of the text with its `status` (`implemented`, `already_in_force`, `not_expressible`, `unaddressed`), the `fields` it produced and their values, and a `note` where the compiler refused its setting |
+| `unaddressed`, `unexplained` | the gaps: sentences nothing in the draft accounts for, and changed fields no sentence is given for |
+| `not_expressible`, `rejected_rationale`, `loosens` | what the reader said a spec cannot say; explanations that were not accepted and why; changes that are looser than what runs now |
+| `conflicts` | the [conflicts](policy.md#conflicts) of the candidate with other layers |
+| `repair` | what the first answer was refused for, where a second one was asked |
+
+A draft with gaps is a `200`: the gaps are the answer. So is a failed draft. To take a draft
+further, send its `spec` to `POST /v1/policies/dry-run` and `POST /v1/policies`. The model is
+the server's `[enrich]` chat model; a request can make at most two calls to it.
 
 ### Policy dry run
 

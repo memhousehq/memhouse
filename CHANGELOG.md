@@ -383,3 +383,28 @@ path from 0.x data other than export and import.
   New route, as preview: `POST /v1/policies/dry-run` (`policy:propose`; `memory:read` for
   content). The governance suite has 115 checks (110 apply on Lite):
   `policy_dry_run_changes_nothing` and `policy_dry_run_reports_changes` are new.
+- Plain-language policy authoring (API 1.18.0, no schema change; `docs/policy.md`): `memhouse
+  policy draft --text "…" | --file policy.txt [--team | --agent] [--out spec.toml] [--save
+  draft.json] [--no-llm] [--json]` drafts a policy spec from a policy written in ordinary
+  sentences and shows the two side by side: each sentence beside the fields it produced, the
+  settings that differ from what runs now, the conflicts with other layers, and what the draft
+  leaves open. A draft stores and activates nothing; it writes one audit event, `policy.draft`,
+  with the hash of the text and not the text. The text is read by the chat model of `[enrich]`
+  where one is configured (one call, and at most one more to repair an answer that did not
+  parse or compile), else, or with `--no-llm`, by built-in phrasings for the common
+  unambiguous sentences (forbid a memory type, send writes to review, redact a category, keep
+  a type for a number of days, deny a label, limit the length of a write). The model's answer
+  is read as untrusted data: one strict JSON envelope, merged onto the layer's current spec
+  and compiled like any spec, so a draft cannot loosen governance or a layer above it. The
+  draft is then checked against its text without the model: a sentence nothing accounts for is
+  `unaddressed`, a changed field no sentence explains is `unexplained`, an explanation that
+  quotes words the text does not hold is rejected, and a setting looser than what runs is
+  listed. `memhouse policy propose --from-draft draft.json` proposes a saved draft and records
+  its origin in the version's note; a draft with gaps needs `--accept-gaps`, which is audited.
+  Approval is unchanged. New route, as preview: `POST /v1/policies/draft` (`policy:propose`).
+  New configuration key: `[policy] draft_max_text_chars` (4000). The language pack format has
+  an optional `[policy]` section for the phrasings; the English pack has one. LLM usage metrics
+  carry `purpose="policy_draft"` for these calls. The author was exercised with scripted
+  stand-in models and the built-in phrasings only: drafts by a real model are not measured.
+  The governance suite has 117 checks (112 apply on Lite): `policy_draft_never_applies` and
+  `policy_draft_accounts_for_text` are new.

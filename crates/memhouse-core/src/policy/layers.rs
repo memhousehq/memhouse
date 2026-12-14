@@ -403,6 +403,32 @@ fn compare(class: Class, upper: &Value, lower: &Value) -> Cmp {
     }
 }
 
+/// Whether a setting of a compiled policy would be looser at `to` than it is at `from`, by the
+/// order the merge uses for that field (POL-02: a drafted policy says which of its changes
+/// loosen what runs now; whether they may is the compiler's decision, not this one's). Tuning
+/// settings have no order. Retention is looser when records are kept longer.
+pub(super) fn looser(path: &str, from: &Value, to: &Value) -> bool {
+    if from == to {
+        return false;
+    }
+    match class(path) {
+        Class::Tuning => false,
+        Class::OrgOnly => match (from.as_u64(), to.as_u64()) {
+            // Days, where 0 keeps for ever; a lifetime in seconds is not a governance setting.
+            (Some(f), Some(t)) if path.ends_with("_days") => f > 0 && (t == 0 || t > f),
+            _ => false,
+        },
+        // A category without an action of its own is redacted.
+        Class::Action => {
+            let plain = json!("redact");
+            let side = |v: &Value| if v.is_null() { plain.clone() } else { v.clone() };
+            matches!(compare(Class::Action, &side(from), &side(to)), Cmp::Looser(_))
+        }
+        _ if from.is_null() => false,
+        c => matches!(compare(c, from, to), Cmp::Looser(_)),
+    }
+}
+
 /// Whether the layer being merged is the one under review (a loosening is refused) or one
 /// that is already active (a loosening is overridden).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,7 +445,7 @@ fn plain<T: Serialize>(v: &T) -> Value {
 
 /// The fields a spec sets, by dotted path. Lists are one field; `redaction.actions` is one
 /// field per category.
-fn spec_fields(spec: &PolicySpec) -> BTreeMap<String, Value> {
+pub(super) fn spec_fields(spec: &PolicySpec) -> BTreeMap<String, Value> {
     let mut v = plain(spec);
     if let Some(o) = v.as_object_mut() {
         for k in ["format", "name", "description", "scope"] {
@@ -959,6 +985,11 @@ impl Engine {
             }
         }
         Ok(out)
+    }
+
+    /// The spec active in one layer now, if the layer has one (POL-02: what a draft changes).
+    pub(super) async fn layer_spec_now(&self, tenant: &str, layer: &Layer) -> anyhow::Result<Option<PolicySpec>> {
+        Ok(self.layers_now(tenant).await?.into_iter().find(|a| a.layer == *layer).map(|a| a.spec))
     }
 
     /// The active layers, from this engine's cache while it is fresh. A read that an
