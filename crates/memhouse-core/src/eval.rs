@@ -18,6 +18,7 @@
 //! erases it afterwards: evaluating never touches a tenant's memory. No model is called beyond
 //! what the write path itself is configured to call.
 
+use crate::commitment::CommitmentState;
 use crate::policy::CompiledPolicy;
 use crate::types::*;
 use crate::Engine;
@@ -516,6 +517,147 @@ impl StoredSuite {
 /// The audit event of removing a registered suite (`eval.suite_delete`).
 pub(crate) fn suite_delete_event(by: &str, name: &str) -> crate::intake::AuditEntry {
     crate::intake::AuditEntry { actor: by.to_string(), action: "eval.suite_delete".into(), subject: None, memory_id: None, detail: serde_json::json!({ "suite": name }) }
+}
+
+/// What [`Engine::eval_sample`] takes from a tenant's memory (TPL-08).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleOptions {
+    /// The suite's name.
+    pub name: String,
+    /// Only these subjects; empty: the tenant's most recently written ones.
+    pub subjects: Vec<String>,
+    /// Only subjects that start with this (`customer:`), when `subjects` is empty.
+    pub prefix: Option<String>,
+    /// At most this many subjects, each one conversation of the suite (1 to 5,000).
+    pub limit: usize,
+    /// At most this many records of a subject, its newest (1 to 1,000).
+    pub max_turns: usize,
+    /// Recorded recalls of the last so many days become questions; 0 leaves questions out.
+    pub question_days: i64,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        SampleOptions { name: "own-sample".into(), subjects: vec![], prefix: None, limit: 500, max_turns: 40, question_days: 30 }
+    }
+}
+
+/// A suite sampled from a tenant's memory, and what it was made from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Sampled {
+    pub suite: Suite,
+    pub hash: String,
+    pub subjects: usize,
+    pub records: usize,
+    pub questions: usize,
+    /// Records left out, by reason (`derived`, `working`, `quarantined`, `empty`).
+    pub skipped: std::collections::BTreeMap<String, usize>,
+}
+
+/// At most this many questions of one conversation are taken from recorded recalls.
+const SAMPLE_QUESTIONS: usize = 20;
+/// At most this many recorded recalls are read for a sample's questions.
+const SAMPLE_RECALLS: usize = 20_000;
+
+/// One subject's records as a conversation (see [`Engine::eval_sample`]): oldest first, a
+/// session per stored session id or else per day, each record a turn that expects what the
+/// store did with it. A record and the versions it replaced share a key, so the earlier ones
+/// are stale. `asked` are recorded recalls of the subject, `(query, ids of the records
+/// returned, best first)`: one becomes a question when the first record it returned is the
+/// current version of its key. Commitments that are not committed facts are passed over
+/// first: a recall under a policy that holds commitments lists the open ones ahead of its
+/// ranking, as a replay's scoring knows too.
+pub(crate) fn sample_conversation(
+    id: &str,
+    mut records: Vec<Memory>,
+    asked: &[(String, Vec<Uuid>)],
+    skipped: &mut std::collections::BTreeMap<String, usize>,
+) -> Option<(SuiteConversation, usize)> {
+    let mut skip = |why: &str| *skipped.entry(why.to_string()).or_default() += 1;
+    records.retain(|m| {
+        let why = if m.metadata.get("derived").and_then(|d| d.as_bool()) == Some(true) {
+            // An extracted fact was written by enrichment, not by an agent: a replay with
+            // `remember` writes what agents wrote.
+            Some("derived")
+        } else if m.kind == MemoryKind::Working {
+            Some("working")
+        } else if m.status == MemoryStatus::Quarantined {
+            // Text the gate held back as hostile is not copied into a suite.
+            Some("quarantined")
+        } else if m.content.trim().is_empty() {
+            Some("empty")
+        } else {
+            None
+        };
+        why.map(&mut skip).is_none()
+    });
+    if records.is_empty() {
+        return None;
+    }
+    let time = |m: &Memory| m.occurred_at.unwrap_or(m.created_at);
+    records.sort_by_key(|a| (time(a), a.created_at, a.id));
+    // What a record should become when it is said again: what it became. A superseded record
+    // was a fact until its newer version came; a candidate, a rejected or an expired record
+    // never was one (a held commitment that nothing confirmed among them).
+    let expect = |m: &Memory| match m.status {
+        MemoryStatus::Committed | MemoryStatus::Superseded => Expect::Commit,
+        _ => Expect::Hold,
+    };
+    // Keys: a record has the key of the version it replaced, when that one is in the sample.
+    let index: HashMap<Uuid, usize> = records.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+    let mut keys: Vec<Option<String>> = vec![None; records.len()];
+    let mut n = 0;
+    for i in 0..records.len() {
+        if expect(&records[i]) != Expect::Commit {
+            continue;
+        }
+        // The version before is earlier in time, so it has its key already; one that sorts
+        // later (a clock that went back) starts a key of its own.
+        let inherited = records[i].supersedes.and_then(|prev| index.get(&prev)).filter(|p| **p < i).and_then(|p| keys[*p].clone());
+        keys[i] = Some(inherited.unwrap_or_else(|| {
+            n += 1;
+            format!("f{n}")
+        }));
+    }
+    // The current version of each key: its last commit turn.
+    let mut current: HashMap<&str, Uuid> = HashMap::new();
+    for (m, key) in records.iter().zip(&keys) {
+        if let Some(key) = key {
+            current.insert(key.as_str(), m.id);
+        }
+    }
+    let mut ask: Vec<SuiteQuestion> = vec![];
+    let listed = |id: &Uuid| index.get(id).is_some_and(|i| records[*i].kind == MemoryKind::Commitment && expect(&records[*i]) == Expect::Hold);
+    for (query, returned) in asked {
+        let Some(first) = returned.iter().find(|id| !listed(id)) else { continue };
+        let Some(key) = index.get(first).and_then(|i| keys[*i].as_deref()) else { continue };
+        if current.get(key) == Some(first) && !query.trim().is_empty() && ask.len() < SAMPLE_QUESTIONS && !ask.iter().any(|q| q.q == *query) {
+            ask.push(SuiteQuestion { q: query.clone(), key: key.to_string(), ..Default::default() });
+        }
+    }
+    let questions = ask.len();
+    let mut sessions: Vec<SuiteSession> = vec![];
+    let mut last: Option<(Option<String>, chrono::NaiveDate)> = None;
+    for (m, key) in records.iter().zip(keys) {
+        let at = time(m);
+        let mark = (m.session_id.clone(), at.date_naive());
+        let same = last.as_ref().is_some_and(|l| if mark.0.is_some() || l.0.is_some() { l.0 == mark.0 } else { l.1 == mark.1 });
+        if !same {
+            sessions.push(SuiteSession { at: Some(at), ..Default::default() });
+        }
+        last = Some(mark);
+        let e = expect(m);
+        sessions.last_mut().expect("a session was started").turns.push(SuiteTurn {
+            say: m.content.clone(),
+            expect: e,
+            key: key.filter(|_| e == Expect::Commit),
+            kind: Some(m.kind).filter(|k| *k != MemoryKind::Semantic),
+            ..Default::default()
+        });
+    }
+    // Asked at the end: a recorded recall is paired with the record that is current now.
+    sessions.last_mut().expect("the subject has a record").ask = ask;
+    Some((SuiteConversation { id: id.to_string(), sessions }, questions))
 }
 
 /// The regression gate's limits (QUAL-05), in points (hundredths).
@@ -1100,7 +1242,13 @@ impl Engine {
                     continue;
                 }
                 counts.questions += 1;
-                counts.first_correct += u64::from(ids.first().is_some_and(|id| right.contains(id)));
+                // Under a policy that holds commitments (TPL-02) a recall lists the subject's
+                // open and overdue commitments ahead of the ranking, whatever was asked. They
+                // are a fixed list, not the ranking's first answer: the first hit is looked
+                // for after them, unless such a commitment is itself what the question asks
+                // for. They still take places among the `k` hits, which `found` measures.
+                let listed = |h: &Hit| matches!(h.commitment, Some(CommitmentState::Open | CommitmentState::Expired)) && !right.contains(&h.memory.id);
+                counts.first_correct += u64::from(r.hits.iter().find(|h| !listed(h)).is_some_and(|h| right.contains(&h.memory.id)));
                 counts.found += u64::from(ids.iter().any(|id| right.contains(id)));
                 if corrected {
                     counts.corrected_questions += 1;
@@ -1137,6 +1285,82 @@ impl Engine {
             }
         }
         Ok((counts, outcomes))
+    }
+
+    /// A suite made from a sample of the tenant's own memory (TPL-08): each sampled subject is
+    /// a conversation, each of its records a turn that expects what the store did with it,
+    /// and each recorded recall whose first record is still current a question. It is a
+    /// reference of how the engine treats the tenant's data today, for the regression gate
+    /// and `memhouse eval run`; nobody labelled it. Nothing is stored but one audit event
+    /// (`eval.sample`: the counts and the suite's hash, never content). The suite holds the
+    /// records' text and the recorded queries: registering it keeps a copy that a later
+    /// deletion of a record or a subject does not reach.
+    pub async fn eval_sample(&self, tenant: &str, opts: &SampleOptions, by: &str) -> anyhow::Result<Sampled> {
+        if !(1..=5000).contains(&opts.limit) || !(1..=1000).contains(&opts.max_turns) || !(0..=3650).contains(&opts.question_days) {
+            return Err(crate::error::invalid("a sample takes 1 to 5000 subjects, 1 to 1000 records of each, and questions from 0 to 3650 days"));
+        }
+        let subjects: Vec<String> = if opts.subjects.is_empty() {
+            // The tenant's most recently written subjects. A replay's own subjects (`eval:`)
+            // are in scratch tenants only, so none is among them.
+            let all = self.store.subjects(tenant, if opts.prefix.is_some() { 100_000 } else { opts.limit }).await?;
+            all.into_iter().map(|(s, _)| s).filter(|s| opts.prefix.as_deref().is_none_or(|p| s.starts_with(p))).take(opts.limit).collect()
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            opts.subjects.iter().filter(|s| seen.insert(s.as_str())).take(opts.limit).cloned().collect()
+        };
+        // Recorded recalls by subject, oldest first: `(query, records returned, best first)`.
+        let mut asked: HashMap<String, Vec<(String, Vec<Uuid>)>> = HashMap::new();
+        if opts.question_days > 0 {
+            let since = Utc::now() - chrono::Duration::days(opts.question_days);
+            for r in self.store.recalls_recent(tenant, since, SAMPLE_RECALLS).await?.into_iter().rev() {
+                let mut returned = r.returned;
+                returned.sort_by_key(|x| x.rank);
+                asked.entry(r.subject).or_default().push((r.query, returned.into_iter().map(|x| x.id).collect()));
+            }
+        }
+        let mut skipped = std::collections::BTreeMap::new();
+        let (mut conversations, mut records, mut questions) = (vec![], 0, 0);
+        for subject in &subjects {
+            // The subject's newest records, as a list returns them, within the labels the
+            // tenant's governance and policy let anyone read.
+            let (mut taken, mut offset) = (vec![], 0);
+            while taken.len() < opts.max_turns {
+                let page = self.list(Some(tenant.into()), Some(subject.clone()), None, (opts.max_turns - taken.len()).min(1000), offset, true).await?;
+                let n = page.len();
+                offset += n;
+                taken.extend(page);
+                if n == 0 {
+                    break;
+                }
+            }
+            let id = format!("s{:05}", conversations.len() + 1);
+            if let Some((c, q)) = sample_conversation(&id, taken, asked.get(subject).map(Vec::as_slice).unwrap_or(&[]), &mut skipped) {
+                records += c.sessions.iter().map(|s| s.turns.len()).sum::<usize>();
+                questions += q;
+                conversations.push(c);
+            }
+        }
+        if conversations.is_empty() {
+            return Err(crate::error::invalid(format!("tenant {tenant} has no record to sample in {} subject(s)", subjects.len())));
+        }
+        let suite = Suite {
+            format: SUITE_FORMAT,
+            name: opts.name.clone(),
+            description: format!(
+                "Sampled from the memory of tenant {tenant} on {}: {} subjects, {records} records, {questions} recorded questions. The expectations are what the store held then.",
+                Utc::now().format("%Y-%m-%d"),
+                conversations.len()
+            ),
+            language: None,
+            k: 5,
+            conversations,
+        };
+        suite.validate()?;
+        let hash = suite.hash();
+        let detail =
+            serde_json::json!({ "suite": suite.name, "hash": hash, "subjects": suite.conversations.len(), "records": records, "questions": questions, "skipped": skipped });
+        self.store.audit(by, "eval.sample", tenant, None, None, detail).await?;
+        Ok(Sampled { subjects: suite.conversations.len(), suite, hash, records, questions, skipped })
     }
 
     /// Register a suite for the tenant (QUAL-04), replacing one of the same name.

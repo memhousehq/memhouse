@@ -447,3 +447,40 @@ path from 0.x data other than export and import.
     check. The governance suite has 120 checks (115 apply on Lite):
     `commitment_not_fulfilled_before_confirmed`, `commitment_expires_when_due` and
     `help_centre_org_partition` are new.
+- Starter evaluation suites in the template packages; sales and success templates 2.0.0,
+  support 2.1.0 (no API or schema change; `docs/templates.md`, `docs/evaluation.md`; TPL-08).
+  - **A starter suite ships with `support`, `sales` and `success`** and is registered as
+    `<template>.starter` when the template is installed: 20 conversations of the synthetic
+    generator and a few cases written for the template from the provider fixtures (promises
+    that must not be committed, for support; a lifecycle stage, a deal's stage, a renewal
+    date, a plan and usage that are replaced when they change, for sales and success). From
+    the install on the regression gate replays it before every policy approval. **This can
+    refuse what was approved before:** with `support` installed, a policy without the hold
+    on commitments; with any of the three, replacing the template by another one
+    (`memhouse template install <other> --replace`) until the starter suite of the one that
+    goes is removed (`memhouse eval remove <template>.starter`).
+  - **Sales 2.0.0 and success 2.0.0.** Guidance for the deal's stage, for plan, usage,
+    renewal and health, and for commitments; their policy now redacts e-mail addresses and
+    telephone numbers and keeps conversations for 730 days (version 1 set neither: after an
+    upgrade the next retention pass purges older episodic memory). Commitments are not held
+    in these two templates: no connector confirms a next step. `memhouse template upgrade
+    sales` moves a tenant from 1.0.0 and `rollback` brings it back; `memhouse up --template
+    sales | success` now writes `email` and `phone` into `[governance] redact`. The 1.0.0
+    packages are no longer built in.
+  - **Support 2.1.0** is 2.0.0 with its starter suite. An upgrade from 2.0.0 records a new
+    policy version with the same settings.
+  - **`memhouse eval sample`** builds a suite from a sample of the tenant's own memory (a
+    subject a conversation, a record a turn that expects what the store did with it, a
+    recorded recall a question), for `memhouse eval add` and the gate. The file holds the
+    records' text; the command writes one audit event, `eval.sample`, without content.
+  - **`memhouse bench run --template <name>`** replays under a built-in template's policy:
+    its packaged suites, or a `--suite` file such as the new 500-conversation samples in
+    `bench/samples/`. **`memhouse bench starter`** prints, writes or checks the packaged
+    starter suites. The benchmark guard has three more tier 1 runs (each template's starter
+    under its policy), with a time budget per conversation: a baseline check may now carry
+    `max`, an absolute limit.
+  - **Scoring.** Under a policy that holds commitments, the open and overdue commitments a
+    recall lists first are no longer taken for the ranking's first hit when a replay scores
+    retrieval precision. Replays under other policies score as before.
+  - The governance suite has 121 checks (116 apply on Lite): `template_ships_starter_suite`
+    is new.

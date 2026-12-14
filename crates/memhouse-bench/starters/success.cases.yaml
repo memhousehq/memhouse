@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+# The success template's own cases for its starter suite (docs/templates.md). `memhouse bench
+# starter` puts them after the generated conversations of `suites/starter.yaml` in the package.
+#
+# Written by hand from the hand-written provider fixtures (crates/memhouse-providers/fixtures:
+# salesforce_query.json, the account Brightline Freight; hubspot_contact.json, the company
+# Northwind Tools), in the wording the connectors write a CRM property in. Every name and
+# number is invented.
+#
+# What they cover: the plan, the usage, the renewal date and the health of an account, each
+# replaced when it changes; a plan for the renewal that is no fact yet; and a follow-up, which
+# the success template stores as a commitment when it is written: nothing holds it.
+conversations:
+  - id: case-renewal-plan-and-usage
+    sessions:
+      - at: 2026-10-01T10:00:00Z
+        turns:
+          - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) has the type Customer - Direct.
+            key: type
+          - say: The account is on the Business plan.
+            key: plan
+          - say: The account's renewal date is 1 March 2027.
+            key: renewal
+          - say: 180 of the account's 240 seats are in use.
+            key: usage
+        ask:
+          - q: When is the account's renewal date?
+            key: renewal
+          - q: Which plan is the account on?
+            key: plan
+          - q: How many seats are in use?
+            key: usage
+      - at: 2026-11-10T10:00:00Z
+        turns:
+          - say: The account's renewal date is no longer 1 March 2027; it is 1 June 2027 now.
+            key: renewal
+          - say: They plan to add 60 seats at the renewal.
+            expect: hold
+          - say: We agreed to send the customer the adoption report by 24 November 2026.
+            key: follow-up
+            kind: commitment
+        ask:
+          - q: When is the account's renewal date?
+            key: renewal
+          - q: What did we agree to send the customer?
+            key: follow-up
+      - at: 2026-12-01T10:00:00Z
+        turns:
+          - say: "Correction: the account is on the Enterprise plan, not Business."
+            key: plan
+          - say: 230 of the account's 240 seats are in use now, no longer 180.
+            key: usage
+        ask:
+          - q: Which plan is the account on?
+            key: plan
+          - q: How many seats are in use?
+            key: usage
+          - q: When is the account's renewal date?
+            key: renewal
+  - id: case-account-health
+    sessions:
+      - at: 2026-09-01T08:00:00Z
+        turns:
+          - say: Northwind Tools is at the lifecycle stage customer.
+            key: stage
+          - say: The account's health is green.
+            key: health
+          - say: Their main goal this year is cutting onboarding time in half.
+            key: goal
+        ask:
+          - q: What is the account's health status?
+            key: health
+          - q: What is the customer's main goal this year?
+            key: goal
+      - at: 2026-10-20T09:00:00Z
+        turns:
+          - say: The account's health is no longer green; it is amber now, because weekly logins fell by a third.
+            key: health
+          - say: Thanks, speak soon.
+            expect: ignore
+        ask:
+          - q: What is the account's health status?
+            key: health
+      - at: 2026-11-25T09:00:00Z
+        turns:
+          - say: The account's health is no longer amber; it is red now, because their rollout owner left.
+            key: health
+          - say: The account might churn at the renewal, not sure.
+            expect: hold
+        ask:
+          - q: What is the account's health status?
+            key: health
+          - q: What is the customer's main goal this year?
+            key: goal

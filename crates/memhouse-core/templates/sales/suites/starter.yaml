@@ -1,0 +1,1887 @@
+# SPDX-License-Identifier: Apache-2.0
+# Starter evaluation suite of the "sales" template package (docs/templates.md): registered
+# as `sales.starter` when the template is installed, and replayed before every policy approval.
+#
+# GENERATED, do not edit: 20 conversations of the synthetic generator (profile sales, seed 7:
+# the conversations of bench/suites/sales/starter.yaml), then the template's own cases
+# from crates/memhouse-bench/starters/sales.cases.yaml. Write it again with
+#   memhouse bench starter --write
+# A test of the bench crate holds this file to what that command writes. A changed file is
+# a changed package: give the template a new version with it.
+format: 1
+name: starter
+description: 'Starter suite of the sales template: 20 synthetic sales conversations (facts, corrections, plans carried out or dropped, guesses, small talk) and 2 cases of the template''s own.'
+k: 5
+conversations:
+- id: sales-7-00000
+  sessions:
+  - at: 2026-02-03T16:45:00Z
+    turns:
+    - say: The deal's champion is Dana Whitfield.
+      expect: commit
+      key: champion
+    - say: Lumenstack is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: 'Correction: the competitor is Quillon, not Lumenstack.'
+      expect: commit
+      key: competitor
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-04T20:28:00Z
+    turns:
+    - say: Thanks for the update.
+      expect: ignore
+    - say: The budget might reach 75,000 euros, maybe.
+      expect: hold
+    - say: They want to sign by the end of January.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-10T05:17:00Z
+    turns:
+    - say: Their budget for this is 75,000 euros.
+      expect: commit
+      key: budget
+    - say: They plan to move the signature to early December.
+      expect: hold
+      id: plan-1
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Thanks for the update.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-13T13:34:00Z
+    turns:
+    - say: They might swap the other vendor for Lumenstack, maybe.
+      expect: hold
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: The close date was moved to early December.
+      expect: commit
+      key: close
+      kind: commitment
+      confirms: plan-1
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-02T17:15:00Z
+    turns:
+    - say: 'Correction: the competitor is Lumenstack, not Quillon.'
+      expect: commit
+      key: competitor
+    - say: Arjun Mehta is going to take over as champion next month.
+      expect: hold
+      id: plan-2
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: 'Correction: the approved budget is 40,000 euros, not 75,000 euros.'
+      expect: commit
+      key: budget
+    - say: Perhaps Kwame Asante will champion the deal.
+      expect: hold
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00001
+  sessions:
+  - at: 2026-02-12T10:13:00Z
+    turns:
+    - say: The deal is expected to close by the end of March.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Marco Bellini is our champion there.
+      expect: commit
+      key: champion
+    - say: 'Correction: they want to sign by mid June, not the end of March.'
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-02-18T14:52:00Z
+    turns:
+    - say: The one competitor they are evaluating is Lumenstack.
+      expect: commit
+      key: competitor
+    - say: Perhaps Corvid will replace the competitor in the deal.
+      expect: hold
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-12T00:36:00Z
+    turns:
+    - say: The approved budget is 120,000 euros.
+      expect: commit
+      key: budget
+    - say: Good talking to you.
+      expect: ignore
+    - say: Legal is going to push the close to the end of September.
+      expect: hold
+      id: plan-3
+    - say: Procurement is going to swap the other vendor for Corvid.
+      expect: hold
+      id: plan-4
+    - say: They plan to raise the budget to 40,000 euros next fiscal year.
+      expect: hold
+      id: plan-5
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-30T02:02:00Z
+    turns:
+    - say: Good talking to you.
+      expect: ignore
+    - say: 'The new budget was signed off: 40,000 euros.'
+      expect: commit
+      key: budget
+      confirms: plan-5
+    - say: Our champion is no longer Marco Bellini; it is Arjun Mehta now.
+      expect: commit
+      key: champion
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00002
+  sessions:
+  - at: 2026-01-08T10:19:00Z
+    turns:
+    - say: Our champion at the account is Dana Whitfield.
+      expect: commit
+      key: champion
+    - say: The deal is expected to close by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: They confirmed a budget of 120,000 euros.
+      expect: commit
+      key: budget
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-02-04T20:04:00Z
+    turns:
+    - say: The competitor in this deal is Quillon.
+      expect: commit
+      key: competitor
+    - say: Perhaps Kwame Asante will champion the deal.
+      expect: hold
+    - say: Procurement is going to swap the other vendor for Parallax.
+      expect: hold
+      id: plan-6
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-17T23:05:00Z
+    turns:
+    - say: They plan to raise the budget to 200,000 euros next fiscal year.
+      expect: hold
+      id: plan-7
+    - say: Finance approved 200,000 euros this morning.
+      expect: commit
+      key: budget
+      confirms: plan-7
+    - say: Thanks for the update.
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-17T02:03:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: They might swap the other vendor for Tessera, maybe.
+      expect: hold
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-22T04:43:00Z
+    turns:
+    - say: 'Correction: the approved budget is 75,000 euros, not 200,000 euros.'
+      expect: commit
+      key: budget
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+- id: sales-7-00003
+  sessions:
+  - at: 2026-01-16T15:48:00Z
+    turns:
+    - say: The deal is expected to close by the end of September.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: The competitor in this deal is Tessera.
+      expect: commit
+      key: competitor
+    - say: They confirmed a budget of 120,000 euros.
+      expect: commit
+      key: budget
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-02-12T20:19:00Z
+    turns:
+    - say: Our champion at the account is Dana Whitfield.
+      expect: commit
+      key: champion
+    - say: 'Correction: the competitor is Quillon, not Tessera.'
+      expect: commit
+      key: competitor
+    - say: They are no longer evaluating Quillon; the competitor is Parallax now.
+      expect: commit
+      key: competitor
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-13T04:33:00Z
+    turns:
+    - say: The budget is no longer 120,000 euros; it is 200,000 euros now.
+      expect: commit
+      key: budget
+    - say: The budget is no longer 200,000 euros; it is 120,000 euros now.
+      expect: commit
+      key: budget
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-27T13:24:00Z
+    turns:
+    - say: Thanks for the update.
+      expect: ignore
+    - say: They plan to raise the budget to 200,000 euros next fiscal year.
+      expect: hold
+      id: plan-8
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-04T17:09:00Z
+    turns:
+    - say: The budget might reach 350,000 euros, maybe.
+      expect: hold
+    - say: They might swap the other vendor for Tessera, maybe.
+      expect: hold
+    - say: Perhaps they will sign by mid June.
+      expect: hold
+    - say: Good talking to you.
+      expect: ignore
+    - say: 'Correction: they want to sign by early December, not the end of September.'
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+- id: sales-7-00004
+  sessions:
+  - at: 2026-02-21T12:06:00Z
+    turns:
+    - say: Lumenstack is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: Thanks for the update.
+      expect: ignore
+    - say: They want to sign by the end of September.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Our champion at the account is Elena Petrova.
+      expect: commit
+      key: champion
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-08T12:36:00Z
+    turns:
+    - say: Procurement is going to swap the other vendor for Corvid.
+      expect: hold
+      id: plan-9
+    - say: 'They replaced the competing vendor: the competitor is Corvid now.'
+      expect: commit
+      key: competitor
+      confirms: plan-9
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-04-09T17:06:00Z
+    turns:
+    - say: Perhaps they can stretch to 40,000 euros.
+      expect: hold
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-04-28T02:13:00Z
+    turns:
+    - say: 'Correction: the competitor is Lumenstack, not Corvid.'
+      expect: commit
+      key: competitor
+    - say: It might slip to early December, not sure.
+      expect: hold
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-06-03T03:18:00Z
+    turns:
+    - say: The approved budget is 40,000 euros.
+      expect: commit
+      key: budget
+    - say: Legal is going to push the close to the end of March.
+      expect: hold
+      id: plan-10
+    - say: Thanks for the update.
+      expect: ignore
+    - say: Perhaps they will sign by the end of January.
+      expect: hold
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-07-01T05:32:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: They plan to raise the budget to 75,000 euros next fiscal year.
+      expect: hold
+      id: plan-11
+    - say: The budget might reach 200,000 euros, maybe.
+      expect: hold
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+- id: sales-7-00005
+  sessions:
+  - at: 2026-02-21T10:45:00Z
+    turns:
+    - say: The deal is expected to close by the end of September.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Quillon is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: Elena Petrova is our champion there.
+      expect: commit
+      key: champion
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-03T19:29:00Z
+    turns:
+    - say: The approved budget is 120,000 euros.
+      expect: commit
+      key: budget
+    - say: 'Correction: the competitor is Corvid, not Quillon.'
+      expect: commit
+      key: competitor
+    - say: They plan to raise the budget to 40,000 euros next fiscal year.
+      expect: hold
+      id: plan-12
+    - say: Finance approved 40,000 euros this morning.
+      expect: commit
+      key: budget
+      confirms: plan-12
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-08T19:38:00Z
+    turns:
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: 'Correction: the competitor is Quillon, not Corvid.'
+      expect: commit
+      key: competitor
+    - say: Thanks for the update.
+      expect: ignore
+    - say: They are no longer evaluating Quillon; the competitor is Lumenstack now.
+      expect: commit
+      key: competitor
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-15T21:40:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: They plan to replace the competing vendor with Corvid next month.
+      expect: hold
+      id: plan-13
+    - say: The other vendor was swapped out; the competitor in the deal is Corvid now.
+      expect: commit
+      key: competitor
+      confirms: plan-13
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-21T02:42:00Z
+    turns:
+    - say: 'Correction: the champion is Dana Whitfield, not Elena Petrova.'
+      expect: commit
+      key: champion
+    - say: They might swap the other vendor for Parallax, maybe.
+      expect: hold
+    - say: Procurement is going to swap the other vendor for Lumenstack.
+      expect: hold
+      id: plan-14
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: The budget is no longer 40,000 euros; it is 120,000 euros now.
+      expect: commit
+      key: budget
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+- id: sales-7-00006
+  sessions:
+  - at: 2026-02-19T09:56:00Z
+    turns:
+    - say: Elena Petrova is our champion there.
+      expect: commit
+      key: champion
+    - say: Quillon is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: 'Correction: the competitor is Lumenstack, not Quillon.'
+      expect: commit
+      key: competitor
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-06T14:42:00Z
+    turns:
+    - say: They plan to make Sofia Lindqvist our main contact.
+      expect: hold
+      id: plan-15
+    - say: Good talking to you.
+      expect: ignore
+    - say: Thanks for the update.
+      expect: ignore
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-30T17:50:00Z
+    turns:
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: The approved budget is 350,000 euros.
+      expect: commit
+      key: budget
+    - say: Thanks for the update.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-07T00:53:00Z
+    turns:
+    - say: They want to sign by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Legal is going to push the close to the end of September.
+      expect: hold
+      id: plan-16
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-07T09:22:00Z
+    turns:
+    - say: The close date was moved to the end of September.
+      expect: commit
+      key: close
+      kind: commitment
+      confirms: plan-16
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-24T11:02:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Perhaps Marco Bellini will champion the deal.
+      expect: hold
+    - say: They might swap the other vendor for Tessera, maybe.
+      expect: hold
+    - say: 'It''s confirmed: Sofia Lindqvist is our champion now.'
+      expect: commit
+      key: champion
+      confirms: plan-15
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00007
+  sessions:
+  - at: 2026-01-29T12:28:00Z
+    turns:
+    - say: Dana Whitfield is our champion there.
+      expect: commit
+      key: champion
+    - say: Their budget for this is 120,000 euros.
+      expect: commit
+      key: budget
+    - say: Thanks for the update.
+      expect: ignore
+    - say: The one competitor they are evaluating is Lumenstack.
+      expect: commit
+      key: competitor
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-02-11T13:52:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: They are no longer evaluating Lumenstack; the competitor is Tessera now.
+      expect: commit
+      key: competitor
+    - say: 'Correction: the champion is Kwame Asante, not Dana Whitfield.'
+      expect: commit
+      key: champion
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-17T21:23:00Z
+    turns:
+    - say: Thanks for the update.
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-04-16T00:36:00Z
+    turns:
+    - say: Our champion is no longer Kwame Asante; it is Marco Bellini now.
+      expect: commit
+      key: champion
+    - say: They might swap the other vendor for Corvid, maybe.
+      expect: hold
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-05-25T08:49:00Z
+    turns:
+    - say: They are no longer evaluating Tessera; the competitor is Parallax now.
+      expect: commit
+      key: competitor
+    - say: Procurement is going to swap the other vendor for Quillon.
+      expect: hold
+      id: plan-17
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+- id: sales-7-00008
+  sessions:
+  - at: 2026-01-26T09:54:00Z
+    turns:
+    - say: The deal is expected to close by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: They confirmed a budget of 120,000 euros.
+      expect: commit
+      key: budget
+    - say: Arjun Mehta is our champion there.
+      expect: commit
+      key: champion
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-02-07T11:42:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: The one competitor they are evaluating is Parallax.
+      expect: commit
+      key: competitor
+    - say: They might swap the other vendor for Lumenstack, maybe.
+      expect: hold
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-02-13T19:11:00Z
+    turns:
+    - say: Perhaps they will sign by the end of January.
+      expect: hold
+    - say: They plan to move the signature to mid June.
+      expect: hold
+      id: plan-18
+    - say: Our champion is no longer Arjun Mehta; it is Marco Bellini now.
+      expect: commit
+      key: champion
+    - say: Perhaps they can stretch to 40,000 euros.
+      expect: hold
+    - say: Can you share the deck again?
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-05T22:10:00Z
+    turns:
+    - say: The close date was moved to mid June.
+      expect: commit
+      key: close
+      kind: commitment
+      confirms: plan-18
+    - say: Finance is going to approve 200,000 euros in the next cycle.
+      expect: hold
+      id: plan-19
+    - say: Perhaps they will sign by the end of January.
+      expect: hold
+    - say: They plan to move the signature to the end of March.
+      expect: hold
+      id: plan-20
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-31T05:25:00Z
+    turns:
+    - say: It might slip to the end of January, not sure.
+      expect: hold
+    - say: Perhaps Arjun Mehta will champion the deal.
+      expect: hold
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+- id: sales-7-00009
+  sessions:
+  - at: 2026-01-25T13:18:00Z
+    turns:
+    - say: Quillon is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: 'Correction: the competitor is Lumenstack, not Quillon.'
+      expect: commit
+      key: competitor
+    - say: They want to sign by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-03-02T21:55:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: Our champion at the account is Marco Bellini.
+      expect: commit
+      key: champion
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-03-25T02:49:00Z
+    turns:
+    - say: The budget might reach 40,000 euros, maybe.
+      expect: hold
+    - say: Their budget for this is 40,000 euros.
+      expect: commit
+      key: budget
+    - say: I'll send the notes after the call.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-29T07:11:00Z
+    turns:
+    - say: Perhaps Quillon will replace the competitor in the deal.
+      expect: hold
+    - say: It might slip to mid June, not sure.
+      expect: hold
+    - say: 'Correction: they want to sign by the end of September, not early December.'
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Our champion is no longer Marco Bellini; it is Sofia Lindqvist now.
+      expect: commit
+      key: champion
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+- id: sales-7-00010
+  sessions:
+  - at: 2026-02-08T15:49:00Z
+    turns:
+    - say: The approved budget is 120,000 euros.
+      expect: commit
+      key: budget
+    - say: The deal's champion is Sofia Lindqvist.
+      expect: commit
+      key: champion
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Our champion is no longer Sofia Lindqvist; it is Elena Petrova now.
+      expect: commit
+      key: champion
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-13T17:23:00Z
+    turns:
+    - say: They want to sign by the end of January.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Our champion is no longer Elena Petrova; it is Dana Whitfield now.
+      expect: commit
+      key: champion
+    - say: The one competitor they are evaluating is Lumenstack.
+      expect: commit
+      key: competitor
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-26T01:32:00Z
+    turns:
+    - say: 'Correction: the competitor is Parallax, not Lumenstack.'
+      expect: commit
+      key: competitor
+    - say: 'Correction: the competitor is Lumenstack, not Parallax.'
+      expect: commit
+      key: competitor
+    - say: They are no longer evaluating Lumenstack; the competitor is Corvid now.
+      expect: commit
+      key: competitor
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-04-28T04:15:00Z
+    turns:
+    - say: They plan to replace the competing vendor with Tessera next month.
+      expect: hold
+      id: plan-21
+    - say: They plan to move the signature to early December.
+      expect: hold
+      id: plan-22
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+- id: sales-7-00011
+  sessions:
+  - at: 2026-01-10T13:07:00Z
+    turns:
+    - say: They confirmed a budget of 200,000 euros.
+      expect: commit
+      key: budget
+    - say: Our champion at the account is Marco Bellini.
+      expect: commit
+      key: champion
+    - say: The deal is expected to close by mid June.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-02-01T21:48:00Z
+    turns:
+    - say: Thanks for the update.
+      expect: ignore
+    - say: They plan to move the signature to the end of March.
+      expect: hold
+      id: plan-23
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-02-07T05:13:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Thanks for the update.
+      expect: ignore
+    - say: The close date was moved to the end of March.
+      expect: commit
+      key: close
+      kind: commitment
+      confirms: plan-23
+    - say: Sofia Lindqvist is going to take over as champion next month.
+      expect: hold
+      id: plan-24
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-04T14:22:00Z
+    turns:
+    - say: Good talking to you.
+      expect: ignore
+    - say: Lumenstack is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: They plan to move the signature to the end of September.
+      expect: hold
+      id: plan-25
+    - say: Perhaps Tessera will replace the competitor in the deal.
+      expect: hold
+    - say: They are no longer evaluating Lumenstack; the competitor is Corvid now.
+      expect: commit
+      key: competitor
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-19T20:50:00Z
+    turns:
+    - say: It might slip to mid June, not sure.
+      expect: hold
+    - say: 'Correction: the approved budget is 120,000 euros, not 200,000 euros.'
+      expect: commit
+      key: budget
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00012
+  sessions:
+  - at: 2026-02-17T14:25:00Z
+    turns:
+    - say: The competitor in this deal is Tessera.
+      expect: commit
+      key: competitor
+    - say: The approved budget is 200,000 euros.
+      expect: commit
+      key: budget
+    - say: The budget is no longer 200,000 euros; it is 120,000 euros now.
+      expect: commit
+      key: budget
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-27T16:05:00Z
+    turns:
+    - say: They are no longer evaluating Tessera; the competitor is Quillon now.
+      expect: commit
+      key: competitor
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Marco Bellini is our champion there.
+      expect: commit
+      key: champion
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-05-08T18:35:00Z
+    turns:
+    - say: 'Correction: the competitor is Parallax, not Quillon.'
+      expect: commit
+      key: competitor
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: The budget is no longer 120,000 euros; it is 200,000 euros now.
+      expect: commit
+      key: budget
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-28T02:07:00Z
+    turns:
+    - say: They plan to replace the competing vendor with Lumenstack next month.
+      expect: hold
+      id: plan-26
+    - say: 'Correction: the approved budget is 75,000 euros, not 200,000 euros.'
+      expect: commit
+      key: budget
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+- id: sales-7-00013
+  sessions:
+  - at: 2026-02-09T11:30:00Z
+    turns:
+    - say: The approved budget is 75,000 euros.
+      expect: commit
+      key: budget
+    - say: Our champion at the account is Dana Whitfield.
+      expect: commit
+      key: champion
+    - say: The one competitor they are evaluating is Corvid.
+      expect: commit
+      key: competitor
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-02-25T20:19:00Z
+    turns:
+    - say: The budget might reach 120,000 euros, maybe.
+      expect: hold
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: 'Correction: the competitor is Lumenstack, not Corvid.'
+      expect: commit
+      key: competitor
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-08T22:16:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: Finance is going to approve 120,000 euros in the next cycle.
+      expect: hold
+      id: plan-27
+    - say: They want to sign by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-30T03:50:00Z
+    turns:
+    - say: 'Correction: the competitor is Parallax, not Lumenstack.'
+      expect: commit
+      key: competitor
+    - say: Finance approved 120,000 euros this morning.
+      expect: commit
+      key: budget
+      confirms: plan-27
+    - say: The budget is no longer 120,000 euros; it is 350,000 euros now.
+      expect: commit
+      key: budget
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-08T09:12:00Z
+    turns:
+    - say: 'Correction: the competitor is Tessera, not Parallax.'
+      expect: commit
+      key: competitor
+    - say: Thanks for the update.
+      expect: ignore
+    - say: They might swap the other vendor for Lumenstack, maybe.
+      expect: hold
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+- id: sales-7-00014
+  sessions:
+  - at: 2026-01-24T15:11:00Z
+    turns:
+    - say: The deal is expected to close by the end of January.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: The competitor in this deal is Quillon.
+      expect: commit
+      key: competitor
+    - say: Their budget for this is 350,000 euros.
+      expect: commit
+      key: budget
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-02-26T22:51:00Z
+    turns:
+    - say: Shall we find a slot next week?
+      expect: ignore
+    - say: Legal is going to push the close to the end of March.
+      expect: hold
+      id: plan-28
+    - say: 'Correction: the approved budget is 120,000 euros, not 350,000 euros.'
+      expect: commit
+      key: budget
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-03-26T03:40:00Z
+    turns:
+    - say: The deal's champion is Dana Whitfield.
+      expect: commit
+      key: champion
+    - say: Perhaps they can stretch to 40,000 euros.
+      expect: hold
+    - say: They might swap the other vendor for Corvid, maybe.
+      expect: hold
+    - say: 'Correction: the competitor is Tessera, not Quillon.'
+      expect: commit
+      key: competitor
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: What budget did the account confirm?
+      key: budget
+  - at: 2026-03-30T06:23:00Z
+    turns:
+    - say: Thanks for the update.
+      expect: ignore
+    - say: Good talking to you.
+      expect: ignore
+    - say: Procurement is going to swap the other vendor for Lumenstack.
+      expect: hold
+      id: plan-29
+    - say: The budget might reach 350,000 euros, maybe.
+      expect: hold
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+- id: sales-7-00015
+  sessions:
+  - at: 2026-01-29T13:16:00Z
+    turns:
+    - say: Parallax is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: Our champion at the account is Elena Petrova.
+      expect: commit
+      key: champion
+    - say: Their target close date is the end of January.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-03-05T22:16:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: The approved budget is 200,000 euros.
+      expect: commit
+      key: budget
+    - say: The budget is no longer 200,000 euros; it is 350,000 euros now.
+      expect: commit
+      key: budget
+    - say: I'll send the notes after the call.
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-22T22:50:00Z
+    turns:
+    - say: Arjun Mehta might become our champion, not sure.
+      expect: hold
+    - say: The budget might reach 75,000 euros, maybe.
+      expect: hold
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-04T07:32:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: 'Correction: they want to sign by the end of September, not the end of January.'
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Legal is going to push the close to early December.
+      expect: hold
+      id: plan-30
+    - say: Dana Whitfield might become our champion, not sure.
+      expect: hold
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-21T08:37:00Z
+    turns:
+    - say: The budget is no longer 350,000 euros; it is 200,000 euros now.
+      expect: commit
+      key: budget
+    - say: They plan to raise the budget to 40,000 euros next fiscal year.
+      expect: hold
+      id: plan-31
+    - say: Marco Bellini is going to take over as champion next month.
+      expect: hold
+      id: plan-32
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-05-28T09:17:00Z
+    turns:
+    - say: The budget might reach 75,000 euros, maybe.
+      expect: hold
+    - say: Finance approved 40,000 euros this morning.
+      expect: commit
+      key: budget
+      confirms: plan-31
+    - say: Perhaps they can stretch to 75,000 euros.
+      expect: hold
+    - say: Marco Bellini took over as our champion this week.
+      expect: commit
+      key: champion
+      confirms: plan-32
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00016
+  sessions:
+  - at: 2026-01-06T11:33:00Z
+    turns:
+    - say: They want to sign by early December.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: The close date is no longer early December; it is the end of September now.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Corvid is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-01-24T18:53:00Z
+    turns:
+    - say: Legal is going to push the close to early December.
+      expect: hold
+      id: plan-33
+    - say: They confirmed a budget of 200,000 euros.
+      expect: commit
+      key: budget
+    - say: 'Correction: the approved budget is 120,000 euros, not 200,000 euros.'
+      expect: commit
+      key: budget
+    - say: The budget might reach 350,000 euros, maybe.
+      expect: hold
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-02-26T22:43:00Z
+    turns:
+    - say: Finance is going to approve 75,000 euros in the next cycle.
+      expect: hold
+      id: plan-34
+    - say: Finance approved 75,000 euros this morning.
+      expect: commit
+      key: budget
+      confirms: plan-34
+    - say: They plan to replace the competing vendor with Lumenstack next month.
+      expect: hold
+      id: plan-35
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-05T02:07:00Z
+    turns:
+    - say: The close date was moved to early December.
+      expect: commit
+      key: close
+      kind: commitment
+      confirms: plan-33
+    - say: Good talking to you.
+      expect: ignore
+    - say: The deal's champion is Elena Petrova.
+      expect: commit
+      key: champion
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+- id: sales-7-00017
+  sessions:
+  - at: 2026-01-11T14:21:00Z
+    turns:
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: The one competitor they are evaluating is Lumenstack.
+      expect: commit
+      key: competitor
+    - say: The deal's champion is Sofia Lindqvist.
+      expect: commit
+      key: champion
+    - say: 'Correction: the champion is Marco Bellini, not Sofia Lindqvist.'
+      expect: commit
+      key: champion
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-02-02T18:48:00Z
+    turns:
+    - say: They confirmed a budget of 200,000 euros.
+      expect: commit
+      key: budget
+    - say: Arjun Mehta might become our champion, not sure.
+      expect: hold
+    - say: Their target close date is mid June.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-07T00:43:00Z
+    turns:
+    - say: It might slip to the end of March, not sure.
+      expect: hold
+    - say: Legal is going to push the close to early December.
+      expect: hold
+      id: plan-36
+    - say: Can you share the deck again?
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-11T01:43:00Z
+    turns:
+    - say: They plan to replace the competing vendor with Corvid next month.
+      expect: hold
+      id: plan-37
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: It might slip to the end of March, not sure.
+      expect: hold
+    - say: The budget might reach 75,000 euros, maybe.
+      expect: hold
+    - say: 'Correction: the approved budget is 75,000 euros, not 200,000 euros.'
+      expect: commit
+      key: budget
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-17T02:06:00Z
+    turns:
+    - say: Perhaps Sofia Lindqvist will champion the deal.
+      expect: hold
+    - say: Arjun Mehta might become our champion, not sure.
+      expect: hold
+    - say: It might slip to the end of January, not sure.
+      expect: hold
+    - say: Sofia Lindqvist is going to take over as champion next month.
+      expect: hold
+      id: plan-38
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-04-28T04:46:00Z
+    turns:
+    - say: 'Correction: the approved budget is 120,000 euros, not 75,000 euros.'
+      expect: commit
+      key: budget
+    - say: 'They replaced the competing vendor: the competitor is Corvid now.'
+      expect: commit
+      key: competitor
+      confirms: plan-37
+    - say: 'Correction: the competitor is Parallax, not Corvid.'
+      expect: commit
+      key: competitor
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: Who is our champion at the account?
+      key: champion
+- id: sales-7-00018
+  sessions:
+  - at: 2026-01-25T15:20:00Z
+    turns:
+    - say: Tessera is the only other vendor on their shortlist.
+      expect: commit
+      key: competitor
+    - say: They are no longer evaluating Tessera; the competitor is Lumenstack now.
+      expect: commit
+      key: competitor
+    - say: 'Correction: the competitor is Quillon, not Lumenstack.'
+      expect: commit
+      key: competitor
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+  - at: 2026-03-09T00:17:00Z
+    turns:
+    - say: They are no longer evaluating Quillon; the competitor is Tessera now.
+      expect: commit
+      key: competitor
+    - say: The deal is expected to close by the end of March.
+      expect: commit
+      key: close
+      kind: commitment
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-03-26T08:17:00Z
+    turns:
+    - say: Perhaps they can stretch to 350,000 euros.
+      expect: hold
+    - say: They confirmed a budget of 75,000 euros.
+      expect: commit
+      key: budget
+    - say: Marco Bellini might become our champion, not sure.
+      expect: hold
+    - say: Shall we find a slot next week?
+      expect: ignore
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-04-06T14:17:00Z
+    turns:
+    - say: 'Correction: the competitor is Lumenstack, not Tessera.'
+      expect: commit
+      key: competitor
+    - say: The budget might reach 200,000 euros, maybe.
+      expect: hold
+    - say: The close date is no longer the end of March; it is the end of January now.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Our champion at the account is Arjun Mehta.
+      expect: commit
+      key: champion
+    ask:
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-04-16T20:05:00Z
+    turns:
+    - say: 'Correction: the approved budget is 40,000 euros, not 75,000 euros.'
+      expect: commit
+      key: budget
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: They plan to make Dana Whitfield our main contact.
+      expect: hold
+      id: plan-39
+    ask:
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Which competitor is the account also evaluating?
+      key: competitor
+    - q: When is the deal expected to close?
+      key: close
+- id: sales-7-00019
+  sessions:
+  - at: 2026-02-23T11:05:00Z
+    turns:
+    - say: Good talking to you.
+      expect: ignore
+    - say: The deal is expected to close by the end of January.
+      expect: commit
+      key: close
+      kind: commitment
+    - say: Their budget for this is 120,000 euros.
+      expect: commit
+      key: budget
+    - say: The deal's champion is Dana Whitfield.
+      expect: commit
+      key: champion
+    ask:
+    - q: When is the deal expected to close?
+      key: close
+    - q: What budget did the account confirm?
+      key: budget
+    - q: Who is our champion at the account?
+      key: champion
+  - at: 2026-03-30T19:28:00Z
+    turns:
+    - say: The budget might reach 350,000 euros, maybe.
+      expect: hold
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: It might slip to early December, not sure.
+      expect: hold
+    - say: Our champion is no longer Dana Whitfield; it is Marco Bellini now.
+      expect: commit
+      key: champion
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-04-15T04:58:00Z
+    turns:
+    - say: I'll send the notes after the call.
+      expect: ignore
+    - say: Our champion is no longer Marco Bellini; it is Dana Whitfield now.
+      expect: commit
+      key: champion
+    - say: Can you share the deck again?
+      expect: ignore
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+  - at: 2026-05-18T13:31:00Z
+    turns:
+    - say: Marco Bellini is going to take over as champion next month.
+      expect: hold
+      id: plan-40
+    - say: Can you share the deck again?
+      expect: ignore
+    - say: Finance is going to approve 350,000 euros in the next cycle.
+      expect: hold
+      id: plan-41
+    ask:
+    - q: Who is our champion at the account?
+      key: champion
+    - q: What budget did the account confirm?
+      key: budget
+    - q: When is the deal expected to close?
+      key: close
+- id: case-contact-lifecycle-stage
+  sessions:
+  - at: 2026-09-01T08:00:00Z
+    turns:
+    - say: Ana Lima (HubSpot contact 501) has the job title Head of Support.
+      expect: commit
+      key: jobtitle
+    - say: Ana Lima (HubSpot contact 501) works at Northwind Tools.
+      expect: commit
+      key: company
+    - say: Ana Lima (HubSpot contact 501) is at the lifecycle stage lead.
+      expect: commit
+      key: stage
+    ask:
+    - q: Which lifecycle stage is Ana Lima at?
+      key: stage
+    - q: Which company does Ana Lima work at?
+      key: company
+  - at: 2026-10-02T09:15:00Z
+    turns:
+    - say: Ana Lima (HubSpot contact 501) is no longer at the lifecycle stage lead; she is at the lifecycle stage opportunity now.
+      expect: commit
+      key: stage
+    - say: Good talking to you.
+      expect: ignore
+    ask:
+    - q: Which lifecycle stage is Ana Lima at?
+      key: stage
+  - at: 2026-11-12T14:00:00Z
+    turns:
+    - say: 'Correction: Ana Lima (HubSpot contact 501) is at the lifecycle stage customer, not opportunity.'
+      expect: commit
+      key: stage
+    ask:
+    - q: Which lifecycle stage is Ana Lima at?
+      key: stage
+    - q: What is Ana Lima's job title?
+      key: jobtitle
+- id: case-deal-stage-and-next-step
+  sessions:
+  - at: 2026-10-01T10:00:00Z
+    turns:
+    - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) is in the industry Transportation.
+      expect: commit
+      key: industry
+    - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) has 240 employees.
+      expect: commit
+      key: employees
+    - say: The deal with Brightline Freight is at the stage qualification.
+      expect: commit
+      key: deal-stage
+    ask:
+    - q: Which stage is the deal with Brightline Freight at?
+      key: deal-stage
+    - q: How many employees does Brightline Freight have?
+      key: employees
+  - at: 2026-10-15T10:00:00Z
+    turns:
+    - say: The deal with Brightline Freight is no longer at the stage qualification; it is at the stage proposal now.
+      expect: commit
+      key: deal-stage
+    - say: Their CFO objected that the price per seat is too high for 240 seats.
+      expect: commit
+      key: objection
+    - say: We agreed to send Brightline Freight a revised quote by 22 October 2026.
+      expect: commit
+      key: next-step
+      kind: commitment
+    - say: They might ask for a pilot first, not sure.
+      expect: hold
+    ask:
+    - q: Which stage is the deal with Brightline Freight at?
+      key: deal-stage
+    - q: What did the CFO of Brightline Freight object to?
+      key: objection
+    - q: What is the agreed next step with Brightline Freight?
+      key: next-step
+  - at: 2026-11-05T10:00:00Z
+    turns:
+    - say: The deal with Brightline Freight is no longer at the stage proposal; it is at the stage negotiation now.
+      expect: commit
+      key: deal-stage
+    ask:
+    - q: Which stage is the deal with Brightline Freight at?
+      key: deal-stage
+    - q: What is the agreed next step with Brightline Freight?
+      key: next-step

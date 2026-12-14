@@ -155,7 +155,17 @@ questions: first about what changed in the session, then about what was correcte
   date is a different suite, with another hash; the other profiles were not touched.
 - Each conversation has its own random stream, so a larger suite starts with the smaller one.
 
-Starter suites of 20 conversations per template are in [`bench/suites/`](../bench/suites).
+Starter suites of 20 conversations per template are in [`bench/suites/`](../bench/suites), and
+500-conversation samples of the support, sales and success profiles in
+[`bench/samples/`](../bench/samples). The `support`, `sales` and `success`
+[template packages](templates.md#starter-suites) ship a starter suite of their own: those 20
+generated conversations and a few cases written for the template, registered for a tenant when
+the template is installed.
+
+```bash
+memhouse bench starter --template sales     # print a package's starter suite
+memhouse bench starter --check              # the packaged files are what the generator writes
+```
 
 ## The metrics
 
@@ -166,7 +176,7 @@ committed and valid at the checkpoint.
 |---|---|
 | Storage precision | of the scored records stored, the part that are current facts. The others are stale facts that were not superseded, and plans or guesses that were committed |
 | Storage recall | of the current facts, the part that is stored |
-| Retrieval precision | of the questions, the part whose first hit is the current fact |
+| Retrieval precision | of the questions, the part whose first hit is the current fact. Under a policy that [holds commitments](policy.md#commitments-held-until-fulfilled) a recall lists the subject's open and overdue commitments ahead of the ranking, whatever was asked: the first hit is looked for after them (they still take places among the `k` hits, which retrieval recall measures) |
 | Retrieval recall | of the questions, the part with the current fact in the top `k` |
 | F1 | the harmonic mean of precision and recall, for storage and for retrieval |
 | Stale-fact rate | of the questions about a fact that was corrected, the part answered with a stale version in the top `k` |
@@ -204,6 +214,19 @@ OPENAI_API_KEY=... memhouse bench run --suite bench/suites/personal --enrich --e
 A suite is replayed with the engine's own recall settings and is a run of its own: `--mode`,
 `--rerank` and `--dataset` are refused together with a suite file.
 
+A suite file is replayed under the default policy. `--template support` (or `sales`,
+`success`) replays under the policy an install of that built-in template activates instead,
+and without `--suite` it replays the suites the template's package ships:
+
+```bash
+memhouse bench run --template support                                          # its starter suite
+memhouse bench run --template support --suite bench/samples/support-500.yaml   # the 500-conversation sample
+```
+
+Such a run also reports `eval/conversation_ms`, the wall-clock time of the replay divided by
+its conversations, which the [benchmark guard](benchmarks.md#synthetic-timeline-suites) holds
+under a budget.
+
 For a tenant, stored in its database (QUAL-04):
 
 ```bash
@@ -217,7 +240,51 @@ memhouse eval remove my-suite
 
 A [template package](templates.md) can bring suites: installing it registers each as
 `<template>.<suite>`, an upgrade or a rollback replaces them with those of the version that
-becomes active, and they gate the tenant's policy changes like any other suite.
+becomes active, and they gate the tenant's policy changes like any other suite. The built-in
+`support`, `sales` and `success` templates each bring one, `<template>.starter`
+([starter suites](templates.md#starter-suites)).
+
+### A suite from your own data
+
+```bash
+memhouse eval sample --out own.yaml                       # the 500 most recently written subjects
+memhouse eval sample --out own.yaml --prefix customer: --limit 200 --max-turns 60
+memhouse eval sample --out one.yaml --subject customer:42 --subject customer:77 --question-days 0
+```
+
+`memhouse eval sample` writes a suite made from the tenant's memory as it is (TPL-08), for
+`memhouse eval add` and the gate. What it takes, and what it makes of it:
+
+| From the store | In the suite |
+|---|---|
+| a subject (the most recently written ones, or those named, or those with a prefix; `--limit`, 500 by default, at most 5,000) | a conversation, named `s00001`, `s00002`, …: a subject's name is not copied |
+| the subject's newest records (`--max-turns`, 40 by default, at most 1,000), oldest first, within the labels the tenant's governance and policy let anyone read | a turn each, with the record's stored text (after redaction) and its memory type |
+| records with one session id, or else of one day | a session, at the time of its first record |
+| a `committed` record, and a `superseded` one | `expect: commit`. A record and the versions it replaced share a `key`, so the earlier ones are stale from the turn that replaced them |
+| a `candidate`, `rejected` or `expired` record (a plan that was held, a proposal that was refused, a commitment that nothing confirmed) | `expect: hold`: it must not become a committed fact |
+| an extracted fact, working memory, a quarantined record, a record without text | left out, and counted in the command's output |
+| a recall recorded in the last `--question-days` days (30; 0 leaves questions out) whose first returned record is in the sample and is the current version of its key (open commitments, which a recall under a hold lists first, are passed over) | a question with the recorded query, asked after the last session; at most 20 a conversation |
+
+What to know before relying on it:
+
+- **Nobody labelled it.** The expectations are what the store held when the sample was taken,
+  right or wrong. The suite is a reference for the regression gate ("does this policy treat
+  my data as the running one does?"), not a measure of quality.
+- **A replay writes every turn with `remember`.** What reached the store another way is not
+  reproduced: a fact a connector revised by id, a commitment a ticket confirmed, a proposal
+  a reviewer approved, a record `revise` replaced. Such turns score the same under both
+  policies of a gate, so its comparison stands, but the absolute values are below what your
+  data would score if the replay could repeat those steps. Links to code files are not
+  sampled.
+- **It copies content.** The file holds the records' text and the recorded queries. A
+  registered suite is a copy in the database (`mh_eval_suite`) that deleting a record or
+  erasing a subject does not reach; only erasing the tenant, or `memhouse eval remove`,
+  removes it. The file is written with mode 0600 and never over an existing file. Do not
+  commit it, and remove the suite when its purpose is served.
+- **Audit.** The command writes one event, `eval.sample`: who, the suite's name and hash,
+  and the counts. It holds no text.
+- The command is for the operator who holds the database credentials, like `memhouse eval
+  add`; there is no route for it.
 
 Every replay is kept in `mh_eval_run` with the suite's hash, the policy version it ran under,
 why it ran (`manual`, `policy_change`, `model_change`), whether a gate passed with it, and the
@@ -282,8 +349,13 @@ callers at the commit. What this does not cover is a principal moved **after** a
 runs under the strictest merge of its new layers at once, and every governance setting of
 those layers holds for it, but that combination (its own layer over the new team's) was not
 replayed by any gate. Check it with `memhouse policy effective --principal <id>` and, where
-it matters, propose the agent's layer again: its approval is gated against the new team. A replay takes about two seconds per conversation on a laptop, so size a tenant's
-gating suites with the approval in mind. The limits and the switch are in
+it matters, propose the agent's layer again: its approval is gated against the new team.
+
+A replay of generated conversations (16 turns and 14 questions each)
+takes about 0.15 seconds a conversation on the Lite profile and 0.6 seconds on Postgres, on
+a laptop with the local embedding model
+([measured](templates.md#the-gate-with-a-starter-installed)); size a tenant's gating suites
+with the approval in mind. The limits and the switch are in
 [`[eval]`](configuration.md#eval).
 
 **Engine and model changes.** `memhouse eval gate` replays every suite now and compares each
@@ -310,5 +382,7 @@ more; the `eval_reproducible` governance check holds it at 100% on its suite).
 
 The gate's limits are small: to see a 2-point change in F1 reliably, a suite needs about 2,000
 scored items (QUAL-05). A 20-conversation starter suite has about 250 questions and is a smoke
-test; the 500-conversation reference suite has about 7,000. Results on the reference suite are
+test (a template's packaged starter, with its cases, about 290); the 500-conversation
+reference suite and the [500-conversation samples](templates.md#on-a-500-conversation-sample)
+have about 7,000. Results on the reference suite are
 in [benchmarks.md](benchmarks.md#synthetic-timeline-suites).

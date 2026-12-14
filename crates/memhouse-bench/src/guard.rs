@@ -82,6 +82,10 @@ pub struct CheckBase {
     /// Keeps millisecond-scale timings from failing on scheduler noise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rise: Option<f64>,
+    /// Fail if the value is above this, whatever the baseline: a budget (the time a replay may
+    /// take per conversation). `--update` records the value as the baseline and keeps the budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
 }
 
 #[derive(Parser)]
@@ -112,6 +116,9 @@ fn metric(s: &Summary, name: &str) -> Option<f64> {
 }
 
 fn judge(c: &CheckBase, v: Option<f64>) -> (String, bool) {
+    if let (Some(v), Some(max)) = (v, c.max) {
+        return (format!("≤ {max:.1}"), v <= max);
+    }
     match (v, c.max_drop, c.max_rise_pct) {
         (None, _, _) => ("metric missing".into(), false),
         (Some(v), Some(d), _) => (format!("≥ {:.4}", c.baseline - d), v >= c.baseline - d - 1e-9),
@@ -392,7 +399,7 @@ mod tests {
     /// quality metrics are missing (and fail too); allowed, they are scored and the row still fails.
     #[test]
     fn a_run_with_degraded_recalls_fails_the_guard() {
-        let quality = CheckBase { metric: "session/recall_all@5".into(), baseline: 0.2, max_drop: Some(0.1), max_rise_pct: None, min_rise: None };
+        let quality = CheckBase { metric: "session/recall_all@5".into(), baseline: 0.2, max_drop: Some(0.1), max_rise_pct: None, min_rise: None, max: None };
         let clean = a_run(0, false);
         assert!(degraded_row("locomo", &clean).is_none() && judge(&quality, metric(&clean, &quality.metric)).1);
 
@@ -413,6 +420,17 @@ mod tests {
         assert!(degraded_row("locomo", &allowed).is_some_and(|r| !r.pass));
         let md = crate::report::markdown(&allowed);
         assert!(md.contains("scored as they came back (`--allow-degraded`)") && md.contains("## Retrieval quality"), "{md}");
+    }
+
+    /// G24 (TPL-08): a budget is an absolute limit, whatever the baseline says, and a missing
+    /// value fails it like any other check.
+    #[test]
+    fn a_budget_fails_above_its_limit_whatever_the_baseline() {
+        let budget = |baseline: f64| CheckBase { metric: crate::suites::CONVERSATION_MS.into(), baseline, max_drop: None, max_rise_pct: None, min_rise: None, max: Some(1200.0) };
+        assert_eq!(judge(&budget(170.0), Some(1199.0)), ("≤ 1200.0".to_string(), true));
+        assert!(!judge(&budget(170.0), Some(1201.0)).1 && !judge(&budget(5000.0), Some(1201.0)).1);
+        assert!(!judge(&budget(170.0), None).1);
+        assert!(is_latency(crate::suites::CONVERSATION_MS), "a timing: rerun once when it alone fails, and not gated under --skip-latency");
     }
 
     #[test]

@@ -42,6 +42,35 @@ pub enum EvalCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Build a suite from a sample of the tenant's own memory: each sampled subject is a
+    /// conversation, each record a turn that expects what the store did with it, each recorded
+    /// recall a question. The file holds the records' text: see docs/evaluation.md
+    Sample {
+        /// Write the suite here as YAML
+        #[arg(long)]
+        out: PathBuf,
+        /// Only these subjects (repeat the option); default: the most recently written ones
+        #[arg(long = "subject")]
+        subjects: Vec<String>,
+        /// Only subjects that start with this, e.g. `customer:`
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Subjects to take, each one conversation
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        /// Records to take of a subject, its newest
+        #[arg(long, default_value_t = 40)]
+        max_turns: usize,
+        /// Take questions from the recalls recorded in the last so many days (0: none)
+        #[arg(long, default_value_t = 30)]
+        question_days: i64,
+        /// The suite's name
+        #[arg(long, default_value = "own-sample")]
+        name: String,
+        /// Who samples (default: cli:$USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
     /// The regression gate for an engine or model change: replay every suite and compare with
     /// its last stored replay; exits with status 1 if quality fell past the limits
     Gate,
@@ -121,6 +150,32 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: EvalCmd) -> anyhow::
                 }
             }
         }
+        EvalCmd::Sample { out, subjects, prefix, limit, max_turns, question_days, name, by } => {
+            // Refused before anything is read: a sample is never written over a file.
+            anyhow::ensure!(!out.exists(), "{} exists: a sample is not written over a file", out.display());
+            let opts = memhouse_core::eval::SampleOptions { name, subjects, prefix, limit, max_turns, question_days };
+            let s = eng.eval_sample(&tenant, &opts, &who(by)).await?;
+            let yaml = memhouse_bench::suites::to_yaml(&s.suite)?;
+            write_private(&out, &yaml)?;
+            println!(
+                "✓ suite {} written to {}: {} subjects, {} records, {} questions from recorded recalls (hash {})",
+                s.suite.name,
+                out.display(),
+                s.subjects,
+                s.records,
+                s.questions,
+                &s.hash[..12]
+            );
+            if !s.skipped.is_empty() {
+                println!("  left out: {}", s.skipped.iter().map(|(why, n)| format!("{n} {why}")).collect::<Vec<_>>().join(", "));
+            }
+            println!("  the file holds the text of those records and the recorded questions: keep it where the tenant's data may be");
+            println!(
+                "  `memhouse eval add {}` registers it; a registered suite is a copy that deleting a record or a subject does not reach (`memhouse eval remove {}`)",
+                out.display(),
+                s.suite.name
+            );
+        }
         EvalCmd::Gate => match eng.eval_gate_now(&tenant).await? {
             None => println!("nothing to compare with yet: the replays were stored as the reference"),
             Some(report) => {
@@ -131,5 +186,20 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: EvalCmd) -> anyhow::
             }
         },
     }
+    Ok(())
+}
+
+/// Write a sampled suite for its owner only: it holds memory content.
+fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+    file.write_all(text.as_bytes())?;
     Ok(())
 }
