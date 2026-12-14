@@ -1369,13 +1369,20 @@ async fn a_template_commands_layer_condition_is_of_the_read_its_conflicts_are_fr
     assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![])));
     says(e.template_commit(plan).await, "the tenant's team and agent policy layers changed");
 
-    // An upgrade the team's layer does not conflict with, then its rollback: the target
-    // (the first policy, 4000) overrides nothing of the team's 3000.
-    let plain = package("helpdesk", "2.0.0", Some("write_gate:\n  max_content_chars: 3500\n"), &["basics"], Some(&key));
+    // An upgrade the team's layer does not conflict with (5000 over the team's 3000). The
+    // condition is the team layer's activation, not only its version.
+    let team_at = |e: Engine| async move { memhouse_core::template_install::PolicyBase::of(e.policy_source.history_in(T, "team:support", 1).await.unwrap().first()).unwrap() };
+    let plain = package("helpdesk", "2.0.0", Some("write_gate:\n  max_content_chars: 5000\n"), &["basics"], Some(&key));
     arm(0);
     let plan = e.template_plan(T, &plain, "ops:ada", STRICT, true).await.unwrap();
-    assert_eq!(plan.commit.if_layers, Some(vec![("team:support".to_string(), rec.version)]));
+    let at = team_at(e.clone()).await;
+    assert_eq!((at.version, plan.commit.if_layers.clone()), (Some(rec.version), Some(vec![("team:support".to_string(), at)])));
     e.template_commit(plan).await.unwrap();
+    // The team then sets 4500, under the tenant's 5000. A rollback of the upgrade goes back
+    // to the first policy (4000), which overrides that setting (finding 4906900988: a
+    // rollback that overrides nothing would pass these checks without writing `overridden`).
+    let rec = e.policy_propose(T, &team(4500), "ops:dee", None).await.unwrap();
+    e.policy_approve(T, rec.version, "ops:dee").await.unwrap();
     // The rollback reads the layers once, for its conflicts and its condition; when that
     // read missed the team layer, the commit is refused instead of written with an audit
     // event that names nothing overridden.
@@ -1383,9 +1390,26 @@ async fn a_template_commands_layer_condition_is_of_the_read_its_conflicts_are_fr
     let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
     assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![])));
     says(e.template_commit(plan).await, "the tenant's team and agent policy layers changed");
+    let rollbacks =
+        |e: Engine| async move { e.store.audit_log(T, 10_000).await.unwrap().into_iter().filter(|a| a.action == "policy.rollback").map(|a| a.detail).collect::<Vec<_>>() };
+    assert!(rollbacks(e.clone()).await.is_empty(), "the refused commit wrote no audit event");
     arm(0);
     let plan = e.template_rollback_plan(T, "helpdesk", "ops:cy").await.unwrap();
-    assert_eq!((reads.reads.load(SeqCst), plan.commit.if_layers.clone()), (1, Some(vec![("team:support".to_string(), rec.version)])));
+    let at = team_at(e.clone()).await;
+    assert_eq!((reads.reads.load(SeqCst), at.version, plan.commit.if_layers.clone()), (1, Some(rec.version), Some(vec![("team:support".to_string(), at)])));
     let r = e.template_commit(plan).await.unwrap();
     assert_eq!((r.policy.as_str(), r.policy_version), ("rolled_back", Some(org1)));
+    // The override does not hold the rollback up, and its audit event records it: which
+    // field, of which layer, and that the tenant's policy wins. The value that wins is the
+    // spec's the event goes back to (`to`): 4000, which is what the team's callers now run.
+    let events = rollbacks(e.clone()).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0]["to"].clone(), events[0]["layer"].clone()), (serde_json::json!(org1), serde_json::json!("org")));
+    assert_eq!(
+        events[0]["overridden"],
+        serde_json::json!([{ "path": "write_gate.max_content_chars", "upper": "org", "lower": "team:support", "rule": "overridden", "winner": "org" }]),
+        "{events:?}"
+    );
+    let team_only = e.policy_effective(T, Some("support"), None).await.unwrap();
+    assert_eq!(team_only.policy.policy.write_gate.max_content_chars, 4000);
 }

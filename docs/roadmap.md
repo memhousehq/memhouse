@@ -3620,8 +3620,13 @@ hosted checks; what changed:
     throwaway SQLite file, not on Postgres; their automated test
     covers what needs no database, and the engine functions they call are what the other
     tests run. Two approvals in different layers at the same moment: since the review of this
-    part each is written only while the layers are the ones it was checked against, so the
-    second is refused with `409` and made again; the merge takes the strictest value either way.
+    part each is written only while the layers are the ones it was checked against (each by
+    its last activation; an agent's layer also only while the agent is in the team it was
+    checked in), so the second is refused with `409` and made again; the merge takes the
+    strictest value either way. A principal moved to another team is not a policy command and
+    is not gated: it runs under the strictest merge of its new layers at once, an upper
+    layer's approval having reported what it overrides in every agent's layer whoever is in
+    which team, and the combination is not replayed by the regression gate ([policy.md](policy.md#conflicts)).
     Background work without a caller (enrichment, retention, staleness) and the choice of a
     type's approver at review time follow the tenant's policy, not the author's layer. The
     console shows the org layer only. A template install cannot acknowledge an override of a

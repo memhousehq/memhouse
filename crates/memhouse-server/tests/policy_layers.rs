@@ -196,6 +196,21 @@ async fn an_empty_layer_selector_is_an_invalid_request_on_every_route() {
     }
     let (status, e) = call(&router, "POST", "/v1/policies/diff", BOOTSTRAP, Some(json!({ "team": "", "to": "default" }))).await;
     refused(status, &e, "diff");
+    // A comparison within a layer takes no operand of another layer (finding 4906900956):
+    // the tenant's version under a team's selector, and a draft scoped to another team.
+    let sales = json!({ "name": "limits", "scope": { "tenant": tenant, "team": "sales" }, "write_gate": { "max_content_chars": 1000 } });
+    for (body, of) in [
+        (json!({ "team": "support", "to": "1" }), "org"),
+        (json!({ "team": "support", "from": "1", "to": "2" }), "org"),
+        (json!({ "team": "support", "spec": sales }), "team:sales"),
+    ] {
+        let (status, e) = call(&router, "POST", "/v1/policies/diff", BOOTSTRAP, Some(body.clone())).await;
+        assert_eq!((status, &e["code"]), (400, &json!("invalid_request")), "{body}: {e}");
+        let text = e["error"].as_str().unwrap_or_default();
+        assert!(text.contains(&format!("is of the {of} layer")) && text.contains("within the team:support layer"), "{body}: {e}");
+    }
+    let (status, d) = call(&router, "POST", "/v1/policies/diff", BOOTSTRAP, Some(json!({ "team": "support", "from": "default", "to": "2" }))).await;
+    assert_eq!(status, 200, "{d}");
     // Query parameters.
     for path in [
         "/v1/policies?team=",

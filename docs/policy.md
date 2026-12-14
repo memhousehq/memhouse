@@ -337,7 +337,7 @@ A tenant's policy has up to three layers (POL-06):
 | Layer | Its spec says | Applies to |
 |---|---|---|
 | **org** | `[scope] tenant = "default"` | every caller of the tenant. This is the tenant-wide policy described above, and what a [template package](templates.md) installs |
-| **team** | `[scope] tenant = "default"`, `team = "support"` | the principals whose `team` attribute is `support` (`memhouse principal add … --team support`, or `team` in `POST /v1/principals`) |
+| **team** | `[scope] tenant = "default"`, `team = "support"` | the principals whose `team` attribute is `support` (`memhouse principal add … --team support`, or `team` in `POST /v1/principals`). A team id has one form, without spaces around it: a principal's team is stored trimmed (one of spaces only is refused, an empty one is no team), and a team stored with spaces before that is compared trimmed everywhere, by the engine and by the reports alike |
 | **agent** | `[scope] tenant = "default"`, `agent = "agent:support-bot"` | the principal with that id |
 
 "Org" is the tenant: MemHouse has no level above a tenant. A principal has one team, so a caller
@@ -389,10 +389,21 @@ caller under none of them, run the tenant's policy itself, with the version it a
 
 Where a layer applies: the write gate and the admission decision, the kinds, size, labels and
 redaction of a write (also when the queued write is processed later), the labels a read may
-return and how a recall ranks. A queued record that is longer than the limit a layer has set
-since it was queued is rejected by the worker (`memory.reject`, with the limit in its reason),
-not committed; a queued round of a conversation is not, as its admission cuts a round to the
-limit instead of refusing it. A layer follows the authenticated principal. If the principal's
+return and how a recall ranks. A queued record of `remember`, `revise` or a promotion that
+is longer than the limit a layer has set since it was queued is rejected by the worker
+(`memory.reject`, with the limit in its reason), not committed. The length compared is the
+one admission measured, of the content before redaction (the count is queued with the
+record, the unredacted text is not), so a record that admission accepted is never rejected
+because a redaction marker is longer than what it replaced; a record queued before the count
+was kept is not checked again. The rejected record is marked (`rejected_for` in its
+metadata), and does not answer a later write of the same content as its duplicate: once the
+limit allows the content, it is written as a new record. Records rejected for another reason
+(what they hold, where they come from) are still returned as the duplicate, since the same
+content would be rejected again. A queued round of a conversation (`ingest`) is **not**
+checked again by the worker: admission cuts a round to the limit in force then instead of
+refusing it, and cutting it again later would change the content its hash is of, so a round
+queued under a higher limit is stored at the length it was admitted with. A layer follows the
+authenticated principal. If the principal's
 team cannot be read (the store fails), the operation fails with the store's error instead of
 running under the tenant's policy without the team's layer, and the failure is not remembered:
 the next operation asks again. Background work that has no caller (enrichment, retention,
@@ -400,9 +411,15 @@ staleness) runs under the tenant's policy.
 
 ### Conflicts
 
-A **conflict** is a field that two layers both set, with different values. The compiler finds
-them when a layer is validated, proposed or approved, against the layers active at that moment,
-and reports each one with both values, the rule that decides and the layer that wins:
+A **conflict** is a field that two layers both set, with different values: a pair of layers,
+compared by what each of the two declares. Two layers that declare the same value do not
+conflict, whatever a layer between them adds (the tenant and an agent that both deny the
+label `hr` are no pair because the agent's team also denies `legal`; the list that runs,
+`hr` and `legal`, is the `effective` value of the pairs the team is part of). The compiler
+finds them when a layer is validated, proposed or approved, against the layers active at that
+moment, and reports each one with both values, the rule that decides and the layer that wins.
+A spec is reported against **every** layer above it: an agent's against the tenant's policy
+and against its team's.
 
 ```text
 $ memhouse policy validate support.toml --team support
@@ -430,24 +447,42 @@ conflicts with other layers (3):
 | `strictest` | a lower layer tightens a governance setting further | reported; the lower layer's value runs for its callers |
 | `most_specific` | two layers set a tuning setting | reported; the more specific layer's value runs for its callers |
 | `refused` | the spec being compiled would loosen a layer above it | a violation: the spec does not compile, nothing is stored, the refusal is audited (`policy.reject`) |
-| `overridden` | a layer that is **already active** is looser than a layer above it, because the upper layer changed | reported with the upper layer's proposal; its approval needs `--accept-conflicts`; the upper layer's value runs |
+| `overridden` | a layer that is **already active** is looser than a layer above it, because the upper layer changed | reported with the upper layer's proposal; its approval needs `--accept-conflicts`; the upper layer's value runs. With `potential: true`: the lower layer is an agent's that is not in the upper layer's team now (see below); reported and recorded, no acknowledgement needed |
 
 The conflicts found at a proposal are kept with the version (`conflicts` of the spec record,
 shown by `memhouse policy show 7` and `policy status`), so the approver reads them. Approval
 compiles again against the layers as they are then.
 
-The report of the active layers (`memhouse policy conflicts`, and the `conflicts` of
-`policy effective`) has every pair of layers that set a field differently: with a team's layer
-between them, the tenant's value and the agent's are a pair of their own. Such a pair carries
-the rule between the two, and as `winner` and `effective` what runs for the caller under all
-its layers.
+Whether a spec is `refused` is decided against what runs above its layer (the effective
+policy there); which layers it is reported against, and with which values, is by what each
+layer declares.
+
+The reports of the active layers (`memhouse policy conflicts`, and the `conflicts` of
+`policy effective`) have every pair of layers that set a field differently: with a team's layer
+between them, the tenant's value and the agent's are a pair of their own. A pair carries its
+two declared values and the rule between the two. Its `winner` and `effective` are what runs
+for the caller the report is for: in `policy effective` for an agent, every pair (the
+tenant's and the team's too) shows the layer and the value of the agent's merged policy, so
+with `ranking.default_k` 8 for the tenant, 12 for the team and 4 for the agent, all three
+pairs say the agent wins with 4, and the same tenant and team pair says the team wins with
+12 in `policy effective --team support`. `memhouse policy conflicts` shows each pair as it
+stands for the callers of its lower layer.
 
 An approval is one transaction: the approval, the activation and their audit events
 (`policy.gate`, `policy.approve` with the conflicts and what was accepted) are written
 together or not at all, and only while the tenant's active layers are the ones the check
-read. If another layer was approved or rolled back in between, the approval answers `409`,
-changes nothing, and is made again against the layers as they are, so a version never becomes
-active over a setting it overrides without that acknowledgement. A proposal and its
+read: every layer by its last **activation**, not only by the version it has active, so a
+layer that was left and activated again in between (the same version, a new activation) also
+refuses it. If another layer was approved or rolled back in between, the approval answers
+`409`, changes nothing, and is made again against the layers as they are, so a version never
+becomes active over a setting it overrides without that acknowledgement. A command in an
+**agent's** layer (an approval, a rollback, a reset to `default`) is also held to the agent's
+team: the team decides which layer is above the agent's, so the store reads the principal
+again inside the transaction, and if the agent was moved to another team since the command
+checked it, the command answers `409` and changes nothing. A team's or agent's layer reset to
+`default` answers with the policy its callers inherit, and is held to the layers that policy
+was read from in the same way, so the answer and the `policy.rollback` event name the policy
+that runs; a reset of the tenant's policy depends on no layer. A proposal and its
 `policy.propose` event are written together too, and so are a rollback and its
 `policy.rollback` event: a rollback is written only over the activation it was prepared from,
 so of two rollbacks prepared from the same state the second is refused and told what is
@@ -470,7 +505,40 @@ Change those layers, or approve with --accept-conflicts (`accept_conflicts=true`
 
 The approval's audit event lists what was accepted. From then on the stricter upper value runs
 for the lower layer's callers, and `memhouse policy status` shows the lower layer with its
-overridden settings. A rollback of an
+overridden settings.
+
+**Which lower layers an approval looks at** does not depend on who is in which team at that
+moment, because a principal can be moved to another team later without any policy command:
+
+- The **tenant's policy** is compared with every active team layer and with every active
+  agent layer directly. An agent's layer is not looked at through its team's: where the team
+  is stricter than both, the tenant's new value still overrides the agent's as a pair, the
+  proposal reports it, and the approval needs `--accept-conflicts` for it. (A
+  [template](templates.md) install, which cannot accept conflicts, is refused in that case.)
+- A **team's layer** is compared with every active agent layer of the tenant. For an agent
+  that is in the team, an override needs `--accept-conflicts`. For an agent that is not, the
+  override is reported with `potential: true` ("applies if the agent is or becomes a
+  member"), kept with the version and written into the `policy.approve` event's `conflicts`,
+  and needs **no** acknowledgement: nothing is overridden until the agent joins.
+
+So a later move between teams never brings an override into force that the approval of the
+upper layer did not report, and the layers' activations are everything an approval of the
+tenant's policy depends on.
+
+**What a move between teams is not checked for.** Moving a principal (`memhouse principal
+add … --team`, `POST /v1/principals`) is not a policy command. The principal runs under the
+strictest merge of its new layers at once: every governance setting of the new team's layer
+holds for it from the next request (within the cache's refresh time on other nodes), whatever
+its own layer says, and `policy conflicts`, `policy status` and `policy effective` show what
+is overridden. What a move is not is a review: an agent's own layer that is looser than its
+new team's is overridden without an approval asking for it (the team's approvals recorded it
+as `potential`); tuning settings follow the most specific layer as always; and the
+combination of the agent's layer with its new team's was not replayed by the regression gate
+(see [the gate and layers](evaluation.md#the-regression-gate)). Serialising principal updates
+with every policy approval of the tenant is not done; the one point where a move would change
+what a command decided, a command in the agent's own layer, is checked inside its commit as
+described above. On Postgres a principal update takes the tenant's policy lock, so it is
+whole before that check or waits for the commit; on Lite the database has one writer. A rollback of an
 upper layer is not held up this way: it activates at once, and its audit event names what it
 overrides. A version that would loosen the layers above it can't be activated by a rollback of
 its own layer either.
@@ -488,7 +556,10 @@ on that layer; a spec file that names no layer in its `[scope]` takes the flag's
 or `--agent` that is given and empty is refused (`400` for the same field or parameter over
 REST): only a command with neither is about the tenant's policy. In `policy diff` within a
 layer, `default` on either side is that layer removed (what its callers run under without it);
-for the tenant's policy it is the configured default.
+for the tenant's policy it is the configured default. A comparison is within one layer: a
+numbered version, or a spec, that belongs to another layer than the one compared within is
+refused (`400`, naming both layers), with or without `--team`/`--agent` (without them the
+layer is the spec's, or the `--to` version's, own).
 
 ```bash
 memhouse policy validate support.toml --team support       # compiled over the tenant's policy; needs the database
