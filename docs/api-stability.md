@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.15.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.16.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -34,7 +34,17 @@ value of `render_format` on a recall and `instructions` on its answer (absent un
 was asked for); 1.14 added, as preview, `GET /v1/providers` and `GET /v1/providers/{name}/ids`
 for [context providers](providers.md); 1.15 added, as preview, `GET /v1/templates` and
 `POST /v1/templates/{name}/install`, `/upgrade` and `/rollback` for
-[template packages](templates.md). Its contract is [`api/openapi.json`](../api/openapi.json), served at
+[template packages](templates.md); 1.16 added
+[commitments held until fulfilled](policy.md#commitments-held-until-fulfilled) and the
+[org partition](policy.md#the-org-partition): `commitment` and `org` on a recall hit (each
+absent unless it applies), `hold_until_fulfilled`, `default_due_days` and `manual_fulfilment`
+in a policy spec's `types.commitment` (`commitments` in its compiled form, absent unless the
+hold is on), `recall.org_subjects` in a spec and its compiled form (absent when empty),
+`settled` in a provider's sync counters, and `candidate` as the `status` of a review's answer
+for a held commitment that was accepted or reworded. Under a policy with the hold, a recall
+returns the subject's open and recently overdue commitments first, which are `candidate` and
+`expired` records: a client that took every hit for a committed memory must read
+`memory.status` or `commitment` (a tenant gets this only by turning the hold on). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

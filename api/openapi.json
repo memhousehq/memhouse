@@ -248,6 +248,26 @@
         ],
         "type": "object"
       },
+      "CommitmentState": {
+        "description": "What a commitment held here is, as a recall hit says it (`commitment`).",
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "A promise not yet confirmed: the record is a `candidate`. Not a fact.",
+            "type": "string"
+          },
+          {
+            "const": "fulfilled",
+            "description": "Confirmed by its connector (or, where the policy allows, by a reviewer): `committed`.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "Not confirmed by its due date, or cancelled by its connector: `expired`.",
+            "type": "string"
+          }
+        ]
+      },
       "CompiledPolicy": {
         "description": "A compiled policy and the version records and traces are stamped with.",
         "properties": {
@@ -1405,6 +1425,17 @@
       },
       "Hit": {
         "properties": {
+          "commitment": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CommitmentState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set on a commitment that is held until it is fulfilled (TPL-02, TR-TPL-05): `open` (a\npromise not yet confirmed: the record is a `candidate` and must not be read as done),\n`fulfilled` (its connector confirmed it) or `expired` (not confirmed by its due date,\nor cancelled). Open and recently overdue commitments of the subject are listed in every\nrecall, first, soonest due first, not ranked against the query."
+          },
           "exact": {
             "description": "Found by an exact structured-record match (HYB-02), not by similarity.",
             "type": "boolean"
@@ -1418,6 +1449,10 @@
           },
           "memory": {
             "$ref": "#/components/schemas/Memory"
+          },
+          "org": {
+            "description": "From the org partition (`recall.org_subjects` of the policy, TPL-02): the\norganisation's own knowledge, such as a help-centre article, not a memory of the\nrecall's subject. `memory.subject` names where it is kept.",
+            "type": "boolean"
           },
           "rerank_score": {
             "format": "float",
@@ -2164,6 +2199,26 @@
         ],
         "type": "object"
       },
+      "PolicyCommitments": {
+        "description": "How commitments are held where `types.commitment.hold_until_fulfilled` is on: every\ncommitment is stored as a candidate with a due date and becomes `committed` only when the\nconnector of the outside object it names confirms it ([`crate::commitment`]).",
+        "properties": {
+          "default_due_days": {
+            "description": "Days after which a commitment written without a due date is due.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "manual_fulfilment": {
+            "description": "Whether a reviewer's approval fulfils an open commitment. Off: only a connector does.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "default_due_days",
+          "manual_fulfilment"
+        ],
+        "type": "object"
+      },
       "PolicyDiff": {
         "description": "The settings that differ between two compiled policies.",
         "properties": {
@@ -2340,6 +2395,13 @@
             "type": "boolean"
           },
           "denied_labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "org_subjects": {
+            "description": "The org partition: subjects a recall of any other subject also searches (TPL-02).",
             "items": {
               "type": "string"
             },
@@ -2726,6 +2788,16 @@
               "array",
               "null"
             ]
+          },
+          "org_subjects": {
+            "description": "The org partition (TPL-02): subjects that hold the organisation's own knowledge\n(help-centre articles), not a customer's. A recall of any other subject also searches\nthem, for a caller who may read them, and marks what it found there (`org` on the hit).\nAt most 4 subjects, named exactly.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -2934,6 +3006,15 @@
               }
             ]
           },
+          "default_due_days": {
+            "description": "With `hold_until_fulfilled`: days after which a commitment written without a due date\nis due (1 to 3650; 14 when left out).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "gate": {
             "anyOf": [
               {
@@ -2944,6 +3025,20 @@
               }
             ],
             "description": "A gate at least as strict as the type's own (`none` < `source` < `full` = `explicit` <\n`confirmation` < `approval`)."
+          },
+          "hold_until_fulfilled": {
+            "description": "`commitment` only (TPL-02, TR-TPL-05): every commitment is stored as a candidate with\na due date, whoever wrote it, and is committed only when the connector of the outside\nobject it names confirms it; one that is not confirmed by its due date expires.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "manual_fulfilment": {
+            "description": "With `hold_until_fulfilled`: a reviewer's approval fulfils an open commitment. Off by\ndefault: only a connector's confirmation does.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "retention_days": {
             "description": "Days after which records of the type are purged; 0 keeps them. For `episodic`, within\ngovernance's limit. Not for `working`, which expires by `ttl_secs`.",
@@ -3197,6 +3292,17 @@
         "properties": {
           "access": {
             "$ref": "#/components/schemas/PolicyTypeAccess"
+          },
+          "commitments": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyCommitments"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`commitment` only, and only where the policy holds commitments until they are\nfulfilled (TPL-02, TR-TPL-05). Absent otherwise, so a policy without it compiles to\nwhat it compiled to before."
           },
           "gate": {
             "$ref": "#/components/schemas/TypeGate"
@@ -3747,7 +3853,7 @@
             "type": "array"
           },
           "objects": {
-            "description": "The object types to pull; empty is every type the provider knows.",
+            "description": "The object types to pull; empty is every type the provider pulls by default (a type\nthat is opt-in, such as Zendesk's `article`, is pulled only when named here).",
             "items": {
               "type": "string"
             },
@@ -4992,7 +5098,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/MemoryStatus",
-            "description": "`committed`, or `rejected` (also when a revision's predecessor is no longer current)."
+            "description": "`committed`, or `rejected` (also when a revision's predecessor is no longer current);\n`candidate` for a commitment held until fulfilled that the approval accepted as an\nopen promise."
           },
           "superseded": {
             "format": "uuid",
@@ -5538,6 +5644,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "settled": {
+            "default": 0,
+            "description": "Commitments settled by the state of an outside object: fulfilled, cancelled, or\nnoted as reopened (TR-TPL-05).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "skipped": {
             "default": 0,
             "description": "Changes left out because they cannot be mapped (an object type the provider did not\ndeclare, an id that cannot be part of a subject).",
@@ -5621,6 +5734,7 @@
               "not_committed": 0,
               "pages": 0,
               "pulled": 0,
+              "settled": 0,
               "skipped": 0,
               "superseded": 0,
               "suppressed": 0,
@@ -5667,6 +5781,7 @@
               "not_committed": 0,
               "pages": 0,
               "pulled": 0,
+              "settled": 0,
               "skipped": 0,
               "superseded": 0,
               "suppressed": 0,
@@ -6231,7 +6346,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.15.0"
+    "version": "1.16.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -10264,7 +10379,7 @@
     },
     "/v1/recall": {
       "post": {
-        "description": "Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt.",
+        "description": "Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt. Under a policy that holds commitments until they are fulfilled (1.16), the subject's open commitments and those that ran past their due date in the last 30 days are listed first, soonest due first, each marked by `commitment` on the hit (`open`, `expired`; a confirmed one found by the search says `fulfilled`): an open or expired commitment is not a fact. Where the policy names an org partition (`recall.org_subjects`), the organisation's knowledge is searched too for a caller who may recall those subjects, and its hits take the last places, marked `org`.",
         "operationId": "recall",
         "parameters": [
           {
@@ -10470,7 +10585,7 @@
     },
     "/v1/remember": {
       "post": {
-        "description": "Redacts the write, queues it durably and answers at once with the record's id as `candidate` (1.4); the rest of the pipeline (injection screen, statement gate, routing, embedding, deduplication) then runs in the background and the record becomes `committed`, `quarantined` or `rejected`, or stays `candidate` (a plan or a guess). Read the state with `GET /v1/memories/{id}`, or send `wait: true` to answer with the gate's decision. A `503` means nothing was queued: retry with the same idempotency key.",
+        "description": "Redacts the write, queues it durably and answers at once with the record's id as `candidate` (1.4); the rest of the pipeline (injection screen, statement gate, routing, embedding, deduplication) then runs in the background and the record becomes `committed`, `quarantined` or `rejected`, or stays `candidate` (a plan or a guess). Read the state with `GET /v1/memories/{id}`, or send `wait: true` to answer with the gate's decision. Where the tenant's policy holds commitments until they are fulfilled (1.16, `types.commitment.hold_until_fulfilled`), a `commitment` stays `candidate` whoever writes it, with a due date in `metadata.commitment.due_at` (from the write's `metadata.commitment.due_at` or `valid_to`, else the policy's default) and, when the write names it, the outside object that settles it in `metadata.commitment.ref` (`{provider, object, id}` or `provider:object:id`); every other key of `metadata.commitment` is the server's and is dropped from a write, and such a commitment is not written with `supersedes`. A `503` means nothing was queued: retry with the same idempotency key.",
         "operationId": "remember",
         "parameters": [
           {
@@ -10583,7 +10698,7 @@
     },
     "/v1/review": {
       "post": {
-        "description": "For proposals that wait for review: every agent proposal where `access.admission = \"review\"`, and always procedural memory proposed by an agent and taxonomic memory proposed by anyone but an administrator. Needs `memory:review`; taxonomic memory also needs an admin principal. A revision whose predecessor is no longer current is rejected instead of committed.",
+        "description": "For proposals that wait for review: every agent proposal where `access.admission = \"review\"`, and always procedural memory proposed by an agent and taxonomic memory proposed by anyone but an administrator. Needs `memory:review`; taxonomic memory also needs an admin principal. A revision whose predecessor is no longer current is rejected instead of committed. A commitment that is held until its connector confirms it (1.16) is not committed by a review: `commit` on one that waits for a reviewer accepts it as an open promise (the answer's `status` stays `candidate`), `commit` on an open one is `409` unless the policy allows `manual_fulfilment`, and `reject` works as for any candidate.",
         "operationId": "review",
         "parameters": [
           {

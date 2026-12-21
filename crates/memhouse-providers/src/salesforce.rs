@@ -117,9 +117,9 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         kind: KIND,
         objects: vec![
-            ObjectType { name: "account", owns_subject: true, deletions: Deletions::Reported },
-            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported },
-            ObjectType { name: "case", owns_subject: false, deletions: Deletions::Reported },
+            ObjectType { name: "account", owns_subject: true, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "case", owns_subject: false, deletions: Deletions::Reported, settles: false },
         ],
         default_base_url: None,
     }
@@ -209,7 +209,7 @@ pub fn change_of(kind: &str, r: &Value) -> Option<Change> {
         }
         _ => return None,
     }
-    Some(Change::Upsert(ExternalItem { object, owner, updated_at: stamp(r, "SystemModstamp"), facts, partial: false }))
+    Some(Change::Upsert(ExternalItem { object, owner, updated_at: stamp(r, "SystemModstamp"), facts, partial: false, settles: None }))
 }
 
 /// The query of one pull. `fields` is `k.fields`, or `Id` alone where only deletions are learned.

@@ -1150,6 +1150,10 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // policy versioning, and that a template is a tenant's own (G24).
     checks.extend(crate::template_checks::run(engine).await);
 
+    // The support template, version 2: a commitment is not fulfilled before its connector
+    // confirms it, expires when it is due, and help-centre content is the organisation's (G24).
+    checks.extend(crate::support_checks::run(engine).await);
+
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
         engine.forget_subject(None, &s(name), Some("bench".into())).await?;

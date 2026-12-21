@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.15.0";
+pub const API_VERSION: &str = "1.16.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -189,7 +189,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/remember",
             id: "remember",
             summary: "Propose a memory",
-            description: "Redacts the write, queues it durably and answers at once with the record's id as `candidate` (1.4); the rest of the pipeline (injection screen, statement gate, routing, embedding, deduplication) then runs in the background and the record becomes `committed`, `quarantined` or `rejected`, or stays `candidate` (a plan or a guess). Read the state with `GET /v1/memories/{id}`, or send `wait: true` to answer with the gate's decision. A `503` means nothing was queued: retry with the same idempotency key.",
+            description: "Redacts the write, queues it durably and answers at once with the record's id as `candidate` (1.4); the rest of the pipeline (injection screen, statement gate, routing, embedding, deduplication) then runs in the background and the record becomes `committed`, `quarantined` or `rejected`, or stays `candidate` (a plan or a guess). Read the state with `GET /v1/memories/{id}`, or send `wait: true` to answer with the gate's decision. Where the tenant's policy holds commitments until they are fulfilled (1.16, `types.commitment.hold_until_fulfilled`), a `commitment` stays `candidate` whoever writes it, with a due date in `metadata.commitment.due_at` (from the write's `metadata.commitment.due_at` or `valid_to`, else the policy's default) and, when the write names it, the outside object that settles it in `metadata.commitment.ref` (`{provider, object, id}` or `provider:object:id`); every other key of `metadata.commitment` is the server's and is dropped from a write, and such a commitment is not written with `supersedes`. A `503` means nothing was queued: retry with the same idempotency key.",
             tag: "memory",
             stability: Stable,
             body: Some(remember_req.clone()),
@@ -204,7 +204,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/recall",
             id: "recall",
             summary: "Retrieve memories for a context",
-            description: "Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt.",
+            description: "Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt. Under a policy that holds commitments until they are fulfilled (1.16), the subject's open commitments and those that ran past their due date in the last 30 days are listed first, soonest due first, each marked by `commitment` on the hit (`open`, `expired`; a confirmed one found by the search says `fulfilled`): an open or expired commitment is not a fact. Where the policy names an org partition (`recall.org_subjects`), the organisation's knowledge is searched too for a caller who may recall those subjects, and its hits take the last places, marked `org`.",
             tag: "memory",
             stability: Stable,
             body: Some(recall_req),
@@ -315,7 +315,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/review",
             id: "review",
             summary: "Commit or reject a candidate",
-            description: "For proposals that wait for review: every agent proposal where `access.admission = \"review\"`, and always procedural memory proposed by an agent and taxonomic memory proposed by anyone but an administrator. Needs `memory:review`; taxonomic memory also needs an admin principal. A revision whose predecessor is no longer current is rejected instead of committed.",
+            description: "For proposals that wait for review: every agent proposal where `access.admission = \"review\"`, and always procedural memory proposed by an agent and taxonomic memory proposed by anyone but an administrator. Needs `memory:review`; taxonomic memory also needs an admin principal. A revision whose predecessor is no longer current is rejected instead of committed. A commitment that is held until its connector confirms it (1.16) is not committed by a review: `commit` on one that waits for a reviewer accepts it as an open promise (the answer's `status` stays `candidate`), `commit` on an open one is `409` unless the policy allows `manual_fulfilment`, and `reject` works as for any candidate.",
             tag: "memory",
             stability: Stable,
             body: Some(review_req),

@@ -34,7 +34,7 @@ pub enum ProviderCmd {
         /// Subjects are <prefix><object>:<id> (default: "<name>:")
         #[arg(long)]
         subject_prefix: Option<String>,
-        /// Only these object types; repeatable (default: every type the kind knows, see `memhouse provider kinds`)
+        /// Only these object types; repeatable (default: the types the kind pulls unless asked otherwise, see `memhouse provider kinds`; zendesk pulls `article` only when it is named here)
         #[arg(long = "object")]
         objects: Vec<String>,
         /// Time between scheduled syncs, e.g. 15m, 1h (default: [providers] interval_secs)
@@ -217,7 +217,8 @@ fn print_info(p: &ProviderInfo) {
 pub fn kinds() {
     for kind in memhouse_providers::KINDS {
         let d = memhouse_providers::descriptor(kind).expect("a known kind");
-        let objects: Vec<String> = d.objects.iter().map(|o| format!("{}{}", o.name, if o.owns_subject { " (a subject)" } else { "" })).collect();
+        let objects: Vec<String> =
+            d.objects.iter().map(|o| format!("{}{}{}", o.name, if o.owns_subject { " (a subject)" } else { "" }, if o.settles { " (settles commitments)" } else { "" })).collect();
         println!("{kind:<11} {}   base URL: {}", objects.join(", "), d.default_base_url.unwrap_or("the account's own (--base-url)"));
     }
 }

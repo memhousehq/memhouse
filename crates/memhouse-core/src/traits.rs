@@ -884,6 +884,27 @@ pub trait Store: Send + Sync {
     async fn external_id_counts(&self, _tenant: &str, _provider: &str) -> anyhow::Result<Vec<(crate::provider::ExternalStatus, u64)>> {
         Ok(vec![])
     }
+    /// Commitments held until fulfilled (TPL-02, TR-TPL-05): records of kind `commitment`
+    /// that carry the server's mark (`metadata.commitment.held`), in the statuses and under
+    /// the conditions the query gives, soonest due first.
+    async fn commitments(&self, _q: &crate::commitment::CommitmentQuery) -> anyhow::Result<Vec<Memory>> {
+        Ok(vec![])
+    }
+
+    /// Change held commitments, each with its audit event, in one transaction: a change is
+    /// made only if the record is still what the change was planned on (its status and its
+    /// `metadata.commitment`, read again under the transaction's lock), and its event is
+    /// written with it or not at all. With `fence`, nothing is written unless the provider's
+    /// row still carries that lease (a conflict). The ids of the records that were changed.
+    async fn commitments_apply(
+        &self,
+        _tenant: &str,
+        _changes: &[crate::commitment::CommitmentChange],
+        _fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        anyhow::bail!("this store does not hold commitments until they are fulfilled")
+    }
+
     /// The distinct external ids of one object type that have a row that is not a tombstone,
     /// in order, after `after`: what a snapshot of the outside system is compared with.
     async fn external_objects(&self, _tenant: &str, _provider: &str, _object: &str, _after: Option<&str>, _limit: usize) -> anyhow::Result<Vec<String>> {

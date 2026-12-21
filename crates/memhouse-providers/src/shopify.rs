@@ -77,7 +77,7 @@ impl Shopify {
 }
 
 pub fn descriptor() -> Descriptor {
-    Descriptor { kind: KIND, objects: vec![ObjectType { name: "customer", owns_subject: true, deletions: Deletions::Snapshot }], default_base_url: None }
+    Descriptor { kind: KIND, objects: vec![ObjectType { name: "customer", owns_subject: true, deletions: Deletions::Snapshot, settles: false }], default_base_url: None }
 }
 
 /// `page_info` of the `rel="next"` entry of a `Link` header.
@@ -120,7 +120,7 @@ pub fn item_of(c: &Value) -> Option<ExternalItem> {
     } {
         facts.push(ExternalFact::semantic("location", format!("{who} is located in {v}.")));
     }
-    Some(ExternalItem { object: ObjectRef::new("customer", id), owner: None, updated_at: time(c, "updated_at"), facts, partial: false })
+    Some(ExternalItem { object: ObjectRef::new("customer", id), owner: None, updated_at: time(c, "updated_at"), facts, partial: false, settles: None })
 }
 
 /// One page of the listing by id, asked for after the id `since`.

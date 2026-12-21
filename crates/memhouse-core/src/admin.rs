@@ -652,13 +652,17 @@ impl Engine {
                 return Err(error::conflict("the rephrased text is the text of another record; the record under review is unchanged (use another wording, or review that record)"));
             }
         }
+        // A commitment held until fulfilled stays an open promise under its new wording
+        // (TR-TPL-05): the reviewer's wording replaces the record, it does not confirm it.
+        let open = written.status == MemoryStatus::Candidate && self.store.get(tenant, written.id).await?.is_some_and(|w| crate::commitment::is_held(&w));
         let status = match written.status {
             MemoryStatus::Committed => MemoryStatus::Committed,
+            MemoryStatus::Candidate if open => MemoryStatus::Candidate,
             // Held by the statement gate (a plan, a guess): the reviewer's approval commits it.
             MemoryStatus::Candidate => self.admit(tenant, written.id, by).await?.0,
             other => other,
         };
-        if status != MemoryStatus::Committed {
+        if status != MemoryStatus::Committed && !open {
             // The new wording did not pass: it is not left in the queue as a second item.
             if !written.deduplicated {
                 let _ = self.reject(tenant, written.id, by, "a rephrasing the write gate held back").await;

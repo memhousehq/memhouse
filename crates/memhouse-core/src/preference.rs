@@ -180,6 +180,8 @@ mod tests {
             rerank_score: None,
             exact: false,
             working: false,
+            commitment: None,
+            org: false,
             embedding: None,
             features: None,
         }

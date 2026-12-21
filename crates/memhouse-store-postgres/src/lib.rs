@@ -1035,6 +1035,8 @@ fn row_to_hit(r: &PgRow) -> anyhow::Result<Hit> {
         rerank_score: None,
         exact: false,
         working: false,
+        commitment: None,
+        org: false,
         // The exact lookup's rows have no vector column; a vector that is there must decode.
         embedding: match r.try_get::<Option<&[u8]>, _>("emb") {
             Ok(bytes) => bytes.map(vector_from_wire).transpose()?,
@@ -2593,6 +2595,94 @@ impl Store for PgStore {
 
     async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
         self.external_live_objects(tenant, provider, object, after, limit).await
+    }
+
+    async fn commitments(&self, q: &memhouse_core::commitment::CommitmentQuery) -> anyhow::Result<Vec<Memory>> {
+        let statuses: Vec<&str> = q.statuses.iter().map(|s| s.as_str()).collect();
+        let part = |r: &Option<memhouse_core::commitment::CommitmentRef>, f: fn(&memhouse_core::commitment::CommitmentRef) -> &String| r.as_ref().map(|r| f(r).clone());
+        // The mark is the JSON value `true`, not a text that reads "true": compared as JSON.
+        // The due date is a text of one fixed form (`commitment::stamp`): compared byte by
+        // byte it orders as the times do, whatever the database's collation.
+        let rows = sqlx::query(trusted_sql!(
+            "SELECT {COLS} FROM mh_memory m WHERE m.tenant = $1 AND m.kind = 'commitment' AND m.status = ANY($2) \
+             AND m.metadata->'commitment'->'held' = 'true'::jsonb \
+             AND ($3::text IS NULL OR m.subject = $3) \
+             AND ($4::text IS NULL OR (m.metadata->'commitment'->'ref'->>'provider' = $4 AND m.metadata->'commitment'->'ref'->>'object' = $5 \
+                  AND m.metadata->'commitment'->'ref'->>'id' = $6)) \
+             AND ($7::text IS NULL OR (m.metadata->'commitment'->'fulfilled_by'->>'provider' = $7 AND m.metadata->'commitment'->'fulfilled_by'->>'object' = $8 \
+                  AND m.metadata->'commitment'->'fulfilled_by'->>'id' = $9)) \
+             AND (NOT $10 OR m.metadata->'commitment'->'ref' IS NULL) \
+             AND ($11::text IS NULL OR (m.metadata->'commitment'->>'due_at') COLLATE \"C\" < $11) \
+             ORDER BY (m.metadata->'commitment'->>'due_at') COLLATE \"C\", m.id LIMIT $12"
+        ))
+        .bind(&q.tenant)
+        .bind(&statuses)
+        .bind(&q.subject)
+        .bind(part(&q.reference, |r| &r.provider))
+        .bind(part(&q.reference, |r| &r.object))
+        .bind(part(&q.reference, |r| &r.id))
+        .bind(part(&q.fulfilled_by, |r| &r.provider))
+        .bind(part(&q.fulfilled_by, |r| &r.object))
+        .bind(part(&q.fulfilled_by, |r| &r.id))
+        .bind(q.unlinked)
+        .bind(q.due_before.map(memhouse_core::commitment::stamp))
+        .bind(q.limit.clamp(1, 10_000) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    async fn commitments_apply(
+        &self,
+        tenant: &str,
+        changes: &[memhouse_core::commitment::CommitmentChange],
+        fence: Option<&memhouse_core::commitment::ProviderFence>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(f) = fence {
+            // The provider's row is locked for the transaction: its lease cannot be taken
+            // or the provider removed between this look and the writes below.
+            let ours = sqlx::query("SELECT 1 FROM mh_provider WHERE tenant = $1 AND name = $2 AND lease_until = $3 FOR SHARE")
+                .bind(tenant)
+                .bind(&f.provider)
+                .bind(f.lease)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if ours.is_none() {
+                return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: no commitment was settled", f.provider)));
+            }
+        }
+        // Subjects are locked in one order, whatever order the changes came in, so two of
+        // these transactions never wait for each other.
+        let ids: Vec<Uuid> = changes.iter().map(|c| c.id).collect();
+        let mut subjects: Vec<(String, Uuid)> =
+            sqlx::query_as("SELECT subject, id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(&ids).fetch_all(&mut *tx).await?;
+        subjects.sort();
+        let mut done = vec![];
+        for (subject, id) in subjects {
+            let Some(c) = changes.iter().find(|c| c.id == id) else { continue };
+            sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
+            // The record as it is now, under its row lock: what the change was planned on is
+            // compared with this, not with what was read before the transaction.
+            let row: Option<(String, String, serde_json::Value)> =
+                sqlx::query_as("SELECT kind, status, metadata FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+            let Some((kind, status, metadata)) = row else { continue };
+            let (Some(kind), Some(status)) = (MemoryKind::parse(&kind), MemoryStatus::parse(&status)) else { continue };
+            if !c.applies(kind, status, &metadata) {
+                continue;
+            }
+            sqlx::query("UPDATE mh_memory SET status = $3, metadata = $4, updated_at = greatest(now(), created_at) WHERE tenant = $1 AND id = $2")
+                .bind(tenant)
+                .bind(id)
+                .bind(c.to.as_str())
+                .bind(c.metadata(metadata))
+                .execute(&mut *tx)
+                .await?;
+            self.audit_in(&mut tx, tenant, &c.audit).await?;
+            done.push(id);
+        }
+        tx.commit().await?;
+        Ok(done)
     }
 
     async fn template_commit(&self, commit: &memhouse_core::template_install::TemplateCommit) -> anyhow::Result<()> {
