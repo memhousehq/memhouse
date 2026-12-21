@@ -48,7 +48,9 @@ and the existing maintainers agree.
 
 ## Licences
 
-Code is Apache-2.0 and documentation is CC BY 4.0 ([ADR 0001](docs/adr/0001-licence.md)).
+Code is Apache-2.0 and documentation is CC BY 4.0 ([ADR 0001](docs/adr/0001-licence.md)). The one
+exception is `ee/`, which is set aside for commercial features
+([ADR 0009](docs/adr/0009-commercial-directory.md)). Nothing outside it depends on it.
 
 ## Security and conduct
 

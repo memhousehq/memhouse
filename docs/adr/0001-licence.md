@@ -3,7 +3,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Accepted** (confirmed by the founder for publication, 2 November 2026) |
+| Status | **Accepted** (confirmed by the founder for publication, 2 November 2026); [ADR 0009](0009-commercial-directory.md) adds `ee/` |
 | Date | 1 November 2026 |
 | Goal | G02 |
 

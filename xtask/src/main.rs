@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Development tasks for MemHouse (goals G01 and G02 of docs/roadmap.md).
 //!
-//! `cargo xtask ci` is the one local CI entry point: fmt, licence headers, secret scan, the
+//! `cargo xtask ci` is the one local CI entry point: fmt, licence headers and boundary, secret scan, the
 //! generated SDK clients, dependency policy, clippy, unit tests, release build, the end-to-end script, and the benchmark
 //! guard (which includes the governance suite). It stops at the first failing step.
 //! `cargo xtask install-hooks` runs the secret scan before every commit, checks the DCO sign-off on
 //! every commit message, and runs the CI before every `git push`.
 
+mod boundary;
 mod links;
 mod sdk;
 mod secrets;
@@ -22,7 +23,7 @@ const USAGE: &str = "\
 usage: cargo xtask <task> [options]
 
 tasks:
-  ci              fmt, SPDX headers, links, versions, secret scan, generated SDK clients, cargo-deny, clippy, tests, release build, e2e, benchmark guard
+  ci              fmt, SPDX headers, licence boundary, links, versions, secret scan, generated SDK clients, cargo-deny, clippy, tests, release build, e2e, benchmark guard
     --tier <n>      guard tier: 1 (default, free) or 2 (adds cached enrichment, ~$0.01)
     --fix           apply rustfmt, add missing SPDX headers and regenerate the SDK clients instead of checking them
     --skip-e2e      skip scripts/e2e.sh (no Docker needed)
@@ -30,6 +31,7 @@ tasks:
     --skip-latency  report the guard's timings without failing on them (a machine known to be busy);
                     MEMHOUSE_CI_SKIP_LATENCY=1 does the same where no option can be passed (the pre-push hook)
   spdx [--fix]    check (or add) SPDX licence identifiers
+  boundary        check that nothing outside ee/ (commercial features) depends on it
   links           check relative links and #anchors in the Markdown docs
     --external      also list the external links (not fetched)
   sdk [--check]   write the generated SDK clients from api/openapi.json (sdk/python, sdk/typescript),
@@ -60,6 +62,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("ci") => ci(&root, &args[1..]),
         Some("spdx") => spdx_task(&root, args[1..].iter().any(|a| a == "--fix")),
+        Some("boundary") => boundary_task(&root),
         Some("links") => links_task(&root, args[1..].iter().any(|a| a == "--external")),
         Some("sdk") => sdk_task(&root, &args[1..]),
         Some("version") => version_task(&root, &args[1..]),
@@ -128,6 +131,10 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
         let t = Instant::now();
         let ok = spdx_task(root, fix).map_err(|e| eprintln!("{e}")).is_ok();
         record("spdx headers", t, ok)?;
+        eprintln!("\n== licence boundary");
+        let t = Instant::now();
+        let ok = boundary_task(root).map_err(|e| eprintln!("{e}")).is_ok();
+        record("licence boundary", t, ok)?;
         eprintln!("\n== links");
         let t = Instant::now();
         let ok = links_task(root, false).map_err(|e| eprintln!("{e}")).is_ok();
@@ -239,6 +246,19 @@ fn spdx_task(root: &Path, fix: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{} file(s) with a missing or wrong SPDX licence identifier", problems.len()))
+    }
+}
+
+fn boundary_task(root: &Path) -> Result<(), String> {
+    let problems = boundary::check(root, &files(root)?)?;
+    for p in &problems {
+        eprintln!("  {p}");
+    }
+    if problems.is_empty() {
+        eprintln!("licence boundary: ok");
+        Ok(())
+    } else {
+        Err(format!("{} place(s) where the licence boundary of {} is broken (docs/adr/0009-commercial-directory.md)", problems.len(), boundary::DIR))
     }
 }
 

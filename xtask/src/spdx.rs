@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SPDX licence identifiers (RP-03): every source and documentation file names its licence in its
-//! first lines, and the licence must match the file's path: `docs/` is CC-BY-4.0, everything else
-//! Apache-2.0.
+//! first lines, and the licence must match the file's path: `docs/` is CC-BY-4.0, `ee/` is
+//! commercial (ADR 0009), everything else Apache-2.0.
 
 use std::path::Path;
 
@@ -23,7 +23,13 @@ pub fn expected(path: &str) -> Option<&'static str> {
     if !covered || generated {
         return None;
     }
-    Some(if path.starts_with("docs/") { "CC-BY-4.0" } else { "Apache-2.0" })
+    Some(if path.starts_with("docs/") {
+        "CC-BY-4.0"
+    } else if path.starts_with(crate::boundary::DIR) {
+        "LicenseRef-MemHouse-Commercial"
+    } else {
+        "Apache-2.0"
+    })
 }
 
 /// The extension of the file's name (none for `Dockerfile`, or for a dot in a directory's name).
@@ -109,6 +115,7 @@ mod tests {
     fn licence_follows_the_path() {
         assert_eq!(expected("crates/memhouse-core/src/gate.rs"), Some("Apache-2.0"));
         assert_eq!(expected("docs/api.md"), Some("CC-BY-4.0"));
+        assert_eq!(expected("ee/crates/memhouse-ee-x/src/lib.rs"), Some("LicenseRef-MemHouse-Commercial"));
         assert_eq!(expected("sdk/typescript/src/client.ts"), Some("Apache-2.0"));
         assert_eq!(header("sdk/typescript/conformance/driver.mjs", "Apache-2.0"), "// SPDX-License-Identifier: Apache-2.0");
         assert_eq!(expected("Cargo.toml"), None);
