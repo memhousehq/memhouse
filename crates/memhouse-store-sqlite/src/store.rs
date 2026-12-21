@@ -1726,6 +1726,12 @@ impl Store for SqliteStore {
         first(&self.conn(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND id = ?2", [tenant, id.to_string().as_str()], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
     }
 
+    async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        rows(&self.read(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND at >= ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![tenant, us(since), lim(limit)], |r| {
+            Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)
+        })
+    }
+
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
         let before = older_than_days.map(|d| now().saturating_sub(micros(d as i64 * 86_400)));
         exec(&self.conn(), "DELETE FROM mh_recall WHERE tenant = ?1 AND (?2 IS NULL OR acting_user = ?2) AND (?3 IS NULL OR at < ?3)", params![tenant, user, before])

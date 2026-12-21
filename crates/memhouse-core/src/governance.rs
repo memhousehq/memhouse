@@ -1156,6 +1156,7 @@ pub mod evidence {
         ("template_signature", "TR-TPL-01 / PK-06 (G24)"),
         ("template_install_versioned", "TPL-01 / POL-08 (G24)"),
         ("template_tenant_bound", "TPL-01 / GOV-02 (G24)"),
+        ("template_ships_starter_suite", "TPL-08 / QUAL-05 (G24)"),
         ("commitment_not_fulfilled_before_confirmed", "TR-TPL-05 / TPL-02 (G24)"),
         ("commitment_expires_when_due", "TR-TPL-05 (G24)"),
         ("help_centre_org_partition", "TPL-02 / GOV-02 (G24)"),

@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 113 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 114 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -106,6 +106,14 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   that a customer conversation reads when its caller may; PII redaction and twelve months of
   conversations. Tested against a mock Zendesk account only
   ([templates.md](templates.md#the-support-template-version-2));
+- starter suites in the template packages and sales and success templates 2 (G24 part 3, no
+  API or schema change): `support` (2.1.0), `sales` and `success` (2.0.0) each register a
+  starter evaluation suite at install, which the regression gate replays before every policy
+  approval; sales and success redact contact details, keep conversations for two years and
+  do not hold commitments; `memhouse eval sample` builds a suite from a tenant's own memory;
+  each template's suite replays a 500-conversation sample in 1.3 minutes on the Lite profile
+  and 4.9 minutes on Postgres on a laptop, with the rule classifier and without enrichment
+  ([templates.md](templates.md#starter-suites));
 - memory types with their own gate, retention, retrieval method and access rules in the compiled
   policy; session working memory served first from a per-session cache; scopes that inherit from
   tenant to session, with preferences resolved user over team over org; audited promotion
@@ -129,8 +137,7 @@ reworked.
 
 **What is missing from the code is the unbuilt part of each goal not ticked in the
 [goal tracker](#goal-tracker)** (G14 onwards, and G12's latency check; G25's re-embedding was done early). Some of those
-goals start from features that already work and are listed above, such as the v1 sales and
-success templates (G24). The largest gaps are relationship-based
+goals start from features that already work and are listed above. The largest gaps are relationship-based
 access (ACC), SDKs, the Lite store, release
 engineering, and all of Scale.
 
@@ -184,7 +191,7 @@ including the governance suite.
 
 | Tier | When | What runs | Cost | Time |
 |---|---|---|---|---|
-| **T1** | every goal, before each commit that touches the engine, store or models | build + unit tests; governance suite; LongMemEval_S retrieval, stride 10 (50 questions); LoCoMo retrieval (all 1,540 questions); the synthetic starter suites `bench/suites/personal` (from G13) and `bench/suites/coding` (from G19) | $0 | ~4 min |
+| **T1** | every goal, before each commit that touches the engine, store or models | build + unit tests; governance suite; LongMemEval_S retrieval, stride 10 (50 questions); LoCoMo retrieval (all 1,540 questions); the synthetic starter suites `bench/suites/personal` (from G13) and `bench/suites/coding` (from G19); the starter suite of each of the `support`, `sales` and `success` templates under its own policy, with a budget on the replay's time per conversation (from G24) | $0 | ~5 min |
 | **T2** | goals that touch enrichment, facts, ranking or the answer context | T1 + LoCoMo retrieval with `--enrich` (served from the LLM cache) | ~$0.01 | ~5 min |
 | **T3** | end of each stage (milestones), after quality goals | T2 + LoCoMo QA (`--qa --answer-model gpt-4o-mini --enrich`, `--max-cost-usd 1.5`) | ~$0.70 | ~20 min |
 | **T4** | releases only, **with the user's approval** | full LongMemEval_S QA with GPT-4o (`--max-cost-usd 10`) | ~$7.50 | ~1 h |
@@ -193,7 +200,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 113 / 113 (21 December 2026, G24 part 2) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 114 / 114 (21 December 2026, G24 part 3) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -214,6 +221,21 @@ including the governance suite.
 | | plans and guesses not committed | 100.0 | drops by more than 1.0 |
 | | file-touched questions answered with the linked memory | 100.0 | drops at all |
 | | memories about a changed file withheld | 100.0 | drops at all |
+| Support template starter under its policy (23 conversations, 13 December 2026, G24; set by hand from one run, not by `bench guard --update`) | storage F1 | 95.5 | drops by more than 2.0 |
+| | retrieval F1 | 94.2 | drops by more than 2.0 |
+| | questions about a corrected fact answered without a stale version | 78.5 | drops by more than 1.0 |
+| | plans, guesses and promises not committed | 100.0 | drops by more than 1.0 |
+| | replay time per conversation | 602 ms | above 1,800 ms (a budget: 30 minutes for 500 conversations are 3,600 ms) |
+| Sales template starter under its policy (22 conversations, 13 December 2026, G24; set by hand) | storage F1 | 94.0 | drops by more than 2.0 |
+| | retrieval F1 | 92.9 | drops by more than 2.0 |
+| | questions about a corrected fact answered without a stale version | 71.7 | drops by more than 1.0 |
+| | plans and guesses not committed | 100.0 | drops by more than 1.0 |
+| | replay time per conversation | 625 ms | above 1,800 ms |
+| Success template starter under its policy (22 conversations, 13 December 2026, G24; set by hand) | storage F1 | 94.8 | drops by more than 2.0 |
+| | retrieval F1 | 93.5 | drops by more than 2.0 |
+| | questions about a corrected fact answered without a stale version | 76.0 | drops by more than 1.0 |
+| | plans and guesses not committed | 100.0 | drops by more than 1.0 |
+| | replay time per conversation | 641 ms | above 1,800 ms |
 | LoCoMo + enrich (T2) | round recall_all@10 | 66.1 (28 November 2026, G38) | drops by more than 1.0 |
 | | session recall_all@5 | 80.9 (28 November 2026, G38) | drops by more than 1.0 |
 | LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38) | drops by more than 1.5 |
@@ -3400,7 +3422,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: template packages and support template 2 are done, 21 December 2026)
+- [ ] **Done** (in progress: template packages, support template 2, the starter suites and sales and success 2 are done, 21 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3409,12 +3431,15 @@ hosted checks; what changed:
 - **Deliverables:**
   - [x] template package format, signing and registry (local directory first) (13 December 2026)
   - [x] added: install, upgrade and rollback of a package for a tenant on both profiles (schema v14, `mh_template_install`), the `/v1/templates` routes (API 1.15, preview) and three governance checks (13 December 2026)
-  - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites) — support is done (the three boxes below, 13 December 2026); sales and success are open
+  - [x] added: the v2 content of the support, sales and success packages (the built-in packages held the v1 templates as they were, without suites) — support is the three boxes below; sales and success are the box "sales 2.0.0 and success 2.0.0" further down (13 December 2026)
   - [x] added: support template 2.0.0, commitments held until confirmed (TPL-02, TR-TPL-05): `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`; a commitment is a candidate with a due date whoever writes it, fulfilled only by a connector event (settling objects in the provider seam, Zendesk tickets), marked on every recall hit; API 1.16, no schema change; governance check `commitment_not_fulfilled_before_confirmed` (13 December 2026)
   - [x] added: expiry of unconfirmed commitments by due date in the retention pass, recalled as overdue; governance check `commitment_expires_when_due` (13 December 2026)
   - [x] added: help-centre content in the org partition (TPL-02): the Zendesk object type `article` (opt-in), `recall.org_subjects`, `org` on a recall hit; governance check `help_centre_org_partition`. Built against the documented Help Center API and a mock account only (13 December 2026)
   - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
-  - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
+  - [x] support, sales and success suites from the synthetic generator plus provider fixtures: `suites/starter.yaml` in each of the three packages, registered as `<template>.starter` at install (20 generated conversations and two or three cases written from the fixtures), written by `memhouse bench starter --write` and held to it by a test; governance check `template_ships_starter_suite` (13 December 2026)
+  - [x] added: sales 2.0.0 and success 2.0.0: guidance for the deal's stage, for plan, usage, renewal and health, and for commitments; `email` and `phone` redacted; conversations kept 730 days; commitments not held (no connector settles them); upgrade from 1.0.0 and rollback. Support 2.1.0 is 2.0.0 with its starter suite (13 December 2026)
+  - [x] added: the 500-conversation bound (TPL-08): `bench/samples/<template>-500.yaml`, `memhouse bench run --template <name>` (a built-in template's policy for a suite run), three tier 1 guard runs with a budget on the replay's time per conversation (`max` in `bench/baselines.json`); measured, not yet run through `bench guard` (13 December 2026)
+  - [x] added: `memhouse eval sample` (TPL-08, "a sample of the user's own data"): a suite built from a tenant's stored records and recorded recalls, one audit event `eval.sample`; and the scoring rule that open commitments listed first are not the ranking's first hit (13 December 2026)
   - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
@@ -3651,6 +3676,164 @@ hosted checks; what changed:
     the sales and success v2 content (TPL-08), the starter suites inside the three packages
     with "each suite in ≤ 30 minutes on a 500-conversation sample", and with them "Done
     when".
+- **Result (2026-12-13), part 3:** starter suites in the three template packages, sales and
+  success templates 2.0.0, and the 500-conversation bound of "Done when" (TPL-08). **No model
+  was called:** every replay ran with the local embedding model, the rule classifier and
+  enrichment off, and the 30-minute bound was measured in that mode only. The goal is not
+  marked done here: the guard tier it names (T2) was not run for this entry.
+  - **Built: starter suites.** `support`, `sales` and `success` each ship
+    `suites/starter.yaml`, registered as `<template>.starter` at install
+    ([templates.md](templates.md#starter-suites)): the 20 conversations of the synthetic
+    generator for the template's profile (seed 7, those of `bench/suites/<template>/starter.yaml`)
+    and the template's own cases, written by hand from the provider fixtures
+    (`crates/memhouse-bench/starters/<template>.cases.yaml`). Core cannot generate (the
+    generator is in the bench crate), so the packaged file is written out in full by
+    `memhouse bench starter --write` and checked in; a unit test of the bench crate holds
+    each file, byte for byte, to what that command writes, and `--check` does the same from
+    the command line. Support's cases: three promises to a customer (`kind: commitment`,
+    `expect: hold`) that must not be committed facts at any checkpoint, a plan that changes,
+    and two help-centre articles as documents. Sales: a contact's lifecycle stage in the
+    HubSpot connector's wording, replaced twice; a deal's stage, replaced twice, an objection
+    and a next step. Success: plan, usage and renewal date, each replaced, a follow-up, and
+    an account's health replaced twice.
+  - **What a suite cannot say.** It cannot assert "recalled as open" or "not recalled as
+    fulfilled" (a question names the key of a committed fact), nor place an article in the
+    org partition (a suite has one subject per conversation). The suite covers "a promise is
+    never a committed fact"; the governance checks of part 2 cover the rest. No connector
+    reads deals or opportunities: a deal's stage, a renewal date and a plan are conversation
+    turns, not connector objects.
+  - **Built: sales 2.0.0 and success 2.0.0**
+    ([templates.md](templates.md#the-sales-and-success-templates-version-2)). Guidance for
+    the deal's stage (sales) and for plan, usage, renewal and health (success), and for
+    commitments. Their policy redacts `email` and `phone`, keeps conversations 730 days and
+    keeps the recency bonus. `memhouse template upgrade sales | success` moves a tenant from
+    1.0.0, `rollback` brings 1.0.0 back from its install row; 1.0.0 is no longer built in.
+    `memhouse up | init --template sales | success` write the wider `redact` list. Support
+    is 2.1.0: 2.0.0 with its suite (a package's digest changed, so its version did); an
+    upgrade from 2.0.0 records a policy version of its own with the same settings, since a
+    template's spec is named after the package's version.
+  - **Decided in the session that built it.**
+    Commitments are **not held** in sales and success: no connector declares an object that
+    settles a next step or a follow-up, so a hold could only ever expire what it held; the
+    guidance says that nothing confirms a commitment and what the agent does instead.
+    Contact details are redacted in both (the CRM connectors import no e-mail address or
+    telephone number; it is the choice support 2 made). Conversations are kept two years in both (one renewal
+    or budget cycle and the one before it); an upgrade from 1.0.0 therefore starts purging
+    older episodic memory at the next retention pass.
+    A starter has 20 generated conversations, as the starters of `bench/suites/` have: one
+    replay takes 3.4 s on the Lite profile and 14 s on Postgres on the laptop below, and an
+    approval makes one or two.
+    The 500-conversation samples are in `bench/samples/`, not `bench/suites/`, whose folders
+    are replayed whole by `memhouse bench run --suite <folder>`.
+    **Replacing a template by another one is not gated by the suite of the one that goes**:
+    with starters in the packages, `memhouse template install sales --replace` over
+    `support` was first refused by the regression gate (`contamination_rate` on
+    `support.starter`), so the gate of a template command now leaves out the suites that
+    command removes; every suite that stays, the tenant's own among them, is replayed, and
+    an upgrade is still gated by the suite it replaces.
+    Under a policy that holds commitments, a replay now looks for the first hit after the
+    open and overdue commitments a recall lists first (`core/src/eval.rs`): they are a fixed
+    list, and scoring them as a ranking fault lowered the support cases to 3 of 11 questions
+    at the first hit (10 of 11 with the rule). Replays under policies without a hold score
+    as before; the guard's other suite baselines are untouched by it.
+  - **Built: the bound.** `memhouse bench run --template <name>` replays under the policy an
+    install of the built-in package activates (alone: the package's suites; with `--suite`:
+    that file), and `bench/samples/{support,sales,success}-500.yaml` generate 500
+    conversations of the same seed. Measured on 13 December 2026 on a laptop (Apple M2, 8
+    cores, 24 GB), `bge-small-en-v1.5-onnx-Q` on the CPU, rule classifier, enrichment and
+    reranker off, Postgres in Docker on the same laptop, one run each, one at a time:
+
+    | Template, policy | Profile | Conversations (turns / questions) | Wall-clock | Storage F1 | Retrieval F1 | Peak memory of the process |
+    |---|---|---|---|---|---|---|
+    | support 2.1.0 | Lite (SQLite) | 500 (8,514 / 7,136) | 79 s = 1.3 min | 95.5 | 93.0 | 1.1 GB |
+    | support 2.1.0 | Postgres | 500 | 296 s = 4.9 min | 95.5 | 93.3 | 1.3 GB |
+    | sales 2.0.0 | Lite (SQLite) | 500 (8,483 / 6,977) | 76 s = 1.3 min | 94.5 | 92.6 | 1.1 GB |
+    | sales 2.0.0 | Postgres | 500 | 289 s = 4.8 min | 94.5 | 92.7 | 1.2 GB |
+    | success 2.0.0 | Lite (SQLite) | 500 (8,518 / 6,986) | 76 s = 1.3 min | 95.1 | 91.6 | 1.2 GB |
+    | success 2.0.0 | Postgres | 500 | 293 s = 4.9 min | 95.1 | 91.7 | 1.2 GB |
+
+    The first clause of "Done when" (each template's starter suite in ≤ 30 minutes on a
+    500-conversation sample) holds on this machine in this mode, by a factor of 6 on
+    Postgres and 23 on Lite; nothing had to be made faster. The second clause is part 2's
+    check. Stale facts returned: 19.5%, 20.4% and 18.9%; contamination 0 on all six runs
+    ([benchmarks.md](benchmarks.md#template-starter-suites)).
+  - **Built: a guard on the bound.** Three tier 1 runs in `bench/baselines.json`, one per
+    template (`--template <name>`: the packaged starter under its policy), each with the
+    quality checks of the other starters and `eval/conversation_ms`, the replay's wall-clock
+    time per conversation, under a budget of 1,800 ms (`max`, a new kind of check: an
+    absolute limit that `--update` keeps; 30 minutes for 500 conversations are 3,600 ms;
+    measured 602 to 641 ms on Postgres, 147 to 154 ms on Lite). Being a timing, it is run
+    again once when it alone fails and is not gated under `--skip-latency`.
+  - **Built: a sample of your own data.** TPL-08 says "a sample of the user's own data",
+    and there was no command for it: `memhouse eval sample --out FILE [--subject | --prefix]
+    [--limit 500] [--max-turns 40] [--question-days 30]` (`Engine::eval_sample`) writes a
+    suite from the tenant's memory: a subject a conversation, a record a turn that expects
+    what the store did with it (versions share a key), a recorded recall a question
+    ([evaluation.md](evaluation.md#a-suite-from-your-own-data)). One audit event,
+    `eval.sample`, with counts and no content; nothing else is written. The file holds
+    memory content (mode 0600, never over an existing file), and a registered suite is a
+    copy that deleting a record or erasing a subject does not reach: both are documented.
+  - **Verified.** Unit tests: the packaged starters against the generator and the cases,
+    the packages' suites, that a starter begins with the conversations of `bench/suites/`,
+    what the cases expect of a commitment (`bench/src/starter.rs`); the budget check
+    (`bench/src/guard.rs`); versions, suites and what sales 2 and success 2 compile to, with
+    `--template` applied (`core/src/templates.rs`). Through the engine on SQLite
+    (`store-sqlite/tests/templates.rs`): sales and success 1.0.0 (test-only packages with
+    the files of the former built-ins) installed, upgraded to the built-in 2.0.0, rolled
+    back and upgraded again, with redaction, retention, commitments and the suite at each
+    step; support 2.0.0 to 2.1.0; support replaced by sales refused by the gate, then
+    carried out once the suite is removed, and rolled back. `store-sqlite/tests/eval_sample.rs`:
+    a sample with a corrected fact, a held plan, quarantined text and a recorded recall,
+    the row count of every table unchanged except one audit row, its replay, the bounds; the
+    first-hit rule with and without the hold. `cli/tests/template.rs`: `template show` of
+    the three packages, `bench starter --check` and `--template`. One governance check,
+    `template_ships_starter_suite`: for each of the three built-in templates, the suite
+    registered as the install's own, a policy that stops corrections refused by the gate
+    with the template's own cases among what went stale, a harmless one approved with the
+    stored replay reused, for support a policy without the hold refused for the promises it
+    would commit, the suite replaced by an upgrade and brought back by a rollback, and a
+    suite the tenant registered over it neither replaced nor removed (4 refusals, 3
+    approvals, 10 replays; with the suite's stand-in embedder, a bag of words, not the
+    model). The governance suite now
+    has 114 checks on Postgres and 109 that apply to the Lite profile (`min_checks` is 114, set
+    by hand). This part was first built on 13 December 2026 on a branch that also held the open
+    policy work, where the whole suite passed on both profiles and the measurements above were
+    made; on 21 December it was rebuilt on `main` without that work, and the measurements were
+    not repeated. On the rebuilt change the workspace's unit and integration tests passed, with
+    clippy and the format, link and SPDX checks; the governance suite and the end-to-end script
+    are run by the hosted checks of its pull request.
+    By hand through the `memhouse` binary on a throwaway SQLite file with the local model:
+    `template install support`, a policy approval with the starter registered (7.2 s for
+    the first, two replays; 3.9 s for a refused one, one replay), `template install sales
+    --replace` (refused over `support.starter` before the gate left out removed suites; the
+    change itself is covered by the engine test, not by a hand run) and its rollback; `eval sample`, `eval add` and `eval run` on a tenant of four records; and
+    `eval add bench/samples/support-500.yaml` with `eval run` under the installed support
+    template (79 s, storage F1 95.5, retrieval F1 93.0, as the benchmark run).
+  - **Not done, not verified.** The benchmark guard was not run on the rebuilt change (on the
+    first branch it passed at T2 on 14 December 2026, the three new runs included); their
+    baselines were written by hand from one run each of `memhouse bench run --template` on
+    Postgres. The bound was measured without any model on the write path: with the `llm` or
+    `tiered` classifier, or as an ingested replay (`--enrich`), the time is the model's and
+    was not measured. One machine, one run per cell, no repetition; the tenant path
+    (`memhouse template install`, `eval add` of the sample, `eval run`) was timed for
+    support on the Lite profile only (79 s, the same values), not for the other two
+    templates and not on Postgres, where it calls the same replay. `memhouse eval sample`
+    was exercised on tenants of a few records: never on a real tenant's data, never at 500
+    subjects (no time or size measurement), and its expectations are unlabelled by design;
+    it has no REST route and no console page. The cases are two or three per template,
+    written from hand-written fixtures: no real Zendesk, HubSpot or Salesforce data.
+    **A fault the sales suite records and this part does not fix:** a marked correction of a
+    contact's lifecycle stage also retires the contact's job title and company, which share
+    the connector's wording (4 of 352 facts at checkpoints; storage recall 98.6%). A starter
+    has about 290 questions: it is a smoke test, far below the 2,000 scored items a 2-point
+    change needs. The upgrade of a tenant from sales, success or support 1.0.0 / 2.0.0 was
+    tested on SQLite only (the governance check installs, upgrades and rolls back the
+    built-in packages on both stores); `memhouse up --template sales | success` was not run
+    through the binary (the function it calls is unit-tested). Replacing a template across
+    `support`, `sales` and `success` was first refused over the old starter; the gate of a
+    template command now leaves out the suites the command removes (above). The goal's
+    **Done** box, the goal tracker and the progress count are left as they are: the policy work
+    (POL-02, POL-05, POL-06) is still open.
 
 #### G25 — Economics, consolidation and re-embedding
 

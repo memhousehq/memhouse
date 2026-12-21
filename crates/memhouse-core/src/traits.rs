@@ -391,6 +391,13 @@ pub trait Store: Send + Sync {
     async fn recall_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         Ok(None)
     }
+    /// The tenant's recall explanations written at or after `since`, newest first: the recorded
+    /// questions a suite sampled from the tenant's own data asks (TPL-08). They hold the query
+    /// as it was asked, which is why retention purges them after
+    /// `telemetry.explanation_retention_days`.
+    async fn recalls_recent(&self, _tenant: &str, _since: chrono::DateTime<chrono::Utc>, _limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        Ok(vec![])
+    }
     /// Delete recall records of a tenant: all, or one acting user's, or those older than `days`.
     async fn recalls_delete(&self, _tenant: &str, _user: Option<&str>, _older_than_days: Option<u32>) -> anyhow::Result<u64> {
         Ok(0)

@@ -49,8 +49,16 @@ macro_rules! embedded {
 }
 
 /// The files of the built-in packages, in the order the templates are listed.
-const EMBEDDED: &[&[(&str, &str)]] =
-    &[embedded!("personal"), embedded!("coding"), embedded!("support", "policy.yaml"), embedded!("sales", "policy.yaml"), embedded!("success", "policy.yaml")];
+/// `support`, `sales` and `success` ship a starter evaluation suite (TPL-08): written by
+/// `memhouse bench starter --write` from the synthetic generator and the template's cases,
+/// and held to that by a test of the bench crate (this crate cannot generate).
+const EMBEDDED: &[&[(&str, &str)]] = &[
+    embedded!("personal"),
+    embedded!("coding"),
+    embedded!("support", "policy.yaml", "suites/starter.yaml"),
+    embedded!("sales", "policy.yaml", "suites/starter.yaml"),
+    embedded!("success", "policy.yaml", "suites/starter.yaml"),
+];
 
 /// The built-in packages. They are read once; a file that does not read is a build defect,
 /// caught by this module's tests, so it stops the process instead of leaving a template out.
@@ -108,8 +116,9 @@ mod tests {
     use super::*;
     use crate::template_pkg::Trust;
 
-    /// The templates as they were written in this file before they became packages (G24),
-    /// and the support template as its version 2 has it.
+    /// The personal and coding templates as they were written in this file before they
+    /// became packages (G24), and the support, sales and success templates as their
+    /// version 2 has them.
     struct Before {
         name: &'static str,
         title: &'static str,
@@ -155,25 +164,28 @@ mod tests {
             tags: &["issue", "resolution", "plan", "sentiment", "environment", "escalation"],
             guidance: "The subject is the customer. Recall before replying. Remember the customer's product, environment and plan as `semantic`, communication preferences as `preference`, and issue/resolution pairs tagged `issue` and `resolution`. Remember every promise made to the customer as `commitment`: say what is promised and by when in the text, give the due date as metadata {\"commitment\": {\"due_at\": \"<RFC 3339 time>\"}} and name the ticket it belongs to as metadata {\"commitment\": {\"ref\": \"zendesk:ticket:<ticket id>\"}}. A commitment stays open until the ticketing system reports that ticket solved: never tell the customer that something promised was done because a commitment exists, only when recall shows it as fulfilled. Recall lists open and overdue commitments first; bring up an overdue one yourself. Help-centre articles come back marked as organisation knowledge: use them to answer, and do not attribute them to the customer. Never store payment details or passwords. When a fact about the customer changes, supersede the old memory with revise.",
         },
+        // Version 2 of the packages (G24 part 3; TPL-08): contact details redacted, guidance
+        // for the deal's stage, for plan, usage, renewal and health, and for commitments
+        // that nothing confirms.
         Before {
             name: "sales",
             title: "Sales",
             subject_hint: "account:<crm-account-id> or contact:<id>",
             default_subject: "account:unknown",
-            redact: &["secret", "card", "ssn", "iban"],
+            redact: &["secret", "card", "ssn", "iban", "email", "phone"],
             recency_weight: 0.05,
-            tags: &["stakeholder", "pain", "budget", "timeline", "competitor", "objection", "next-step"],
-            guidance: "The subject is the account. Remember stakeholders and their roles, pains, budget, timeline, competitors and objections as `semantic` with tags; agreed next steps as `commitment`. Keep facts attributed (\"the CFO said...\"). Supersede outdated deal facts instead of adding contradicting ones.",
+            tags: &["stakeholder", "pain", "budget", "timeline", "competitor", "objection", "next-step", "stage"],
+            guidance: "The subject is the account. Recall before every call, mail or proposal. Remember the account's contacts and their roles (tag `stakeholder`), pains, budget, timeline, competitors and objections as `semantic` with tags, and the deal's stage as one `semantic` memory tagged `stage`. Keep facts attributed (\"the CFO said...\"). When the stage or another deal fact changes, supersede the old memory with revise instead of adding a contradicting one, so that only the current stage is recalled. Remember agreed next steps and promises to the account as `commitment`: say what is promised, who owes it and by when in the text. A commitment is stored as it is written and nothing confirms it for you: when a next step is done or dropped, revise or forget it, and never tell the account that something was done because a commitment exists. Contact details stay in the CRM: do not store e-mail addresses or telephone numbers (they are redacted), payment details or passwords. A fact a CRM connector imported names its record (\"HubSpot contact 501\"): use it, do not store it again.",
         },
         Before {
             name: "success",
             title: "Customer success",
             subject_hint: "account:<id>",
             default_subject: "account:unknown",
-            redact: &["secret", "card", "ssn", "iban"],
+            redact: &["secret", "card", "ssn", "iban", "email", "phone"],
             recency_weight: 0.05,
-            tags: &["goal", "adoption", "risk", "renewal", "expansion", "health", "stakeholder"],
-            guidance: "The subject is the account. Remember the customer's goals and success criteria, adoption milestones, health risks, renewal and expansion signals and stakeholder changes. Record follow-ups as `commitment`. Recall before every QBR, renewal or escalation conversation.",
+            tags: &["plan", "usage", "renewal", "health", "goal", "adoption", "risk", "expansion", "stakeholder"],
+            guidance: "The subject is the account. Recall before every QBR, renewal or escalation conversation. Remember the account's plan, its usage (seats in use, adoption milestones), its renewal date and its health with the reason, each as one `semantic` memory with its tag (`plan`, `usage`, `renewal`, `health`); remember goals and success criteria, risks, expansion signals and stakeholder changes the same way. When one of them changes, supersede the old memory with revise instead of adding a contradicting one, so that only the current plan, usage, renewal date and health are recalled. Record follow-ups and promises to the customer as `commitment`: say what is promised, who owes it and by when in the text. A commitment is stored as it is written and nothing confirms it for you: when a follow-up is done or dropped, revise or forget it, never tell the customer that something was done because a commitment exists, and go through the open ones before a renewal. Do not store e-mail addresses or telephone numbers (they are redacted), payment details or passwords.",
         },
     ];
 
@@ -218,7 +230,15 @@ mod tests {
         let cfg = Config::default();
         for p in packages() {
             assert_eq!(p.trust(&[]).unwrap(), Trust::Builtin, "{}", p.id());
-            assert_eq!(p.manifest.version, if p.name() == "support" { "2.0.0" } else { "1.0.0" });
+            let version = match p.name() {
+                "support" => "2.1.0",
+                "sales" | "success" => "2.0.0",
+                _ => "1.0.0",
+            };
+            assert_eq!(p.manifest.version, version, "{}", p.name());
+            // Each of the three ships its starter suite, and only that (TPL-08).
+            let suites: Vec<&str> = p.suites().iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(suites, if version == "1.0.0" { vec![] } else { vec![format!("{}.starter", p.name())] }, "{}", p.name());
             assert_eq!(p.digest().len(), 64);
             if let Some(spec) = p.policy_spec("acme").unwrap() {
                 let compiled = crate::policy::compile(&spec, &cfg, "acme", None).unwrap_or_else(|v| panic!("{}: {v:?}", p.id()));
@@ -229,6 +249,33 @@ mod tests {
             }
         }
         assert_eq!(packages().iter().filter(|p| p.has_policy()).map(|p| p.name()).collect::<Vec<_>>(), ["support", "sales", "success"]);
+    }
+
+    /// What version 2 of the sales and success templates sets through the tenant's policy:
+    /// contact details redacted, two years of conversations, the recency bonus; commitments
+    /// are not held.
+    #[test]
+    fn sales_2_and_success_2_redact_contact_details_keep_two_years_and_hold_nothing() {
+        use crate::types::MemoryKind;
+        for name in ["sales", "success"] {
+            let package = packages().iter().find(|p| p.name() == name).unwrap();
+            let spec = package.policy_spec("acme").unwrap().unwrap();
+            let p = crate::policy::compile(&spec, &Config::default(), "acme", None).unwrap();
+            assert!(MemoryKind::ALL.iter().all(|k| p.of(*k).commitments.is_none()), "{name}");
+            assert_eq!((p.policy.retention.episodic_days, p.of(MemoryKind::Episodic).retention_days), (730, 730), "{name}");
+            assert_eq!(p.policy.redaction.categories, ["secret", "card", "ssn", "iban", "email", "phone"], "{name}");
+            // What `--template` writes into the configuration is what the policy redacts.
+            assert_eq!(package.manifest.redact, p.policy.redaction.categories, "{name}");
+            assert!(package.guidance().contains("nothing confirms it for you") && package.guidance().contains("`commitment`"), "{name}");
+            // `memhouse up --template <name>` and `init --template <name>` still take it by
+            // name, and write a configuration that passes the floor.
+            let mut cfg = Config::default();
+            apply(&mut cfg, find(name).unwrap());
+            assert_eq!((cfg.memory.template.as_deref(), cfg.memory.default_subject.as_str(), cfg.memory.recency_weight), (Some(name), "account:unknown", 0.05));
+            assert_eq!(cfg.governance.redact, ["secret", "card", "ssn", "iban", "email", "phone"], "{name}");
+            cfg.check_floor().unwrap();
+            assert!(guidance(&cfg).contains(package.guidance()), "{name}");
+        }
     }
 
     /// TPL-02: what version 2 of the support template sets through the tenant's policy.
@@ -246,7 +293,8 @@ mod tests {
         }
         assert_eq!(p.policy.recall.org_subjects, ["zendesk:help_center:articles"]);
         // The other templates hold nothing and name no org partition: their compiled policy
-        // has neither field.
+        // has neither field. For sales and success that is decided (version 2): no connector
+        // has an object that settles their commitments, so a hold would only expire them.
         for other in packages().iter().filter(|p| p.name() != "support") {
             if let Some(spec) = other.policy_spec("acme").unwrap() {
                 let body = serde_json::to_value(&crate::policy::compile(&spec, &Config::default(), "acme", None).unwrap().policy).unwrap();

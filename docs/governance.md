@@ -821,7 +821,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-113 checks pass on the current release on Postgres; on the Lite profile 108 apply and pass, and 5
+114 checks pass on the current release on Postgres; on the Lite profile 109 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -925,6 +925,7 @@ Run it in CI and keep the reports: they are audit evidence for every release.
 |---|---|---|
 | Data minimisation | GDPR Art. 5(1)(c) | redaction before storage; templates tell agents what to store; `min_user_chars` |
 | Right of access / portability | GDPR Art. 15, 20 | `memhouse export --subject` (JSONL) |
+| `template_ships_starter_suite` | each of the built-in `support`, `sales` and `success` templates is installed for a tenant of its own: its [starter suite](templates.md#starter-suites) is registered as `<template>.starter` under the operator's name, byte for byte the suite of the package (20 generated conversations and the template's cases); at the next approval the regression gate replays it under the running policy and under the candidate and refuses a policy that stops corrections from replacing what they correct, with the template's own cases among what went stale (a deal's stage, a plan, a renewal date); it approves a policy that only changes the default number of hits, reusing the stored replay; with `support`, a policy without the hold on commitments is refused for the promises of the cases it would commit (4 refusals, 3 approvals, 10 replays); an upgrade to a package with other suites replaces the starter and a rollback brings it back; a suite the tenant registered over it is the tenant's own: the upgrade is refused and changes nothing, and the rollback leaves it and says so |
 | Right to erasure | GDPR Art. 17, CCPA | subject erasure incl. derived data and caches; deletion ledger for backups |
 | Rectification | GDPR Art. 16 | `POST /v1/revise` / MCP `revise`, with history kept |
 | Storage limitation | GDPR Art. 5(1)(e) | retention per type and scope (cascades to derived facts), purge of expired working memory, `valid_to` |

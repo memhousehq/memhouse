@@ -179,7 +179,11 @@ behaviour change needs a new major version. It was approved by the maintainer on
 - **Who is affected.** A client that approves policies for a tenant whose operator has stored
   suites with `memhouse eval add`. No tenant has suites until someone adds them, so no existing
   deployment changes behaviour on upgrade; a tenant without suites approves exactly as before,
-  and `[eval] gate = false` turns the gate off.
+  and `[eval] gate = false` turns the gate off. Since the built-in `support`, `sales` and
+  `success` templates ship a [starter suite](templates.md#starter-suites), installing or
+  upgrading one of them (`memhouse template install | upgrade`, `POST
+  /v1/templates/{name}/install`) is such an addition: from then on the tenant's approvals,
+  and a replacement of the template by another one, are gated by it.
 - **Why it was allowed inside v1.** The gate is requirement QUAL-05: a policy change that
   degrades the tenant's own suites must not be promoted. It only acts once the tenant's operator
   has opted in by storing a suite. The maintainer set it as the goal of G13 ("the regression
