@@ -49,6 +49,13 @@ curl -fsSLO https://github.com/memhousehq/memhouse/releases/latest/download/inst
 sh install.sh
 ```
 
+Until 2.0.0 is released, that link has nothing to download. Install the pre-release by name:
+
+```bash
+curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh
+sh install.sh --version 2.0.0-rc.3
+```
+
 The script is short and meant to be read before it is run. It:
 
 1. picks the archive for the machine (`memhouse-<version>-<target>.tar.gz`);
