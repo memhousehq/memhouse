@@ -3,7 +3,7 @@
 //! store's.
 
 use crate::records::audit_in;
-use crate::store::{policy_activate_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
+use crate::store::{gate_passed_in, policy_activate_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
 use crate::util::*;
 use crate::SqliteStore;
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
@@ -96,6 +96,7 @@ impl SqliteStore {
             Some(PolicyWrite::Activate { version, compiled }) => policy_activate_in(&tx, tenant, *version, compiled, "rollback", &c.by).map_err(|e| self.explain(&tx, e))?,
             None => {}
         }
+        gate_passed_in(&tx, tenant, &c.gate_replays)?;
         for name in &c.suites_delete {
             suite_delete_in(&tx, tenant, name)?;
         }

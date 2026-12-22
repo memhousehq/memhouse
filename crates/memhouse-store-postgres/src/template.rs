@@ -2,7 +2,7 @@
 //! Template installs on Postgres (G24, schema v14). Every value from a caller is bound.
 
 use crate::PgStore;
-use crate::{policy_activate_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
+use crate::{gate_passed_on, policy_activate_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
 use sqlx::Row;
 use uuid::Uuid;
@@ -122,6 +122,7 @@ impl PgStore {
             Some(PolicyWrite::Activate { version, compiled }) => policy_activate_on(&mut tx, tenant, *version, compiled, "rollback", &c.by).await?,
             None => {}
         }
+        gate_passed_on(&mut tx, tenant, &c.gate_replays).await?;
         for name in &c.suites_delete {
             suite_delete_on(&mut tx, tenant, name).await?;
         }
