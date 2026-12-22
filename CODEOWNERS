@@ -13,6 +13,7 @@
 /.secret-scan-allow                      @aleksei-s-popov
 /.github/                                @aleksei-s-popov
 /LICENSE                                 @aleksei-s-popov
+/ee/                                     @aleksei-s-popov
 /api/baseline/                           @aleksei-s-popov
 
 /install.sh                              @aleksei-s-popov
