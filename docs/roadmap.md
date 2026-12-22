@@ -3574,7 +3574,7 @@ hosted checks; what changed:
     ([providers.md](providers.md#settling-commitments)): `ObjectType::settles` in a
     descriptor and `ExternalItem::settles: Option<Settlement { outcome: fulfilled | cancelled,
     at }>` on a pulled item. After an object's facts are written the sync settles the open
-    commitments linked to it (`Engine::commitments_linked`, `Caller::commitments_settle`;
+    commitments linked to it (`Caller::commitments_linked`, `Caller::commitments_settle`;
     general, not Zendesk's): as the provider's principal, each commitment authorized like a
     revision (one outside its subjects is refused, audited as `access.denied` and left as it
     is), in batches of at most 200, each one store operation, `Store::commitments_apply`, which
