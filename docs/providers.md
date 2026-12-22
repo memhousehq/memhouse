@@ -365,8 +365,13 @@ After the object's facts are written, the sync settles the open commitments **li
   accepted, reworded or relabelled in between is read and authorized again, and settled as it
   is then. The transaction also
   looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
-- A reviewer's new wording is settled only once it has taken the place of the record under
-  review. Until then that record is the promise, and the one that is settled.
+- The provider's principal is read again before each of those transactions: disabled or
+  narrowed while a long list is being settled, it changes nothing after the one under way.
+- A reviewer's new wording is settled only once it is in use
+  (`metadata.commitment.adopted_at`): when it has taken the place of the record under review,
+  or a reviewer accepted it by itself. Until then the record under review is the promise, and
+  the one that is settled. A wording whose review was refused or cut off is not settled because
+  that record is rejected.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
   **promised after the object's last change** (compared in whole seconds) is not fulfilled by
@@ -480,7 +485,8 @@ exists, or one added without naming its object types, does not start importing a
 
 - `GET /api/v2/help_center/incremental/articles?start_time=…` for changes, and
   `GET /api/v2/help_center/articles` (cursor paging) for the ids that exist, since the export
-  does not list deleted articles. The comparison of ids is subject to
+  does not list deleted articles. An article that changes again within the second in which it
+  was read is read again: it is known by its text and audience, not only by its id and time. The comparison of ids is subject to
   `[providers] max_delete_fraction` like every other.
 - Only a **published article that everyone may read** is imported: `draft` is `false` and
   `user_segment_id` is null. A draft, an article limited to a user segment (signed-in users,
