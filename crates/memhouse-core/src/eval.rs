@@ -43,13 +43,15 @@ pub const SUITE_FORMAT_CODE: u32 = 2;
 /// by tenant and subject (the replaying engine), never to a worker.
 pub const SCRATCH_MARK: &str = "~eval~";
 
-/// After this long a scratch tenant that is still noted is taken for abandoned (its replay was
-/// killed, or its erasure failed) and erased: far longer than any replay takes, since one
-/// that is still running would lose its records.
+/// After this long without a sign of its replay a scratch tenant that is still noted is taken
+/// for abandoned (the replay was killed, or its erasure failed) and erased.
 const SCRATCH_ABANDONED_SECS: i64 = 24 * 3600;
+/// How often a running replay renews its note, however long it runs.
+const SCRATCH_RENEW: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Where the store's state notes the scratch tenants of `tenant`'s replays that are not erased
-/// yet: a JSON object, each with the time (Unix seconds) its replay started.
+/// yet: a JSON object, each with the time (Unix seconds) its
+/// replay last renewed it.
 pub fn scratch_key(tenant: &str) -> String {
     format!("eval.scratch.{tenant}")
 }
@@ -862,6 +864,19 @@ impl Engine {
         anyhow::bail!("the state {key} kept changing")
     }
 
+    /// Set the note of `scratch` to `now` if it still is `last`. False, with nothing changed, if
+    /// it is not: it was taken over, or renewed by its replay.
+    async fn scratch_renewed(&self, tenant: &str, scratch: &str, last: i64, now: i64) -> anyhow::Result<bool> {
+        let before = self
+            .scratch_noted(tenant, |open| {
+                if let Some(t) = open.get_mut(scratch).filter(|t| **t == last) {
+                    *t = now;
+                }
+            })
+            .await?;
+        Ok(!self.store.keeps_state() || before.get(scratch) == Some(&last))
+    }
+
     /// Erase the scratch tenants that replays of `tenant` left behind: a replay that was killed
     /// between its first write and its erasure leaves a copy of the suite's text, which for a
     /// suite sampled from the tenant's memory is the tenant's data. Run before every replay
@@ -869,9 +884,14 @@ impl Engine {
     pub(crate) async fn eval_scratch_sweep(&self, tenant: &str) -> anyhow::Result<u64> {
         let before = Utc::now().timestamp() - SCRATCH_ABANDONED_SECS;
         let mut erased = 0;
-        for (scratch, _) in self.scratch_noted(tenant, |_| ()).await?.into_iter().filter(|(_, started)| *started < before) {
+        for (scratch, renewed) in self.scratch_noted(tenant, |_| ()).await?.into_iter().filter(|(_, renewed)| *renewed < before) {
             // Only a scratch tenant is ever erased here, whatever the state says.
             anyhow::ensure!(scratch.starts_with(&format!("{tenant}{SCRATCH_MARK}")), "the state {} names {scratch}, which is no scratch tenant of {tenant}", scratch_key(tenant));
+            // Taken over first: a replay that was only suspended and comes back finds that the
+            // note is no longer its own, and one that renewed it in the meantime keeps it.
+            if !self.scratch_renewed(tenant, &scratch, renewed, Utc::now().timestamp()).await? {
+                continue;
+            }
             self.clone().with_policy_pin(&scratch, self.policy_for(tenant).await?).scratch_erase(&scratch).await?;
             self.scratch_noted(tenant, |open| {
                 open.remove(&scratch);
@@ -915,7 +935,7 @@ impl Engine {
             Some(p) => p,
             None => self.policy_for(tenant).await?,
         };
-        let (id, start_at) = (Uuid::now_v7(), Utc::now().timestamp());
+        let (id, mut noted_at) = (Uuid::now_v7(), Utc::now().timestamp());
         let scratch = format!("{tenant}{SCRATCH_MARK}{}", &id.simple().to_string()[20..]);
         // What an earlier replay left behind when it was killed goes first. Then this one is
         // noted before its first write, so that whatever ends it, its copy of the suite's
@@ -924,7 +944,7 @@ impl Engine {
             tracing::warn!("erasing what earlier replays of tenant {tenant} left behind failed; the next replay or retention pass tries again: {e:#}");
         }
         self.scratch_noted(tenant, |open| {
-            open.insert(scratch.clone(), start_at);
+            open.insert(scratch.clone(), noted_at);
         })
         .await?;
         // The scratch tenant runs the policy being evaluated; its records carry that version.
@@ -938,7 +958,7 @@ impl Engine {
         let mut cfg = (*engine.cfg).clone();
         cfg.memory.recall_timeout_ms = 0;
         engine.cfg = Arc::new(cfg);
-        let replayed = futures::future::join_all(suite.conversations.chunks(suite.conversations.len().div_ceil(8).max(1)).map(|chunk| {
+        let replay = futures::future::join_all(suite.conversations.chunks(suite.conversations.len().div_ceil(8).max(1)).map(|chunk| {
             let engine = &engine;
             let scratch = &scratch;
             async move {
@@ -948,8 +968,37 @@ impl Engine {
                 }
                 out
             }
-        }))
-        .await;
+        }));
+        // The note is renewed for as long as the replay runs. One that is no longer this
+        // replay's means that a sweep took the scratch tenant for abandoned (a machine that was
+        // suspended for a day) and erased it: what is missing then is no outcome to score.
+        let renewals = async {
+            loop {
+                tokio::time::sleep(SCRATCH_RENEW).await;
+                let now = Utc::now().timestamp();
+                match self.scratch_renewed(tenant, &scratch, noted_at, now).await {
+                    Ok(true) => noted_at = now,
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!("renewing the note of a running replay of tenant {tenant} failed; tried again later: {e:#}"),
+                }
+            }
+        };
+        let replayed = tokio::select! {
+            r = replay => Some(r),
+            () = renewals => None,
+        };
+        let held = match &replayed {
+            Some(_) => self.scratch_renewed(tenant, &scratch, noted_at, noted_at).await,
+            None => Ok(false),
+        };
+        if !matches!(held, Ok(true)) {
+            // Noted again until it is erased: this replay may have written since the sweep.
+            let _ = self
+                .scratch_noted(tenant, |open| {
+                    open.insert(scratch.clone(), Utc::now().timestamp());
+                })
+                .await;
+        }
         let erased = match engine.scratch_erase(&scratch).await {
             Ok(()) => self
                 .scratch_noted(tenant, |open| {
@@ -961,7 +1010,10 @@ impl Engine {
         };
         let mut counts = EvalCounts::default();
         let (mut per_conversation, mut outcomes) = (vec![], vec![]);
-        for r in replayed.into_iter().flatten() {
+        if !held? {
+            return Err(crate::error::unavailable("the replay's scratch tenant was erased while it ran, as one that was left behind; nothing was scored, replay again"));
+        }
+        for r in replayed.into_iter().flatten().flatten() {
             let (c, o) = r?;
             counts.add(&c);
             per_conversation.push(c);
@@ -1509,9 +1561,9 @@ impl Engine {
         for s in &suites {
             // The reference: the last replay of these items that did not belong to a failed
             // gate, however many failed ones came after it, so a failed gate fails again.
-            // One that was scored another way says nothing about this one: this replay is
-            // then the first reference.
-            let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?.filter(|r| r.fingerprint.scoring == SCORING);
+            // One that was scored another way says nothing about this one: with none scored
+            // like it, this replay is the first reference.
+            let last = self.store.eval_reference(tenant, &s.name, &s.hash, SCORING).await?;
             let now = self.eval_replay(tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let compared = last.is_some();
             if let Some(last) = last {

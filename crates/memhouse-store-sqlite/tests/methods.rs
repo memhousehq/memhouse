@@ -820,8 +820,9 @@ async fn policies_identities_grants_and_evaluations() {
     for r in [&oldest, &passed, &failed, &other] {
         s.eval_run_put(r).await.unwrap();
     }
-    assert_eq!(s.eval_reference(T, "smoke", "h2").await.unwrap().map(|r| r.id), Some(passed.id), "the newest that did not fail a gate");
-    assert_eq!(s.eval_reference(T, "smoke", "h9").await.unwrap(), None);
+    assert_eq!(s.eval_reference(T, "smoke", "h2", 0).await.unwrap().map(|r| r.id), Some(passed.id), "the newest that did not fail a gate");
+    assert_eq!(s.eval_reference(T, "smoke", "h9", 0).await.unwrap(), None);
+    assert_eq!(s.eval_reference(T, "smoke", "h2", 1).await.unwrap(), None, "none was scored that way");
     assert_eq!(s.eval_runs(T, Some("smoke"), 2).await.unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![other.id, failed.id]);
     assert_eq!((s.eval_runs(T, None, 10).await.unwrap().len(), s.eval_runs(T, Some("nope"), 10).await.unwrap().len()), (4, 0));
     assert!(s.eval_suite_delete(T, "smoke").await.unwrap() && !s.eval_suite_delete(T, "smoke").await.unwrap());
