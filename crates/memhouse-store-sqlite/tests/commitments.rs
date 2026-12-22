@@ -525,3 +525,243 @@ async fn how_commitments_are_held_is_the_tenants_and_only_a_commitments() {
     let plain = serde_json::to_string(&memhouse_core::policy::default_policy(&cfg, T).policy).unwrap();
     assert!(!plain.contains("commitments") && !plain.contains("org_subjects"), "{plain}");
 }
+
+fn commit(id: uuid::Uuid) -> ReviewRequest {
+    ReviewRequest { id, action: ReviewAction::Commit, reason: None, content: None }
+}
+
+/// The connector says that the thing was done; whether the promise was ours to make is still
+/// the reviewer's to say (GOV-08).
+#[tokio::test]
+async fn a_connector_does_not_fulfil_what_no_reviewer_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(&format!("{HOLD}\n[write_gate]\nadmission = \"review\""))).await;
+    let bot = agent(&e, "agent:support-bot", &["zendesk:*"], false).await;
+    let desk = agent(&e, "agent:desk", &["zendesk:*"], true).await;
+    let mut ids = vec![];
+    for (text, due) in [("We will extend the trial by two weeks.", ahead(3)), ("We will waive the setup fee.", ahead(3)), ("We will refund the April invoice.", past(1))] {
+        ids.push(bot.remember(promise(CUSTOMER, text, json!({ "ref": "zendesk:ticket:10", "due_at": due }))).await.unwrap().id);
+    }
+    let solved = report(ticket("10"), FULFILLED);
+    let r = settle(&e, &desk, &solved, None).await.unwrap();
+    assert_eq!((r.fulfilled, r.kept, r.changed()), (0, 3, 0));
+    for id in &ids {
+        let m = get(&e, *id).await;
+        assert!(m.status == MemoryStatus::Candidate && commitment::waits_for_review(&m) && commitment::confirmation(&m).is_some(), "{:?}", m.metadata);
+    }
+    assert_eq!((audits(&e, "commitment.confirm").await.len(), audits(&e, "commitment.fulfil").await.len()), (3, 0));
+    // The same report again changes nothing.
+    assert_eq!(settle(&e, &desk, &solved, None).await.unwrap().kept, 0);
+    let ask = || RecallRequest { tenant: Some(T.into()), subject: Some(CUSTOMER.into()), query: "trial fee refund".into(), ..Default::default() };
+    assert!(e.recall(ask()).await.unwrap().hits.is_empty());
+
+    // Expired unaccepted, it was never a promise: it is not recalled as an overdue one.
+    assert_eq!(e.commitments_expire_due(T, chrono::Utc::now(), 10).await.unwrap(), 1);
+    assert_eq!(commitment::state(&get(&e, ids[2]).await), Some(CommitmentState::Expired));
+    assert!(e.recall(ask()).await.unwrap().hits.is_empty());
+
+    // Accepted, it is fulfilled with what the connector said, by either way of accepting it.
+    let dana = admin(&e);
+    assert_eq!(dana.review(commit(ids[0])).await.unwrap().status, MemoryStatus::Committed);
+    let m = get(&e, ids[0]).await;
+    assert_eq!((commitment::state(&m), &m.metadata["commitment"]["fulfilled_by"]), (Some(CommitmentState::Fulfilled), &json!(ticket("10"))));
+    let reworded = dana.review(ReviewRequest { content: Some("We will waive the setup fee for this customer in full.".into()), ..commit(ids[1]) }).await.unwrap();
+    assert_eq!(reworded.status, MemoryStatus::Committed);
+    assert_eq!(commitment::state(&get(&e, reworded.id).await), Some(CommitmentState::Fulfilled));
+
+    // Open again before anyone accepted it: the confirmation no longer holds.
+    let id = bot.remember(promise(CUSTOMER, "We will call the customer back.", json!({ "ref": "zendesk:ticket:11" }))).await.unwrap().id;
+    assert_eq!(settle(&e, &desk, &report(ticket("11"), FULFILLED), None).await.unwrap().kept, 1);
+    settle(&e, &desk, &report(ticket("11"), None), None).await.unwrap();
+    assert!(commitment::confirmation(&get(&e, id).await).is_none());
+    assert_eq!(dana.review(commit(id)).await.unwrap().status, MemoryStatus::Candidate);
+}
+
+#[tokio::test]
+async fn one_event_settles_every_commitment_that_names_its_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let mut p = promise(CUSTOMER, "We will do part 0 of the migration.", json!({ "ref": "zendesk:ticket:10" }));
+    let first = e.remember(p.clone()).await.unwrap().id;
+    let model = get(&e, first).await;
+    p.wait = false;
+    // More than one batch, written past the gate: what is tested is the reading.
+    let rows: Vec<_> = (1..=commitment::SETTLE_BATCH)
+        .map(|i| {
+            let m = Memory { id: uuid::Uuid::now_v7(), content: format!("We will do part {i} of the migration."), ..model.clone() };
+            memhouse_core::types::NewMemory::new(m, format!("part-{i}"))
+        })
+        .collect();
+    e.store.insert(&rows).await.unwrap();
+    let n = rows.len() as u64 + 1;
+    assert_eq!(settle(&e, &admin(&e), &report(ticket("10"), FULFILLED), None).await.unwrap().fulfilled, n);
+    assert!(e.commitments_linked(T, &report(ticket("10"), FULFILLED)).await.unwrap().is_empty());
+    assert_eq!(settle(&e, &admin(&e), &report(ticket("10"), None), None).await.unwrap().reopened, n);
+}
+
+#[tokio::test]
+async fn an_open_promise_is_recalled_whatever_else_the_subject_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let text = "We will refund the March invoice.";
+    let open = e.remember(promise(CUSTOMER, text, json!({ "due_at": ahead(5) }))).await.unwrap().id;
+    let ask = || RecallRequest { tenant: Some(T.into()), subject: Some(CUSTOMER.into()), query: "March invoice refund".into(), k: Some(10), ..Default::default() };
+    // The round it was made in says the same words: no confirmation, and no duplicate.
+    let said = e.remember(RememberRequest { kind: Some(MemoryKind::Episodic), metadata: None, ..promise(CUSTOMER, text, json!({})) }).await.unwrap().id;
+    let hits = e.recall(ask()).await.unwrap().hits;
+    assert_eq!((hits[0].memory.id, hits[0].commitment), (open, Some(CommitmentState::Open)));
+    assert!(hits.iter().any(|h| h.memory.id == said));
+
+    // More commitments than one page holds, all due before it: long expired, and recent ones
+    // under a label this reader is denied.
+    let model = get(&e, open).await;
+    let gone = |i: usize, days: i64, labels: &[&str]| {
+        let mut m = Memory {
+            id: uuid::Uuid::now_v7(),
+            status: MemoryStatus::Expired,
+            content: format!("We will send letter {i}."),
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            ..model.clone()
+        };
+        m.metadata["commitment"] = json!({ "held": true, "due_at": past(days), "expired_at": past(days), "expired_reason": "due" });
+        memhouse_core::types::NewMemory::new(m, format!("letter-{i}"))
+    };
+    let rows: Vec<_> = (0..120).map(|i| gone(i, 90, &[])).chain((120..240).map(|i| gone(i, 2, &["legal"]))).collect();
+    e.store.insert(&rows).await.unwrap();
+    let mut p = agent(&e, "agent:support", &["zendesk:*"], true).await.who.principal.clone();
+    p.denied_labels = vec!["legal".into()];
+    e.store.principal_put(&p).await.unwrap();
+    let reader = e.caller(Identity { scopes: PrincipalKind::Agent.permissions(), principal: p, user: None, key_id: None, expires_at: None, via: Via::Key });
+    let hits = reader.recall(ask()).await.unwrap().hits;
+    assert_eq!((hits[0].memory.id, hits[0].commitment), (open, Some(CommitmentState::Open)));
+    assert!(hits.iter().all(|h| h.commitment != Some(CommitmentState::Expired)));
+}
+
+#[tokio::test]
+async fn a_promise_about_a_changed_file_is_left_out_like_any_stale_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let code_ref = |hash: &str| serde_json::from_value(json!({ "path": "src/a.rs", "blob_hash": hash })).unwrap();
+    let r = e
+        .remember(RememberRequest { code_refs: vec![code_ref("1111111111111111111111111111111111111111")], ..promise(CUSTOMER, "We will fix the parser.", json!({})) })
+        .await
+        .unwrap();
+    let ask = |stale: bool| RecallRequest { tenant: Some(T.into()), subject: Some(CUSTOMER.into()), query: "parser".into(), include_stale: stale, ..Default::default() };
+    assert_eq!(e.recall(ask(false)).await.unwrap().hits.len(), 1);
+    let changed = serde_json::from_value(json!({ "subject": CUSTOMER, "files": [{ "path": "src/a.rs", "blob_hash": "2222222222222222222222222222222222222222" }] })).unwrap();
+    admin(&e).files_changed(changed).await.unwrap();
+    assert!(get(&e, r.id).await.stale_since.is_some());
+    assert!(e.recall(ask(false)).await.unwrap().hits.is_empty());
+    assert_eq!(e.recall(ask(true)).await.unwrap().hits.len(), 1);
+}
+
+#[tokio::test]
+async fn a_rewording_keeps_the_hold_also_after_the_policy_dropped_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let r = e.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({ "ref": "zendesk:ticket:10", "due_at": ahead(5) }))).await.unwrap();
+    let due = commitment::due_at(&get(&e, r.id).await);
+    activate(&e, "").await;
+    // Now a commitment commits as it is written, and its text can't stand in for a held one.
+    let plain = e.remember(promise(CUSTOMER, "We will pay the March invoice back.", json!({}))).await.unwrap();
+    assert_eq!(plain.status, MemoryStatus::Committed);
+    let dana = admin(&e);
+    says(dana.review(ReviewRequest { content: Some("We will pay the March invoice back.".into()), ..commit(r.id) }).await, "not an open commitment");
+    assert_eq!(commitment::state(&get(&e, r.id).await), Some(CommitmentState::Open));
+    let out = dana.review(ReviewRequest { content: Some("We will refund the March invoice by bank transfer, in full.".into()), ..commit(r.id) }).await.unwrap();
+    let m = get(&e, out.id).await;
+    assert_eq!((out.status, commitment::state(&m), commitment::due_at(&m)), (MemoryStatus::Candidate, Some(CommitmentState::Open), due));
+    assert_eq!(settle(&e, &dana, &report(ticket("10"), FULFILLED), None).await.unwrap().fulfilled, 1);
+}
+
+#[tokio::test]
+async fn a_rewording_into_a_promise_that_waits_accepts_that_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(&format!("{HOLD}\n[write_gate]\nadmission = \"review\""))).await;
+    let bot = agent(&e, "agent:support-bot", &["zendesk:*"], false).await;
+    let a = bot.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({}))).await.unwrap().id;
+    let b = bot.remember(promise(CUSTOMER, "We will send a replacement router.", json!({}))).await.unwrap().id;
+    let out = admin(&e).review(ReviewRequest { content: Some("We will send a replacement router.".into()), ..commit(a) }).await.unwrap();
+    assert_eq!((out.id, out.status), (b, MemoryStatus::Candidate));
+    assert!(!commitment::waits_for_review(&get(&e, b).await));
+    assert_eq!(get(&e, a).await.status, MemoryStatus::Rejected);
+}
+
+#[tokio::test]
+async fn phone_redaction_leaves_a_ticket_number_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(&format!("{HOLD}\n[redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"email\", \"phone\"]"))).await;
+    for r in [json!("zendesk:ticket:4155550134"), json!({ "provider": "zendesk", "object": "ticket", "id": 4155550134u64 })] {
+        let text = format!("We will call 415-555-0134 back about {}.", if r.is_string() { "the invoice" } else { "the router" });
+        let mut p = promise(CUSTOMER, &text, json!({ "ref": r }));
+        p.metadata.as_mut().unwrap()["note"] = json!("415-555-0134");
+        let w = e.remember(p).await.unwrap();
+        let m = stored(&e, &w).await;
+        assert_eq!(commitment::reference(&m), Some(ticket("4155550134")));
+        assert!(!m.content.contains("0134") && !m.metadata["note"].as_str().unwrap().contains("0134"), "{} {}", m.content, m.metadata);
+    }
+    // Another kind of number is no ticket's: redacted, and then it names nothing.
+    says(e.remember(promise(CUSTOMER, "We will refund the card.", json!({ "ref": "zendesk:ticket:4111111111111111" }))).await, "metadata.commitment.ref");
+}
+
+/// Lets a caller read everything, and in the org subject only documents of one team.
+struct NarrowOrg;
+
+#[async_trait::async_trait]
+impl memhouse_core::access::Authorizer for NarrowOrg {
+    fn name(&self) -> &str {
+        "narrow-org"
+    }
+    async fn authorize(&self, who: &Identity, req: &memhouse_core::access::AccessRequest) -> memhouse_core::access::Decision {
+        let mut d = memhouse_core::access::ScopeAuthorizer::new(&Config::default()).authorize(who, req).await;
+        if req.subject.as_deref() == Some("kb") {
+            d.kinds = vec![MemoryKind::Document];
+            d.scope.team = Some("support".into());
+        }
+        d
+    }
+}
+
+#[tokio::test]
+async fn the_org_partition_is_read_under_its_own_decision_and_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some("[recall]\norg_subjects = [\"kb\"]")).await;
+    let scoped = |scope: serde_json::Value| Some(serde_json::from_value(scope).unwrap());
+    let put = |subject: &str, kind: MemoryKind, text: &str, scope: serde_json::Value| RememberRequest {
+        kind: Some(kind),
+        metadata: None,
+        scope: scoped(scope),
+        ..promise(subject, text, json!({}))
+    };
+    let ask = || RecallRequest { tenant: Some(T.into()), subject: Some("customer:1".into()), query: "reset the router".into(), k: Some(20), ..Default::default() };
+    let org = |r: memhouse_core::types::RecallResult| r.hits.into_iter().filter(|h| h.org).map(|h| h.memory.id).collect::<Vec<_>>();
+
+    // A grant given for the customer says nothing about the organisation's subject.
+    let private = e.remember(put("kb", MemoryKind::Document, "Reset the router with the red button.", json!({ "agent": "agent:a" }))).await.unwrap().id;
+    let theirs = e.remember(put("customer:1", MemoryKind::Semantic, "The router was reset by agent a.", json!({ "agent": "agent:a" }))).await.unwrap().id;
+    agent(&e, "agent:a", &["customer:*", "kb"], true).await;
+    let b = agent(&e, "agent:b", &["customer:*", "kb"], true).await;
+    let grant = |subject: &str| serde_json::from_value(json!({ "grantor": "agent:a", "grantee": "agent:b", "subjects": subject })).unwrap();
+    admin(&e).grant_create(&grant("customer:1")).await.unwrap();
+    let seen = b.recall(ask()).await.unwrap();
+    assert!(seen.hits.iter().any(|h| h.memory.id == theirs) && seen.hits.iter().all(|h| h.memory.id != private));
+    admin(&e).grant_create(&grant("kb")).await.unwrap();
+    assert_eq!(org(b.recall(ask()).await.unwrap()), [private]);
+
+    // The decision about the org subject may be narrower than the one about the customer.
+    let mut other = vec![];
+    for (kind, text, scope) in [
+        (MemoryKind::Document, "Router reset, for the sales team.", json!({ "team": "sales" })),
+        (MemoryKind::Semantic, "Routers are reset every spring.", json!({ "team": "support" })),
+    ] {
+        other.push(e.remember(put("kb", kind, text, scope)).await.unwrap().id);
+    }
+    let theirs = e.remember(put("kb", MemoryKind::Document, "Router reset, for the support team.", json!({ "team": "support" }))).await.unwrap().id;
+    let all = org(admin(&e).recall(ask()).await.unwrap());
+    assert!(other.iter().all(|id| all.contains(id)), "the default decision reads them all");
+    let e = e.with_authorizer(Arc::new(NarrowOrg));
+    let got = org(admin(&e).recall(ask()).await.unwrap());
+    assert!(got.contains(&theirs) && other.iter().all(|id| !got.contains(id)), "{got:?}");
+    // No kind in common: nothing of it, not everything.
+    assert!(org(admin(&e).recall(RecallRequest { kinds: Some(vec![MemoryKind::Semantic]), ..ask() }).await.unwrap()).is_empty());
+}

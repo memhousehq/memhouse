@@ -516,6 +516,8 @@ appended to `mh_audit`. Recalls are added when `audit_reads = true`.
 | `memory.admit` | the write gate or a reviewer: a candidate was committed | who and why; for a procedure promoted by repeated correction: `reason` (`repeated_correction: …`), `corrections`, `threshold` |
 | `memory.reject` | a reviewer (or the gate, for a revision whose predecessor is no longer current) | `reason` |
 | `commitment.fulfil` | a context provider's principal (the outside object a commitment names reached its state for "done"), or a reviewer where the policy allows `manual_fulfilment`; written in the transaction that commits the record | `fulfilled_by` (`provider`, `object`, `id`, or `reviewer`), `fulfilled_at`, `due_at` |
+| `commitment.confirm` | a provider's principal: the object of a commitment that still waits for a reviewer reached its state for "done"; the commitment waits on, and is fulfilled with this when a reviewer accepts it | `confirmed_by`, `confirmed_at`, `waits_for` |
+| `commitment.unconfirm` | a provider's principal: that object is open again before a reviewer accepted the commitment; the confirmation is dropped | `object` |
 | `commitment.expire` | the retention pass (actor `system`) for a commitment past its due date, or a provider's principal for one whose object was deleted outside; written with the change | `reason` (`due`, `object_deleted`), `expired_at`, `due_at`, `cancelled_by` |
 | `commitment.reopen` | a provider's principal: the object that fulfilled a commitment is open again; the commitment stays fulfilled | `object`, `reopened_at` |
 | `commitment.accept` | a reviewer approved a commitment that waited for review: it is an open promise from then on | `due_at` |

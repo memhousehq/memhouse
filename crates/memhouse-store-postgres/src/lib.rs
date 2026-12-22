@@ -2616,7 +2616,10 @@ impl Store for PgStore {
                   AND m.metadata->'commitment'->'fulfilled_by'->>'id' = $9)) \
              AND (NOT $10 OR m.metadata->'commitment'->'ref' IS NULL) \
              AND ($11::text IS NULL OR (m.metadata->'commitment'->>'due_at') COLLATE \"C\" < $11) \
-             ORDER BY (m.metadata->'commitment'->>'due_at') COLLATE \"C\", m.id LIMIT $12"
+             AND ($13::text IS NULL OR m.status <> 'expired' OR (m.metadata->'commitment'->>'expired_reason' = 'due' \
+                  AND (m.metadata->'commitment'->>'expired_at') COLLATE \"C\" >= $13 AND coalesce(m.metadata->'commitment'->'unaccepted', 'false'::jsonb) <> 'true'::jsonb)) \
+             AND ($14::text IS NULL OR (coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id) > ($14 COLLATE \"C\", $15::uuid)) \
+             ORDER BY coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id LIMIT $12"
         ))
         .bind(&q.tenant)
         .bind(&statuses)
@@ -2630,6 +2633,9 @@ impl Store for PgStore {
         .bind(q.unlinked)
         .bind(q.due_before.map(memhouse_core::commitment::stamp))
         .bind(q.limit.clamp(1, 10_000) as i64)
+        .bind(q.overdue_since.map(memhouse_core::commitment::stamp))
+        .bind(q.after.as_ref().map(|(due, _)| due.clone()))
+        .bind(q.after.as_ref().map(|(_, id)| *id))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_memory).collect()
@@ -2642,6 +2648,10 @@ impl Store for PgStore {
         fence: Option<&memhouse_core::commitment::ProviderFence>,
     ) -> anyhow::Result<Vec<Uuid>> {
         let mut tx = self.pool.begin().await?;
+        // First the lock a tenant erasure takes exclusively before it removes the tenant's
+        // rows, the provider's among them: taken after the provider's row it could wait for an
+        // erasure that waits for that row.
+        sqlx::query(governance::TENANT_ERASE_SHARED).bind(tenant).execute(&mut *tx).await?;
         if let Some(f) = fence {
             // The provider's row is locked for the transaction: its lease cannot be taken
             // or the provider removed between this look and the writes below.
@@ -2662,6 +2672,7 @@ impl Store for PgStore {
             sqlx::query_as("SELECT subject, id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(&ids).fetch_all(&mut *tx).await?;
         subjects.sort();
         let mut done = vec![];
+        let mut events = vec![];
         for (subject, id) in subjects {
             let Some(c) = changes.iter().find(|c| c.id == id) else { continue };
             sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
@@ -2681,8 +2692,13 @@ impl Store for PgStore {
                 .bind(c.metadata(metadata))
                 .execute(&mut *tx)
                 .await?;
-            self.audit_in(&mut tx, tenant, &c.audit).await?;
             done.push(id);
+            events.push(&c.audit);
+        }
+        // The events last: the first one takes the audit chain's lock until the commit, and a
+        // writer that holds the lock of a subject still to come may be waiting for it.
+        for audit in events {
+            self.audit_in(&mut tx, tenant, audit).await?;
         }
         tx.commit().await?;
         Ok(done)

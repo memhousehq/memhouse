@@ -654,10 +654,36 @@ impl Engine {
         }
         // A commitment held until fulfilled stays an open promise under its new wording
         // (TR-TPL-05): the reviewer's wording replaces the record, it does not confirm it.
-        let open = written.status == MemoryStatus::Candidate && self.store.get(tenant, written.id).await?.is_some_and(|w| crate::commitment::is_held(&w));
+        let replacement = self.store.get(tenant, written.id).await?.filter(|w| written.status == MemoryStatus::Candidate && crate::commitment::is_held(w));
+        let open = replacement.is_some();
+        if crate::commitment::is_held(m) && written.deduplicated && !open {
+            // The wording is that of a record that is no open promise: put in the place of
+            // this one, the connector would find nothing left to confirm.
+            return Err(error::conflict(format!(
+                "the rephrased text is the text of memory {}, which is not an open commitment; the record under review is unchanged (use another wording)",
+                written.id
+            )));
+        }
         let status = match written.status {
             MemoryStatus::Committed => MemoryStatus::Committed,
-            MemoryStatus::Candidate if open => MemoryStatus::Candidate,
+            // The approval accepts the promise as it is worded now, also when that wording was
+            // a record that waited for a reviewer itself. What a connector confirmed while
+            // either waited is not lost with the old wording.
+            MemoryStatus::Candidate if open => {
+                let w = replacement.as_ref().expect("open");
+                match crate::commitment::confirmation(m) {
+                    Some((object, at)) if crate::commitment::waits_for_review(m) => {
+                        let change = crate::commitment::fulfil(w, by, object, at);
+                        if self.store.commitments_apply(tenant, &[change], None).await?.is_empty() {
+                            return Err(error::conflict(format!("memory {} changed while it was reviewed; read it again", w.id)));
+                        }
+                        self.working.clear();
+                        MemoryStatus::Committed
+                    }
+                    _ if crate::commitment::waits_for_review(w) => self.commitment_approve(tenant, w, by).await?,
+                    _ => MemoryStatus::Candidate,
+                }
+            }
             // Held by the statement gate (a plan, a guess): the reviewer's approval commits it.
             MemoryStatus::Candidate => self.admit(tenant, written.id, by).await?.0,
             other => other,

@@ -3575,8 +3575,8 @@ hosted checks; what changed:
   - **Built: expiry.** The retention pass (`Engine::retention_run`, hourly in `serve`, and
     `memhouse retention`) calls `Engine::commitments_expire_due`: held commitments past
     `due_at` become `expired` with `expired_at` and the reason `due`, one `commitment.expire`
-    event each, in the same store operation; at most 500 a pass, soonest due first; a second
-    pass finds nothing. No new worker type.
+    event each, in the same store operation; at most 500 a pass, soonest due first; the next
+    pass goes on with what is left. No new worker type.
   - **Built: recall.** A recall under the hold reads the subject's open commitments, and
     those expired with the reason `due` in the last 30 days, in one statement
     (`Store::commitments`) and lists them first, soonest due first, in at most 5 and at most

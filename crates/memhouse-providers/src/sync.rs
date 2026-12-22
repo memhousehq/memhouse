@@ -1029,7 +1029,11 @@ impl Syncer {
             reason: reason.map(String::from),
         };
         // A read first: most objects settle nothing, and then nothing is written or guarded.
-        let linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
+        let mut linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
+        // A `ref` names the provider by its name, and a name can be given to another account
+        // once its provider was removed: ticket 12 there is not the ticket 12 that was
+        // promised about. What was recorded before this provider was added is left alone.
+        linked.retain(|m| m.created_at >= run.rec.created_at);
         if linked.is_empty() {
             return Ok(());
         }
