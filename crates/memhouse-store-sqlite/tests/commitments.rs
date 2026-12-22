@@ -992,8 +992,29 @@ async fn a_rewording_into_an_open_promise_keeps_the_earlier_date() {
     let kept = get(&e, new).await;
     assert_eq!((commitment::state(&kept), get(&e, old).await.status), (Some(CommitmentState::Open), MemoryStatus::Rejected));
     assert!((commitment::promised_at(&kept) - a.created_at).num_milliseconds().abs() <= 1, "{:?}", kept.metadata);
-    let merged = audits(&e, "commitment.merge").await;
+    let merged = audits(&e, "commitment.reword").await;
     assert_eq!((merged.len(), merged[0].memory_id, merged[0].detail["replaces"].clone()), (1, Some(new), json!(old)));
+}
+
+/// The labels a review was made for are those the store finds when it writes, on both records:
+/// also on an open promise that the review changes nothing of, and when it takes a wording back.
+#[tokio::test]
+async fn a_relabelled_wording_is_neither_taken_nor_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let c = json!({ "ref": "zendesk:ticket:10", "due_at": ahead(3) });
+    // The survivor was promised first: neither its state nor its time would change.
+    let new = e.remember(promise(CUSTOMER, "The March invoice is paid back in full by us.", c.clone())).await.unwrap().id;
+    let old = e.remember(promise(CUSTOMER, "We will refund the invoice.", c)).await.unwrap().id;
+    let (a, b) = (get(&e, old).await, get(&e, new).await);
+    let changes = commitment::reword(&a, &b, "user:dana", json!({ "replaced_by": new }));
+    let back = commitment::withdraw(&b, "user:dana", "not taken");
+    e.store.set_labels(T, new, &["legal".into()]).await.unwrap();
+    assert!(e.store.commitments_apply(T, &changes, None).await.unwrap().is_empty());
+    assert!(e.store.commitments_apply(T, &[back], None).await.unwrap().is_empty());
+    for id in [old, new] {
+        assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Open));
+    }
 }
 
 /// Between the write of a new wording and the end of its review both records are open. The
