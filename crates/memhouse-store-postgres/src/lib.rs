@@ -3457,6 +3457,19 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn enrich_release(&self, id: i64, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE mh_enrich_job SET error = $2, locked_until = NULL, status = 'pending', attempts = greatest(attempts - 1, 0), \
+               run_after = now() + make_interval(secs => $3) WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(reason)
+        .bind(delay_secs as f64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus> {
         let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, count(*) FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) GROUP BY status")
             .bind(tenant)

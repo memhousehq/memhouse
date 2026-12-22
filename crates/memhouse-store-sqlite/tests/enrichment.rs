@@ -142,3 +142,56 @@ async fn a_cached_extraction_goes_with_its_job_whenever_a_round_is_deleted() {
     assert!(!store.llm_cache_put_for(job, "key-small", "small", "the PIN is 4471").await.unwrap());
     assert_eq!(store.llm_cache_get("key-small").await.unwrap(), None);
 }
+
+/// A model that is out of reach (a subscription's usage limit) until it is given back.
+struct OutOfReach(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl ChatModel for OutOfReach {
+    fn id(&self) -> String {
+        "test:out-of-reach".into()
+    }
+    async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(memhouse_core::traits::ModelUnavailable { reason: "the plan's usage limit is reached".into(), retry_after: std::time::Duration::from_secs(1) }.into());
+        }
+        EchoExtractor.chat(system, user).await
+    }
+}
+
+/// A usage limit outlasts any number of retries: the job waits for it and is not given up,
+/// even when it had one attempt only.
+#[tokio::test]
+async fn a_job_outlives_the_models_usage_limit() {
+    let store = SqliteStore::in_memory("").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(8));
+    store.migrate(8, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.memory.tenant = T.into();
+    cfg.embedding.dim = 8;
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.max_attempts = 1;
+    let chat = Arc::new(OutOfReach(true.into()));
+    let e = Engine::new(Arc::new(store.clone()), embedder, None, cfg).with_chat(Some(chat.clone()));
+    e.ingest(IngestRequest {
+        subject: Some(S.into()),
+        session_id: Some("s1".into()),
+        messages: vec![Message { role: "user".into(), content: "We adopted a kitten called Marzipan last weekend.".into(), timestamp: None, id: Some("m1".into()) }],
+        actor: Some("test".into()),
+        wait: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let spend = Spend::default();
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    let st = store.enrich_status(T, Some(S)).await.unwrap();
+    assert_eq!((st.pending, st.failed), (1, 0));
+    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap(), "not before the model's time");
+    chat.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    let st = store.enrich_status(T, Some(S)).await.unwrap();
+    assert_eq!((st.pending, st.failed, st.done), (0, 0, 1));
+}

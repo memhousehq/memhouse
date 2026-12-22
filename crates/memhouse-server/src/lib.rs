@@ -367,6 +367,51 @@ pub async fn serve_listener(listener: tokio::net::TcpListener, engine: Engine) -
     Ok(())
 }
 
+/// A subscription is one person's, and its terms don't cover serving others with it
+/// ([`memhouse_core::harness`]): with a command-line model, the server answers this machine only.
+fn check_subscription_is_local(cfg: &Config) -> anyhow::Result<()> {
+    let e = &cfg.enrich;
+    if !e.enabled || !(e.llm.is_cli() || (e.escalate && e.large_llm.is_cli())) {
+        return Ok(());
+    }
+    let host = cfg.server.bind.rsplit_once(':').map_or(cfg.server.bind.as_str(), |(h, _)| h).trim_matches(['[', ']']);
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    anyhow::ensure!(
+        loopback && cfg.server.public_url.is_none(),
+        "[enrich.llm] provider = {:?} runs on a personal subscription, which is for your own use on this machine, but the server is set up to be reached from others (server.bind = {:?}{}). Bind it to 127.0.0.1, or use an API key for enrichment (`memhouse enrich off` turns enrichment off)",
+        e.llm.provider,
+        cfg.server.bind,
+        if cfg.server.public_url.is_some() { ", server.public_url is set" } else { "" }
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    #[test]
+    fn a_subscription_serves_this_machine_only() {
+        let ok = |provider: &str, bind: &str, public: Option<&str>| {
+            let mut c = Config::default();
+            c.enrich.enabled = true;
+            c.enrich.llm.provider = provider.into();
+            c.server.bind = bind.into();
+            c.server.public_url = public.map(String::from);
+            check_subscription_is_local(&c).is_ok()
+        };
+        for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
+            assert!(ok("claude-code", bind, None), "{bind}");
+        }
+        for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
+            assert!(!ok("codex", bind, None), "{bind}");
+            assert!(ok("openai", bind, None), "{bind}");
+        }
+        assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
+        assert!(check_subscription_is_local(&Config::default()).is_ok());
+    }
+}
+
 /// Serve the API on `[server] bind` with the background workers ([`embedded::Background`]:
 /// enrichment, the write pipeline, retention) until Ctrl-C or, on Unix, SIGTERM.
 pub async fn serve(engine: Engine) -> anyhow::Result<()> {
@@ -375,12 +420,17 @@ pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     // `memhouse serve` keeps the guard's state: the embedded library and the command line
     // write nothing under MEMHOUSE_HOME for it.
     governance::check_before_serving(&engine).await?;
+    check_subscription_is_local(&engine.cfg)?;
     let bind = engine.cfg.server.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| anyhow::anyhow!("cannot listen on {bind}: {e}"))?;
     tracing::info!("MemHouse listening on http://{bind}");
     eprintln!("MemHouse is running on http://{bind}  (console: http://{bind}/ , MCP: http://{bind}/mcp)");
     if embedded::enrichment_runs(&engine) {
-        eprintln!("Enrichment: {} workers, model {}", engine.cfg.enrich.workers, engine.cfg.enrich.llm.model);
+        let e = &engine.cfg.enrich;
+        eprintln!("Enrichment: {} worker(s), model {} ({})", e.effective_workers(), e.llm.model, e.llm.provider);
+        if e.llm.is_cli() {
+            eprintln!("  It runs on your own subscription, under that plan's terms of use: `memhouse enrich terms`");
+        }
     }
     let guard = engine.cfg.governance.restore_guard.then(|| {
         let store = engine.store.clone();

@@ -237,6 +237,8 @@ End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 
 Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00008 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
 
+No API key? A local MemHouse can run enrichment on your own Claude, ChatGPT, Google or Copilot subscription, through the command line you are already signed in to: `memhouse enrich use claude-code`. It picks a cheap model and shows the plan's terms of use ([docs/subscriptions.md](docs/subscriptions.md)).
+
 ## Configuration
 
 `~/.memhouse/config.toml` (override the path with `MEMHOUSE_CONFIG`, the directory with `MEMHOUSE_HOME`). Every key can also be set through the environment (`MEMHOUSE_DATABASE_URL`, `MEMHOUSE_SUBJECT`, `MEMHOUSE_EMBEDDING_MODEL`, `MEMHOUSE_RERANK=1`, …).
@@ -255,6 +257,7 @@ query_analysis = true            # date-aware recall: time-window probe (window_
 enabled = false                  # async LLM fact extraction: ingest queues a job, workers add dated facts (~$0.00008 per session)
 workers = 8
 llm = { base_url = "https://openrouter.ai/api/v1", model = "qwen/qwen3.7-flash", api_key_env = "OPENAI_API_KEY" }
+# no API key: `memhouse enrich use claude-code` (or codex, antigravity, gemini-cli, copilot) runs it on your own subscription
 max_cost_usd = 0.0               # stop calling the LLM after this much spend per process (0 = no limit)
 [governance]
 redact = ["secret", "card", "ssn", "iban"]   # also: email, phone, ip

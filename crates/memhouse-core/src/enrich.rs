@@ -378,6 +378,15 @@ fn source_ids(m: &Memory) -> Vec<Uuid> {
     m.metadata["source_ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect()
 }
 
+/// Extract the facts of a made-up session with `chat`, as a job would: what `memhouse enrich
+/// test` shows. Nothing is read from the store or written to it.
+pub async fn try_model(chat: &dyn crate::traits::ChatModel) -> anyhow::Result<(Vec<String>, LlmUsage)> {
+    let prompt =
+        format!("{INSTRUCTIONS}\n\nSession date: 2026-03-10 (Tuesday)\n\nConversation:\n[round 1]\nuser: I adopted a grey cat named Miso yesterday, and I prefer tea to coffee.\n");
+    let (answer, usage) = chat.chat(SYSTEM, &prompt).await?;
+    Ok((parse(&answer)?.into_iter().map(|f| f.text).collect(), usage))
+}
+
 /// Enrichment as a job of the [`crate::intake::JobRunner`]: one session per run.
 pub struct EnrichWorker {
     pub engine: Engine,
@@ -390,6 +399,9 @@ impl crate::intake::Job for EnrichWorker {
         "enrichment"
     }
     async fn run_once(&self) -> anyhow::Result<bool> {
+        if self.engine.chat.as_ref().is_some_and(|c| c.paused().is_some()) {
+            return Ok(false);
+        }
         self.engine.enrich_once(&self.spend).await
     }
 }
@@ -421,6 +433,12 @@ impl Engine {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
                 self.store.enrich_finish(job.id, key.as_deref(), &outcome).await?
+            }
+            // Not the job's fault, and not one of its attempts: a plan's limit can last hours.
+            Err(e) if e.is::<crate::traits::ModelUnavailable>() => {
+                crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "deferred")], 1.0);
+                let secs = e.downcast_ref::<crate::traits::ModelUnavailable>().map_or(60, |u| u.retry_after.as_secs().max(1) as i64);
+                self.store.enrich_release(job.id, &format!("{e:#}"), secs).await?;
             }
             Err(e) => {
                 span.record("otel.status_code", "ERROR");

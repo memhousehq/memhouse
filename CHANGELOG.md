@@ -294,6 +294,13 @@ path from 0.x data other than export and import.
 - Adapters for two more agent frameworks in the Python SDK, Pydantic AI
   (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
   Agents SDK and LangGraph ones (`docs/sdk.md`).
+- Background processing on your own subscription (`docs/subscriptions.md`): `memhouse enrich use
+  claude-code | codex | antigravity | gemini-cli | copilot` runs enrichment through the command
+  line you are signed in to instead of an API key, with a cheap default model, and writes the
+  plan's terms of use above the setting; `memhouse enrich test | terms | off`. The program gets
+  no tools and no API keys, one call runs at a time (at most 60 an hour by default), a usage
+  limit pauses the queue without using up attempts, and the server must be bound to loopback.
+  `provider = "command"` runs any other program. New settings: `[enrich.llm.cli]`.
 - Template packages (API 1.15.0, schema version 14; `docs/templates.md`): a template is a
   versioned package (a manifest, the agent's guidance, an optional policy and evaluation
   suites) with a SHA-256 digest and an optional Ed25519 signature. `memhouse template install

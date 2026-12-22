@@ -10,6 +10,7 @@ use memhouse_core::{ChatModel, EmbedKind, Embedder, Reranker};
 use serde_json::json;
 use std::sync::Arc;
 
+pub mod cli;
 #[cfg(feature = "local")]
 pub mod hub;
 
@@ -479,6 +480,7 @@ pub struct Llm {
 
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
+        anyhow::ensure!(!cfg.is_cli(), "provider {:?} is a command line: only [enrich.llm] and [enrich.large_llm] can use one", cfg.provider);
         Ok(Llm { cfg: cfg.clone(), key: api_key(&cfg.api_key_env), http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?, price: None })
     }
 
@@ -608,11 +610,18 @@ pub fn build_classifier(cfg: &Config) -> anyhow::Result<Option<Arc<dyn memhouse_
     })
 }
 
+fn enrich_model(cfg: &LlmConfig, key: &str, price: Option<(f64, f64)>) -> anyhow::Result<Arc<dyn ChatModel>> {
+    if cfg.is_cli() {
+        return Ok(Arc::new(cli::CliChat::new(cfg).with_context(|| format!("[{key}]"))?));
+    }
+    Ok(Arc::new(Llm::new(cfg)?.with_price(price)))
+}
+
 pub fn enrich_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
     if !cfg.enrich.enabled {
         return Ok(None);
     }
-    Ok(Some(Arc::new(Llm::new(&cfg.enrich.llm)?.with_price(price))))
+    Ok(Some(enrich_model(&cfg.enrich.llm, "enrich.llm", price)?))
 }
 
 /// The large model of the last extraction tier, when `enrich.escalate` is on.
@@ -620,7 +629,7 @@ pub fn enrich_large_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Res
     if !cfg.enrich.enabled || !cfg.enrich.escalate {
         return Ok(None);
     }
-    Ok(Some(Arc::new(Llm::new(&cfg.enrich.large_llm)?.with_price(price))))
+    Ok(Some(enrich_model(&cfg.enrich.large_llm, "enrich.large_llm", price)?))
 }
 
 #[cfg(all(test, feature = "local"))]

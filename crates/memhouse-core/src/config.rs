@@ -507,9 +507,12 @@ impl Default for RerankConfig {
 
 /// Optional chat model, used by the benchmark (answer + judge) and by optional fact extraction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "LlmTable")]
 pub struct LlmConfig {
-    /// `openai` (OpenAI-compatible chat completions) or `anthropic`.
+    /// `openai` (OpenAI-compatible chat completions) or `anthropic`. For `[enrich.llm]` and
+    /// `[enrich.large_llm]` also an agent command line on the user's own subscription
+    /// ([`crate::harness`]): `claude-code`, `codex`, `antigravity`, `gemini-cli`, `copilot`, or
+    /// `command` for any other.
     pub provider: String,
     pub base_url: String,
     pub model: String,
@@ -518,6 +521,94 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Extra JSON merged into every request body (e.g. `{"reasoning": {"enabled": false}}`).
     pub extra: Option<serde_json::Value>,
+    /// How a command-line provider is run; the HTTP providers ignore it.
+    #[serde(skip_serializing_if = "CliConfig::is_default")]
+    pub cli: CliConfig,
+}
+
+/// How a command-line provider (`[enrich.llm] provider = "claude-code"`, ...) is run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CliConfig {
+    /// The program and any leading arguments. Empty: the provider's own program, from `PATH`.
+    /// Required for `provider = "command"`, which gets the prompt on stdin and answers on
+    /// stdout; `{model}` in an argument is replaced by `model`.
+    pub command: Vec<String>,
+    /// A call that takes longer is stopped and retried. At most 280: a job's lease is 300 s.
+    pub timeout_secs: u64,
+    /// The most calls in any hour, so a large import can't use up the limits the user works
+    /// under. The rest of the queue waits. 0 = no cap.
+    pub max_calls_per_hour: usize,
+}
+
+impl Default for CliConfig {
+    fn default() -> Self {
+        CliConfig { command: vec![], timeout_secs: 120, max_calls_per_hour: 60 }
+    }
+}
+
+impl CliConfig {
+    fn is_default(&self) -> bool {
+        *self == CliConfig::default()
+    }
+}
+
+/// A model table as it is written: with a command-line provider, a `model` that is left out is
+/// that provider's cheap default, not the HTTP default, which the program would not know.
+#[derive(Deserialize)]
+#[serde(default)]
+struct LlmTable {
+    provider: String,
+    base_url: String,
+    model: Option<String>,
+    api_key_env: Option<String>,
+    max_tokens: u32,
+    temperature: f32,
+    extra: Option<serde_json::Value>,
+    cli: CliConfig,
+}
+
+impl Default for LlmTable {
+    fn default() -> Self {
+        let d = LlmConfig::default();
+        LlmTable {
+            provider: d.provider,
+            base_url: d.base_url,
+            model: None,
+            api_key_env: d.api_key_env,
+            max_tokens: d.max_tokens,
+            temperature: d.temperature,
+            extra: d.extra,
+            cli: d.cli,
+        }
+    }
+}
+
+impl From<LlmTable> for LlmConfig {
+    fn from(t: LlmTable) -> Self {
+        let model = t.model.unwrap_or_else(|| match crate::harness::find(&t.provider) {
+            Some(h) => h.model.into(),
+            None if t.provider == crate::harness::COMMAND => String::new(),
+            None => LlmConfig::default().model,
+        });
+        LlmConfig {
+            provider: t.provider,
+            base_url: t.base_url,
+            model,
+            api_key_env: t.api_key_env,
+            max_tokens: t.max_tokens,
+            temperature: t.temperature,
+            extra: t.extra,
+            cli: t.cli,
+        }
+    }
+}
+
+impl LlmConfig {
+    /// Whether this model is an agent command line rather than an HTTP endpoint.
+    pub fn is_cli(&self) -> bool {
+        crate::harness::is_cli(&self.provider)
+    }
 }
 
 impl Default for LlmConfig {
@@ -530,6 +621,7 @@ impl Default for LlmConfig {
             max_tokens: 512,
             temperature: 0.0,
             extra: None,
+            cli: CliConfig::default(),
         }
     }
 }
@@ -598,7 +690,14 @@ fn overlay<'de, D: serde::Deserializer<'de>>(d: D, base: LlmConfig) -> Result<Ll
     let given = serde_json::Value::deserialize(d)?;
     let mut merged = serde_json::to_value(&base).map_err(D::Error::custom)?;
     match (merged.as_object_mut(), given.as_object()) {
-        (Some(m), Some(g)) => m.extend(g.iter().map(|(k, v)| (k.clone(), v.clone()))),
+        (Some(m), Some(g)) => {
+            m.extend(g.iter().map(|(k, v)| (k.clone(), v.clone())));
+            // The tier's default model belongs to its HTTP endpoint. A command line has no
+            // default for a large tier: empty, which the start refuses with what to set.
+            if g.get("provider").and_then(|p| p.as_str()).is_some_and(crate::harness::is_cli) && !g.contains_key("model") {
+                m.insert("model".into(), "".into());
+            }
+        }
         _ => return Err(D::Error::custom("a model table must be a table of keys")),
     }
     serde_json::from_value(merged).map_err(D::Error::custom)
@@ -610,6 +709,18 @@ fn intake_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig,
 
 fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
     overlay(d, EnrichConfig::default().large_llm)
+}
+
+impl EnrichConfig {
+    /// The workers this process starts. One for a command-line provider: `workers` is meant
+    /// for an HTTP endpoint, and a personal plan is not one to send parallel jobs to.
+    pub fn effective_workers(&self) -> usize {
+        if self.llm.is_cli() {
+            self.workers.min(1)
+        } else {
+            self.workers
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -991,6 +1102,16 @@ impl Config {
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        for (name, llm) in [("intake.llm", &self.intake.llm), ("intake.large_llm", &self.intake.large_llm)] {
+            anyhow::ensure!(
+                self.intake.classifier == ClassifierKind::Rules || !llm.is_cli(),
+                "{name}: provider {:?} is a command line, which only [enrich] can use: it takes seconds to start, and the write gate reads every write. Keep intake.classifier = \"rules\" (free) or give an HTTP endpoint",
+                llm.provider
+            );
+        }
+        for (name, llm) in [("enrich.llm", &self.enrich.llm), ("enrich.large_llm", &self.enrich.large_llm)] {
+            anyhow::ensure!(!llm.is_cli() || (1..=280).contains(&llm.cli.timeout_secs), "{name}.cli.timeout_secs is between 1 and 280 (a job is leased for 300 seconds)");
+        }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");
@@ -1154,6 +1275,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command-line provider gets its own cheap model, never the HTTP default's name.
+    #[test]
+    fn a_command_line_provider_defaults_to_its_own_cheap_model() {
+        let cfg = |t: &str| toml::from_str::<Config>(t).unwrap();
+        for h in crate::harness::HARNESSES {
+            let c = cfg(&format!("[enrich.llm]\nprovider = \"{}\"", h.provider));
+            assert_eq!(c.enrich.llm.model, h.model);
+            assert_eq!((c.enrich.workers, c.enrich.effective_workers()), (8, 1));
+            c.check_ranges().unwrap();
+        }
+        let c = cfg("[enrich.llm]\nprovider = \"claude-code\"\nmodel = \"sonnet\"\n[enrich.llm.cli]\nmax_calls_per_hour = 5");
+        assert_eq!((c.enrich.llm.model.as_str(), c.enrich.llm.cli.max_calls_per_hour, c.enrich.llm.cli.timeout_secs), ("sonnet", 5, 120));
+        // The HTTP defaults are what they were, and a written configuration reads back the same.
+        assert_eq!(cfg("[enrich.llm]\nmax_tokens = 9").enrich.llm.model, "gpt-4o-mini");
+        assert_eq!((cfg("").enrich.llm.model, cfg("").enrich.effective_workers()), ("qwen/qwen3.7-flash".into(), 8));
+        let back = cfg(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!((back.enrich.llm.model, back.enrich.llm.cli), (c.enrich.llm.model, c.enrich.llm.cli));
+        // The large tier has no cheap default to fall back on.
+        assert_eq!(cfg("[enrich.large_llm]\nprovider = \"codex\"").enrich.large_llm.model, "");
+        assert_eq!(cfg("[enrich.large_llm]\napi_key_env = \"K\"").enrich.large_llm.model, "openai/gpt-4o-mini");
+        // The write gate can't use one, and a call must end within its job's lease.
+        assert!(cfg("[intake]\nclassifier = \"llm\"\n[intake.llm]\nprovider = \"codex\"").check_ranges().unwrap_err().to_string().contains("only [enrich]"));
+        assert!(cfg("[enrich.llm]\nprovider = \"codex\"\ncli = { timeout_secs = 600 }").check_ranges().is_err());
+    }
 
     /// GOV-10: untrusted-source patterns match whole labels, with `*` for any run of characters.
     #[test]

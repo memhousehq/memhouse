@@ -502,6 +502,29 @@ job's outcome records its tier, confidence, rounds and calls.
 | `temperature` | 0 | |
 | `extra` | `{reasoning = {enabled = false}}` | JSON merged into every request body |
 
+`provider` can also be an agent command line you are signed in to, which runs on your own
+subscription and needs no API key: `claude-code`, `codex`, `antigravity`, `gemini-cli`, `copilot`,
+or `command` for any other. `memhouse enrich use <provider>` sets it up and shows the plan's terms
+of use; read [subscriptions.md](subscriptions.md) first. Only `provider`, `model` and these keys
+apply then, and one worker runs whatever `workers` says:
+
+| Key of `[enrich.llm.cli]` | Default | Notes |
+|---|---|---|
+| `command` | `[]` | the program and any leading arguments; empty = the provider's own program, from `PATH`. Required for `provider = "command"`, where `{model}` is replaced by `model` |
+| `timeout_secs` | 120 | a call that takes longer is stopped and retried; 1 to 280 |
+| `max_calls_per_hour` | 60 | the rest of the queue waits; 0 = no cap |
+
+```toml
+[enrich]
+enabled = true
+
+[enrich.llm]
+provider = "claude-code"            # model: the provider's cheap default (here: haiku)
+```
+
+A left-out `model` is the provider's cheap default in `[enrich.llm]`. In `[enrich.large_llm]` it
+must be set. `[intake.llm]` and `[intake.large_llm]` accept HTTP endpoints only.
+
 Example: free, fully local enrichment with Ollama.
 
 ```toml

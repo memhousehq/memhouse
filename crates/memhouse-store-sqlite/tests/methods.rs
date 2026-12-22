@@ -632,6 +632,10 @@ async fn write_stage_and_queues() {
     assert_eq!((claimed[0].tenant.as_str(), claimed[0].session_id.as_str(), claimed[0].attempts, claimed[0].round_ids.clone()), (T, "sess", 1, vec![new_fact.id]));
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "the first is still leased");
     assert_eq!(s.enrich_claim_for(&scratch, S, 10, 60).await.unwrap().len(), 1);
+    // A job put back because the model could not be called has used no attempt.
+    s.enrich_release(claimed[0].id, "the plan's usage limit is reached", 0).await.unwrap();
+    let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
+    assert_eq!((claimed.len(), claimed[0].session_id.as_str(), claimed[0].attempts), (1, "sess", 1));
     // A failed job waits out its backoff; after the last attempt it is failed for good.
     s.enrich_fail(claimed[0].id, "model unavailable", 3).await.unwrap();
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "backing off, and still ahead of the second job");
