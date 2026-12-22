@@ -1471,7 +1471,31 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let probe = suite(t, "kit-tpl.probe", 5);
             let base1 = base(tenant.clone()).await?;
             let gated = |suites: &[(&str, &str)]| Some(suites.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect::<Vec<_>>());
+            // The regression gate's replay of the change: stored as a failed gate's, and marked
+            // passed by the commit, only if it is written.
+            let replay = |suite: &StoredSuite| memhouse_core::eval::EvalRun {
+                id: Uuid::new_v4(),
+                tenant: tenant.clone(),
+                suite: suite.name.clone(),
+                suite_hash: suite.hash.clone(),
+                policy_version: "policy-kit".into(),
+                fingerprint: Default::default(),
+                trigger: memhouse_core::eval::EvalTrigger::PolicyChange,
+                counts: Default::default(),
+                metrics: Default::default(),
+                per_conversation: vec![],
+                outcomes: vec![],
+                took_ms: 1.0,
+                created_at: chrono::Utc::now(),
+                gate_passed: Some(false),
+            };
+            let passed = |id: Uuid| async move { anyhow::Ok(store_ref.eval_runs(t, None, 50).await?.iter().any(|r| r.id == id && r.gate_passed == Some(true))) };
+            let (replayed, not_replayed) = (replay(&s1), replay(&s1));
+            for r in [&replayed, &not_replayed] {
+                store.eval_run_put(r).await?;
+            }
             let right = TemplateCommit {
+                gate_replays: vec![replayed.id],
                 if_active: Some(a.id),
                 if_policy: base1,
                 if_suites: vec![(probe.name.clone(), None), (s1.name.clone(), Some(s1.hash.clone()))],
@@ -1498,13 +1522,13 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 ("a suite: one expected where none is", TemplateCommit { if_suites: vec![(probe.name.clone(), Some(probe.hash.clone()))], ..right.clone() }),
             ] {
                 let refused = conflict(store.template_commit(&wrong).await);
-                if !refused || snap(tenant.clone()).await? != before {
+                if !refused || snap(tenant.clone()).await? != before || passed(replayed.id).await? {
                     held.push(what);
                 }
             }
             // With every condition right the same commit is written: nothing else refused it.
             store.template_commit(&right).await?;
-            let probed = store.eval_suites(t).await?.iter().any(|s| s.name == probe.name) && store.audit_find(t, "kit.probe", "version", "probe").await?;
+            let probed = passed(replayed.id).await? && !passed(not_replayed.id).await? && store.eval_suites(t).await?.iter().any(|s| s.name == probe.name) && store.audit_find(t, "kit.probe", "version", "probe").await?;
             // And a suite is removed under the condition of what it is.
             let unprobe = TemplateCommit {
                 if_active: Some(a.id),
@@ -1669,7 +1693,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // with nothing written while the suites or the last activation are not that, the
             // empty set included, and written once they are.
             let v3 = store.policy_propose(t, "kit-policy-3", &serde_json::json!({ "name": "kit-policy-3" }), "kit-hash-3", "conformance", None).await?.version;
-            let inputs = |suites: &[(&str, &str)], compared_with| memhouse_core::policy::GateInputs { suites: gated(suites).unwrap_or_default(), compared_with };
+            let inputs = |suites: &[(&str, &str)], compared_with| memhouse_core::policy::GateInputs { suites: gated(suites).unwrap_or_default(), compared_with, replays: vec![not_replayed.id] };
             let now3 = base(tenant.clone()).await?;
             let before3 = snap(tenant.clone()).await?;
             let mut approval = true;
@@ -1681,10 +1705,11 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 // Version 1 is active, by a later activation than this one.
                 inputs(&[(&s1.name, &s1.hash)], Some(base1)),
             ] {
-                approval &= conflict(store.policy_approve(t, v3, "conformance", "policy-v3-kit", Some(&wrong)).await.map(drop)) && snap(tenant.clone()).await? == before3;
+                approval &= conflict(store.policy_approve(t, v3, "conformance", "policy-v3-kit", Some(&wrong)).await.map(drop)) && snap(tenant.clone()).await? == before3 && !passed(not_replayed.id).await?;
             }
             approval &= store.policy_approve(t, v3, "conformance", "policy-v3-kit", Some(&inputs(&[(&s1.name, &s1.hash)], Some(now3)))).await?
-                && active_policy(tenant.clone()).await? == Some(v3);
+                && active_policy(tenant.clone()).await? == Some(v3)
+                && passed(not_replayed.id).await?;
             // The rest goes on from version 1, as the rollback left it.
             store.policy_activate(t, Some(1), "policy-v1-kit", "rollback", "conformance").await?;
             // Version 1 is active again, by another activation than the first one: a commit

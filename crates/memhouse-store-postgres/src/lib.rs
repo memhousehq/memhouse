@@ -1909,6 +1909,15 @@ pub(crate) async fn policy_base_on(tx: &mut sqlx::PgConnection, tenant: &str) ->
     .transpose()
 }
 
+/// Mark the regression gate's replays of a change as passed, in the change's transaction. One
+/// that an erasure has removed stays removed.
+pub(crate) async fn gate_passed_on(tx: &mut sqlx::PgConnection, tenant: &str, replays: &[Uuid]) -> anyhow::Result<()> {
+    if !replays.is_empty() {
+        sqlx::query("UPDATE mh_eval_run SET run = jsonb_set(run, '{gate_passed}', 'true') WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(replays).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn suite_put_on(tx: &mut sqlx::PgConnection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
@@ -3732,6 +3741,7 @@ impl Store for PgStore {
         if !policy_approve_on(&mut tx, tenant, version, approver, compiled).await? {
             return Ok(false);
         }
+        gate_passed_on(&mut tx, tenant, gate.map_or(&[], |g| &g.replays)).await?;
         tx.commit().await?;
         Ok(true)
     }
