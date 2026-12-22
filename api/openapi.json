@@ -2373,7 +2373,7 @@
             "type": "string"
           },
           "unpriced_calls": {
-            "description": "Calls that reported tokens and no cost. Their cost is not in `cost_usd`; the budget\ncharged each at its reservation.",
+            "description": "Calls whose cost is not known: it is not in `cost_usd`; the budget\ncharged each at its reservation.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
