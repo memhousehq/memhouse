@@ -17,8 +17,9 @@ policy version: `GET /v1/eval/suites`, `/v1/eval/runs` and `/v1/eval/trend`).
   engine that replays, never by an intake worker, and no recall explanation is kept for it.
   Tenant names containing `~eval~` are reserved for this: a write to one from anything but a
   replay is refused. A replay that is killed can leave its scratch tenant behind. It is noted
-  before the first write, and the next replay for the tenant, or a retention pass, erases it
-  once it is a day old.
+  before the first write, and a running replay renews the note every ten minutes; the next
+  replay for the tenant, or a retention pass, erases one that was not renewed for a day. A
+  replay that finds its scratch tenant erased ends with an error, and nothing is scored.
   A write the policy refuses (a type it forbids, a text over its limit) is scored as not
   stored. A failure is never scored: if a write can't be processed (a model or the store is
   down), or a recall fails, the replay ends with an error and no result. A recall in a replay
@@ -321,7 +322,8 @@ The running policy's replay is reused when the same items were already replayed 
 engine with the same fingerprint. If another version is activated, or a suite is registered,
 changed or removed, while the gate runs, the approval answers `409` and asks to be made again,
 so that the comparison is always with the policy that is running, on the suites that are there.
-This is checked in the approval's own transaction, also when the gate found no suite.
+Both are checked in the approval's own transaction: the suites always, also when the gate found
+none, and the running policy when a suite was replayed against it.
 
 A replay of generated conversations (16 turns and 14 questions each)
 takes about 0.15 seconds a conversation on the Lite profile and 0.6 seconds on Postgres, on
@@ -337,7 +339,8 @@ however often); it exits with status 1 if a limit is passed, so a deployment
 script can stop on it. Run it after an upgrade, or after changing the embedder, the
 classifier or the reranker. A stored replay names the version of the scoring it was made with
 (`scoring` in its fingerprint): after an upgrade that scores differently it is not compared
-with, and the first `memhouse eval gate` says that there is nothing to compare with yet and
+with (the newest one scored like this engine is), and without any the first
+`memhouse eval gate` says that there is nothing to compare with yet and
 stores its replays as the new reference. Upgrade first and change a
 model afterwards, not both at once, so that the model change has a reference to be compared
 with. The repository's own engine changes are gated by the benchmark
