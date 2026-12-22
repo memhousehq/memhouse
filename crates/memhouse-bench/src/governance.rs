@@ -1166,6 +1166,10 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // Taxonomic memory in use: only approved terms, and only for who may read them (G25, MEM-03).
     checks.extend(crate::term_checks::run(engine).await);
 
+    // 125–126. Changing the embedding model of a running service (G25; INT-08, TR-MS-04).
+    // Boxed, so that the frame every check runs in does not grow with it (debug builds).
+    checks.extend(Box::pin(crate::reembed_checks::run(engine)).await);
+
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
         engine.forget_subject(None, &s(name), Some("bench".into())).await?;

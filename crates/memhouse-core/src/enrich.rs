@@ -412,8 +412,9 @@ impl Engine {
 
     /// Claim and process one job. Returns false when the queue is empty.
     pub async fn enrich_once(&self, spend: &Spend) -> anyhow::Result<bool> {
-        let Some(job) = self.store.enrich_claim(1, 300).await?.pop() else { return Ok(false) };
-        self.enrich_claimed(job, spend).await
+        let this = self.now();
+        let Some(job) = this.store.enrich_claim(1, 300).await?.pop() else { return Ok(false) };
+        this.enrich_claimed(job, spend).await
     }
 
     /// Claim and process one job of this subject only (a replay, a test: nothing of another
@@ -425,7 +426,15 @@ impl Engine {
 
     async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend) -> anyhow::Result<bool> {
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
-        match self.enrich_job(&job, spend).instrument(span.clone()).await {
+        let mut done = Box::pin(self.enrich_job(&job, spend)).instrument(span.clone()).await;
+        if done.is_err() {
+            // The facts could not be stored with the old model's vectors; the model's answer is
+            // cached, so doing it again costs no call.
+            if let Some(next) = self.successor().await {
+                done = Box::pin(next.enrich_job(&job, spend)).instrument(span.clone()).await;
+            }
+        }
+        match done {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);

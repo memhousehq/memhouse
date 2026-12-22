@@ -379,6 +379,9 @@ enum Cmd {
         /// Records per embedding call and database write
         #[arg(long, default_value_t = 256)]
         batch: usize,
+        /// Go on although the tenants' evaluation suites do worse with the new model
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -1016,7 +1019,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             })?;
             println!("\n{}", migrate::describe_report(&req, &report, &switch).trim_end());
         }
-        Cmd::Reembed { dry_run, abort, batch, yes } => {
+        Cmd::Reembed { dry_run, abort, batch, force, yes } => {
             use memhouse_core::reembed;
             let cfg = Config::load(cfg_path.as_deref())?;
             if abort {
@@ -1025,7 +1028,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", if had { "✓ unfinished re-embedding dropped; the current vectors are unchanged" } else { "nothing to abort" });
                 return Ok(());
             }
-            let eng = memhouse_server::build_reembed_engine(cfg, true).await?;
+            // `[embedding.next]` names the model to change to; without it `[embedding]` does, and
+            // the servers still on the old one have to be restarted.
+            let next = cfg.next_embedding();
+            let eng = memhouse_server::build_reembed_engine(next.clone().unwrap_or_else(|| cfg.clone()), true).await?;
             let to = reembed::target(&eng);
             let (from, unfinished) = eng.store.embedding_identity().await?;
             let from = from.ok_or_else(|| anyhow::anyhow!("this database has no memories yet (run `memhouse init` first)"))?;
@@ -1042,6 +1048,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             if let Some(u) = unfinished.as_ref().filter(|u| **u != to) {
                 anyhow::bail!("an unfinished re-embedding to {u} exists; finish it with that configuration, or run `memhouse reembed --abort`");
+            }
+            // The quality gate (TR-MS-04): before anything is embedded, so a refusal costs nothing.
+            if next.is_none() {
+                println!("gate:    not run: the evaluation suites are compared when the new model is in [embedding.next] and the old one in [embedding]");
+            } else {
+                let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, true)).await?;
+                println!("gate:    {} evaluation suite(s) of {} tenant(s) replayed with both models", trial.suites, trial.tenants);
+                for (tenant, f) in &trial.findings {
+                    println!("  {} {tenant}/{} {}: {:.1} -> {:.1} (limit {:.1})", if f.passed { "✓" } else { "✗" }, f.suite, f.metric, f.before, f.after, f.limit);
+                }
+                let passed = trial.passed();
+                if !dry_run && trial.suites > 0 {
+                    let detail = serde_json::json!({ "to": to, "passed": passed, "forced": !passed && force, "trial": trial });
+                    eng.store.audit("cli", "embedding.gate", &eng.cfg.memory.tenant, None, None, detail).await?;
+                }
+                if !dry_run {
+                    trial.allow(force).map_err(|e| e.context("the re-embedding was refused (choose another model, or pass --force to change anyway)"))?;
+                }
             }
             if dry_run {
                 return Ok(());
@@ -1069,7 +1093,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     if r.second_vectors_dropped > 0 {
                         println!("  {} rounds kept only their main vector (their user-only text could not be recovered exactly)", r.second_vectors_dropped);
                     }
-                    println!("  Restart `memhouse serve` and MCP clients so they use the new model; processes on the old one now refuse to read or write.");
+                    if next.is_some() {
+                        println!("  Processes that have [embedding.next] use the new model from now on. Make it [embedding] in the configuration; any process without it refuses to read or write until it is restarted.");
+                    } else {
+                        println!("  Restart `memhouse serve` and MCP clients so they use the new model; processes on the old one now refuse to read or write.");
+                    }
                 }
             }
         }
@@ -1164,7 +1192,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Bench { cmd } => {
             let cfg = Config::load(cfg_path.as_deref())?;
-            memhouse_bench::main(cmd, cfg).await?;
+            Box::pin(memhouse_bench::main(cmd, cfg)).await?;
         }
     }
     Ok(())

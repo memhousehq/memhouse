@@ -6,6 +6,7 @@
 //! resumed, or aborted before the switch without touching the current vectors.
 
 use crate::engine::{content_hash, Engine};
+use crate::eval::{compare, EvalTrigger, GateFinding};
 use crate::traits::EmbedKind;
 use crate::types::*;
 use std::time::Instant;
@@ -27,6 +28,53 @@ pub enum Outcome {
     /// The database already uses the configured embedder.
     Current(EmbeddingIdentity),
     Done(ReembedReport),
+}
+
+/// How the next model does on the tenants' evaluation suites, next to the current one.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Trial {
+    /// Suites replayed, of how many tenants.
+    pub suites: usize,
+    pub tenants: usize,
+    /// (tenant, comparison of one metric of one suite)
+    pub findings: Vec<(String, GateFinding)>,
+}
+
+impl Trial {
+    pub fn passed(&self) -> bool {
+        self.findings.iter().all(|(_, f)| f.passed)
+    }
+    /// The comparisons that fell past the limits of `[eval]`.
+    pub fn failed(&self) -> impl Iterator<Item = &(String, GateFinding)> {
+        self.findings.iter().filter(|(_, f)| !f.passed)
+    }
+    /// Whether the re-embedding may go on: an error when a suite did worse than the limits
+    /// allow, unless the operator says to go on anyway.
+    pub fn allow(&self, force: bool) -> anyhow::Result<()> {
+        let failed = self.failed().count();
+        anyhow::ensure!(failed == 0 || force, "{failed} metric(s) of the tenants' evaluation suites fell past the limits of [eval] with the new model; nothing was changed");
+        Ok(())
+    }
+}
+
+/// The quality gate of a model change (TR-MS-04, QUAL-05): replay every suite of every tenant of
+/// `engine`'s database with both models, under the tenant's active policy, and compare them by
+/// the limits of `[eval]`. `current` and `next` are engines on empty stores of the same kind, one
+/// per model, so that nothing but the model differs and nothing is written to the database.
+pub async fn trial(engine: &Engine, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
+    let limits = engine.cfg.eval.limits();
+    let mut out = Trial::default();
+    for tenant in engine.store.eval_tenants().await? {
+        let policy = engine.policy_for(&tenant).await?;
+        out.tenants += 1;
+        for s in engine.store.eval_suites(&tenant).await? {
+            let before = current.eval_replay(&tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
+            let after = next.eval_replay(&tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
+            out.suites += 1;
+            out.findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits).into_iter().map(|f| (tenant.clone(), f)));
+        }
+    }
+    Ok(out)
 }
 
 /// The identity the engine's configuration would write with.

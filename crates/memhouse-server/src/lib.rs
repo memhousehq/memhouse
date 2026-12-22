@@ -52,14 +52,46 @@ pub async fn open_store(cfg: &Config, connections: u32) -> anyhow::Result<Arc<dy
 
 /// Open the store, load models, run migrations: everything a transport needs.
 pub async fn build_engine(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
+    // Boxed: a caller that builds engines in several places holds one such future for each.
+    Box::pin(engine_with_next(cfg, show_progress)).await
+}
+
+async fn engine_with_next(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
     cfg.check_floor()?;
     // Before anything is loaded or migrated: a language pack that does not validate stops the
     // start with its file and line.
     memhouse_core::lang::Languages::load(&cfg.language)?;
-    let embedder = memhouse_models::build_embedder(&cfg, show_progress)?;
+    let next = match cfg.next_embedding() {
+        None => None,
+        Some(next) => {
+            let embedder = embedder_of(&next, show_progress)?;
+            // A database that was already moved to `[embedding.next]` is served with it alone.
+            if open_store(&next, 1).await?.current_embedder().await.ok().flatten().as_deref() == Some(embedder.id()) {
+                tracing::warn!("the database is embedded with [embedding.next] ({}): it is used alone; make it [embedding] in the configuration", embedder.id());
+                return engine_on(next, embedder, show_progress).await;
+            }
+            Some((next, embedder))
+        }
+    };
+    let embedder = embedder_of(&cfg, show_progress)?;
+    let engine = engine_on(cfg, embedder, show_progress).await?;
+    let Some((next, embedder)) = next else { return Ok(engine) };
+    // INT-08: with the next model loaded too, this process takes over with it by itself once
+    // `memhouse reembed` has moved the database.
+    let store = open_store(&next, next.database.max_connections).await?;
+    engine.with_next(store, embedder, next)
+}
+
+/// The configured embedding model, with the dimension the configuration says.
+fn embedder_of(cfg: &Config, show_progress: bool) -> anyhow::Result<Arc<dyn memhouse_core::Embedder>> {
+    let embedder = memhouse_models::build_embedder(cfg, show_progress)?;
     if embedder.dim() != cfg.embedding.dim {
         anyhow::bail!("embedding model {} produces {} dimensions but embedding.dim is {}", embedder.id(), embedder.dim(), cfg.embedding.dim);
     }
+    Ok(embedder)
+}
+
+async fn engine_on(cfg: Config, embedder: Arc<dyn memhouse_core::Embedder>, show_progress: bool) -> anyhow::Result<Engine> {
     let reranker = memhouse_models::build_reranker(&cfg, show_progress)?;
     let store = open_store(&cfg, cfg.database.max_connections).await?;
     store.migrate(embedder.dim(), embedder.id()).await?;
@@ -85,12 +117,30 @@ pub async fn build_engine(cfg: Config, show_progress: bool) -> anyhow::Result<En
 /// `memhouse reembed`, which exists to move a database from its old embedder to this one.
 pub async fn build_reembed_engine(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
     memhouse_core::lang::Languages::load(&cfg.language)?;
-    let embedder = memhouse_models::build_embedder(&cfg, show_progress)?;
-    if embedder.dim() != cfg.embedding.dim {
-        anyhow::bail!("embedding model {} produces {} dimensions but embedding.dim is {}", embedder.id(), embedder.dim(), cfg.embedding.dim);
-    }
+    let embedder = embedder_of(&cfg, show_progress)?;
     let store = open_store(&cfg, cfg.database.max_connections).await?;
     Ok(Engine::new(store, embedder, None, cfg))
+}
+
+/// The tenants' evaluation suites with the current model and with `next`, the engine of
+/// [`build_reembed_engine`]: what `memhouse reembed` asks before it changes anything. Both
+/// replays run on an empty store in memory, with the configured reranker and without a language
+/// model, so they cost no model call but the embeddings.
+pub async fn reembed_trial(cfg: &Config, next: &Engine, show_progress: bool) -> anyhow::Result<memhouse_core::reembed::Trial> {
+    let reranker = memhouse_models::build_reranker(cfg, show_progress)?;
+    let on = |cfg: &Config, embedder: Arc<dyn memhouse_core::Embedder>| {
+        let (mut cfg, reranker) = (cfg.clone(), reranker.clone());
+        cfg.embedding.next = None;
+        cfg.enrich.enabled = false;
+        async move {
+            let store = Arc::new(memhouse_store_sqlite::SqliteStore::in_memory(cfg.embedding.passage_prefix.as_deref().unwrap_or(""))?);
+            store.migrate(embedder.dim(), embedder.id()).await?;
+            anyhow::Ok(Engine::new(store, embedder, reranker, cfg))
+        }
+    };
+    let current = on(cfg, embedder_of(cfg, show_progress)?).await?;
+    let after = on(&next.cfg, next.embedder.clone()).await?;
+    Box::pin(memhouse_core::reembed::trial(next, &current, &after)).await
 }
 
 /// An error response: `{"error": <message>, "code": <stable code>}` with the code's status.

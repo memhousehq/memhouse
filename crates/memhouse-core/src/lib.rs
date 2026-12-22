@@ -17,6 +17,7 @@ pub mod explain;
 pub mod format;
 pub mod gate;
 pub mod governance;
+pub mod handover;
 pub mod identity;
 pub mod intake;
 pub mod lang;

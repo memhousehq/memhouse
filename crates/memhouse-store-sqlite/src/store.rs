@@ -1132,6 +1132,10 @@ impl Store for SqliteStore {
         suite_put_in(&self.conn(), st)
     }
 
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
+        rows(&self.conn(), "SELECT DISTINCT tenant FROM mh_eval_suite ORDER BY tenant", [], |r| Ok(r.get(0)?))
+    }
+
     async fn eval_suites(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::eval::StoredSuite>> {
         rows(&self.conn(), "SELECT tenant, name, hash, suite, created_by, created_at FROM mh_eval_suite WHERE tenant = ?1 ORDER BY name", [tenant], |r| {
             Ok(memhouse_core::eval::StoredSuite {
@@ -2174,6 +2178,17 @@ impl Store for SqliteStore {
     async fn embedding_identity(&self) -> anyhow::Result<(Option<EmbeddingIdentity>, Option<EmbeddingIdentity>)> {
         let c = self.conn();
         Ok((identity_of(&c, "")?, identity_of(&c, "reembed_target_")?))
+    }
+
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        meta(&self.conn(), "embedder")
+    }
+
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        let held = identity_of(&self.conn(), "")?;
+        anyhow::ensure!(held.as_ref() == Some(to), "this database's memories are embedded with {}, not {to}", held.map(|h| h.to_string()).unwrap_or_else(|| "no model".into()));
+        *self.inner.ident.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ident { embedder: to.embedder.clone(), config: to.config_hash(), dim: to.dim });
+        Ok(())
     }
 
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {

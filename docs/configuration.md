@@ -75,6 +75,7 @@ request_dimensions = false           # provider = openai: send dimensions = dim
 timeout_secs = 60                    # provider = openai: per request
 max_retries = 3                      # provider = openai: after 429, 5xx or connection errors
 # cache_dir = "/var/lib/memhouse/models"
+# [embedding.next]                   # the model to change to, with the same keys; none by default
 
 [rerank]
 enabled = false
@@ -230,7 +231,8 @@ separate migrate step. The database user needs `CREATE` rights on first start, o
 ## `[embedding]`
 
 The embedding model and dimension are **fixed per database**. MemHouse stores them in `mh_meta`
-and refuses to start with a different model. To change models, run `memhouse reembed` (in place,
+and refuses to start with a different model. To change models, name the new one in
+`[embedding.next]` and run `memhouse reembed` (in place,
 [operations](operations.md#changing-the-embedding-model)), or export and import into a new
 database, which embeds everything with the new model.
 
@@ -251,6 +253,7 @@ database, which embeds everything with the new model.
 | `sha256` | none | Local models: a table of file name to the expected SHA-256 at that revision (`"onnx/model.onnx" = "…"`). A file with a hash is checked when it is downloaded and when a process first loads it, and refused on a mismatch; a file without one is used with a warning. |
 | `cache_dir` | `$MEMHOUSE_HOME/models` | Where model files are downloaded. |
 | `query_prefix`, `passage_prefix` | BGE query instruction / none | Some models need prefixes (`nomic`: `search_query: ` and `search_document: `). |
+| `next` | none | A table with the same keys: the model to change to. `memhouse reembed` embeds every memory with it, and a process that has it takes over with it by itself, without a restart and without a failed recall, when the database is switched ([operations](operations.md#changing-the-embedding-model)). It must be another model, not only another dimension or prefix. The process holds both models in memory until the table is moved to `[embedding]`. |
 
 Example: Ollama embeddings.
 

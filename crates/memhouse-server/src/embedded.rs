@@ -87,6 +87,21 @@ impl Background {
         if engine.cfg.siem.enabled() {
             timers.push(tokio::spawn(crate::siem::Exporter::new(engine).run()));
         }
+        // A process that nobody asks anything takes over with the next model too (INT-08), so
+        // that its workers and its status follow the database.
+        if engine.cfg.embedding.next.is_some() {
+            let e = engine.clone();
+            timers.push(tokio::spawn(async move {
+                loop {
+                    match e.handed_over().await {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {}
+                        Err(err) => tracing::warn!("which embedding model the database holds could not be read: {err:#}"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }));
+        }
         // The usage meter (ECON-01): what this process counted goes to the store every
         // `usage.flush_secs`, with the reservations that lapsed charged (ECON-06). A flush
         // that fails keeps its counts and is tried again at the next interval.

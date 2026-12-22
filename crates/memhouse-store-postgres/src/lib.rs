@@ -721,6 +721,55 @@ impl PgStore {
         self
     }
 
+    /// A transaction that has the memory table for itself, to add or drop columns.
+    async fn alone(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        for wait in lock_waits() {
+            let mut tx = self.pool.begin().await?;
+            if lock_readers_out(&mut tx).await? {
+                return Ok(tx);
+            }
+            drop(tx);
+            tokio::time::sleep(wait).await;
+        }
+        Err(kept_busy())
+    }
+
+    /// One attempt at the switch of a re-embedding.
+    async fn try_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Cutover> {
+        let mut tx = self.pool.begin().await?;
+        // Blocks writers (and other re-embedders) but not readers, until commit.
+        sqlx::query("LOCK TABLE mh_memory IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+        let recorded: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'reembed_target_embedder'").fetch_optional(&mut *tx).await?;
+        anyhow::ensure!(recorded.as_deref() == Some(target.embedder.as_str()), "no re-embedding to {} is in progress", target.embedder);
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL").fetch_one(&mut *tx).await?;
+        if pending > 0 {
+            tx.rollback().await?;
+            return Ok(Cutover::Pending(pending as u64));
+        }
+        let old: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&mut *tx).await?;
+        // The old model's cached vectors are copies of content under a model no longer used; they
+        // go, so deletions never have to chase them (TR-WF-01).
+        if let Some(old) = old {
+            sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
+        }
+        // From here on readers wait too, for as long as changing the catalog takes; what can take
+        // longer is done above.
+        if !lock_readers_out(&mut tx).await? {
+            return Ok(Cutover::Busy);
+        }
+        let drops: Vec<String> = NEXT_COLS.iter().map(|(_, cur)| format!("DROP COLUMN {cur}")).collect();
+        sqlx::query(trusted_sql!("ALTER TABLE mh_memory {}", drops.join(", "))).execute(&mut *tx).await?;
+        for (next, cur) in NEXT_COLS {
+            sqlx::query(trusted_sql!("ALTER TABLE mh_memory RENAME COLUMN {next} TO {cur}")).execute(&mut *tx).await?;
+        }
+        for (k, v) in [("embedder", target.embedder.clone()), ("embedding_dim", target.dim.to_string()), ("passage_prefix", target.passage_prefix.clone())] {
+            sqlx::query("INSERT INTO mh_meta(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(k).bind(v).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Cutover::Done)
+    }
+
     /// Fail recall in a process whose model is no longer the database's (after `memhouse reembed`).
     /// Writes are refused by the database itself; this covers reads, checked every `recheck`.
     async fn ensure_current(&self) -> anyhow::Result<()> {
@@ -756,6 +805,43 @@ impl PgStore {
         let passage_prefix = self.meta(&format!("{prefix}passage_prefix")).await?.unwrap_or_default();
         Ok(Some(EmbeddingIdentity { embedder, dim: dim.parse()?, passage_prefix }))
     }
+}
+
+/// Lock everybody out of the memory table until the transaction ends, or say that somebody
+/// is in it. The lock is not waited for in the queue, where a long reader (an export, a backup)
+/// would hold back every recall behind this transaction: it is given up well within a recall's
+/// time, and the caller rolls back and tries again.
+async fn lock_readers_out(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> anyhow::Result<bool> {
+    sqlx::query("SET LOCAL lock_timeout = '150ms'").execute(&mut **tx).await?;
+    if let Err(e) = sqlx::query("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut **tx).await {
+        return match e.as_database_error().and_then(|d| d.code()).as_deref() {
+            // lock_not_available, deadlock_detected
+            Some("55P03" | "40P01") => Ok(false),
+            _ => Err(e.into()),
+        };
+    }
+    sqlx::query("SET LOCAL lock_timeout = 0").execute(&mut **tx).await?;
+    Ok(true)
+}
+
+/// How long to wait between two attempts at that lock: a little over a minute in all.
+fn lock_waits() -> impl Iterator<Item = std::time::Duration> {
+    std::iter::repeat_n(200, 25).chain(std::iter::repeat_n(1000, 60)).map(std::time::Duration::from_millis)
+}
+
+fn kept_busy() -> anyhow::Error {
+    anyhow::anyhow!(
+        "another session has been reading the memories for over a minute (an export or a backup, or an idle transaction): run the command again when it has ended (progress is kept)"
+    )
+}
+
+/// What came of one attempt at the switch of a re-embedding.
+enum Cutover {
+    Done,
+    /// This many records have no vector of the new model yet.
+    Pending(u64),
+    /// Another session holds the table; nothing was changed.
+    Busy,
 }
 
 /// A database URL without its credentials: the user and password before the host, and the
@@ -3867,6 +3953,10 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT tenant FROM mh_eval_suite ORDER BY tenant").fetch_all(&self.pool).await?)
+    }
+
     async fn eval_suites(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::eval::StoredSuite>> {
         let rows =
             sqlx::query("SELECT tenant, name, hash, suite, created_by, created_at FROM mh_eval_suite WHERE tenant = $1 ORDER BY name").bind(tenant).fetch_all(&self.pool).await?;
@@ -4255,6 +4345,10 @@ impl Store for PgStore {
         Ok((self.identity_of("").await?, self.identity_of("reembed_target_").await?))
     }
 
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&self.pool).await?)
+    }
+
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {
         let (records, second_vectors, characters): (i64, i64, i64) =
             sqlx::query_as("SELECT count(*), count(alt_hash), coalesce(sum(length(content)), 0)::bigint FROM mh_memory WHERE embedding IS NOT NULL").fetch_one(&self.pool).await?;
@@ -4277,7 +4371,7 @@ impl Store for PgStore {
             Some(t) => anyhow::bail!("an unfinished re-embedding to {t} exists; abort it first"),
             None => {}
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.alone().await?;
         // Leftovers of a run that crashed before recording its target.
         sqlx::query(sqlx::AssertSqlSafe(drop_next_columns())).execute(&mut *tx).await?;
         let dim = target.dim;
@@ -4345,37 +4439,26 @@ impl Store for PgStore {
     }
 
     async fn reembed_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
-        let mut tx = self.pool.begin().await?;
-        // Blocks writers (and other re-embedders) but not readers, until commit.
-        sqlx::query("LOCK TABLE mh_memory IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
-        let recorded: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'reembed_target_embedder'").fetch_optional(&mut *tx).await?;
-        anyhow::ensure!(recorded.as_deref() == Some(target.embedder.as_str()), "no re-embedding to {} is in progress", target.embedder);
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL").fetch_one(&mut *tx).await?;
-        if pending > 0 {
-            tx.rollback().await?;
-            return Ok(Some(pending as u64));
+        for wait in lock_waits() {
+            match self.try_cutover(target).await? {
+                Cutover::Done => return Ok(None),
+                Cutover::Pending(n) => return Ok(Some(n)),
+                Cutover::Busy => tokio::time::sleep(wait).await,
+            }
         }
-        let old: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&mut *tx).await?;
-        let drops: Vec<String> = NEXT_COLS.iter().map(|(_, cur)| format!("DROP COLUMN {cur}")).collect();
-        sqlx::query(trusted_sql!("ALTER TABLE mh_memory {}", drops.join(", "))).execute(&mut *tx).await?;
-        for (next, cur) in NEXT_COLS {
-            sqlx::query(trusted_sql!("ALTER TABLE mh_memory RENAME COLUMN {next} TO {cur}")).execute(&mut *tx).await?;
-        }
-        for (k, v) in [("embedder", target.embedder.clone()), ("embedding_dim", target.dim.to_string()), ("passage_prefix", target.passage_prefix.clone())] {
-            sqlx::query("INSERT INTO mh_meta(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(k).bind(v).execute(&mut *tx).await?;
-        }
-        sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?;
-        // The old model's cached vectors are copies of content under a model no longer used; they
-        // go, so deletions never have to chase them (TR-WF-01).
-        if let Some(old) = old {
-            sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(None)
+        Err(kept_busy())
+    }
+
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        let held = self.identity_of("").await?;
+        anyhow::ensure!(held.as_ref() == Some(to), "this database's memories are embedded with {}, not {to}", held.map(|h| h.to_string()).unwrap_or_else(|| "no model".into()));
+        *self.embedder.lock().unwrap() = Some(to.embedder.clone());
+        *self.embedder_config.lock().unwrap() = Some(to.config_hash());
+        Ok(())
     }
 
     async fn reembed_abort(&self) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.alone().await?;
         sqlx::query(sqlx::AssertSqlSafe(drop_next_columns())).execute(&mut *tx).await?;
         let removed = sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;

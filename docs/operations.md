@@ -983,27 +983,60 @@ Changing the embedding model is different: see [Changing the embedding model](#c
 
 Vectors from different models (or the same model with a different passage prefix) can't be
 compared, so a database holds one embedder at a time. `memhouse reembed` moves every stored
-memory to the model now in `[embedding]`, in place, while the server keeps answering:
+memory to another model, in place, while the service keeps answering. Name that model in
+`[embedding.next]` and leave `[embedding]` as it is:
 
-```bash
-# 1. Edit [embedding] in the config (model, dim, provider, passage_prefix …). Nothing else changes yet:
-#    the running server keeps its old model; a new process refuses to start and points here.
-memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API)
-memhouse reembed              # asks first; --yes to skip the question
-# 2. Restart `memhouse serve`, workers and MCP clients so they load the new model.
+```toml
+[embedding]                 # the model the database holds now
+model = "bge-small-en-v1.5"
+dim = 384
+
+[embedding.next]            # the model to change to: the same keys, with their own defaults
+model = "bge-base-en-v1.5"
+dim = 768
 ```
 
-How it works:
+```bash
+# 1. Restart `memhouse serve`, workers and MCP clients with that configuration, one after the
+#    other. They load both models and go on with the current one.
+# 2. On one machine, with the same configuration:
+memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API), and the quality gate
+memhouse reembed              # asks first; --yes to skip the question
+# 3. Every process has taken over with the new model. When it suits you, move [embedding.next]
+#    to [embedding] in the configuration; until then a restarted process says so in its log.
+```
 
-1. New vectors are written into staging columns next to the current ones, in batches
+What happens:
+
+1. **The gate.** Every tenant's evaluation suites ([evaluation.md](evaluation.md)) are replayed
+   with both models, on empty stores in memory, and compared by the limits of `[eval]`. If a suite
+   does worse, nothing is changed and the command fails; `--force` goes on anyway. The result is
+   audited as `embedding.gate`. The replays use the configured reranker and no language model.
+   Tenants without suites are not compared: before a change that matters, also run
+   `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
+   ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.
+2. New vectors are written into staging columns next to the current ones, in batches
    (`--batch`, default 256). Recall and writes keep using the old model meanwhile.
-2. Records written during the run by processes still on the old model are picked up by another
+3. Records written during the run by processes still on the old model are picked up by another
    pass.
-3. One transaction blocks writes (not reads), checks nothing is pending, swaps the columns,
-   records the new embedder, dimension and prefix, deletes the old model's cached vectors and
-   writes an `embedding.reembed` audit event. A dimension change is fine (384 → 1536, say).
-4. From then on the database refuses writes from a process on the old model, and such a process's
-   recall fails within 5 seconds with "restart with the new [embedding] configuration".
+4. One transaction blocks writes, checks nothing is pending, swaps the columns, records the new
+   embedder, dimension and prefix, and deletes the old model's cached vectors. Recalls wait only
+   while the columns are swapped. On Postgres that, and adding the staging columns, needs the
+   table for itself: while a long reader (a backup, an export) holds it, the command lets go
+   within 150 ms, so that recalls do not queue behind it, and tries again for over a minute. An `embedding.reembed` audit event is
+   written. A dimension change is fine (384 → 1536, say).
+5. A process with `[embedding.next]` notices the switch by itself: after each recall it reads
+   which model the database holds, and a recall the switch fell into is done again with the
+   new model. A write that was being judged with old vectors is refused by the database and judged
+   again too. While `[embedding.next]` is set and the switch has not come, a recall therefore
+   costs one more small read. `memhouse_embedding_handover_total` counts the takeovers.
+
+**Without `[embedding.next]`**, `memhouse reembed` moves the database to the model in
+`[embedding]`, as before. The gate is not run, since the old model is not known, and every other
+process has to be restarted: from the switch on the database refuses writes from a process that
+has only the old model, and its recall fails within 5 seconds with "restart with the new
+[embedding] configuration". Use this to change only the prefix or the dimension of a model.
+An import that is running when the switch comes fails in either case: start it afterwards.
 
 Rounds that also have a vector of the user's words alone get it rebuilt too; the text is recovered
 from the round and checked against its stored hash. A round where that fails keeps only its main
@@ -1020,6 +1053,7 @@ Plan for it:
 |---|---|
 | Time | about as long as embedding the same records took at ingest (`--dry-run` shows the count; the run prints records per second). A remote API is limited by its rate limits. For a remote API set `batch_size` to 64 or more in `[embedding]`, so each request carries many texts. |
 | Cost | a paid API charges for the characters `--dry-run` shows (≈ 4 per token), once per record and once per second vector. |
+| Memory | with `[embedding.next]`, a process holds both models until the configuration is changed. |
 | Disk | the staging columns double the vector storage until the switch; dropped columns are reclaimed as autovacuum reuses the space, or at once by `VACUUM FULL mh_memory` in a maintenance window. |
 | Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If records keep arriving from old-model writers through 10 passes, the run stops and asks you to stop them; progress is kept. |
 
@@ -1110,6 +1144,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_operations_total`, `memhouse_operation_duration_seconds` | op, outcome | outcome is `ok` or the error code |
 | `memhouse_recall_stage_duration_seconds` | stage: embed, search, rerank, total | |
 | `memhouse_recall_statements` | | database round trips per recall; 1 on Postgres (PERF-02) |
+| `memhouse_embedding_handover_total` | | times this process took over with `[embedding.next]` (at most 1) |
 | `memhouse_writes_total` | status: committed, candidate, quarantined, rejected, deduplicated | records the pipeline stored, by state |
 | `memhouse_intake_proposals`, `memhouse_intake_lag_seconds` | state: pending, running, done, dead | the intake queue and the age of its oldest unfinished proposal (TR-IN-06) |
 | `memhouse_intake_ack_seconds`, `memhouse_intake_duration_seconds`, `memhouse_intake_freshness_seconds` | | time to the durable acknowledgement (PERF-03), to run the pipeline, and from acknowledgement to stored (PERF-04) |

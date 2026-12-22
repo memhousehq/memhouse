@@ -827,7 +827,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-124 checks pass on the current release on Postgres; on the Lite profile 119 apply and pass, and 5
+126 checks pass on the current release on Postgres; on the Lite profile 121 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -932,6 +932,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
 | `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor given to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; a record of another type with `metadata.terms` is not a term |
 | `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is offered the two open ones only, and a session that names no term has the same prompt as without any term |
+| `reembed_under_load` | two processes with a next model ([operations.md](operations.md#changing-the-embedding-model)) recall and write without a pause while a third re-embeds the database and switches it, both models of one vector size: 0 recalls fail or are degraded, each finds the record asked for with a similarity only one model can give, and every write acknowledged is stored once and found with the new model |
+| `reembed_gate` | the evaluation suites of two tenants, replayed with both models before a re-embedding: a model that tells no text from another is refused, one that does as well is not; the trial leaves no record, replay or staged vector in the database |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 

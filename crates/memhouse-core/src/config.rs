@@ -569,6 +569,12 @@ pub struct EmbeddingConfig {
     /// Prefix added to queries (some models need one, e.g. "search_query: ").
     pub query_prefix: Option<String>,
     pub passage_prefix: Option<String>,
+    /// The model to change to (`[embedding.next]`, INT-08): `memhouse reembed` embeds every memory
+    /// with it, and a server that has both answers with this one until the database is moved to
+    /// the next and with the next from then on, without a restart. Takes the same keys. None:
+    /// the model does not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<EmbeddingConfig>>,
 }
 
 impl Default for EmbeddingConfig {
@@ -591,6 +597,7 @@ impl Default for EmbeddingConfig {
             sha256: Default::default(),
             query_prefix: Some("Represent this sentence for searching relevant passages: ".into()),
             passage_prefix: None,
+            next: None,
         }
     }
 }
@@ -1181,7 +1188,18 @@ impl Config {
 
     /// The security baseline configuration can't lower (TR-CORE-05, AP-10): `secret` is always
     /// redacted, the injection screen is always on, tokens are short-lived.
+    /// This configuration after its change of embedding model: `[embedding.next]` as `[embedding]`.
+    pub fn next_embedding(&self) -> Option<Config> {
+        let next = self.embedding.next.as_deref()?;
+        let mut c = self.clone();
+        c.embedding = EmbeddingConfig { next: None, ..next.clone() };
+        Some(c)
+    }
+
     pub fn check_floor(&self) -> anyhow::Result<()> {
+        if self.embedding.next.as_ref().is_some_and(|n| n.next.is_some()) {
+            anyhow::bail!("embedding.next.next: a database changes to one model at a time");
+        }
         if !self.governance.redact.iter().any(|r| r == "secret") {
             anyhow::bail!("governance.redact must include \"secret\": credentials are always redacted (security baseline)");
         }
@@ -1315,6 +1333,21 @@ mod tests {
     use super::*;
 
     /// GOV-10: untrusted-source patterns match whole labels, with `*` for any run of characters.
+    /// The model to change to takes the keys of `[embedding]` with their own defaults, and is
+    /// not written where there is none.
+    #[test]
+    fn the_next_embedding_model_is_a_configuration_of_its_own() {
+        let cfg: Config = toml::from_str("[embedding]\nmodel = \"a\"\nquery_prefix = \"q: \"\n[embedding.next]\nmodel = \"b\"\ndim = 768\n").unwrap();
+        let next = cfg.next_embedding().unwrap();
+        assert_eq!((next.embedding.model.as_str(), next.embedding.dim), ("b", 768));
+        assert_eq!(next.embedding.query_prefix, EmbeddingConfig::default().query_prefix);
+        assert!(next.embedding.next.is_none() && next.check_floor().is_ok());
+        assert!(Config::default().next_embedding().is_none());
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("next"));
+        let twice: Config = toml::from_str("[embedding.next.next]\nmodel = \"c\"\n").unwrap();
+        assert!(twice.check_floor().unwrap_err().to_string().contains("one model at a time"));
+    }
+
     #[test]
     fn source_patterns_match_whole_labels() {
         for (pattern, source, matches) in [

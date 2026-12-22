@@ -66,9 +66,12 @@ pub struct Engine {
     /// The usage meter of this process (ECON-01): counts between two flushes. Shared by the
     /// engines made from this one, so a reconfigured engine loses no count.
     pub meter: Arc<crate::economics::Meter>,
+    /// The engine that takes over when the database moves to `[embedding.next]` (INT-08).
+    pub(crate) handover: Option<Arc<crate::handover::Handover>>,
 }
 
 /// Who recalls, and the read constraints of their authorization decision.
+#[derive(Clone)]
 pub(crate) struct RecallContext {
     pub principal: String,
     pub user: Option<String>,
@@ -224,6 +227,7 @@ impl Engine {
             languages,
             deleted: Default::default(),
             meter: Default::default(),
+            handover: None,
         }
     }
 
@@ -440,7 +444,7 @@ impl Engine {
 
     /// Act as a verified caller: every operation is authorized first.
     pub fn caller(&self, who: crate::identity::Identity) -> crate::caller::Caller {
-        crate::caller::Caller { engine: self.clone(), who }
+        crate::caller::Caller { engine: self.now().clone(), who }
     }
 
     pub fn with_chat(mut self, chat: Option<Arc<dyn ChatModel>>) -> Engine {
@@ -483,7 +487,7 @@ impl Engine {
         if !missing_idx.is_empty() {
             let batch = self.cfg.embedding.batch_size.max(1) * 4;
             for chunk in missing_idx.chunks(batch) {
-                let to_embed: Vec<String> = chunk.iter().map(|&i| texts[i].clone()).collect();
+                let to_embed: Vec<String> = chunk.iter().map(|&i| inputs[i].clone()).collect();
                 let vecs = self.embedder.embed(&to_embed, EmbedKind::Passage).await?;
                 let items: Vec<(String, Vec<f32>)> = chunk.iter().zip(vecs).map(|(&i, v)| (hashes[i].clone(), v)).collect();
                 self.store.embed_cache_put(&model, &items).await?;
@@ -986,7 +990,26 @@ impl Engine {
 
     /// Recall with the labels a caller may not read filtered inside the statement (TR-RQ-03),
     /// traced (QUAL-07), measured, and recorded for its explanation (GOV-04).
-    pub(crate) async fn recall_with(&self, req: RecallRequest, mut ctx: RecallContext) -> anyhow::Result<RecallResult> {
+    pub(crate) async fn recall_with(&self, req: RecallRequest, ctx: RecallContext) -> anyhow::Result<RecallResult> {
+        let e = self.now();
+        // Boxed: a recall is a large future, and this one would hold three of them.
+        if e.handover.is_none() {
+            return Box::pin(e.recall_here(req, ctx)).await;
+        }
+        // A model is waiting to take over: if the database moved to it while this recall ran,
+        // or just before, what was compared may be vectors of two models (see `handover`).
+        let t0 = Instant::now();
+        let r = Box::pin(e.recall_here(req.clone(), ctx.clone())).await;
+        let budget = self.cfg.memory.recall_timeout_ms;
+        let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
+        match within(deadline, e.handed_over()).await {
+            Ok(None) => r,
+            Ok(Some(next)) => Box::pin(next.recall_here(req, ctx)).await,
+            Err(err) => degraded(err, t0, "recall"),
+        }
+    }
+
+    async fn recall_here(&self, req: RecallRequest, mut ctx: RecallContext) -> anyhow::Result<RecallResult> {
         let t0 = Instant::now();
         // PERF-07: retrieval that fails or overruns its budget answers empty and flagged.
         let budget = self.cfg.memory.recall_timeout_ms;

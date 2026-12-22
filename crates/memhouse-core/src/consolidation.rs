@@ -476,7 +476,8 @@ impl Engine {
         self.route_stage(&mut items);
         // Embedded without the vector cache, which an erasure clears by the records it finds:
         // a summary that is outrun below is never a record.
-        let text = crate::engine::vector_text(&items[0].rec.memory).to_string();
+        let prefix = self.cfg.embedding.passage_prefix.as_deref().unwrap_or_default();
+        let text = format!("{prefix}{}", crate::engine::vector_text(&items[0].rec.memory));
         let mut v = self.embedder.embed(&[text], EmbedKind::Passage).await?;
         anyhow::ensure!(v.len() == 1, "the embedder returned {} vectors for one text", v.len());
         items[0].rec.embedding = v.pop();
@@ -568,13 +569,13 @@ impl ConsolidationJob {
     /// What the job does at `now`: a pass while the window is open, else only the gauges.
     pub async fn run_at(&self, now: DateTime<Utc>) -> anyhow::Result<Option<ConsolidationReport>> {
         let Some(close) = self.window.open_until(now) else {
-            self.engine.consolidation_backlog(&self.engine.cfg.memory.tenant).await?;
+            self.engine.now().consolidation_backlog(&self.engine.now().cfg.memory.tenant).await?;
             return Ok(None);
         };
         // Kept as a time from now, so a test may stand at another hour.
         let until = Utc::now() + (close - now);
         let limits = ConsolidationLimits { max_batches: Some(JOB_BATCHES), until: Some(until), stop: Some(self.stop.clone()) };
-        self.engine.consolidate(&limits).await.map(Some)
+        self.engine.now().consolidate(&limits).await.map(Some)
     }
 }
 
@@ -588,7 +589,7 @@ impl crate::intake::Job for ConsolidationJob {
             return Ok(false);
         }
         // Set first: a pass that fails waits its interval like one that ends.
-        *self.next.lock().expect("next") = std::time::Instant::now() + std::time::Duration::from_secs(self.engine.cfg.consolidation.interval_secs);
+        *self.next.lock().expect("next") = std::time::Instant::now() + std::time::Duration::from_secs(self.engine.now().cfg.consolidation.interval_secs);
         let Some(r) = self.run_at(Utc::now()).await? else { return Ok(false) };
         if r.summaries + r.withdrawn + r.refused + r.failed > 0 || r.stopped.is_some() {
             tracing::info!(

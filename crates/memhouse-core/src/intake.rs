@@ -299,7 +299,7 @@ impl Job for IntakeWorker {
             }
             self.engine.intake.prune(self.engine.cfg.intake.keep_done_secs).await?;
         }
-        let e = &self.engine;
+        let e = self.engine.now();
         let Some(job) = e.intake.claim(1, e.cfg.intake.lease_secs, None).await?.pop() else { return Ok(false) };
         e.process_job(job).await?;
         Ok(true)
@@ -561,7 +561,13 @@ impl Engine {
     /// (PERF-07); nothing is written.
     pub(crate) async fn enqueue(&self, p: &Proposal) -> anyhow::Result<()> {
         let t = Instant::now();
-        let r = self.intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        let mut r = self.now().intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        // The database refuses what a process on the old model queues once it moved to the next.
+        if r.is_err() {
+            if let Some(next) = self.successor().await {
+                r = next.intake.enqueue(p).await;
+            }
+        }
         metrics::observe("memhouse_intake_ack_seconds", &[], t.elapsed().as_secs_f64());
         r.map_err(|e| {
             metrics::inc("memhouse_intake_refused_total", &[], 1.0);
@@ -652,10 +658,18 @@ impl Engine {
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
     /// Returns whether the pipeline succeeded.
     pub async fn process_job(&self, job: IntakeJob) -> anyhow::Result<bool> {
+        let this = self.now();
         let p = &job.proposal;
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
-        match self.run_pipeline(p).instrument(span.clone()).await {
+        // Boxed: the pipeline is a large future, and this one would hold two of them.
+        let mut r = Box::pin(this.run_pipeline(p)).instrument(span.clone()).await;
+        if r.is_err() {
+            if let Some(next) = this.successor().await {
+                r = Box::pin(next.run_pipeline(p)).instrument(span.clone()).await;
+            }
+        }
+        match r {
             Ok(outcome) => {
                 self.intake.finish(p.id, &outcome).await?;
                 metrics::inc("memhouse_intake_total", &[("outcome", "ok")], 1.0);

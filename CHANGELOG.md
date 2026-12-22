@@ -456,3 +456,16 @@ path from 0.x data other than export and import.
   - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
     `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
     (`terms_a_text_names` in the conformance kit).
+- The embedding model can be changed without a restart and without a failed recall
+  ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
+  - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
+    when `memhouse reembed` has switched the database.
+  - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
+    a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
+  - On Postgres a re-embedding no longer holds back recalls behind a long reader.
+  - **Fixed: `[embedding] passage_prefix` was not put before the text of new memories**, only
+    before that of re-embedded ones, so the two did not compare as they should. The default
+    model has no passage prefix and is not affected. A database that uses one should be
+    re-embedded once: without the prefix, then with it.
+  - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
+    `reembed_gate` are new.

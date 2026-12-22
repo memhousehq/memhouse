@@ -380,7 +380,7 @@ async fn evidence_write(engine: &Engine, dir: &Path, suite_report: Option<&Path>
         "build.json",
         json!({
             "product": "memhouse", "version": env!("CARGO_PKG_VERSION"), "schema_version": memhouse_core::format::SCHEMA_VERSION,
-            "store": if engine.is_lite() { "sqlite" } else { "postgres" }, "embedder": engine.embedder.id(),
+            "store": if engine.is_lite() { "sqlite" } else { "postgres" }, "embedder": engine.now().embedder.id(),
             "release_integrity": "release artefacts are signed keylessly with provenance and a bill of materials; verify with the commands in docs/security/supply-chain.md",
         }),
     ));

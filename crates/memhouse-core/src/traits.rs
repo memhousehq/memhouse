@@ -253,6 +253,10 @@ pub trait Store: Send + Sync {
     async fn eval_suites(&self, _tenant: &str) -> anyhow::Result<Vec<crate::eval::StoredSuite>> {
         Ok(vec![])
     }
+    /// The tenants that have suites.
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
     async fn eval_suite_delete(&self, _tenant: &str, _name: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -686,6 +690,16 @@ pub trait Store: Send + Sync {
     /// The identity the stored vectors were made with, and the target of an unfinished re-embedding.
     async fn embedding_identity(&self) -> anyhow::Result<(Option<EmbeddingIdentity>, Option<EmbeddingIdentity>)> {
         anyhow::bail!("this store can't re-embed in place; export, then import into a new database")
+    }
+    /// The model whose vectors the database holds now, read each time: a process that is to take
+    /// over with another model asks after every recall (`handover`), so it is one small read.
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.embedding_identity().await?.0.map(|i| i.embedder))
+    }
+    /// Write with this model from now on, which must be the one the database holds. Unlike
+    /// `migrate` it changes no schema, so it can be called under load.
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        self.migrate(to.dim, &to.embedder).await
     }
     /// How much there is to re-embed (no changes made).
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {

@@ -102,7 +102,7 @@ const FIRMS: [&str; 12] = ["Northwind", "Globex", "Initech", "Umbra", "Fenwhistl
 /// A controlled suite: per conversation two facts, a plan, a guess, small talk and a correction
 /// of the first fact. The sentences share most of their words with what they correct, so the
 /// stand-in embedder (a bag of words) puts them as close as a real one does.
-fn controlled(n: usize) -> Suite {
+pub(crate) fn controlled(n: usize) -> Suite {
     let conversations = (0..n)
         .map(|i| {
             let (old, new, firm) = (CITIES[i % 12], CITIES[(i + 5) % 12], FIRMS[i % 12]);
