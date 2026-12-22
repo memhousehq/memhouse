@@ -2531,9 +2531,10 @@ impl Store for PgStore {
     async fn provider_configure(
         &self,
         p: &memhouse_core::provider::ProviderRecord,
+        same_account: bool,
         audit: &memhouse_core::intake::AuditEntry,
     ) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
-        self.provider_change(p, audit).await
+        self.provider_change(p, same_account, audit).await
     }
 
     async fn provider_set_enabled(

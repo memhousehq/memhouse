@@ -275,6 +275,10 @@ impl Syncer {
     /// finds no usable principal, ends `disabled` and is due again after the long wait; it
     /// writes nothing.
     async fn add_as_seen(&self, tenant: &str, name: &str, kind: &str, config: ProviderConfig, existing: Option<ProviderRecord>, by: &str) -> anyhow::Result<ProviderRecord> {
+        // The commitments that name this provider's objects mean the account it is connected
+        // to: another account's ticket 12 must not fulfil them (TR-TPL-05). The credential is
+        // another matter, and is changed in place.
+        let settles = crate::descriptor(kind).is_some_and(|d| d.objects.iter().any(|o| o.settles));
         if let Some(e) = &existing {
             if e.kind != kind {
                 return Err(error::conflict(format!("provider {name} exists and is a {} provider; remove it first to make it a {kind} one", e.kind)));
@@ -285,10 +289,6 @@ impl Syncer {
                     e.config.subject_prefix
                 )));
             }
-            // The commitments that name this provider's objects mean the account it is
-            // connected to: another account's ticket 12 must not fulfil them (TR-TPL-05). The
-            // credential is another matter, and is changed in place.
-            let settles = crate::descriptor(kind).is_some_and(|d| d.objects.iter().any(|o| o.settles));
             if settles && e.config.base_url != config.base_url {
                 return Err(error::conflict(format!(
                     "provider {name} is connected to {}; commitments are settled by its objects, so it can't be pointed at another account: remove the provider first",
@@ -333,7 +333,7 @@ impl Syncer {
             "propagate_deletions": new.config.propagate_deletions, "labels": new.config.labels,
         });
         let audit = AuditEntry { actor: by.into(), action: "provider.add".into(), subject: None, memory_id: None, detail };
-        let rec = store.provider_configure(&new, &audit).await?;
+        let rec = store.provider_configure(&new, settles, &audit).await?;
         let created = existing.is_none() && rec.created_at == new.created_at;
         let grant = memhouse_core::admin::PrincipalRequest {
             name: Some(format!("Context provider {} ({})", rec.name, rec.kind)),
@@ -1759,6 +1759,12 @@ mod tests {
         let p = engine.store.principal_get(&id).await.unwrap().unwrap();
         assert!(p.disabled_at.is_some(), "a refused add does not enable a principal");
         assert_eq!(p.subjects, ["hubspot:*"], "nor move its subjects");
+        // One that settles commitments is held to the account that was stored first as well.
+        let desk = |url: &str| ProviderConfig { base_url: Some(url.into()), ..config("desk:") };
+        syncer.add(AddProvider { tenant: None, name: "desk".into(), kind: "zendesk".into(), config: desk("https://a.example.test") }, "admin:test").await.unwrap();
+        let refused = syncer.add_as_seen(T, "desk", "zendesk", desk("https://b.example.test"), None, "admin:late").await.unwrap_err();
+        assert_eq!(error::code_of(&refused), ErrorCode::Conflict);
+        assert_eq!(engine.store.provider_get(T, "desk").await.unwrap().unwrap().config.base_url.as_deref(), Some("https://a.example.test"));
         // The same add with the stored prefix is a change of the provider's settings: it is
         // made, and the principal is still not enabled by it.
         let changed = syncer.add_as_seen(T, "hubspot", "hubspot", ProviderConfig { interval_secs: Some(60), ..config("hubspot:") }, None, "admin:late").await.unwrap();
@@ -1812,7 +1818,7 @@ mod tests {
             updated_at: now,
         };
         let audit = AuditEntry { actor: "admin:test".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: json!({ "provider": "second" }) };
-        store.provider_configure(&row, &audit).await.unwrap();
+        store.provider_configure(&row, false, &audit).await.unwrap();
         let lease = store.provider_lease(T, "second", Utc::now(), LEASE_SECS).await.unwrap().unwrap();
         let again = AddProvider { tenant: None, name: "second".into(), kind: "hubspot".into(), config: config() };
         let e = syncer.add(again.clone(), "admin:test").await.unwrap_err();
