@@ -576,6 +576,12 @@ pub fn accept(m: &Memory, by: &str) -> CommitmentChange {
     change(m, MemoryStatus::Candidate, json!({}), true, by, "commitment.accept", json!({ "due_at": of(m).and_then(|c| c.get("due_at")) }))
 }
 
+/// A reviewer's new wording that did not take the place of the record under review is taken
+/// back, only as it was when the review looked at it.
+pub fn withdraw(m: &Memory, by: &str, reason: &str) -> CommitmentChange {
+    change(m, MemoryStatus::Rejected, json!({}), false, by, "memory.reject", json!({ "reason": reason }))
+}
+
 /// What a report about an outside object changes on one commitment linked to it, if anything.
 fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Option<CommitmentChange> {
     let object = json!(req.reference);
@@ -621,20 +627,19 @@ fn accepted(m: &Memory, confirmed: Option<(Value, DateTime<Utc>)>, by: &str) -> 
 /// was there before, promised later than `old`, and what fulfilled the promise in between
 /// must still count.
 pub fn reword(old: &Memory, new: &Memory, by: &str, detail: Value) -> Vec<CommitmentChange> {
-    let mut changes = vec![];
+    let made = promised_at(old).min(promised_at(new));
     let confirmed = confirmation(old).filter(|_| waits_for_review(old));
-    if new.status == MemoryStatus::Candidate && (confirmed.is_some() || waits_for_review(new)) {
-        let confirmed = confirmed.or_else(|| confirmation(new));
-        changes.push(accepted(new, confirmed, by));
-    }
-    let made = promised_at(old);
+    // `new` is always among the changes, also when nothing but its place is new: the store then
+    // compares its labels with those the review was made for, in the same transaction.
+    let mut taken = if new.status == MemoryStatus::Candidate && (confirmed.is_some() || waits_for_review(new)) {
+        accepted(new, confirmed.or_else(|| confirmation(new)), by)
+    } else {
+        change(new, new.status, json!({}), false, by, "commitment.reword", json!({ "replaces": old.id, "promised_at": made.to_rfc3339() }))
+    };
     if new.status == MemoryStatus::Candidate && made < promised_at(new) {
-        if changes.is_empty() {
-            let detail = json!({ "promised_at": made.to_rfc3339(), "was": promised_at(new).to_rfc3339(), "replaces": old.id });
-            changes.push(change(new, MemoryStatus::Candidate, json!({}), false, by, "commitment.merge", detail));
-        }
-        changes[0].commitment = with(&changes[0].commitment, json!({ "promised_at": made.to_rfc3339() }));
+        taken.commitment = with(&taken.commitment, json!({ "promised_at": made.to_rfc3339() }));
     }
+    let mut changes = vec![taken];
     let mut retired = change(old, MemoryStatus::Rejected, json!({}), false, by, "memory.rephrase", detail);
     if of(old).is_none() {
         retired.commitment = Value::Null;
