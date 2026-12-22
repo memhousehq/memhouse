@@ -12,7 +12,7 @@ use memhouse_core::caller::Caller;
 use memhouse_core::commitment::{self, CommitmentRef, CommitmentState, Outcome, ProviderFence, SettleRequest, Settlement};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
 use memhouse_core::policy::parse_spec;
-use memhouse_core::types::{Memory, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, RememberResult, RenderFormat, ReviewAction, ReviewRequest};
+use memhouse_core::types::{Memory, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, RememberResult, RenderFormat, ReviewAction, ReviewRequest, ReviseRequest};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -1100,4 +1100,111 @@ async fn an_id_of_a_record_in_metadata_is_not_taken_for_a_card_number() {
     let m = stored(&e, &r).await.metadata;
     assert_eq!((m["see"].as_str(), m["all"][0].as_str()), (Some(id), Some(id)));
     assert!(!m["note"].as_str().unwrap().contains("4111"), "{m}");
+}
+
+/// Marks `id` as a review's new wording for `old`, as `rephrase` writes it: no writer can.
+fn as_wording_of(dir: &std::path::Path, id: uuid::Uuid, old: uuid::Uuid) {
+    let raw = rusqlite::Connection::open(dir.join("memhouse.db")).unwrap();
+    raw.execute("UPDATE mh_memory SET metadata = json_set(metadata, '$.rephrased_from', ?1) WHERE id = ?2", [old.to_string(), id.to_string()]).unwrap();
+}
+
+/// Two reviews reword one promise at once: one wins, and the other is cut off before it takes
+/// its wording back. The reviewed record is rejected, and that makes only the winner's wording
+/// the promise. The other one is a promise once a reviewer accepts it.
+#[tokio::test]
+async fn only_the_wording_a_review_put_in_use_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let c = json!({ "ref": "zendesk:ticket:10", "due_at": ahead(3) });
+    let write = async |text: &str| e.remember(promise(CUSTOMER, text, c.clone())).await.unwrap().id;
+    let old = write("We will refund the invoice.").await;
+    let taken = write("The March invoice is paid back in full by us.").await;
+    let left = write("Our accounting team transfers the money for March again.").await;
+    as_wording_of(dir.path(), taken, old);
+    as_wording_of(dir.path(), left, old);
+    let changes = commitment::reword(&get(&e, old).await, &get(&e, taken).await, "user:dana", json!({ "replaced_by": taken }));
+    assert_eq!(e.store.commitments_apply(T, &changes, None).await.unwrap().len(), 2);
+    let solved = report(ticket("10"), FULFILLED);
+    let dana = admin(&e);
+    assert_eq!(settle(&e, &dana, &solved, None).await.unwrap(), commitment::SettleReport { fulfilled: 1, ..Default::default() });
+    assert_eq!(commitment::state(&get(&e, taken).await), Some(CommitmentState::Fulfilled));
+    assert_eq!(commitment::state(&get(&e, left).await), Some(CommitmentState::Open));
+    // Accepted on its own, it is one more promise about the ticket.
+    let accepted = dana.review(ReviewRequest { id: left, action: ReviewAction::Commit, reason: None, content: None }).await.unwrap();
+    assert_eq!((accepted.status, audits(&e, "commitment.accept").await.len()), (MemoryStatus::Candidate, 1));
+    assert_eq!(settle(&e, &dana, &solved, None).await.unwrap().fulfilled, 1);
+}
+
+/// A reviewed record rejected on its own leaves nothing to settle, though a wording of it is
+/// still stored. No write or revision can say of itself that it is in use, or a wording.
+#[tokio::test]
+async fn a_wording_left_behind_is_not_settled_because_its_original_was_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let c = json!({ "ref": "zendesk:ticket:10", "adopted_at": past(1) });
+    let old = e.remember(promise(CUSTOMER, "We will refund the invoice.", c.clone())).await.unwrap().id;
+    let left = e.remember(promise(CUSTOMER, "The March invoice is paid back in full by us.", c)).await.unwrap().id;
+    as_wording_of(dir.path(), left, old);
+    assert!(commitment::is_unadopted(&get(&e, left).await));
+    let dana = admin(&e);
+    dana.review(ReviewRequest { id: old, action: ReviewAction::Reject, reason: None, content: None }).await.unwrap();
+    assert_eq!(settle(&e, &dana, &report(ticket("10"), FULFILLED), None).await.unwrap().changed(), 0);
+    assert_eq!(commitment::state(&get(&e, left).await), Some(CommitmentState::Open));
+}
+
+/// Once the policy holds no commitments, a fulfilled one can be revised. Its revision is a
+/// commitment like any other of that policy, also when the record it revises was a review's
+/// wording: it is no wording itself, held where nothing would settle it.
+#[tokio::test]
+async fn a_revision_of_a_reworded_promise_is_no_wording() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let old = e.remember(promise(CUSTOMER, "We will refund the invoice.", json!({ "ref": "zendesk:ticket:10" }))).await.unwrap().id;
+    let dana = admin(&e);
+    let content = Some("The March invoice is paid back in full by us.".to_string());
+    let new = dana.review(ReviewRequest { id: old, action: ReviewAction::Commit, reason: None, content }).await.unwrap().id;
+    let solved = report(ticket("10"), FULFILLED);
+    assert_eq!(settle(&e, &dana, &solved, None).await.unwrap().fulfilled, 1);
+    activate(&e, "").await;
+    let r = e.revise(ReviseRequest { id: new, content: "The April invoice is paid back in full by us.".into(), wait: true, ..Default::default() }).await.unwrap();
+    let revised = get(&e, r.id).await;
+    assert!(revised.status == MemoryStatus::Committed && !commitment::is_held(&revised) && revised.metadata.get("rephrased_from").is_none(), "{:?}", revised.metadata);
+}
+
+/// Disables the settling principal when it is asked about the first record of the second batch.
+struct DisablesItself(std::sync::atomic::AtomicUsize, Arc<dyn Store>);
+
+#[async_trait::async_trait]
+impl memhouse_core::access::Authorizer for DisablesItself {
+    fn name(&self) -> &str {
+        "disables-itself"
+    }
+    async fn authorize(&self, who: &Identity, req: &memhouse_core::access::AccessRequest) -> memhouse_core::access::Decision {
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == commitment::SETTLE_BATCH {
+            let mut p = who.principal.clone();
+            p.disabled_at = Some(chrono::Utc::now());
+            self.1.principal_put(&p).await.unwrap();
+        }
+        memhouse_core::access::ScopeAuthorizer::new(&Config::default()).authorize(who, req).await
+    }
+}
+
+#[tokio::test]
+async fn a_principal_disabled_in_the_middle_of_an_event_settles_no_further_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let first = e.remember(promise(CUSTOMER, "We will do part 0 of the migration.", json!({ "ref": "zendesk:ticket:10" }))).await.unwrap().id;
+    let model = get(&e, first).await;
+    let rows: Vec<_> = (1..=commitment::SETTLE_BATCH)
+        .map(|i| {
+            let m = Memory { id: uuid::Uuid::now_v7(), content: format!("We will do part {i} of the migration."), ..model.clone() };
+            memhouse_core::types::NewMemory::new(m, format!("part-{i}"))
+        })
+        .collect();
+    e.store.insert(&rows).await.unwrap();
+    let e = e.clone().with_authorizer(Arc::new(DisablesItself(Default::default(), e.store.clone())));
+    let connector = agent(&e, "agent:connector", &[CUSTOMER], true).await;
+    says(settle(&e, &connector, &report(ticket("10"), FULFILLED), None).await, "disabled");
+    let left = e.commitments_linked(T, &report(ticket("10"), FULFILLED)).await.unwrap();
+    assert_eq!((left.len(), audits(&e, "commitment.fulfil").await.len()), (1, commitment::SETTLE_BATCH));
 }
