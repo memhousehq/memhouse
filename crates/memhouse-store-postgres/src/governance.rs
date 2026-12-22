@@ -110,6 +110,8 @@ BEGIN
   END LOOP;
   DROP TRIGGER IF EXISTS mh_memory_embedder_guard ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_tsv_lang ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_consolidation_ad ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_consolidation_au ON mh_memory;
   ALTER TABLE mh_memory RENAME TO mh_memory_rest;
   -- Proves to ATTACH that every row belongs to the partition of rows without a month.
   ALTER TABLE mh_memory_rest ADD CONSTRAINT mh_memory_rest_epart CHECK (epart IS NULL);
@@ -320,6 +322,8 @@ impl PgStore {
             let mut tx = self.pool.begin().await?;
             sqlx::raw_sql(PARTITION_DDL).execute(&mut *tx).await?;
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&mut *tx).await?;
+            // The triggers of v16 on the new parent, so no change is made without them.
+            sqlx::raw_sql(crate::consolidation::SCHEMA_V16_DDL).execute(&mut *tx).await?;
             tx.commit().await?;
             partitioned = true;
             tracing::info!("schema: the memory table is now partitioned by month for episodic memory (TR-DB-04); existing rows were left where they are");
@@ -489,6 +493,9 @@ impl PgStore {
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         let mut removed: Vec<Uuid> = vec![];
         if found.is_some() {
+            if promotions {
+                crate::consolidation::forgotten(tx, tenant, id).await?;
+            }
             let row =
                 sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
             if let Some(row) = row {
@@ -794,6 +801,7 @@ impl PgStore {
             "mh_budget_reservation",
             "mh_budget_period",
             "mh_tenant_budget",
+            "mh_consolidation",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE tenant = $1"))).bind(tenant).execute(&mut *tx).await?;
         }
@@ -998,6 +1006,7 @@ impl PgStore {
                 for child in ["mh_structured", "mh_code_ref", "mh_link"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
+                sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND (source_id = ANY($2) OR summary_id = ANY($2))").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 n += ids.len() as u64 + self.purge_cascade(&mut tx, tenant, &ids, &subjects, &contents, &alt_hashes).await?;
             }
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {name}"))).execute(&mut *tx).await?;

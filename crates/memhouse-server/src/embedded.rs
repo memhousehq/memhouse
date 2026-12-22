@@ -49,6 +49,14 @@ impl Background {
             Ok(handles) => workers.extend(handles),
             Err(e) => tracing::warn!("context providers are not scheduled: {e:#}"),
         }
+        // Summaries of old episodic memory (MEM-06), one pass at a time on its own schedule.
+        if engine.cfg.consolidation.enabled && engine.chat_consolidation.is_some() {
+            use memhouse_core::intake::JobRunner;
+            match memhouse_core::consolidation::ConsolidationJob::new(engine.clone(), stop.clone()) {
+                Ok(job) => workers.extend(memhouse_core::intake::LocalRunner { stop: stop.clone(), idle: std::time::Duration::from_secs(1) }.spawn(Arc::new(job), 1)),
+                Err(e) => tracing::warn!("consolidation is not scheduled: {e:#}"),
+            }
+        }
         // What runs on a clock, each on a task of its own: a long retention pass does not hold
         // the SIEM export back on a multi-thread runtime, and one loop that ends leaves the
         // others running. The hourly retention pass (which also carries out deletions whose

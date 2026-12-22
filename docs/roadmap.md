@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 118 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 122 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -92,6 +92,10 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   used, then no model is called, and no governance step is skipped. Tested with stand-in
   models of a known price only: the estimates are not measured against a holdout, and no
   real provider's cost reporting was exercised ([economics.md](economics.md));
+- consolidation of old events (G25 part 2, schema v16; off by default): a scheduled, batched job
+  that writes summaries linked to their sources, with their access, which go when a source goes or
+  changes and can be rolled back (`memhouse consolidate`). Tested with a stand-in summariser only:
+  no real model's summaries were judged ([consolidation.md](consolidation.md));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -3857,7 +3861,8 @@ hosted checks; what changed:
   - [x] added: every chat-model call through one gate (`ModelGate`: reserve the call's largest cost in the store, call, settle, meter), for extraction and the write gate's model classifier; `Engine::budget_allows`, the seam consolidation will ask (19 December 2026)
   - [x] added: the storage quota (records and content bytes): writes refused with `507 quota_exceeded`, audited once per period; the error code `quota_exceeded`; `deferred` in the enrichment status (19 December 2026)
   - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
-  - [ ] consolidation job with a provenance-preserving summary and rollback
+  - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
+  - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
   - [ ] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
   - [ ] re-embedding under synthetic load with zero recall errors, and the T1 guard on the new model before cut-over (shadow comparison), with the tenant's evaluation suites gated too (`Engine::eval_gate_now`, from G13)
@@ -3969,6 +3974,55 @@ hosted checks; what changed:
     reranking are not metered. Consolidation, taxonomic memory in use, re-embedding under
     load, shadow mode, the holdout and the value report are the later parts; the goal's
     **Done** box, the tracker and the progress count are unchanged.
+- **Result (2026-12-22), part 2: consolidation of old events (MEM-06, ECON-05).**
+  The goal is still not done. No API change; schema v16 (expand-only). The reader's account is
+  [consolidation.md](consolidation.md).
+  - **Built.** A scheduled job, off by default, that writes one summary per batch of a subject's
+    committed events older than `min_age_days` (90), through `ModelGate` as
+    `Work::Consolidation`, the first work a budget stops. A summary is an ordinary episodic record with
+    `metadata.source_ids`, so deletion, retention, legal holds and certificates follow it as they
+    follow an extracted fact. It is redacted, screened and gated like a write, and stored only
+    when the gate commits it.
+  - **Decision: sources are never changed.** Not superseded and not hidden: `superseded` is
+    terminal and means "no longer true", and a source left alone makes a rollback the removal of
+    the summary and nothing else. A recall that returns both puts the summary first; a summary
+    below `k` is not brought in, so it never pushes an event out by that rule.
+  - **Decision: one access key per summary.** Sources must agree on subject, scope, session,
+    labels, source and acting user. That is stricter than a union of labels: a union would hide an
+    event's content from readers who may read the event, and mixing sources or users would break an
+    erasure by either.
+  - **Decision: a table with one row per event, kept by triggers.** The key (tenant, event) makes a
+    second summary impossible whatever runs at the same time; the triggers withdraw a summary in
+    the transaction that changes a source, on every path. A rolled-back, forgotten or refused
+    summary leaves a mark, so the same batch is not summarised or paid for again until
+    `memhouse consolidate allow`.
+  - **Decision: a summary goes with the first of its sources that goes**, also by retention; the
+    rest is summarised anew. The other reading, a summary that outlives purged events, would keep
+    what a retention rule says to remove.
+  - **Verified** (stand-in summarisers in the process or on this machine; nothing was paid).
+    Governance **122 of 122 on Postgres** (a throwaway pgvector container) and **117 of 117
+    applicable checks on a throwaway SQLite file** (5 not applicable, as before); `min_checks` is
+    122. 10,000 events in 20 subjects: 500 summaries, every event linked to exactly one, and the
+    event asked for by its own words is among the first ten for 200 of 200 questions before and
+    after. **Upgrade:** a Postgres database the previous version filled at schema 15 opened at 16
+    with every existing table unchanged but for the version, identical exported records and an
+    intact audit chain; the previous build refuses it afterwards. The commands and the server's
+    scheduled job were run by hand on a Lite file against a local stand-in for the model's HTTP
+    endpoint. The tier 1 benchmark guard
+    on the throwaway container: every quality metric equal to its baseline (consolidation is off by default,
+    so this shows that nothing else moved); its timings were not gated, on a busy machine.
+  - **Not done, not verified.** **No real model has written a summary**: its quality, and what it does
+    to recall on the reference suites (QUAL-05 allows 2 points of F1), are not measured; the
+    10,000-event test uses questions that are easy by construction. PERF-12 is not verified: there was no
+    24-hour soak and no measurement at the reference load. With a nightly window, events that become due
+    during the day wait for the night, so the 15-minute bound can hold only while the window is open or with no
+    window. A summary's grounding is checked by words, not by meaning. The job serves the tenant
+    its process is configured for, as retention does. A batch the provider fails on every time is
+    retried oldest first, and three of them stop a pass. The upgrade was exercised on a small
+    database (12 records). Guard tier 2 was not run, nor the SDKs' own tests (no API change).
+    Taxonomic memory in use, re-embedding under load, shadow mode, the holdout and the value
+    report are the later parts; the goal's **Done** box, the tracker and the progress count are
+    unchanged.
 
 #### G26 — Quality iteration II
 

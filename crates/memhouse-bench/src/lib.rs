@@ -8,6 +8,7 @@ pub mod baselines;
 mod code_checks;
 mod conformance_checks;
 mod console_checks;
+mod consolidation_checks;
 pub mod datasets;
 mod economics_checks;
 mod embedded_checks;

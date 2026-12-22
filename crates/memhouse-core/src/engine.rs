@@ -31,6 +31,8 @@ pub struct Engine {
     pub chat: Option<Arc<dyn ChatModel>>,
     /// The larger model of the last extraction tier (`enrich.escalate`, ECON-04).
     pub chat_large: Option<Arc<dyn ChatModel>>,
+    /// The model that writes summaries of old episodic memory (`[consolidation]`, MEM-06).
+    pub chat_consolidation: Option<Arc<dyn ChatModel>>,
     pub cfg: Arc<Config>,
     /// The compiled policy of each tenant (G08): read through `policy_for`.
     pub policies: Arc<crate::policy::PolicyCache>,
@@ -167,7 +169,7 @@ pub fn render(subject: &str, hits: &[Hit]) -> String {
 
 pub use crate::pack::approx_tokens;
 
-fn truncate_chars(s: &str, n: usize) -> &str {
+pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],
         None => s,
@@ -201,6 +203,7 @@ impl Engine {
             reranker,
             chat: None,
             chat_large: None,
+            chat_consolidation: None,
             cfg,
             policies: Default::default(),
             policy_source,
@@ -321,6 +324,7 @@ impl Engine {
     pub fn reconfigure(self, cfg: Config) -> Engine {
         let (chat, intake, pii, inline) = (self.chat.clone(), self.intake.clone(), self.pii.clone(), self.inline_intake);
         let chat_large = self.chat_large.clone();
+        let chat_consolidation = self.chat_consolidation.clone();
         let meter = self.meter.clone();
         // A classifier built for another `intake.classifier` setting is not kept: the rules
         // stand in until the caller sets the new one with `with_classifier`.
@@ -337,6 +341,7 @@ impl Engine {
         let mut e = Engine::new(self.store, self.embedder, self.reranker, cfg).with_chat(chat).with_classifier(classifier).with_intake(intake).with_inline_intake(inline);
         e.pii = pii;
         e.chat_large = chat_large;
+        e.chat_consolidation = chat_consolidation;
         e.meter = meter;
         e
     }
@@ -1512,6 +1517,8 @@ impl Engine {
                 hits.splice(0..0, first);
             }
         }
+        // MEM-06: a summary recalled together with its sources stands just ahead of them.
+        crate::pack::summaries_first(&mut hits);
         // What the recall itself leaves out, for the explanation: near-duplicates, then below
         // k, then over the budget.
         let mut cut: Vec<ExcludedRecord> = vec![];
@@ -1725,6 +1732,11 @@ impl Engine {
         let old = self.store.get(&tenant, req.id).await?.ok_or_else(|| error::not_found(format!("memory {} not found", req.id)))?;
         if old.status != MemoryStatus::Committed {
             return Err(error::conflict(format!("memory {} is {}; only the current, committed version can be revised", req.id, old.status.as_str())));
+        }
+        // MEM-06: a summary says what its sources say. A corrected one would be neither: the
+        // correction belongs on the source, which withdraws the summary by itself.
+        if crate::consolidation::is_summary(&old) {
+            return Err(error::conflict(format!("memory {} is a summary of older memories: revise the one of its sources that is wrong, or roll the summary back", req.id)));
         }
         // References it does not name are the predecessor's, taken again by the store when it
         // inserts the revision (TPL-04).

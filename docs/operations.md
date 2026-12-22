@@ -22,6 +22,7 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 - [SIEM export](#siem-export)
 - [Context providers](#context-providers)
 - [Usage and budgets](#usage-and-budgets)
+- [Consolidation](#consolidation)
 - [Moving between profiles](#moving-between-profiles)
 - [Upgrades](#upgrades)
 - [Changing the embedding model](#changing-the-embedding-model)
@@ -820,6 +821,22 @@ room is there as soon as records are gone. Retention frees room too.
 A budget is the tenant's row in `mh_tenant_budget`; it is in your backups, moves with
 `memhouse migrate`, and is erased with the tenant.
 
+## Consolidation
+
+Off by default. [consolidation.md](consolidation.md) says what it does; to start it:
+
+1. Set `enabled = true`, and the model and its price under `[consolidation.llm]`. Before you
+   restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote (`memhouse list -s <subject>`; a summary's
+   metadata has `consolidation`).
+2. If you want it only at night, set a `window` in UTC. Restart the server: it starts the schedule.
+3. Watch `memhouse_consolidation_lag_seconds`: with a window it rises during the day and should be
+   back near 0 when the window closes. If it is not, the window is too short for the intake, or the
+   tenant's budget stopped the job (`memhouse budget show`).
+
+A summary that is wrong: `memhouse consolidate rollback <id> --reason "…" --by <you>`. A bad model or
+prompt: turn the job off, then `memhouse forget --agent consolidate` removes every summary (events
+under a legal hold keep theirs); the events are as they were.
+
 ## Moving between profiles
 
 `memhouse migrate` moves a whole installation from one database to another: Lite to Standard,
@@ -1109,6 +1126,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_enrich_tier_total` | tier: rules, small, large | sessions by the tier that produced their facts |
 | `memhouse_enrich_tier_capped_total` | | escalations held back by the tenant's share |
 | `memhouse_budget_tenants`, `memhouse_budget_refusals_total`, `memhouse_budget_reservations_expired_total`, `memhouse_quota_refusals_total`, `memhouse_usage_flush_total`, `memhouse_usage_dropped_total` | stage; purpose, tier; outcome | budgets and the usage meter, without a tenant label: [Usage and budgets](#usage-and-budgets) |
+| `memhouse_consolidation_backlog_records`, `memhouse_consolidation_lag_seconds`, `memhouse_consolidation_batches_total` | outcome | [Consolidation](#consolidation): events that wait for a summary, how long the oldest has been due, batches by outcome |
 | `memhouse_build_info` | version, api_version | |
 
 ```yaml

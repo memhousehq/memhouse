@@ -393,6 +393,9 @@ impl Store for SqliteStore {
             let queued = uuids(&queued)?;
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
         }
+        if w.consolidates && !crate::consolidation::sources_unchanged(&tx, w)? {
+            return Ok(false);
+        }
         if !w.records.is_empty() {
             // Exactly once in effect (TR-IN-03): the record ids are the proposal's idempotency key.
             let ids: Vec<Uuid> = w.records.iter().map(|r| r.memory.id).collect();
@@ -770,24 +773,7 @@ impl Store for SqliteStore {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some((subject, gone, kept_held)) = self.delete_with(&tx, tenant, id, true, true)? else { return Ok(false) };
-        // One `memory` row, which a replay re-applies with the cascade; or, when a legal hold
-        // kept a dependent, a `record` row for each id that went, re-applied exactly.
-        let at = now();
-        if kept_held {
-            for g in &gone {
-                exec(
-                    &tx,
-                    "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
-                    params![at, tenant, subject, g.to_string(), actor],
-                )?;
-            }
-        } else {
-            exec(
-                &tx,
-                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'memory', ?5)",
-                params![at, tenant, subject, id.to_string(), actor],
-            )?;
-        }
+        crate::records::ledger_deleted(&tx, tenant, id, &subject, &gone, kept_held, actor)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1498,6 +1484,57 @@ impl Store for SqliteStore {
 
     async fn budget_expire(&self, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
         self.budget_lapse(now)
+    }
+
+    async fn consolidation_groups(
+        &self,
+        tenant: &str,
+        before: chrono::DateTime<chrono::Utc>,
+        min: usize,
+        limit: usize,
+    ) -> anyhow::Result<Vec<memhouse_core::consolidation::DueGroup>> {
+        self.due_groups(tenant, before, min, limit)
+    }
+
+    async fn consolidation_sources(
+        &self,
+        tenant: &str,
+        key: &memhouse_core::consolidation::GroupKey,
+        before: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Memory>> {
+        self.due_sources(tenant, key, before, limit)
+    }
+
+    async fn consolidation_backlog(&self, tenant: &str, before: chrono::DateTime<chrono::Utc>, min: usize) -> anyhow::Result<memhouse_core::consolidation::Backlog> {
+        self.due_backlog(tenant, before, min)
+    }
+
+    async fn consolidation_counts(&self, tenant: &str) -> anyhow::Result<memhouse_core::consolidation::Counts> {
+        self.summary_counts(tenant)
+    }
+
+    async fn consolidation_keep_out(
+        &self,
+        tenant: &str,
+        subject: &str,
+        ids: &[Uuid],
+        why: memhouse_core::consolidation::KeepOut,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<()> {
+        self.keep_out(tenant, subject, ids, why, audit)
+    }
+
+    async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
+        self.drop_withdrawn(tenant, limit)
+    }
+
+    async fn consolidation_rollback(&self, tenant: &str, id: Uuid, by: &str, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<memhouse_core::consolidation::Rollback> {
+        self.roll_back(tenant, id, by, audit)
+    }
+
+    async fn consolidation_allow(&self, tenant: &str, subject: Option<&str>, by: &str) -> anyhow::Result<u64> {
+        self.allow_again(tenant, subject, by)
     }
 
     async fn budget_mark(

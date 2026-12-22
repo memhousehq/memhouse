@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, SubsecRound, Utc};
 use memhouse_core::eval::{EvalRun, EvalTrigger, StoredSuite};
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind};
-use memhouse_core::intake::{AuditEntry, Entry, Op, PendingRecord, Proposal};
+use memhouse_core::intake::{AuditEntry, Entry, IntakeWrite, Op, PendingRecord, Proposal};
 use memhouse_core::migrate::{record_hash, RecordVectors, AUDIT_ACTION, TABLES};
 use memhouse_core::types::*;
 use memhouse_core::Store;
@@ -608,12 +608,43 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.enrich_defer(waiting[0].id, end.trunc_subsecs(6), "the tenant's model budget for the period is used up").await?;
     }
 
+    // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
+    {
+        use memhouse_core::consolidation::{KeepOut, MARK};
+        let round = |content: &str, at: DateTime<Utc>| Memory {
+            kind: MemoryKind::Episodic,
+            status: MemoryStatus::Committed,
+            created_at: at,
+            valid_from: at,
+            ..crate::queue::memory(TENANT, "user:notes", content)
+        };
+        let event = |n: i64| {
+            let m = round(&format!("The boiler was serviced, visit {n}."), t(100 - n));
+            NewMemory { embedding: Some(vector(20 + n as u64)), ..NewMemory::new(m, hash_of(&format!("visit {n}"))) }
+        };
+        let events = [event(1), event(2), event(3)];
+        store.insert(&events).await?;
+        let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
+        let mut m = round("The boiler was serviced twice.", t(6));
+        m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "sources": 2 } });
+        let w = IntakeWrite {
+            tenant: TENANT.into(),
+            records: vec![NewMemory { embedding: Some(vector(24)), ..NewMemory::new(m, hash_of("visits")) }],
+            requires: of,
+            consolidates: true,
+            ..Default::default()
+        };
+        anyhow::ensure!(store.apply_intake(&w).await?, "the summary was not written");
+        let audit = AuditEntry { actor: "consolidate".into(), action: "consolidation.refuse".into(), subject: Some("user:notes".into()), memory_id: None, detail: json!({}) };
+        store.consolidation_keep_out(TENANT, "user:notes", &[events[2].memory.id], KeepOut::Unusable, &audit).await?;
+    }
+
     // What a migration leaves behind.
     store.embed_cache_put(EMBEDDER, &[(hash_of("cached text"), vector(20))]).await?;
     store.llm_cache_put("cache-key-1", "small", "[]").await?;
     store.request_put(TENANT, "req-77", "user:ada", "remember", &hash_of("request"), &json!({ "id": successor })).await?;
 
-    Ok(Seeded { records: rows.len() - 3, deleted, erased_subject, gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()], superseded, successor })
+    Ok(Seeded { records: rows.len() - 3 + 4, deleted, erased_subject, gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()], superseded, successor })
 }
 
 /// Everything two stores must agree on after a migration.

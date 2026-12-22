@@ -66,7 +66,8 @@ pub async fn build_engine(cfg: Config, show_progress: bool) -> anyhow::Result<En
     let chat = memhouse_models::enrich_chat(&cfg, None)?;
     let classifier = memhouse_models::build_classifier(&cfg)?;
     let large = memhouse_models::enrich_large_chat(&cfg, None)?;
-    let mut engine = Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large);
+    let consolidation = memhouse_models::consolidation_chat(&cfg)?;
+    let mut engine = Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large).with_consolidation_chat(consolidation);
     if let Some(c) = classifier {
         engine = engine.with_classifier(c);
     }

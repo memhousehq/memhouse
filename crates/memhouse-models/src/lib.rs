@@ -623,6 +623,15 @@ pub fn enrich_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Op
     Ok(Some(Arc::new(Llm::new(&cfg.enrich.llm)?.with_price(price))))
 }
 
+/// The model that writes summaries of old episodic memory (`[consolidation] llm`). Built only
+/// when consolidation is enabled: `enrich.enabled` decides about extraction alone.
+pub fn consolidation_chat(cfg: &Config) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
+    if !cfg.consolidation.enabled {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(Llm::new(&cfg.consolidation.llm)?)))
+}
+
 /// The large model of the last extraction tier, when `enrich.escalate` is on.
 pub fn enrich_large_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
     if !cfg.enrich.enabled || !cfg.enrich.escalate {

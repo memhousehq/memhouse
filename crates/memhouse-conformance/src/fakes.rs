@@ -150,3 +150,24 @@ impl ChatModel for PricedChat {
         self.priced.then_some(memhouse_core::economics::Pricing { input_usd_per_mtok: self.price.0, output_usd_per_mtok: self.price.1, max_output_tokens: self.completion_tokens })
     }
 }
+
+/// A stand-in summariser for consolidation (MEM-06): the first words of every record of the
+/// prompt, so what it writes is found in its sources and is shorter than they are. It reads the
+/// prompt as a model would and calls nothing.
+pub fn digest(user: &str) -> anyhow::Result<String> {
+    let records = user.split("Records:\n").nth(1).unwrap_or("");
+    let first_words = |text: &str| {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words[..(words.len() * 2 / 3).min(10)].join(" ")
+    };
+    let parts: Vec<String> = records.split("[record ").skip(1).filter_map(|r| Some(first_words(r.split_once("]\n")?.1))).collect();
+    Ok(format!("{}.", parts.join("; ")))
+}
+
+impl PricedChat {
+    /// [`digest`] as a model: 1,000 prompt tokens at $0.50 and 200 completion tokens at $1.50
+    /// per million, $0.0008 a call.
+    pub fn summariser() -> std::sync::Arc<PricedChat> {
+        PricedChat::new("stub:digest", 1000, 200, (0.5, 1.5), digest)
+    }
+}

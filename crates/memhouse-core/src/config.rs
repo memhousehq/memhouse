@@ -39,6 +39,61 @@ pub struct Config {
     pub usage: UsageConfig,
     /// Budgets and quotas of tenants: the defaults (ECON-06).
     pub budgets: BudgetsConfig,
+    /// Summaries of old episodic memory, written by a scheduled job (MEM-06).
+    pub consolidation: ConsolidationConfig,
+}
+
+/// Consolidation of old episodic memory (G25; MEM-06, ECON-05): a scheduled job summarises
+/// events in batches; the events stay, and every summary names its own
+/// (`docs/consolidation.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsolidationConfig {
+    /// Run the scheduled job in this process (`memhouse serve`). Off by default: it sends
+    /// stored content to `llm`.
+    pub enabled: bool,
+    /// The hours the job may run in, in UTC: `01:00-05:00`, also over midnight; empty for any
+    /// time.
+    pub window: String,
+    /// Seconds between two passes while the window is open.
+    pub interval_secs: u64,
+    /// How many days after it was stored an event is summarised.
+    pub min_age_days: u32,
+    /// The fewest events one summary is written for.
+    pub min_records: usize,
+    /// The most events one summary is written for (one model call).
+    pub batch_records: usize,
+    /// The most characters of events sent in one call. When even `min_records` events are
+    /// longer than this, each is cut to its share.
+    pub max_input_chars: usize,
+    /// The length a summary is asked to stay under, in characters. An answer more than twice
+    /// as long is not stored.
+    pub max_summary_chars: usize,
+    /// The model that writes the summaries. Keys left out of the table keep its defaults.
+    #[serde(deserialize_with = "consolidation_llm")]
+    pub llm: LlmConfig,
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        ConsolidationConfig {
+            enabled: false,
+            window: String::new(),
+            interval_secs: 900,
+            min_age_days: 90,
+            min_records: 5,
+            batch_records: 20,
+            max_input_chars: 24_000,
+            max_summary_chars: 1200,
+            llm: LlmConfig {
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model: "qwen/qwen3.7-flash".into(),
+                max_tokens: 1000,
+                extra: Some(serde_json::json!({ "reasoning": { "enabled": false } })),
+                ..LlmConfig::default()
+            },
+        }
+    }
 }
 
 /// The cost and value meter (G25, ECON-01): operations, model spend, recall tokens and the
@@ -691,6 +746,10 @@ fn intake_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig,
     overlay(d, IntakeConfig::default().large_llm)
 }
 
+fn consolidation_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
+    overlay(d, ConsolidationConfig::default().llm)
+}
+
 fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
     overlay(d, EnrichConfig::default().large_llm)
 }
@@ -1080,6 +1139,17 @@ impl Config {
         anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
         anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
         anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
+        let k = &self.consolidation;
+        crate::consolidation::Window::parse(&k.window)?;
+        anyhow::ensure!(k.interval_secs >= 1, "consolidation.interval_secs is at least 1");
+        anyhow::ensure!(
+            (2..=k.batch_records).contains(&k.min_records) && k.batch_records <= 200,
+            "consolidation.min_records is at least 2 and at most consolidation.batch_records, which is at most 200"
+        );
+        anyhow::ensure!(
+            k.max_input_chars >= 1000 && (100..=20_000).contains(&k.max_summary_chars),
+            "consolidation.max_input_chars is at least 1000 and consolidation.max_summary_chars between 100 and 20000"
+        );
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");

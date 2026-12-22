@@ -12,6 +12,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 use uuid::Uuid;
 
+mod consolidation;
 mod economics;
 mod governance;
 mod provider;
@@ -1470,6 +1471,7 @@ impl PgStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            consolidation::link(tx, r).await?;
         }
         Ok(inserted)
     }
@@ -1954,6 +1956,8 @@ impl Store for PgStore {
         sqlx::raw_sql(template::SCHEMA_V14_DDL).execute(&self.pool).await?;
         // v15 (G25): the usage meter and tenant budgets.
         sqlx::raw_sql(economics::SCHEMA_V15_DDL).execute(&self.pool).await?;
+        // v16 (G25): which event has which summary.
+        sqlx::raw_sql(consolidation::SCHEMA_V16_DDL).execute(&self.pool).await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -2038,6 +2042,9 @@ impl Store for PgStore {
             }
             // A record forgotten while this attempt ran left the proposal: retry with what is left.
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
+        }
+        if w.consolidates && !self.sources_unchanged(&mut tx, w).await? {
+            return Ok(false);
         }
         if !w.records.is_empty() {
             // Exactly once in effect (TR-IN-03): the record ids are the proposal's idempotency key.
@@ -3507,6 +3514,45 @@ impl Store for PgStore {
 
     async fn budget_expire(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
         self.budget_lapse(now).await
+    }
+
+    async fn consolidation_groups(&self, tenant: &str, before: DateTime<Utc>, min: usize, limit: usize) -> anyhow::Result<Vec<memhouse_core::consolidation::DueGroup>> {
+        self.due_groups(tenant, before, min, limit).await
+    }
+
+    async fn consolidation_sources(&self, tenant: &str, key: &memhouse_core::consolidation::GroupKey, before: DateTime<Utc>, limit: usize) -> anyhow::Result<Vec<Memory>> {
+        self.due_sources(tenant, key, before, limit).await
+    }
+
+    async fn consolidation_backlog(&self, tenant: &str, before: DateTime<Utc>, min: usize) -> anyhow::Result<memhouse_core::consolidation::Backlog> {
+        self.due_backlog(tenant, before, min).await
+    }
+
+    async fn consolidation_counts(&self, tenant: &str) -> anyhow::Result<memhouse_core::consolidation::Counts> {
+        self.summary_counts(tenant).await
+    }
+
+    async fn consolidation_keep_out(
+        &self,
+        tenant: &str,
+        subject: &str,
+        ids: &[Uuid],
+        why: memhouse_core::consolidation::KeepOut,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<()> {
+        self.keep_out(tenant, subject, ids, why, audit).await
+    }
+
+    async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
+        self.drop_withdrawn(tenant, limit).await
+    }
+
+    async fn consolidation_rollback(&self, tenant: &str, id: Uuid, by: &str, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<memhouse_core::consolidation::Rollback> {
+        self.roll_back(tenant, id, by, audit).await
+    }
+
+    async fn consolidation_allow(&self, tenant: &str, subject: Option<&str>, by: &str) -> anyhow::Result<u64> {
+        self.allow_again(tenant, subject, by).await
     }
 
     async fn budget_mark(

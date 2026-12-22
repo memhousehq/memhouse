@@ -207,6 +207,11 @@ pub struct IntakeWrite {
     /// Records that must still be stored when this is written (a promotion's sources): checked
     /// and locked inside the insert's transaction, so an erasure can't be outrun.
     pub requires: Vec<Uuid>,
+    /// The one record is a summary of `requires` (MEM-06): written only if every one of them
+    /// is still as it was read (committed, not expiring, the summary's own labels) and has no
+    /// summary and no mark that keeps it out. Otherwise nothing is written, and the write
+    /// answers false.
+    pub consolidates: bool,
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
@@ -818,6 +823,7 @@ impl Engine {
             tenant: p.tenant.clone(),
             signals: signals_of(&items),
             requires: required_sources(items.iter().map(|i| &i.rec)),
+            consolidates: false,
             records: items.into_iter().map(|i| i.rec).collect(),
             supersede,
             confirm,
@@ -905,6 +911,10 @@ impl Engine {
                 o.remove("review");
                 o.remove("counted");
                 o.remove("pref_key");
+                // The mark of a summary is the consolidation job's to set (MEM-06).
+                if !it.derived {
+                    o.remove(crate::consolidation::MARK);
+                }
             }
             if m.kind == MemoryKind::Preference {
                 if let Some(k) = preference_key(it.rec.structured.as_ref()) {

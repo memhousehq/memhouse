@@ -606,7 +606,7 @@ impl Engine {
 
     /// Take a lease kept in the store's state, if it is free (never taken, given back, or
     /// lapsed). A lookup or a compare-and-set that fails is not a lease: the error is returned.
-    async fn lease_take(&self, key: String) -> anyhow::Result<Option<RecoveryLease>> {
+    pub(crate) async fn lease_take(&self, key: String) -> anyhow::Result<Option<RecoveryLease>> {
         let holder = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp();
         let current = self.store.state_get(&key).await?;
@@ -620,14 +620,14 @@ impl Engine {
 
     /// Give a lease back, only while it is still this holder's: one another pass took after
     /// this one's lapsed is not cleared.
-    async fn lease_release(&self, lease: &RecoveryLease) {
+    pub(crate) async fn lease_release(&self, lease: &RecoveryLease) {
         let mine = lease.value.lock().unwrap().clone();
         let _ = self.store.state_cas(&lease.key, Some(&mine), &format!("{}|0", lease.holder)).await;
     }
 
     /// Renew the recovery lease; false when it is no longer this pass's (it lapsed and another
     /// pass took it). Without a lease (a store with one process) there is nothing to lose.
-    async fn lease_held(&self, lease: Option<&RecoveryLease>) -> anyhow::Result<bool> {
+    pub(crate) async fn lease_held(&self, lease: Option<&RecoveryLease>) -> anyhow::Result<bool> {
         let Some(lease) = lease else { return Ok(true) };
         let current = lease.value.lock().unwrap().clone();
         let next = format!("{}|{}", lease.holder, Utc::now().timestamp() + RECOVERY_LEASE_SECS);
@@ -916,6 +916,9 @@ impl Engine {
         if report.expired > 0 {
             self.store.audit("system", "retention.expire", &tenant, None, None, json!({ "records": report.expired })).await?;
         }
+        // MEM-06: summaries whose sources changed or expired are withdrawn; remove them, also
+        // where consolidation itself has been turned off since.
+        self.consolidation_sweep(&tenant).await?;
         // TR-TPL-05: a commitment held until fulfilled that was not confirmed by its due date
         // expires, each with its own event, written with the change. Bounded: what is left
         // is the next pass's.
@@ -1164,6 +1167,10 @@ pub mod evidence {
         ("budget_spend_stops_at_cap", "ECON-06 (G25)"),
         ("budget_never_skips_governance", "ECON-06 / PR-1 (G25)"),
         ("quota_refuses_writes_only", "ECON-06 (G25)"),
+        ("consolidation_keeps_access", "MEM-06 / GOV-11 (G25)"),
+        ("consolidation_rollback_exact", "MEM-06 (G25)"),
+        ("consolidation_follows_deletion", "MEM-06 / GOV-07 / GOV-09 (G25)"),
+        ("consolidation_once", "MEM-06 / ECON-06 (G25)"),
     ];
 
     pub const CONTROLS: &[Control] = &[
