@@ -552,17 +552,25 @@ async fn working_session(e: &Engine, url: &str, base: &Engine) -> Outcome {
         problems.push(format!("a cached recall made {statements:?} database statements"));
     }
     // Without extra latency: the same question inside and outside the session, interleaved.
+    // These recalls record no explanation: its write, off the request path, holds a connection
+    // of this engine's small pool until it is committed, so that a disk that stalls would be
+    // measured here, on whichever side it happened to hit. The first recall is not timed: it
+    // waits for the explanations of the 200 above.
+    let mut quiet = e.clone();
+    quiet.explain_recalls = false;
+    let quiet = on(&w, &quiet);
+    quiet.recall(ask(subj, "migration runbook", None)).await?;
     let (mut inside, mut outside) = (vec![], vec![]);
     for i in 0..60 {
         let q = format!("what does the migration runbook say about {}", words("runbook", i % 30));
         let t = Instant::now();
-        let r = w.recall(ask(subj, &q, Some("ws"))).await?;
+        let r = quiet.recall(ask(subj, &q, Some("ws"))).await?;
         inside.push(t.elapsed().as_secs_f64() * 1000.0);
         if !r.hits.first().is_some_and(|h| h.working) || !r.hits.iter().any(|h| !h.working) {
             problems.push("a recall in the session did not put working memory first, or returned nothing else".into());
         }
         let t = Instant::now();
-        w.recall(ask(subj, &q, None)).await?;
+        quiet.recall(ask(subj, &q, None)).await?;
         outside.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     let (in_p95, out_p95) = (p95(inside), p95(outside));
