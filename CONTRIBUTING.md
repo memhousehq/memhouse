@@ -47,7 +47,11 @@ formatting and adds missing licence headers.
 ## Rules for a change
 
 - **Licence headers.** Every source and doc file starts with an `SPDX-License-Identifier` line:
-  `Apache-2.0` for code, `CC-BY-4.0` under `docs/`. `cargo xtask spdx --fix` adds them.
+  `Apache-2.0` for code, `CC-BY-4.0` under `docs/`, `LicenseRef-MemHouse-Commercial` under `ee/`.
+  `cargo xtask spdx --fix` adds them.
+- **Commercial directory.** `ee/` holds commercial features and takes no outside contributions.
+  Nothing outside it may depend on it (`cargo xtask boundary`,
+  [ADR 0009](docs/adr/0009-commercial-directory.md)).
 - **Dependencies.** Permissive licences only (see `deny.toml`). A copyleft dependency needs the
   maintainers' approval first.
 - **Secrets.** Never commit credentials, `.env` files or real customer data. Use names of
