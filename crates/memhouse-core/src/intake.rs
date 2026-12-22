@@ -348,6 +348,9 @@ impl IntakeQueue for NoQueue {
     async fn pending_proposal(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(None)
     }
+    async fn pending_of_kind(&self, _t: &str, _k: MemoryKind) -> anyhow::Result<Vec<Memory>> {
+        Ok(vec![])
+    }
     async fn unfinished(&self, _id: Uuid) -> anyhow::Result<bool> {
         Ok(false)
     }
