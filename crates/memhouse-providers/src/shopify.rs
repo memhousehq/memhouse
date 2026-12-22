@@ -77,7 +77,11 @@ impl Shopify {
 }
 
 pub fn descriptor() -> Descriptor {
-    Descriptor { kind: KIND, objects: vec![ObjectType { name: "customer", owns_subject: true, deletions: Deletions::Snapshot, settles: false }], default_base_url: None }
+    Descriptor {
+        kind: KIND,
+        objects: vec![ObjectType { name: "customer", owns_subject: true, deletions: Deletions::Snapshot, settles: false, public_only: false }],
+        default_base_url: None,
+    }
 }
 
 /// `page_info` of the `rel="next"` entry of a `Link` header.

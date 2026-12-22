@@ -284,7 +284,10 @@ Recall returns the new one.
 ## Deletions
 
 An object deleted in the outside system is deleted here, unless the provider was added with
-`--keep-deleted`.
+`--keep-deleted`. An object that is imported only because everyone may read it (a help-centre
+article) and that the API reports as unpublished or restricted is deleted here **also with
+`--keep-deleted`**: that is a change of who may read it, not a clean-up. Only such an object
+that is deleted outright is then kept.
 
 - An object that has **a subject of its own** (a contact, a company, a user, an account, a
   customer) has that subject **erased**: everything held about it, whoever wrote it. It is the
@@ -501,8 +504,16 @@ exists, or one added without naming its object types, does not start importing a
 - A provider pulls its object types **in one order, articles after customers and tickets**, and
   a pull that fails ends the sync, which goes on from there the next time: a help centre that
   keeps answering with an error holds up users and tickets too, and the provider's status says
-  so. To keep the two apart, add a second provider with `--object article` alone and name its
-  `<prefix>help_center:articles` in the policy.
+  so. To keep the two apart, add the first provider again without `article` (`--object user
+  --object ticket`), so that it stops asking the help centre, then add a second one, under
+  another `--name`, with `--object article` alone, and name its
+  `<prefix>help_center:articles` in the policy in the place of the first one's. The articles
+  the first one imported are not kept up to date any more: forget that subject.
+- **Going back to an older version.** A release from before articles existed refuses a
+  provider whose selection has `article`, and cannot read a cursor saved in the middle of an
+  article pull. Before a downgrade, or while old and new versions run side by side, add the
+  provider again without `article` and let the new version finish one sync (status `ok`): the
+  cursor is then one the old version reads. Rolling back the policy template changes neither.
 - **Built against the public documentation of these two routes and a mock account, not
   against a real help centre.** Not covered: translations (each article is read in the locale
   the API returns it in), comments and attachments of articles, sections and categories, more
@@ -599,6 +610,9 @@ pub trait ContextProvider: Send + Sync {
   (`ObjectType::settles`), and each pulled item of it carries `settles: Some(Settlement)`
   exactly while the outside system has the object in its state for "done", and `None`
   otherwise. Every other type always carries `None`.
+- An object type that is imported only while everyone may read it says so
+  (`ObjectType::public_only`): a deletion that `pull` reports of it means that it is no longer
+  public, and is carried out also with `--keep-deleted`.
 
 All network access goes through `memhouse_core::provider::HttpClient`, a seam with one method.
 The shipped implementation is `reqwest`; a test gives recorded answers or a local mock server.
