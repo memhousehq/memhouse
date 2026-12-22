@@ -559,6 +559,59 @@ async fn an_unpriced_call_and_a_lost_reservation_are_charged_not_forgotten() {
     assert!(rows.iter().all(|r| r.metric != metric::MODEL_COST), "an unpriced call was given a cost");
 }
 
+/// A provider that answers and counts nothing: with a configured price the cost would come out
+/// as nothing (a price times no tokens), and the cap would never be reached.
+#[tokio::test]
+async fn an_answer_nobody_counted_is_charged_its_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), capped(1.0, 80, 90)).await;
+    let chat = PricedChat::extractor("test:silent", 0, 0, (0.5, 1.5));
+    let e = e.with_chat(Some(chat.clone()));
+    e.ingest(session(None, "user:x", "s1", "We adopted a kitten called Marzipan.", "agent:a")).await.unwrap();
+    assert!(e.enrich_once_for(T, "user:x", &Spend::default()).await.unwrap());
+    assert_eq!(chat.calls(), 1);
+    e.usage_flush().await.unwrap();
+    let report = e.usage_report(T, &UsageQuery::default()).await.unwrap();
+    assert_eq!((report.totals.unpriced_calls, report.totals.model_cost_usd), (1, 0.0));
+    let s = &report.budget.spend;
+    assert!(s.spent_usd > 0.0 && s.reserved_usd == 0.0, "{s:?}");
+    assert_eq!((s.calls, s.unpriced_calls), (1, 1));
+}
+
+/// A quota changed by another process is a new occasion here too: the next refusal is audited
+/// again. And a flush soon after another does not count the tenant's records again.
+#[tokio::test]
+async fn a_quota_changed_elsewhere_is_audited_again_and_storage_is_sampled_at_intervals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memhouse.db");
+    let mut cfg = config();
+    cfg.enrich.enabled = false;
+    cfg.budgets.max_records = 1;
+    let (here, store) = engine_at(&path, cfg.clone()).await;
+    let (elsewhere, _) = engine_at(&path, cfg).await;
+    here.remember(remember("user:q", "Dana is a nurse at the city hospital.", "agent:a")).await.unwrap();
+    for _ in 0..2 {
+        here.remember(remember("user:q", "The office is on the third floor.", "agent:a")).await.unwrap_err();
+    }
+    assert_eq!(events(&store, T, "budget.quota_reached").await.len(), 1);
+    here.usage_flush().await.unwrap();
+    let bounds = PeriodKind::Month.bounds(chrono::Utc::now());
+    let first = store.usage_storage(T, bounds.0, bounds.1).await.unwrap();
+    assert_eq!((first.len(), first[0].records), (1, 1));
+
+    elsewhere.budget_set(T, None, Some(Limit::Capped(2)), None, "ops:lee", "one more").await.unwrap();
+    here.remember(remember("user:q", "The office is on the third floor.", "agent:a")).await.unwrap();
+    for _ in 0..2 {
+        here.remember(remember("user:q", "Bruno the dog is seven years old.", "agent:a")).await.unwrap_err();
+    }
+    assert_eq!(events(&store, T, "budget.quota_reached").await.len(), 2);
+    assert!(here.budget_state(T).await.unwrap().quota.refused_since.is_some());
+    // Within the same hour the sample is as it was; a new hour is always sampled.
+    here.usage_flush().await.unwrap();
+    let again = store.usage_storage(T, bounds.0, bounds.1).await.unwrap();
+    assert!(again[0] == first[0] && again[1..].iter().all(|s| s.bucket > first[0].bucket), "{again:?}");
+}
+
 /// Two writers on one file, as two processes are: of the reservations they ask at once, only
 /// those that fit are granted.
 #[test]
