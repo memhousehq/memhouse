@@ -300,7 +300,8 @@ async fn not_fulfilled_before_confirmed(base: &Engine, url: String) -> Outcome {
         problems.push("a commitment.fulfil event exists before any ticket was solved".into());
     }
 
-    // The ticket is solved in the outside system.
+    // The ticket is solved in the outside system, after the promises were made.
+    w.account.catch_up();
     w.account.update("ticket", &invoice, json!({ "status": "solved" }));
     let solved = w.sync(&mut problems).await?;
     let fulfil = events(e, "commitment.fulfil").await?;
@@ -374,6 +375,7 @@ async fn expires_when_due(base: &Engine, url: String) -> Outcome {
         home_subject: subject.into(),
         settlement: Some(Settlement { outcome: Settled::Fulfilled, at: None }),
         reason: None,
+        since: None,
     };
     let linked = e.commitments_linked(T, &confirmed).await?;
     if connector.commitments_settle(&confirmed, linked, None).await?.fulfilled != 1 {

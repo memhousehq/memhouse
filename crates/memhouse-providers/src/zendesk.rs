@@ -53,12 +53,14 @@ pub const ARTICLE_CHARS: usize = 24_000;
 pub const ARTICLE_PART: usize = 2_000;
 
 /// Where the articles' export stands: the change time (whole seconds, as the export counts)
-/// and the id of the last article handed over. The export is asked from that second again,
-/// and what it returns up to this mark is passed over.
-#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// and the articles of that second already handed over. The export is asked from that second
+/// again, and those are passed over. By their ids, not by the highest of them: the API orders
+/// by time, and does not say how it orders articles of one second.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct ArticleMark {
     at: i64,
-    id: u64,
+    #[serde(default)]
+    ids: Vec<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -427,18 +429,23 @@ impl Zendesk {
     async fn articles(&self, c: &mut Cursor, limit: usize) -> Result<(Vec<Change>, bool), ProviderError> {
         let mark = c.articles.clone().unwrap_or_default();
         let (v, _) = self.api.get(&format!("/api/v2/help_center/incremental/articles?start_time={}&per_page={ARTICLE_PAGE}&sort_by=updated_at&sort_order=asc", mark.at)).await?;
-        let key = |a: &Value| Some(ArticleMark { at: time(a, "updated_at")?.timestamp(), id: id_of(a, "id")?.parse().ok()? });
+        let key = |a: &Value| Some((time(a, "updated_at")?.timestamp(), id_of(a, "id")?.parse::<u64>().ok()?));
         let returned = v["articles"].as_array().map(Vec::len).unwrap_or(0);
-        // In the export's order, whatever order the page came in; what the mark covers was
-        // handed over before.
-        let mut fresh: Vec<(ArticleMark, &Value)> = v["articles"].as_array().into_iter().flatten().filter_map(|a| Some((key(a)?, a))).filter(|(k, _)| *k > mark).collect();
-        fresh.sort_by(|a, b| a.0.cmp(&b.0));
+        // In order of time, whatever order the page came in; what the mark covers was handed
+        // over before.
+        let new = |&(at, id): &(i64, u64)| at > mark.at || (at == mark.at && !mark.ids.contains(&id));
+        let mut fresh: Vec<((i64, u64), &Value)> = v["articles"].as_array().into_iter().flatten().filter_map(|a| Some((key(a)?, a))).filter(|(k, _)| new(k)).collect();
+        fresh.sort_by_key(|(k, _)| *k);
         let more_here = fresh.len() > limit;
         fresh.truncate(limit);
         // A full page with a next one: the export has more than it returned.
         let more_there = returned >= ARTICLE_PAGE && v["next_page"].is_string();
         match fresh.last() {
-            Some((last, _)) => c.articles = Some(last.clone()),
+            Some(((at, _), _)) => {
+                let mut ids = if *at == mark.at { mark.ids.clone() } else { vec![] };
+                ids.extend(fresh.iter().filter(|((t, _), _)| t == at).map(|((_, id), _)| *id));
+                c.articles = Some(ArticleMark { at: *at, ids });
+            }
             // A full page of articles that all changed in the mark's own second, and more
             // behind it: asking from that second again returns the same page. Said, not
             // skipped: going on one second later would pass over the articles behind it.

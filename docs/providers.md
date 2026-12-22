@@ -358,14 +358,22 @@ After the object's facts are written, the sync settles the open commitments **li
   and the audit event of each of them together, or none. The page the event came in counts as
   done only after the last one, so an event cut off between two is applied again and settles
   the rest. Each record is read again inside it: one that was
-  settled, expired or rejected since the sync looked is not changed, and one that a
-  reviewer accepted in between is read again and fulfilled. The transaction also
+  settled, expired or rejected since the sync looked is not changed, and one that was
+  accepted, reworded or relabelled in between is read and authorized again, and settled as it
+  is then. The transaction also
   looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
-  recorded about an object that was done before is settled when the object next changes.
-- Only commitments recorded **since the provider was added** are settled: a provider's name can
-  be given to another account after it was removed.
+  **promised after the object's last change** (compared in whole seconds) is not fulfilled by
+  it, also when a page is applied late or twice: it is settled when the object next changes. A
+  deletion ends every open commitment about the object.
+- Only commitments promised **since the provider was added** are settled: a provider's name can
+  be given to another account after it was removed. For the same reason a provider with a
+  settling type is not pointed at another account (`base_url`) in place: that is refused with
+  `409` until it is removed. Its credential can be changed at any time.
+- When a promise was made is the creation of its record; a reviewer's
+  [rewording](policy.md#commitments-held-until-fulfilled) keeps the time of the first wording
+  (`metadata.commitment.promised_at`, the server's own).
 - The engine's settle operation (`Engine::commitments_linked`, `Caller::commitments_settle`)
   is not Zendesk's: any provider that declares a settling type, with any kind of object,
   uses it.
@@ -490,6 +498,11 @@ exists, or one added without naming its object types, does not start importing a
   [org partition](policy.md#the-org-partition) and the caller may read it. `help_center` is
   listed as an object type because it owns that subject; it is never pulled or deleted, and
   cannot be asked for with `--object`.
+- A provider pulls its object types **in one order, articles after customers and tickets**, and
+  a pull that fails ends the sync, which goes on from there the next time: a help centre that
+  keeps answering with an error holds up users and tickets too, and the provider's status says
+  so. To keep the two apart, add a second provider with `--object article` alone and name its
+  `<prefix>help_center:articles` in the policy.
 - **Built against the public documentation of these two routes and a mock account, not
   against a real help centre.** Not covered: translations (each article is read in the locale
   the API returns it in), comments and attachments of articles, sections and categories, more
