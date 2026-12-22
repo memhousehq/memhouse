@@ -1712,20 +1712,25 @@ impl memhouse_core::IntakeQueue for PgStore {
             .await?)
     }
 
-    async fn pending_of_kind(&self, tenant: &str, kind: MemoryKind) -> anyhow::Result<Vec<Memory>> {
-        let queued: Vec<serde_json::Value> = sqlx::query_scalar(
-            "SELECT payload FROM mh_intake WHERE tenant = $1 AND status IN ('pending', 'running') AND payload IS NOT NULL \
-             AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload -> 'records') r WHERE r #>> '{memory,kind}' = $2) ORDER BY seq",
+    async fn pending_commitments(&self, tenant: &str, object: &memhouse_core::commitment::CommitmentRef, own_subject: Option<&str>) -> anyhow::Result<Vec<Memory>> {
+        // Compared here, not after reading: a sync asks this for every object that settles,
+        // and only what concerns the object is read. A `ref` is queued in its object form.
+        let held: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT r.value -> 'memory' FROM mh_intake q, jsonb_array_elements(q.payload -> 'records') WITH ORDINALITY r(value, n) \
+             WHERE q.tenant = $1 AND q.status IN ('pending', 'running') AND q.payload IS NOT NULL AND r.value #>> '{memory,kind}' = 'commitment' \
+             AND ((r.value #>> '{memory,metadata,commitment,ref,provider}' = $2 AND r.value #>> '{memory,metadata,commitment,ref,object}' = $3 \
+                   AND r.value #>> '{memory,metadata,commitment,ref,id}' = $4) \
+                  OR (q.subject = $5 AND r.value #> '{memory,metadata,commitment,ref}' IS NULL)) \
+             ORDER BY q.seq, r.n",
         )
         .bind(tenant)
-        .bind(kind.as_str())
+        .bind(&object.provider)
+        .bind(&object.object)
+        .bind(&object.id)
+        .bind(own_subject)
         .fetch_all(&self.pool)
         .await?;
-        let mut held = vec![];
-        for payload in queued {
-            held.extend(proposal_of(payload)?.records.into_iter().map(|r| r.memory).filter(|m| m.kind == kind));
-        }
-        Ok(held)
+        held.into_iter().map(|m| serde_json::from_value(m).map_err(|e| anyhow::anyhow!("unreadable record of an intake proposal: {e}"))).collect()
     }
 
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool> {
