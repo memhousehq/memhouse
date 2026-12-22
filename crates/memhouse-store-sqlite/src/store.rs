@@ -1369,6 +1369,15 @@ impl Store for SqliteStore {
         )
     }
 
+    async fn subjects_sampled(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        rows(
+            &self.conn(),
+            "SELECT subject FROM mh_memory WHERE tenant = ?1 AND status <> 'quarantined' AND kind <> 'working' GROUP BY subject ORDER BY max(created_at) DESC LIMIT ?2",
+            params![tenant, lim(limit)],
+            |r| Ok(r.get(0)?),
+        )
+    }
+
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>> {
         rows(&self.read(), &format!("SELECT {COLS} FROM mh_memory m WHERE m.tenant = ?1 AND m.id IN (SELECT value FROM json_each(?2))"), params![tenant, ids_json(ids)], memory_of)
     }
@@ -1674,9 +1683,22 @@ impl Store for SqliteStore {
         rows(&self.conn(), &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 ORDER BY version"), [tenant], spec_of)
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
         let mut c = self.conn();
+        // The write lock from the first statement: nothing changes between the conditions and
+        // the approval.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(gate) = gate {
+            let now: Vec<(String, String)> = rows(&tx, "SELECT name, hash FROM mh_eval_suite WHERE tenant = ?1", [tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
+                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+            }
+            if let Some(base) = gate.compared_with {
+                if policy_base_in(&tx, tenant)? != base {
+                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                }
+            }
+        }
         if !policy_approve_in(&tx, tenant, version, approver, compiled)? {
             return Ok(false);
         }

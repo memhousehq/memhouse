@@ -455,8 +455,9 @@ memhouse provider add zendesk --token-env ZENDESK_TOKEN --account agent@acme.exa
   fresh `memhouse template install support@1.0.0` is not possible from the built-in packages.
 - **Upgrade from 2.0.0.** The same command installs 2.1.0 and registers `support.starter`.
   The policy history gets a version of its own for it (a template's spec is named after the
-  package's version, `template.support-2.1.0`), with the settings that ran; nothing gates the
-  upgrade, since 2.0.0 brought no suite. 2.0.0 is no longer built in either.
+  package's version, `template.support-2.1.0`), with the settings that ran; no starter
+  suite gates the upgrade, since 2.0.0 brought none, but suites you registered yourself are
+  replayed and can refuse it. 2.0.0 is no longer built in either.
 - **What the upgrade does not change:** records. Commitments committed under version 1 stay
   committed and are not marked; from the upgrade on, a commitment is held. After a rollback,
   commitments held under version 2 stay held, are still settled by their connector and still
@@ -510,7 +511,8 @@ that contact details are not stored. The suggested tags gained `stage` (sales), 
 - **Upgrade from 1.0.0.** `memhouse template upgrade sales` (or `success`) installs 2.0.0 and
   registers its starter suite; `memhouse template rollback sales` brings 1.0.0 back from its
   install row, with the policy that ran under it and without the suite. Version 1 brought no
-  suite, so nothing gates the upgrade. The 1.0.0 packages are no longer built in.
+  suite, so no starter suite gates the upgrade; suites you registered yourself are replayed
+  and can refuse it. The 1.0.0 packages are no longer built in.
 - **What the upgrade changes for stored data.** Nothing is rewritten: an address stored under
   version 1 stays as it was stored, and redaction applies to what is written from then on.
   The next retention pass purges conversations (episodic memory) older than 730 days, where

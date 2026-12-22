@@ -301,6 +301,7 @@ async fn records_round_trip_and_filters() {
     let stats = s.stats(T).await.unwrap();
     assert_eq!((stats.memories, stats.committed, stats.superseded, stats.subjects), (4, 3, 1, 1));
     assert_eq!(s.subjects(T, 10).await.unwrap(), vec![(S.to_string(), 3)]);
+    assert_eq!(s.subjects_sampled(T, 10).await.unwrap(), vec![S.to_string()]);
     assert_eq!(s.forget_matches(T, ForgetScope::User, "ada", 10).await.unwrap().len(), 2);
     assert_eq!(s.forget_matches(T, ForgetScope::Agent, "agent-1", 1).await.unwrap().len(), 1);
     assert_eq!(s.forget_count(T, ForgetScope::Source, "test").await.unwrap(), 4);
@@ -681,8 +682,8 @@ async fn policies_identities_grants_and_evaluations() {
     assert!(refused.contains("only approved policies execute"), "{refused}");
     assert!(s.policy_activate(T, Some(9), "c9", "rollback", "ada").await.is_err(), "no such version");
     assert!(s.policy_active(T).await.unwrap().is_none());
-    assert!(s.policy_approve(T, 1, "bob", "c1").await.unwrap());
-    assert!(!s.policy_approve(T, 1, "bob", "c1").await.unwrap());
+    assert!(s.policy_approve(T, 1, "bob", "c1", None).await.unwrap());
+    assert!(!s.policy_approve(T, 1, "bob", "c1", None).await.unwrap());
     let active = s.policy_active(T).await.unwrap().unwrap();
     assert_eq!((active.version, active.approved_by.as_deref(), active.approved_at.is_some()), (1, Some("bob"), true));
     s.policy_activate(T, None, "default", "rollback", "ada").await.unwrap();
