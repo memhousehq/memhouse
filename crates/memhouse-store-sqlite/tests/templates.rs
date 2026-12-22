@@ -704,7 +704,7 @@ async fn a_version_left_and_activated_again_is_not_the_activation_a_command_read
     let candidate = Arc::new(e.policy_validate(T, &v2.policy_spec(T).unwrap().unwrap()).unwrap());
     e.store.policy_put(&default.line()).await.unwrap();
     e.store.policy_put(&candidate.line()).await.unwrap();
-    let report = e.eval_gate_between(T, default.clone(), candidate, &suites).await.unwrap().expect("the gate is on and there is a suite");
+    let (report, _) = e.eval_gate_between(T, default.clone(), candidate, &suites).await.unwrap().expect("the gate is on and there is a suite");
     assert_eq!(report.before_policy, default.version);
 
     // Prepared again, the upgrade is carried out, and its gate event names the base it was
@@ -1264,9 +1264,11 @@ impl memhouse_core::policy::PolicySource for Meanwhile {
 async fn an_approval_is_refused_when_the_suites_or_the_policy_changed_after_its_gate() {
     let dir = tempfile::tempdir().unwrap();
     let (mut e, key) = keyed(dir.path()).await;
-    let suite = package("helpdesk", "1.0.0", None, &["basics"], Some(&key)).suites()[0].clone();
+    let mut suite = package("helpdesk", "1.0.0", None, &["basics"], Some(&key)).suites()[0].clone();
+    suite.name = "ops.own".into();
     let stored =
         memhouse_core::eval::StoredSuite { tenant: T.into(), name: "ops.own".into(), hash: suite.hash(), suite, created_by: "ops:dee".into(), created_at: chrono::Utc::now() };
+    let hash = stored.hash.clone();
     let source = Arc::new(Meanwhile { inner: memhouse_core::policy::StorePolicies(e.store.clone()), change: Default::default() });
     e.policy_source = source.clone();
     let propose = |e: Engine, weight: &'static str| async move {
@@ -1282,12 +1284,20 @@ async fn an_approval_is_refused_when_the_suites_or_the_policy_changed_after_its_
     assert!(audits(&e, T, "policy.approve").await.is_empty());
     e.policy_approve(T, v, "ops:bo").await.unwrap();
     assert_eq!((active_policy(&e, T).await, audits(&e, T, "policy.gate").await.len()), (Some(v), 1));
+    let reference = || async { e.store.eval_reference(T, "ops.own", &hash, memhouse_core::eval::SCORING).await.unwrap().unwrap().policy_version };
+    let approved = e.policy_for(T).await.unwrap().version.clone();
+    assert_eq!(reference().await, approved);
 
     // The policy it was compared with is no longer the one that runs.
     let w = propose(e.clone(), "0.06").await;
     *source.change.lock().unwrap() = Some(Change::Rollback);
     says(e.policy_approve(T, w, "ops:bo").await, "the running policy changed while the regression gate ran");
     assert_eq!(active_policy(&e, T).await, None);
+    // The gate passed, the approval did not: its replay is kept, but no later gate compares
+    // with a policy that never ran.
+    let last = e.store.eval_runs(T, Some("ops.own"), 1).await.unwrap().remove(0);
+    assert!(last.policy_version != approved && last.gate_passed == Some(false));
+    assert_eq!(reference().await, approved);
     e.policy_approve(T, w, "ops:bo").await.unwrap();
     assert_eq!(active_policy(&e, T).await, Some(w));
 }
