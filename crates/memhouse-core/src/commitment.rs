@@ -725,7 +725,25 @@ impl crate::Engine {
         }
         let mut seen = std::collections::HashSet::new();
         found.retain(|m| is_held(m) && req.since.is_none_or(|t| promised_at(m) >= t) && seen.insert(m.id));
-        Ok(found)
+        let mut own = vec![];
+        for m in found {
+            if !self.stands_in(tenant, &m).await? {
+                own.push(m);
+            }
+        }
+        Ok(own)
+    }
+
+    /// Whether `m` is a reviewer's new wording that has not taken the place of the reviewed
+    /// record yet (or never did: the review was cut off). That record is the promise until
+    /// then, and is the one to settle: settled too, the wording could not be taken back when
+    /// the review is refused, and one promise would be fulfilled twice. The order cannot turn
+    /// round: once the reviewed record is `rejected` it stays so, and a settlement planned on
+    /// it is planned again on what replaced it.
+    async fn stands_in(&self, tenant: &str, m: &Memory) -> anyhow::Result<bool> {
+        let from = m.metadata.get("rephrased_from").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok());
+        let Some(from) = from.filter(|from| *from != m.id) else { return Ok(false) };
+        Ok(self.store.get(tenant, from).await?.is_some_and(|old| old.status != MemoryStatus::Rejected))
     }
 
     /// Everything a query matches, page by page.
