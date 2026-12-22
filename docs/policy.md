@@ -242,17 +242,29 @@ settled, expired or rejected in between is not made.
 
 | Event | Result | Audit event |
 |---|---|---|
-| A [connector reports](providers.md#settling-commitments) that the object in `ref` reached a state that fulfils (a ticket solved) | `committed`, with `fulfilled_at` and `fulfilled_by` | `commitment.fulfil`, by the provider's principal |
+| A [connector reports](providers.md#settling-commitments) that the object in `ref` reached a state that fulfils (a ticket solved) | `committed`, with `fulfilled_at` and `fulfilled_by`; one that waits for a reviewer keeps waiting (below) | `commitment.fulfil`, by the provider's principal |
 | A connector reports the object deleted | `expired`, `expired_reason: "object_deleted"` | `commitment.expire`, by the provider's principal |
 | The due date passes without a confirmation | `expired`, `expired_reason: "due"`, by the [retention pass](governance.md#retention) (`memhouse retention`, hourly in `memhouse serve`), at most 500 a pass, soonest due first | `commitment.expire`, by `system` |
 | A reviewer rejects it (`POST /v1/review`, `reject`) | `rejected` | `memory.reject` |
 | A reviewer approves it (`commit`) | refused with `409`: "it is fulfilled when the connector of its ticket confirms it". With `manual_fulfilment = true`: `committed`, `fulfilled_by: { "reviewer": … }` | `commitment.refuse`, or `commitment.fulfil` by the reviewer |
-| A reviewer approves it with another wording (`content`) | the new wording replaces the record and is an open commitment with the same due date and `ref` | `memory.rephrase` |
+| A reviewer approves it with another wording (`content`) | the new wording replaces the record and is an open commitment with the same due date and `ref`, also when the policy no longer holds new ones | `memory.rephrase` |
 
 A commitment that would also have waited for a reviewer without the hold (a write from an
 [untrusted source](governance.md), an agent's proposal under `admission = "review"`) still
 does: it is not recalled until a reviewer approves it, and that approval accepts it as an open
 promise (`commitment.accept`; the answer's `status` stays `candidate`), it does not fulfil it.
+A connector does not take the reviewer's place either: it says that the thing was done, not
+that the promise was the organisation's to make. When it confirms a commitment that still waits,
+the confirmation is kept on the record (`confirmed_at`, `confirmed_by`; `commitment.confirm`),
+and the reviewer's approval then fulfils it with that confirmation. If the object is opened
+again first, the confirmation is dropped (`commitment.unconfirm`). One that nobody accepted by
+its due date expires with `unaccepted: true` and is not recalled as overdue.
+
+A `ref` names the provider by its name in the tenant. A provider settles only commitments
+recorded since it was added: a name can be given to another account after its provider was
+removed, and ticket 12 there is another ticket 12. Add the connector before promises are
+recorded about its tickets. Telephone redaction does not touch a `ref`, whose ticket number can
+have the digits of one; the other categories still apply to it.
 
 A commitment whose object is opened again after it was fulfilled (a solved ticket reopened)
 **stays fulfilled** and gets `reopened_at` (`commitment.reopen`). The record says what was
@@ -269,7 +281,8 @@ expires as overdue. Name the ticket.
 
 **Recall.** A recall of a subject lists the subject's open commitments, and those that expired
 with the reason `due` in the last 30 days, **first**, soonest due first (open before overdue),
-not ranked against the query: at most 5, and at most half of `k`. Each hit carries
+not ranked against the query: at most 5, and at most half of `k` (one when `k` is 1). Each hit
+carries
 `commitment`:
 
 | `commitment` | `memory.status` | In a rendered block |
@@ -280,14 +293,23 @@ not ranked against the query: at most 5, and at most half of `k`. Each hit carri
 
 A fulfilled commitment is found by the search like any committed memory and marked the same
 way. A cancelled one is not recalled. An open commitment that waits for a reviewer is left out
-unless the recall asks with `include_candidates`. The list is read in one statement of its own
-and is left out of a recall of other `kinds`, of a session's working memory alone, and of the
+unless the recall asks with `include_candidates`, and one about a file that has changed unless it
+asks with `include_stale`. An open or overdue commitment is never dropped as a duplicate of a
+record with the same words. The list is read in a statement of its own (another one only when
+the first hundred do not hold enough the reader may see) and is left out of a recall of other `kinds`, of a session's working memory alone, and of the
 past (`as_of`). `GET /v1/memories` lists every one with its status.
 
 Turning the hold on changes nothing stored: commitments committed before stay committed and
 carry no `commitment` mark. Turning it off (a template rollback) leaves what is held as it is:
 a held commitment carries its own mark and due date, is still settled by its connector, and
-still expires when due.
+still expires when due; it is no longer listed first in a recall.
+
+**Several processes on one database.** Upgrade every `memhouse` process to 1.16 of the API or
+later before a policy with these settings is activated (the support template 2 is one). An older
+process does not know them: it logs that it cannot read the policy, runs on the defaults of its
+configuration, and so holds no commitment and applies none of the policy's other settings. Going
+back to an older build after commitments were held is not supported: its review commits a held
+one like any candidate, and it expires none.
 
 ### The org partition
 
@@ -301,10 +323,12 @@ org_subjects = ["zendesk:help_center:articles"]
 ```
 
 - A recall of any other subject also searches each of them, in the same statement, with the
-  same query, scope, kinds, tags and validity, and only committed records.
+  same query, kinds, tags and validity, and only committed records.
 - **Who may read it is the authorizer's decision, per subject.** A caller gets a subject's
-  hits only if it may recall that subject itself (its principal's `subjects`, and the labels
-  it is denied there). A caller that may not is not refused: it gets its own subject's
+  hits only if it may recall that subject itself (its principal's `subjects`), and only what
+  that decision lets it read there: its denied labels, kinds and scope, and the
+  [grants](memory-types.md#sharing-across-agents) it was given for that subject. A decision or
+  a grant about the customer gives nothing here. A caller that may not is not refused: it gets its own subject's
   memory and nothing of the org partition, and nothing is audited as denied.
 - The org partition's best hits take the **last places** of the answer: a quarter of `k`, and
   at least one, never the only place (`k = 1` returns the subject's own hit). Each is marked
@@ -354,7 +378,6 @@ A compiled policy has a version derived from its contents:
 - `policy-v3-<hash>`: approved spec v3, compiled under the governance in force when it was
   activated;
 - `draft-<hash>`: a spec that was only validated (never stamped on anything).
-| `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`, `recall.org_subjects` | **org only** | not set them: how commitments are held, and which subjects are the organisation's, is one rule per tenant |
 
 Equal policies get equal versions on every node. Each compiled policy is kept in `mh_policy` before
 any record carries its version, and exported with the Memory Format. Every record's

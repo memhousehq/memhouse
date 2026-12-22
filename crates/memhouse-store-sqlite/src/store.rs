@@ -905,7 +905,10 @@ impl Store for SqliteStore {
                       AND json_extract(m.metadata, '$.commitment.fulfilled_by.id') = ?9)) \
                  AND (?10 = 0 OR json_extract(m.metadata, '$.commitment.ref') IS NULL) \
                  AND (?11 IS NULL OR json_extract(m.metadata, '$.commitment.due_at') < ?11) \
-                 ORDER BY json_extract(m.metadata, '$.commitment.due_at'), m.id LIMIT ?12"
+                 AND (?13 IS NULL OR m.status <> 'expired' OR (json_extract(m.metadata, '$.commitment.expired_reason') = 'due' \
+                      AND json_extract(m.metadata, '$.commitment.expired_at') >= ?13 AND coalesce(json_type(m.metadata, '$.commitment.unaccepted'), 'false') <> 'true')) \
+                 AND (?14 IS NULL OR (coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id) > (?14, ?15)) \
+                 ORDER BY coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id LIMIT ?12"
             ),
             params![
                 q.tenant,
@@ -920,6 +923,9 @@ impl Store for SqliteStore {
                 q.unlinked,
                 q.due_before.map(memhouse_core::commitment::stamp),
                 lim(q.limit.clamp(1, 10_000)),
+                q.overdue_since.map(memhouse_core::commitment::stamp),
+                q.after.as_ref().map(|(due, _)| due.clone()),
+                q.after.as_ref().map(|(_, id)| id.to_string()),
             ],
             memory_of,
         )

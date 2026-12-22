@@ -387,6 +387,12 @@ pub struct CommitmentRules {
     pub manual_fulfilment: bool,
 }
 
+impl Default for CommitmentRules {
+    fn default() -> CommitmentRules {
+        CommitmentRules { default_due_days: 14, manual_fulfilment: false }
+    }
+}
+
 /// The rules of every memory type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "PolicyTypes")]
@@ -1014,7 +1020,11 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
             } else if t.default_due_days.is_some_and(|d| !(1..=3650).contains(&d)) {
                 err("types.commitment.default_due_days", "range", format!("{} is outside 1 to 3650", t.default_due_days.unwrap_or_default()));
             } else if hold {
-                slot.commitments = Some(CommitmentRules { default_due_days: t.default_due_days.unwrap_or(14), manual_fulfilment: t.manual_fulfilment.unwrap_or(false) });
+                let d = CommitmentRules::default();
+                slot.commitments = Some(CommitmentRules {
+                    default_due_days: t.default_due_days.unwrap_or(d.default_due_days),
+                    manual_fulfilment: t.manual_fulfilment.unwrap_or(d.manual_fulfilment),
+                });
             }
         }
         if let Some(a) = &t.access {

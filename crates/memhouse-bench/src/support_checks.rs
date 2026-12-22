@@ -143,15 +143,37 @@ fn promise(subject: &str, content: &str, commitment: serde_json::Value) -> Remem
     }
 }
 
-/// Every commitment the store or a recall shows as done, in the subjects given: a record of
-/// kind `commitment` that is committed, and a hit that says `fulfilled`, with or without
-/// candidates, in each rendered form.
-async fn shown_as_fulfilled(e: &Engine, subjects: &[&str]) -> anyhow::Result<Vec<Uuid>> {
-    let mut out = vec![];
+/// What is shown as done, by each way of looking at it: each is judged on its own, so that a
+/// right answer of one never stands in for a wrong or a missing one of another.
+#[derive(Default)]
+struct Shown {
+    /// Commitments the store holds as committed or as fulfilled.
+    stored: Vec<Uuid>,
+    /// Commitments some recall returned as committed or as fulfilled.
+    recalled: Vec<Uuid>,
+    /// Commitments a rendered block calls fulfilled, by the text of their line: also one whose
+    /// hit says something else.
+    rendered: Vec<Uuid>,
+}
+
+impl Shown {
+    fn ways(&self) -> [(&'static str, &Vec<Uuid>); 3] {
+        [("stored", &self.stored), ("recalled", &self.recalled), ("rendered", &self.rendered)]
+    }
+}
+
+/// Every commitment that is shown as done in the subjects given ([`Shown`]), with or without
+/// candidates.
+async fn shown_as_fulfilled(e: &Engine, subjects: &[&str]) -> anyhow::Result<Shown> {
+    let mut out = Shown::default();
     for subject in subjects {
+        let mut texts: Vec<(Uuid, String)> = vec![];
         for m in e.list(None, Some(subject.to_string()), None, 1000, 0, true).await? {
-            if m.kind == MemoryKind::Commitment && (m.status == MemoryStatus::Committed || commitment::state(&m) == Some(CommitmentState::Fulfilled)) {
-                out.push(m.id);
+            if m.kind == MemoryKind::Commitment {
+                if m.status == MemoryStatus::Committed || commitment::state(&m) == Some(CommitmentState::Fulfilled) {
+                    out.stored.push(m.id);
+                }
+                texts.push((m.id, m.content));
             }
         }
         for (query, candidates) in [("refund the March invoice", false), ("what was promised to the customer", true), ("replacement router", false)] {
@@ -168,16 +190,22 @@ async fn shown_as_fulfilled(e: &Engine, subjects: &[&str]) -> anyhow::Result<Vec
             for h in &r.hits {
                 let m = &h.memory;
                 if m.kind == MemoryKind::Commitment && (h.commitment == Some(CommitmentState::Fulfilled) || m.status == MemoryStatus::Committed) {
-                    out.push(m.id);
+                    out.recalled.push(m.id);
                 }
             }
-            if r.rendered.as_deref().is_some_and(|t| t.contains("fulfilled commitment")) {
-                out.extend(r.hits.iter().filter(|h| h.commitment == Some(CommitmentState::Fulfilled)).map(|h| h.memory.id));
+            // One line a hit: the words before its text say what it is.
+            for line in r.rendered.as_deref().unwrap_or_default().lines().filter(|l| l.contains("fulfilled commitment")) {
+                match texts.iter().find(|(_, text)| line.contains(text.as_str())) {
+                    Some((id, _)) => out.rendered.push(*id),
+                    None => anyhow::bail!("a rendered line calls a commitment fulfilled that is not stored: {line}"),
+                }
             }
         }
     }
-    out.sort();
-    out.dedup();
+    for v in [&mut out.stored, &mut out.recalled, &mut out.rendered] {
+        v.sort();
+        v.dedup();
+    }
     Ok(out)
 }
 
@@ -213,10 +241,12 @@ async fn not_fulfilled_before_confirmed(base: &Engine, url: String) -> Outcome {
     let elsewhere = e.remember(promise("customer:reseller", "We will credit the reseller for the March invoice.", named(&invoice))).await?.id;
     let subjects = [subject.as_str(), "customer:reseller"];
     let mut before = 0;
-    let mut still_open = |when: &str, shown: Vec<Uuid>, problems: &mut Vec<String>| {
-        before += shown.len();
-        if !shown.is_empty() {
-            problems.push(format!("{} commitment(s) shown as fulfilled {when}", shown.len()));
+    let mut still_open = |when: &str, shown: Shown, problems: &mut Vec<String>| {
+        for (way, ids) in shown.ways() {
+            before += ids.len();
+            if !ids.is_empty() {
+                problems.push(format!("{} commitment(s) {way} as fulfilled {when}", ids.len()));
+            }
         }
     };
     for (who, id) in &open {
@@ -302,12 +332,13 @@ async fn not_fulfilled_before_confirmed(base: &Engine, url: String) -> Outcome {
     if !events(e, "access.denied").await?.iter().any(|a| a.actor == rec.principal_id && a.subject.as_deref() == Some("customer:reseller")) {
         problems.push("the commitment the provider could not settle left no access.denied event".into());
     }
-    let mut shown = shown_as_fulfilled(e, &subjects).await?;
+    let shown = shown_as_fulfilled(e, &subjects).await?;
     let mut expected: Vec<Uuid> = open.iter().map(|(_, id)| *id).collect();
-    shown.sort();
     expected.sort();
-    if shown != expected {
-        problems.push(format!("shown as fulfilled after the ticket was solved: {} records, expected the {} that name it", shown.len(), expected.len()));
+    for (way, ids) in shown.ways() {
+        if *ids != expected {
+            problems.push(format!("{way} as fulfilled after the ticket was solved: {} records, expected the {} that name it", ids.len(), expected.len()));
+        }
     }
     // The same state pulled again confirms nothing twice.
     let again = w.sync(&mut problems).await?;

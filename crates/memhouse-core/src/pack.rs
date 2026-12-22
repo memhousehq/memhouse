@@ -124,6 +124,11 @@ fn duplicate_of(a: &Hit, a_sh: &HashSet<u64>, b: &Hit, b_sh: &HashSet<u64>, rank
     if a.memory.kind == MemoryKind::Episodic && b.memory.kind == MemoryKind::Episodic && a.memory.session_id != b.memory.session_id {
         return None;
     }
+    // A promise that was not confirmed as done stays beside whatever says the same: the round
+    // it was made in is no confirmation of it, and two promises are settled one by one.
+    if crate::commitment::is_unconfirmed(&a.memory) || crate::commitment::is_unconfirmed(&b.memory) {
+        return None;
+    }
     if let (Some(x), Some(y)) = (&a.embedding, &b.embedding) {
         let c = cosine(x, y);
         if c >= rank.dedup_cosine {
@@ -369,7 +374,7 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                     (None, Some(e)) if e != said => format!("event {e}; said {said}"),
                     _ => format!("said {said}"),
                 };
-                let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default();
+                let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default() + org_mark(h);
                 let old = earlier.get(&m.id).map(|d| format!("; earlier statement, see the one said {d}")).unwrap_or_default();
                 let mut from: Vec<usize> = sources(m).iter().filter_map(|id| number.get(id).copied()).collect();
                 from.sort();
@@ -608,6 +613,20 @@ mod tests {
             embedding: None,
             features: None,
         }
+    }
+
+    #[test]
+    fn a_derived_fact_of_the_org_partition_says_whose_it_is() {
+        let langs = crate::lang::Languages::english();
+        let how = Rendering { langs: &langs, whole_rounds: 0 };
+        let mut own = hit("The customer has a Falcon router.", 1.0);
+        let mut org = hit("Falcon routers are reset with the red button.", 0.9);
+        own.memory.metadata = serde_json::json!({ "derived": true });
+        org.memory.metadata = serde_json::json!({ "derived": true });
+        org.org = true;
+        let text = render_context("s", &[own, org], &how);
+        let line = |words: &str| text.lines().find(|l| l.contains(words)).unwrap().to_string();
+        assert!(line("red button").contains("organisation knowledge") && !line("has a Falcon").contains("organisation"), "{text}");
     }
 
     #[test]

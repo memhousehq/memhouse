@@ -458,14 +458,25 @@ fn serve(state: &Mutex<State>, base: &str, method: Method, uri: Uri, headers: He
         }
         // ---- Zendesk Help Center v2 ----
         // The incremental export: every article that exists and changed at or after
-        // `start_time` (whole seconds), oldest change first. A deleted article is not in it.
+        // `start_time` (whole seconds). Without `sort_by=updated_at&sort_order=asc` they come
+        // by position, as the API's default is: here, the last one changed first. A deleted
+        // article is not in it.
         ("GET", ["api", "v2", "help_center", "incremental", "articles"]) => {
             let since = q.get("start_time").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
             let per_page = limit("per_page", 1000);
-            let rest: Vec<_> = s.sorted("article").into_iter().filter(|(_, o)| o.deleted.is_none() && o.updated / 1000 >= since).collect();
+            let mut rest: Vec<_> = s.sorted("article").into_iter().filter(|(_, o)| o.deleted.is_none() && o.updated / 1000 >= since).collect();
+            let sorted = q.get("sort_by").is_some_and(|v| v == "updated_at") && q.get("sort_order").is_some_and(|v| v == "asc");
+            if !sorted {
+                rest.reverse();
+            }
             let page: Vec<Value> = rest.iter().take(per_page).map(|(id, o)| article(id, o)).collect();
             let end_time = rest.iter().take(per_page).next_back().map(|(_, o)| o.updated / 1000).unwrap_or(since);
-            let next = (rest.len() > per_page).then(|| format!("{base}/api/v2/help_center/incremental/articles?start_time={end_time}&per_page={per_page}"));
+            let next = (rest.len() > per_page).then(|| {
+                format!(
+                    "{base}/api/v2/help_center/incremental/articles?start_time={end_time}&per_page={per_page}{}",
+                    if sorted { "&sort_by=updated_at&sort_order=asc" } else { "" }
+                )
+            });
             answer(200, json!({ "articles": page, "count": page.len(), "end_time": end_time, "next_page": next }))
         }
         // Every article that exists now, drafts among them, by id, with cursor paging.

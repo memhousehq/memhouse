@@ -331,7 +331,8 @@ path from 0.x data other than export and import.
     provider reports that object as done (`commitment.fulfil`), and `expired` when the object
     is deleted or the due date passes (`commitment.expire`, the latter by the retention pass).
     A reviewer can reject it; an approval is refused (`409`, `commitment.refuse`) unless the
-    policy allows manual fulfilment. Every key of `metadata.commitment` other than `due_at`
+    policy allows manual fulfilment. One that waits for a reviewer is not fulfilled by a
+    connector before the reviewer accepts it (`commitment.confirm`). Every key of `metadata.commitment` other than `due_at`
     and `ref` is the server's and is dropped from a write, with or without the hold.
   - **Recall** lists a subject's open and recently overdue commitments first and marks every
     held commitment on its hit: `commitment: open | expired | fulfilled`; rendered blocks say
@@ -339,7 +340,7 @@ path from 0.x data other than export and import.
     `commitment` once a tenant turns the hold on.
   - **Settling objects in the provider seam.** An object type declares `settles`, a pulled
     item carries `settles: Option<Settlement>`, and the sync settles the commitments linked
-    to the object as the provider's principal, in one transaction with their audit events,
+    to the object as the provider's principal, each together with its audit event,
     under its lease (`settled` in the sync counters). Zendesk tickets settle (`solved` and
     `closed` fulfil, a deleted ticket cancels, a reopened one leaves a note); HubSpot,
     Salesforce and Shopify declare no settling type. The provider kit has two new checks
