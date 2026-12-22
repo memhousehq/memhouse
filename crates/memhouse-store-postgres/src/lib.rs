@@ -951,9 +951,13 @@ fn search_sql(v: Variant, ts: &[String]) -> String {
 
 /// Several probes of one recall as one statement (PERF-02: one round trip): each probe's search,
 /// with its own parameters, under `UNION ALL`, rows tagged with the probe's position.
-fn multi_search_sql(n: usize, v: Variant, ts: &[String]) -> String {
-    let one = search_sql(v, ts);
-    (0..n).map(|i| format!("({})", renumber(&one, i * SEARCH_PARAMS).replace("0 AS probe", &format!("{i} AS probe")))).collect::<Vec<_>>().join("\nUNION ALL\n")
+fn multi_search_sql(probes: &[Variant], ts: &[String]) -> String {
+    probes
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("({})", renumber(&search_sql(*v, ts), i * SEARCH_PARAMS).replace("0 AS probe", &format!("{i} AS probe"))))
+        .collect::<Vec<_>>()
+        .join("\nUNION ALL\n")
 }
 
 /// Parameters of one recall statement (`$26`, the granting agents, is only read by the
@@ -2250,13 +2254,11 @@ impl Store for PgStore {
         }
         self.ensure_current().await?;
         let probes: Vec<Probe> = qs.iter().map(Probe::of).collect();
-        // The probes of one recall are its reader's, but its org partition is read under a
-        // decision and grants of its own. One statement serves them all: the general form
-        // wherever one of them needs it, which a probe with an empty list of grants, or with
-        // no session, reads as its own form would.
-        let of: Vec<Variant> = qs.iter().map(Variant::of).collect();
-        let variant = Variant { shared: of.iter().any(|v| v.shared), no_session: !of.is_empty() && of.iter().all(|v| v.no_session), vectors: of.iter().any(|v| v.vectors) };
-        let sql = multi_search_sql(qs.len(), variant, &self.ts());
+        // Each probe in its own form: the org partition of a recall is read under a decision
+        // and grants of its own. Only the columns must be the same for all of them.
+        let vectors = qs.iter().any(|q| q.with_vectors);
+        let variants: Vec<Variant> = qs.iter().map(|q| Variant { vectors, ..Variant::of(q) }).collect();
+        let sql = multi_search_sql(&variants, &self.ts());
         // Planned for its values, like the statement of one probe (`search_query`).
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for (q, p) in qs.iter().zip(&probes) {
@@ -4302,7 +4304,8 @@ mod tests {
     /// G38: the returned rows are fetched by id alone, and the subject filter stays on them.
     #[test]
     fn the_top_rows_are_fetched_by_primary_key_inside_the_subject() {
-        for sql in [search_sql(Variant::default(), &[]), search_sql_with(false, Variant::default(), &[]), multi_search_sql(2, Variant { vectors: true, ..Default::default() }, &[])]
+        for sql in
+            [search_sql(Variant::default(), &[]), search_sql_with(false, Variant::default(), &[]), multi_search_sql(&[Variant { vectors: true, ..Default::default() }; 2], &[])]
         {
             let fetches: Vec<&str> = sql.match_indices("FROM mh_memory x WHERE ").map(|(i, _)| sql[i..].lines().next().unwrap()).collect();
             assert!(!fetches.is_empty());
