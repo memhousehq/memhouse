@@ -77,12 +77,17 @@ pub(crate) struct RecallContext {
     pub org: Option<Vec<OrgRead>>,
 }
 
-/// One subject of the org partition a recall also searches, and the labels its reader may
-/// not read there.
+/// One subject of the org partition a recall also searches, and what its reader may read
+/// there: the constraints of the decision about that subject, not of the recall's own.
 #[derive(Debug, Clone)]
 pub(crate) struct OrgRead {
     pub subject: String,
     pub denied_labels: Vec<String>,
+    /// Kinds the reader may recall there; empty is all.
+    pub kinds: Vec<MemoryKind>,
+    pub scope: Scope,
+    /// Agents whose memory was granted to the reader there.
+    pub shared_agents: Vec<String>,
 }
 
 /// Places of a recall the org partition's best hits take, after the subject's own: a quarter,
@@ -555,7 +560,7 @@ impl Engine {
         // Metadata is stored with the record, so it is redacted like the content: nothing a
         // detector finds reaches the queue (TR-IN-02).
         let mut metadata = match &req.metadata {
-            Some(m) => self.redact_attrs(policy, m, &mut redactions).await?,
+            Some(m) => self.redact_metadata(policy, kind, m, &mut redactions, false).await?,
             None => serde_json::json!({}),
         };
         if kind == MemoryKind::Commitment {
@@ -1157,29 +1162,49 @@ impl Engine {
         }
         // TPL-02, the org partition: the same query in each subject of the organisation's
         // knowledge this reader may recall, in the same statement as the other probes. The
-        // labels are that subject's decision; scope, kinds, tags and validity are the recall's.
+        // labels, the kinds, the scope and the grants are that subject's decision; the recall's
+        // own kinds, tags and validity narrow it further.
         let org_reads: Vec<OrgRead> = if working_only {
             vec![]
         } else {
             let named = &policy.policy.recall.org_subjects;
             let readable: Vec<OrgRead> = match &ctx.org {
-                None => named.iter().map(|o| OrgRead { subject: o.clone(), denied_labels: ctx.denied_labels.clone() }).collect(),
+                None => named
+                    .iter()
+                    .map(|o| OrgRead {
+                        subject: o.clone(),
+                        denied_labels: ctx.denied_labels.clone(),
+                        kinds: vec![],
+                        scope: scope.clone(),
+                        shared_agents: ctx.shared_agents.clone(),
+                    })
+                    .collect(),
                 Some(allowed) => allowed.iter().filter(|o| named.contains(&o.subject)).cloned().collect(),
             };
             readable.into_iter().filter(|o| o.subject != subject).collect()
         };
         let org_queries: Vec<SearchQuery> = org_reads
             .iter()
-            .map(|o| {
+            .filter_map(|o| {
                 let mut oq = q.clone();
                 oq.subject = o.subject.clone();
                 oq.denied_labels = o.denied_labels.clone();
+                oq.scope = o.scope.clone();
+                oq.shared_agents = o.shared_agents.clone();
+                if !o.kinds.is_empty() {
+                    // Both must hold. No kind in common is nothing to read, not every kind.
+                    let kinds: Vec<MemoryKind> = o.kinds.iter().copied().filter(|k| q.kinds.as_ref().is_none_or(|asked| asked.contains(k))).collect();
+                    if kinds.is_empty() {
+                        return None;
+                    }
+                    oq.kinds = Some(kinds);
+                }
                 oq.limit = org_places(k);
                 oq.per_retriever = oq.per_retriever.max(oq.limit);
                 // Held plans and proposals of the org subject are not the customer's to see.
                 oq.include_candidates = false;
                 oq.with_vectors = false;
-                oq
+                Some(oq)
             })
             .collect();
         let t_search = Instant::now();
@@ -1418,37 +1443,48 @@ impl Engine {
         // and is not done is what whoever talks to the subject next has to know. They are
         // listed first, soonest due first, each marked for what it is (`commitment` on the
         // hit), never as a fact; one that still waits for a reviewer is left out like any
-        // proposal. Read in one statement of its own, by the server's mark and the status.
+        // proposal. Read in a statement of its own, by the server's mark and the status, with
+        // what may not be listed left out by the store; a further page is read only when a
+        // full one did not hold enough open ones this reader may see.
         let wants_commitments = policy.of(MemoryKind::Commitment).commitments.is_some()
             && !working_only
             && req.as_of.is_none()
             && req.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Commitment));
         if wants_commitments {
-            let cq = crate::commitment::CommitmentQuery {
+            let mut cq = crate::commitment::CommitmentQuery {
                 tenant: tenant.clone(),
                 subject: Some(subject.clone()),
                 statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired],
+                overdue_since: Some(present - chrono::Duration::days(crate::commitment::OVERDUE_RECALL_DAYS)),
                 limit: 100,
                 ..Default::default()
             };
-            let held = within(deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
-            statements += 1;
-            let mut standing: Vec<Memory> = held
-                .into_iter()
-                .filter(|m| {
+            let places = crate::commitment::RECALL_MAX.min((k / 2).max(1));
+            let mut standing: Vec<Memory> = vec![];
+            loop {
+                let page = within(deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
+                statements += 1;
+                cq.after = page.last().map(crate::commitment::position);
+                let last = page.len() < cq.limit;
+                standing.extend(page.into_iter().filter(|m| {
                     !m.labels.iter().any(|l| ctx.denied_labels.contains(l))
                         && scope.sees(&m.scope, m.kind, &ctx.shared_agents)
+                        && (include_stale || m.stale_since.is_none())
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
                         && match crate::commitment::state(m) {
                             Some(crate::commitment::CommitmentState::Open) => !crate::commitment::waits_for_review(m) || req.include_candidates,
                             Some(crate::commitment::CommitmentState::Expired) => crate::commitment::overdue_in_recall(m, present),
                             _ => false,
                         }
-                })
-                .collect();
+                }));
+                // Soonest due first: later pages hold no open one due before these.
+                if last || standing.iter().filter(|m| m.status == MemoryStatus::Candidate).count() >= places {
+                    break;
+                }
+            }
             // Open before overdue; within each, soonest due first.
             standing.sort_by_key(|m| (m.status != MemoryStatus::Candidate, crate::commitment::due_at(m), m.id));
-            standing.truncate(crate::commitment::RECALL_MAX.min((k / 2).max(1)));
+            standing.truncate(places);
             if !standing.is_empty() {
                 let ids: std::collections::HashSet<Uuid> = standing.iter().map(|m| m.id).collect();
                 hits.retain(|h| !ids.contains(&h.memory.id));

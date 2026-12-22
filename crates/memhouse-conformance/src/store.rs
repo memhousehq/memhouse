@@ -1123,6 +1123,18 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let due = ids(store.commitments(&q(&|q| q.due_before = Some(now))).await?);
             let one = ids(store.commitments(&q(&|q| q.limit = 1)).await?);
             let other_tenant = ids(store.commitments(&CommitmentQuery { tenant: format!("{tenant}-other"), ..q(&|_| {}) }).await?);
+            // Page by page, each from where the one before ended: every record once, in order.
+            let mut paged = vec![];
+            let mut after = None;
+            loop {
+                let page = store.commitments(&CommitmentQuery { after: after.clone(), limit: 1, ..q(&|_| {}) }).await?;
+                let Some(m) = page.last() else { break };
+                after = Some(commitment::position(m));
+                paged.extend(ids(page));
+                if paged.len() > rows.len() {
+                    break;
+                }
+            }
             // Soonest due first: 11 (two days ago), the unlinked one (yesterday), 10 (in five days).
             let read = all == [id(1), id(2), id(0)]
                 && of_subject == all
@@ -1131,6 +1143,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && unlinked == [id(2)]
                 && due == [id(1), id(2)]
                 && one == [id(1)]
+                && paged == all
                 && other_tenant.is_empty();
 
             // A change and its event, together.
@@ -1161,6 +1174,27 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && again.is_empty()
                 && store.audit_log(t, 100_000).await?.len() == events
                 && store.get(t, id(1)).await?.is_some_and(|m| m.status == MemoryStatus::Expired && commitment::state(&m) == Some(commitment::CommitmentState::Expired));
+            // Of the expired ones, those a recall may list: due, not long ago, and accepted.
+            // The records of other statuses are read as without the condition.
+            let mut proposed = record(9, MemoryKind::Commitment, MemoryStatus::Candidate, held(-1, Some("12")));
+            proposed.memory.metadata["review"] = serde_json::json!(true);
+            let waiting = proposed.memory.clone();
+            store.insert(&[proposed]).await?;
+            let both = |since| CommitmentQuery { statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired], overdue_since: since, ..q(&|_| {}) };
+            let day = chrono::Duration::days(1);
+            let recent = ids(store.commitments(&both(Some(now - day))).await?);
+            let later = ids(store.commitments(&both(Some(now + day))).await?);
+            let ended = store.commitments_apply(t, &[commitment::expire(&waiting, "system", "due", None, now)], None).await? == [waiting.id];
+            let without = ids(store.commitments(&both(Some(now - day))).await?);
+            let every = ids(store.commitments(&both(None)).await?);
+            let narrowed = recent.len() == 3
+                && recent.contains(&id(1))
+                && later.len() == 2
+                && !later.contains(&id(1))
+                && ended
+                && without == [id(1), id(2)]
+                && every.len() == 3
+                && every.contains(&waiting.id);
             let by = ids(store.commitments(&CommitmentQuery { statuses: vec![MemoryStatus::Committed], fulfilled_by: Some(ticket("10")), ..q(&|_| {}) }).await?);
             let none_by = ids(store.commitments(&CommitmentQuery { statuses: vec![MemoryStatus::Committed], fulfilled_by: Some(ticket("11")), ..q(&|_| {}) }).await?);
             // A record that is not a commitment, or not in the status the change was planned
@@ -1203,9 +1237,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.commitments_apply(t, std::slice::from_ref(&cancel), Some(&ProviderFence { provider: "kit-desk".into(), lease })).await? == [id(2)]
                 && store.get(t, id(2)).await?.is_some_and(|m| m.status == MemoryStatus::Expired && m.metadata["commitment"]["expired_reason"] == "object_deleted");
             store.provider_delete(t, "kit-desk", &AuditEntry { action: "provider.remove".into(), ..audit }).await?;
-            Ok(unless(read && changed && unchanged && by == [id(0)] && none_by.is_empty() && refused_kind && fenced, || {
+            Ok(unless(read && narrowed && changed && unchanged && by == [id(0)] && none_by.is_empty() && refused_kind && fenced, || {
                 format!(
-                    "read as asked: {read} (all {} of 3, named {}, unlinked {}, due {}); changed with its event: {changed}; a stale or repeated change left alone: {unchanged}; read by what fulfilled it: {}; another kind left alone: {refused_kind}; held to the lease: {fenced}",
+                    "read as asked: {read} (all {} of 3, named {}, unlinked {}, due {}); of the expired only those to recall: {narrowed}; changed with its event: {changed}; a stale or repeated change left alone: {unchanged}; read by what fulfilled it: {}; another kind left alone: {refused_kind}; held to the lease: {fenced}",
                     all.len(),
                     named.len(),
                     unlinked.len(),

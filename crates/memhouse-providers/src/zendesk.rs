@@ -256,9 +256,12 @@ fn parts(text: &str, size: usize) -> Vec<String> {
 }
 
 /// Whether an article is one to import: published, and readable by everyone. An article
-/// that does not say it is not a draft is taken for one.
+/// that does not say it is not a draft is taken for one. Its audience is one segment
+/// (`user_segment_id`) or a list of them (`user_segment_ids`): both must name none.
 fn article_is_public(a: &Value) -> bool {
-    a.get("draft").and_then(Value::as_bool) == Some(false) && a.get("user_segment_id").is_none_or(Value::is_null)
+    a.get("draft").and_then(Value::as_bool) == Some(false)
+        && a.get("user_segment_id").is_none_or(Value::is_null)
+        && a.get("user_segment_ids").is_none_or(|ids| ids.is_null() || ids.as_array().is_some_and(Vec::is_empty))
 }
 
 /// A help-centre article as the export returns one. A draft, and an article limited to a
@@ -423,7 +426,7 @@ impl Zendesk {
     /// One page of the articles' export after the cursor's mark, at most `limit` of them.
     async fn articles(&self, c: &mut Cursor, limit: usize) -> Result<(Vec<Change>, bool), ProviderError> {
         let mark = c.articles.clone().unwrap_or_default();
-        let (v, _) = self.api.get(&format!("/api/v2/help_center/incremental/articles?start_time={}&per_page={ARTICLE_PAGE}", mark.at)).await?;
+        let (v, _) = self.api.get(&format!("/api/v2/help_center/incremental/articles?start_time={}&per_page={ARTICLE_PAGE}&sort_by=updated_at&sort_order=asc", mark.at)).await?;
         let key = |a: &Value| Some(ArticleMark { at: time(a, "updated_at")?.timestamp(), id: id_of(a, "id")?.parse().ok()? });
         let returned = v["articles"].as_array().map(Vec::len).unwrap_or(0);
         // In the export's order, whatever order the page came in; what the mark covers was
@@ -671,9 +674,16 @@ mod tests {
         assert_eq!(item.facts[0].tags, ["help-centre", "routers"]);
         assert!(!item.partial && item.settles.is_none());
         // A draft, an article for a user segment, and one that does not say it is published.
-        for not_public in [serde_json::json!({ "draft": true }), serde_json::json!({ "draft": false, "user_segment_id": 12 }), serde_json::json!({})] {
+        for not_public in [
+            serde_json::json!({ "draft": true }),
+            serde_json::json!({ "draft": false, "user_segment_id": 12 }),
+            serde_json::json!({ "draft": false, "user_segment_id": null, "user_segment_ids": [12, 13] }),
+            serde_json::json!({}),
+        ] {
             assert_eq!(article_change(&a(not_public.clone())), Some(Change::Delete(ObjectRef::new("article", "360001"))), "{not_public}");
         }
+        // An empty list of segments is everyone.
+        assert!(matches!(article_change(&a(serde_json::json!({ "draft": false, "user_segment_id": null, "user_segment_ids": [] }))), Some(Change::Upsert(_))));
         // A long body comes in parts, cut between words, each with the title.
         let long = a(serde_json::json!({ "draft": false, "body": format!("<p>{}</p>", "The router has four ports. ".repeat(400)) }));
         let Some(Change::Upsert(item)) = article_change(&long) else { panic!() };
