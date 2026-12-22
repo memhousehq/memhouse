@@ -12,7 +12,7 @@
 use crate::governance::{check, stub_engine, Check, Scratch};
 use crate::scratch::{Db, Sql};
 use memhouse_core::error::{code_of, ErrorCode};
-use memhouse_core::eval::{EvalTrigger, Expect, Suite, SuiteConversation, SuiteQuestion, SuiteSession, SuiteTurn, SUITE_FORMAT};
+use memhouse_core::eval::{EvalRun, EvalTrigger, Expect, Suite, SuiteConversation, SuiteQuestion, SuiteSession, SuiteTurn, SCORING, SUITE_FORMAT};
 use memhouse_core::policy::parse_spec;
 use memhouse_core::types::RememberRequest;
 use memhouse_core::Engine;
@@ -455,11 +455,25 @@ async fn eval_gate(e: &Engine, db: &Db) -> Outcome {
         .map(|r| (r[0].text().unwrap_or_default(), r[1].text()))
         .collect();
     let two_flags: Vec<Option<&str>> = flags.iter().filter(|(s, _)| s == "two").map(|(_, g)| g.as_deref()).collect();
-    if two_flags != [Some("false"), Some("false")] || e.store.eval_reference(other, "two", &two.hash()).await?.is_some() {
+    if two_flags != [Some("false"), Some("false")] || e.store.eval_reference(other, "two", &two.hash(), SCORING).await?.is_some() {
         problems.push(format!("the replays of a suite first run during a failed gate are flagged {two_flags:?} and may serve as its reference"));
     }
-    if e.store.eval_reference(other, "one", &one.hash()).await?.and_then(|r| r.metrics.stale_rate) != Some(0.0) {
+    if e.store.eval_reference(other, "one", &one.hash(), SCORING).await?.and_then(|r| r.metrics.stale_rate) != Some(0.0) {
         problems.push("after two failed gates the reference of the first suite is no longer its original replay".into());
+    }
+    // A newer replay of a build that scores another way does not hide the reference.
+    let reference = e.store.eval_reference(other, "one", &one.hash(), SCORING).await?;
+    if let Some(mut foreign) = reference.clone() {
+        foreign.id = uuid::Uuid::now_v7();
+        foreign.fingerprint.scoring = SCORING + 1;
+        foreign.created_at = chrono::Utc::now();
+        e.store.eval_run_put(&foreign).await?;
+        let found = |r: Option<EvalRun>| r.map(|r| r.id);
+        if found(e.store.eval_reference(other, "one", &one.hash(), SCORING).await?) != found(reference)
+            || found(e.store.eval_reference(other, "one", &one.hash(), SCORING + 1).await?) != Some(foreign.id)
+        {
+            problems.push("a newer replay that was scored another way hides the reference, or is not found as its own".into());
+        }
     }
     let stale = report.split("stale_rate ").nth(1).and_then(|s| s.split(" (").next()).unwrap_or("?").to_string();
     Ok(verdict(
