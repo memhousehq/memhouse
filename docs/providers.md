@@ -358,7 +358,8 @@ After the object's facts are written, the sync settles the open commitments **li
   and the audit event of each of them together, or none. The page the event came in counts as
   done only after the last one, so an event cut off between two is applied again and settles
   the rest. Each record is read again inside it: one that was
-  settled, expired or rejected since the sync looked is not changed. The transaction also
+  settled, expired or rejected since the sync looked is not changed, and one that a
+  reviewer accepted in between is read again and fulfilled. The transaction also
   looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
