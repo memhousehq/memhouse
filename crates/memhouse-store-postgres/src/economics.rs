@@ -227,6 +227,18 @@ impl PgStore {
             .collect()
     }
 
+    pub(crate) async fn usage_sum_read(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<UsageDelta>> {
+        let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT principal, metric, name, detail, sum(value)::bigint FROM mh_usage WHERE tenant = $1 AND bucket >= $2 AND bucket < $3 GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+        )
+        .bind(tenant)
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(principal, metric, name, detail, value)| UsageDelta { tenant: tenant.into(), principal, bucket: from, metric, name, detail, value }).collect())
+    }
+
     pub(crate) async fn usage_storage_read(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<StorageSample>> {
         let rows = sqlx::query("SELECT tenant, bucket, records, bytes, sampled_at FROM mh_usage_storage WHERE tenant = $1 AND bucket >= $2 AND bucket < $3 ORDER BY bucket")
             .bind(tenant)

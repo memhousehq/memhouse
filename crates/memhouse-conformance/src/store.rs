@@ -1909,9 +1909,17 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let windowed = store.usage_rows(&econ, bucket + Duration::hours(1), bucket + Duration::hours(2)).await?.is_empty()
                     && store.usage_rows(&econ, bucket - Duration::hours(1), bucket).await?.is_empty()
                     && store.usage_since(&econ).await? == Some(bucket);
+                // A second hour, to be summed with the first: read as a caller would sum the rows.
+                let next = bucket + Duration::hours(1);
+                store.usage_add(&[UsageDelta { bucket: next, ..row(&econ, "agent:a", metric::OP, "remember", "ok", 6) }], &[]).await?;
+                let sums = store.usage_sums(&econ, bucket, next + Duration::hours(1)).await?;
+                let by_hand = memhouse_core::economics::summed(store.usage_rows(&econ, bucket, next + Duration::hours(1)).await?, bucket);
+                let over_hours = sums.len() == by_hand.len()
+                    && by_hand.iter().all(|x| sums.contains(x))
+                    && sums.iter().any(|x| x.principal == "agent:a" && x.metric == metric::OP && x.value == 14);
                 let samples = store.usage_storage(&econ, bucket, bucket + Duration::hours(1)).await?;
                 let sampled = samples.len() == 1 && samples[0].records == 5 && samples[0].sampled_at == now;
-                Ok(unless(summed && isolated && windowed && sampled, || format!("counters summed: {summed}; another tenant untouched: {isolated}; read by window: {windowed}; the newer sample kept: {sampled}")))
+                Ok(unless(summed && over_hours && isolated && windowed && sampled, || format!("counters summed: {summed}; over the hours: {over_hours}; another tenant untouched: {isolated}; read by window: {windowed}; the newer sample kept: {sampled}")))
             }
             .await,
         );

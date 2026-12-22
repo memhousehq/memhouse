@@ -39,7 +39,8 @@ pub mod metric {
     pub const MODEL_INPUT_TOKENS: &str = "model.input_tokens";
     pub const MODEL_OUTPUT_TOKENS: &str = "model.output_tokens";
     pub const MODEL_COST: &str = "model.cost_micro_usd";
-    /// Calls that came back with tokens and no cost: counted, never added to the cost as zero.
+    /// Calls that came back with no cost, or with neither a cost nor a token count: counted,
+    /// never added to the cost as zero.
     pub const MODEL_UNPRICED: &str = "model.unpriced_calls";
     pub const MODEL_FAILED: &str = "model.failed_calls";
     /// Calls not made because the budget refused them (`detail` is the tier asked for).
@@ -466,8 +467,9 @@ pub fn decide(req: &ReserveRequest, budget: Option<&TenantBudget>, period: &Budg
 /// How a reservation ends.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Settlement {
-    /// The call answered. `priced` is false when it reported tokens and no cost: the amount is
-    /// then the reservation's, and the call is counted as unpriced.
+    /// The call answered. `priced` is false when its cost is not known (none was reported, or
+    /// no token count to price): the amount is then the reservation's, and the call is counted
+    /// as unpriced.
     Spent { micro_usd: i64, priced: bool },
     /// The call failed before an answer: nothing is charged (what a provider bills for a
     /// request it did not answer is not known to the service; `docs/economics.md`).
@@ -588,6 +590,19 @@ struct QuotaSeen {
     max_bytes: Option<u64>,
     records: u64,
     bytes: u64,
+    /// When the tenant's budget was last changed (0: it has none of its own).
+    budget_at: i64,
+}
+
+impl QuotaSeen {
+    /// The quota that is reached: what is counted, how much there is, and the limit.
+    fn over(&self) -> Option<(&'static str, u64, u64)> {
+        match (self.max_records, self.max_bytes) {
+            (Some(max), _) if self.records >= max => Some(("records", self.records, max)),
+            (_, Some(max)) if self.bytes >= max => Some(("bytes", self.bytes, max)),
+            _ => None,
+        }
+    }
 }
 
 /// The numbers of one recall, for the meter.
@@ -665,6 +680,14 @@ pub struct FlushReport {
     pub expired_reservations: u64,
 }
 
+/// Tenant, period start and the budget's `updated_at` (0: none) of a quota refusal this
+/// process has audited.
+type QuotaMarkKey = (String, i64, i64);
+
+/// Counting what a tenant stores reads all its records, so an hour's sample is renewed this
+/// often at most, not at every flush.
+const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// The meter of one process: counts in memory between two flushes.
 pub struct Meter {
     pending: Mutex<HashMap<MeterKey, i64>>,
@@ -673,14 +696,25 @@ pub struct Meter {
     quota: Mutex<HashMap<String, QuotaSeen>>,
     /// Marks this process has already written this period, so a refused write does not ask
     /// the store again.
-    marked: Mutex<HashSet<(String, i64, Mark)>>,
+    /// The third part is the budget's `updated_at`: a changed budget is a new occasion, also
+    /// when another process changed it.
+    marked: Mutex<HashSet<QuotaMarkKey>>,
+    /// When each tenant's storage was last sampled by this process, and for which hour.
+    sampled: Mutex<HashMap<String, (DateTime<Utc>, std::time::Instant)>>,
     /// One flush at a time: two would sample the storage twice and interleave their retries.
     flushing: tokio::sync::Mutex<()>,
 }
 
 impl Default for Meter {
     fn default() -> Self {
-        Meter { pending: Default::default(), dropped: AtomicU64::new(0), quota: Default::default(), marked: Default::default(), flushing: tokio::sync::Mutex::new(()) }
+        Meter {
+            pending: Default::default(),
+            dropped: AtomicU64::new(0),
+            quota: Default::default(),
+            marked: Default::default(),
+            sampled: Default::default(),
+            flushing: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
@@ -729,6 +763,7 @@ impl Meter {
         self.pending.lock().expect("meter").retain(|k, _| k.tenant != tenant);
         self.quota.lock().expect("quota").remove(tenant);
         self.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
+        self.sampled.lock().expect("sampled").remove(tenant);
     }
 
     fn take(&self) -> Vec<UsageDelta> {
@@ -775,6 +810,10 @@ impl Meter {
         let tenants: Vec<String> = rows.iter().map(|r| r.tenant.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let mut samples = vec![];
         for t in &tenants {
+            let due = self.sampled.lock().expect("sampled").get(t).is_none_or(|(hour, when)| *hour != bucket_of(now) || when.elapsed() >= SAMPLE_EVERY);
+            if !due {
+                continue;
+            }
             // A sample that cannot be taken is left out; the counts are still written.
             match store.tenant_storage(t).await {
                 Ok((records, bytes)) => samples.push(StorageSample { tenant: t.clone(), bucket: bucket_of(now), records, bytes, sampled_at: now }),
@@ -787,6 +826,12 @@ impl Meter {
                 crate::metrics::inc("memhouse_usage_flush_total", &[("outcome", "error")], 1.0);
                 return Err(e.context("usage meter: the flush failed; its counts are kept for the next one"));
             }
+        }
+        {
+            let mut sampled = self.sampled.lock().expect("sampled");
+            // One of an hour that has passed decides nothing any more.
+            sampled.retain(|_, (hour, _)| *hour == bucket_of(now));
+            sampled.extend(samples.iter().map(|s| (s.tenant.clone(), (s.bucket, std::time::Instant::now()))));
         }
         crate::metrics::inc("memhouse_usage_flush_total", &[("outcome", "ok")], 1.0);
         let expired = store.budget_expire(now).await?;
@@ -805,8 +850,29 @@ impl Meter {
         Ok(FlushReport { rows: rows.len(), tenants: tenants.len(), expired_reservations: expired })
     }
 
-    fn first_mark(&self, tenant: &str, period_start: DateTime<Utc>, mark: Mark) -> bool {
-        self.marked.lock().expect("marked").insert((tenant.to_string(), period_start.timestamp(), mark))
+    /// True the first time this process refuses a write at this quota in this period.
+    fn first_refusal(&self, key: &QuotaMarkKey) -> bool {
+        let mut marked = self.marked.lock().expect("marked");
+        if marked.contains(key) {
+            return false;
+        }
+        // The tenant's earlier periods and budgets are not asked about again.
+        marked.retain(|(t, _, _)| *t != key.0);
+        marked.insert(key.clone())
+    }
+
+    /// Admit a write on what this process last read, if that is fresh and has room: checked
+    /// and added under one lock, so writes at the same time each count.
+    fn admit(&self, tenant: &str, fresh: std::time::Duration, records: u64, bytes: u64) -> bool {
+        let mut quota = self.quota.lock().expect("quota");
+        match quota.get_mut(tenant).filter(|q| q.at.elapsed() < fresh && q.over().is_none()) {
+            Some(q) => {
+                q.records = q.records.saturating_add(records);
+                q.bytes = q.bytes.saturating_add(bytes);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -1009,11 +1075,14 @@ impl ModelGate {
                 return Err(e);
             }
         };
-        let unpriced = usage.cost_usd.is_none() && usage.prompt_tokens + usage.completion_tokens > 0;
-        let settlement = match usage.cost_usd {
+        // An answer with no token count has a cost of nothing only if the provider said so: a
+        // configured price times no tokens is not a cost, and an answer nobody counted must
+        // not be one the cap never sees.
+        let uncounted = usage.prompt_tokens + usage.completion_tokens == 0 && !usage.cost_reported;
+        let cost = usage.cost_usd.filter(|_| !uncounted);
+        let settlement = match cost {
             Some(c) => Settlement::Spent { micro_usd: micro_usd(c), priced: true },
-            None if unpriced => Settlement::Spent { micro_usd: amount, priced: false },
-            None => Settlement::Spent { micro_usd: 0, priced: true },
+            None => Settlement::Spent { micro_usd: amount, priced: false },
         };
         if let Err(e) = self.store.budget_settle(req.id, settlement).await {
             // The reservation stands, and is charged in full when it lapses: the budget is
@@ -1023,10 +1092,9 @@ impl ModelGate {
         count(metric::MODEL_CALLS, 1);
         count(metric::MODEL_INPUT_TOKENS, usage.prompt_tokens as i64);
         count(metric::MODEL_OUTPUT_TOKENS, usage.completion_tokens as i64);
-        match usage.cost_usd {
+        match cost {
             Some(c) => count(metric::MODEL_COST, micro_usd(c)),
-            None if unpriced => count(metric::MODEL_UNPRICED, 1),
-            None => {}
+            None => count(metric::MODEL_UNPRICED, 1),
         }
         Ok(ModelCall::Done { answer, usage })
     }
@@ -1044,7 +1112,7 @@ pub struct ModelSpend {
     pub output_tokens: u64,
     /// The cost of the calls that had one.
     pub cost_usd: f64,
-    /// Calls that reported tokens and no cost. Their cost is not in `cost_usd`; the budget
+    /// Calls whose cost is not known: it is not in `cost_usd`; the budget
     /// charged each at its reservation.
     pub unpriced_calls: u64,
     pub failed_calls: u64,
@@ -1224,6 +1292,15 @@ pub struct UsageQuery {
 
 const METHOD: &str = "tokens_avoided: per recall, max(0, source_tokens - tokens_injected), cut at avoided_tokens_cap, summed; source_tokens counts a fact derived by enrichment at the tokens of the rounds it cites (the largest of the facts of one session) and any other memory at its own tokens. turns_avoided: recalls that returned a committed memory of another session (when the recall names its session) or older than turn_min_age_secs (when it names none). Estimates from counts, not a measurement against a no-memory holdout.";
 
+/// Meter rows summed over their hours: one per tenant, principal and counter, in that order.
+pub fn summed(rows: Vec<UsageDelta>, from: DateTime<Utc>) -> Vec<UsageDelta> {
+    let mut sums: BTreeMap<(String, String, String, String, String), i64> = BTreeMap::new();
+    for r in rows {
+        *sums.entry((r.tenant, r.principal, r.metric, r.name, r.detail)).or_default() += r.value;
+    }
+    sums.into_iter().map(|((tenant, principal, metric, name, detail), value)| UsageDelta { tenant, principal, bucket: from, metric, name, detail, value }).collect()
+}
+
 /// Sum meter rows into totals.
 pub fn totals(rows: &[UsageDelta], cfg: &crate::config::UsageConfig) -> UsageTotals {
     let mut ops: BTreeMap<(String, String), u64> = BTreeMap::new();
@@ -1371,8 +1448,9 @@ impl crate::Engine {
     /// The quota is checked against what the tenant stored when this process last read it
     /// (at most `usage.flush_secs` ago) plus what this process has admitted since, so the
     /// request path reads the store once per interval, not per write. What can exceed the
-    /// quota is one admitted request, the facts enrichment derives from sessions already
-    /// stored, and what other processes admit within one interval. A store error here refuses
+    /// quota is the last admitted request, those in flight when the store is read, the facts
+    /// enrichment derives from sessions already stored, and what other processes admit within
+    /// one interval. A store error here refuses
     /// the write (`unavailable`): a quota that cannot be read is not "no quota".
     pub(crate) async fn quota_check(&self, tenant: &str, principal: &str, records: u64, bytes: u64) -> anyhow::Result<()> {
         // A replay writes into a scratch tenant that is erased when it ends.
@@ -1380,34 +1458,29 @@ impl crate::Engine {
             return Ok(());
         }
         let fresh = std::time::Duration::from_secs(self.cfg.usage.flush_secs.max(1));
-        let over = |q: &QuotaSeen| q.max_records.is_some_and(|m| q.records >= m) || q.max_bytes.is_some_and(|m| q.bytes >= m);
         // What was read earlier decides only while it says there is room. A refusal is
         // decided on what the store holds now: a deletion or a raised quota frees a tenant
         // at once, and no write is refused on a count that has since gone down.
-        let seen = self.meter.quota.lock().expect("quota").get(tenant).filter(|q| q.at.elapsed() < fresh && !over(q)).cloned();
-        let mut q = match seen {
-            Some(q) => q,
-            None => {
-                let read = async {
-                    let budget = self.store.budget_get(tenant).await?;
-                    let b = &self.cfg.budgets;
-                    let max_records = budget.as_ref().map(|x| x.records).unwrap_or_default().effective(b.max_records);
-                    let max_bytes = budget.as_ref().map(|x| x.bytes).unwrap_or_default().effective(b.max_bytes);
-                    let (records, bytes) = if max_records.is_some() || max_bytes.is_some() { self.store.tenant_storage(tenant).await? } else { (0, 0) };
-                    anyhow::Ok(QuotaSeen { at: std::time::Instant::now(), max_records, max_bytes, records: records.max(0) as u64, bytes: bytes.max(0) as u64 })
-                };
-                read.await.map_err(|e| crate::error::unavailable(format!("the tenant's storage quota could not be read ({e:#}): the write is refused; retry")))?
-            }
+        if self.meter.admit(tenant, fresh, records, bytes) {
+            return Ok(());
+        }
+        // Taken before the read: what is read is at least as new as this says.
+        let began = std::time::Instant::now();
+        let read = async {
+            let budget = self.store.budget_get(tenant).await?;
+            let b = &self.cfg.budgets;
+            let max_records = budget.as_ref().map(|x| x.records).unwrap_or_default().effective(b.max_records);
+            let max_bytes = budget.as_ref().map(|x| x.bytes).unwrap_or_default().effective(b.max_bytes);
+            let (records, bytes) = if max_records.is_some() || max_bytes.is_some() { self.store.tenant_storage(tenant).await? } else { (0, 0) };
+            let budget_at = budget.as_ref().map(|x| x.updated_at.timestamp_micros()).unwrap_or(0);
+            anyhow::Ok(QuotaSeen { at: began, max_records, max_bytes, records: records.max(0) as u64, bytes: bytes.max(0) as u64, budget_at })
         };
-        let over = match (q.max_records, q.max_bytes) {
-            (Some(max), _) if q.records >= max => Some(quota_refused("records", q.records, max)),
-            (_, Some(max)) if q.bytes >= max => Some(quota_refused("bytes", q.bytes, max)),
-            _ => None,
-        };
-        if let Some(e) = over {
+        let q = read.await.map_err(|e| crate::error::unavailable(format!("the tenant's storage quota could not be read ({e:#}): the write is refused; retry")))?;
+        if let Some((what, used, max)) = q.over() {
             crate::metrics::inc("memhouse_quota_refusals_total", &[], 1.0);
             let (start, end) = self.cfg.budgets.period.bounds(Utc::now());
-            if self.meter.first_mark(tenant, start, Mark::Quota) {
+            let key: QuotaMarkKey = (tenant.to_string(), start.timestamp(), q.budget_at);
+            if self.meter.first_refusal(&key) {
                 let audit = AuditEntry {
                     actor: principal.to_string(),
                     action: Mark::Quota.action().into(),
@@ -1417,15 +1490,23 @@ impl crate::Engine {
                 };
                 if let Err(err) = self.store.budget_mark(tenant, start, end, Mark::Quota, &audit).await {
                     // The refusal stands; the mark is tried again by the next refused write.
-                    self.meter.marked.lock().expect("marked").remove(&(tenant.to_string(), start.timestamp(), Mark::Quota));
+                    self.meter.marked.lock().expect("marked").remove(&key);
                     tracing::warn!("budget: the quota refusal was not audited: {err:#}");
                 }
             }
-            return Err(e);
+            return Err(quota_refused(what, used, max));
         }
-        q.records += records;
-        q.bytes += bytes;
-        self.meter.quota.lock().expect("quota").insert(tenant.to_string(), q);
+        {
+            let mut quota = self.meter.quota.lock().expect("quota");
+            // Another write may have read the store since this one began, and others may have
+            // been admitted on what it read: that count stands, and this write adds to it.
+            let seen = quota.entry(tenant.to_string()).or_insert_with(|| q.clone());
+            if seen.at < q.at {
+                *seen = q;
+            }
+            seen.records = seen.records.saturating_add(records);
+            seen.bytes = seen.bytes.saturating_add(bytes);
+        }
         Ok(())
     }
 
@@ -1492,7 +1573,7 @@ impl crate::Engine {
             Some("agent") => true,
             Some(other) => return Err(crate::error::invalid(format!("group_by is \"agent\", not {other:?}"))),
         };
-        let rows = self.store.usage_rows(tenant, from, to).await?;
+        let rows = self.store.usage_sums(tenant, from, to).await?;
         let agents = by_agent.then(|| {
             let mut per: BTreeMap<&str, Vec<UsageDelta>> = BTreeMap::new();
             for r in &rows {
@@ -1557,6 +1638,20 @@ mod tests {
         assert_eq!(b(PeriodKind::Week, "2026-12-16T08:00:00Z"), (at("2026-12-14T00:00:00Z"), at("2026-12-21T00:00:00Z")));
         assert_eq!(b(PeriodKind::Week, "2026-12-20T23:59:59Z").0, at("2026-12-14T00:00:00Z"));
         assert_eq!(b(PeriodKind::Day, "2026-12-14T23:59:59Z"), (at("2026-12-14T00:00:00Z"), at("2026-12-15T00:00:00Z")));
+    }
+
+    #[test]
+    fn writes_at_the_same_time_are_each_counted_against_the_quota() {
+        let meter = Meter::default();
+        let seen = QuotaSeen { at: std::time::Instant::now(), max_records: Some(500), max_bytes: None, records: 100, bytes: 0, budget_at: 0 };
+        meter.quota.lock().unwrap().insert("acme".into(), seen);
+        let fresh = std::time::Duration::from_secs(3600);
+        let admitted: usize = std::thread::scope(|s| {
+            let writers: Vec<_> = (0..8).map(|_| s.spawn(|| (0..100).filter(|_| meter.admit("acme", fresh, 1, 10)).count())).collect();
+            writers.into_iter().map(|w| w.join().unwrap()).sum()
+        });
+        assert_eq!(admitted, 400);
+        assert!(!meter.admit("another", fresh, 1, 10), "a tenant that was not read was admitted");
     }
 
     #[test]
