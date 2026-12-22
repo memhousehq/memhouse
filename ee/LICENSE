@@ -1,0 +1,22 @@
+MemHouse Commercial Notice (interim)
+
+Copyright 2026 Aleksei Popov. All rights reserved.
+
+This notice covers the files in the ee/ directory of the MemHouse repository. They are not
+licensed under the Apache License 2.0 that covers the rest of the code. The full commercial
+licence will replace this notice before any feature in this directory is offered for sale.
+
+Until then you may:
+
+1. read these files, including to audit their security; and
+2. copy, build, change and run them for development, testing and evaluation, not in production.
+
+You need a written agreement with the copyright holder for anything else. That includes using
+them in production, distributing them, and offering them, or a service that uses them, to others.
+
+Keep this notice with every copy. Material that was also published under the Apache License 2.0
+stays available under that licence from where it was published.
+
+THE FILES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. TO THE EXTENT
+THE LAW ALLOWS, THE COPYRIGHT HOLDER IS NOT LIABLE FOR ANY CLAIM OR DAMAGE ARISING FROM THEM OR
+FROM THEIR USE.

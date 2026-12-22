@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SPDX licence identifiers (RP-03): every source and documentation file names its licence in its
-//! first lines, and the licence must match the file's path: `docs/` is CC-BY-4.0, everything else
-//! Apache-2.0.
+//! first lines, and the licence must match the file's path: `docs/` is CC-BY-4.0, `ee/` is
+//! commercial (ADR 0009), everything else Apache-2.0.
 
 use std::path::Path;
 
@@ -23,7 +23,13 @@ pub fn expected(path: &str) -> Option<&'static str> {
     if !covered || generated {
         return None;
     }
-    Some(if path.starts_with("docs/") { "CC-BY-4.0" } else { "Apache-2.0" })
+    Some(if path.starts_with("docs/") {
+        "CC-BY-4.0"
+    } else if path.starts_with(crate::boundary::DIR) {
+        "LicenseRef-MemHouse-Commercial"
+    } else {
+        "Apache-2.0"
+    })
 }
 
 /// The extension of the file's name (none for `Dockerfile`, or for a dot in a directory's name).
@@ -86,6 +92,11 @@ pub fn check(root: &Path, files: &[String], fix: bool) -> Result<Vec<String>, St
     for f in files {
         let Some(want) = expected(f) else { continue };
         let p = root.join(f);
+        // A link has no header of its own: its target is checked at its real path, which decides
+        // the licence. Through the link, `fix` could write the wrong one into `ee/`.
+        if p.is_symlink() {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         match found(&text) {
             Some(have) if have == want => {}
@@ -109,6 +120,7 @@ mod tests {
     fn licence_follows_the_path() {
         assert_eq!(expected("crates/memhouse-core/src/gate.rs"), Some("Apache-2.0"));
         assert_eq!(expected("docs/api.md"), Some("CC-BY-4.0"));
+        assert_eq!(expected("ee/crates/memhouse-ee-x/src/lib.rs"), Some("LicenseRef-MemHouse-Commercial"));
         assert_eq!(expected("sdk/typescript/src/client.ts"), Some("Apache-2.0"));
         assert_eq!(header("sdk/typescript/conformance/driver.mjs", "Apache-2.0"), "// SPDX-License-Identifier: Apache-2.0");
         assert_eq!(expected("Cargo.toml"), None);
@@ -149,6 +161,22 @@ mod tests {
         assert_eq!(found("{{/* SPDX-License-Identifier: Apache-2.0 */}}\n").as_deref(), Some("Apache-2.0"));
         assert_eq!(found("/* SPDX-License-Identifier: Apache-2.0 */\n").as_deref(), Some("Apache-2.0"));
         assert_eq!(expected("bench-results/run/report.md"), None);
+    }
+
+    /// Whichever comes first, the link or the file, the file gets the licence of its real path.
+    #[cfg(unix)]
+    #[test]
+    fn fix_does_not_write_through_a_link() {
+        let root = std::env::temp_dir().join(format!("memhouse-spdx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ee")).unwrap();
+        std::fs::write(root.join("ee/a.rs"), "fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink("ee/a.rs", root.join("a.rs")).unwrap();
+        let left = check(&root, &["a.rs", "ee/a.rs"].map(String::from), true);
+        let text = std::fs::read_to_string(root.join("ee/a.rs"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(left.unwrap(), Vec::<String>::new());
+        assert_eq!(text.unwrap(), "// SPDX-License-Identifier: LicenseRef-MemHouse-Commercial\nfn a() {}\n");
     }
 
     #[test]
