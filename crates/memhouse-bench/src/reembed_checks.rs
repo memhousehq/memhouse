@@ -267,7 +267,11 @@ async fn gate(base: &Engine, url: String) -> Outcome {
         live.policy_for(tenant).await?;
     }
     remember(&live, words("gate", 0), true).await?;
-    let left = || async { anyhow::Ok((live.store.migration_summary().await?, live.store.embedding_identity().await?, live.store.eval_runs("default", None, 10).await?.len())) };
+    // Without the size on disk: vacuuming changes that at a time of its own.
+    let left = || async {
+        let summary = memhouse_core::migrate::Summary { size_bytes: None, ..live.store.migration_summary().await? };
+        anyhow::Ok((summary, live.store.embedding_identity().await?, live.store.eval_runs("default", None, 10).await?.len()))
+    };
     let was = left().await?;
     let empty = |embedder: Arc<dyn Embedder>| {
         let cfg = (*live.cfg).clone();
