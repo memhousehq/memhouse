@@ -1184,6 +1184,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let day = chrono::Duration::days(1);
             let recent = ids(store.commitments(&both(Some(now - day))).await?);
             let later = ids(store.commitments(&both(Some(now + day))).await?);
+            // A change planned before a reviewer spoke, or after, is not made on the other.
+            let mut accepted = waiting.clone();
+            accepted.metadata.as_object_mut().map(|o| o.remove("review"));
+            let as_planned = store.commitments_apply(t, &[commitment::expire(&accepted, "system", "due", None, now)], None).await?.is_empty();
             let ended = store.commitments_apply(t, &[commitment::expire(&waiting, "system", "due", None, now)], None).await? == [waiting.id];
             let without = ids(store.commitments(&both(Some(now - day))).await?);
             let every = ids(store.commitments(&both(None)).await?);
@@ -1191,6 +1195,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && recent.contains(&id(1))
                 && later.len() == 2
                 && !later.contains(&id(1))
+                && as_planned
                 && ended
                 && without == [id(1), id(2)]
                 && every.len() == 3
