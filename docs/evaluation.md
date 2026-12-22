@@ -16,7 +16,9 @@ policy version: `GET /v1/eval/suites`, `/v1/eval/runs` and `/v1/eval/trend`).
   `~eval~`) runs the policy under evaluation: its queued writes are processed only by the
   engine that replays, never by an intake worker, and no recall explanation is kept for it.
   Tenant names containing `~eval~` are reserved for this: a write to one from anything but a
-  replay is refused.
+  replay is refused. A replay that is killed can leave its scratch tenant behind. It is noted
+  before the first write, and the next replay for the tenant, or a retention pass, erases it
+  once it is a day old.
   A write the policy refuses (a type it forbids, a text over its limit) is scored as not
   stored. A failure is never scored: if a write can't be processed (a model or the store is
   down), or a recall fails, the replay ends with an error and no result. A recall in a replay
@@ -272,10 +274,11 @@ What to know before relying on it:
   my data as the running one does?"), not a measure of quality.
 - **A replay writes every turn with `remember`.** What reached the store another way is not
   reproduced: a fact a connector revised by id, a commitment a ticket confirmed, a proposal
-  a reviewer approved, a record `revise` replaced. Such turns score the same under both
-  policies of a gate, so its comparison stands, but the absolute values are below what your
-  data would score if the replay could repeat those steps. Links to code files are not
-  sampled.
+  a reviewer approved, a record `revise` replaced. The absolute values
+  are then below what your data would score if the replay could repeat those steps, and a gate's comparison can be affected too: a commitment that a ticket confirmed is
+  expected to be committed, stays held in a replay under a policy that holds commitments, and
+  is committed under one that does not. Read the findings of a gate over such a suite with
+  that in mind. Links to code files are not sampled.
 - **It copies content.** The file holds the records' text and the recorded queries. A
   registered suite is a copy in the database (`mh_eval_suite`) that deleting a record or
   erasing a subject does not reach; only erasing the tenant, or `memhouse eval remove`,
@@ -315,9 +318,10 @@ FAIL controlled: stale_rate 0.0 -> 100.0 (+100.0 points, limit 1.0)
 ```
 
 The running policy's replay is reused when the same items were already replayed under it by an
-engine with the same fingerprint. If another version is activated while the gate runs, the
-approval answers `409` and asks to be made again, so that the comparison is always with the
-policy that is running.
+engine with the same fingerprint. If another version is activated, or a suite is registered,
+changed or removed, while the gate runs, the approval answers `409` and asks to be made again,
+so that the comparison is always with the policy that is running, on the suites that are there.
+This is checked in the approval's own transaction, also when the gate found no suite.
 
 A replay of generated conversations (16 turns and 14 questions each)
 takes about 0.15 seconds a conversation on the Lite profile and 0.6 seconds on Postgres, on
@@ -331,7 +335,12 @@ with its last stored replay of the same items that did not belong to a failed ga
 one decision over all the tenant's suites, so a failed gate fails again when it is run again,
 however often); it exits with status 1 if a limit is passed, so a deployment
 script can stop on it. Run it after an upgrade, or after changing the embedder, the
-classifier or the reranker. The repository's own engine changes are gated by the benchmark
+classifier or the reranker. A stored replay names the version of the scoring it was made with
+(`scoring` in its fingerprint): after an upgrade that scores differently it is not compared
+with, and the first `memhouse eval gate` says that there is nothing to compare with yet and
+stores its replays as the new reference. Upgrade first and change a
+model afterwards, not both at once, so that the model change has a reference to be compared
+with. The repository's own engine changes are gated by the benchmark
 guard, which replays `bench/suites/personal` against `bench/baselines.json`.
 
 ## Reproducibility

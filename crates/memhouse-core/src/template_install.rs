@@ -633,14 +633,16 @@ impl Engine {
     /// The tenant's last policy activation with the spec it activated, read together: the
     /// base of a command's policy. A conflict if an activation came between the two reads.
     async fn template_policy_base(&self, tenant: &str) -> anyhow::Result<(Option<PolicyBase>, Option<crate::policy::PolicySpecRecord>)> {
-        let last = self.policy_source.history(tenant, 1).await?;
-        let base = PolicyBase::of(last.first());
+        self.policy_base(tenant).await?.ok_or_else(|| changed("the tenant's active policy version"))
+    }
+
+    /// The tenant's last policy activation with the spec it activated, read together; `None`
+    /// if an activation came between the two reads.
+    pub(crate) async fn policy_base(&self, tenant: &str) -> anyhow::Result<Option<(Option<PolicyBase>, Option<crate::policy::PolicySpecRecord>)>> {
+        let base = PolicyBase::of(self.policy_source.history(tenant, 1).await?.first());
         let spec = self.policy_source.active(tenant).await?;
         let again = PolicyBase::of(self.policy_source.history(tenant, 1).await?.first());
-        if again != base || spec.as_ref().map(|r| r.version) != base.and_then(|b| b.version) {
-            return Err(changed("the tenant's active policy version"));
-        }
-        Ok((base, spec))
+        Ok((again == base && spec.as_ref().map(|r| r.version) == base.and_then(|b| b.version)).then_some((base, spec)))
     }
 
     /// The suites part of a commit, with the audit events the evaluation harness writes for

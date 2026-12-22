@@ -136,7 +136,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     let spec = json!({ "name": "strict", "rules": [{ "kind": "preference", "min_confidence": 0.75 }], "note": "ünïcödé ✓" });
     let v1 = store.policy_propose(TENANT, "strict", &spec, &hash_of(&spec.to_string()), "ada", Some("first")).await?;
     store.policy_propose(TENANT, "stricter", &json!({ "name": "stricter" }), &hash_of("stricter"), "ada", None).await?;
-    anyhow::ensure!(store.policy_approve(TENANT, v1.version, "dpo", "compiled-1").await?, "the first policy spec was not approved");
+    anyhow::ensure!(store.policy_approve(TENANT, v1.version, "dpo", "compiled-1", None).await?, "the first policy spec was not approved");
     store.policy_activate(TENANT, None, "compiled-default", "rollback", "dpo").await?;
 
     let mut rows = vec![];
