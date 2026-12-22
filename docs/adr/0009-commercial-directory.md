@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# ADR 0009 — Commercial features live in `ee/`; everything else stays Apache-2.0
+# ADR 0009 — Commercial features live in `ee/`; all other code stays Apache-2.0
 
 | Field | Value |
 |---|---|
