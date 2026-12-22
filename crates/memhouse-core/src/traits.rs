@@ -102,9 +102,10 @@ pub trait IntakeQueue: Send + Sync {
     async fn pending(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Memory>>;
     /// The id of the unfinished proposal holding this record.
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>>;
-    /// The records of a kind that unfinished proposals of a tenant hold, in the order they were
-    /// queued: what was accepted and is not stored yet.
-    async fn pending_of_kind(&self, tenant: &str, kind: MemoryKind) -> anyhow::Result<Vec<Memory>>;
+    /// The commitments about an outside object that unfinished proposals of a tenant hold, in
+    /// the order they were queued: those that name it (`metadata.commitment.ref`), and those
+    /// that name none in `own_subject`, the object's own. Accepted, and not stored yet.
+    async fn pending_commitments(&self, tenant: &str, object: &crate::commitment::CommitmentRef, own_subject: Option<&str>) -> anyhow::Result<Vec<Memory>>;
     /// Whether the proposal is still pending or running.
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool>;
     /// Whether any proposal of this subject is still pending or running.

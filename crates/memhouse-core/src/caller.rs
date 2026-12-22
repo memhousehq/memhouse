@@ -708,7 +708,7 @@ impl Caller {
     /// and commit there: an agent that only proposes settles nothing.
     /// One the caller may not change is left as it is and counted in `refused`; the refusal
     /// is audited by the authorizer (`access.denied`), as every refused write is. `found` is
-    /// what [`Engine::commitments_linked`] read for `req`.
+    /// what [`Self::commitments_linked`] read for `req`.
     ///
     /// The caller's principal is read again before each batch is authorized and written: one
     /// that was disabled or narrowed in between changes nothing more than the batch under way.
@@ -755,7 +755,7 @@ impl Caller {
             // Something changed under the plan: accepted, reworded into another record,
             // relabelled, settled by another run. What the report means now, and whether it is
             // this caller's to apply, is decided on what is there now.
-            found = self.engine.commitments_linked(self.tenant(), req).await?;
+            found = self.commitments_linked(req).await?;
         }
         // The caller applies the report again: a sync does not go on to the next event.
         anyhow::bail!("{} commitments of {} {} kept changing while they were settled", report.lost, req.reference.object, req.reference.id)
@@ -782,27 +782,51 @@ impl Caller {
     ) -> anyhow::Result<crate::commitment::SettleReport> {
         let mut allowed = vec![];
         for m in batch.iter().filter(|m| m.tenant == self.tenant()) {
-            let a = AccessRequest::new(Operation::Revise).record(m);
-            match self.decide(&a).await {
-                // Like a revision: not one the decision's own limits hide. And there is no
-                // proposing here: a settlement takes effect at once, so one whose writes are
-                // proposals (GOV-08) settles nothing. Both refusals are audited here, since the
-                // authorizer allowed the operation.
-                Ok(d) if d.visible(m) && !d.propose_only => allowed.push(m.id),
-                Ok(d) => {
-                    let (rule, why) = if d.visible(m) {
-                        ("propose_only", "the caller's writes are proposals; settling a commitment commits it")
-                    } else {
-                        ("visibility", "the record is outside what this decision lets the caller see")
-                    };
-                    let refused = Decision { allowed: false, rule: rule.into(), reasons: vec![why.into()], ..d };
-                    self.denied(&a, &refused).await;
-                }
-                Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
-                Err(e) => return Err(e),
+            if self.may_settle(m).await? {
+                allowed.push(m.id);
             }
         }
         self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, batch).await
+    }
+
+    /// Whether this caller may settle `m`; a refusal is audited.
+    async fn may_settle(&self, m: &Memory) -> anyhow::Result<bool> {
+        let a = AccessRequest::new(Operation::Revise).record(m);
+        match self.decide(&a).await {
+            // Like a revision: not one the decision's own limits hide. And there is no
+            // proposing here: a settlement takes effect at once, so one whose writes are
+            // proposals (GOV-08) settles nothing. Both refusals are audited here, since the
+            // authorizer allowed the operation.
+            Ok(d) if d.visible(m) && !d.propose_only => Ok(true),
+            Ok(d) => {
+                let (rule, why) = if d.visible(m) {
+                    ("propose_only", "the caller's writes are proposals; settling a commitment commits it")
+                } else {
+                    ("visibility", "the record is outside what this decision lets the caller see")
+                };
+                let refused = Decision { allowed: false, rule: rule.into(), reasons: vec![why.into()], ..d };
+                self.denied(&a, &refused).await;
+                Ok(false)
+            }
+            Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What [`Engine::commitments_linked`] reads for `req`, with the commitments that are still
+    /// in the intake queue stored first. One that was accepted is a promise already, and a
+    /// sync goes on to the next event after this one: missed here, it would run out as overdue
+    /// although its object is done. Only those this caller may settle are waited for: the
+    /// writes of a subject it has no part in don't hold it up.
+    pub async fn commitments_linked(&self, req: &crate::commitment::SettleRequest) -> anyhow::Result<Vec<Memory>> {
+        let mut ours = vec![];
+        for m in self.engine.commitments_queued(self.tenant(), req).await? {
+            if self.may_settle(&m).await? {
+                ours.push(m);
+            }
+        }
+        self.engine.commitments_store(self.tenant(), &ours).await?;
+        self.engine.commitments_linked(self.tenant(), req).await
     }
 
     /// The records waiting for a reviewer (GOV-11): candidates and quarantined records of the
