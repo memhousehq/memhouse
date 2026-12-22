@@ -3925,7 +3925,9 @@ hosted checks; what changed:
     file** (5 not applicable, as before); `min_checks` is 118. The tier 1 benchmark guard on the same container: every
     quality metric equal to its baseline; its timings were reported and not gated, on a busy
     machine (search p50 23.5 ms on LongMemEval and 18.5 ms on LoCoMo, over their limits of 14.7
-    and 14.0; 15.1 ms on LongMemEval when repeated with less load). **Upgrade:** a Postgres database that a build of the previous version filled at
+    and 14.0; 15.1 ms on LongMemEval when repeated with less load). A later full
+    `cargo xtask ci` on the same day, with timings gated, passed: search p50 12.7 ms on
+    LongMemEval. **Upgrade:** a Postgres database that a build of the previous version filled at
     schema 14 opened at 15 with every existing table unchanged but for the version, the
     exported records identical and the audit chain intact; the previous build refuses it
     afterwards. New checks:
@@ -3961,8 +3963,7 @@ hosted checks; what changed:
     against the byte-based reservation were not exercised. Two processes were stood in for
     by two engines on one database (and two connections on one SQLite file), not by two
     running servers; the flush interval and the loss bound are stated from the code, not
-    measured under a kill. The benchmark guard's timings were not confirmed within
-    their limits, tier 2 was not run, and the SDKs' own tests were not run. A
+    measured under a kill. Guard tier 2 was not run, and the SDKs' own tests were not run. A
     model classifier used outside an
     engine (called directly, not through the write gate) is not metered. Embedding and
     reranking are not metered. Consolidation, taxonomic memory in use, re-embedding under
