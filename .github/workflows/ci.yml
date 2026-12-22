@@ -66,9 +66,9 @@ jobs:
           fi
       - name: fmt, SPDX headers, licence boundary, links, secret scan, dependency policy
         run: cargo xtask ci --skip-build
-      # The open source part is complete without the commercial directory (ADR 0009). Every target
-      # of the workspace is compiled and tested with the directory gone, here and in the jobs
-      # below, so whatever reaches into it fails, however it does so.
+      # The open source part is complete without the commercial directory (ADR 0009). The
+      # workspace is compiled and tested with the directory gone, here and in the jobs below, so
+      # what they build fails if it reaches into the directory in any way.
       - name: remove ee/
         run: rm -rf ee
       - name: clippy, unit tests, release build

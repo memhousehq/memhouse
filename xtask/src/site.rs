@@ -300,8 +300,10 @@ mod tests {
         // No documents (a tree whose file list is empty) is an error, not an empty site.
         assert!(build(&root, &[], &root.join("none"), &SITE).is_err());
         // A name that would need escaping in a link is refused by name, and nothing is written.
-        let quoted = ["docs/README.md", "docs/a\"b.md"].map(String::from);
-        assert!(build(&root, &quoted, &root.join("none"), &SITE).unwrap_err().contains("a\"b.md"));
+        std::fs::write(root.join("docs/a b.md"), "# A b\n").unwrap();
+        let spaced = ["docs/README.md", "docs/a b.md"].map(String::from);
+        let refused = build(&root, &spaced, &root.join("none"), &SITE).unwrap_err();
+        assert!(refused.starts_with("docs/a b.md: a page's name may have only"), "{refused}");
         assert!(!root.join("none").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }

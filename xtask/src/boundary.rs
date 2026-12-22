@@ -5,7 +5,8 @@
 //!
 //! This reads manifests and symbolic links. Source can also reach a file of `ee/` without a
 //! dependency (`include!`, `#[path]`, a build script), and only a build resolves those for certain:
-//! hosted CI deletes `ee/` before it compiles and tests the workspace (`.github/workflows/ci.yml`).
+//! hosted CI deletes `ee/` before it compiles and tests the workspace, with default features on Linux
+//! (`.github/workflows/ci.yml`).
 
 use serde_json::Value;
 use std::collections::BTreeSet;

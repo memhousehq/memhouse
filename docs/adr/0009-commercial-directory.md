@@ -24,8 +24,10 @@
 `cargo xtask spdx` enforces the path rule. `cargo xtask boundary` enforces the direction of
 dependencies and keeps the crates in `ee/` from being published. Both run in `cargo xtask ci`.
 The boundary check reads manifests and symbolic links. Source could also include a file of `ee/`
-directly, so hosted CI deletes `ee/` before it builds the workspace: every target, unit tests
-included, is compiled and tested without it. On a developer's machine `ee/` stays, and only
+directly, so hosted CI deletes `ee/` before it builds the workspace on Linux with default
+features, unit tests included. What that leaves out isn't checked for direct includes: code for
+other platforms and features, such as the `spike_storage` and `spike_lite_profile` examples, which
+need the `spike` feature. On a developer's machine `ee/` stays, and only
 the boundary check runs.
 
 ## Why

@@ -123,7 +123,7 @@ cargo xtask ci
 |---|---|---|
 | fmt | `cargo fmt --all -- --check` (settings in `rustfmt.toml`) | — |
 | spdx headers | `cargo xtask spdx`: every source and doc file carries the licence its path requires | — |
-| licence boundary | `cargo xtask boundary`: no crate outside `ee/` depends on it, no link leads into it, and its crates are not publishable ([ADR 0009](adr/0009-commercial-directory.md)); hosted CI also compiles and tests the whole workspace with `ee/` deleted | — |
+| licence boundary | `cargo xtask boundary`: no crate outside `ee/` depends on it, no link leads into it, and its crates are not publishable ([ADR 0009](adr/0009-commercial-directory.md)); hosted CI also compiles and tests the workspace, default features on Linux, with `ee/` deleted | — |
 | versions | `cargo xtask version`: every place that states the product version agrees with `[workspace.package]` ([release guide](release.md#versioning)) | — |
 | secret scan | `cargo xtask secrets`: no credentials or credential files in the tree ([secrets.md](security/secrets.md)) | — |
 | generated SDKs | `cargo xtask sdk --check`: the generated clients in `sdk/` are what `api/openapi.json` gives ([the SDKs](#the-sdks)) | — |
