@@ -12,7 +12,9 @@ use memhouse_core::caller::Caller;
 use memhouse_core::commitment::{self, CommitmentRef, CommitmentState, Outcome, ProviderFence, SettleRequest, Settlement};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
 use memhouse_core::policy::parse_spec;
-use memhouse_core::types::{Memory, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, RememberResult, RenderFormat, ReviewAction, ReviewRequest, ReviseRequest};
+use memhouse_core::types::{
+    Memory, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, RememberResult, RenderFormat, RetrievalMode, ReviewAction, ReviewRequest, ReviseRequest, Scope, Structured,
+};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -503,6 +505,36 @@ async fn a_recall_for_a_customer_reads_the_org_partition_when_its_caller_may() {
     assert!(r.hits.iter().all(|h| h.memory.id != internal), "a label the reader is denied is denied in the org partition too");
     let r = with.recall(RecallRequest { query: "escalate router faults network team".into(), k: Some(8), ..ask("customer:1") }).await.unwrap();
     assert!(r.hits.iter().any(|h| h.memory.id == internal));
+}
+
+/// The org partition's hits follow the rules of a recall of their own subject: a procedure
+/// comes for a task it matches, not as the nearest vector, and a preference that is also set
+/// at a narrower scope the reader is in gives way to that one.
+#[tokio::test]
+async fn org_procedures_and_preferences_follow_their_types_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some("[recall]\norg_subjects = [\"kb\"]")).await;
+    let write = async |kind, text: &str, key: Option<&str>, scope: Option<Scope>| {
+        let structured = key.map(|k| Structured { record_type: "preference".into(), attrs: json!({ "key": k }) });
+        e.remember(RememberRequest { kind: Some(kind), metadata: None, structured, scope, ..promise("kb", text, json!({})) }).await.unwrap().id
+    };
+    let procedure = write(MemoryKind::Procedural, "Run cargo fmt before each commit of the workspace.", None, None).await;
+    let document = write(MemoryKind::Document, "Opening hours of the shop.", None, None).await;
+    let ask = |query: &str| RecallRequest { tenant: Some(T.into()), subject: Some("customer:1".into()), query: query.into(), k: Some(4), ..Default::default() };
+    let ids = |r: &memhouse_core::types::RecallResult| r.hits.iter().map(|h| h.memory.id).collect::<Vec<_>>();
+    // One place, whichever of the two is nearer: never the procedure.
+    for query in ["router password", "commit to a delivery date", "opening the box"] {
+        assert_eq!(ids(&e.recall(ask(query)).await.unwrap()), [document], "{query}");
+    }
+    assert_eq!(ids(&e.recall(ask("run cargo fmt on the workspace")).await.unwrap()), [procedure]);
+
+    let team = |t: &str| Some(Scope { team: Some(t.into()), ..Default::default() });
+    let broad = write(MemoryKind::Preference, "Answer in English.", Some("language"), None).await;
+    let narrow = write(MemoryKind::Preference, "Antworte auf Deutsch.", Some("language"), team("support")).await;
+    // By keywords, so that it is the broad one the search finds, and the scope that swaps it.
+    let ask = |scope| RecallRequest { mode: Some(RetrievalMode::Keyword), scope, ..ask("answer in English") };
+    assert_eq!(ids(&e.recall(ask(team("sales"))).await.unwrap()), [broad]);
+    assert_eq!(ids(&e.recall(ask(team("support"))).await.unwrap()), [narrow]);
 }
 
 #[tokio::test]
@@ -1150,6 +1182,15 @@ async fn a_wording_left_behind_is_not_settled_because_its_original_was_rejected(
     dana.review(ReviewRequest { id: old, action: ReviewAction::Reject, reason: None, content: None }).await.unwrap();
     assert_eq!(settle(&e, &dana, &report(ticket("10"), FULFILLED), None).await.unwrap().changed(), 0);
     assert_eq!(commitment::state(&get(&e, left).await), Some(CommitmentState::Open));
+    // Nor is it recalled as a promise, open or overdue: nobody decided that it is one.
+    let ask =
+        |include_candidates| RecallRequest { tenant: Some(T.into()), subject: Some(CUSTOMER.into()), query: "March invoice".into(), include_candidates, ..Default::default() };
+    let lists = async |include_candidates| e.recall(ask(include_candidates)).await.unwrap().hits.iter().any(|h| h.memory.id == left);
+    assert!(!lists(false).await && lists(true).await);
+    let later = chrono::Utc::now() + chrono::Duration::days(30);
+    assert_eq!(e.commitments_expire_due(T, later, 10).await.unwrap(), 1);
+    assert_eq!(get(&e, left).await.metadata["commitment"]["unaccepted"], json!(true));
+    assert!(!lists(false).await);
 }
 
 /// Once the policy holds no commitments, a fulfilled one can be revised. Its revision is a
@@ -1204,7 +1245,11 @@ async fn a_principal_disabled_in_the_middle_of_an_event_settles_no_further_batch
     e.store.insert(&rows).await.unwrap();
     let e = e.clone().with_authorizer(Arc::new(DisablesItself(Default::default(), e.store.clone())));
     let connector = agent(&e, "agent:connector", &[CUSTOMER], true).await;
-    says(settle(&e, &connector, &report(ticket("10"), FULFILLED), None).await, "disabled");
+    let solved = report(ticket("10"), FULFILLED);
+    let linked = e.commitments_linked(T, &solved).await.unwrap();
+    let mut done = commitment::SettleReport::default();
+    says(connector.commitments_settle_into(&solved, linked, None, &mut done).await, "disabled");
+    assert_eq!(done.fulfilled, commitment::SETTLE_BATCH as u64, "what was written before the refusal is counted");
     let left = e.commitments_linked(T, &report(ticket("10"), FULFILLED)).await.unwrap();
     assert_eq!((left.len(), audits(&e, "commitment.fulfil").await.len()), (1, commitment::SETTLE_BATCH));
 }
