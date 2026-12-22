@@ -1,10 +1,11 @@
 MemHouse
 Copyright 2026 Aleksei Popov
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE), except the
-documentation in docs/, which is licensed under the Creative Commons Attribution 4.0
-International licence (see docs/LICENSE). Each file names its licence in an SPDX-License-Identifier
-line. Contributions are licensed under the same terms by their authors (CONTRIBUTING.md).
+This product is licensed under the Apache License, Version 2.0 (see LICENSE), with two
+exceptions: the documentation in docs/ is licensed under the Creative Commons Attribution 4.0
+International licence (see docs/LICENSE), and ee/ is under commercial terms (see ee/LICENSE).
+Each file names its licence in an SPDX-License-Identifier line. Contributions are licensed under
+the same terms by their authors (CONTRIBUTING.md).
 
 Third-party components are listed with their licences by `cargo deny list` and are subject to
 their own licence terms.
