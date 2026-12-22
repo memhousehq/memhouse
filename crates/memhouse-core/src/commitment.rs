@@ -239,6 +239,29 @@ pub fn same_promise(a: &Memory, b: &Memory) -> bool {
     reference(a) == reference(b) && due_at(a).is_none_or(|due| Some(due) == due_at(b))
 }
 
+/// Whether two commitments name different outside objects: then they are different promises,
+/// however alike their words. One that names none may be the same as any.
+pub fn other_object(a: &Memory, b: &Memory) -> bool {
+    matches!((reference(a), reference(b)), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether two commitments state different due dates (or name different objects): neither is
+/// a duplicate of the other.
+pub fn other_terms(a: &Memory, b: &Memory) -> bool {
+    other_object(a, b) || matches!((due_at(a), due_at(b)), (Some(a), Some(b)) if a != b)
+}
+
+/// What a commitment written with `metadata` (after [`clean`]) promises beside its words, as
+/// one text for the deduplication key: its due date (else `valid_to`, which becomes it under
+/// the hold) and the object it names. The same sentence about another ticket, or due at
+/// another time, is another promise. `None` when it states neither: words alone are its key.
+pub fn terms(metadata: &Value, valid_to: Option<DateTime<Utc>>) -> Option<String> {
+    let c = metadata.get("commitment");
+    let due = c.and_then(|c| time_in(c, "due_at")).or(valid_to).map(stamp);
+    let of = c.and_then(|c| c.get("ref")).and_then(CommitmentRef::parse).map(|r| format!("{}:{}:{}", r.provider, r.object, r.id));
+    (due.is_some() || of.is_some()).then(|| format!("due\u{1f}{}\u{1f}ref\u{1f}{}", due.unwrap_or_default(), of.unwrap_or_default()))
+}
+
 /// Where a record stands in the order of [`crate::Store::commitments`] (due date, then id):
 /// the `after` of the next page.
 pub fn position(m: &Memory) -> (String, Uuid) {
@@ -593,12 +616,24 @@ fn accepted(m: &Memory, confirmed: Option<(Value, DateTime<Utc>)>, by: &str) -> 
 /// it. The two changes are made together or not at all, so a confirmation that reached or
 /// left `old` in the meantime is neither lost nor carried over: the review is refused and
 /// made again on what is there then.
+///
+/// The two are one promise, made when the earlier of them was: `new` may be a record that
+/// was there before, promised later than `old`, and what fulfilled the promise in between
+/// must still count.
 pub fn reword(old: &Memory, new: &Memory, by: &str, detail: Value) -> Vec<CommitmentChange> {
     let mut changes = vec![];
     let confirmed = confirmation(old).filter(|_| waits_for_review(old));
     if new.status == MemoryStatus::Candidate && (confirmed.is_some() || waits_for_review(new)) {
         let confirmed = confirmed.or_else(|| confirmation(new));
         changes.push(accepted(new, confirmed, by));
+    }
+    let made = promised_at(old);
+    if new.status == MemoryStatus::Candidate && made < promised_at(new) {
+        if changes.is_empty() {
+            let detail = json!({ "promised_at": made.to_rfc3339(), "was": promised_at(new).to_rfc3339(), "replaces": old.id });
+            changes.push(change(new, MemoryStatus::Candidate, json!({}), false, by, "commitment.merge", detail));
+        }
+        changes[0].commitment = with(&changes[0].commitment, json!({ "promised_at": made.to_rfc3339() }));
     }
     let mut retired = change(old, MemoryStatus::Rejected, json!({}), false, by, "memory.rephrase", detail);
     if of(old).is_none() {
