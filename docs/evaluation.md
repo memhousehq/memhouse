@@ -358,9 +358,10 @@ without a gating suite:
 3. In each file, change the suite's `name`, and register it: `memhouse eval add <file>`.
 4. Replay each under its new name: `memhouse eval run --suite <new name>`. That replay is its
    reference; until it is stored, the suite has nothing to be compared with.
-5. Check that `memhouse eval list` names every new suite and `memhouse eval runs` has a
-   replay of each, and only then remove the old ones: `memhouse eval remove <old name>`. One
-   that stays is still compared with the newer release's replay, and can fail the gate.
+5. Check that `memhouse eval list` names every new suite and that each has a replay
+   (`memhouse eval runs --suite <new name>`), and only then remove the old ones:
+   `memhouse eval remove <old name>`. One that stays is still compared with the newer
+   release's replay, and can fail the gate.
 
 Upgrade first and change a model afterwards, not both at once, so that the model change has a
 reference to be compared with. The repository's own engine changes are gated by the benchmark
