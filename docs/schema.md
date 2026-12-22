@@ -385,7 +385,7 @@ content and no query text. None of it is exported in the Memory Format; all of i
   work (`enrich`). A flush **adds** to `value` (`value = value + delta`), so the rows are the
   sum of what every process counted.
 - **Storage sample** `{tenant, bucket, records, bytes, sampled_at}`: what the tenant stored
-  when the meter was flushed, the latest sample of each hour. `bytes` is the content of its
+  when the meter was flushed (at most every five minutes), the latest sample of each hour. `bytes` is the content of its
   records, not the size of the database.
 - **Tenant budget** `{tenant, spend_mode, spend_cap_micro_usd, records_mode, records_cap,
   bytes_mode, bytes_cap, updated_at, updated_by, reason}`: the limits an operator gave the

@@ -1469,6 +1469,10 @@ impl Store for SqliteStore {
         self.usage_read(tenant, from, to)
     }
 
+    async fn usage_sums(&self, tenant: &str, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_sum_read(tenant, from, to)
+    }
+
     async fn usage_storage(
         &self,
         tenant: &str,

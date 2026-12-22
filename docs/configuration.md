@@ -700,7 +700,7 @@ the period are the deployment's.
 | `lower_tier_pct` | 90 | the share at which the large model is no longer used; read as `soft_pct` when it is lower |
 | `max_records` | 0 | records a tenant may store, in every state; 0 = no limit. At it, new writes are refused with `507 quota_exceeded` |
 | `max_bytes` | 0 | bytes of record content a tenant may store; 0 = no limit |
-| `unpriced_call_usd` | 0.01 | what is reserved for a model call whose price is not configured, and what the budget charges for a call that reports tokens and no cost; more than 0 |
+| `unpriced_call_usd` | 0.01 | what is reserved for a model call whose price is not configured, and what the budget charges for a call that reports no cost, or no usage at all; more than 0 |
 | `reservation_timeout_secs` | 900 | seconds after which a reservation that was never settled (its process died) is charged in full and removed; at least 60, and longer than a model call can take |
 
 At a cap the service defers consolidation, then stops using the large model, then calls no

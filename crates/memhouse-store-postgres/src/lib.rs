@@ -3566,6 +3566,10 @@ impl Store for PgStore {
         self.usage_read(tenant, from, to).await
     }
 
+    async fn usage_sums(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_sum_read(tenant, from, to).await
+    }
+
     async fn usage_storage(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::StorageSample>> {
         self.usage_storage_read(tenant, from, to).await
     }
