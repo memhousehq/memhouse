@@ -741,6 +741,9 @@ impl crate::Engine {
     /// [`SETTLE_BATCH`]: the sync goes on to the next event after this one, so what were left
     /// out here would stay open although its object is done.
     pub async fn commitments_linked(&self, tenant: &str, req: &SettleRequest) -> anyhow::Result<Vec<Memory>> {
+        if req.settlement.is_some() {
+            self.commitments_stored(tenant, req).await?;
+        }
         let mut found: Vec<Memory> = vec![];
         let q = |statuses: &[MemoryStatus]| CommitmentQuery { tenant: tenant.to_string(), statuses: statuses.to_vec(), ..Default::default() };
         let own = req.own_subject.as_ref().map(|own| CommitmentQuery { subject: Some(own.clone()), unlinked: true, ..q(&[MemoryStatus::Candidate]) });
@@ -776,6 +779,34 @@ impl crate::Engine {
             }
         }
         Ok(own)
+    }
+
+    /// Take the commitments a report concerns out of the intake queue first. One that was
+    /// accepted and is not stored yet is a promise already, and the sync goes on to the next
+    /// event after this one: missed here, it would run out as overdue although its object is
+    /// done. When the pipeline does not get through them in time the report is not applied,
+    /// and the sync tries it again; a proposal that keeps failing is set aside after
+    /// `intake.max_attempts`, so it holds a sync back only that long.
+    async fn commitments_stored(&self, tenant: &str, req: &SettleRequest) -> anyhow::Result<()> {
+        let concerns = |m: &Memory| {
+            let linked = match reference(m) {
+                Some(r) => r == req.reference,
+                None => req.own_subject.as_ref() == Some(&m.subject),
+            };
+            linked && req.since.is_none_or(|t| promised_at(m) >= t)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(self.cfg.intake.wait_timeout_ms);
+        for m in self.intake.pending_of_kind(tenant, MemoryKind::Commitment).await?.iter().filter(|m| concerns(m)) {
+            let Some(proposal) = self.intake.pending_proposal(tenant, m.id).await? else { continue };
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if !self.settle(tenant, &m.subject, proposal, left).await? {
+                return Err(error::unavailable(format!(
+                    "commitment {} about {} {} is still in the intake queue: nothing was settled, the report is applied again later",
+                    m.id, req.reference.object, req.reference.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Everything a query matches, page by page.

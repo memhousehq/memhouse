@@ -82,6 +82,9 @@ pub trait IntakeQueue: Send + Sync {
     async fn pending(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Memory>>;
     /// The id of the unfinished proposal holding this record.
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>>;
+    /// The records of a kind that unfinished proposals of a tenant hold, in the order they were
+    /// queued: what was accepted and is not stored yet.
+    async fn pending_of_kind(&self, tenant: &str, kind: MemoryKind) -> anyhow::Result<Vec<Memory>>;
     /// Whether the proposal is still pending or running.
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool>;
     /// Whether any proposal of this subject is still pending or running.

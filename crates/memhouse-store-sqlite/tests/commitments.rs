@@ -1212,6 +1212,30 @@ async fn a_revision_of_a_reworded_promise_is_no_wording() {
     assert!(revised.status == MemoryStatus::Committed && !commitment::is_held(&revised) && revised.metadata.get("rephrased_from").is_none(), "{:?}", revised.metadata);
 }
 
+/// A promise that was accepted and is still in the intake queue when its ticket is solved is
+/// stored first and settled: the sync does not come back for it.
+#[tokio::test]
+async fn a_promise_still_in_intake_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let write = |subject: &str, n: &str| {
+        e.remember(RememberRequest { wait: false, ..promise(subject, &format!("We will refund invoice {n}."), json!({ "ref": format!("zendesk:ticket:{n}") })) })
+    };
+    let (named, other) = (write(CUSTOMER, "10").await.unwrap().id, write("customer:2", "11").await.unwrap().id);
+    assert!(e.store.get(T, named).await.unwrap().is_none(), "queued, not stored");
+    // An agent whose writes are proposals settles nothing, though it may revise the record.
+    let solved = report(ticket("10"), FULFILLED);
+    let proposer = agent(&e, "agent:proposer", &[CUSTOMER], false).await;
+    let refused = settle(&e, &proposer, &solved, None).await.unwrap();
+    assert_eq!((refused.changed(), refused.refused), (0, 1));
+    assert!(audits(&e, "access.denied").await.iter().any(|a| a.actor == "agent:proposer" && a.detail["rule"] == "propose_only"));
+    assert_eq!(settle(&e, &admin(&e), &solved, None).await.unwrap().fulfilled, 1);
+    assert_eq!(commitment::state(&get(&e, named).await), Some(CommitmentState::Fulfilled));
+    // The other ticket's promise was not waited for, and is as it was.
+    assert!(e.settle_subject(Some(T.into()), "customer:2", std::time::Duration::from_secs(5)).await.unwrap());
+    assert_eq!(commitment::state(&get(&e, other).await), Some(CommitmentState::Open));
+}
+
 /// Disables the settling principal when it is asked about the first record of the second batch.
 struct DisablesItself(std::sync::atomic::AtomicUsize, Arc<dyn Store>);
 
