@@ -246,8 +246,8 @@ impl Syncer {
         if config.base_url.is_none() && d.default_base_url.is_none() {
             return Err(error::invalid(format!("{} has no default base URL: give the account's own (--base-url)", req.kind)));
         }
-        if let Some(unknown) = config.objects.iter().find(|o| !d.objects.iter().any(|t| t.name == o.as_str())) {
-            let known: Vec<&str> = d.objects.iter().map(|t| t.name).collect();
+        let known = crate::selectable(&d);
+        if let Some(unknown) = config.objects.iter().find(|o| !known.contains(&o.as_str())) {
             return Err(error::invalid(format!("{} has no object type {unknown:?} (known: {})", req.kind, known.join(", "))));
         }
         config.objects.sort();
@@ -1055,6 +1055,8 @@ impl Syncer {
             Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
                 return Err(Stop("error", format!("the lease on provider {} is no longer held by this sync: it settled no commitment", run.rec.name)).into())
             }
+            // Its principal was disabled while a long list was being settled.
+            Err(e) if error::code_of(&e) == ErrorCode::Forbidden => return Err(Stop("disabled", format!("{e:#}: it settled nothing more")).into()),
             Err(e) => return Err(e.context(format!("settling the commitments of {} {}", o.object, o.id))),
         };
         run.counts.settled += report.changed();

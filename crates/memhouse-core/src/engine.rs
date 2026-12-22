@@ -1806,6 +1806,12 @@ impl Engine {
         // New content that is itself a structured record replaces the old structured form.
         let structured = if req.structured.is_none() && crate::classify::structured_from_content(&req.content).is_some() { None } else { structured };
         let inherited_metadata = Some(inherited_metadata(&old.metadata)).filter(|m| m.as_object().is_some_and(|o| !o.is_empty()));
+        let mut metadata = req.metadata.clone().or(inherited_metadata);
+        if let Some(o) = metadata.as_mut().and_then(|m| m.as_object_mut()).filter(|_| req.kind.unwrap_or(old.kind) == MemoryKind::Commitment) {
+            // As for any write (`remember_with`): a revision is no reviewer's rewording, of
+            // the record it revises or of what that one had replaced.
+            o.remove("rephrased_from");
+        }
         let write = RememberRequest {
             tenant: Some(tenant.clone()),
             subject: Some(old.subject.clone()),
@@ -1816,7 +1822,7 @@ impl Engine {
             valid_to: req.valid_to.or(old.valid_to),
             supersedes: Some(req.id),
             source: req.source.clone(),
-            metadata: req.metadata.clone().or(inherited_metadata),
+            metadata,
             actor: Some(actor.clone()),
             labels: req.labels.clone().unwrap_or(old.labels),
             scope: Some(req.scope.clone().unwrap_or(old.scope)),
