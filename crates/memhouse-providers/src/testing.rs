@@ -203,6 +203,14 @@ impl MockAccount {
         self.lock().insert(object, id, props);
     }
 
+    /// Set the clock to the present: what changes from now on changed after what a test has
+    /// already written. The account's time starts at a fixed date and moves only with its
+    /// changes.
+    pub fn catch_up(&self) {
+        let mut s = self.lock();
+        s.clock = s.clock.max(chrono::Utc::now().timestamp_millis());
+    }
+
     /// While held, every change carries the same timestamp (a bulk change).
     pub fn hold_clock(&self, held: bool) {
         self.lock().clock_held = held;

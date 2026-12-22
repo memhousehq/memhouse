@@ -51,7 +51,7 @@ pub const EXPIRY_BATCH: usize = 500;
 /// rest follow in further batches of the same event.
 pub const SETTLE_BATCH: usize = 200;
 /// How often one report is planned anew for commitments that changed while it was written.
-const SETTLE_ROUNDS: usize = 5;
+pub(crate) const SETTLE_ROUNDS: usize = 5;
 
 /// What a commitment held here is, as a recall hit says it (`commitment`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -225,6 +225,20 @@ pub fn confirmation(m: &Memory) -> Option<(Value, DateTime<Utc>)> {
     Some((c.get("confirmed_by")?.clone(), time_in(c, "confirmed_at")?))
 }
 
+/// When the promise was made: the record's creation, or, for a reviewer's rewording, that of
+/// the record it replaces (`metadata.commitment.promised_at`, the server's). Another wording
+/// changes neither which account can confirm the promise nor what can have fulfilled it.
+pub fn promised_at(m: &Memory) -> DateTime<Utc> {
+    of(m).and_then(|c| time_in(c, "promised_at")).unwrap_or(m.created_at)
+}
+
+/// Whether two records are one promise in other words, so that what was confirmed of one may
+/// be said of the other: about the same object, or both about none, and due at the same time.
+/// `a` may be a record the injection screen stopped before it got a due date.
+pub fn same_promise(a: &Memory, b: &Memory) -> bool {
+    reference(a) == reference(b) && due_at(a).is_none_or(|due| Some(due) == due_at(b))
+}
+
 /// Where a record stands in the order of [`crate::Store::commitments`] (due date, then id):
 /// the `after` of the next page.
 pub fn position(m: &Memory) -> (String, Uuid) {
@@ -319,6 +333,9 @@ pub struct CommitmentChange {
     /// The status the change was planned on.
     pub from: MemoryStatus,
     pub to: MemoryStatus,
+    /// The record's labels when the change was planned and authorized: under other labels it
+    /// may be another's to change.
+    pub labels: Vec<String>,
     /// `metadata.commitment` as it was read when the change was planned. The store compares
     /// it with the record inside the transaction that writes: a record that was settled,
     /// expired or accepted in between is left as it is.
@@ -331,20 +348,25 @@ pub struct CommitmentChange {
     pub expect_review: bool,
     /// The record no longer waits for a reviewer (`metadata.review` is removed).
     pub accept: bool,
+    /// All or none: made only if every change of the same call that is marked so still
+    /// applies (a reworded promise and the one it replaces).
+    pub together: bool,
     pub audit: AuditEntry,
 }
 
 impl CommitmentChange {
     /// Whether the change still applies to the record as it is stored now.
-    pub fn applies(&self, kind: MemoryKind, status: MemoryStatus, metadata: &Value) -> bool {
-        let as_planned = metadata.get("commitment") == Some(&self.expect) && under_review(metadata) == self.expect_review;
+    pub fn applies(&self, kind: MemoryKind, status: MemoryStatus, labels: &[String], metadata: &Value) -> bool {
+        let as_planned = metadata.get("commitment").unwrap_or(&Value::Null) == &self.expect && under_review(metadata) == self.expect_review && labels == self.labels;
         kind == MemoryKind::Commitment && status == self.from && as_planned && (self.from == self.to || self.from.can_become(self.to))
     }
 
     /// The record's metadata after the change.
     pub fn metadata(&self, mut metadata: Value) -> Value {
         if let Some(o) = metadata.as_object_mut() {
-            o.insert("commitment".into(), self.commitment.clone());
+            if !self.commitment.is_null() {
+                o.insert("commitment".into(), self.commitment.clone());
+            }
             if self.accept {
                 o.remove("review");
             }
@@ -404,6 +426,10 @@ pub struct SettleRequest {
     pub settlement: Option<Settlement>,
     /// Why, for a cancellation (`deleted`).
     pub reason: Option<String>,
+    /// Only commitments promised since then ([`promised_at`]): when the connector was added.
+    /// A `ref` names a connector by its name, and the name may have been another account's
+    /// before.
+    pub since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -418,6 +444,21 @@ pub struct SettleReport {
     /// Commitments that name the object and were left alone: the one who settles may not
     /// write in their subject.
     pub refused: u64,
+    /// Commitments that changed between the read and the write: nothing was written on them.
+    pub lost: u64,
+}
+
+impl std::ops::AddAssign for SettleReport {
+    /// The counts of a further round: what was written adds up; what was refused or lost is
+    /// what the last round found.
+    fn add_assign(&mut self, next: SettleReport) {
+        self.fulfilled += next.fulfilled;
+        self.cancelled += next.cancelled;
+        self.reopened += next.reopened;
+        self.kept += next.kept;
+        self.refused = next.refused;
+        self.lost = next.lost;
+    }
 }
 
 impl SettleReport {
@@ -454,7 +495,9 @@ fn change(m: &Memory, to: MemoryStatus, add: Value, accept: bool, by: &str, acti
         commitment: with(&expect, add),
         expect,
         expect_review: under_review(&m.metadata),
+        labels: m.labels.clone(),
         accept,
+        together: false,
         audit: AuditEntry { actor: by.into(), action: action.into(), subject: Some(m.subject.clone()), memory_id: Some(m.id), detail },
     }
 }
@@ -519,6 +562,10 @@ fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Op
             // Never later than now: a confirmation is not dated into the future.
             let at = s.at.filter(|t| *t <= now).unwrap_or(now);
             match s.outcome {
+                // What was done before the promise was made is not the promise kept: a page
+                // applied a second time, or late, does not reach what was recorded since.
+                // Whole seconds, as outside systems count them.
+                Outcome::Fulfilled if promised_at(m).timestamp() > at.timestamp() => None,
                 Outcome::Fulfilled if waits_for_review(m) => (!confirmed_by_it()).then(|| keep_confirmation(m, by, object.clone(), at)),
                 Outcome::Fulfilled => Some(fulfil(m, by, object, at)),
                 Outcome::Cancelled => Some(expire(m, by, req.reason.as_deref().unwrap_or("cancelled"), Some(object), at)),
@@ -531,6 +578,37 @@ fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Op
         (CommitmentState::Open, None) => confirmed_by_it().then(|| drop_confirmation(m, by, &req.reference)),
         _ => None,
     }
+}
+
+/// What a reviewer's acceptance makes of a commitment that waited for one: an open promise,
+/// or, when its connector confirmed it while it waited, a fulfilled one.
+fn accepted(m: &Memory, confirmed: Option<(Value, DateTime<Utc>)>, by: &str) -> CommitmentChange {
+    match confirmed {
+        Some((object, at)) => fulfil(m, by, object, at),
+        None => accept(m, by),
+    }
+}
+
+/// A reviewer's rewording: `new` takes the place of `old`, which is rejected with a pointer to
+/// it. The two changes are made together or not at all, so a confirmation that reached or
+/// left `old` in the meantime is neither lost nor carried over: the review is refused and
+/// made again on what is there then.
+pub fn reword(old: &Memory, new: &Memory, by: &str, detail: Value) -> Vec<CommitmentChange> {
+    let mut changes = vec![];
+    let confirmed = confirmation(old).filter(|_| waits_for_review(old));
+    if new.status == MemoryStatus::Candidate && (confirmed.is_some() || waits_for_review(new)) {
+        let confirmed = confirmed.or_else(|| confirmation(new));
+        changes.push(accepted(new, confirmed, by));
+    }
+    let mut retired = change(old, MemoryStatus::Rejected, json!({}), false, by, "memory.rephrase", detail);
+    if of(old).is_none() {
+        retired.commitment = Value::Null;
+    }
+    changes.push(retired);
+    for c in &mut changes {
+        c.together = true;
+    }
+    changes
 }
 
 impl crate::Engine {
@@ -555,8 +633,9 @@ impl crate::Engine {
     /// store transaction, with one audit event each, only while `fence` holds. Applying the
     /// same report again (after a failure between two batches, too) changes only what is
     /// left: what was settled is no longer open. A commitment that changed after it was read
-    /// (a reviewer accepted it) is read again and settled as it is then; if that does not
-    /// end, the call fails, so that the caller applies the report again.
+    /// (a reviewer accepted or reworded it, an administrator relabelled it) is left as it is
+    /// and counted in `lost`: the caller reads and authorizes again, and applies the report
+    /// once more ([`crate::caller::Caller::commitments_settle`]).
     pub async fn commitments_settle(
         &self,
         tenant: &str,
@@ -568,40 +647,16 @@ impl crate::Engine {
     ) -> anyhow::Result<SettleReport> {
         let mut report = SettleReport { refused: found.iter().filter(|m| !allowed.contains(&m.id)).count() as u64, ..Default::default() };
         let now = Utc::now();
-        let mut left: Vec<Memory> = found.iter().filter(|m| allowed.contains(&m.id)).cloned().collect();
-        for round in 0.. {
-            let changes: Vec<CommitmentChange> = left.iter().filter_map(|m| settling(m, req, by, now)).collect();
-            if changes.is_empty() {
-                break;
-            }
-            // The caller applies the report again: the sync does not go on to the next event.
-            anyhow::ensure!(
-                round < SETTLE_ROUNDS,
-                "{} commitments of {}:{}:{} kept changing while they were settled",
-                changes.len(),
-                req.reference.provider,
-                req.reference.object,
-                req.reference.id
-            );
-            let mut done = std::collections::HashSet::new();
-            for batch in changes.chunks(SETTLE_BATCH) {
-                done.extend(self.store.commitments_apply(tenant, batch, fence).await?);
-            }
-            let mut again = vec![];
-            for c in &changes {
+        let changes: Vec<CommitmentChange> = found.iter().filter(|m| allowed.contains(&m.id)).filter_map(|m| settling(m, req, by, now)).collect();
+        for batch in changes.chunks(SETTLE_BATCH) {
+            let done = self.store.commitments_apply(tenant, batch, fence).await?;
+            for c in batch {
                 if done.contains(&c.id) {
                     report.count(&c.audit.action);
-                    continue;
-                }
-                // It changed under the plan: accepted, rejected, settled by another run. What
-                // the report means for it now is decided on the record as it is now.
-                if let Some(m) = self.store.get(tenant, c.id).await? {
-                    if left.iter().any(|old| old.id == m.id && reference(old) == reference(&m)) {
-                        again.push(m);
-                    }
+                } else {
+                    report.lost += 1;
                 }
             }
-            left = again;
         }
         if report.fulfilled + report.cancelled > 0 {
             // A session cache may hold nothing of these, but recall's own caches are per
@@ -634,7 +689,7 @@ impl crate::Engine {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        found.retain(|m| is_held(m) && seen.insert(m.id));
+        found.retain(|m| is_held(m) && req.since.is_none_or(|t| promised_at(m) >= t) && seen.insert(m.id));
         Ok(found)
     }
 
@@ -686,10 +741,9 @@ impl crate::Engine {
         let policy = self.policy_for(tenant).await?;
         let manual = policy.of(MemoryKind::Commitment).commitments.as_ref().is_some_and(|r| r.manual_fulfilment);
         let (change, status) = if waits_for_review(m) {
-            match confirmation(m) {
-                Some((object, at)) => (fulfil(m, by, object, at), MemoryStatus::Committed),
-                None => (accept(m, by), MemoryStatus::Candidate),
-            }
+            let c = accepted(m, confirmation(m), by);
+            let to = c.to;
+            (c, to)
         } else if manual {
             (fulfil(m, by, json!({ "reviewer": by }), Utc::now()), MemoryStatus::Committed)
         } else {
@@ -795,19 +849,19 @@ mod tests {
         hold(&mut open, &RULES, false);
         let object = CommitmentRef::new("zendesk", "ticket", "3301");
         let c = fulfil(&open, "agent:provider-zendesk", json!(object), Utc::now());
-        assert!(c.applies(open.kind, open.status, &open.metadata));
+        assert!(c.applies(open.kind, open.status, &open.labels, &open.metadata));
         let mut done = open.clone();
         done.metadata = c.metadata(open.metadata.clone());
         done.status = c.to;
         assert_eq!(state(&done), Some(CommitmentState::Fulfilled));
         assert!(done.metadata.get("held").is_none());
         // The same change does not apply twice, nor to a record that moved on.
-        assert!(!c.applies(done.kind, done.status, &done.metadata));
+        assert!(!c.applies(done.kind, done.status, &done.labels, &done.metadata));
         let x = expire(&open, "system", "due", None, Utc::now());
-        assert!(!x.applies(done.kind, done.status, &done.metadata) && x.applies(open.kind, open.status, &open.metadata));
+        assert!(!x.applies(done.kind, done.status, &done.labels, &done.metadata) && x.applies(open.kind, open.status, &open.labels, &open.metadata));
         // A reopening keeps it fulfilled.
         let r = reopened(&done, "agent:provider-zendesk", &object, Utc::now());
-        assert!(r.applies(done.kind, done.status, &done.metadata));
+        assert!(r.applies(done.kind, done.status, &done.labels, &done.metadata));
         done.metadata = r.metadata(done.metadata.clone());
         assert_eq!(state(&done), Some(CommitmentState::Fulfilled));
         assert!(of(&done).unwrap().get("reopened_at").is_some());

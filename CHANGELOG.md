@@ -356,6 +356,9 @@ path from 0.x data other than export and import.
     hit). Built against the documented Help Center API and a mock account, not a real one.
   - The package also turns on PII redaction (`email`, `phone`) and keeps conversations for
     365 days. `memhouse up --template support` writes the wider `redact` list.
+  - A provider with a settling type is not pointed at another account (`base_url`) in place:
+    remove it first. A commitment is settled only by what happened after it was promised, and
+    keeps that time when a reviewer rewords it (`metadata.commitment.promised_at`).
   - Store interface: `commitments` and `commitments_apply` on both stores, with a store-kit
     check. The governance suite has 113 checks (108 apply on Lite):
     `commitment_not_fulfilled_before_confirmed`, `commitment_expires_when_due` and

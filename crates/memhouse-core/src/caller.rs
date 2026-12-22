@@ -459,7 +459,14 @@ impl Caller {
                 org.push(crate::engine::OrgRead {
                     subject: o.clone(),
                     denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy),
-                    kinds: od.kinds,
+                    // Of the kinds asked for: what the customer's decision made of them says
+                    // nothing about this subject.
+                    kinds: match (asked_kinds.is_empty(), od.kinds.is_empty()) {
+                        (true, true) => None,
+                        (true, false) => Some(od.kinds),
+                        (false, true) => Some(asked_kinds.clone()),
+                        (false, false) => Some(od.kinds.into_iter().filter(|k| asked_kinds.contains(k)).collect()),
+                    },
                     scope: od.scope,
                     shared_agents: od.shared_agents,
                 });
@@ -708,15 +715,30 @@ impl Caller {
         found: Vec<Memory>,
         fence: Option<&crate::commitment::ProviderFence>,
     ) -> anyhow::Result<crate::commitment::SettleReport> {
-        let mut allowed = vec![];
-        for m in found.iter().filter(|m| m.tenant == self.tenant()) {
-            match self.decide(&AccessRequest::new(Operation::Revise).record(m)).await {
-                Ok(_) => allowed.push(m.id),
-                Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
-                Err(e) => return Err(e),
+        let mut found = found;
+        let mut report = crate::commitment::SettleReport::default();
+        for _ in 0..crate::commitment::SETTLE_ROUNDS {
+            let mut allowed = vec![];
+            for m in found.iter().filter(|m| m.tenant == self.tenant()) {
+                match self.decide(&AccessRequest::new(Operation::Revise).record(m)).await {
+                    // Like a revision: not one the decision's own limits hide.
+                    Ok(d) if d.visible(m) => allowed.push(m.id),
+                    Ok(_) => {}
+                    Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
+                    Err(e) => return Err(e),
+                }
             }
+            report += self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, &found).await?;
+            if report.lost == 0 {
+                return Ok(report);
+            }
+            // Something changed under the plan: accepted, reworded into another record,
+            // relabelled, settled by another run. What the report means now, and whether it is
+            // this caller's to apply, is decided on what is there now.
+            found = self.engine.commitments_linked(self.tenant(), req).await?;
         }
-        self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, &found).await
+        // The caller applies the report again: a sync does not go on to the next event.
+        anyhow::bail!("{} commitments of {} {} kept changing while they were settled", report.lost, req.reference.object, req.reference.id)
     }
 
     /// The records waiting for a reviewer (GOV-11): candidates and quarantined records of the

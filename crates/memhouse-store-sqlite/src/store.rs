@@ -961,18 +961,25 @@ impl Store for SqliteStore {
                 return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: no commitment was settled", f.provider)));
             }
         }
-        let mut done = vec![];
+        let mut planned = vec![];
         for change in changes {
             let id = change.id.to_string();
             // The record as it is now: what the change was planned on is compared with this.
-            let row = first(&tx, "SELECT kind, status, metadata FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, value(&r.get::<_, String>(2)?)?))
+            let row = first(&tx, "SELECT kind, status, labels, metadata FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, strings(&r.get::<_, String>(2)?)?, value(&r.get::<_, String>(3)?)?))
             })?;
-            let Some((kind, status, metadata)) = row else { continue };
+            let Some((kind, status, labels, metadata)) = row else { continue };
             let (Some(kind), Some(status)) = (MemoryKind::parse(&kind), MemoryStatus::parse(&status)) else { continue };
-            if !change.applies(kind, status, &metadata) {
-                continue;
+            if change.applies(kind, status, &labels, &metadata) {
+                planned.push((change, metadata));
             }
+        }
+        if planned.iter().filter(|(c, _)| c.together).count() != changes.iter().filter(|c| c.together).count() {
+            planned.retain(|(c, _)| !c.together);
+        }
+        let mut done = vec![];
+        for (change, metadata) in planned {
+            let id = change.id.to_string();
             exec(
                 &tx,
                 "UPDATE mh_memory SET status = ?3, metadata = ?4, updated_at = max(?5, created_at) WHERE tenant = ?1 AND id = ?2",

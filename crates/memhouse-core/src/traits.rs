@@ -1008,8 +1008,9 @@ pub trait Store: Send + Sync {
 
     /// Change held commitments, each with its audit event, in one transaction: a change is
     /// made only if the record is still what the change was planned on (its status and its
-    /// `metadata.commitment`, read again under the transaction's lock), and its event is
-    /// written with it or not at all. With `fence`, nothing is written unless the provider's
+    /// `metadata.commitment`, its review mark and its labels, read again under the
+    /// transaction's lock: [`crate::commitment::CommitmentChange::applies`]), and its event is
+    /// written with it or not at all. Of the changes marked `together` all are made or none. With `fence`, nothing is written unless the provider's
     /// row still carries that lease (a conflict). The ids of the records that were changed.
     async fn commitments_apply(
         &self,
