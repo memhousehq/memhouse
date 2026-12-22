@@ -368,7 +368,7 @@ as it registered them. A registered suite is **the template's own** only while i
 byte for byte, the suite of that name in the install that is active (the stored suite's hash
 is the hash of the install's). Any other suite under such a name is **the tenant's own**:
 one the tenant registered itself (`memhouse eval add`) under a free name, and also one it
-registered again over a suite a template had brought. Removing it and installing again, or
+registered again, with other content, over a suite a template had brought. Removing it and installing again, or
 registering the template's exact content again, makes the name the template's once more.
 
 A template command replaces and removes only the template's own suites:
@@ -613,9 +613,10 @@ What that means for a tenant with a template installed:
   `support.starter` in the same transaction, so the regression gate does not replay it: its
   expectations (commitments held) are the support template's and go with it. Every other
   suite of the tenant, your own among them, is replayed as for any policy change. A suite of
-  the old template that you registered again yourself is yours: it is kept, and it gates the
-  replacement. A rollback is not gated.
-- A suite you register over `<template>.starter` is your own from then on
+  the old template that you registered again with other content is yours: it is kept, and it
+  gates the replacement. Registered again unchanged it still counts as the template's, and
+  goes with it: to keep the starter as a gate of your own, register it under another name. A rollback is not gated.
+- A suite with other content that you register over `<template>.starter` is your own from then on
   ([whose suites they are](#whose-suites-they-are)).
 
 ### On a 500-conversation sample

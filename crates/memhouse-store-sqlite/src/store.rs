@@ -1158,13 +1158,13 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         // The newest replay that did not belong to a failed gate (`gate_passed` absent or true).
         first(
             &self.conn(),
             "SELECT run FROM mh_eval_run WHERE tenant = ?1 AND suite = ?2 AND suite_hash = ?3 AND json_extract(run, '$.gate_passed') IS NOT 0 \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [tenant, suite, suite_hash],
+             AND coalesce(json_extract(run, '$.fingerprint.scoring'), 0) = ?4 ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![tenant, suite, suite_hash, scoring],
             |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?),
         )
     }
