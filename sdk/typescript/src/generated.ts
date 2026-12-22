@@ -1110,7 +1110,7 @@ export interface ModelSpend {
    */
   tier: string;
   /**
-   * Calls that reported tokens and no cost. Their cost is not in `cost_usd`; the budget
+   * Calls whose cost is not known: it is not in `cost_usd`; the budget
    * charged each at its reservation.
    */
   unpriced_calls: number;
