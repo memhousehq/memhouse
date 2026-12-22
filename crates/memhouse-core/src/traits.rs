@@ -245,9 +245,15 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store keeps no evaluation runs")
     }
     /// The newest replay of a suite's items (by hash) that did not belong to a failed gate: the
-    /// reference a gate compares with. Looked up as such, not within a page of recent runs.
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<crate::eval::EvalRun>> {
-        Ok(self.eval_runs(tenant, Some(suite), usize::MAX >> 1).await?.into_iter().find(|r| r.suite_hash == suite_hash && r.gate_passed != Some(false)))
+    /// reference a gate compares with. Only a replay scored under `scoring` (its fingerprint's;
+    /// a stored replay without one has 0) is one: a newer replay of a build that scores
+    /// another way does not hide it. Looked up as such, not within a page of recent runs.
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<crate::eval::EvalRun>> {
+        Ok(self
+            .eval_runs(tenant, Some(suite), usize::MAX >> 1)
+            .await?
+            .into_iter()
+            .find(|r| r.suite_hash == suite_hash && r.fingerprint.scoring == scoring && r.gate_passed != Some(false)))
     }
     /// A tenant's replays, newest first, of one suite or of all.
     async fn eval_runs(&self, _tenant: &str, _suite: Option<&str>, _limit: usize) -> anyhow::Result<Vec<crate::eval::EvalRun>> {

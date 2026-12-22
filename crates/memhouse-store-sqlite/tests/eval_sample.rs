@@ -245,9 +245,14 @@ async fn a_replay_scored_another_way_is_not_a_reference() {
     let suites = e.store.eval_suites(T).await.unwrap();
     assert!(e.eval_gate_now(T).await.unwrap().is_none(), "nothing to compare with: this replay is the first reference");
     assert!(e.eval_gate_now(T).await.unwrap().is_some());
+    // An older build beside this one stores a newer replay: this engine's reference is still
+    // found behind it.
+    (old.id, old.created_at) = (uuid::Uuid::now_v7(), chrono::Utc::now());
+    e.store.eval_run_put(&old).await.unwrap();
+    assert!(e.eval_gate_now(T).await.unwrap().is_some(), "the newer replay hid the reference");
     e.eval_gate_between(T, running.clone(), running, &suites).await.unwrap().unwrap();
     // The policy gate reused this engine's own replay, so it stored one more, not two.
-    assert_eq!(e.store.eval_runs(T, Some("one"), 50).await.unwrap().len(), 4);
+    assert_eq!(e.store.eval_runs(T, Some("one"), 50).await.unwrap().len(), 6);
 }
 
 /// Embeds what is written, and never answers a question: a replay stops there, with its turns
@@ -321,4 +326,50 @@ async fn what_a_killed_replay_left_is_erased() {
     e.store.state_put(&scratch_key(T), &serde_json::json!({ T: 0 }).to_string()).await.unwrap();
     e.retention_run(Default::default()).await.unwrap();
     assert_eq!(raw("SELECT count(*) FROM mh_memory WHERE tenant = 'acme'"), 1);
+}
+
+/// Loses its replay's note at the first question, as when a sweep took the scratch tenant for
+/// abandoned; then answers, or never does.
+struct Swept {
+    inner: HashEmbedder,
+    store: Arc<dyn Store>,
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::Embedder for Swept {
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+    fn dim(&self) -> usize {
+        DIM
+    }
+    async fn embed(&self, texts: &[String], kind: memhouse_core::EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        if kind == memhouse_core::EmbedKind::Query {
+            self.store.state_put(&memhouse_core::eval::scratch_key(T), "{}").await?;
+            if !self.answers {
+                std::future::pending::<()>().await;
+            }
+        }
+        self.inner.embed(texts, kind).await
+    }
+}
+
+/// A replay whose scratch tenant a sweep has erased is not scored: records that are gone are
+/// no outcome. It ends with an error at its next renewal, or at its end, and what it wrote
+/// since is erased too.
+#[tokio::test(start_paused = true)]
+async fn a_replay_that_lost_its_scratch_tenant_is_not_scored() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    for answers in [true, false] {
+        let mut swept = e.clone();
+        swept.embedder = Arc::new(Swept { inner: HashEmbedder::new(DIM), store: e.store.clone(), answers });
+        let err = swept.eval_replay(T, &one_fact(), None, EvalTrigger::Manual).await.unwrap_err();
+        assert!(format!("{err:#}").contains("erased while it ran"), "answers {answers}: {err:#}");
+        let left: i64 =
+            rusqlite::Connection::open(dir.path().join("memhouse.db")).unwrap().query_row("SELECT count(*) FROM mh_memory WHERE tenant LIKE '%~eval~%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(e.store.state_get(&memhouse_core::eval::scratch_key(T)).await.unwrap().as_deref(), Some("{}"));
+    }
 }

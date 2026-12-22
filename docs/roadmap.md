@@ -3814,7 +3814,7 @@ hosted checks; what changed:
     in the approval's transaction (a suite registered in between, a starter for one, was not
     replayed); a stored replay names the scoring it was made with, and one scored another way
     is not a reference; a scratch tenant is noted before a replay's first write, and what a
-    killed replay left is erased once it is a day old; `eval sample` finds subjects that have
+    killed replay left is erased once its note was not renewed for a day; `eval sample` finds subjects that have
     only held records, and leaves no partial file. Each has a test, and the store kit's
     `template_installs` check holds an adapter to the approval's conditions.
   - **Not done, not verified.** The benchmark guard was not run on the rebuilt change (on the
