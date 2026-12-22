@@ -347,11 +347,23 @@ with (the newest one scored like this engine is), and without any the first
 stores its replays as the new reference. Releases up to 2.0.0-rc.3 don't know the scoring
 version: on a store that a newer release has replayed suites in, their gates (`eval gate`, and
 that of an approval) can compare across the two scorings, and such a verdict means nothing.
-Run them with the newest release that uses the store. After going back to such a release, remove
-each suite (`memhouse eval remove`) and register it under a new name, which gives it a reference
-of its own; a suite left registered under its old name is still compared with the newer
-release's replay, and can fail the gate. Upgrade first and change a model afterwards, not both
-at once, so that the model change has a reference to be compared with. The repository's own engine changes are gated by the benchmark
+Run them with the newest release that uses the store. After going back to such a release, give
+each suite a new name, and so a reference of its own, in this order, which leaves no moment
+without a gating suite:
+
+1. Hold policy approvals and engine or model changes until the last step is done.
+2. Have a file of each suite that `memhouse eval list` names. Stored replays do not hold the
+   conversations, so a suite whose file is lost is gone once it is removed. Without the file, save the
+   stored copy first: the `suite` column of `mh_eval_suite`, JSON that `eval add` reads.
+3. In each file, change the suite's `name`, and register it: `memhouse eval add <file>`.
+4. Replay each under its new name: `memhouse eval run --suite <new name>`. That replay is its
+   reference; until it is stored, the suite has nothing to be compared with.
+5. Check that `memhouse eval list` names every new suite and `memhouse eval runs` has a
+   replay of each, and only then remove the old ones: `memhouse eval remove <old name>`. One
+   that stays is still compared with the newer release's replay, and can fail the gate.
+
+Upgrade first and change a model afterwards, not both at once, so that the model change has a
+reference to be compared with. The repository's own engine changes are gated by the benchmark
 guard, which replays `bench/suites/personal` against `bench/baselines.json`.
 
 ## Reproducibility
