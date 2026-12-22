@@ -247,6 +247,13 @@ pub struct RunArgs {
     pub enrich_large_model: Option<String>,
     #[arg(long, default_value_t = 0.6)]
     pub enrich_escalate_below: f32,
+    /// Ask every question twice: as usual, and again once old rounds have summaries
+    /// (`[consolidation]`, with every round counted as old), and report both side by side
+    #[arg(long)]
+    pub consolidate: bool,
+    /// The model that writes the summaries; its spend counts against --max-cost-usd
+    #[arg(long, default_value = "qwen/qwen3.7-flash")]
+    pub consolidate_model: String,
     /// With --qa: build each question's answer prompt and write it to prompts.jsonl in the run
     /// directory, without calling the answer or judge model (free; to see what a reader is given)
     #[arg(long)]
@@ -527,6 +534,18 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             }
         }
     }
+    if args.consolidate {
+        anyhow::ensure!(args.dataset.is_some(), "--consolidate goes with a --dataset");
+        anyhow::ensure!(!args.qa_dry_run, "--consolidate calls a model for the summaries, so it does not go with --qa-dry-run");
+        cfg.consolidation.enabled = true;
+        // By this run alone, on each conversation once its history is stored: all of it is old.
+        cfg.consolidation.min_age_days = 0;
+        cfg.consolidation.llm.model = args.consolidate_model.clone();
+        cfg.consolidation.llm.api_key_env = Some(args.llm_key_env.clone());
+        if let Some(b) = &args.llm_base_url {
+            cfg.consolidation.llm.base_url = b.clone();
+        }
+    }
     cfg.memory.tenant = "bench".into();
     cfg.memory.recency_weight = 0.0;
     cfg.governance.audit_reads = false;
@@ -549,6 +568,13 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         // a cost still counts against --enrich-max-cost-usd.
         let large = memhouse_models::enrich_large_chat(&cfg, price(None, &cfg.enrich.large_llm.model)?)?;
         engine.with_chat(chat).with_large_chat(large)
+    } else {
+        engine
+    };
+    let engine = if args.consolidate {
+        // Priced like the others, so a provider that reports no cost still counts.
+        let chat = memhouse_models::Llm::new(&cfg.consolidation.llm)?.with_price(price(None, &args.consolidate_model)?);
+        engine.with_consolidation_chat(Some(std::sync::Arc::new(chat)))
     } else {
         engine
     };
@@ -589,8 +615,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_k: args.answer_k,
             answer_facts: if args.enrich { args.answer_facts } else { 0 },
             prompt_version: args.answer_prompt,
-            max_cost_usd: args.max_cost_usd,
-            spent_micro_usd: Default::default(),
+            spending: runner::Spending::new(args.max_cost_usd),
             dry_run: match args.qa_dry_run {
                 true => Some(std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(out_dir.join("prompts.jsonl"))?))),
                 false => None,
@@ -737,6 +762,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
 
     if let Some(ds) = &args.dataset {
         datasets::info(ds)?;
+        let spending = qa.as_ref().map(|q| q.spending.clone()).unwrap_or_else(|| runner::Spending::new(args.max_cost_usd));
         let spec = runner::RunSpec {
             dataset: ds.clone(),
             selection: datasets::Selection {
@@ -753,6 +779,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             run_id: run_id.clone(),
             qa,
             enrich: args.enrich,
+            consolidate: args.consolidate.then_some(spending),
             allow_degraded: args.allow_degraded,
             degraded: Default::default(),
         };

@@ -383,7 +383,7 @@ mod tests {
             degraded: d.then(|| "retrieval took longer than memory.recall_timeout_ms".to_string()),
         };
         let questions = (0..4).map(|i| question(i < degraded)).collect();
-        let item = crate::runner::ItemResult { conv_id: "c".into(), sessions: 1, rounds: 1, ingest_ms: 1.0, questions, enrich: None };
+        let item = crate::runner::ItemResult { conv_id: "c".into(), sessions: 1, rounds: 1, ingest_ms: 1.0, questions, enrich: None, consolidated: None };
         let mut s: Summary = serde_json::from_value(serde_json::json!({
             "run_id": "r", "label": null, "dataset": "d", "created_at": "2026-11-28T00:00:00Z", "wall_seconds": 1.0,
             "config": { "memhouse_version": "0", "embedder": "e", "reranker": null, "mode": "hybrid", "candidates_per_retriever": 100, "rrf_k": 60.0,

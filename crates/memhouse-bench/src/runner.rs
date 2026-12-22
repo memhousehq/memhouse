@@ -60,6 +60,21 @@ pub struct ItemResult {
     pub questions: Vec<QuestionResult>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub enrich: Option<ItemEnrich>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub consolidated: Option<ItemConsolidated>,
+}
+
+/// The same questions once the item's rounds have summaries (`--consolidate`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemConsolidated {
+    pub summaries: u64,
+    /// Rounds the summaries stand for.
+    pub sources: u64,
+    /// Summaries that were not admitted or not usable, and model calls that failed.
+    pub refused: u64,
+    pub failed: u64,
+    pub cost_usd: f64,
+    pub questions: Vec<QuestionResult>,
 }
 
 /// Background enrichment of one benchmark item (all of its sessions).
@@ -87,21 +102,30 @@ pub struct QaSetup {
     /// Answer prompt: 1 = short direct answer, 2 = per-question-type guidance and an "Answer:" line,
     /// 3 = the product's answer context and recommended answer instructions.
     pub prompt_version: u8,
-    /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
-    pub max_cost_usd: Option<f64>,
-    /// Spend so far in micro-dollars, shared by all workers.
-    pub spent_micro_usd: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub spending: Spending,
     /// `--qa-dry-run`: the prompts are written here and no model is called.
     pub dry_run: Option<Arc<Mutex<std::fs::File>>>,
 }
 
-impl QaSetup {
-    fn charge(&self, u: &LlmUsage) -> anyhow::Result<()> {
-        let add = (u.cost_usd.unwrap_or(0.0) * 1e6).round() as u64;
-        let total = self.spent_micro_usd.fetch_add(add, Ordering::Relaxed) + add;
+/// What a run has spent on answers, judgements and summaries, shared by all workers.
+#[derive(Clone)]
+pub struct Spending {
+    /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
+    max_cost_usd: Option<f64>,
+    micro_usd: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Spending {
+    pub fn new(max_cost_usd: Option<f64>) -> Spending {
+        Spending { max_cost_usd, micro_usd: Default::default() }
+    }
+
+    fn charge(&self, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        let add = (cost_usd.unwrap_or(0.0) * 1e6).round() as u64;
+        let total = self.micro_usd.fetch_add(add, Ordering::Relaxed) + add;
         if let Some(max) = self.max_cost_usd {
             if total as f64 / 1e6 > max {
-                anyhow::bail!("QA spend ${:.4} passed --max-cost-usd {max}; stopping", total as f64 / 1e6);
+                anyhow::bail!("the run's spend ${:.4} passed --max-cost-usd {max}; stopping", total as f64 / 1e6);
             }
         }
         Ok(())
@@ -120,6 +144,8 @@ pub struct RunSpec {
     pub qa: Option<QaSetup>,
     /// Wait for background enrichment of each item before asking its questions.
     pub enrich: bool,
+    /// Summarise each item's rounds after its questions, and ask them again.
+    pub consolidate: Option<Spending>,
     /// Score a degraded recall as a miss (`--allow-degraded`) instead of leaving it unscored.
     pub allow_degraded: bool,
     /// Degraded recalls so far, shared by all workers.
@@ -282,7 +308,43 @@ fn parse_judgement(dataset: &str, s: &str) -> bool {
     }
 }
 
+/// Model calls of one consolidation pass here: the spend is checked between two passes.
+const SUMMARIES_PER_PASS: usize = 10;
+
+/// Summarise everything the item stored, in passes small enough to stop at the spend limit.
+async fn consolidate_item(engine: &Engine, spending: &Spending) -> anyhow::Result<ItemConsolidated> {
+    let mut out = ItemConsolidated { summaries: 0, sources: 0, refused: 0, failed: 0, cost_usd: 0.0, questions: vec![] };
+    loop {
+        let limits = memhouse_core::consolidation::ConsolidationLimits { max_batches: Some(SUMMARIES_PER_PASS), ..Default::default() };
+        let r = engine.consolidate(&limits).await?;
+        anyhow::ensure!(!r.busy, "another consolidation pass runs on this tenant");
+        out.summaries += r.summaries;
+        out.sources += r.sources;
+        out.refused += r.refused;
+        out.failed += r.failed;
+        out.cost_usd += r.cost_usd;
+        spending.charge(Some(r.cost_usd))?;
+        if let Some(why) = r.stopped {
+            anyhow::bail!("consolidation stopped: {why}");
+        }
+        if !r.more {
+            return Ok(out);
+        }
+    }
+}
+
 async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result<ItemResult> {
+    // A consolidation pass is a tenant's: an item that is summarised has one of its own, so
+    // that the passes of items that run at the same time do not touch each other's rounds.
+    let mut own = engine.clone();
+    let engine = if spec.consolidate.is_some() {
+        let mut cfg = (*engine.cfg).clone();
+        cfg.memory.tenant = format!("{}:{}:{}", engine.cfg.memory.tenant, spec.run_id, item.conv_id);
+        own.cfg = Arc::new(cfg);
+        &own
+    } else {
+        engine
+    };
     let subject = format!("bench:{}:{}", spec.run_id, item.conv_id);
     let t0 = Instant::now();
     let mut rounds = 0;
@@ -339,6 +401,23 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
         None
     };
 
+    let questions = ask(engine, spec, &item, &subject).await?;
+    let consolidated = match &spec.consolidate {
+        None => None,
+        Some(spending) => {
+            let mut c = consolidate_item(engine, spending).await?;
+            c.questions = ask(engine, spec, &item, &subject).await?;
+            Some(c)
+        }
+    };
+    if !spec.keep {
+        engine.reset_subject(None, &subject, Some("bench".into())).await?;
+    }
+    Ok(ItemResult { conv_id: item.conv_id, sessions: item.sessions.len(), rounds, ingest_ms, questions, enrich, consolidated })
+}
+
+/// Recall for every question of an item, score it and, in a QA run, have it answered and judged.
+async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> anyhow::Result<Vec<QuestionResult>> {
     let mut out = vec![];
     // Answer prompt 3 is the product's answer context, which marks earlier statements by the
     // hits' vectors: its recalls ask for the context format, so the vectors come with the
@@ -347,7 +426,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     for q in &item.questions {
         let r = engine
             .recall(RecallRequest {
-                subject: Some(subject.clone()),
+                subject: Some(subject.to_string()),
                 query: q.question.clone(),
                 k: Some(FETCH_K),
                 // The question date is "now" for the question, not a filter: the reference
@@ -380,7 +459,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 if setup.answer_facts > 0 {
                     let f = engine
                         .recall(RecallRequest {
-                            subject: Some(subject.clone()),
+                            subject: Some(subject.to_string()),
                             query: q.question.clone(),
                             k: Some(setup.answer_facts),
                             kinds: Some(vec![MemoryKind::Semantic, MemoryKind::Preference, MemoryKind::Commitment]),
@@ -424,9 +503,9 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     None
                 } else {
                     let a = setup.answer.complete_with_usage(&sys, &user).await?;
-                    setup.charge(&a.usage)?;
+                    setup.spending.charge(a.usage.cost_usd)?;
                     let j = setup.judge.complete_with_usage("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
-                    setup.charge(&j.usage)?;
+                    setup.spending.charge(j.usage.cost_usd)?;
                     let correct = parse_judgement(&spec.dataset, &j.text);
                     Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage })
                 }
@@ -445,10 +524,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
             degraded,
         });
     }
-    if !spec.keep {
-        engine.reset_subject(None, &subject, Some("bench".into())).await?;
-    }
-    Ok(ItemResult { conv_id: item.conv_id, sessions: item.sessions.len(), rounds, ingest_ms, questions: out, enrich })
+    Ok(out)
 }
 
 /// Stream the dataset through `concurrency` workers. Progress goes to stderr; results to `sink`.
@@ -563,6 +639,52 @@ pub struct Aggregate {
     /// QA runs only: what the LLM calls cost and how long they took.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub llm: Option<LlmTally>,
+    /// `--consolidate` runs only: the same questions asked again with summaries.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub consolidation: Option<ConsolidationTally>,
+}
+
+/// What summaries of the stored rounds change, question by question.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidationTally {
+    pub summaries: u64,
+    pub sources: u64,
+    pub refused: u64,
+    pub failed: u64,
+    /// The summaries alone; the second round of answers is in `after`.
+    pub cost_usd: f64,
+    /// Questions answered right only without, and only with, summaries.
+    pub lost: usize,
+    pub gained: usize,
+    /// QA accuracy with summaries minus without, over the same questions.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub qa_change: Option<Estimate>,
+    pub after: Box<Aggregate>,
+}
+
+fn consolidation_tally(results: &[ItemResult], wall_secs: f64, concurrency: usize, allow_degraded: bool) -> Option<ConsolidationTally> {
+    let items: Vec<(&ItemResult, &ItemConsolidated)> = results.iter().filter_map(|r| r.consolidated.as_ref().map(|c| (r, c))).collect();
+    if items.is_empty() {
+        return None;
+    }
+    // Only what the second round measured: ingest and extraction were paid for once.
+    let again: Vec<ItemResult> =
+        items.iter().map(|(r, c)| ItemResult { questions: c.questions.clone(), ingest_ms: 0.0, enrich: None, consolidated: None, ..(*r).clone() }).collect();
+    let pairs: Vec<(bool, bool)> =
+        items.iter().flat_map(|(r, c)| r.questions.iter().zip(&c.questions)).filter_map(|(a, b)| Some((a.qa.as_ref()?.correct, b.qa.as_ref()?.correct))).collect();
+    let change: Vec<f64> = pairs.iter().map(|(a, b)| *b as i32 as f64 - *a as i32 as f64).collect();
+    let sum = |f: fn(&ItemConsolidated) -> u64| items.iter().map(|(_, c)| f(c)).sum();
+    Some(ConsolidationTally {
+        summaries: sum(|c| c.summaries),
+        sources: sum(|c| c.sources),
+        refused: sum(|c| c.refused),
+        failed: sum(|c| c.failed),
+        cost_usd: items.iter().map(|(_, c)| c.cost_usd).sum(),
+        lost: pairs.iter().filter(|(a, b)| *a && !*b).count(),
+        gained: pairs.iter().filter(|(a, b)| !*a && *b).count(),
+        qa_change: (!change.is_empty()).then(|| metrics::bootstrap(&change, 2000)),
+        after: Box::new(aggregate(&again, wall_secs, concurrency, allow_degraded)),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -745,6 +867,7 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, all
         rounds_per_second: if ingest_ms > 0.0 { rounds as f64 / (ingest_ms / 1000.0 / concurrency.max(1) as f64) } else { 0.0 },
         llm,
         enrich,
+        consolidation: consolidation_tally(results, wall_secs, concurrency, allow_degraded),
     }
 }
 
@@ -768,7 +891,7 @@ mod tests {
     }
 
     fn item(questions: Vec<QuestionResult>) -> ItemResult {
-        ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None }
+        ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None, consolidated: None }
     }
 
     #[test]
@@ -797,6 +920,35 @@ mod tests {
         let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, Some("late"), true)])], 1.0, 1, true);
         assert_eq!((a.degraded_recalls, a.degraded_scored, a.scored, a.refused()), (1, true, 2, None));
         assert_eq!(a.retrieval["session/recall_all@5"].mean, 0.5);
+    }
+
+    /// `--consolidate`: the two rounds of answers are compared question by question, and what
+    /// was paid for once is not counted twice.
+    #[test]
+    fn questions_asked_again_with_summaries_are_compared_in_pairs() {
+        let llm = |cost| LlmUsage { cost_usd: Some(cost), ..Default::default() };
+        let answered = |id: &str, correct| QuestionResult {
+            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25) }),
+            ..question(id, 1.0, None, true)
+        };
+        let mut it = item(vec![answered("a", true), answered("b", true), answered("c", false), answered("d", true)]);
+        let again = vec![answered("a", true), answered("b", false), answered("c", true), answered("d", false)];
+        it.consolidated = Some(ItemConsolidated { summaries: 2, sources: 30, refused: 1, failed: 0, cost_usd: 0.1, questions: again });
+        let a = aggregate(&[it], 1.0, 1, false);
+        let c = a.consolidation.expect("compared");
+        assert_eq!((c.lost, c.gained, c.summaries, c.sources), (2, 1, 2, 30));
+        assert_eq!((a.qa_accuracy.unwrap().mean, c.after.qa_accuracy.as_ref().unwrap().mean, c.qa_change.unwrap().mean), (0.75, 0.5, -0.25));
+        assert_eq!((a.llm.unwrap().total_cost_usd, c.after.llm.as_ref().unwrap().total_cost_usd), (3.0, 3.0));
+        assert!(c.after.consolidation.is_none());
+        assert!(aggregate(&[item(vec![question("a", 1.0, None, true)])], 1.0, 1, false).consolidation.is_none());
+    }
+
+    #[test]
+    fn a_run_stops_once_it_has_spent_its_limit() {
+        let s = Spending::new(Some(0.02));
+        assert!(s.charge(Some(0.015)).is_ok() && s.charge(None).is_ok());
+        assert!(s.clone().charge(Some(0.01)).unwrap_err().to_string().contains("--max-cost-usd 0.02"));
+        assert!(Spending::new(None).charge(Some(100.0)).is_ok());
     }
 
     #[test]

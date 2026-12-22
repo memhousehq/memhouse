@@ -159,6 +159,41 @@ pub fn markdown(s: &Summary) -> String {
                 let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
             }
         }
+        if let Some(c) = &a.consolidation {
+            let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
+            let _ = writeln!(
+                o,
+                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}. The same questions, asked before and after:\n",
+                c.summaries, c.sources, c.refused, c.failed, c.cost_usd
+            );
+            if let Some(refusal) = a.refused().or_else(|| c.after.refused()) {
+                let _ = writeln!(o, "**{refusal}.**\n");
+            } else {
+                let _ = writeln!(o, "| | without | with |\n|---|---|---|");
+                let cell = |e: Option<&crate::metrics::Estimate>| e.map(pct).unwrap_or_else(|| "–".into());
+                // Not the round level: a summary stands for rounds and is none, so its place in
+                // the ranking would count as a miss.
+                for k in ["session/recall_all@5", "session/recall_all@10", "session/ndcg@10"] {
+                    let _ = writeln!(o, "| {k} | {} | {} |", cell(a.retrieval.get(k)), cell(c.after.retrieval.get(k)));
+                }
+                let _ = writeln!(o, "| **QA accuracy** | {} | {} |\n", cell(a.qa_accuracy.as_ref()), cell(c.after.qa_accuracy.as_ref()));
+                if let Some(d) = &c.qa_change {
+                    let _ = writeln!(
+                        o,
+                        "Change: **{:+.1}** points [{:+.1} to {:+.1}] over {} questions; {} right only without summaries, {} only with them. Two identical runs differ by themselves (docs/benchmarks.md).\n",
+                        d.mean * 100.0,
+                        d.lo * 100.0,
+                        d.hi * 100.0,
+                        d.n,
+                        c.lost,
+                        c.gained
+                    );
+                }
+                if let Some(l) = &c.after.llm {
+                    let _ = writeln!(o, "Answers and judgements with summaries cost ${:.2}.\n", l.total_cost_usd);
+                }
+            }
+        }
         if let Some(e) = &a.enrich {
             let _ = writeln!(o, "## Background enrichment (async LLM fact extraction)\n");
             let _ = writeln!(o, "| Metric | Value |\n|---|---|");

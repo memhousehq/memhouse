@@ -397,6 +397,19 @@ memhouse bench run --dataset locomo --qa --enrich --llm-base-url https://openrou
   --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.3 --max-cost-usd 2
 ```
 
+**Do summaries of old memories hurt?** With `--consolidate` a run asks every question twice: as
+usual, and again once every stored round counts as old and
+[consolidation](consolidation.md) has summarised it. The report puts both side by side, with the
+questions that were answered right only without, and only with, summaries. The answers are paid
+for twice, and the summaries count against `--max-cost-usd` too. For LoCoMo that is about $1.60:
+
+```bash
+memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url https://openrouter.ai/api/v1 \
+  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.2 --max-cost-usd 2.8
+```
+
+No such run has been made with a real model yet.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed
