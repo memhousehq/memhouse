@@ -996,6 +996,42 @@ async fn a_rewording_into_an_open_promise_keeps_the_earlier_date() {
     assert_eq!((merged.len(), merged[0].memory_id, merged[0].detail["replaces"].clone()), (1, Some(new), json!(old)));
 }
 
+/// Between the write of a new wording and the end of its review both records are open. The
+/// ticket solved then settles the reviewed one alone, so that the review, refused, can take
+/// its wording back; once the reviewed one is rejected, the wording is what it settles.
+#[tokio::test]
+async fn a_ticket_solved_in_the_middle_of_a_rewording_settles_one_record() {
+    for refused in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), Some(HOLD)).await;
+        let c = json!({ "ref": "zendesk:ticket:10", "due_at": ahead(3) });
+        let old = e.remember(promise(CUSTOMER, "We will refund the invoice.", c.clone())).await.unwrap().id;
+        let new = e.remember(promise(CUSTOMER, "The March invoice is paid back in full by us.", c)).await.unwrap().id;
+        // As the review writes it: no writer can say this of its own record.
+        let raw = rusqlite::Connection::open(dir.path().join("memhouse.db")).unwrap();
+        raw.execute("UPDATE mh_memory SET metadata = json_set(metadata, '$.rephrased_from', ?1) WHERE id = ?2", [old.to_string(), new.to_string()]).unwrap();
+        drop(raw);
+        let (a, b) = (get(&e, old).await, get(&e, new).await);
+        let changes = commitment::reword(&a, &b, "user:dana", json!({ "replaced_by": new }));
+        let solved = report(ticket("10"), FULFILLED);
+        // What the settlement read before the rewording is done.
+        let found = e.commitments_linked(T, &solved).await.unwrap();
+        assert_eq!(found.iter().map(|m| m.id).collect::<Vec<_>>(), [old]);
+        let dana = admin(&e);
+        if refused {
+            assert_eq!(dana.commitments_settle(&solved, found, None).await.unwrap().fulfilled, 1);
+            assert!(e.store.commitments_apply(T, &changes, None).await.unwrap().is_empty());
+            assert_eq!(dana.review(ReviewRequest { id: new, action: ReviewAction::Reject, reason: None, content: None }).await.unwrap().status, MemoryStatus::Rejected);
+            assert_eq!(commitment::state(&get(&e, old).await), Some(CommitmentState::Fulfilled));
+        } else {
+            assert_eq!(e.store.commitments_apply(T, &changes, None).await.unwrap().len(), changes.len());
+            assert_eq!(dana.commitments_settle(&solved, found, None).await.unwrap().fulfilled, 1);
+            assert_eq!(get(&e, old).await.status, MemoryStatus::Rejected);
+            assert_eq!(commitment::state(&get(&e, new).await), Some(CommitmentState::Fulfilled));
+        }
+    }
+}
+
 /// Lets a caller revise, and hides what carries a label only from the decision's own limits.
 struct HidesBilling;
 
