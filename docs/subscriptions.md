@@ -177,10 +177,11 @@ use its own flags for that, because it reads untrusted text. Check its plan's te
 
 ## Known limits
 
-- **Not run against real subscriptions yet.** Sign in with ChatGPT was built from OpenAI's
-  documentation and tested against a local stand-in. Claude Code 2.1.355, Codex CLI 0.179.0, Gemini
-  CLI 0.74.1 and Copilot CLI 1.0.129 were run for real against a local stand-in for their APIs. Run
-  `memhouse enrich test` first.
+- **Little run against real plans.** `chatgpt` was run on one ChatGPT Plus plan: the sign-in, two
+  extractions and a recall. How much of a plan's limit a session uses has not been measured: watch
+  <https://chatgpt.com/settings/usage> at first. A Claude API key and the command lines have not been
+  used on a real account; Claude Code 2.1.355, Codex CLI 0.179.0, Gemini CLI 0.74.1 and Copilot CLI
+  1.0.129 were run against a local stand-in for their APIs. Run `memhouse enrich test` first.
 - **The quality of these models at extraction has not been measured** on the
   [benchmarks](benchmarks.md); the published results used another model.
 - **Overhead.** Codex and Copilot add their own instructions to every call (roughly 5,000 and

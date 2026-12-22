@@ -3834,7 +3834,7 @@ hosted checks; what changed:
   - [ ] LTS branches, with security fixes released for every supported line at once
   - [ ] EU-hosted mirrors
   - [ ] reproducible builds with SLSA level 3 provenance
-  - [x] enrichment on the user's own subscription: Sign in with ChatGPT, a Claude API key paid from a plan's API credits, and, as a grey area, the agent command lines Claude Code, Codex, Gemini CLI, Copilot or any other (added and done early 22 December 2026; not yet run with real subscriptions; [subscriptions.md](subscriptions.md))
+  - [x] enrichment on the user's own subscription: Sign in with ChatGPT, a Claude API key paid from a plan's API credits, and, as a grey area, the agent command lines Claude Code, Codex, Gemini CLI, Copilot or any other (added and done early 22 December 2026; run on one real ChatGPT Plus plan, the others not yet on a real account; [subscriptions.md](subscriptions.md))
 - **Done when:** both adapters pass every conformance kit and the guard; a release rebuilt from its tag is identical to the published one, with SLSA level 3 provenance.
 - **Guard:** T1 per adapter. **Depends on:** G32.
 
