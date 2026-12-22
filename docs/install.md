@@ -12,8 +12,10 @@ Cargo, and a build from source. How to check what you downloaded is in
 > and `@memhouse/lite` on npm under the `next` tag; and the container image and the Helm chart
 > tagged `2.0.0-rc.3`. The install script's `releases/latest` link and the image's `latest`
 > tag follow stable releases only, so until 2.0.0 is out they have nothing to install, and the
-> Homebrew tap does not exist yet. To run MemHouse before then, build from source
-> ([below](#from-source)), or build the image yourself (`docker build -t memhouse .`).
+> Homebrew tap does not exist yet. To run MemHouse before then, download `install.sh` from the
+> [pre-release](https://github.com/memhousehq/memhouse/releases/tag/v2.0.0-rc.3) and run
+> `sh install.sh --version 2.0.0-rc.3`, build from source ([below](#from-source)), or build the
+> image yourself (`docker build -t memhouse .`).
 
 ## Contents
 

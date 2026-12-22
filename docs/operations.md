@@ -285,7 +285,7 @@ Measured on a laptop CPU (Apple M-series, `bge-small-en-v1.5`, 384 dimensions):
 | Operation | Typical cost |
 |---|---|
 | Recall (embed query + one SQL statement for all probes) | p50 37–40 ms, p95 50–55 ms with ~500 rounds per subject |
-| Recall with the cross-encoder rerank | about 1.6 s one at a time; about 6 s with four at once |
+| Recall with the cross-encoder rerank | about 1.6 s one at a time. With four at once, about 6 s without a deadline; with the default 5 s deadline, 36 of 50 recalls skipped the rerank ([benchmarks](benchmarks.md#latency)) |
 | Ingest | dominated by embedding: about 2 vectors per round, batched |
 | Embedding cache | ~2.2 KB per cached vector |
 | One episodic round in `mh_memory` | roughly 5–10 KB (two vectors, text, `tsvector`, indexes) |

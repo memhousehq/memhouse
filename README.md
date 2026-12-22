@@ -67,8 +67,13 @@ exact commands run in a clean container on every change, with a ten-minute limit
 Each of these, with its options and how to verify what you downloaded, is in the
 [install guide](docs/install.md). Version 2.0.0 is not released yet: only its release
 candidate 2.0.0-rc.3 is published, as a pre-release ([status](docs/install.md)). Until 2.0.0 is
-out, the install script, Homebrew and the image's `latest` tag have nothing to install; build
-from source.
+out, the `releases/latest` link, Homebrew and the image's `latest` tag have nothing to install.
+Install the pre-release by name, or build from source:
+
+```bash
+curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh
+sh install.sh --version 2.0.0-rc.3
+```
 
 Docker is needed only for `memhouse up`. With your own Postgres, use `memhouse init --database-url postgres://...` instead; with no database at all, `memhouse up --lite` runs the same engine on one SQLite file ([the Lite profile](docs/lite.md)).
 
