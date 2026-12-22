@@ -295,6 +295,15 @@ pub(crate) fn policy_base_in(c: &Connection, tenant: &str) -> anyhow::Result<Opt
     })
 }
 
+/// Mark the regression gate's replays of a change as passed, in the change's transaction. One
+/// that an erasure has removed stays removed.
+pub(crate) fn gate_passed_in(c: &Connection, tenant: &str, replays: &[Uuid]) -> anyhow::Result<()> {
+    for id in replays {
+        exec(c, "UPDATE mh_eval_run SET run = json_set(run, '$.gate_passed', json('true')) WHERE tenant = ?1 AND id = ?2", params![tenant, id.to_string()])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn suite_put_in(c: &Connection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
     exec(
         c,
@@ -1743,6 +1752,7 @@ impl Store for SqliteStore {
         if !policy_approve_in(&tx, tenant, version, approver, compiled)? {
             return Ok(false);
         }
+        gate_passed_in(&tx, tenant, gate.map_or(&[], |g| &g.replays))?;
         tx.commit()?;
         Ok(true)
     }
