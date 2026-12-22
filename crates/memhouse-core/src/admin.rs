@@ -730,13 +730,23 @@ impl Engine {
             if written.deduplicated {
                 return Err(error::conflict(why));
             }
-            let kept = match self.reject(tenant, w.id, by, "a rephrasing that did not replace the record under review").await {
-                Ok(MemoryStatus::Rejected) => return Err(error::conflict(why)),
-                Ok(status) => format!("it is {}", status.as_str()),
-                Err(e) => format!("{e:#}"),
+            // Relabelled since it was written, it is no longer this reviewer's to reject either;
+            // the store looks at the labels again in the transaction that would reject it.
+            let kept = if !crate::intake::same_labels(&w.labels, &m.labels) {
+                "its labels were changed".to_string()
+            } else {
+                let back = crate::commitment::withdraw(w, by, "a rephrasing that did not replace the record under review");
+                match self.store.commitments_apply(tenant, &[back], None).await {
+                    Ok(done) if !done.is_empty() => {
+                        self.working.drop_record(w.id);
+                        return Err(error::conflict(why));
+                    }
+                    Ok(_) => "it changed".to_string(),
+                    Err(e) => format!("{e:#}"),
+                }
             };
             tracing::warn!(memory = %w.id, "a rephrasing that replaced nothing was not rejected: {kept}");
-            Err(error::conflict(format!("{why}. Its new wording is stored as memory {} and could not be rejected ({kept}); review that record too", w.id)))
+            Err(error::conflict(format!("{why}. Its new wording is stored as memory {} and was not rejected ({kept}); it needs a review of its own", w.id)))
         };
         // The reviewer was authorized for the labels, the scope and the subject of the record
         // under review. `w` was read again since the write: relabelled in between, it is no

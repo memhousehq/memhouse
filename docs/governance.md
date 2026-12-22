@@ -523,7 +523,7 @@ appended to `mh_audit`. Recalls are added when `audit_reads = true`.
 | `commitment.expire` | the retention pass (actor `system`) for a commitment past its due date, or a provider's principal for one whose object was deleted outside; written with the change | `reason` (`due`, `object_deleted`), `expired_at`, `due_at`, `cancelled_by` |
 | `commitment.reopen` | a provider's principal: the object that fulfilled a commitment is open again; the commitment stays fulfilled | `object`, `reopened_at` |
 | `commitment.accept` | a reviewer approved a commitment that waited for review: it is an open promise from then on | `due_at` |
-| `commitment.merge` | a reviewer reworded a commitment into another open one that was promised later: that one keeps the earlier time | `promised_at`, `was`, `replaces` (the reworded record) |
+| `commitment.reword` | a reviewer's new wording took the place of a commitment; on the record with the new wording (`commitment.accept` or `commitment.fulfil` instead, when that is what the review made of it) | `replaces` (the reworded record), `promised_at` (when the promise was made: the earlier time, if both records were promises) |
 | `commitment.refuse` | a reviewer's approval of an open commitment, refused: its connector confirms it | `reason` (`manual_fulfilment`), `action` |
 | `memory.rephrase` | a reviewer approved another wording of a candidate or a quarantined record (`POST /v1/review` with `content`); on the reviewed record, which is rejected | `replaced_by` (the record with the new wording), `from` (the state it was in), `reason`, `deduplicated` |
 | `session.login`, `session.logout` | the [console](console.md): a session opened with a key, and ended by its user | `key` (the id of the key that opened it), `expires_at` |
