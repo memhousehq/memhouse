@@ -47,7 +47,7 @@ impl Fake {
                     }
                 }
                 let (status, body) = r.lock().unwrap().pop_front().unwrap_or((599, "{}".into()));
-                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                let head = format!("HTTP/1.1 {status} X\r\nx-request-id: req_1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
                 sock.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
             }
         });
@@ -232,8 +232,9 @@ async fn refusals_of_the_plan_pause_the_queue_and_repeat_nothing() {
         json!({ "type": "response.failed", "response": { "error": { "code": "subscription_sharing_usage_limit_exceeded", "message": "PRIVATE" } } }),
     ]);
     for (status, body, says, waits) in [
-        (429, error("subscription_sharing_usage_limit_exceeded", "").to_string(), CHATGPT_USAGE, 900),
+        (429, error("subscription_sharing_usage_limit_exceeded", "").to_string(), "429, subscription_sharing_usage_limit_exceeded, request req_1", 900),
         (200, in_stream, CHATGPT_USAGE, 900),
+        (429, error("rate_limit_exceeded", "").to_string(), "slow down (429, rate_limit_exceeded, request req_1)", 30),
         (503, error("subscription_sharing_usage_unavailable", "").to_string(), "at the moment", 30),
         (403, error("subscription_sharing_user_not_eligible", "").to_string(), "API key", 900),
         (400, error("subscription_sharing_unsupported_capability", "model").to_string(), "gpt-6-luna", 900),

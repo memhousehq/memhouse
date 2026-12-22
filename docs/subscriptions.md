@@ -62,7 +62,8 @@ MemHouse does:
 | usable "without paying you" | part of the free core |
 
 - **See and limit it:** <https://chatgpt.com/settings/usage> shows what MemHouse used and lets you
-  set a weekly cap for it. The use counts toward your plan's limits.
+  set a weekly cap for it. The use counts toward your plan's limits, which all apps and Codex share:
+  on Plus a 5-hour and a weekly one. You need no credits for it.
 - **End it:** `memhouse enrich sign-out` revokes the access at OpenAI and deletes the tokens. With
   `--forget` you can sign in with another account afterwards. You can also disconnect MemHouse in
   ChatGPT, under Settings > Security and login.

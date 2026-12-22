@@ -432,11 +432,23 @@ fn error_code(v: &Value) -> Option<String> {
         .map(String::from)
 }
 
-/// A failed call: the status (0 inside a stream), the code, and the field it is about.
+/// A failed call: the status (0 inside a stream), the code, the field it is about, and OpenAI's id
+/// of the request, which its support asks for.
+#[derive(Default)]
 struct Refusal {
     status: u16,
     code: String,
     param: String,
+    request_id: String,
+}
+
+impl Refusal {
+    /// What to quote when a refusal has to be looked into.
+    fn details(&self) -> String {
+        let status = if self.status == 0 { String::new() } else { self.status.to_string() };
+        let request = if self.request_id.is_empty() { String::new() } else { format!("request {}", self.request_id) };
+        [status, self.code.clone(), request].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+    }
 }
 
 pub struct ChatGpt {
@@ -490,6 +502,7 @@ impl ChatGpt {
                 Err(_) => return Err(self.throttle.back_off("OpenAI can't be reached".into())),
             };
             let status = r.status();
+            let request_id = r.headers().get("x-request-id").and_then(|h| h.to_str().ok()).map(plain).unwrap_or_default();
             if status.as_u16() == 401 && refused.is_none() {
                 refused = Some(token);
                 continue;
@@ -503,19 +516,24 @@ impl ChatGpt {
             })?;
             if !status.is_success() {
                 let v: Value = serde_json::from_str(&text).unwrap_or_default();
-                return Err(self.refusal(Refusal { status: status.as_u16(), code: error_code(&v).unwrap_or_default(), param: param(&v["error"]) }));
+                return Err(self.refusal(Refusal { status: status.as_u16(), code: error_code(&v).unwrap_or_default(), param: param(&v["error"]), request_id }));
             }
-            return read_stream(&text).map_err(|r| self.refusal(r));
+            return read_stream(&text).map_err(|r| self.refusal(Refusal { request_id, ..r }));
         }
     }
 
     /// What a refusal means for the queue. The provider's own message is not repeated.
     fn refusal(&self, r: Refusal) -> anyhow::Error {
         let long = |m: String| self.throttle.pause(m, PAUSE);
+        let details = r.details();
         match (r.status, r.code.as_str()) {
-            (_, "subscription_sharing_usage_limit_exceeded") | (429, _) => {
-                long(format!("your ChatGPT plan's usage limit is reached, or the cap you set for MemHouse. Manage usage: {CHATGPT_USAGE}"))
-            }
+            // One code for the plan's 5-hour and weekly limits and the app's own cap.
+            (_, "subscription_sharing_usage_limit_exceeded") => long(format!(
+                "a usage limit is reached: your ChatGPT plan's 5-hour or weekly one, or the one set for MemHouse ({details}). \
+                 See which one, and when it resets: {CHATGPT_USAGE}"
+            )),
+            // Too many requests at once, not a used-up plan.
+            (429, _) => self.throttle.back_off(format!("OpenAI asks to slow down ({details})")),
             (_, "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" | "server_error") | (500..=599, _) => {
                 self.throttle.back_off("ChatGPT plan use is not available at the moment".into())
             }
@@ -527,19 +545,29 @@ impl ChatGpt {
             (_, "subscription_sharing_unsupported_capability") => long(format!("OpenAI does not accept {:?} on a ChatGPT plan: check [enrich.llm] extra", r.param)),
             (401, _) => long(format!("OpenAI does not accept the ChatGPT sign-in: {SIGN_IN_AGAIN}")),
             (403, code) => long(format!("OpenAI does not allow this use of the ChatGPT plan ({})", if code.is_empty() { "403" } else { code })),
-            (status, code) => anyhow::anyhow!("chatgpt failed ({status} {code}) without an answer"),
+            _ => anyhow::anyhow!("chatgpt failed ({details}) without an answer"),
         }
     }
 }
 
 fn param(e: &Value) -> String {
-    e["param"].as_str().filter(|p| p.len() <= 64 && p.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c))).unwrap_or_default().to_string()
+    plain(e["param"].as_str().unwrap_or_default())
+}
+
+/// A short machine-readable word from the service, or nothing: free text is not repeated (T13).
+fn plain(s: &str) -> String {
+    let word = s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.[]".contains(c));
+    if word {
+        s.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// The answer in a stream of Responses API events. Only `response.completed` is a success.
 fn read_stream(text: &str) -> Result<(String, LlmUsage), Refusal> {
     let mut answer = String::new();
-    let failed = |e: &Value| Refusal { status: 0, code: error_code(&json!({ "error": e })).unwrap_or_default(), param: param(e) };
+    let failed = |e: &Value| Refusal { code: error_code(&json!({ "error": e })).unwrap_or_default(), param: param(e), ..Refusal::default() };
     for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:")?.trim()).ok()) {
         match v["type"].as_str() {
             Some("response.output_text.delta") => answer.push_str(v["delta"].as_str().unwrap_or_default()),
@@ -550,19 +578,19 @@ fn read_stream(text: &str) -> Result<(String, LlmUsage), Refusal> {
                     answer = parts.filter(|c| c["type"] == "output_text").filter_map(|c| c["text"].as_str()).collect();
                 }
                 if answer.trim().is_empty() {
-                    return Err(Refusal { status: 0, code: "empty_answer".into(), param: String::new() });
+                    return Err(Refusal { code: "empty_answer".into(), ..Refusal::default() });
                 }
                 let n = |k: &str| r["usage"][k].as_u64().unwrap_or(0);
                 let usage = LlmUsage { prompt_tokens: n("input_tokens"), completion_tokens: n("output_tokens"), cost_usd: Some(0.0), cost_reported: false, ms: 0.0, attempts: 1 };
                 return Ok((answer, usage));
             }
             Some("response.failed") => return Err(failed(&v["response"]["error"])),
-            Some("response.incomplete") => return Err(Refusal { status: 0, code: "incomplete".into(), param: String::new() }),
+            Some("response.incomplete") => return Err(Refusal { code: "incomplete".into(), ..Refusal::default() }),
             Some("error") => return Err(failed(if v["error"].is_object() { &v["error"] } else { &v })),
             _ => {}
         }
     }
-    Err(Refusal { status: 0, code: "broken_off".into(), param: String::new() })
+    Err(Refusal { code: "broken_off".into(), ..Refusal::default() })
 }
 
 #[async_trait]
