@@ -3019,6 +3019,16 @@ impl Store for PgStore {
             .await?)
     }
 
+    async fn subjects_sampled(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT subject FROM mh_memory WHERE tenant = $1 AND status <> 'quarantined' AND kind <> 'working' GROUP BY subject ORDER BY max(created_at) DESC LIMIT $2",
+        )
+        .bind(tenant)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn representations(&self, tenant: &str, id: Uuid) -> anyhow::Result<(Option<Structured>, Vec<CodeRef>)> {
         let structured = sqlx::query("SELECT s.record_type, s.attrs FROM mh_structured s JOIN mh_memory m ON m.id = s.memory_id WHERE m.tenant = $1 AND s.memory_id = $2")
             .bind(tenant)
@@ -3620,9 +3630,22 @@ impl Store for PgStore {
         sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, tenant).await?;
+        // Under the tenant's lock, which every suite and policy write takes: nothing changes
+        // between these conditions and the approval.
+        if let Some(gate) = gate {
+            let now: Vec<(String, String)> = sqlx::query_as("SELECT name, hash FROM mh_eval_suite WHERE tenant = $1").bind(tenant).fetch_all(&mut *tx).await?;
+            if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
+                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+            }
+            if let Some(base) = gate.compared_with {
+                if policy_base_on(&mut tx, tenant).await? != base {
+                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                }
+            }
+        }
         if !policy_approve_on(&mut tx, tenant, version, approver, compiled).await? {
             return Ok(false);
         }

@@ -401,6 +401,12 @@ path from 0.x data other than export and import.
     `max`, an absolute limit.
   - **Scoring.** Under a policy that holds commitments, the open and overdue commitments a
     recall lists first are no longer taken for the ranking's first hit when a replay scores
-    retrieval precision. Replays under other policies score as before.
+    retrieval precision. Replays under other policies score as before. Stored replays name
+    the scoring's version, and one that was scored another way is not a gate's reference.
+  - **The gate and the approval are one decision.** A policy approval is refused (`409`) if a
+    suite was registered, changed or removed, or another policy activated, after its gate
+    read them; before, a suite registered in that moment was not replayed.
+  - **A killed replay leaves nothing behind.** Its scratch tenant is noted before the first
+    write and erased by a later replay or retention pass.
   - The governance suite has 114 checks (109 apply on Lite): `template_ships_starter_suite`
     is new.

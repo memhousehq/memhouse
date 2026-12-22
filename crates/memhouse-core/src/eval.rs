@@ -43,6 +43,17 @@ pub const SUITE_FORMAT_CODE: u32 = 2;
 /// by tenant and subject (the replaying engine), never to a worker.
 pub const SCRATCH_MARK: &str = "~eval~";
 
+/// After this long a scratch tenant that is still noted is taken for abandoned (its replay was
+/// killed, or its erasure failed) and erased: far longer than any replay takes, since one
+/// that is still running would lose its records.
+const SCRATCH_ABANDONED_SECS: i64 = 24 * 3600;
+
+/// Where the store's state notes the scratch tenants of `tenant`'s replays that are not erased
+/// yet: a JSON object, each with the time (Unix seconds) its replay started.
+pub fn scratch_key(tenant: &str) -> String {
+    format!("eval.scratch.{tenant}")
+}
+
 /// What should become of a turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -423,7 +434,16 @@ pub struct Fingerprint {
     /// `correction_threshold` change what a replay stores without changing the policy.
     #[serde(default)]
     pub intake: String,
+    /// How replays are scored ([`SCORING`]): metrics of two versions are not comparable. 0
+    /// for a replay stored before it was recorded.
+    #[serde(default)]
+    pub scoring: u32,
 }
+
+/// The version of the scoring: raised with every change of what a metric counts, so that a
+/// replay scored another way is never the reference of a gate. 1: the open commitments a
+/// recall lists first are passed over when the first hit is looked for.
+pub const SCORING: u32 = 1;
 
 /// Why a suite was replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -809,7 +829,57 @@ impl Engine {
             ),
             reranker: self.reranker.as_ref().filter(|_| self.cfg.rerank.enabled).map(|_| self.cfg.rerank.model.clone()),
             intake: crate::engine::content_hash(&serde_json::to_string(&self.cfg.intake).unwrap_or_default())[..12].to_string(),
+            scoring: SCORING,
         }
+    }
+
+    /// Erase one scratch tenant. The engine must have a policy pinned for it.
+    async fn scratch_erase(&self, scratch: &str) -> anyhow::Result<()> {
+        self.forget_by(ForgetRequest { tenant: Some(scratch.into()), all: true, confirm: Some(scratch.into()), actor: Some("eval".into()), ..Default::default() }).await.map(drop)
+    }
+
+    /// Change the note of the tenant's scratch tenants and return it as it was before. A store
+    /// that keeps no state has no note.
+    async fn scratch_noted(&self, tenant: &str, change: impl Fn(&mut std::collections::BTreeMap<String, i64>)) -> anyhow::Result<std::collections::BTreeMap<String, i64>> {
+        if !self.store.keeps_state() {
+            return Ok(Default::default());
+        }
+        let key = scratch_key(tenant);
+        for attempt in 0..100u64 {
+            let current = self.store.state_get(&key).await?;
+            let before: std::collections::BTreeMap<String, i64> = match &current {
+                Some(c) => serde_json::from_str(c).map_err(|e| anyhow::anyhow!("the state {key} can't be read: {e}"))?,
+                None => Default::default(),
+            };
+            let mut after = before.clone();
+            change(&mut after);
+            if after == before || self.store.state_cas(&key, current.as_deref(), &serde_json::to_string(&after)?).await? {
+                return Ok(before);
+            }
+            // Another replay of the tenant changed it in between.
+            tokio::time::sleep(std::time::Duration::from_millis(attempt.min(20))).await;
+        }
+        anyhow::bail!("the state {key} kept changing")
+    }
+
+    /// Erase the scratch tenants that replays of `tenant` left behind: a replay that was killed
+    /// between its first write and its erasure leaves a copy of the suite's text, which for a
+    /// suite sampled from the tenant's memory is the tenant's data. Run before every replay
+    /// and by every retention pass. Returns how many were erased.
+    pub(crate) async fn eval_scratch_sweep(&self, tenant: &str) -> anyhow::Result<u64> {
+        let before = Utc::now().timestamp() - SCRATCH_ABANDONED_SECS;
+        let mut erased = 0;
+        for (scratch, _) in self.scratch_noted(tenant, |_| ()).await?.into_iter().filter(|(_, started)| *started < before) {
+            // Only a scratch tenant is ever erased here, whatever the state says.
+            anyhow::ensure!(scratch.starts_with(&format!("{tenant}{SCRATCH_MARK}")), "the state {} names {scratch}, which is no scratch tenant of {tenant}", scratch_key(tenant));
+            self.clone().with_policy_pin(&scratch, self.policy_for(tenant).await?).scratch_erase(&scratch).await?;
+            self.scratch_noted(tenant, |open| {
+                open.remove(&scratch);
+            })
+            .await?;
+            erased += 1;
+        }
+        Ok(erased)
     }
 
     /// Replay a suite under `policy` (the tenant's active policy when `None`) and score it. The
@@ -845,8 +915,18 @@ impl Engine {
             Some(p) => p,
             None => self.policy_for(tenant).await?,
         };
-        let id = Uuid::now_v7();
+        let (id, start_at) = (Uuid::now_v7(), Utc::now().timestamp());
         let scratch = format!("{tenant}{SCRATCH_MARK}{}", &id.simple().to_string()[20..]);
+        // What an earlier replay left behind when it was killed goes first. Then this one is
+        // noted before its first write, so that whatever ends it, its copy of the suite's
+        // text is found and erased.
+        if let Err(e) = self.eval_scratch_sweep(tenant).await {
+            tracing::warn!("erasing what earlier replays of tenant {tenant} left behind failed; the next replay or retention pass tries again: {e:#}");
+        }
+        self.scratch_noted(tenant, |open| {
+            open.insert(scratch.clone(), start_at);
+        })
+        .await?;
         // The scratch tenant runs the policy being evaluated; its records carry that version.
         self.store.policy_put(&policy.line()).await?;
         // No recall explanation is kept: it is written off the request path and could land
@@ -870,8 +950,15 @@ impl Engine {
             }
         }))
         .await;
-        let erased =
-            engine.forget_by(ForgetRequest { tenant: Some(scratch.clone()), all: true, confirm: Some(scratch.clone()), actor: Some("eval".into()), ..Default::default() }).await;
+        let erased = match engine.scratch_erase(&scratch).await {
+            Ok(()) => self
+                .scratch_noted(tenant, |open| {
+                    open.remove(&scratch);
+                })
+                .await
+                .map(drop),
+            e => e,
+        };
         let mut counts = EvalCounts::default();
         let (mut per_conversation, mut outcomes) = (vec![], vec![]);
         for r in replayed.into_iter().flatten() {
@@ -1289,8 +1376,8 @@ impl Engine {
         let subjects: Vec<String> = if opts.subjects.is_empty() {
             // The tenant's most recently written subjects. A replay's own subjects (`eval:`)
             // are in scratch tenants only, so none is among them.
-            let all = self.store.subjects(tenant, if opts.prefix.is_some() { 100_000 } else { opts.limit }).await?;
-            all.into_iter().map(|(s, _)| s).filter(|s| opts.prefix.as_deref().is_none_or(|p| s.starts_with(p))).take(opts.limit).collect()
+            let all = self.store.subjects_sampled(tenant, if opts.prefix.is_some() { 100_000 } else { opts.limit }).await?;
+            all.into_iter().filter(|s| opts.prefix.as_deref().is_none_or(|p| s.starts_with(p))).take(opts.limit).collect()
         } else {
             let mut seen = std::collections::HashSet::new();
             opts.subjects.iter().filter(|s| seen.insert(s.as_str())).take(opts.limit).cloned().collect()
@@ -1376,26 +1463,12 @@ impl Engine {
         Ok(run)
     }
 
-    /// The regression gate for a policy change (QUAL-05): replay every suite of the tenant under
-    /// the active policy and under `candidate`, on the same items, and compare. Both runs are
-    /// stored. `None` when the tenant has no suite or the gate is turned off.
-    pub async fn eval_gate_policy(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
-        if !self.cfg.eval.gate {
-            return Ok(None);
-        }
-        let suites = self.store.eval_suites(tenant).await?;
-        if suites.is_empty() {
-            return Ok(None);
-        }
-        let active = self.policy_for(tenant).await?;
-        self.eval_gate_between(tenant, active, candidate, &suites).await
-    }
-
-    /// The regression gate between two policies the caller names, over the suites the caller
-    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
-    /// or registered for the tenant by now. For a caller that commits the change under the
-    /// condition that both still are the tenant's (a template command). `None` when `suites`
-    /// is empty or the gate is turned off.
+    /// The regression gate for a policy change (QUAL-05), between two policies the caller
+    /// names and over the suites the caller read: `suites` are replayed under `active` and
+    /// under `candidate`, on the same items, whatever is active or registered for the tenant
+    /// by now. Both runs are stored. The caller commits the change under the condition that
+    /// both still are the tenant's (an approval, a template command). `None` when `suites` is
+    /// empty or the gate is turned off.
     pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
@@ -1436,7 +1509,9 @@ impl Engine {
         for s in &suites {
             // The reference: the last replay of these items that did not belong to a failed
             // gate, however many failed ones came after it, so a failed gate fails again.
-            let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?;
+            // One that was scored another way says nothing about this one: this replay is
+            // then the first reference.
+            let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?.filter(|r| r.fingerprint.scoring == SCORING);
             let now = self.eval_replay(tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let compared = last.is_some();
             if let Some(last) = last {
