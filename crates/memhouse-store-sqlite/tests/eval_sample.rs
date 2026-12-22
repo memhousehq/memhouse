@@ -250,9 +250,10 @@ async fn a_replay_scored_another_way_is_not_a_reference() {
     (old.id, old.created_at) = (uuid::Uuid::now_v7(), chrono::Utc::now());
     e.store.eval_run_put(&old).await.unwrap();
     assert!(e.eval_gate_now(T).await.unwrap().is_some(), "the newer replay hid the reference");
-    e.eval_gate_between(T, running.clone(), running, &suites).await.unwrap().unwrap();
-    // The policy gate reused this engine's own replay, so it stored one more, not two.
-    assert_eq!(e.store.eval_runs(T, Some("one"), 50).await.unwrap().len(), 6);
+    // The policy gate reuses this engine's own replay and stores none; the candidate's is the
+    // caller's to store, with what became of the change.
+    let (_, replays) = e.eval_gate_between(T, running.clone(), running, &suites).await.unwrap().unwrap();
+    assert_eq!((replays.len(), e.store.eval_runs(T, Some("one"), 50).await.unwrap().len()), (1, 5));
 }
 
 /// Embeds what is written, and never answers a question: a replay stops there, with its turns
@@ -320,6 +321,21 @@ async fn what_a_killed_replay_left_is_erased() {
         assert_eq!(scratch_rows(), 0, "by a replay: {by_replay}");
         assert_eq!(e.store.state_get(&scratch_key(T)).await.unwrap().as_deref(), Some("{}"));
     }
+
+    // A sweep that can't erase everything (here a legal hold keeps a record) keeps the note,
+    // and the next pass finishes, not one a day later.
+    let mut held = write("eval:c1", MemoryKind::Semantic, "The harbour office keeps its lease papers in the northern vault.");
+    held.tenant = Some(left.clone());
+    pinned.remember(held).await.unwrap();
+    let hold = e.hold_place(&left, "tenant", "", "a test", "ops:ada").await.unwrap();
+    e.store.state_put(&scratch_key(T), &long_ago).await.unwrap();
+    e.retention_run(Default::default()).await.unwrap();
+    assert_eq!(scratch_rows(), 1);
+    assert_eq!(e.store.state_get(&scratch_key(T)).await.unwrap(), Some(serde_json::json!({ &left: 0 }).to_string()));
+    e.hold_release(&left, hold.id, "ops:ada").await.unwrap();
+    e.retention_run(Default::default()).await.unwrap();
+    assert_eq!(scratch_rows(), 0);
+    assert_eq!(e.store.state_get(&scratch_key(T)).await.unwrap().as_deref(), Some("{}"));
 
     // A note that names anything but a scratch tenant of this one erases nothing.
     e.remember(write("customer:9", MemoryKind::Semantic, "The quarry office keeps its invoices in the northern archive.")).await.unwrap();
