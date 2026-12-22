@@ -723,8 +723,9 @@ impl Engine {
     /// as it is now, and moved in the transaction that retires it.
     async fn reword(&self, tenant: &str, m: &Memory, w: &Memory, written: &RememberResult, by: &str, reason: Option<&str>) -> anyhow::Result<ReviewResult> {
         // A wording that was not taken into use is not left in the queue as a second promise.
-        // Where it could not be taken back (its connector fulfilled it meanwhile), the answer
-        // says that it is there: two records for one promise are then the reviewer's to settle.
+        // No connector settles it before it is in use ([`Engine::commitments_linked`]). Where it
+        // could not be taken back all the same (another reviewer decided on it), the answer says
+        // that it is there.
         let undo = |why: String| async move {
             if written.deduplicated {
                 return Err(error::conflict(why));
