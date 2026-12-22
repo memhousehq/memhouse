@@ -250,10 +250,11 @@ async fn a_replay_scored_another_way_is_not_a_reference() {
     (old.id, old.created_at) = (uuid::Uuid::now_v7(), chrono::Utc::now());
     e.store.eval_run_put(&old).await.unwrap();
     assert!(e.eval_gate_now(T).await.unwrap().is_some(), "the newer replay hid the reference");
-    // The policy gate reuses this engine's own replay and stores none; the candidate's is the
-    // caller's to store, with what became of the change.
     let (_, replays) = e.eval_gate_between(T, running.clone(), running, &suites).await.unwrap().unwrap();
-    assert_eq!((replays.len(), e.store.eval_runs(T, Some("one"), 50).await.unwrap().len()), (1, 5));
+    // The policy gate reused this engine's own replay, so it stored one more, not two: the
+    // candidate's, which is no reference until the change is committed.
+    let runs = e.store.eval_runs(T, Some("one"), 50).await.unwrap();
+    assert_eq!((runs.len(), runs[0].id, runs[0].gate_passed), (6, replays[0], Some(false)));
 }
 
 /// Embeds what is written, and never answers a question: a replay stops there, with its turns
@@ -328,7 +329,14 @@ async fn what_a_killed_replay_left_is_erased() {
     held.tenant = Some(left.clone());
     pinned.remember(held).await.unwrap();
     let hold = e.hold_place(&left, "tenant", "", "a test", "ops:ada").await.unwrap();
-    e.store.state_put(&scratch_key(T), &long_ago).await.unwrap();
+    // (Another one, after it by name, is erased all the same.)
+    let other = format!("{left}z");
+    let mut free = write("eval:c1", MemoryKind::Semantic, "The harbour office keeps its lease papers in the northern vault.");
+    free.tenant = Some(other.clone());
+    e.clone().with_policy_pin(&other, e.policy_for(T).await.unwrap()).remember(free).await.unwrap();
+    assert_eq!(scratch_rows(), 2);
+    let two_days_ago = chrono::Utc::now().timestamp() - 2 * 86_400;
+    e.store.state_put(&scratch_key(T), &serde_json::json!({ &left: two_days_ago, &other: two_days_ago }).to_string()).await.unwrap();
     e.retention_run(Default::default()).await.unwrap();
     assert_eq!(scratch_rows(), 1);
     assert_eq!(e.store.state_get(&scratch_key(T)).await.unwrap(), Some(serde_json::json!({ &left: 0 }).to_string()));
