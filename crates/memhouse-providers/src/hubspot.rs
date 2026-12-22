@@ -191,9 +191,9 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         kind: KIND,
         objects: vec![
-            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported, settles: false },
-            ObjectType { name: "company", owns_subject: true, deletions: Deletions::Reported, settles: false },
-            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "contact", owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false },
+            ObjectType { name: "company", owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false },
+            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported, settles: false, public_only: false },
         ],
         default_base_url: Some(DEFAULT_BASE_URL),
     }
