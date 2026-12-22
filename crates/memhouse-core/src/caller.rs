@@ -704,7 +704,8 @@ impl Caller {
 
     /// Apply what a connector reported about an outside object to the commitments that name
     /// it (TR-TPL-05), as this caller: each commitment is changed only if the authorizer lets
-    /// the caller write in its subject, under its labels and scope, as it would a revision.
+    /// the caller write in its subject, under its labels and scope, as it would a revision,
+    /// and commit there: an agent that only proposes settles nothing.
     /// One the caller may not change is left as it is and counted in `refused`; the refusal
     /// is audited by the authorizer (`access.denied`), as every refused write is. `found` is
     /// what [`Engine::commitments_linked`] read for `req`.
@@ -783,12 +784,19 @@ impl Caller {
         for m in batch.iter().filter(|m| m.tenant == self.tenant()) {
             let a = AccessRequest::new(Operation::Revise).record(m);
             match self.decide(&a).await {
-                // Like a revision: not one the decision's own limits hide. That refusal is
-                // audited here, since the authorizer allowed the operation.
-                Ok(d) if d.visible(m) => allowed.push(m.id),
+                // Like a revision: not one the decision's own limits hide. And there is no
+                // proposing here: a settlement takes effect at once, so one whose writes are
+                // proposals (GOV-08) settles nothing. Both refusals are audited here, since the
+                // authorizer allowed the operation.
+                Ok(d) if d.visible(m) && !d.propose_only => allowed.push(m.id),
                 Ok(d) => {
-                    let hidden = Decision { allowed: false, rule: "visibility".into(), reasons: vec!["the record is outside what this decision lets the caller see".into()], ..d };
-                    self.denied(&a, &hidden).await;
+                    let (rule, why) = if d.visible(m) {
+                        ("propose_only", "the caller's writes are proposals; settling a commitment commits it")
+                    } else {
+                        ("visibility", "the record is outside what this decision lets the caller see")
+                    };
+                    let refused = Decision { allowed: false, rule: rule.into(), reasons: vec![why.into()], ..d };
+                    self.denied(&a, &refused).await;
                 }
                 Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
                 Err(e) => return Err(e),
