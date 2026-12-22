@@ -373,12 +373,23 @@ async fn another_account_under_the_same_name_settles_nothing_promised_before_it(
     w.sync().await;
     let subject = format!("zendesk:user:{user}");
     let bot = w.agent("agent:support-bot", &["zendesk:*"]).await;
-    let before = bot.remember(promise(&subject, "We will refund the March invoice.", Some(&ticket))).await.unwrap().id;
+    let due = commitment::stamp(chrono::Utc::now() + chrono::Duration::days(3));
+    let promise = |text: &str| {
+        let mut p = promise(&subject, text, Some(&ticket));
+        p.metadata.as_mut().unwrap()["commitment"]["due_at"] = json!(due);
+        p
+    };
+    let before = bot.remember(promise("We will refund the March invoice.")).await.unwrap().id;
 
     w.syncer.remove(None, "zendesk", "admin:test").await.unwrap();
     w.add(&[]).await;
-    let after = bot.remember(promise(&subject, "We will send a corrected invoice.", Some(&ticket))).await.unwrap().id;
-    // The one from before in other words is still the one from before.
+    let after = bot.remember(promise("We will send a corrected invoice.")).await.unwrap().id;
+    // The one from before is not made one with a promise about the new account's ticket, not
+    // even with the same text, reference and due date.
+    let as_new = json!({ "id": before, "action": "commit", "content": "We will send a corrected invoice." });
+    let refused = w.engine.caller(Identity::operator(&w.engine.cfg, "admin:test")).review(serde_json::from_value(as_new).unwrap()).await.unwrap_err();
+    assert!(refused.to_string().contains("another account"), "{refused}");
+    // In other words of its own it is still the one from before.
     let review = serde_json::from_value(json!({ "id": before, "action": "commit", "content": "We will refund the March invoice in full." })).unwrap();
     let before = w.engine.caller(Identity::operator(&w.engine.cfg, "admin:test")).review(review).await.unwrap().id;
     w.account.catch_up();

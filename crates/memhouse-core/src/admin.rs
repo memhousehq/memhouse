@@ -705,6 +705,16 @@ impl Engine {
         Ok(ReviewResult { id: written.id, status, superseded: written.superseded, rephrased_from: Some(m.id) })
     }
 
+    /// Whether the object two commitments name is of one account: a provider's name can be
+    /// given to another account once its provider was removed, and what was promised before it
+    /// was added again means the former one ([`crate::commitment::SettleRequest::since`]).
+    async fn one_account(&self, tenant: &str, a: &Memory, b: &Memory) -> anyhow::Result<bool> {
+        let Some(r) = crate::commitment::reference(a) else { return Ok(true) };
+        let Some(p) = self.store.provider_get(tenant, &r.provider).await? else { return Ok(true) };
+        let since = |m: &Memory| crate::commitment::promised_at(m) >= p.created_at;
+        Ok(since(a) == since(b))
+    }
+
     /// The last step of rephrasing a commitment held until fulfilled (TR-TPL-05): the new
     /// wording `w` takes the place of the reviewed record, accepted as a promise, and fulfilled
     /// if a connector confirmed it while it waited. The confirmation is taken from the record
@@ -725,6 +735,13 @@ impl Engine {
         if written.deduplicated && !crate::commitment::same_promise(&old, w) {
             return undo(format!(
                 "the rephrased text is the text of memory {}, a promise about another object or with another due date; the record under review is unchanged (use another wording, or review the two on their own)",
+                w.id
+            ))
+            .await;
+        }
+        if written.deduplicated && !self.one_account(tenant, &old, w).await? {
+            return undo(format!(
+                "the rephrased text is the text of memory {}, a promise about an object of another account under the same provider name; the record under review is unchanged (use another wording, or review the two on their own)",
                 w.id
             ))
             .await;
