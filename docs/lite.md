@@ -226,20 +226,21 @@ Things to know:
 
 ## Footprint and performance
 
-Measured through the engine (gate, intake queue, audit, fusion) on a laptop, with
-`memhouse bench footprint` ([benchmarks.md](benchmarks.md#lite-profile)). The requirement
-figures are for the store and the binary; a local embedding model has its own budget.
+Measured through the engine (gate, intake queue, audit, fusion) on a laptop on 28 November
+2026, with `memhouse bench footprint` ([benchmarks.md](benchmarks.md#lite-profile)). The
+requirement figures are for the store and the binary; a local embedding model has its own
+budget.
 
 | Requirement | Target | Measured at 100,000 memories |
 |---|---|---|
-| Binary, without models | ≤ 100 MB | 60.5 MB |
-| Resident memory | ≤ 256 MB | 52 MB |
-| Recall p95 on a 10,000-memory subject | ≤ 50 ms | 35.5 ms |
-| Write acknowledgement p95 | ≤ 20 ms | 3.8 ms, one write at a time |
+| Binary, without models | ≤ 100 MB | 68.1 MB |
+| Resident memory | ≤ 256 MB | 53 MB |
+| Recall p95 on a 10,000-memory subject | ≤ 50 ms | 34.7 ms (p50 34.1) |
+| Write acknowledgement p95 | ≤ 20 ms | 5.0 ms (p50 3.1), one write at a time |
 | A gated memory is recallable | ≤ 2 s | 97 ms p95 |
 
-- **Bursts of writes** are acknowledged more slowly (123 ms at p95 for 200 back-to-back writes
-  on a large subject): Lite has one writer.
+- **Bursts of writes** are acknowledged more slowly (94 ms at p95, p50 33 ms, for 200
+  back-to-back writes on a 10,000-memory subject): Lite has one writer.
 - **Local model** (the default): a command that loads it peaked at about 850 MB of resident
   memory on a macOS laptop (21 November 2026, one session, which is why Lite sets
   `[embedding] sessions = 1`; with the automatic four sessions it was 1.6 GB). The technology

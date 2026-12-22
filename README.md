@@ -34,6 +34,14 @@ That's the whole setup. There are no API keys to obtain and no cloud account. Em
 From nothing to a first recall, on Linux (x86_64 or arm64, glibc 2.39 or newer: Ubuntu 24.04,
 Debian 13) or macOS on Apple silicon. Needs `curl`; no database, no Docker, no account.
 
+> **Until 2.0.0 is released,** the first two commands below have nothing to download. Install the
+> published pre-release with these two instead, then go on from `export PATH`:
+>
+> ```bash
+> curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh &&
+>   sh install.sh --version 2.0.0-rc.3
+> ```
+
 <!-- quickstart:begin -->
 ```bash
 curl -fsSLO https://github.com/memhousehq/memhouse/releases/latest/download/install.sh
@@ -65,8 +73,10 @@ exact commands run in a clean container on every change, with a ten-minute limit
 | From source | `cargo install --path crates/memhouse-cli --locked` | Rust 1.94+ |
 
 Each of these, with its options and how to verify what you downloaded, is in the
-[install guide](docs/install.md). Packages are published from version 2.0.0 on; until that
-release is out, build from source.
+[install guide](docs/install.md). Version 2.0.0 is not released yet: only its release
+candidate 2.0.0-rc.3 is published, as a pre-release ([status](docs/install.md)). Until 2.0.0 is
+out, the `releases/latest` link, Homebrew and the image's `latest` tag have nothing to install.
+Install the pre-release by name, as the [quickstart](#quickstart) shows, or build from source.
 
 Docker is needed only for `memhouse up`. With your own Postgres, use `memhouse init --database-url postgres://...` instead; with no database at all, `memhouse up --lite` runs the same engine on one SQLite file ([the Lite profile](docs/lite.md)).
 
@@ -214,19 +224,19 @@ Current results on a laptop CPU, no LLM in the loop (details and baselines in [d
 
 | Dataset | session recall_all@5 | session recall_all@10 | session nDCG@10 | recall p50 / p95 |
 |---|---|---|---|---|
-| LongMemEval_S (470 scored) | 91.3 | 96.2 | 94.1 | 26 / 37 ms |
-| LoCoMo (1,536 scored) | 78.8 | 87.5 | 78.6 | 35 / 42 ms |
+| LongMemEval_S (470 scored) | 91.7 | 97.2 | 94.6 | 37 / 50 ms |
+| LoCoMo (1,536 scored) | 78.8 | 87.6 | 78.7 | 40 / 55 ms |
 
-On the harder 500-session LongMemEval_M split (all 500 questions) MemHouse scores 74.5 / 84.7 / 80.2, against 76.2 / 86.2 / 65.8 for the best retriever in the LongMemEval paper (Contriever + LLM-extracted keys): on par for recall, ahead on ranking.
+On the harder 500-session LongMemEval_M split (470 of its 500 questions scored) MemHouse scores 73.6 / 84.3 / 80.4, against 76.2 / 86.2 / 65.8 for the best retriever in the LongMemEval paper (Contriever + LLM-extracted keys): close on recall (inside the confidence interval), well ahead on ranking.
 
 End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 
 | Benchmark | Answer model | MemHouse | Published (same answer model) | Enrichment cost |
 |---|---|---|---|---|
-| LongMemEval_S, 500 q | GPT-4o | **86.0** | Mastra 84.2, Supermemory 81.6, Emergence 81.3, Zep 71.2 | $1.54 for 21k sessions |
-| LoCoMo, 1,540 q | GPT-4o-mini | **83.7** | Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+| LongMemEval_S, 500 q | GPT-4o | **88.6** | Mastra 84.2, Supermemory 81.6, Emergence 81.3, Zep 71.2 | about $1.90 for 23,838 sessions |
+| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
 
-Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00007 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
+Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00008 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
 
 ## Configuration
 
@@ -237,13 +247,13 @@ Enrichment is optional and asynchronous: ingest stores rounds and queues a job; 
 provider = "local"               # or "openai" for any OpenAI-compatible /embeddings endpoint (OpenAI, Ollama, vLLM)
 model = "bge-small-en-v1.5"      # dimension is fixed per database
 [rerank]
-enabled = false                  # cross-encoder reranking (jina-reranker-v1-turbo-en, top 20): better ordering, ~+0.9 s per recall on CPU
+enabled = false                  # cross-encoder reranking (jina-reranker-v1-turbo-en, top 20): better ordering, ~1.6 s per recall on CPU, one at a time (~6 s with four at once)
 [memory]
 template = "support"             # personal | coding | support | sales | success
 default_subject = "customer:unknown"
 query_analysis = true            # date-aware recall: time-window probe (window_weight = 0.15, window_top = 3, window_top_weight = 1.0)
 [enrich]
-enabled = false                  # async LLM fact extraction: ingest queues a job, workers add dated facts (~$0.00007 per session)
+enabled = false                  # async LLM fact extraction: ingest queues a job, workers add dated facts (~$0.00008 per session)
 workers = 8
 llm = { base_url = "https://openrouter.ai/api/v1", model = "qwen/qwen3.7-flash", api_key_env = "OPENAI_API_KEY" }
 max_cost_usd = 0.0               # stop calling the LLM after this much spend per process (0 = no limit)
