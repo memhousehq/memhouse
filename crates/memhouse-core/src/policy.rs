@@ -1671,15 +1671,20 @@ impl Engine {
         self.store.policy_put(&compiled.line()).await?;
         // QUAL-05: a policy that degrades the tenant's suites is not promoted.
         let (gate, report) = self.policy_gate(tenant, version, &compiled).await?;
-        if let Some(report) = report {
+        let mut replays = vec![];
+        if let Some((report, of_candidate)) = report {
             let detail = json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
             if !report.passed {
+                self.eval_gate_settle(of_candidate, false).await;
                 self.store.audit(approver, "policy.refuse", tenant, None, None, json!({ "version": version, "reason": "regression_gate", "gate": detail })).await?;
                 return Err(error::conflict(format!("policy v{version} is not approved: {}", report.text(false))));
             }
             self.store.audit(approver, "policy.gate", tenant, None, None, detail).await?;
+            replays = of_candidate;
         }
-        if !self.policy_source.approve(tenant, version, approver, &compiled.version, gate.as_ref()).await? {
+        let approved = self.policy_source.approve(tenant, version, approver, &compiled.version, gate.as_ref()).await;
+        self.eval_gate_settle(replays, matches!(approved, Ok(true))).await;
+        if !approved? {
             return Err(error::conflict(format!("policy v{version} was approved meanwhile")));
         }
         self.policies.invalidate(tenant);
@@ -1690,7 +1695,12 @@ impl Engine {
     /// The regression gate of an approval: `candidate` against the policy running now, over
     /// the tenant's suites, and what both were, for the approval to be written under. No
     /// condition with the gate turned off, and no report without a suite.
-    async fn policy_gate(&self, tenant: &str, version: u32, candidate: &CompiledPolicy) -> anyhow::Result<(Option<GateInputs>, Option<crate::eval::GateReport>)> {
+    async fn policy_gate(
+        &self,
+        tenant: &str,
+        version: u32,
+        candidate: &CompiledPolicy,
+    ) -> anyhow::Result<(Option<GateInputs>, Option<(crate::eval::GateReport, Vec<crate::eval::EvalRun>)>)> {
         if !self.cfg.eval.gate {
             return Ok((None, None));
         }
