@@ -931,7 +931,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 lease_until: None,
                 ..p.clone()
             };
-            let configured = store.provider_configure(&stale, &audit("provider.add")).await?;
+            let configured = store.provider_configure(&stale, false, &audit("provider.add")).await?;
             let untouched = |m: &ProviderRecord| before.as_ref().is_some_and(|b| m.state == b.state && m.lease_until == b.lease_until && m.lease_until == anew && m.next_due_at == b.next_due_at);
             let off = store.provider_set_enabled(t, "kit-crm", false, now, &audit("provider.disable")).await?;
             let not_due = store.provider_claim_due(now + chrono::Duration::days(1), 300).await?.is_none();
@@ -951,9 +951,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // call is refused and writes nothing, also not the rest of that configuration.
             let other_prefix = ProviderRecord { config: ProviderConfig { subject_prefix: "elsewhere:".into(), interval_secs: Some(77), ..p.config.clone() }, ..p.clone() };
             let other_kind = ProviderRecord { kind: "zendesk".into(), config: ProviderConfig { interval_secs: Some(78), ..p.config.clone() }, ..p.clone() };
-            let refused_prefix = store.provider_configure(&other_prefix, &audit("provider.add")).await;
-            let refused_kind = store.provider_configure(&other_kind, &audit("provider.add")).await;
+            let refused_prefix = store.provider_configure(&other_prefix, false, &audit("provider.add")).await;
+            let refused_kind = store.provider_configure(&other_kind, false, &audit("provider.add")).await;
+            // Its account is not changed either where the caller says so; it may be otherwise.
+            let other_account = ProviderRecord { config: ProviderConfig { base_url: Some("https://other.example.test".into()), ..configured.config.clone() }, ..configured.clone() };
+            let refused_account = store.provider_configure(&other_account, true, &audit("provider.add")).await;
+            let same_account = store.provider_configure(&configured, true, &audit("provider.add")).await.is_ok_and(|m| m.config == configured.config);
             let admin = admin
+                && same_account
+                && refused_account.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict)
                 && refused_prefix.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict)
                 && refused_kind.is_err()
                 && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.config == configured.config && m.kind == "hubspot");

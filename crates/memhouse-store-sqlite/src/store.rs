@@ -815,8 +815,13 @@ impl Store for SqliteStore {
         self.provider_save(p, audit)
     }
 
-    async fn provider_configure(&self, p: &memhouse_core::provider::ProviderRecord, audit: &AuditEntry) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
-        self.provider_change(p, audit)
+    async fn provider_configure(
+        &self,
+        p: &memhouse_core::provider::ProviderRecord,
+        same_account: bool,
+        audit: &AuditEntry,
+    ) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
+        self.provider_change(p, same_account, audit)
     }
 
     async fn provider_set_enabled(

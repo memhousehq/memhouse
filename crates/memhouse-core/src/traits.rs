@@ -965,8 +965,14 @@ pub trait Store: Send + Sync {
     /// its principal's subjects are built on them): a row that has another of either is
     /// refused with a conflict and nothing is written. The store decides this in the
     /// statement that writes, so of two calls at once for a new provider the second is held
-    /// to what the first stored.
-    async fn provider_configure(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::provider::ProviderRecord> {
+    /// to what the first stored. With `_same_account` the same holds for its `base_url`: a
+    /// provider whose objects settle commitments (TR-TPL-05) stays with its account.
+    async fn provider_configure(
+        &self,
+        _p: &crate::provider::ProviderRecord,
+        _same_account: bool,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<crate::provider::ProviderRecord> {
         anyhow::bail!("this store keeps no context providers")
     }
     /// Turn a provider's scheduled syncs on or off, with the audit event in the same
