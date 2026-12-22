@@ -1081,3 +1081,23 @@ async fn a_settlement_hidden_from_the_settler_is_audited_as_denied() {
     let denied = audits(&e, "access.denied").await;
     assert_eq!((denied.len(), denied[0].detail["rule"].as_str(), denied[0].subject.as_deref()), (1, Some("visibility"), Some(CUSTOMER)));
 }
+
+/// The last digits of this id pass for a card number. Metadata points at records by id, so
+/// redacting one would cut the link (GOV-05); a card number beside it is redacted as ever.
+#[tokio::test]
+async fn an_id_of_a_record_in_metadata_is_not_taken_for_a_card_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), None).await;
+    let id = "01a29cc2-04b8-73c1-8293-989773815223";
+    let r = e
+        .remember(RememberRequest {
+            metadata: Some(json!({ "see": id, "all": [id], "note": format!("{id} 4111 1111 1111 1111") })),
+            ..promise(CUSTOMER, "We will call back.", json!({ "ref": "zendesk:ticket:11" }))
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.redactions, ["card"]);
+    let m = stored(&e, &r).await.metadata;
+    assert_eq!((m["see"].as_str(), m["all"][0].as_str()), (Some(id), Some(id)));
+    assert!(!m["note"].as_str().unwrap().contains("4111"), "{m}");
+}
