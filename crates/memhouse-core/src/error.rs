@@ -25,6 +25,9 @@ pub enum ErrorCode {
     /// A dependency is down for now (the intake queue, the database): retry later (503, with
     /// `Retry-After`). Nothing was written (PERF-07).
     Unavailable,
+    /// The tenant's storage quota is reached: new writes are refused until records are
+    /// deleted or the quota is raised (507). Reads and deletions work (ECON-06).
+    QuotaExceeded,
 }
 
 impl ErrorCode {
@@ -37,6 +40,7 @@ impl ErrorCode {
             ErrorCode::Conflict => "conflict",
             ErrorCode::Internal => "internal",
             ErrorCode::Unavailable => "unavailable",
+            ErrorCode::QuotaExceeded => "quota_exceeded",
         }
     }
 
@@ -49,6 +53,7 @@ impl ErrorCode {
             ErrorCode::Conflict => 409,
             ErrorCode::Internal => 500,
             ErrorCode::Unavailable => 503,
+            ErrorCode::QuotaExceeded => 507,
         }
     }
 }
@@ -91,6 +96,10 @@ pub fn conflict(message: impl Into<String>) -> anyhow::Error {
 
 pub fn unavailable(message: impl Into<String>) -> anyhow::Error {
     Coded { code: ErrorCode::Unavailable, message: message.into() }.into()
+}
+
+pub fn quota_exceeded(message: impl Into<String>) -> anyhow::Error {
+    Coded { code: ErrorCode::QuotaExceeded, message: message.into() }.into()
 }
 
 /// The code of an error: its [`Coded`] when it has one, else read from validation messages that

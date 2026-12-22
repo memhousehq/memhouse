@@ -1488,6 +1488,10 @@ pub struct EnrichOutcome {
     /// The session was unsure enough for the large model, but the tenant's share was used up.
     #[serde(default)]
     pub capped: bool,
+    /// Why the tenant's budget kept the large model from reading the session (ECON-06);
+    /// absent when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1499,6 +1503,10 @@ pub struct EnrichStatus {
     /// Age of the oldest pending job, in seconds (queue lag).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_pending_secs: Option<f64>,
+    /// Jobs put back to wait by the tenant's budget or storage quota (ECON-06, since 1.17):
+    /// not counted in `pending` while they wait.
+    #[serde(default)]
+    pub deferred: i64,
 }
 
 /// Commit or reject a candidate (`POST /v1/review`, GOV-08, GOV-11).

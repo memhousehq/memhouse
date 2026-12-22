@@ -22,14 +22,24 @@ DEFAULT_URL = "http://127.0.0.1:7077"
 _SDK_VERSION = "2.0.0"
 
 # What a status means when the body carries no `code` (docs/api.md, Errors).
-_STATUS_CODES = {400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found", 409: "conflict", 500: "internal", 503: "unavailable"}
+_STATUS_CODES = {
+    400: "invalid_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    500: "internal",
+    503: "unavailable",
+    507: "quota_exceeded",
+}
 
 
 class MemHouseError(Exception):
     """An error answer from the API, or a request that never got one.
 
     `code` is the API's stable error code (`invalid_request`, `unauthorized`, `forbidden`,
-    `not_found`, `conflict`, `internal`, `unavailable`): branch on it, never on the message.
+    `not_found`, `conflict`, `internal`, `unavailable`, and since API 1.17
+    `quota_exceeded`): branch on it, never on the message.
     `status` is the HTTP status, 0 when no answer arrived (`code` is then `transport`).
     """
 

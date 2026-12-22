@@ -396,3 +396,31 @@ path from 0.x data other than export and import.
     retrieval precision. Replays under other policies score as before.
   - The governance suite has 114 checks (109 apply on Lite): `template_ships_starter_suite`
     is new.
+- Usage meter and tenant budgets (API 1.17.0, schema version 15; `docs/economics.md`).
+  - **Usage meter.** Per tenant, principal and hour: memory operations by kind and outcome,
+    model calls with their tokens and cost by purpose and tier, the tokens recall injected,
+    what the tenant stores, and two estimates (tokens and turns avoided) reported with their
+    inputs. Counted in memory and added to the database every `[usage] flush_secs`; a
+    process that dies loses at most that interval. It holds no content and no query text.
+    Read with `GET /v1/usage` (preview, `ops:read`) and `memhouse usage`. A model call that
+    reports tokens and no cost is counted as unpriced, never as free.
+  - **Budgets and quotas.** A tenant can have a model budget per period and quotas on the
+    records and content bytes it stores: `[budgets]` for the defaults, `memhouse budget set`
+    for a tenant's own, audited with who and why. As spend nears the cap, consolidation is
+    deferred, then the large model is not used, then no model is called: extraction jobs wait
+    for the next period with the reason on their row, the write gate's model classifier is
+    replaced by its rules.
+    No governance step is skipped at any budget state. At a storage quota new writes answer
+    `507 quota_exceeded`; reads and deletions work.
+  - **Every chat-model call is now made within its tenant's budget**: its largest cost is
+    reserved in the database before the call and settled after it, so spend stops at the cap
+    with several workers and processes. This also holds with no budget set (the spend is
+    counted), and adds two small database writes to each model call. A database error on
+    the way means no model call. Give each chat model its price with the new
+    `input_usd_per_mtok` and `output_usd_per_mtok` keys of a model table.
+  - **Changed.** The enrichment status has `deferred`: jobs a budget or quota put back, which
+    are no longer in `pending`. Facts extracted from now on carry
+    `metadata.source_tokens`, the size of the rounds they cite.
+  - The governance suite has 118 checks (113 apply on Lite): `usage_meter_accurate`,
+    `budget_spend_stops_at_cap`, `budget_never_skips_governance` and
+    `quota_refuses_writes_only` are new.

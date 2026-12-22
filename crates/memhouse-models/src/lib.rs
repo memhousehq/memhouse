@@ -479,11 +479,14 @@ pub struct Llm {
 
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
-        Ok(Llm { cfg: cfg.clone(), key: api_key(&cfg.api_key_env), http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?, price: None })
+        // The operator's own price for the model, when the configuration gives both parts.
+        let price = cfg.input_usd_per_mtok.zip(cfg.output_usd_per_mtok);
+        Ok(Llm { cfg: cfg.clone(), key: api_key(&cfg.api_key_env), http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?, price })
     }
 
+    /// A price from a table (the benchmark's): used where the configuration gives none.
     pub fn with_price(mut self, price: Option<(f64, f64)>) -> Llm {
-        self.price = price;
+        self.price = self.price.or(price);
         self
     }
 
@@ -581,6 +584,11 @@ impl ChatModel for Llm {
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         let c = self.complete_with_usage(system, user).await?;
         Ok((c.text, c.usage))
+    }
+    /// The configured price and the answer's token limit: what a tenant's budget reserves
+    /// before a call (ECON-06).
+    fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
+        self.price.map(|(input, output)| memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens: self.cfg.max_tokens })
     }
 }
 

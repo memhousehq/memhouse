@@ -214,7 +214,7 @@ impl SqliteStore {
         for j in &jobs {
             exec(
                 &tx,
-                "UPDATE mh_enrich_job SET status = 'running', attempts = attempts + 1, locked_until = ?2 WHERE id = ?1",
+                "UPDATE mh_enrich_job SET status = 'running', attempts = attempts + 1, locked_until = ?2, deferred_reason = NULL WHERE id = ?1",
                 params![j.id, now.saturating_add(micros(lease_secs))],
             )?;
         }
@@ -1406,23 +1406,109 @@ impl Store for SqliteStore {
         let c = self.conn();
         let oldest: Option<i64> = first(
             &c,
-            "SELECT min(enqueued_at) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running')",
+            "SELECT min(enqueued_at) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
             params![tenant, subject],
             |r| Ok(r.get(0)?),
         )?
         .flatten();
         let mut st = EnrichStatus { oldest_pending_secs: oldest.map(|t| (now() - t) as f64 / 1e6), ..Default::default() };
-        for (s, n) in rows(&c, "SELECT status, count(*) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) GROUP BY status", params![tenant, subject], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
+        // A job the budget or the quota put back waits under a name of its own (ECON-06).
+        for (s, n) in rows(
+            &c,
+            "SELECT CASE WHEN status = 'pending' AND deferred_reason IS NOT NULL THEN 'deferred' ELSE status END, count(*) FROM mh_enrich_job \
+             WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) GROUP BY 1",
+            params![tenant, subject],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )? {
             match s.as_str() {
                 "pending" => st.pending = n,
+                "deferred" => st.deferred = n,
                 "running" => st.running = n,
                 "done" => st.done = n,
                 _ => st.failed += n,
             }
         }
         Ok(st)
+    }
+
+    async fn enrich_defer(&self, id: i64, until: chrono::DateTime<chrono::Utc>, reason: &str) -> anyhow::Result<()> {
+        self.enrich_put_back(id, until, reason)
+    }
+
+    async fn enrich_resume(&self, tenant: &str) -> anyhow::Result<u64> {
+        self.enrich_due(tenant)
+    }
+
+    async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {
+        self.usage_add_rows(rows, storage)
+    }
+
+    async fn usage_rows(&self, tenant: &str, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_read(tenant, from, to)
+    }
+
+    async fn usage_storage(
+        &self,
+        tenant: &str,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<memhouse_core::economics::StorageSample>> {
+        self.usage_storage_read(tenant, from, to)
+    }
+
+    async fn usage_since(&self, tenant: &str) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        self.usage_first(tenant)
+    }
+
+    async fn tenant_storage(&self, tenant: &str) -> anyhow::Result<(i64, i64)> {
+        self.storage_of(tenant)
+    }
+
+    async fn budget_get(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::economics::TenantBudget>> {
+        self.budget_one(tenant)
+    }
+
+    async fn budgets(&self) -> anyhow::Result<Vec<memhouse_core::economics::TenantBudget>> {
+        self.budget_all()
+    }
+
+    async fn budget_set(&self, change: &memhouse_core::economics::BudgetChange) -> anyhow::Result<memhouse_core::economics::TenantBudget> {
+        self.budget_change(change)
+    }
+
+    async fn budget_period(&self, tenant: &str, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Option<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_one(tenant, period_start)
+    }
+
+    async fn budget_periods(&self, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_all(period_start)
+    }
+
+    async fn budget_reserved(&self, tenant: &str, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
+        self.budget_reserved_sum(tenant, period_start)
+    }
+
+    async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {
+        self.budget_take(req)
+    }
+
+    async fn budget_settle(&self, id: Uuid, how: memhouse_core::economics::Settlement) -> anyhow::Result<bool> {
+        self.budget_end(id, how)
+    }
+
+    async fn budget_expire(&self, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
+        self.budget_lapse(now)
+    }
+
+    async fn budget_mark(
+        &self,
+        tenant: &str,
+        period_start: chrono::DateTime<chrono::Utc>,
+        period_end: chrono::DateTime<chrono::Utc>,
+        mark: memhouse_core::economics::Mark,
+        audit: &AuditEntry,
+    ) -> anyhow::Result<bool> {
+        self.budget_mark_once(tenant, period_start, period_end, mark, audit)
     }
 
     async fn enrich_outcomes(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<EnrichOutcome>> {

@@ -28,6 +28,9 @@ pub struct Background {
     timers: Vec<JoinHandle<()>>,
     /// How long [`Background::stop`] lets a worker finish its job before cancelling it.
     grace: std::time::Duration,
+    /// The engine whose usage meter is flushed on a clock and once more when the workers
+    /// have ended (ECON-01); none in a test of the workers alone.
+    meter: Option<Engine>,
 }
 
 /// The time a worker gets to finish its current job at shutdown.
@@ -76,7 +79,11 @@ impl Background {
         if engine.cfg.siem.enabled() {
             timers.push(tokio::spawn(crate::siem::Exporter::new(engine).run()));
         }
-        Background { stop, workers, timers, grace: GRACE }
+        // The usage meter (ECON-01): what this process counted goes to the store every
+        // `usage.flush_secs`, with the reservations that lapsed charged (ECON-06). A flush
+        // that fails keeps its counts and is tried again at the next interval.
+        timers.push(spawn_usage_flush(engine));
+        Background { stop, workers, timers, grace: GRACE, meter: Some(engine.clone()) }
     }
 
     /// Stop the workers, and return when none of them runs any more.
@@ -133,7 +140,27 @@ impl Background {
                 self.workers.pop();
             }
         }
+        // Last, when nothing counts any more: what is still in memory goes to the store.
+        if let Some(e) = self.meter.take() {
+            if let Err(err) = e.usage_flush().await {
+                tracing::warn!("at shutdown: {err:#}");
+            }
+        }
     }
+}
+
+/// Flush the engine's usage meter every `usage.flush_secs`, until the task is aborted. For a
+/// long-lived process that starts no [`Background`] (`memhouse mcp`).
+pub fn spawn_usage_flush(engine: &Engine) -> JoinHandle<()> {
+    let e = engine.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(e.cfg.usage.flush_secs.max(1))).await;
+            if let Err(err) = e.usage_flush().await {
+                tracing::warn!("{err:#}");
+            }
+        }
+    })
 }
 
 /// Dropped without [`Background::stop`] (an embedding process that never closed): the workers
@@ -321,7 +348,7 @@ mod tests {
     fn background<F: std::future::Future<Output = ()> + Send + 'static>(grace: Duration, worker: impl FnOnce(Arc<AtomicBool>) -> F) -> Background {
         let stop = Arc::new(AtomicBool::new(false));
         let retention = tokio::spawn(std::future::pending::<()>());
-        Background { workers: vec![tokio::spawn(worker(stop.clone()))], stop, timers: vec![retention], grace }
+        Background { workers: vec![tokio::spawn(worker(stop.clone()))], stop, timers: vec![retention], grace, meter: None }
     }
 
     /// A worker that, once told to stop, needs `rest` to finish its job, then sets `done`.

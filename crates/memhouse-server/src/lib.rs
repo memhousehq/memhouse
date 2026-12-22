@@ -324,6 +324,7 @@ pub fn router(engine: Engine) -> Router {
         // Preview (may change in a minor release)
         .route("/v1/subjects", get(subjects))
         .route("/v1/stats", get(stats))
+        .route("/v1/usage", get(usage))
         .route("/v1/enrich/status", get(enrich_status))
         .route("/v1/audit", get(audit))
         .route("/v1/policies", get(policies).post(policy_propose))
@@ -467,7 +468,7 @@ async fn metrics(Who(c): Who) -> Result<Response, ApiError> {
     c.decide(&memhouse_core::access::AccessRequest::new(memhouse_core::access::Operation::Metrics)).await?;
     use memhouse_core::metrics::set;
     let q = c.engine.store.enrich_status(&c.who.principal.tenant, None).await?;
-    for (state, n) in [("pending", q.pending), ("running", q.running), ("done", q.done), ("failed", q.failed)] {
+    for (state, n) in [("pending", q.pending), ("running", q.running), ("done", q.done), ("failed", q.failed), ("deferred", q.deferred)] {
         set("memhouse_enrich_jobs", &[("state", state)], n as f64);
     }
     set("memhouse_enrich_queue_lag_seconds", &[], q.oldest_pending_secs.unwrap_or(0.0));
@@ -702,6 +703,11 @@ async fn forget_legacy(Who(c): Who, PathParam(id): PathParam<Uuid>) -> ApiResult
 async fn erase_subject(Who(c): Who, PathParam(subject): PathParam<String>) -> ApiResult<serde_json::Value> {
     let r = c.forget(ForgetRequest { subject: Some(subject.clone()), ..Default::default() }).await?;
     Ok(Json(json!({ "subject": subject, "deleted": r.deleted })))
+}
+
+/// The usage meter and the budget state of the caller's tenant (ECON-01, ECON-06).
+async fn usage(Who(c): Who, QueryParams(q): QueryParams<memhouse_core::economics::UsageQuery>) -> ApiResult<memhouse_core::economics::UsageReport> {
+    Ok(Json(c.usage(&q).await?))
 }
 
 async fn subjects(Who(c): Who) -> ApiResult<Vec<openapi::SubjectCount>> {

@@ -32,6 +32,8 @@ pub enum Operation {
     Review,
     IssueToken,
     Stats,
+    /// Read the tenant's usage meter and its budget and quota state (ECON-01, ECON-06).
+    Usage,
     Subjects,
     EnrichStatus,
     Audit,
@@ -203,7 +205,14 @@ impl ScopeAuthorizer {
             Operation::Relabel => perm::LABEL,
             Operation::Review => perm::REVIEW,
             Operation::IssueToken => perm::TOKEN,
-            Operation::Stats | Operation::Subjects | Operation::EnrichStatus | Operation::Metrics | Operation::EvalRead | Operation::Advisor | Operation::ProviderRead => perm::OPS,
+            Operation::Stats
+            | Operation::Usage
+            | Operation::Subjects
+            | Operation::EnrichStatus
+            | Operation::Metrics
+            | Operation::EvalRead
+            | Operation::Advisor
+            | Operation::ProviderRead => perm::OPS,
             Operation::PrincipalManage => perm::PRINCIPAL,
             Operation::Audit => perm::AUDIT,
             Operation::PolicyRead => perm::POLICY_READ,

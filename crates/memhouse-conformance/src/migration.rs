@@ -541,6 +541,73 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     anyhow::ensure!(jobs.len() == 1, "the enrichment job was not claimed");
     store.enrich_finish(jobs[0].id, Some("cache-key-1"), &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() }).await?;
 
+    // Economics (G25, schema v15): a tenant's budget, set and then changed; its period with a
+    // settled call, a lapsed reservation and one still open; meter rows and a storage sample;
+    // and an extraction job the budget put back to wait.
+    {
+        use memhouse_core::economics::*;
+        let (start, end) = PeriodKind::Month.bounds(now);
+        let change = |spend: Option<Limit>, records: Option<Limit>, reason: &str| BudgetChange {
+            tenant: TENANT.into(),
+            spend,
+            records,
+            bytes: None,
+            by: "ops".into(),
+            reason: reason.into(),
+            at: t(9),
+            period_start: start,
+        };
+        store.budget_set(&change(Some(Limit::Capped(5_000_000)), None, "trial ☂")).await?;
+        store.budget_set(&change(None, Some(Limit::Capped(1_000_000)), "contract")).await?;
+        let reserve = |amount: i64, expires: DateTime<Utc>| ReserveRequest {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            period_start: start,
+            period_end: end,
+            amount_micro_usd: amount,
+            purpose: "enrichment".into(),
+            class: WorkClass::Required,
+            now: t(8),
+            expires_at: expires,
+            default_cap_micro_usd: 0,
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            hold: true,
+        };
+        let settled = reserve(2_000, now + Duration::hours(1));
+        anyhow::ensure!(store.budget_reserve(&settled).await?.granted, "the first reservation was refused");
+        store.budget_settle(settled.id, Settlement::Spent { micro_usd: 1_250, priced: true }).await?;
+        anyhow::ensure!(store.budget_reserve(&reserve(700, t(7))).await?.granted, "the second reservation was refused");
+        anyhow::ensure!(store.budget_expire(now).await? == 1, "the lapsed reservation was not charged");
+        anyhow::ensure!(store.budget_reserve(&reserve(900, now + Duration::hours(1))).await?.granted, "the third reservation was refused");
+        let bucket = bucket_of(t(60));
+        let row = |principal: &str, metric: &str, name: &str, detail: &str, value: i64| UsageDelta {
+            tenant: TENANT.into(),
+            principal: principal.into(),
+            bucket,
+            metric: metric.into(),
+            name: name.into(),
+            detail: detail.into(),
+            value,
+        };
+        store
+            .usage_add(
+                &[
+                    row("agent-1", metric::OP, "remember", "ok", 7),
+                    row("agent-1", metric::RECALLS, "", "", 3),
+                    row("agent-1", metric::TOKENS_INJECTED, "", "", 420),
+                    row("enrich", metric::MODEL_CALLS, "enrichment", "small", 2),
+                    row("enrich", metric::MODEL_COST, "enrichment", "small", 1_250),
+                ],
+                &[StorageSample { tenant: TENANT.into(), bucket, records: 12, bytes: 3_400, sampled_at: t(55) }],
+            )
+            .await?;
+        store.enrich_enqueue(TENANT, "user:waits", "s-3", &[successor]).await?;
+        let waiting = store.enrich_claim_for(TENANT, "user:waits", 1, 60).await?;
+        anyhow::ensure!(waiting.len() == 1, "the third enrichment job was not claimed");
+        store.enrich_defer(waiting[0].id, end.trunc_subsecs(6), "the tenant's model budget for the period is used up").await?;
+    }
+
     // What a migration leaves behind.
     store.embed_cache_put(EMBEDDER, &[(hash_of("cached text"), vector(20))]).await?;
     store.llm_cache_put("cache-key-1", "small", "[]").await?;

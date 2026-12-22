@@ -918,7 +918,10 @@ impl Engine {
             m.language = Some(lang.pack.code().to_string());
             let reasons = self.languages.injection(&m.content);
             if type_gate.judges_statements() {
-                let mut c = self.classifier.classify_for(&m.tenant, &m.content, m.kind, &lang).await?;
+                // A model the classifier asks is asked within the tenant's budget (ECON-06);
+                // when the budget refuses, the rules read the statement: the gate is not skipped.
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api") };
+                let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
                     c = Classification { statement: h, confidence: c.confidence, reason: format!("extractor: {}", h.as_str()) };

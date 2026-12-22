@@ -378,6 +378,15 @@ fn source_ids(m: &Memory) -> Vec<Uuid> {
     m.metadata["source_ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect()
 }
 
+/// A claimed job that is put back to wait, not failed (ECON-06): the tenant's model budget is
+/// used up for the period, or its storage quota leaves no room for the facts.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{reason}")]
+pub struct Deferred {
+    pub until: DateTime<Utc>,
+    pub reason: String,
+}
+
 /// Enrichment as a job of the [`crate::intake::JobRunner`]: one session per run.
 pub struct EnrichWorker {
     pub engine: Engine,
@@ -420,11 +429,27 @@ impl Engine {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
+                self.meter_op(&job.tenant, "enrich", "enrich", "ok");
                 self.store.enrich_finish(job.id, key.as_deref(), &outcome).await?
+            }
+            // The budget or the quota said "not now" (ECON-06): the job waits, with the reason
+            // on its row, and is not a failed attempt. A replay's job has no next period to
+            // wait for: it fails, and the replay is not scored.
+            Err(e) if e.downcast_ref::<Deferred>().is_some() => {
+                let d = e.downcast_ref::<Deferred>().cloned().expect("checked above");
+                crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "deferred")], 1.0);
+                self.meter_op(&job.tenant, "enrich", "enrich", "deferred");
+                if crate::economics::is_scratch(&job.tenant) {
+                    self.store.enrich_fail(job.id, &d.reason, 0).await?;
+                } else {
+                    tracing::info!("enrichment job {} deferred until {}: {}", job.id, d.until, d.reason);
+                    self.store.enrich_defer(job.id, d.until, &d.reason).await?;
+                }
             }
             Err(e) => {
                 span.record("otel.status_code", "ERROR");
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "error")], 1.0);
+                self.meter_op(&job.tenant, "enrich", "enrich", "error");
                 tracing::warn!("enrichment job {} failed (attempt {}): {e:#}", job.id, job.attempts);
                 self.store.enrich_fail(job.id, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
             }
@@ -470,6 +495,14 @@ impl Engine {
         let prompt = format!("{INSTRUCTIONS}{any_language}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
+        // A tenant at its storage quota has no room for facts: the job waits an hour without
+        // a model call, not paid for and then thrown away (ECON-06).
+        if let Err(e) = self.quota_check(&job.tenant, "enrich", 0, 0).await {
+            if crate::error::coded(&e) == Some(crate::error::ErrorCode::QuotaExceeded) {
+                return Err(Deferred { until: Utc::now() + chrono::Duration::hours(1), reason: format!("{e:#}") }.into());
+            }
+            return Err(e);
+        }
         let (key, answer) = self.extract(chat, &prompt, job, spend, &mut outcome, false).await?;
         let (facts, complete) = parse_answer(&answer)?;
         let mut facts = with_confidence(facts, &rounds);
@@ -490,6 +523,13 @@ impl Engine {
                         extractor = large.id();
                         outcome.tier = "large".into();
                         outcome.model = large.id();
+                    }
+                    // The budget lowered the tier (ECON-06): the small model's facts stand,
+                    // and the job's record says why.
+                    Err(e) if e.downcast_ref::<crate::economics::Refusal>().is_some() => {
+                        outcome.capped = true;
+                        outcome.budget = Some(format!("{e:#}"));
+                        crate::metrics::inc("memhouse_enrich_tier_capped_total", &[], 1.0);
                     }
                     Err(e) => tracing::warn!("enrichment job {}: the large model failed ({e:#}); keeping the small model's facts", job.id),
                 }
@@ -555,7 +595,18 @@ impl Engine {
             memhouse.cost_usd = tracing::field::Empty,
             memhouse.enrich_job = job.id,
         );
-        let (a, usage) = chat.chat(SYSTEM, prompt).instrument(span.clone()).await?;
+        // Within the tenant's budget (ECON-06): the call's largest cost is reserved first.
+        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich" };
+        let work = crate::economics::Work::Extraction { large };
+        let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
+            crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
+            // The large model is optional: its refusal leaves the small model's facts.
+            crate::economics::ModelCall::Refused(r) if large => return Err(r.into()),
+            // At the cap the session waits for the next period; its rounds stay searchable.
+            crate::economics::ModelCall::Refused(r) if r.kind == crate::economics::RefusalKind::Cap => return Err(Deferred { until: r.until, reason: r.message }.into()),
+            // The budget could not be read: no call, and the job is tried again like any failure.
+            crate::economics::ModelCall::Refused(r) => return Err(r.into()),
+        };
         span.record("gen_ai.usage.input_tokens", usage.prompt_tokens);
         span.record("gen_ai.usage.output_tokens", usage.completion_tokens);
         span.record("memhouse.cost_usd", usage.cost_usd.unwrap_or(0.0));
@@ -625,6 +676,9 @@ impl Engine {
                 "extractor": model,
                 "prompt_version": PROMPT_VERSION,
                 "source_ids": src.iter().map(|r| r.id.to_string()).collect::<Vec<_>>(),
+                // The size of what the fact stands for, in tokens: the meter's estimate of the
+                // tokens a recall of this fact avoids reads it (ECON-01).
+                "source_tokens": src.iter().map(|r| crate::engine::approx_tokens(&r.content)).sum::<usize>(),
                 "observed_at": said,
             });
             if let Some((_, given)) = &event {

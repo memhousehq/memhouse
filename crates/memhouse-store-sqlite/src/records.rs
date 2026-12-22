@@ -512,6 +512,12 @@ impl SqliteStore {
             "mh_external_id",
             "mh_provider",
             "mh_template_install",
+            // The usage meter and the budget (G25): numbers of the tenant, no content.
+            "mh_usage",
+            "mh_usage_storage",
+            "mh_budget_reservation",
+            "mh_budget_period",
+            "mh_tenant_budget",
         ] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }

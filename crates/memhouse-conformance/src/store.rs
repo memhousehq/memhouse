@@ -1560,6 +1560,273 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         }
         .await,
     );
+    // Economics (G25; ECON-01, ECON-06): the usage meter and the budget.
+    {
+        use chrono::{Duration, SubsecRound, Utc};
+        use memhouse_core::economics::*;
+        let econ = format!("{tenant}-econ");
+        let other = format!("{tenant}-econ-other");
+        let now = Utc::now().trunc_subsecs(6);
+        let (start, end) = PeriodKind::Month.bounds(now);
+        let bucket = bucket_of(now);
+        let row = |tenant: &str, principal: &str, metric: &str, name: &str, detail: &str, value: i64| UsageDelta {
+            tenant: tenant.into(),
+            principal: principal.into(),
+            bucket,
+            metric: metric.into(),
+            name: name.into(),
+            detail: detail.into(),
+            value,
+        };
+        r.outcome(
+            "usage_counts_add_up",
+            "a flush adds to the meter's counters (two flushes of one counter sum, also two rows of it in one flush), a storage sample is replaced by a newer one only, rows are read by tenant and window, and nothing of another tenant is read or changed",
+            async {
+                let sample = |records: i64, at| StorageSample { tenant: econ.clone(), bucket, records, bytes: records * 10, sampled_at: at };
+                store.usage_add(&[row(&econ, "agent:a", metric::OP, "remember", "ok", 3), row(&econ, "agent:a", metric::RECALLS, "", "", 2)], &[sample(5, now)]).await?;
+                store
+                    .usage_add(
+                        &[
+                            row(&econ, "agent:a", metric::OP, "remember", "ok", 4),
+                            row(&econ, "agent:a", metric::OP, "remember", "ok", 1),
+                            row(&econ, "agent:b", metric::OP, "remember", "ok", 10),
+                            row(&other, "agent:a", metric::OP, "remember", "ok", 100),
+                        ],
+                        &[sample(4, now - Duration::minutes(5))],
+                    )
+                    .await?;
+                let rows = store.usage_rows(&econ, bucket, bucket + Duration::hours(1)).await?;
+                let value = |principal: &str, m: &str| rows.iter().filter(|x| x.principal == principal && x.metric == m).map(|x| x.value).sum::<i64>();
+                let summed = value("agent:a", metric::OP) == 8 && value("agent:b", metric::OP) == 10 && value("agent:a", metric::RECALLS) == 2 && rows.len() == 3;
+                let isolated = rows.iter().all(|x| x.tenant == econ) && store.usage_rows(&other, bucket, bucket + Duration::hours(1)).await?.iter().map(|x| x.value).sum::<i64>() == 100;
+                let windowed = store.usage_rows(&econ, bucket + Duration::hours(1), bucket + Duration::hours(2)).await?.is_empty()
+                    && store.usage_rows(&econ, bucket - Duration::hours(1), bucket).await?.is_empty()
+                    && store.usage_since(&econ).await? == Some(bucket);
+                let samples = store.usage_storage(&econ, bucket, bucket + Duration::hours(1)).await?;
+                let sampled = samples.len() == 1 && samples[0].records == 5 && samples[0].sampled_at == now;
+                Ok(unless(summed && isolated && windowed && sampled, || format!("counters summed: {summed}; another tenant untouched: {isolated}; read by window: {windowed}; the newer sample kept: {sampled}")))
+            }
+            .await,
+        );
+        let reserve = |tenant: &str, amount: i64, class: WorkClass, expires: chrono::DateTime<Utc>| ReserveRequest {
+            id: Uuid::new_v4(),
+            tenant: tenant.into(),
+            period_start: start,
+            period_end: end,
+            amount_micro_usd: amount,
+            purpose: "enrichment".into(),
+            class,
+            now,
+            expires_at: expires,
+            default_cap_micro_usd: 1000,
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            hold: true,
+        };
+        let later = now + Duration::hours(1);
+        let events = |tenant: String, action: &'static str| {
+            let store = store.clone();
+            async move { anyhow::Ok(store.audit_log(&tenant, 1000).await?.into_iter().filter(|a| a.action == action).count()) }
+        };
+        r.outcome(
+            "budget_reservation_is_atomic",
+            "of several reservations asked at once that together exceed the cap, only those that fit are granted: spend and open reservations never exceed the cap; a refusal is counted, a mark is set once with one audit event, and a tenant without a limit is always granted",
+            async {
+                let mut asked = vec![];
+                for _ in 0..8 {
+                    let (store, req) = (store.clone(), reserve(&econ, 300, WorkClass::Required, later));
+                    asked.push(tokio::spawn(async move { store.budget_reserve(&req).await.map(|o| (req.id, o.granted)) }));
+                }
+                let mut granted = vec![];
+                for a in asked {
+                    let (id, ok) = a.await??;
+                    if ok {
+                        granted.push(id);
+                    }
+                }
+                let reserved = store.budget_reserved(&econ, start).await?;
+                let period = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("no period row was written"))?;
+                let fits = granted.len() == 3 && reserved == 900 && period.refused_calls == 5 && period.spent_micro_usd == 0;
+                // The cap was reached once: one mark, one audit event, however many refusals.
+                let marked =
+                    period.capped_at.is_some() && period.soft_at.is_some() && events(econ.clone(), "budget.cap_reached").await? == 1 && events(econ.clone(), "budget.soft_threshold").await? == 1;
+                // Settled lower than reserved: the room comes back. Settled higher: charged as it was.
+                store.budget_settle(granted[0], Settlement::Spent { micro_usd: 100, priced: true }).await?;
+                store.budget_settle(granted[1], Settlement::Spent { micro_usd: 450, priced: false }).await?;
+                store.budget_settle(granted[2], Settlement::Failed).await?;
+                let again = store.budget_settle(granted[2], Settlement::Failed).await?;
+                let p = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("the period row is gone"))?;
+                let settled = p.spent_micro_usd == 550 && (p.calls, p.unpriced_calls, p.failed_calls) == (2, 1, 1) && store.budget_reserved(&econ, start).await? == 0 && !again;
+                // The tier order under the store's own decision: at 55% all run; the large
+                // tier stops at 90%, deferrable work at 80%.
+                let take = |amount: i64, class: WorkClass| {
+                    let (store, req) = (store.clone(), reserve(&econ, amount, class, later));
+                    async move { store.budget_reserve(&req).await.map(|o| (o.granted, o.refusal)) }
+                };
+                let order = take(300, WorkClass::Deferrable).await? == (false, Some(RefusalKind::Deferred))
+                    && take(300, WorkClass::LargeTier).await?.0
+                    && take(100, WorkClass::LargeTier).await? == (false, Some(RefusalKind::TierLowered))
+                    && take(150, WorkClass::Required).await?.0
+                    && take(1, WorkClass::Required).await? == (false, Some(RefusalKind::Cap));
+                // Another tenant has the same default cap and its own counter; one without a
+                // limit is granted whatever it has spent.
+                let own = store.budget_reserve(&reserve(&other, 1000, WorkClass::Required, later)).await?.granted;
+                let mut free = reserve(&format!("{econ}-free"), 5_000_000, WorkClass::Required, later);
+                free.default_cap_micro_usd = 0;
+                let unlimited = store.budget_reserve(&free).await?;
+                let unlimited = unlimited.granted && unlimited.cap_micro_usd.is_none();
+                Ok(unless(fits && marked && settled && order && own && unlimited, || {
+                    format!(
+                        "3 of 8 granted and 900 reserved: {fits} ({} granted, {reserved} reserved, {} refused); marked once with one event each: {marked}; settlements: {settled}; the tiers stop in order: {order}; another tenant's own counter: {own}; no limit: {unlimited}",
+                        granted.len(),
+                        period.refused_calls
+                    )
+                }))
+            }
+            .await,
+        );
+        r.outcome(
+            "budget_reservation_lapses_and_keeps_its_period",
+            "a reservation that is never settled is charged in full when it lapses, with one audit event, and settling it afterwards changes nothing; a reservation settled after its period ended is charged to the period it was made in",
+            async {
+                let lapse = format!("{econ}-lapse");
+                let (gone, kept) = (reserve(&lapse, 200, WorkClass::Required, now - Duration::seconds(1)), reserve(&lapse, 300, WorkClass::Required, later));
+                anyhow::ensure!(store.budget_reserve(&gone).await?.granted && store.budget_reserve(&kept).await?.granted, "the reservations were refused");
+                let charged = store.budget_expire(now).await?;
+                let p = store.budget_period(&lapse, start).await?.ok_or_else(|| anyhow::anyhow!("no period row"))?;
+                let late = store.budget_settle(gone.id, Settlement::Spent { micro_usd: 5, priced: true }).await?;
+                let after = store.budget_period(&lapse, start).await?.ok_or_else(|| anyhow::anyhow!("no period row"))?;
+                let lapsed = charged >= 1
+                    && (p.spent_micro_usd, p.expired_micro_usd) == (200, 200)
+                    && store.budget_reserved(&lapse, start).await? == 300
+                    && !late
+                    && after == p
+                    && events(lapse.clone(), "budget.reservation_expired").await? == 1
+                    && store.budget_expire(now).await? == 0;
+                // The call straddles the end of its period: settled when the next has begun,
+                // it is spend of the period it was reserved in, and the new period starts at 0.
+                let mut early = reserve(&lapse, 100, WorkClass::Required, later + Duration::days(40));
+                (early.period_start, early.period_end) = (start - Duration::days(31), start);
+                anyhow::ensure!(store.budget_reserve(&early).await?.granted, "the earlier period's reservation was refused");
+                store.budget_settle(early.id, Settlement::Spent { micro_usd: 70, priced: true }).await?;
+                let old = store.budget_period(&lapse, early.period_start).await?.map(|p| p.spent_micro_usd);
+                let new = store.budget_period(&lapse, start).await?.map(|p| p.spent_micro_usd);
+                let straddled = old == Some(70) && new == Some(200);
+                Ok(unless(lapsed && straddled, || format!("lapsed and charged once: {lapsed} ({charged} charged, period {p:?}); the earlier period charged: {straddled} ({old:?}, {new:?})")))
+            }
+            .await,
+        );
+        r.outcome(
+            "budget_change_is_one_audited_step",
+            "a budget change is stored with one audit event that says who, why and the limits before and after; a limit the change does not name stays; the change clears the period's marks; and the new limit is the one the next reservation is decided against",
+            async {
+                let change = |spend: Option<Limit>, records: Option<Limit>, by: &str, reason: &str| BudgetChange {
+                    tenant: econ.clone(),
+                    spend,
+                    records,
+                    bytes: None,
+                    by: by.into(),
+                    reason: reason.into(),
+                    at: now,
+                    period_start: start,
+                };
+                let before = events(econ.clone(), "budget.set").await?;
+                let first = store.budget_set(&change(None, Some(Limit::Capped(7)), "ops-1", "kit quota")).await?;
+                let second = store.budget_set(&change(Some(Limit::Capped(5000)), None, "ops-2", "kit raise")).await?;
+                let stored = store.budget_get(&econ).await?;
+                let kept = first.spend == Limit::Default && second.records == Limit::Capped(7) && second.spend == Limit::Capped(5000) && stored.as_ref() == Some(&second);
+                let log = store.audit_log(&econ, 1000).await?;
+                let last = log.iter().filter(|a| a.action == "budget.set").max_by_key(|a| a.id);
+                let audited = events(econ.clone(), "budget.set").await? == before + 2
+                    && last.is_some_and(|a| {
+                        a.actor == "ops-2" && a.detail["reason"] == "kit raise" && a.detail["before"]["records"]["cap"] == 7 && a.detail["before"]["spend_micro_usd"]["mode"] == "default" && a.detail["after"]["spend_micro_usd"]["cap"] == 5000
+                    });
+                let p = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("no period row"))?;
+                let cleared = Mark::ALL.iter().all(|m| p.marked(*m).is_none());
+                // Decided against the tenant's own limit now, not the default the request carries.
+                let raised = store.budget_reserve(&reserve(&econ, 2000, WorkClass::Required, later)).await?;
+                let raised = raised.granted && raised.cap_micro_usd == Some(5000);
+                let listed = store.budgets().await?.iter().any(|b| b.tenant == econ) && store.budget_get(&other).await?.is_none();
+                Ok(unless(kept && audited && cleared && raised && listed, || {
+                    format!("unnamed limits kept: {kept}; one event per change with before and after: {audited}; marks cleared: {cleared}; the new limit decides: {raised}; listed, and none for another tenant: {listed}")
+                }))
+            }
+            .await,
+        );
+        r.outcome(
+            "quota_mark_and_storage_are_per_tenant",
+            "a tenant's storage is its own records and their content bytes; a mark is set once with its audit event; erasing the tenant removes its meter rows, storage samples, budget, period rows and reservations, and leaves another tenant's",
+            async {
+                let cfg2 = {
+                    let mut c = cfg.clone();
+                    c.memory.tenant = econ.clone();
+                    c
+                };
+                let e2 = Engine::new(store.clone(), embedder.clone(), None, cfg2);
+                let before = store.tenant_storage(&econ).await?;
+                let text = "The café keeps 12 tables ☕.";
+                remember(&e2, "kit:econ", text).await?;
+                let after = store.tenant_storage(&econ).await?;
+                let counted = before == (0, 0) && after == (1, text.len() as i64) && store.tenant_storage(&format!("{econ}-nobody")).await? == (0, 0);
+                let audit = memhouse_core::intake::AuditEntry { actor: "kit".into(), action: Mark::Quota.action().into(), subject: None, memory_id: None, detail: serde_json::json!({ "records": 1 }) };
+                let first = store.budget_mark(&econ, start, end, Mark::Quota, &audit).await?;
+                let second = store.budget_mark(&econ, start, end, Mark::Quota, &audit).await?;
+                let marked = first && !second && events(econ.clone(), "budget.quota_reached").await? == 1 && store.budget_period(&econ, start).await?.is_some_and(|p| p.quota_at.is_some());
+                e2.forget_by(ForgetRequest { tenant: Some(econ.clone()), all: true, confirm: Some(econ.clone()), actor: Some("conformance".into()), ..Default::default() }).await?;
+                let hour = bucket + Duration::hours(1);
+                let erased = store.usage_rows(&econ, bucket, hour).await?.is_empty()
+                    && store.usage_storage(&econ, bucket, hour).await?.is_empty()
+                    && store.usage_since(&econ).await?.is_none()
+                    && store.budget_get(&econ).await?.is_none()
+                    && store.budget_period(&econ, start).await?.is_none()
+                    && store.budget_reserved(&econ, start).await? == 0;
+                let other_kept = !store.usage_rows(&other, bucket, hour).await?.is_empty() && store.budget_reserved(&other, start).await? == 1000;
+                Ok(unless(counted && marked && erased && other_kept, || {
+                    format!("storage counted per tenant: {counted} ({before:?} then {after:?}); marked once: {marked}; erased with the tenant: {erased}; another tenant's rows left: {other_kept}")
+                }))
+            }
+            .await,
+        );
+        r.outcome(
+            "deferred_enrichment_job_waits",
+            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due",
+            async {
+                let (waits, due) = ("kit:econ-job-waits", "kit:econ-job-due");
+                let mut ids = vec![];
+                for (subject, until) in [(waits, now + Duration::hours(2)), (due, now - Duration::seconds(1))] {
+                    let id = store.enrich_enqueue(t, subject, "s-econ", &[first.id]).await?;
+                    let claimed = store.enrich_claim_for(t, subject, 1, 60).await?;
+                    anyhow::ensure!(claimed.len() == 1 && claimed[0].id == id && claimed[0].attempts == 1, "the job was not claimed: {claimed:?}");
+                    store.enrich_defer(id, until, "the tenant's model budget for the period is used up").await?;
+                    ids.push(id);
+                }
+                let st = store.enrich_status(t, Some(waits)).await?;
+                let waiting = (st.deferred, st.pending, st.running, st.failed) == (1, 0, 0, 0) && store.enrich_claim_for(t, waits, 1, 60).await?.is_empty();
+                // Putting back a job that is not claimed changes nothing: it stays deferred
+                // until its own time.
+                store.enrich_defer(ids[0], now - Duration::hours(1), "x").await?;
+                let unchanged = store.enrich_claim_for(t, waits, 1, 60).await?.is_empty() && store.enrich_status(t, Some(waits)).await?.deferred == 1;
+                // Due: claimed again, as its first attempt, and no longer counted as deferred.
+                let again = store.enrich_claim_for(t, due, 1, 60).await?;
+                let st = store.enrich_status(t, Some(due)).await?;
+                let resumed = again.len() == 1 && again[0].id == ids[1] && again[0].attempts == 1 && (st.deferred, st.running) == (0, 1);
+                store.enrich_finish(ids[1], None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+                Ok(unless(waiting && unchanged && resumed, || format!("counted as deferred and not claimed: {waiting}; a job that is not claimed is not put back again: {unchanged}; claimed again when due: {resumed} ({again:?}, {st:?})")))
+            }
+            .await,
+        );
+        for tenant in [&other, &format!("{econ}-lapse"), &format!("{econ}-free")] {
+            let _ = e
+                .forget_by(ForgetRequest {
+                    tenant: Some(tenant.to_string()),
+                    all: true,
+                    confirm: Some(tenant.to_string()),
+                    actor: Some("conformance".into()),
+                    ..Default::default()
+                })
+                .await;
+        }
+    }
     // Leave the store as it was found, apart from its audit log.
     let _ = e.forget_by(ForgetRequest { tenant: Some(tenant.clone()), all: true, confirm: Some(tenant.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
     r

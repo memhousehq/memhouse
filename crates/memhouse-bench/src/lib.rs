@@ -9,6 +9,7 @@ mod code_checks;
 mod conformance_checks;
 mod console_checks;
 pub mod datasets;
+mod economics_checks;
 mod embedded_checks;
 mod eval_checks;
 mod footprint;
@@ -575,6 +576,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             max_tokens,
             temperature: 0.0,
             extra: None,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
         };
         Some(runner::QaSetup {
             answer: memhouse_models::Llm::new(&mk(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }))?

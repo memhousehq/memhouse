@@ -65,3 +65,88 @@ impl ChatModel for EchoExtractor {
         Ok((serde_json::json!({ "facts": facts }).to_string(), LlmUsage::default()))
     }
 }
+
+/// What a [`PricedChat`] answers for a prompt.
+type Answer = Box<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
+
+/// A chat model with a known price and a known size of every call: the stand-in for a
+/// metered workload whose cost is known in advance (ECON-01, ECON-06). Each call reports
+/// `prompt_tokens` and `completion_tokens` and a cost worked out from the price, gives the
+/// answer `answer` makes from the prompt, and is counted. An engine with it makes no call
+/// outside the process.
+pub struct PricedChat {
+    pub id: String,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    /// USD per million prompt and completion tokens.
+    pub price: (f64, f64),
+    /// False for a provider that reports tokens and no cost, and has no configured price.
+    pub priced: bool,
+    answer: Answer,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl PricedChat {
+    pub fn new(
+        id: &str,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        price: (f64, f64),
+        answer: impl Fn(&str) -> anyhow::Result<String> + Send + Sync + 'static,
+    ) -> std::sync::Arc<PricedChat> {
+        std::sync::Arc::new(PricedChat { id: id.into(), prompt_tokens, completion_tokens, price, priced: true, answer: Box::new(answer), calls: Default::default() })
+    }
+
+    /// The same model as a provider that reports no cost and has no configured price.
+    pub fn unpriced(id: &str, prompt_tokens: u32, completion_tokens: u32, answer: impl Fn(&str) -> anyhow::Result<String> + Send + Sync + 'static) -> std::sync::Arc<PricedChat> {
+        std::sync::Arc::new(PricedChat { id: id.into(), prompt_tokens, completion_tokens, price: (0.0, 0.0), priced: false, answer: Box::new(answer), calls: Default::default() })
+    }
+
+    /// An extractor: one fact per round of the conversation, as [`EchoExtractor`] gives.
+    pub fn extractor(id: &str, prompt_tokens: u32, completion_tokens: u32, price: (f64, f64)) -> std::sync::Arc<PricedChat> {
+        PricedChat::new(id, prompt_tokens, completion_tokens, price, echo_facts)
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What one call costs, in USD.
+    pub fn call_cost_usd(&self) -> f64 {
+        (self.prompt_tokens as f64 * self.price.0 + self.completion_tokens as f64 * self.price.1) / 1e6
+    }
+}
+
+/// [`EchoExtractor`]'s answer for a prompt.
+pub fn echo_facts(user: &str) -> anyhow::Result<String> {
+    let conversation = user.split("Conversation:\n").nth(1).unwrap_or("");
+    let facts: Vec<serde_json::Value> = conversation
+        .split("[round ")
+        .skip(1)
+        .filter_map(|part| {
+            let (n, text) = part.split_once("]\n")?;
+            let text = text.trim();
+            let text = text.split_once(": ").filter(|(role, _)| !role.contains(' ')).map(|(_, t)| t).unwrap_or(text);
+            Some(serde_json::json!({ "text": text, "rounds": [n.trim().parse::<u32>().ok()?] }))
+        })
+        .collect();
+    Ok(serde_json::json!({ "facts": facts }).to_string())
+}
+
+#[async_trait::async_trait]
+impl ChatModel for PricedChat {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+    async fn chat(&self, _system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answer = (self.answer)(user)?;
+        let cost_usd = self.priced.then(|| self.call_cost_usd());
+        Ok((answer, LlmUsage { prompt_tokens: self.prompt_tokens as u64, completion_tokens: self.completion_tokens as u64, cost_usd, cost_reported: false, ms: 0.0, attempts: 1 }))
+    }
+    /// The price, with the answer's size as its token limit: a reservation is then at least
+    /// the call's cost.
+    fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
+        self.priced.then_some(memhouse_core::economics::Pricing { input_usd_per_mtok: self.price.0, output_usd_per_mtok: self.price.1, max_output_tokens: self.completion_tokens })
+    }
+}

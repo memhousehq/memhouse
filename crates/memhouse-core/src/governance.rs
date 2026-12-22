@@ -1160,6 +1160,10 @@ pub mod evidence {
         ("commitment_not_fulfilled_before_confirmed", "TR-TPL-05 / TPL-02 (G24)"),
         ("commitment_expires_when_due", "TR-TPL-05 (G24)"),
         ("help_centre_org_partition", "TPL-02 / GOV-02 (G24)"),
+        ("usage_meter_accurate", "ECON-01 (G25)"),
+        ("budget_spend_stops_at_cap", "ECON-06 (G25)"),
+        ("budget_never_skips_governance", "ECON-06 / PR-1 (G25)"),
+        ("quota_refuses_writes_only", "ECON-06 (G25)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

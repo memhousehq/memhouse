@@ -132,6 +132,8 @@ async fn transport(cfg_path: &Option<PathBuf>, reach: &Reach) -> anyhow::Result<
     let path = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
     anyhow::ensure!(path.exists(), "no configuration at {}: run `memhouse up`, or give --url for a running server", path.display());
     let engine = memhouse_server::build_engine(memhouse_core::Config::load(Some(&path))?, false).await?;
+    // No background worker runs here: what the hook's requests count is written at exit.
+    crate::metered(&engine);
     Ok(Box::new(hook::InProcess { api: memhouse_server::Embedded::request_only(engine), key }))
 }
 

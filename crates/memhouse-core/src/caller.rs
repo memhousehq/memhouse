@@ -646,6 +646,13 @@ impl Caller {
     }
 
     pub async fn review(&self, req: ReviewRequest) -> anyhow::Result<ReviewResult> {
+        let r = self.review_as_asked(req).await;
+        // A reviewer's decision is an operation of theirs in the usage meter (ECON-01).
+        self.engine.meter_op(self.tenant(), self.who.id(), "review", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
+        r
+    }
+
+    async fn review_as_asked(&self, req: ReviewRequest) -> anyhow::Result<ReviewResult> {
         let (m, _) = self.visible(Operation::Review, req.id).await?;
         let a = AccessRequest::new(Operation::Review).record(&m);
         let mut d = self.decide(&a).await?;
@@ -987,6 +994,14 @@ impl Caller {
     pub async fn stats(&self) -> anyhow::Result<Stats> {
         self.decide(&AccessRequest::new(Operation::Stats)).await?;
         self.engine.store.stats(self.tenant()).await
+    }
+
+    /// The tenant's usage report (ECON-01) with its budget and quota state (ECON-06). Needs
+    /// `ops:read`, as the other counts of the tenant do. It holds numbers and principal ids,
+    /// no content.
+    pub async fn usage(&self, q: &crate::economics::UsageQuery) -> anyhow::Result<crate::economics::UsageReport> {
+        self.decide(&AccessRequest::new(Operation::Usage)).await?;
+        self.engine.usage_report(self.tenant(), q).await
     }
 
     pub async fn subjects(&self) -> anyhow::Result<Vec<(String, i64)>> {

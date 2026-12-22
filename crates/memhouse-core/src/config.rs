@@ -35,6 +35,81 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Template packages: the keys whose signatures are trusted, and the registry (G24).
     pub templates: TemplatesConfig,
+    /// The cost and value meter (ECON-01).
+    pub usage: UsageConfig,
+    /// Budgets and quotas of tenants: the defaults (ECON-06).
+    pub budgets: BudgetsConfig,
+}
+
+/// The cost and value meter (G25, ECON-01): operations, model spend, recall tokens and the
+/// estimates, per tenant and principal, counted in memory and written to the store on an
+/// interval (`docs/economics.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageConfig {
+    /// Count operations, recall tokens and the estimates. Model spend is always counted,
+    /// and a tenant's budget is enforced either way.
+    pub enabled: bool,
+    /// Seconds between two flushes of a process's counts to the store. A process that dies
+    /// loses at most what it counted since its last flush.
+    pub flush_secs: u64,
+    /// The most distinct counters a process holds between two flushes. Past it (a store that
+    /// refuses flushes) new counters are dropped and counted in `memhouse_usage_dropped_total`.
+    pub max_pending: usize,
+    /// The most tokens one recall is estimated to have avoided.
+    pub avoided_tokens_cap: u64,
+    /// For a recall that names no session: how old a returned memory must be to count as
+    /// one the user would otherwise have had to state again, in seconds.
+    pub turn_min_age_secs: u64,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        UsageConfig { enabled: true, flush_secs: 10, max_pending: 20_000, avoided_tokens_cap: 4000, turn_min_age_secs: 1800 }
+    }
+}
+
+/// Budgets and quotas (G25, ECON-06): what applies to a tenant that has no budget of its own
+/// (`memhouse budget set` gives it one). At a cap the service defers consolidation, then
+/// stops using the large model, then calls no model; it never skips a governance step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetsConfig {
+    /// Model spend a tenant may have per period, in USD; 0 = no limit.
+    pub spend_usd: f64,
+    /// The period: `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC.
+    pub period: crate::economics::PeriodKind,
+    /// The share of the budget, in percent, at which a warning is audited once per period
+    /// and deferrable work (consolidation) waits for the next period.
+    pub soft_pct: u32,
+    /// The share of the budget, in percent, at which the large model is no longer used.
+    /// Read as `soft_pct` when it is lower.
+    pub lower_tier_pct: u32,
+    /// Records a tenant may store; 0 = no limit.
+    pub max_records: u64,
+    /// Bytes of record content a tenant may store; 0 = no limit.
+    pub max_bytes: u64,
+    /// What is reserved for a model call whose price is not configured, in USD, and what
+    /// the budget charges for a call that reports tokens and no cost.
+    pub unpriced_call_usd: f64,
+    /// Seconds after which a reservation that was never settled (its process died) is
+    /// charged in full and removed.
+    pub reservation_timeout_secs: u64,
+}
+
+impl Default for BudgetsConfig {
+    fn default() -> Self {
+        BudgetsConfig {
+            spend_usd: 0.0,
+            period: Default::default(),
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            max_records: 0,
+            max_bytes: 0,
+            unpriced_call_usd: 0.01,
+            reservation_timeout_secs: 900,
+        }
+    }
 }
 
 /// Template packages (G24; TPL-01, TR-TPL-01, PK-06): whose signatures this installation
@@ -518,6 +593,12 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Extra JSON merged into every request body (e.g. `{"reasoning": {"enabled": false}}`).
     pub extra: Option<serde_json::Value>,
+    /// USD per million prompt tokens: the operator's own price for this model. With both
+    /// prices set, a call's cost is known when the provider reports none, and a tenant's
+    /// budget reserves the call's largest cost before it is made (ECON-06).
+    pub input_usd_per_mtok: Option<f64>,
+    /// USD per million completion tokens.
+    pub output_usd_per_mtok: Option<f64>,
 }
 
 impl Default for LlmConfig {
@@ -530,6 +611,8 @@ impl Default for LlmConfig {
             max_tokens: 512,
             temperature: 0.0,
             extra: None,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
         }
     }
 }
@@ -991,6 +1074,12 @@ impl Config {
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        let b = &self.budgets;
+        anyhow::ensure!(b.spend_usd.is_finite() && b.spend_usd >= 0.0, "budgets.spend_usd is 0 (no limit) or an amount in USD, not {}", b.spend_usd);
+        anyhow::ensure!(b.unpriced_call_usd.is_finite() && b.unpriced_call_usd > 0.0, "budgets.unpriced_call_usd is more than 0: a call without a price is never free");
+        anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
+        anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
+        anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");

@@ -24,9 +24,16 @@ impl Engine {
     }
 
     pub(crate) async fn promote_with(&self, req: PromoteRequest, entry: Entry) -> anyhow::Result<RememberResult> {
-        let policy = crate::engine::retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let tenant = self.tenant(&req.tenant);
+        let policy = crate::engine::retryable(self.policy_for(&tenant).await)?;
         let span = Self::write_span("memhouse.promote", &policy, &req.actor, &None);
-        crate::engine::retryable(self.traced("promote", span, self.promote_untraced(req, entry, &policy)).await)
+        let actor = req.actor.clone();
+        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
+        let write = async {
+            self.quota_check(&tenant, actor.as_deref().unwrap_or("api"), 1, 0).await?;
+            self.promote_untraced(req, entry, &policy).await
+        };
+        crate::engine::retryable(self.traced("promote", (&tenant, &actor), span, write).await)
     }
 
     /// The source records of a promotion, in the order named: all there, of one subject,
