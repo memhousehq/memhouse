@@ -707,8 +707,8 @@ mod tests {
     #[async_trait]
     impl ContextProvider for Fake {
         fn descriptor(&self) -> Descriptor {
-            let object = |name| ObjectType { name, owns_subject: true, deletions: Deletions::Reported, settles: false };
-            let cases = ObjectType { name: "case", owns_subject: false, deletions: Deletions::Reported, settles: true };
+            let object = |name| ObjectType { name, owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false };
+            let cases = ObjectType { name: "case", owns_subject: false, deletions: Deletions::Reported, settles: true, public_only: false };
             Descriptor {
                 kind: if self.fault == Fault::KindIsCredential { VALID } else { "fake" },
                 objects: vec![object("contact"), object("company"), cases],

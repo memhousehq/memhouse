@@ -629,11 +629,19 @@ impl Engine {
         if let Some(o) = metadata.as_object_mut() {
             o.remove("source_tokens");
         }
-        // Structured records with the same text but other attributes are different records.
-        let hash = match &structured {
-            None => write_hash(format!("{}\u{1f}{}", kind.as_str(), content), &scope),
-            Some(st) => write_hash(format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", kind.as_str(), content, st.record_type, st.attrs), &scope),
+        // Structured records with the same text but other attributes are different records, and
+        // so are commitments in the same words about another object or due at another time.
+        let mut keyed = match &structured {
+            None => format!("{}\u{1f}{}", kind.as_str(), content),
+            Some(st) => format!("{}\u{1f}{}\u{1f}{}\u{1f}{}", kind.as_str(), content, st.record_type, st.attrs),
         };
+        if kind == MemoryKind::Commitment {
+            let due = req.valid_to.filter(|_| type_policy.commitments.is_some());
+            if let Some(terms) = crate::commitment::terms(&metadata, due) {
+                keyed = format!("{keyed}\u{1f}{terms}");
+            }
+        }
+        let hash = write_hash(keyed, &scope);
         // A signal must reach the gate every time it is seen: the repeat is what commits it.
         // So must a correction (MEM-02), which is promoted by being given again.
         let flag = |k: &str| metadata.get(k).and_then(|v| v.as_bool()) == Some(true);
