@@ -1283,8 +1283,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         .await,
     );
     r.outcome(
-        "grants_of_each_search",
-        "searches sent together are each answered under their own grants, whichever comes first: a grant for one subject is not lost, and is none for another",
+        "limits_of_each_search",
+        "searches sent together are each answered under their own grants and session, whichever comes first: a grant for one subject is not lost, and is none for another; a reader of no session reads what was noted in one, and a reader of another session does not",
         async {
             let tenant = format!("{tenant}-grants");
             let mut rows = vec![];
@@ -1347,6 +1347,20 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
                 if found != granted {
                     wrong.push(format!("granted {granted:?}, found {found:?}"));
+                }
+            }
+            let mut noted = rows[0].clone();
+            noted.memory.id = Uuid::now_v7();
+            noted.memory.subject = "kit:session".into();
+            noted.memory.scope = Scope { session: Some("kit-1".into()), ..Default::default() };
+            noted.content_hash = memhouse_core::engine::content_hash("kit:session");
+            store.insert(&[noted]).await?;
+            let of_session = |session: &str| SearchQuery { scope: Scope { session: Some(session.into()), ..Default::default() }, ..search("kit:session", false) };
+            for sessions in [[memhouse_core::access::NOBODY, "kit-2"], ["kit-2", memhouse_core::access::NOBODY], ["kit-1", "kit-2"]] {
+                let got = store.search_many(&sessions.map(of_session)).await?;
+                let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
+                if found != sessions.map(|s| s != "kit-2") {
+                    wrong.push(format!("read as {sessions:?}, found {found:?}"));
                 }
             }
             Ok(unless(wrong.is_empty(), || wrong.join("; ")))
