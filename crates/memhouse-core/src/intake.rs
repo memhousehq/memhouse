@@ -1316,10 +1316,25 @@ impl Engine {
                     let marked = class == Some(Statement::Correction) && pack.marker(&m.content, m.kind).is_some_and(|c| c.statement == Statement::Correction);
                     let wide = marked && !it.derived;
                     // The sweep looks further than the closest few: every older version counts.
-                    let near = self.store.nearest_many(tenant, subject, m.kind, &emb, if wide { 20 } else { 5 }, &m.scope).await?;
+                    let mut near = self.store.nearest_many(tenant, subject, m.kind, &emb, if wide { 20 } else { 5 }, &m.scope).await?;
+                    // The same words about another ticket are another promise: it neither
+                    // repeats nor corrects this one. Due at another time, it may be corrected
+                    // by it, and is no duplicate.
+                    let mut other_due = false;
+                    if m.kind == MemoryKind::Commitment && crate::commitment::terms(&m.metadata, None).is_some() {
+                        let mut alike = vec![];
+                        for (id, sim) in near {
+                            let Some(old) = self.store.get(tenant, id).await? else { continue };
+                            if !crate::commitment::other_object(m, &old) {
+                                other_due |= alike.is_empty() && crate::commitment::other_terms(m, &old);
+                                alike.push((id, sim));
+                            }
+                        }
+                        near = alike;
+                    }
                     // A structured record is told apart by its attributes, not its wording.
                     let comparable = it.route != Route::Structured;
-                    if let Some((dup, sim)) = near.first().copied().filter(|(_, s)| comparable && *s >= policy.policy.write_gate.dedup_threshold) {
+                    if let Some((dup, sim)) = near.first().copied().filter(|(_, s)| comparable && !other_due && *s >= policy.policy.write_gate.dedup_threshold) {
                         m.status = MemoryStatus::Rejected;
                         m.metadata["duplicate_of"] = json!(dup);
                         it.duplicate_of = Some(dup);
