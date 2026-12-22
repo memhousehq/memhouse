@@ -923,6 +923,10 @@ impl Engine {
         // expires, each with its own event, written with the change. Bounded: what is left
         // is the next pass's.
         report.commitments_expired = self.commitments_expire_due(&tenant, Utc::now(), crate::commitment::EXPIRY_BATCH).await?;
+        // Copies of suite text that a killed evaluation replay left in its scratch tenant.
+        if let Err(e) = self.eval_scratch_sweep(&tenant).await {
+            tracing::warn!("erasing what evaluation replays of tenant {tenant} left behind failed; the next pass tries again: {e:#}");
+        }
         // Console sessions past their end or their idle limit (T3): no row outlives its use.
         let idle = self.cfg.server.session_idle_secs;
         let now = Utc::now();

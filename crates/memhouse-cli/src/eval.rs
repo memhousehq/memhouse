@@ -191,7 +191,6 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: EvalCmd) -> anyhow::
 
 /// Write a sampled suite for its owner only: it holds memory content.
 fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
-    use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -199,7 +198,49 @@ fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
-    file.write_all(text.as_bytes())?;
-    Ok(())
+    let file = options.open(path).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+    fill(path, file, text)
+}
+
+/// Write `text` to the file this call created at `path`. If that fails, the file goes: part of
+/// a suite is of no use, holds memory content, and would refuse the next attempt.
+fn fill(path: &std::path::Path, mut file: impl std::io::Write, text: &str) -> anyhow::Result<()> {
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    drop(file);
+    written.map_err(|e| match std::fs::remove_file(path) {
+        Ok(()) => anyhow::anyhow!("writing {}: {e}", path.display()),
+        Err(left) => anyhow::anyhow!("writing {}: {e}; the incomplete file is still there: {left}", path.display()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk that takes a few bytes and is full then.
+    struct Full(std::fs::File);
+    impl std::io::Write for Full {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.metadata()?.len() > 0 {
+                return Err(std::io::Error::other("no space left"));
+            }
+            self.0.write(&buf[..buf.len().min(4)])
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn a_sample_that_cannot_be_written_whole_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.yaml");
+        let err = fill(&path, Full(std::fs::File::create_new(&path).unwrap()), "format: 1").unwrap_err();
+        assert!(err.to_string().contains("no space left"), "{err}");
+        assert!(!path.exists());
+        // The next attempt is not refused by it, and a file that is there stays as it is.
+        write_private(&path, "format: 1").unwrap();
+        assert!(write_private(&path, "other").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "format: 1");
+    }
 }

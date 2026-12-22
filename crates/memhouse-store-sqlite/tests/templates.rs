@@ -1204,3 +1204,90 @@ async fn support_2_0_gets_its_starter_suite_with_2_1() {
     assert!(back.active.as_ref().is_some_and(|a| a.version == "2.0.0") && back.suites_removed == ["support.starter"] && suites(&e, T).await.is_empty());
     assert_eq!(e.policy_for(T).await.unwrap().version, running.version);
 }
+
+/// The tenant's policies, where something else changes the tenant between the regression gate
+/// of an approval and the approval's own write.
+struct Meanwhile {
+    inner: memhouse_core::policy::StorePolicies,
+    change: std::sync::Mutex<Option<Change>>,
+}
+
+enum Change {
+    Suite(Box<memhouse_core::eval::StoredSuite>),
+    Rollback,
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::policy::PolicySource for Meanwhile {
+    async fn propose(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        spec_hash: &str,
+        by: &str,
+        note: Option<&str>,
+    ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+        self.inner.propose(tenant, name, spec, spec_hash, by, note).await
+    }
+    async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.spec(tenant, version).await
+    }
+    async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.specs(tenant).await
+    }
+    async fn approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
+        let change = self.change.lock().unwrap().take();
+        match change {
+            Some(Change::Suite(s)) => self.inner.0.eval_suite_put(&s).await?,
+            Some(Change::Rollback) => self.inner.0.policy_activate(tenant, None, "default", "rollback", "ops:dee").await?,
+            None => {}
+        }
+        self.inner.approve(tenant, version, approver, compiled, gate).await
+    }
+    async fn activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+        self.inner.activate(tenant, version, compiled, action, by).await
+    }
+    async fn active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
+        self.inner.active(tenant).await
+    }
+    async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
+        self.inner.history(tenant, limit).await
+    }
+}
+
+/// Finding: an ordinary approval holds the tenant to what its regression gate read, as a
+/// template command does. A suite registered after the gate read none (a template install
+/// brings its starter), or another policy activated after the comparison, refuses it with
+/// the version still proposed; approved again, it is compared with what is there now.
+#[tokio::test]
+async fn an_approval_is_refused_when_the_suites_or_the_policy_changed_after_its_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut e, key) = keyed(dir.path()).await;
+    let suite = package("helpdesk", "1.0.0", None, &["basics"], Some(&key)).suites()[0].clone();
+    let stored =
+        memhouse_core::eval::StoredSuite { tenant: T.into(), name: "ops.own".into(), hash: suite.hash(), suite, created_by: "ops:dee".into(), created_at: chrono::Utc::now() };
+    let source = Arc::new(Meanwhile { inner: memhouse_core::policy::StorePolicies(e.store.clone()), change: Default::default() });
+    e.policy_source = source.clone();
+    let propose = |e: Engine, weight: &'static str| async move {
+        let spec = memhouse_core::policy::parse_spec(&format!("name = \"own\"\n[scope]\ntenant = \"{T}\"\n[ranking]\nrecency_weight = {weight}\n")).unwrap();
+        e.policy_propose(T, &spec, "ops:ada", None).await.unwrap().version
+    };
+
+    // The gate finds no suite; one is there when the approval is written.
+    let v = propose(e.clone(), "0.05").await;
+    *source.change.lock().unwrap() = Some(Change::Suite(Box::new(stored)));
+    says(e.policy_approve(T, v, "ops:bo").await, "the set of the tenant's registered suites changed while the regression gate ran");
+    assert_eq!(active_policy(&e, T).await, None);
+    assert!(audits(&e, T, "policy.approve").await.is_empty());
+    e.policy_approve(T, v, "ops:bo").await.unwrap();
+    assert_eq!((active_policy(&e, T).await, audits(&e, T, "policy.gate").await.len()), (Some(v), 1));
+
+    // The policy it was compared with is no longer the one that runs.
+    let w = propose(e.clone(), "0.06").await;
+    *source.change.lock().unwrap() = Some(Change::Rollback);
+    says(e.policy_approve(T, w, "ops:bo").await, "the running policy changed while the regression gate ran");
+    assert_eq!(active_policy(&e, T).await, None);
+    e.policy_approve(T, w, "ops:bo").await.unwrap();
+    assert_eq!(active_policy(&e, T).await, Some(w));
+}
