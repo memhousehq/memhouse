@@ -143,6 +143,10 @@ card and account numbers, national ids) through the gate and the write path: at 
 be detected (all are), and of a sample of 200 of them written through the write path, none
 may be found as written in the records, the audit log or the queue.
 
+A string in metadata or in structured attributes that is, whole, an id of the form MemHouse gives
+its records (a UUID of version 7) is kept as it is: its digits can pass for a card number, and
+redacting it would cut the link to the record it names.
+
 The response lists the redacted categories, never the values, and the audit event records the
 same categories. Redaction is pattern-based, so it is a safety net rather than a guarantee. Names,
 addresses and free-text health details are **not** detected. If those must never be stored, filter
