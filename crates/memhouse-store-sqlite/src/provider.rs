@@ -76,7 +76,7 @@ impl SqliteStore {
     /// Insert, or on an existing row write the configuration and the principal only: the
     /// state, the schedule, the lease and `enabled` stay as they are stored.
     /// An existing row of another kind or subject prefix is not written at all (a conflict).
-    pub(crate) fn provider_change(&self, p: &ProviderRecord, a: &AuditEntry) -> anyhow::Result<ProviderRecord> {
+    pub(crate) fn provider_change(&self, p: &ProviderRecord, same_account: bool, a: &AuditEntry) -> anyhow::Result<ProviderRecord> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = first(
@@ -84,7 +84,8 @@ impl SqliteStore {
             "INSERT INTO mh_provider (tenant, name, kind, principal_id, config, enabled, state, next_due_at, lease_until, created_at, created_by, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at \
-               WHERE mh_provider.kind = excluded.kind AND json_extract(mh_provider.config, '$.subject_prefix') = json_extract(excluded.config, '$.subject_prefix') RETURNING *",
+               WHERE mh_provider.kind = excluded.kind AND json_extract(mh_provider.config, '$.subject_prefix') = json_extract(excluded.config, '$.subject_prefix') \
+               AND (NOT ?13 OR json_extract(mh_provider.config, '$.base_url') IS json_extract(excluded.config, '$.base_url')) RETURNING *",
             params![
                 p.tenant,
                 p.name,
@@ -97,15 +98,16 @@ impl SqliteStore {
                 p.lease_until.map(us),
                 us(p.created_at),
                 p.created_by,
-                us(p.updated_at)
+                us(p.updated_at),
+                same_account
             ],
             provider_of,
         )?
-        // No row back: the provider exists with another kind or subject prefix. Decided by the
+        // No row back: the provider exists with another kind, subject prefix or account. Decided by the
         // statement that would have written, so two adds at once cannot both get their way.
         .ok_or_else(|| {
             memhouse_core::error::conflict(format!(
-                "provider {} exists with another kind or subject prefix: neither can be changed while its id map exists (remove the provider first)",
+                "provider {} exists with another kind, subject prefix or account (base_url): these can't be changed in place (remove the provider first)",
                 p.name
             ))
         })?;
