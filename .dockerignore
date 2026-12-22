@@ -22,3 +22,5 @@ sdk/python/dist
 dist/*
 !dist/linux-amd64
 !dist/linux-arm64
+# Commercial features: the open source image is built without them (ADR 0009).
+ee
