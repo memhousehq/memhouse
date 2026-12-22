@@ -452,3 +452,30 @@ async fn articles_of_one_second_are_all_pulled_whatever_their_ids() {
     assert_eq!(w.sync().await.state.last.pulled, 0);
     assert_eq!(w.records(KB).await.len(), 3);
 }
+
+/// An article withdrawn within the second in which it was last read comes back with the same id
+/// and the same time: what it says now decides, not that it was seen.
+#[tokio::test]
+async fn an_article_withdrawn_in_the_second_it_was_read_is_erased() {
+    let w = world().await;
+    let rec = w.add(&["article"]).await;
+    let keep = ProviderConfig { propagate_deletions: false, ..rec.config };
+    w.syncer.add(AddProvider { tenant: None, name: "zendesk".into(), kind: "zendesk".into(), config: keep }, "admin:test").await.unwrap();
+    let id = w.account.create("article", article("Reset the router", "<p>Hold the reset button.</p>"));
+    w.account.hold_clock(true);
+    assert_eq!(w.sync().await.state.last.created, 1);
+    w.account.update("article", &id, json!({ "user_segment_id": 4401 }));
+    w.sync().await;
+    assert!(w.records(KB).await.is_empty());
+    assert_eq!(w.sync().await.state.last.pulled, 0);
+}
+
+/// The help centre owns the articles' subject and is not pulled: a provider told to pull it
+/// is refused when it is added, not at every sync.
+#[tokio::test]
+async fn a_provider_is_not_added_for_an_object_type_it_does_not_pull() {
+    let w = world().await;
+    let config = ProviderConfig { objects: vec!["help_center".into()], ..w.add(&[]).await.config };
+    let e = w.syncer.add(AddProvider { tenant: None, name: "help".into(), kind: "zendesk".into(), config }, "admin:test").await.unwrap_err();
+    assert!(e.to_string().contains("(known: user, ticket, article)"), "{e:#}");
+}
