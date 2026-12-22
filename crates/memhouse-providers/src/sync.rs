@@ -285,6 +285,16 @@ impl Syncer {
                     e.config.subject_prefix
                 )));
             }
+            // The commitments that name this provider's objects mean the account it is
+            // connected to: another account's ticket 12 must not fulfil them (TR-TPL-05). The
+            // credential is another matter, and is changed in place.
+            let settles = crate::descriptor(kind).is_some_and(|d| d.objects.iter().any(|o| o.settles));
+            if settles && e.config.base_url != config.base_url {
+                return Err(error::conflict(format!(
+                    "provider {name} is connected to {}; commitments are settled by its objects, so it can't be pointed at another account: remove the provider first",
+                    e.config.base_url.as_deref().unwrap_or("its default URL")
+                )));
+            }
         }
         let store = &self.engine.store;
         // A principal's id is unique across tenants, and a provider's principal is named after
@@ -1027,13 +1037,13 @@ impl Syncer {
             home_subject: home.to_string(),
             settlement,
             reason: reason.map(String::from),
+            // A `ref` names the provider by its name, and a name can be given to another
+            // account once its provider was removed: ticket 12 there is not the ticket 12 that
+            // was promised about. What was promised before this provider was added is left alone.
+            since: Some(run.rec.created_at),
         };
         // A read first: most objects settle nothing, and then nothing is written or guarded.
-        let mut linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
-        // A `ref` names the provider by its name, and a name can be given to another account
-        // once its provider was removed: ticket 12 there is not the ticket 12 that was
-        // promised about. What was recorded before this provider was added is left alone.
-        linked.retain(|m| m.created_at >= run.rec.created_at);
+        let linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
         if linked.is_empty() {
             return Ok(());
         }

@@ -2260,8 +2260,13 @@ impl Store for PgStore {
         }
         self.ensure_current().await?;
         let probes: Vec<Probe> = qs.iter().map(Probe::of).collect();
-        // The probes of one recall share its reader, so its variant.
-        let sql = multi_search_sql(qs.len(), qs.first().map(Variant::of).unwrap_or_default(), &self.ts());
+        // The probes of one recall are its reader's, but its org partition is read under a
+        // decision and grants of its own. One statement serves them all: the general form
+        // wherever one of them needs it, which a probe with an empty list of grants, or with
+        // no session, reads as its own form would.
+        let of: Vec<Variant> = qs.iter().map(Variant::of).collect();
+        let variant = Variant { shared: of.iter().any(|v| v.shared), no_session: !of.is_empty() && of.iter().all(|v| v.no_session), vectors: of.iter().any(|v| v.vectors) };
+        let sql = multi_search_sql(qs.len(), variant, &self.ts());
         // Planned for its values, like the statement of one probe (`search_query`).
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for (q, p) in qs.iter().zip(&probes) {
@@ -2678,28 +2683,38 @@ impl Store for PgStore {
         let mut subjects: Vec<(String, Uuid)> =
             sqlx::query_as("SELECT subject, id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(&ids).fetch_all(&mut *tx).await?;
         subjects.sort();
-        let mut done = vec![];
-        let mut events = vec![];
+        let mut planned = vec![];
         for (subject, id) in subjects {
             let Some(c) = changes.iter().find(|c| c.id == id) else { continue };
             sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
             // The record as it is now, under its row lock: what the change was planned on is
             // compared with this, not with what was read before the transaction.
-            let row: Option<(String, String, serde_json::Value)> =
-                sqlx::query_as("SELECT kind, status, metadata FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
-            let Some((kind, status, metadata)) = row else { continue };
+            let row: Option<(String, String, Vec<String>, serde_json::Value)> =
+                sqlx::query_as("SELECT kind, status, labels, metadata FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE")
+                    .bind(tenant)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((kind, status, labels, metadata)) = row else { continue };
             let (Some(kind), Some(status)) = (MemoryKind::parse(&kind), MemoryStatus::parse(&status)) else { continue };
-            if !c.applies(kind, status, &metadata) {
-                continue;
+            if c.applies(kind, status, &labels, &metadata) {
+                planned.push((c, metadata));
             }
+        }
+        if planned.iter().filter(|(c, _)| c.together).count() != changes.iter().filter(|c| c.together).count() {
+            planned.retain(|(c, _)| !c.together);
+        }
+        let mut done = vec![];
+        let mut events = vec![];
+        for (c, metadata) in planned {
             sqlx::query("UPDATE mh_memory SET status = $3, metadata = $4, updated_at = greatest(now(), created_at) WHERE tenant = $1 AND id = $2")
                 .bind(tenant)
-                .bind(id)
+                .bind(c.id)
                 .bind(c.to.as_str())
                 .bind(c.metadata(metadata))
                 .execute(&mut *tx)
                 .await?;
-            done.push(id);
+            done.push(c.id);
             events.push(&c.audit);
         }
         // The events last: the first one takes the audit chain's lock until the commit, and a

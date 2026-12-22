@@ -806,9 +806,15 @@ it stands: `commit` without `content` answers `409`.
 commitment answers `409` (and is audited as `commitment.refuse`), unless the policy sets
 `manual_fulfilment`, in which case the record is committed with the reviewer in
 `metadata.commitment.fulfilled_by`. `commit` on one that waits for a reviewer accepts it as
-an open promise: the answer's `status` is `candidate`, and recall lists it from then on.
+an open promise: the answer's `status` is `candidate`, and recall lists it from then on. If
+its connector had already confirmed it while it waited, accepting it fulfils it, and the
+answer's `status` is `committed`.
 `commit` with `content` replaces it with the new wording, which is an open commitment with
-the same due date and reference (`status: "candidate"`). `reject` works as for any candidate.
+the same due date and reference (`status: "candidate"`), or a fulfilled one (`"committed"`)
+if the connector confirmed the promise before it was reworded and accepted. `409` answers a
+wording that is the text of an existing promise about another object or with another due date,
+and a record that changed while it was reworded: nothing is changed then, and the review can
+be made again. `reject` works as for any candidate.
 
 ```bash
 curl -s localhost:7077/v1/review -H "authorization: Bearer $KEY" -H "content-type: application/json" \

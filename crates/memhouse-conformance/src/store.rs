@@ -1211,7 +1211,30 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let wrong_kind = store.get(t, id(5)).await?.ok_or_else(|| anyhow::anyhow!("a record is gone"))?;
             let mut forged = commitment::fulfil(&wrong_kind, "kit", serde_json::json!(ticket("10")), now);
             forged.from = MemoryStatus::Candidate;
-            let refused_kind = store.commitments_apply(t, &[forged], None).await?.is_empty() && store.get(t, id(5)).await?.is_some_and(|m| m.status == MemoryStatus::Candidate);
+            let refused_kind = store.commitments_apply(t, &[forged], None).await?.is_empty()
+                && store.get(t, id(5)).await?.is_some_and(|m| m.status == MemoryStatus::Candidate);
+
+            // Planned under other labels: not made. Marked `together`: all or none, also when
+            // one names a record that is not there, whatever else the call changes.
+            let pair = [record(20, MemoryKind::Commitment, MemoryStatus::Candidate, held(6, None)), record(21, MemoryKind::Commitment, MemoryStatus::Candidate, held(6, None))];
+            store.insert(&pair).await?;
+            let [a, b] = [&pair[0].memory, &pair[1].memory];
+            let relabelled = Memory { labels: vec!["kit-restricted".into()], ..a.clone() };
+            let by_label = store.commitments_apply(t, &[commitment::expire(&relabelled, "system", "due", None, now)], None).await?.is_empty();
+            let planned = commitment::reword(a, b, "conformance", serde_json::json!({}));
+            let mut with_gone = planned.clone();
+            with_gone.push(commitment::CommitmentChange { id: Uuid::now_v7(), ..planned[0].clone() });
+            let mut with_stale = commitment::reword(a, b, "conformance", serde_json::json!({}));
+            with_stale.push(commitment::CommitmentChange { together: true, ..commitment::expire(&stale, "system", "due", None, now) });
+            let events = store.audit_log(t, 100_000).await?.len();
+            let none_made = store.commitments_apply(t, &with_gone, None).await?.is_empty()
+                && store.commitments_apply(t, &with_stale, None).await?.is_empty()
+                && store.audit_log(t, 100_000).await?.len() == events
+                && store.get(t, a.id).await?.is_some_and(|m| m.status == MemoryStatus::Candidate);
+            let all_made = store.commitments_apply(t, &planned, None).await?.len() == planned.len()
+                && store.audit_log(t, 100_000).await?.len() == events + planned.len()
+                && store.get(t, a.id).await?.is_some_and(|m| m.status == MemoryStatus::Rejected);
+            let whole = by_label && none_made && all_made;
 
             // Under a provider's lease: written while it is held, refused once it is not.
             let audit = AuditEntry { actor: "conformance".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: serde_json::json!({ "provider": "kit-desk" }) };
@@ -1246,9 +1269,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.commitments_apply(t, std::slice::from_ref(&cancel), Some(&ProviderFence { provider: "kit-desk".into(), lease })).await? == [id(2)]
                 && store.get(t, id(2)).await?.is_some_and(|m| m.status == MemoryStatus::Expired && m.metadata["commitment"]["expired_reason"] == "object_deleted");
             store.provider_delete(t, "kit-desk", &AuditEntry { action: "provider.remove".into(), ..audit }).await?;
-            Ok(unless(read && narrowed && changed && unchanged && by == [id(0)] && none_by.is_empty() && refused_kind && fenced, || {
+            Ok(unless(read && narrowed && changed && unchanged && by == [id(0)] && none_by.is_empty() && refused_kind && whole && fenced, || {
                 format!(
-                    "read as asked: {read} (all {} of 3, named {}, unlinked {}, due {}); of the expired only those to recall: {narrowed}; changed with its event: {changed}; a stale or repeated change left alone: {unchanged}; read by what fulfilled it: {}; another kind left alone: {refused_kind}; held to the lease: {fenced}",
+                    "read as asked: {read} (all {} of 3, named {}, unlinked {}, due {}); of the expired only those to recall: {narrowed}; changed with its event: {changed}; a stale or repeated change left alone: {unchanged}; read by what fulfilled it: {}; another kind left alone: {refused_kind}; labels compared ({by_label}) and changes marked together made all ({all_made}) or none ({none_made}); held to the lease: {fenced}",
                     all.len(),
                     named.len(),
                     unlinked.len(),
@@ -1256,6 +1279,77 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     by == [id(0)]
                 )
             }))
+        }
+        .await,
+    );
+    r.outcome(
+        "grants_of_each_search",
+        "searches sent together are each answered under their own grants, whichever comes first: a grant for one subject is not lost, and is none for another",
+        async {
+            let tenant = format!("{tenant}-grants");
+            let mut rows = vec![];
+            for subject in ["kit:customer", "kit:org"] {
+                let now = chrono::Utc::now();
+                let memory = Memory {
+                    id: Uuid::now_v7(),
+                    tenant: tenant.clone(),
+                    subject: subject.into(),
+                    kind: MemoryKind::Semantic,
+                    status: MemoryStatus::Committed,
+                    content: format!("The router of {subject} was reset."),
+                    session_id: None,
+                    turn_ref: None,
+                    occurred_at: None,
+                    valid_from: now,
+                    valid_to: None,
+                    supersedes: None,
+                    labels: vec![],
+                    tags: vec![],
+                    source: "conformance".into(),
+                    confidence: 1.0,
+                    metadata: serde_json::json!({}),
+                    created_at: now,
+                    expires_at: None,
+                    scope: Scope { agent: Some("agent:kit-a".into()), ..Default::default() },
+                    provenance: Provenance::default(),
+                    language: None,
+                    stale_since: None,
+                };
+                rows.push(NewMemory::new(memory, memhouse_core::engine::content_hash(subject)));
+            }
+            store.insert(&rows).await?;
+            let search = |subject: &str, granted: bool| SearchQuery {
+                tenant: tenant.clone(),
+                subject: subject.into(),
+                text: "router reset".into(),
+                embedding: None,
+                kinds: None,
+                tags: None,
+                denied_labels: vec![],
+                as_of: None,
+                valid_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+                mode: RetrievalMode::Keyword,
+                per_retriever: 10,
+                limit: 10,
+                rrf_k: 60.0,
+                keyword_weight: 1.0,
+                vector_weight: 1.0,
+                windows: vec![],
+                scope: Scope { agent: Some("agent:kit-b".into()), ..Default::default() },
+                include_candidates: false,
+                shared_agents: if granted { vec![shared_key("agent:kit-a", None)] } else { vec![] },
+                with_vectors: false,
+                include_stale: false,
+            };
+            let mut wrong = vec![];
+            for granted in [[false, true], [true, false], [true, true], [false, false]] {
+                let got = store.search_many(&[search("kit:customer", granted[0]), search("kit:org", granted[1])]).await?;
+                let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
+                if found != granted {
+                    wrong.push(format!("granted {granted:?}, found {found:?}"));
+                }
+            }
+            Ok(unless(wrong.is_empty(), || wrong.join("; ")))
         }
         .await,
     );

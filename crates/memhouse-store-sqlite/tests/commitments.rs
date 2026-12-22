@@ -100,7 +100,7 @@ fn ticket(id: &str) -> CommitmentRef {
 }
 
 fn report(reference: CommitmentRef, settlement: Option<Settlement>) -> SettleRequest {
-    SettleRequest { reference, own_subject: None, home_subject: CUSTOMER.into(), settlement, reason: None }
+    SettleRequest { reference, own_subject: None, home_subject: CUSTOMER.into(), settlement, reason: None, since: None }
 }
 
 const FULFILLED: Option<Settlement> = Some(Settlement { outcome: Outcome::Fulfilled, at: None });
@@ -286,8 +286,9 @@ async fn a_connector_event_settles_what_names_its_object_within_the_settlers_sub
         assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Open));
     }
 
-    // Ticket 10 is solved.
-    let at = chrono::Utc::now() - chrono::Duration::minutes(5);
+    // Ticket 10 is solved; the report comes a little later.
+    let at = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let done = settle(&e, &provider, &report(ticket("10"), Some(Settlement { outcome: Outcome::Fulfilled, at: Some(at) })), None).await.unwrap();
     assert_eq!((done.fulfilled, done.cancelled, done.reopened, done.refused), (1, 0, 0, 1));
     let m = get(&e, a).await;
@@ -593,8 +594,8 @@ async fn an_acceptance_in_between_is_not_overwritten() {
     let read = e.commitments_linked(T, &solved).await.unwrap();
     assert!(read.len() == 1 && commitment::waits_for_review(&read[0]));
     assert_eq!(dana.review(commit(id)).await.unwrap().status, MemoryStatus::Candidate);
-    let r = e.commitments_settle(T, &solved, "agent:desk", None, &[id], &read).await.unwrap();
-    assert_eq!((r.fulfilled, r.kept), (1, 0));
+    let r = dana.commitments_settle(&solved, read, None).await.unwrap();
+    assert_eq!((r.fulfilled, r.kept, r.lost), (1, 0, 0));
     assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Fulfilled));
     assert_eq!((audits(&e, "commitment.confirm").await.len(), audits(&e, "commitment.fulfil").await.len()), (0, 1));
 
@@ -603,7 +604,15 @@ async fn an_acceptance_in_between_is_not_overwritten() {
     let solved = report(ticket("21"), FULFILLED);
     let read = e.commitments_linked(T, &solved).await.unwrap();
     dana.review(ReviewRequest { action: ReviewAction::Reject, ..commit(id) }).await.unwrap();
-    assert_eq!(e.commitments_settle(T, &solved, "agent:desk", None, &[id], &read).await.unwrap(), Default::default());
+    assert_eq!(dana.commitments_settle(&solved, read, None).await.unwrap(), Default::default());
+
+    // Reworded since: the record that took its place is the one that is fulfilled.
+    let id = bot.remember(promise(CUSTOMER, "We will send a new cable.", json!({ "ref": "zendesk:ticket:22" }))).await.unwrap().id;
+    let solved = report(ticket("22"), FULFILLED);
+    let read = e.commitments_linked(T, &solved).await.unwrap();
+    let new = dana.review(ReviewRequest { content: Some("We will send a new power cable by post.".into()), ..commit(id) }).await.unwrap().id;
+    assert_eq!(dana.commitments_settle(&solved, read, None).await.unwrap().fulfilled, 1);
+    assert_eq!(commitment::state(&get(&e, new).await), Some(CommitmentState::Fulfilled));
 
     // The retention pass read it as a proposal: the pass leaves it, the next one expires it as
     // the promise it is by then, and a recall lists it as overdue.
@@ -719,8 +728,19 @@ async fn a_rewording_into_a_promise_that_waits_accepts_that_one() {
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path(), Some(&format!("{HOLD}\n[write_gate]\nadmission = \"review\""))).await;
     let bot = agent(&e, "agent:support-bot", &["zendesk:*"], false).await;
-    let a = bot.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({}))).await.unwrap().id;
-    let b = bot.remember(promise(CUSTOMER, "We will send a replacement router.", json!({}))).await.unwrap().id;
+    let due = ahead(3);
+    let a = bot.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({ "due_at": due }))).await.unwrap().id;
+    let b = bot.remember(promise(CUSTOMER, "We will send a replacement router.", json!({ "due_at": due }))).await.unwrap().id;
+    // Not into a promise about another object, or due at another time: what is confirmed of
+    // the one would be said of the other.
+    for (text, c) in [("We will call back on Friday.", json!({ "due_at": due, "ref": "zendesk:ticket:7" })), ("We will visit the site.", json!({ "due_at": ahead(9) }))] {
+        let other = bot.remember(promise(CUSTOMER, text, c)).await.unwrap().id;
+        says(admin(&e).review(ReviewRequest { content: Some(text.into()), ..commit(a) }).await, "about another object or with another due date");
+        for id in [a, other] {
+            let m = get(&e, id).await;
+            assert!(m.status == MemoryStatus::Candidate && commitment::waits_for_review(&m));
+        }
+    }
     let out = admin(&e).review(ReviewRequest { content: Some("We will send a replacement router.".into()), ..commit(a) }).await.unwrap();
     assert_eq!((out.id, out.status), (b, MemoryStatus::Candidate));
     assert!(!commitment::waits_for_review(&get(&e, b).await));
@@ -804,4 +824,100 @@ async fn the_org_partition_is_read_under_its_own_decision_and_grants() {
     assert!(got.contains(&theirs) && other.iter().all(|id| !got.contains(id)), "{got:?}");
     // No kind in common: nothing of it, not everything.
     assert!(org(admin(&e).recall(RecallRequest { kinds: Some(vec![MemoryKind::Semantic]), ..ask() }).await.unwrap()).is_empty());
+}
+
+/// A rewording moves the connector's confirmation and retires the record it was on in one
+/// transaction: taken back in between, it is not carried over, and neither record changes.
+#[tokio::test]
+async fn a_rewording_and_a_reopened_ticket_do_not_cross() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(&format!("{HOLD}\n[write_gate]\nadmission = \"review\""))).await;
+    let bot = agent(&e, "agent:support-bot", &["zendesk:*"], false).await;
+    let desk = agent(&e, "agent:desk", &["zendesk:*"], true).await;
+    let c = json!({ "ref": "zendesk:ticket:10", "due_at": ahead(3) });
+    let old = bot.remember(promise(CUSTOMER, "We will extend the trial.", c.clone())).await.unwrap().id;
+    settle(&e, &desk, &report(ticket("10"), FULFILLED), None).await.unwrap();
+    let new = bot.remember(promise(CUSTOMER, "We will extend the trial by two weeks.", c)).await.unwrap().id;
+    let changes = commitment::reword(&get(&e, old).await, &get(&e, new).await, "user:dana", json!({}));
+    assert_eq!(changes.iter().map(|c| c.to).collect::<Vec<_>>(), [MemoryStatus::Committed, MemoryStatus::Rejected]);
+    settle(&e, &desk, &report(ticket("10"), None), None).await.unwrap();
+    assert!(e.store.commitments_apply(T, &changes, None).await.unwrap().is_empty());
+    for id in [old, new] {
+        let m = get(&e, id).await;
+        assert!(m.status == MemoryStatus::Candidate && commitment::waits_for_review(&m) && commitment::confirmation(&m).is_none(), "{:?}", m.metadata);
+    }
+    assert!(audits(&e, "memory.rephrase").await.is_empty());
+}
+
+/// When a promise was made decides which account confirms it and what can have fulfilled it.
+/// Another wording does not make it a new promise, and only a review says that it is one.
+#[tokio::test]
+async fn a_promise_keeps_its_date_in_other_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let dana = admin(&e);
+    let old = e.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({ "ref": "zendesk:ticket:10" }))).await.unwrap().id;
+    let made = get(&e, old).await.created_at;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let added = chrono::Utc::now();
+    let new = dana.review(ReviewRequest { content: Some("We will refund the March invoice in full, by bank transfer.".into()), ..commit(old) }).await.unwrap().id;
+    let again = dana.review(ReviewRequest { content: Some("The March invoice is refunded in full by our finance team.".into()), ..commit(new) }).await.unwrap().id;
+    let m = get(&e, again).await;
+    assert!(m.created_at > added && (commitment::promised_at(&m) - made).num_milliseconds().abs() <= 1, "{:?}", m.metadata);
+    let since = SettleRequest { since: Some(added), ..report(ticket("10"), FULFILLED) };
+    assert_eq!(settle(&e, &dana, &since, None).await.unwrap(), Default::default());
+
+    // A writer names no record that its own replaces, and no date.
+    let mut forged = promise(CUSTOMER, "We will send a replacement router.", json!({ "ref": "zendesk:ticket:10", "promised_at": past(9) }));
+    forged.metadata.as_mut().unwrap()["rephrased_from"] = json!(again);
+    let id = e.remember(forged).await.unwrap().id;
+    let m = get(&e, id).await;
+    assert!(commitment::promised_at(&m) == m.created_at && m.metadata.get("rephrased_from").is_none(), "{:?}", m.metadata);
+    assert_eq!(settle(&e, &dana, &since, None).await.unwrap().fulfilled, 1);
+    assert_eq!(commitment::state(&get(&e, again).await), Some(CommitmentState::Open));
+}
+
+/// A page applied late, or twice, says that the ticket was solved: not that what was promised
+/// about it since then was done. A deleted ticket ends every promise about it.
+#[tokio::test]
+async fn what_was_promised_after_the_ticket_was_solved_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let id = e.remember(promise(CUSTOMER, "We will check that it still works next month.", json!({ "ref": "zendesk:ticket:10" }))).await.unwrap().id;
+    let at = |outcome, seconds| report(ticket("10"), Some(Settlement { outcome, at: Some(chrono::Utc::now() - chrono::Duration::seconds(seconds)) }));
+    assert_eq!(settle(&e, &admin(&e), &at(Outcome::Fulfilled, 60), None).await.unwrap().changed(), 0);
+    assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Open));
+    assert_eq!(settle(&e, &admin(&e), &at(Outcome::Cancelled, 60), None).await.unwrap().cancelled, 1);
+}
+
+/// Reads of a customer are cut to one kind; the org subject is under no such limit.
+struct NarrowCustomer;
+
+#[async_trait::async_trait]
+impl memhouse_core::access::Authorizer for NarrowCustomer {
+    fn name(&self) -> &str {
+        "narrow-customer"
+    }
+    async fn authorize(&self, who: &Identity, req: &memhouse_core::access::AccessRequest) -> memhouse_core::access::Decision {
+        let mut d = memhouse_core::access::ScopeAuthorizer::new(&Config::default()).authorize(who, req).await;
+        if req.subject.as_deref() == Some("customer:1") {
+            d.kinds = vec![MemoryKind::Semantic];
+        }
+        d
+    }
+}
+
+#[tokio::test]
+async fn a_limit_on_the_customers_kinds_is_none_on_the_organisations() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some("[recall]\norg_subjects = [\"kb\"]")).await;
+    let put = |kind, text: &str| RememberRequest { kind: Some(kind), metadata: None, ..promise("kb", text, json!({})) };
+    let doc = e.remember(put(MemoryKind::Document, "Reset the router with the red button.")).await.unwrap().id;
+    let fact = e.remember(put(MemoryKind::Semantic, "Routers are reset every spring.")).await.unwrap().id;
+    let e = e.with_authorizer(Arc::new(NarrowCustomer));
+    let ask = |kinds| RecallRequest { tenant: Some(T.into()), subject: Some("customer:1".into()), query: "reset the router".into(), k: Some(20), kinds, ..Default::default() };
+    let org = |r: memhouse_core::types::RecallResult| r.hits.into_iter().filter(|h| h.org).map(|h| h.memory.id).collect::<Vec<_>>();
+    let all = org(admin(&e).recall(ask(None)).await.unwrap());
+    assert!(all.contains(&doc) && all.contains(&fact), "{all:?}");
+    assert_eq!(org(admin(&e).recall(ask(Some(vec![MemoryKind::Semantic]))).await.unwrap()), [fact]);
 }

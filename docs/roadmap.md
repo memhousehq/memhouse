@@ -3569,9 +3569,9 @@ hosted checks; what changed:
     commitments linked to it (`Engine::commitments_linked`, `Caller::commitments_settle`;
     general, not Zendesk's): as the provider's principal, each commitment authorized like a
     revision (one outside its subjects is refused, audited as `access.denied` and left as it
-    is), all of them in one store operation, `Store::commitments_apply`, which reads each
-    record again under its lock, changes status and metadata and writes the audit event
-    together, and writes nothing unless the provider's row still carries the sync's lease.
+    is), in batches of at most 200, each one store operation, `Store::commitments_apply`, which
+    reads each record again under its lock, changes status and metadata and writes the audit
+    event together, and writes nothing unless the provider's row still carries the sync's lease.
     `fulfilled` commits with `fulfilled_at` and `fulfilled_by` (`commitment.fulfil`); a
     deleted settling object expires with `object_deleted` (`commitment.expire`). Zendesk
     declares `ticket`: the statuses `solved` and `closed` fulfil. HubSpot, Salesforce and
