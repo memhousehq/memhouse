@@ -1190,6 +1190,7 @@ impl Engine {
             // whether duplicates are removed or not.
             with_vectors: rank.dedup || req.render_format == Some(RenderFormat::Context),
             include_stale,
+            terms: false,
         };
         // Extra probes: the same query inside the time windows it mentions, and one per sub-query.
         let mut probes: Vec<(SearchQuery, f32)> = vec![];
@@ -1253,15 +1254,33 @@ impl Engine {
                 Some(oq)
             })
             .collect();
+        // MEM-03: the terms the question names, of the subject and of the organisation's
+        // knowledge, by exact match of their names: one more probe each in the same statement.
+        // Part of question analysis; attributes asked for explicitly decide alone.
+        let term_places = crate::terms::places(k);
+        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
+        let named_terms = if term_places == 0 || working_only || !analyzed || req.exact.is_some() || policy.of(MemoryKind::Taxonomic).retrieval != crate::policy::Retrieval::Exact {
+            String::new()
+        } else {
+            crate::terms::haystack(&req.query)
+        };
+        let term_queries: Vec<(bool, SearchQuery)> = std::iter::once((false, &q))
+            .chain(org_queries.iter().map(|o| (true, o)))
+            .filter(|(_, o)| !named_terms.is_empty() && o.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Taxonomic)))
+            .map(|(org, o)| (org, crate::terms::probe(o, &named_terms)))
+            .collect();
         let t_search = Instant::now();
         let n_probes = 1 + probes.len() + org_queries.len();
-        let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes) };
-        let all: Vec<SearchQuery> = std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).collect();
+        let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes + term_queries.len()) };
+        let all: Vec<SearchQuery> =
+            std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).chain(term_queries.iter().map(|(_, t)| t.clone())).collect();
         let mut lists = if working_only {
             vec![vec![]]
         } else {
             within(deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
         };
+        let term_lists = if term_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(term_queries.len())) };
+        let term_hits = crate::terms::best(term_queries.iter().map(|(org, _)| *org).zip(term_lists).collect(), &named_terms, term_places);
         // The org subjects' lists are kept apart: they are added after the subject's own
         // hits are ranked, and never fused with them.
         let org_lists: Vec<Vec<Hit>> = if org_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(org_queries.len())) };
@@ -1269,7 +1288,7 @@ impl Engine {
         // on identifiers in the question, never by similarity.
         let exact_values: Vec<String> = plan.as_ref().map(|p| p.exact.clone()).unwrap_or_default();
         let mut exact_statements = 0;
-        let exact_hits = if req.exact.is_some() || !exact_values.is_empty() {
+        let mut exact_hits = if req.exact.is_some() || !exact_values.is_empty() {
             let (rt, attrs) = match &req.exact {
                 Some(x) => (x.record_type.as_deref(), Some(&x.attrs).filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))),
                 None => (None, None),
@@ -1295,6 +1314,9 @@ impl Engine {
         } else {
             vec![]
         };
+        // Records asked for by their identifier come before the terms.
+        let have: std::collections::HashSet<Uuid> = exact_hits.iter().map(|h| h.memory.id).collect();
+        exact_hits.extend(term_hits.into_iter().filter(|h| !have.contains(&h.memory.id)));
         let mut statements = statements + exact_statements + session_statements;
         // Each probe's list as a recall without the reserve would see it; what lies below is
         // the main list's reserve, which only fills places freed by duplicates.

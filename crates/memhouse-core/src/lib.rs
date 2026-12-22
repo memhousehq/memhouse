@@ -35,6 +35,7 @@ pub mod staleness;
 pub mod template_install;
 pub mod template_pkg;
 pub mod templates;
+pub mod terms;
 pub mod traits;
 pub mod types;
 pub mod working;

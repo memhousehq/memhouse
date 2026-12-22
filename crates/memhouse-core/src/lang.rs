@@ -153,6 +153,10 @@ pub struct Relations {
     /// not the user's.
     #[serde(default)]
     pub people: Vec<String>,
+    /// Patterns: the words between a term and its definition ("means", "stands for", "is"). What
+    /// stands before them names a taxonomic record's term (MEM-03).
+    #[serde(default)]
+    pub defines: Vec<String>,
 }
 
 /// The words that compare two statements' values (corrections and value updates, QUAL-01).
@@ -414,6 +418,7 @@ pub struct Pack {
     pub(crate) instruction: Option<Regex>,
     pub(crate) event: Option<Regex>,
     pub(crate) relationship: Option<Regex>,
+    pub(crate) defines: Option<Regex>,
     pub(crate) time: TimeRules,
     pub(crate) query: QueryRules,
     pub(crate) injection: Vec<(&'static str, Regex)>,
@@ -695,6 +700,8 @@ impl Pack {
         };
         let relationship = c.any("relations.relationship", &file.relations.relationship);
         c.words("relations.people", &file.relations.people);
+        let defines = c.patterns("relations.defines", &file.relations.defines);
+        let defines = (!defines.is_empty()).then(|| Regex::new(&format!(r"(?i)\s(?:{})\b", defines.join("|"))).ok()).flatten();
         let v = &file.values;
         for (path, list) in [("values.stop", &v.stop), ("values.value_stop", &v.value_stop), ("values.identifier", &v.identifier), ("values.quantity", &v.quantity)] {
             c.words(path, list);
@@ -730,6 +737,7 @@ impl Pack {
             instruction,
             event,
             relationship,
+            defines,
             time,
             query,
             injection,

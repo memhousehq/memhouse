@@ -441,6 +441,7 @@ async fn labels(api: &mut Api, keys: &Keys, e: &Engine, db: &Db) -> anyhow::Resu
         shared_agents: vec![],
         with_vectors: false,
         include_stale: false,
+        terms: false,
     };
     match Profile::of(e) {
         Profile::Postgres => {

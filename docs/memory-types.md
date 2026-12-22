@@ -29,7 +29,7 @@ response fields are in the [API reference](api.md), the settings in [policy.md](
 | `semantic` | facts about users, entities and the organisation | `full`: the statement gate | until superseded or deleted | hybrid search plus exact lookup of structured records | the subject |
 | `preference` | likes, dislikes and ways of working | `explicit`: a stated preference commits, an inferred signal waits for a repeat | until superseded or deleted | scope-ordered lookup | the subject |
 | `procedural` | how something is done | `confirmation`: an agent's proposal waits for a reviewer, or for the same correction to be given again | until superseded or deleted | [task-matched](#task-matched-retrieval): hybrid search, returned only for a task it matches | the subject |
-| `taxonomic` | the organisation's own terms and classifications | `approval`: only an administrator commits | until superseded or deleted | exact lookup of its structured form, and hybrid search | the subject; approved by an admin |
+| `taxonomic` | the organisation's own terms and classifications | `approval`: only an administrator commits | until superseded or deleted | [by name](#taxonomic-memory): exact match of the term in the question; also hybrid search | the subject; approved by an admin |
 | `commitment`, `document` | open items; reference text | `full` | until superseded or deleted | hybrid search | the subject |
 
 The injection screen and redaction are not part of a type's gate: they apply to every write of
@@ -60,8 +60,45 @@ a write still queued when a policy raises its type to `confirmation` or `approva
 reviewer, whatever it was allowed when it was queued. `GET /v1/policies` shows the rules in force under
 `running.policy.types`.
 
-Taxonomic memory is stored and gated here; matching terms to questions comes with a later goal
-([roadmap](roadmap.md)).
+## Taxonomic memory
+
+The organisation's own terms: what "ARR", "red desk" or "enterprise account" mean here. Anyone
+may propose a term; it is a candidate, and not in use, until an administrator approves it
+(MEM-03). An approved term is used in two places, both by exact match of its name, without a
+model:
+
+- **In a question.** A recall whose question names a term returns its definition ahead of the
+  ranked memories, with `"exact": true`: at most 3, and at most a quarter of `k` (one when `k`
+  is below 8, none when it is 1). Terms of the recalled subject and of the policy's
+  [org partition](policy.md#the-org-partition) count; the longest name comes first, and the
+  subject's own before the organisation's. The reader's labels, scopes, grants, tags and `as_of`
+  apply as to any memory. Terms are looked for as part of question analysis, so not with
+  `"analyze": false`, and not when the request asks for attributes with `exact`.
+- **In a session.** When facts are [extracted](architecture.md#enrichment-asynchronous-llm-fact-extraction-optional) from a conversation, the terms it
+  names are given to the model with their definitions (at most 20, each up to 300 characters), so
+  it keeps the term and understands it. A fact can be read by everyone who may read the
+  subject, so a term with a label or a scope is never given to the model. **Label a definition
+  that not every reader of every subject may know.** A session that names no term is extracted
+  with the prompt it always had.
+
+**What a term is called** is worked out when it is written, and kept in `metadata.terms` (the
+server's: what a caller puts there is replaced):
+
+| Written as | Names |
+|---|---|
+| a structured record: `{"record_type": "term", "term": "Net revenue retention", "aliases": ["NRR"], "meaning": "..."}` | `term` and each of `aliases` |
+| a definition: "Annual recurring revenue (ARR) means ...", "An enterprise account is ..." | what stands before "means", "is", "stands for" and the like in the record's [language](languages.md), without its article, and what it gives in parentheses |
+| "Release days: Friday", "P1 = an outage", "Red desk - the escalation team" | what stands before the colon, or before an equals sign or a dash with spaces around it |
+
+A text that defines nothing has no name, and is found by hybrid search only; so is a name of more
+than eight words.
+
+**A name matches as whole words**, whatever the capitals: "ARR" in "our arr", "ARR's" and
+"ARR-based", not in "arrival". There is no stemming: "enterprise accounts" is not "enterprise
+account", so give the plural as an alias where it matters. An abbreviation spelled like an
+everyday word ("IT", "US") matches only in capitals.
+
+A term approved before the version that added this has no names yet: revise it once.
 
 ## Procedural memory
 

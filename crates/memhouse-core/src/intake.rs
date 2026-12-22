@@ -1128,6 +1128,15 @@ impl Engine {
             if m.kind != MemoryKind::Episodic {
                 m.metadata["route"] = json!(it.route.as_str());
             }
+            // The names a term is found by (MEM-03): the server's to say, whatever was sent.
+            if m.kind == MemoryKind::Taxonomic {
+                let names = crate::terms::names(&m.content, it.rec.structured.as_ref(), pack, self.languages.values());
+                match (names.is_empty(), m.metadata.as_object_mut()) {
+                    (false, _) => m.metadata[crate::terms::KEY] = json!(names),
+                    (true, Some(o)) => drop(o.remove(crate::terms::KEY)),
+                    (true, None) => {}
+                }
+            }
             if it.route == Route::Code && !m.tags.iter().any(|t| t == "code") {
                 m.tags.push("code".into());
             }

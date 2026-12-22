@@ -168,6 +168,7 @@ people = [
   "komanda", "kaimiņš", "kaimiņiene", "brālēns", "māsīca", "onkulis", "tante", "vecmāmiņa",
   "vectēvs", "suns", "suņa", "suni", "kaķis", "kaķa", "kaķi", "mājdzīvnieks",
 ]
+defines = ["nozīmē", "ir"]
 
 [values]
 stop = [

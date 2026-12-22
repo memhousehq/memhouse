@@ -211,6 +211,7 @@ people = [
   "senelis", "senelė", "mergina", "vaikinas", "šuo", "šuns", "šunį", "katė", "katės", "katę",
   "augintinis",
 ]
+defines = ["reiškia", "yra"]
 
 [values]
 stop = [

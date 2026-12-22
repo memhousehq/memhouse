@@ -83,6 +83,7 @@ fn query(subject: &str, text: &str, embedding: Option<Vec<f32>>) -> SearchQuery 
         shared_agents: vec![],
         with_vectors: false,
         include_stale: false,
+        terms: false,
     }
 }
 

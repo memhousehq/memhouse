@@ -140,6 +140,14 @@
     "Relations": {
       "additionalProperties": false,
       "properties": {
+        "defines": {
+          "default": [],
+          "description": "Patterns: the words between a term and its definition (\"means\", \"stands for\", \"is\"). What\nstands before them names a taxonomic record's term (MEM-03).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "people": {
           "default": [],
           "description": "Words for people and animals a statement can be about: a value of the user's sister is\nnot the user's.",
@@ -499,6 +507,7 @@
     "relations": {
       "$ref": "#/$defs/Relations",
       "default": {
+        "defines": [],
         "people": [],
         "relationship": []
       }

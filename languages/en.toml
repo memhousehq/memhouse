@@ -185,6 +185,7 @@ people = [
   "colleague", "coworker", "boss", "manager", "team", "neighbor", "neighbour", "cousin", "uncle",
   "aunt", "grandmother", "grandfather", "girlfriend", "boyfriend", "dog", "cat", "pet",
 ]
+defines = ["means?", "stands? for", "refers? to", "is", "are"]
 
 [values]
 stop = [

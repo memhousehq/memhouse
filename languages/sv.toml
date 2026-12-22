@@ -265,6 +265,7 @@ people = [
   "chef", "team", "lag", "granne", "kusin", "farbror", "morbror", "faster", "moster", "mormor",
   "farmor", "morfar", "farfar", "flickvän", "pojkvän", "hund", "katt", "husdjur",
 ]
+defines = ["betyder", "står för", "är"]
 
 [values]
 stop = [

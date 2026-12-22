@@ -210,6 +210,7 @@ people = [
   "meeskond", "tiim", "naaber", "nõbu", "onu", "tädi", "vanaema", "vanaisa", "tüdruksõber",
   "poiss-sõber", "koer", "koera", "kass", "kassi", "lemmikloom",
 ]
+defines = ["tähendab", "tähistab", "on"]
 
 [values]
 stop = [

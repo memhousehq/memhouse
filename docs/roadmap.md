@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 122 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 124 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -96,6 +96,10 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   that writes summaries linked to their sources, with their access, which go when a source goes or
   changes and can be rolled back (`memhouse consolidate`). Tested with a stand-in summariser only:
   no real model's summaries were judged ([consolidation.md](consolidation.md));
+- taxonomic memory in use (G25 part 3): a term an administrator approved is matched by name in
+  questions, in the subject and the org partition, and given to fact extraction for the sessions
+  that name it, without labelled or scoped ones. What a glossary does to a real model's
+  extraction was not measured ([memory-types.md](memory-types.md#taxonomic-memory));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -3863,7 +3867,8 @@ hosted checks; what changed:
   - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
   - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
   - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
-  - [ ] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test)
+  - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
+  - [x] added: `metadata.terms`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
   - [ ] re-embedding under synthetic load with zero recall errors, and the T1 guard on the new model before cut-over (shadow comparison), with the tenant's evaluation suites gated too (`Engine::eval_gate_now`, from G13)
   - [ ] shadow mode and holdout configuration; value report
@@ -4023,6 +4028,37 @@ hosted checks; what changed:
     Taxonomic memory in use, re-embedding under load, shadow mode, the holdout and the value
     report are the later parts; the goal's **Done** box, the tracker and the progress count are
     unchanged.
+- **Result (2026-12-22), part 3: taxonomic memory in use (MEM-03).** The goal is not done. No
+  API or schema change: a recall can now bring back a term with `"exact": true`, and a term's
+  record carries `metadata.terms`. The reader's account is
+  [memory-types.md](memory-types.md#taxonomic-memory).
+  - **Built.** `terms.rs` works out the names of a term when it is written (`term` and `aliases` of
+    a structured record, or what a definition defines, by the language packs' new
+    `relations.defines`), and brings a question or a session to the form they are looked for in.
+    A recall sends one more probe with its search for its own subject and one for each subject of the
+    org partition, in the same statement on Postgres; the best named are placed ahead of the ranked
+    memories, at most three and never all places. Extraction is given the terms a session names.
+  - **Decision: names are matched, not meanings, and not stems.** The requirement is exact retrieval.
+    A term that resembles the question is still found by hybrid search, ranked like any memory.
+  - **Decision: the names are kept with the record, not computed at recall**, so the store
+    filters by them under the reader's own labels, scopes and grants. The price: a term approved
+    before has no names until it is revised.
+  - **Decision: extraction is offered no labelled and no scoped term.** A fact is read by whoever may
+    read the subject, and a model can repeat a definition in it.
+  - **Decision: a prompt without terms is byte for byte the old one**, so answers cached before
+    stay valid and the benchmarks' extraction does not change.
+  - **Verified** in a cloud container, with a stand-in for the embedding model. Governance: **121 of
+    124 on Postgres and 116 of the 119 applicable on Lite**; the three that fail in both compare
+    meanings (`statement_gate`, `corrections_supersede`, and the embedder kit in
+    `adapter_conformance`), which the stand-in cannot, and are left to CI's real model. The
+    store conformance kit passes 35 of 35 on both. The probe's cost, on Postgres with 1,500 events and 200
+    terms in the subject, 300 questions asked with and without it (debug build): search p50 22.0 against 21.2 ms,
+    p95 23.9 against 22.9 ms.
+  - **Not done, not verified.** The benchmark guard was not run. **No real model has read a glossary**:
+    whether facts are better with one, or repeat its definitions, is not measured. The
+    definition words of the languages other than English were not reviewed by a speaker. A term
+    record that a reviewer releases from the poison queue has no names until it is revised.
+    Re-embedding under load, shadow mode, the holdout and the value report are the later parts.
 
 #### G26 — Quality iteration II
 

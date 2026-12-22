@@ -206,6 +206,7 @@ people = [
   "vicino", "vicina", "cugino", "cugina", "zio", "zia", "nonna", "nonno", "fidanzato", "fidanzata",
   "ragazzo", "ragazza", "cane", "gatto", "animale",
 ]
+defines = ["significa", "significano", "indica", "è", "sono"]
 
 [values]
 stop = [

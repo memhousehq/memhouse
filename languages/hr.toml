@@ -191,6 +191,7 @@ people = [
   "prijatelji", "kolega", "kolegica", "šef", "šefica", "tim", "susjed", "susjeda", "rođak", "ujak",
   "stric", "teta", "baka", "djed", "djevojka", "dečko", "pas", "psa", "mačka", "mačke", "ljubimac",
 ]
+defines = ["znači", "označava", "je", "su"]
 
 [values]
 stop = [

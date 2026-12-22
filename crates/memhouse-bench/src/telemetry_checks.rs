@@ -294,7 +294,7 @@ async fn round_trip(e: &Engine) -> anyhow::Result<Outcome> {
     .await?;
     let writes = cap.take();
     let mut statements = vec![];
-    for (query, probes) in [("what did Globex escalate", 1), ("what did Globex escalate two weeks ago", 2)] {
+    for (query, probes) in [("what did Globex escalate", 2), ("what did Globex escalate two weeks ago", 3)] {
         e.recall(RecallRequest { subject: Some(subj.into()), query: query.into(), actor: Some("agent:tracer".into()), ..Default::default() }).with_subscriber(sub()).await?;
         let spans = cap.take();
         let Some(root) = spans.iter().find(|s| s.name == "memhouse.recall") else {

@@ -1256,7 +1256,8 @@ pub struct Hit {
     pub similarity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank_score: Option<f32>,
-    /// Found by an exact structured-record match (HYB-02), not by similarity.
+    /// Found by an exact match, not by similarity: of a structured record (HYB-02), or of a
+    /// term the question names (MEM-03).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
     /// From the working memory of the recall's session (MEM-01): listed first, newest first, not
@@ -1357,6 +1358,11 @@ pub struct SearchQuery {
     pub with_vectors: bool,
     /// Also records with a stale code reference (TPL-04); default recall leaves them out.
     pub include_stale: bool,
+    /// Not a search: this probe returns the subject's terms that `text` names (MEM-03). `text` is
+    /// a prepared text ([`crate::terms::haystack`]), and a hit is a `taxonomic` record, never a
+    /// candidate, with a name (a string of the list `metadata.terms`) that occurs in it between
+    /// spaces, exactly. The other filters hold as in any probe; at most `limit`, newest first.
+    pub terms: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

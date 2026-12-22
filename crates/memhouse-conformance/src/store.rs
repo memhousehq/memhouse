@@ -1346,6 +1346,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 shared_agents: if granted { vec![shared_key("agent:kit-a", None)] } else { vec![] },
                 with_vectors: false,
                 include_stale: false,
+                terms: false,
             };
             let mut wrong = vec![];
             for granted in [[false, true], [true, false], [true, true], [false, false]] {
@@ -1367,6 +1368,108 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
                 if found != sessions.map(|s| s != "kit-2") {
                     wrong.push(format!("read as {sessions:?}, found {found:?}"));
+                }
+            }
+            Ok(unless(wrong.is_empty(), || wrong.join("; ")))
+        }
+        .await,
+    );
+    r.outcome(
+        "terms_a_text_names",
+        "a probe for terms (`SearchQuery::terms`) gives the committed taxonomic records of the subject with a name that occurs in the prepared text between spaces, exactly as it is written there: not a candidate or a rejected one, whatever the reader asks to see, nor another type or subject, nor one with a label the reader is denied; newest first, within the limit, with metadata of any shape beside them, and next to a search of the same call without changing it",
+        async {
+            let tenant = format!("{tenant}-terms");
+            let now = chrono::Utc::now();
+            let row = |content: &str, terms: serde_json::Value, age: i64, f: &dyn Fn(&mut Memory)| {
+                let mut memory = Memory {
+                    id: Uuid::now_v7(),
+                    tenant: tenant.clone(),
+                    subject: "kit:terms".into(),
+                    kind: MemoryKind::Taxonomic,
+                    status: MemoryStatus::Committed,
+                    content: content.into(),
+                    session_id: None,
+                    turn_ref: None,
+                    occurred_at: None,
+                    valid_from: now - chrono::Duration::hours(age),
+                    valid_to: None,
+                    supersedes: None,
+                    labels: vec![],
+                    tags: vec![],
+                    source: "conformance".into(),
+                    confidence: 1.0,
+                    metadata: serde_json::json!({ "terms": terms }),
+                    created_at: now - chrono::Duration::hours(age),
+                    expires_at: None,
+                    scope: Scope::default(),
+                    provenance: Provenance::default(),
+                    language: None,
+                    stale_since: None,
+                };
+                f(&mut memory);
+                NewMemory::new(memory, memhouse_core::engine::content_hash(content))
+            };
+            let arr = serde_json::json!(["annual recurring revenue", "arr"]);
+            let rows = [
+                row("t0", arr.clone(), 1, &|_| {}),
+                row("t1", serde_json::json!(["100% größe", "r&d_x"]), 2, &|_| {}),
+                row("t2", arr.clone(), 3, &|m| m.labels = vec!["secret".into()]),
+                row("t3", arr.clone(), 4, &|m| m.status = MemoryStatus::Candidate),
+                row("t4", arr.clone(), 5, &|m| m.status = MemoryStatus::Rejected),
+                row("t5", arr.clone(), 6, &|m| m.kind = MemoryKind::Semantic),
+                row("t6", arr.clone(), 7, &|m| m.subject = "kit:other".into()),
+                row("t7", serde_json::json!("arr"), 8, &|_| {}),
+                row("t8", serde_json::json!([5, null, "", { "arr": 1 }]), 9, &|_| {}),
+                row("t9", serde_json::json!({ "arr": "arr" }), 10, &|_| {}),
+            ];
+            store.insert(&rows).await?;
+            let probe = |text: &str, denied: &[&str], limit: usize| SearchQuery {
+                tenant: tenant.clone(),
+                subject: "kit:terms".into(),
+                text: text.into(),
+                embedding: None,
+                kinds: None,
+                tags: None,
+                denied_labels: denied.iter().map(|l| l.to_string()).collect(),
+                as_of: None,
+                valid_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+                mode: RetrievalMode::Keyword,
+                per_retriever: 10,
+                limit,
+                rrf_k: 60.0,
+                keyword_weight: 1.0,
+                vector_weight: 1.0,
+                windows: vec![],
+                scope: Scope::default(),
+                include_candidates: true,
+                shared_agents: vec![],
+                with_vectors: false,
+                include_stale: false,
+                terms: true,
+            };
+            let mut wrong = vec![];
+            for (text, denied, limit, want) in [
+                (" what is arr now ", &[][..], 10, &["t0", "t2"][..]),
+                (" what is arr now ", &["secret"][..], 10, &["t0"][..]),
+                (" what is arr now ", &[][..], 1, &["t0"][..]),
+                (" the annual recurring revenue ", &["secret"][..], 10, &["t0"][..]),
+                (" annual recurring\nrevenue barrel ARR ", &[][..], 10, &[][..]),
+                (" is it 100% größe ", &[][..], 10, &["t1"][..]),
+                (" is it 1000 größe or r&dax ", &[][..], 10, &[][..]),
+                ("", &[][..], 10, &[][..]),
+            ] {
+                let search = SearchQuery { terms: false, text: "t5".into(), ..probe("", &[], 10) };
+                let got = store.search_many(&[search.clone(), probe(text, denied, limit)]).await?;
+                let found: Vec<&str> = got[1].iter().map(|h| h.memory.content.as_str()).collect();
+                if found != want {
+                    wrong.push(format!("{text:?} named {found:?}, not {want:?}"));
+                }
+                if got[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != ["t5"] {
+                    wrong.push(format!("the search beside {text:?} found {} records", got[0].len()));
+                }
+                let alone = store.search_many(&[probe(text, denied, limit)]).await?;
+                if alone[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != want {
+                    wrong.push(format!("{text:?} alone named other terms"));
                 }
             }
             Ok(unless(wrong.is_empty(), || wrong.join("; ")))

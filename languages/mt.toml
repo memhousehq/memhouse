@@ -251,6 +251,7 @@ people = [
   "kap", "maniġer", "tim", "ġar", "ġara", "kuġin", "kuġina", "ziju", "zija", "nanna", "nannu",
   "għarus", "għarusa", "kelb", "qattus", "pet",
 ]
+defines = ["tfisser", "ifisser", "huwa", "hija", "huma"]
 
 [values]
 stop = [

@@ -492,7 +492,8 @@ impl Engine {
         let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
-        let prompt = format!("{INSTRUCTIONS}{any_language}\n\nSession date: {date_line}\n\nConversation:\n{text}");
+        let glossary = crate::terms::glossary(&self.terms_for_extraction(job, &text).await?);
+        let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
         // A tenant at its storage quota has no room for facts: the job waits an hour without
@@ -549,6 +550,25 @@ impl Engine {
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
         outcome.facts = self.store_facts(job, &rounds, session_time, facts, &extractor).await?;
         Ok((Some(key), outcome))
+    }
+
+    /// The approved terms a session names (MEM-03), of its subject and of the organisation's
+    /// subjects. A fact is read by whoever may read the subject, and could repeat what a
+    /// definition says: only terms that carry no label and no scope are offered.
+    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<crate::types::Hit>> {
+        let haystack = crate::terms::haystack(text);
+        if haystack.is_empty() {
+            return Ok(vec![]);
+        }
+        let policy = self.policy_for(&job.tenant).await?;
+        let orgs = policy.policy.recall.org_subjects.iter().filter(|o| **o != job.subject);
+        let subjects: Vec<(bool, &String)> = std::iter::once((false, &job.subject)).chain(orgs.map(|o| (true, o))).collect();
+        let probes: Vec<_> = subjects.iter().map(|(_, s)| crate::terms::probe_of(&job.tenant, s, &haystack)).collect();
+        let mut lists = self.store.search_many(&probes).await?;
+        for l in lists.iter_mut() {
+            l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
+        }
+        Ok(crate::terms::best(subjects.iter().map(|(org, _)| *org).zip(lists).collect(), &haystack, crate::terms::EXTRACT_MAX))
     }
 
     /// One extraction by `chat`: from the cache when this prompt was answered before, else a
