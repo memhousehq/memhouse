@@ -433,7 +433,7 @@ impl Caller {
         self.with_grants(&mut d, &subject).await?;
         // What was asked for, before this subject's decision narrows it: each org subject's
         // decision is taken on the same request.
-        let (asked_kinds, asked_scope) = (req.kinds.clone().unwrap_or_default(), req.scope.clone());
+        let (asked_kinds, asked_scope) = (req.kinds.clone(), req.scope.clone());
         req.tenant = Some(d.tenant.clone());
         req.subject = Some(subject);
         req.scope = Some(d.scope.clone()).filter(|s| !s.is_empty());
@@ -451,7 +451,7 @@ impl Caller {
         let mut org = vec![];
         for o in policy.policy.recall.org_subjects.iter().filter(|o| Some(*o) != req.subject.as_ref()) {
             let mut a = AccessRequest::new(Operation::Recall).subject(o);
-            a.kinds = asked_kinds.clone();
+            a.kinds = asked_kinds.clone().unwrap_or_default();
             a.scope = asked_scope.clone();
             let mut od = self.engine.authorizer.authorize(&self.who, &a).await;
             if od.allowed && od.tenant == d.tenant {
@@ -461,11 +461,10 @@ impl Caller {
                     denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy),
                     // Of the kinds asked for: what the customer's decision made of them says
                     // nothing about this subject.
-                    kinds: match (asked_kinds.is_empty(), od.kinds.is_empty()) {
-                        (true, true) => None,
-                        (true, false) => Some(od.kinds),
-                        (false, true) => Some(asked_kinds.clone()),
-                        (false, false) => Some(od.kinds.into_iter().filter(|k| asked_kinds.contains(k)).collect()),
+                    // An empty list asks for no kind, not for all of them.
+                    kinds: match asked_kinds.clone() {
+                        None => Some(od.kinds).filter(|k| !k.is_empty()),
+                        Some(asked) => Some(asked.into_iter().filter(|k| od.kinds.is_empty() || od.kinds.contains(k)).collect()),
                     },
                     scope: od.scope,
                     shared_agents: od.shared_agents,
@@ -713,10 +712,16 @@ impl Caller {
         for _ in 0..crate::commitment::SETTLE_ROUNDS {
             let mut allowed = vec![];
             for m in found.iter().filter(|m| m.tenant == self.tenant()) {
-                match self.decide(&AccessRequest::new(Operation::Revise).record(m)).await {
-                    // Like a revision: not one the decision's own limits hide.
+                let a = AccessRequest::new(Operation::Revise).record(m);
+                match self.decide(&a).await {
+                    // Like a revision: not one the decision's own limits hide. That refusal is
+                    // audited here, since the authorizer allowed the operation.
                     Ok(d) if d.visible(m) => allowed.push(m.id),
-                    Ok(_) => {}
+                    Ok(d) => {
+                        let hidden =
+                            Decision { allowed: false, rule: "visibility".into(), reasons: vec!["the record is outside what this decision lets the caller see".into()], ..d };
+                        self.denied(&a, &hidden).await;
+                    }
                     Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
                     Err(e) => return Err(e),
                 }
