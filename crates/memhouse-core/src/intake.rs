@@ -179,6 +179,27 @@ mod same_labels_tests {
     }
 }
 
+#[cfg(test)]
+mod record_id_tests {
+    use super::is_record_id;
+
+    /// GOV-05: only a whole id of a record is kept from redaction, never text that holds one.
+    #[test]
+    fn a_record_id_is_told_from_digits() {
+        assert!(is_record_id("01a29cc2-04b8-73c1-8293-989773815223") && is_record_id(&uuid::Uuid::now_v7().to_string()));
+        for no in [
+            "4111 1111 1111 1111",
+            "id 01a29cc2-04b8-73c1-8293-989773815223",
+            "01a29cc204b873c18293989773815223",
+            "01a29cc2-04b8-43c1-8293-989773815223",
+            "01a29cc2-04b8-73c1-4293-989773815223",
+            "",
+        ] {
+            assert!(!is_record_id(no), "{no}");
+        }
+    }
+}
+
 /// One audit event written with an insert.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEntry {
@@ -463,6 +484,15 @@ fn outcome_json(items: &[Item]) -> serde_json::Value {
     })).collect::<Vec<_>>() })
 }
 
+/// Whether a text is, whole, an id as this server gives them (a UUID of version 7 in its usual
+/// form). The digits of one can read as a card or a telephone number (one id in some 24,000
+/// passes for a card), and metadata points at other records by id: the record a wording
+/// replaces, the sources of a promotion. Redacted, such a link would be lost, and with it what
+/// follows it, up to the deletion of what was made from a deleted record.
+fn is_record_id(s: &str) -> bool {
+    s.len() == 36 && Uuid::try_parse(s).is_ok_and(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
+}
+
 impl Engine {
     /// Stage 2: validate and redact a write's text under the policy (TR-IN-04).
     pub(crate) async fn redact(&self, policy: &CompiledPolicy, content: &str) -> anyhow::Result<(String, Vec<String>)> {
@@ -492,6 +522,7 @@ impl Engine {
     /// changed is stored rejected and sanitised, not retried into the poison path).
     async fn redact_value(&self, policy: &CompiledPolicy, v: &serde_json::Value, found: &mut Vec<String>, keep_rejected: bool) -> anyhow::Result<serde_json::Value> {
         Ok(match v {
+            serde_json::Value::String(s) if is_record_id(s) => v.clone(),
             serde_json::Value::String(s) => {
                 let redacted = self.pii.redact(s, &policy.policy.redaction.rules()).await?;
                 let (t, r) = if keep_rejected { redacted } else { refuse_rejected(redacted)? };
