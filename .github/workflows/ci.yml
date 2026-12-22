@@ -95,6 +95,10 @@ jobs:
         with:
           path: ${{ runner.temp }}/models
           key: models-${{ hashFiles('crates/memhouse-models/src/lib.rs') }}
+      # The open source part is complete without the commercial directory (ADR 0009): this job
+      # builds and tests it with the directory gone.
+      - name: remove ee/
+        run: rm -rf ee
       - name: build
         run: cargo build --release -p memhouse-cli
       # e2e.sh starts its own Postgres + pgvector, runs the CLI, server and MCP round trips, and
@@ -201,6 +205,10 @@ jobs:
           pipx install uv==0.13.8
           npm install --global pnpm@12.18.0
           uv --version && pnpm --version
+      # The open source part is complete without the commercial directory (ADR 0009): this job
+      # builds and tests it with the directory gone.
+      - name: remove ee/
+        run: rm -rf ee
       - name: build
         run: cargo build --release -p memhouse-cli
       - name: embedded binding for Python (build and tests)

@@ -15,5 +15,6 @@ Everything outside `ee/` is open source and complete without it
 - Every source file starts with `SPDX-License-Identifier: LicenseRef-MemHouse-Commercial`.
 - Contributions from outside the project are not accepted here ([CONTRIBUTING.md](../CONTRIBUTING.md)).
 
-The first crate also needs its `members` entry in the root `Cargo.toml`, a licence exception in
-`deny.toml`, and its place in `xtask/src/version.rs`.
+The first crate also adds `ee/Cargo.toml`: this directory is a Cargo workspace of its own, with its
+own lock file, and is never part of the root workspace, which has to build without `ee/`. That
+workspace then needs its own formatting, clippy, test and `cargo deny` steps in CI.

@@ -209,13 +209,18 @@ fn which(bin: &str) -> Option<PathBuf> {
 
 /// Tracked and untracked-but-not-ignored files, relative to `repo`.
 fn files(repo: &Path) -> Result<Vec<String>, String> {
+    Ok(entries(repo)?.into_iter().filter(|f| repo.join(f).is_file()).collect())
+}
+
+/// What git lists, also what is not a file to read: a symbolic link to a directory.
+fn entries(repo: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git").args(["ls-files", "-co", "--exclude-standard"]).current_dir(repo).output().map_err(|e| format!("git: {e}"))?;
     // Outside a repository git answers with an error and no files: every check over "no files"
     // would then pass, and the site would be written without a page.
     if !out.status.success() {
         return Err(format!("git ls-files in {}: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|f| repo.join(f).is_file()).map(String::from).collect())
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|f| repo.join(f).symlink_metadata().is_ok()).map(String::from).collect())
 }
 
 fn links_task(root: &Path, external: bool) -> Result<(), String> {
@@ -250,7 +255,7 @@ fn spdx_task(root: &Path, fix: bool) -> Result<(), String> {
 }
 
 fn boundary_task(root: &Path) -> Result<(), String> {
-    let problems = boundary::check(root, &files(root)?)?;
+    let problems = boundary::check(root, &entries(root)?)?;
     for p in &problems {
         eprintln!("  {p}");
     }

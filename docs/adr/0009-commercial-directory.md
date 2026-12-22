@@ -12,7 +12,8 @@
 - Features of the planned Enterprise edition go in `ee/`, in this repository. Their source can be
   read and tested by anyone. Production use needs an agreement with the copyright holder
   ([`ee/LICENSE`](../../ee/LICENSE)).
-- Code outside `ee/` never depends on code in it, so the open source build is complete without it.
+- Code outside `ee/` never depends on code in it. `ee/` is a Cargo workspace of its own, so the
+  open source part builds from a checkout that has no `ee/` at all.
 
 | Path | Licence | SPDX identifier |
 |---|---|---|
@@ -22,6 +23,8 @@
 
 `cargo xtask spdx` enforces the path rule. `cargo xtask boundary` enforces the direction of
 dependencies and keeps the crates in `ee/` from being published. Both run in `cargo xtask ci`.
+Hosted CI also deletes `ee/` before it builds and tests the open source part, which catches what
+reading the source can't.
 
 ## Why
 
