@@ -110,6 +110,10 @@ pub fn command(template: Option<&str>, write: bool, check: bool, packages: &Path
         print!("{}", render(template)?);
         return Ok(());
     }
+    if let Some(name) = template {
+        // A name that filters everything out would pass the check with nothing checked.
+        anyhow::ensure!(TEMPLATES.contains(&name), "no starter for template '{name}'; there is one for {}", TEMPLATES.join(", "));
+    }
     let mut differ = vec![];
     for t in TEMPLATES.iter().filter(|t| template.is_none_or(|only| only == **t)) {
         let (text, file) = (render(t)?, path(packages, t));
@@ -159,6 +163,19 @@ mod tests {
         for p in memhouse_core::templates::packages().iter().filter(|p| !TEMPLATES.contains(&p.name())) {
             assert!(p.suites().is_empty(), "{}", p.id());
         }
+    }
+
+    /// A misspelt name is an error, never a check that passes because it checked nothing.
+    #[test]
+    fn a_template_without_a_starter_is_refused() {
+        let packages = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../memhouse-core/templates");
+        command(Some("sales"), false, true, &packages).unwrap();
+        let nowhere = std::env::temp_dir().join(format!("memhouse-no-starter-{}", std::process::id()));
+        for write in [true, false] {
+            let err = command(Some("saels"), write, !write, &nowhere).unwrap_err().to_string();
+            assert!(err.contains("no starter for template 'saels'"), "{err}");
+        }
+        assert!(!nowhere.exists());
     }
 
     /// A starter begins with the conversations of `bench/suites/<template>/starter.yaml`, so

@@ -1772,7 +1772,28 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && last.first().map(|h| (h.version, h.action.as_str())) == Some((Some(1), "rollback"))
                 && store.eval_suites(t).await?.iter().map(|s| s.hash.clone()).collect::<Vec<_>>() == [s1.hash.clone()]
                 && store.audit_find(t, "template.rollback", "version", "1.1.0").await?;
-            // To the default policy, with no template left.
+            // An ordinary approval under what the regression gate read (`GateInputs`): refused
+            // with nothing written while the suites or the last activation are not that, the
+            // empty set included, and written once they are.
+            let v3 = store.policy_propose(t, "kit-policy-3", &serde_json::json!({ "name": "kit-policy-3" }), "kit-hash-3", "conformance", None).await?.version;
+            let inputs = |suites: &[(&str, &str)], compared_with| memhouse_core::policy::GateInputs { suites: gated(suites).unwrap_or_default(), compared_with };
+            let now3 = base(tenant.clone()).await?;
+            let before3 = snap(tenant.clone()).await?;
+            let mut approval = true;
+            for wrong in [
+                inputs(&[], None),
+                inputs(&[(&s1.name, &probe.hash)], Some(now3)),
+                inputs(&[(&s1.name, &s1.hash), (&probe.name, &probe.hash)], Some(now3)),
+                inputs(&[(&s1.name, &s1.hash)], Some(None)),
+                // Version 1 is active, by a later activation than this one.
+                inputs(&[(&s1.name, &s1.hash)], Some(base1)),
+            ] {
+                approval &= conflict(store.policy_approve(t, v3, "conformance", "policy-v3-kit", Some(&wrong)).await.map(drop)) && snap(tenant.clone()).await? == before3;
+            }
+            approval &= store.policy_approve(t, v3, "conformance", "policy-v3-kit", Some(&inputs(&[(&s1.name, &s1.hash)], Some(now3)))).await?
+                && active_policy(tenant.clone()).await? == Some(v3);
+            // The rest goes on from version 1, as the rollback left it.
+            store.policy_activate(t, Some(1), "policy-v1-kit", "rollback", "conformance").await?;
             // Version 1 is active again, by another activation than the first one: a commit
             // that read the first one (its policy was compared with version 1 before version
             // 2 came and went) is refused, and one that read this one is written.
@@ -1784,6 +1805,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && conflict(store.template_commit(&stale).await)
                 && snap(tenant.clone()).await? == before_stale
                 && !store.audit_find(t, "kit.probe", "version", "stale").await?;
+            // To the default policy, with no template left.
             let none = TemplateCommit {
                 if_active: Some(a.id),
                 if_policy: base3,
@@ -1812,9 +1834,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && store.template_installs(t, 100).await?.len() == 6;
 
             let _ = e.forget_by(ForgetRequest { tenant: Some(other.clone()), all: true, confirm: Some(other.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
-            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && returned && emptied && list, || {
+            Ok(unless(whole && conditions && owned && upgraded && atomic && bound && rolled && approval && returned && emptied && list, || {
                 format!(
-                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; a commit that read the first activation of a version that is active again is refused: {returned}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}"
+                    "written and read back whole (row, policy version approved and active, suite, audit events): {whole}; conditions that did not refuse the commit by themselves, or let it write: {held:?} (the commit written once they hold, and a suite removed under its condition: {conditions}); a suite registered since refuses the commit and stays: {owned}; an upgrade supersedes, activates and lists newest first: {upgraded} ({listed:?}); refusals after other writes that left something behind: {kept:?} (with a version that is not approved: {atomic}); another tenant reads nothing, borrows no condition, installs its own and reaches no row of this one: {bound} (unseen {unseen}, not borrowed {not_borrowed}, own {own}, no reach {no_reach}); rolled back to the earlier policy: {rolled}; an ordinary approval is refused while the suites or the activation are not what its gate read, and written once they are: {approval}; a commit that read the first activation of a version that is active again is refused: {returned}; rolled back to the default with nothing left: {emptied}; the list holds the newest rows and the active one: {list}"
                 )
             }))
         }
