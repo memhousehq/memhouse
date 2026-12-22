@@ -109,6 +109,18 @@ pub async fn run_intake_queue_kit(q: Arc<dyn IntakeQueue>) -> Report {
         .await,
     );
     r.outcome(
+        "pending_by_kind",
+        "the queued records of a kind are found, in the order they were queued, for their tenant only",
+        async {
+            let kind = first.records[0].memory.kind;
+            let other = if kind == MemoryKind::Commitment { MemoryKind::Semantic } else { MemoryKind::Commitment };
+            let ids: Vec<Uuid> = q.pending_of_kind(t, kind).await?.iter().map(|m| m.id).collect();
+            let ok = ids == [first.id, second.id] && q.pending_of_kind(t, other).await?.is_empty() && q.pending_of_kind("kit-someone-else", kind).await?.is_empty();
+            Ok(unless(ok, || format!("found {ids:?}, queued {:?}", [first.id, second.id])))
+        }
+        .await,
+    );
+    r.outcome(
         "other_tenant_cannot_read",
         "another tenant does not see the queued record",
         async {

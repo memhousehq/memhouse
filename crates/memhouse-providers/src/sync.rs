@@ -852,7 +852,9 @@ impl Syncer {
         // Deleted here, or its owner was: nothing of it is written again.
         if rows.iter().any(|r| r.facet.is_empty() && r.status.is_tombstone()) || (owner != &item.object && self.tombstoned(run, owner).await?) {
             run.counts.suppressed += n;
-            return Ok(());
+            // What was promised about it may be kept elsewhere, and is done all the same
+            // (TR-TPL-05). A settlement writes no fact of the object, only that it is done.
+            return self.settle(run, &item.object, &subject, item.settles, None).await;
         }
         // An older state of the object than the one already applied (a replayed page).
         let newest = rows.iter().filter_map(|r| r.external_updated_at).max();

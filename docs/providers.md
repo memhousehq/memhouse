@@ -356,7 +356,8 @@ After the object's facts are written, the sync settles the open commitments **li
 - The change is **the provider's own**, like its writes: made as its principal as it is
   stored at that moment, so the authorizer decides it. A commitment in a subject the
   principal may not use is left as it is, the refusal is audited (`access.denied`) and
-  counted as `denied`.
+  counted as `denied`. So it is for a principal whose writes are only proposals: a
+  settlement takes effect at once.
 - It is written in **store transactions of at most 200 commitments**: the status, the metadata
   and the audit event of each of them together, or none. The page the event came in counts as
   done only after the last one, so an event cut off between two is applied again and settles
@@ -372,6 +373,11 @@ After the object's facts are written, the sync settles the open commitments **li
   or a reviewer accepted it by itself. Until then the record under review is the promise, and
   the one that is settled. A wording whose review was refused or cut off is not settled because
   that record is rejected.
+- A commitment that was accepted and is **still in the intake queue** is stored first, and then
+  settled. When that takes longer than `intake.wait_timeout_ms`, nothing of the event is
+  settled, and the sync ends with an error and applies its page again at the next try.
+- A ticket whose requester was erased is not written again, but it still settles what was
+  promised about it in other subjects.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
   **promised after the object's last change** (compared in whole seconds) is not fulfilled by
