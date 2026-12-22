@@ -102,6 +102,14 @@ fn org_places(k: usize) -> usize {
     (k / 4).max(1)
 }
 
+fn off_task_record(id: Uuid) -> ExcludedRecord {
+    ExcludedRecord {
+        id,
+        reason: ExclusionReason::Task,
+        detail: "a procedure is returned for a task it matches: a file of the task, a requested tag, or two words in common with the query".into(),
+    }
+}
+
 /// The deduplication key of a single write: its kind and text, and its scope when it has one, so
 /// the same words noted in two scopes are two records (MEM-04).
 fn write_hash(base: String, scope: &Scope) -> String {
@@ -499,6 +507,68 @@ impl Engine {
         let v = self.embedder.embed(&texts, EmbedKind::Query).await?;
         anyhow::ensure!(v.len() == qs.len(), "embedder returned {} vectors for {} queries", v.len(), qs.len());
         Ok(v)
+    }
+
+    /// The records of a subject that name a file of the task (`paths`), for [`Self::on_task`].
+    async fn task_links(&self, tenant: &str, subject: &str, paths: &[String], statements: &mut usize) -> anyhow::Result<std::collections::HashSet<Uuid>> {
+        // In the form references are stored in (`./src//a.rs` is `src/a.rs`).
+        let paths: Vec<String> = paths.iter().filter_map(|p| crate::staleness::normalize_path(p)).collect();
+        if paths.is_empty() {
+            return Ok(Default::default());
+        }
+        *statements += 1;
+        Ok(self.store.code_refs_at(tenant, subject, &paths).await?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Whether a procedure matches the task a recall is for (MEM-02).
+    fn on_task(&self, req: &RecallRequest, linked: &std::collections::HashSet<Uuid>, m: &Memory) -> bool {
+        linked.contains(&m.id) || req.tags.is_some() || self.languages.values().matches_task(&req.query, &format!("{} {}", m.content, m.tags.join(" ")))
+    }
+
+    /// The hits of one org subject (TPL-02) by the rules a recall of that subject itself would
+    /// apply: a procedure only for a task it matches (MEM-02), and a keyed preference as it
+    /// applies to this reader's scope (MEM-04). `oq` is the search that found them: its subject,
+    /// and what that subject's decision lets this reader see there.
+    async fn org_rules(
+        &self,
+        policy: &CompiledPolicy,
+        req: &RecallRequest,
+        oq: &SearchQuery,
+        mut hits: Vec<Hit>,
+        statements: &mut usize,
+        (off_task, overridden): (&mut Vec<ExcludedRecord>, &mut Vec<ExcludedRecord>),
+    ) -> anyhow::Result<Vec<Hit>> {
+        if req.as_of.is_some() {
+            return Ok(hits);
+        }
+        let procedure = |h: &Hit| h.memory.kind == MemoryKind::Procedural;
+        if policy.of(MemoryKind::Procedural).retrieval == crate::policy::Retrieval::TaskMatched && hits.iter().any(procedure) {
+            let linked = self.task_links(&oq.tenant, &oq.subject, &req.paths, statements).await?;
+            let fetched = hits.len();
+            let (keep, dropped): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| !procedure(h) || self.on_task(req, &linked, &h.memory));
+            hits = keep;
+            off_task.extend(dropped.iter().map(|h| off_task_record(h.memory.id)));
+            // Their places go to what is ranked below them, as in the subject's own recall.
+            if hits.len() < fetched {
+                let mut refill = oq.clone();
+                refill.limit = oq.limit * TASK_REFILL_FACTOR + TASK_REFILL_MORE;
+                refill.per_retriever = refill.per_retriever.max(refill.limit);
+                *statements += 1;
+                let mut more = self.store.search(&refill).await?;
+                let have: std::collections::HashSet<Uuid> = hits.iter().chain(&dropped).map(|h| h.memory.id).collect();
+                more.retain(|h| !have.contains(&h.memory.id) && (!procedure(h) || self.on_task(req, &linked, &h.memory)));
+                more.truncate(fetched - hits.len());
+                hits.extend(more);
+            }
+        }
+        let keyed = |h: &Hit| h.memory.kind == MemoryKind::Preference && h.memory.metadata.get("pref_key").is_some();
+        if policy.of(MemoryKind::Preference).retrieval == crate::policy::Retrieval::ScopeOrdered && hits.iter().any(keyed) {
+            let reader = crate::preference::Reader { scope: &oq.scope, denied_labels: &oq.denied_labels, shared_agents: &oq.shared_agents, include_stale: oq.include_stale };
+            let effective = self.effective_preferences(&oq.tenant, &oq.subject, None, &reader).await?;
+            *statements += 1;
+            crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), false, overridden);
+        }
+        Ok(hits)
     }
 
     /// Store one explicit memory (a fact, preference, procedure, commitment...).
@@ -1409,25 +1479,13 @@ impl Engine {
         let mut off_task: Vec<ExcludedRecord> = vec![];
         let procedure = |h: &Hit| h.memory.kind == MemoryKind::Procedural && h.memory.status == MemoryStatus::Committed;
         if policy.of(MemoryKind::Procedural).retrieval == crate::policy::Retrieval::TaskMatched && req.as_of.is_none() && hits.iter().chain(&reserve).any(procedure) {
-            // The task's files in the form references are stored in (`./src//a.rs` is `src/a.rs`).
-            let paths: Vec<String> = req.paths.iter().filter_map(|p| crate::staleness::normalize_path(p)).collect();
-            let linked: std::collections::HashSet<Uuid> = if paths.is_empty() {
-                Default::default()
-            } else {
-                statements += 1;
-                within(deadline, self.store.code_refs_at(&tenant, &subject, &paths).instrument(tracing::info_span!("recall.task"))).await?.into_iter().map(|(id, _)| id).collect()
-            };
-            let values = self.languages.values();
-            let on_task = |m: &Memory| linked.contains(&m.id) || req.tags.is_some() || values.matches_task(&req.query, &format!("{} {}", m.content, m.tags.join(" ")));
+            let linked = within(deadline, self.task_links(&tenant, &subject, &req.paths, &mut statements).instrument(tracing::info_span!("recall.task"))).await?;
+            let on_task = |m: &Memory| self.on_task(&req, &linked, m);
             let fetched = hits.len();
             hits.retain(|h| {
                 let keep = !procedure(h) || on_task(&h.memory);
                 if !keep {
-                    off_task.push(ExcludedRecord {
-                        id: h.memory.id,
-                        reason: ExclusionReason::Task,
-                        detail: "a procedure is returned for a task it matches: a file of the task, a requested tag, or two words in common with the query".into(),
-                    });
+                    off_task.push(off_task_record(h.memory.id));
                 }
                 keep
             });
@@ -1548,7 +1606,10 @@ impl Engine {
                         && (include_stale || m.stale_since.is_none())
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
                         && match crate::commitment::state(m) {
-                            Some(crate::commitment::CommitmentState::Open) => !crate::commitment::waits_for_review(m) || req.include_candidates,
+                            // Neither is a wording that no review put in use.
+                            Some(crate::commitment::CommitmentState::Open) => {
+                                !(crate::commitment::waits_for_review(m) || crate::commitment::is_unadopted(m)) || req.include_candidates
+                            }
                             Some(crate::commitment::CommitmentState::Expired) => crate::commitment::overdue_in_recall(m, present),
                             _ => false,
                         }
@@ -1604,8 +1665,14 @@ impl Engine {
         // subject's own memories and never instead of all of them.
         if org_lists.iter().any(|l| !l.is_empty()) {
             let places = org_places(k).min(k.saturating_sub(1));
+            // Each subject's list by the rules of its own recall, before the places are given.
+            let mut lists = Vec::with_capacity(org_lists.len());
+            for (list, oq) in org_lists.into_iter().zip(&org_queries) {
+                let list = within(deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                lists.push((list, 1.0));
+            }
             let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
-            let mut org = fuse(org_lists.into_iter().map(|l| (l, 1.0)).collect(), rank.rrf_k, places);
+            let mut org = fuse(lists, rank.rrf_k, places);
             org.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
             crate::pack::score(&mut org, rank, req.as_of.unwrap_or(present), present);
             let at = hits.len().min(k - org.len().min(k));

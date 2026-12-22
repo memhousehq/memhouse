@@ -29,9 +29,11 @@ Latency here is with cached vectors (no concurrent embedding), on a machine that
 idle; recall during a cold ingest, with four workers embedding on the same CPU, was 64 / 91 ms
 on LongMemEval_S on 1 November and has not been measured again.
 
-LongMemEval abstention questions (`_abs`) and LoCoMo adversarial questions (category 5) have no
-evidence and are not scored for retrieval. *recall_all@k* is the stricter definition: every
-evidence session must be in the top k. Every report in `bench-results/` carries 95% bootstrap
+LongMemEval abstention questions (`_abs`) have no evidence and are not scored for retrieval.
+LoCoMo adversarial questions (category 5) are left out altogether, by convention, so the
+1,540 LoCoMo questions are categories 1 to 4; of these, 4 open-domain questions have an empty
+evidence list in the dataset and are not scored for retrieval either. *recall_all@k* is the
+stricter definition: every evidence session must be in the top k. Every report in `bench-results/` carries 95% bootstrap
 confidence intervals; on LongMemEval_S the interval for recall_all@5 is 89.1 to 94.3.
 A run in which any recall was cut off by its deadline is refused, not scored.
 
@@ -52,6 +54,9 @@ A run in which any recall was cut off by its deadline is refused, not scored.
 | temporal | 321 | 87.2 | 95.3 |
 | open-domain | 92 | 46.7 | 62.0 |
 | multi-hop | 282 | 35.8 | 57.1 |
+
+LoCoMo has 96 open-domain questions; the 4 with no evidence turns are left out here. The
+answer-accuracy tables [below](#answer-accuracy-qa) score every question and count 96.
 
 ### Against published retrieval baselines
 
@@ -217,8 +222,9 @@ The cross-encoder mainly improves *ordering* (round nDCG +7 points). It is opt-i
 (`[rerank] enabled = true`) because it costs more than a second per recall on CPU, and recalls
 queue for the one model. It runs under its own deadline (`[rerank] timeout_ms`, 5 s), not
 under the 450 ms of retrieval; past the deadline a recall returns the un-reranked results and
-says so. `memhouse bench run` counts such recalls and refuses to score the run, which is why
-the ablation command below lifts the deadline. The earlier `ts_rank` keyword mode is gone, and
+says so. The default deadline covers one recall at a time, not four: with four at once, 36 of
+50 recalls passed it (run `20261128-062801`). `memhouse bench run` counts such recalls and
+refuses to score the run, which is why the ablation command below lifts the deadline. The earlier `ts_rank` keyword mode is gone, and
 `bge-reranker-base` was unusable on CPU (221 s a recall).
 
 ## Where it is weak

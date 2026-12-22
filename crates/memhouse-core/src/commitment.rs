@@ -554,7 +554,7 @@ pub fn fulfil(m: &Memory, by: &str, confirmed_by: Value, at: DateTime<Utc>) -> C
 /// a connector reported).
 pub fn expire(m: &Memory, by: &str, reason: &str, cancelled_by: Option<Value>, at: DateTime<Utc>) -> CommitmentChange {
     let mut add = json!({ "expired_at": stamp(at), "expired_reason": reason });
-    if waits_for_review(m) {
+    if waits_for_review(m) || is_unadopted(m) {
         // The mark `review` goes with the status: that nobody accepted it is kept here.
         add["unaccepted"] = json!(true);
     }
