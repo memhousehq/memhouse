@@ -523,6 +523,11 @@ pub trait Store: Send + Sync {
     async fn usage_rows(&self, _tenant: &str, _from: chrono::DateTime<chrono::Utc>, _to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::UsageDelta>> {
         anyhow::bail!("this store keeps no usage meter")
     }
+    /// The same, summed over the hours: one row per principal and counter, with `from` as its
+    /// `bucket`. What a report reads, so that a long window does not load every hour of it.
+    async fn usage_sums(&self, tenant: &str, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::UsageDelta>> {
+        Ok(crate::economics::summed(self.usage_rows(tenant, from, to).await?, from))
+    }
     async fn usage_storage(&self, _tenant: &str, _from: chrono::DateTime<chrono::Utc>, _to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::StorageSample>> {
         anyhow::bail!("this store keeps no usage meter")
     }

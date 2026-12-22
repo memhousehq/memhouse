@@ -105,6 +105,15 @@ impl SqliteStore {
         )
     }
 
+    pub(crate) fn usage_sum_read(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<UsageDelta>> {
+        rows(
+            &self.read(),
+            "SELECT principal, metric, name, detail, sum(value) FROM mh_usage WHERE tenant = ?1 AND bucket >= ?2 AND bucket < ?3 GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4",
+            params![tenant, us(from), us(to)],
+            |r| Ok(UsageDelta { tenant: tenant.into(), principal: r.get(0)?, bucket: from, metric: r.get(1)?, name: r.get(2)?, detail: r.get(3)?, value: r.get(4)? }),
+        )
+    }
+
     pub(crate) fn usage_storage_read(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<StorageSample>> {
         rows(
             &self.read(),
