@@ -220,7 +220,7 @@ Body (`RememberRequest`):
 | `structured` | `{record_type, attrs}` | | the queryable form of a record (an order, a ticket); same id as the text |
 | `code_refs` | `{path, blob_hash}[]` | | files the memory is about, each with its content hash (the git blob hash, `git hash-object <path>`). When a file changes, the memory is [stale](#code). Paths are stored relative to the repository root with `/` separators (`./src//a.rs` becomes `src/a.rs`); a path that leaves the repository (`..`) is refused. At most 200 |
 | `source` | string | | defaults to the actor |
-| `metadata` | object | | stored as given, with one exception since 1.16: of `metadata.commitment` on a `commitment` only `due_at` (RFC 3339) and `ref` (`{provider, object, id}` or `"provider:object:id"`) are the writer's; every other key of it is the server's and is dropped, and one of the two that cannot be read is a `400` |
+| `metadata` | object | | stored as given, with two exceptions. Since 1.17 `source_tokens` is the server's and is dropped (enrichment writes it on the facts it extracts, and the [usage report](economics.md)'s estimate reads it). Since 1.16, of `metadata.commitment` on a `commitment` only `due_at` (RFC 3339) and `ref` (`{provider, object, id}` or `"provider:object:id"`) are the writer's; every other key of it is the server's and is dropped, and one of the two that cannot be read is a `400` |
 | `supersedes` | uuid | | replace this memory; prefer [`revise`](#post-v1revise-supersede-a-memory) |
 | `wait` | bool | | wait for the write gate (at most `[intake] wait_timeout_ms`, 10 s) and answer with its decision; default `false` |
 | `tenant`, `actor` | string | | |
@@ -586,7 +586,7 @@ new version records `supersedes`.
 |---|---|---|---|
 | `id` | uuid | yes | the current (`committed`) version |
 | `content` | string | yes | the corrected memory |
-| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
+| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, `source_tokens`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
 | `occurred_at` | time | | defaults to now |
 | `user`, `source`, `request_key`, `wait`, `tenant`, `actor` | | | as for `remember`; without `wait` the answer is the new version as a `candidate`, and `superseded` is set once the gate has run |
 

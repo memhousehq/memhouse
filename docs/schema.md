@@ -118,14 +118,15 @@ Not in the logical record, but kept by the store with each vector: `embedder` (m
 The engine's keys in `metadata`: `statement` and `route` (what the gate read and where it routed
 the record), `held` (`plan`, `speculation` or `signal`: why a candidate is held) and `signals`
 (how often a held signal was seen), `duplicate_of`, `supersedes_because`, `confirmed_by`,
-`derived` with `source_ids` (an extracted fact and the rounds it came from), `promoted_from`
+`derived` with `source_ids` (an extracted fact and the rounds it came from) and `source_tokens`
+(the size of those rounds), `promoted_from`
 with `promoted_from_kinds` and `promotion_reason` (a promoted record's sources, MEM-05),
 `pref_key` (a keyed preference's key), `ttl` (`session`: working memory that lives as long as
 its session), `quarantine_reasons`, and `commitment` on a
 [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `held`,
 `due_at`, `ref`, and after the fact `fulfilled_at` and `fulfilled_by`, `expired_at`,
 `expired_reason` and `cancelled_by`, `reopened_at` (with `held: "commitment"` while it is
-open). A write can't set `promoted_from`, `held`, `signals` or `pref_key` itself, and of
+open). A write can't set `promoted_from`, `source_tokens`, `held`, `signals` or `pref_key` itself, and of
 `commitment` only `due_at` and `ref`. No column or table was added for it (the schema stays at
 version 15): the due date is a text of one fixed form in the metadata, compared inside the
 statement.

@@ -96,7 +96,8 @@ tokens_avoided = min(avoided_tokens_cap, max(0, source_tokens − tokens_injecte
   same count the token budget of a recall uses).
 - `source_tokens`: the tokens of the material the returned memories stand for. A fact that
   enrichment extracted stands for the rounds it cites; their size is written on the fact when
-  it is extracted (`metadata.source_tokens`). Of several returned facts of one session only the
+  it is extracted (`metadata.source_tokens`). Only the engine writes that size: one sent with a
+  `remember` or a `revise` is dropped, and a revised fact stands for itself. Of several returned facts of one session only the
   largest counts, because they may cite the same rounds. Every other memory (a round itself, a
   memory written directly) stands for itself, so it adds as much to the source as to what was
   injected: nothing avoided.

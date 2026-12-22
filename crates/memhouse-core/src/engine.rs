@@ -611,6 +611,12 @@ impl Engine {
                 }
             }
         }
+        // The size of the material a fact stands for is counted by enrichment, which does not
+        // write through here: the usage report's estimate reads it (ECON-01), so a caller's is
+        // not kept. Nor is one a revision inherits: its text is the writer's, not the rounds'.
+        if let Some(o) = metadata.as_object_mut() {
+            o.remove("source_tokens");
+        }
         // Structured records with the same text but other attributes are different records.
         let hash = match &structured {
             None => write_hash(format!("{}\u{1f}{}", kind.as_str(), content), &scope),

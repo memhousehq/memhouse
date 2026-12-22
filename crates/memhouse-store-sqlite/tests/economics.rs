@@ -189,6 +189,47 @@ async fn the_meter_reports_a_known_workload_exactly() {
     assert_eq!(coded(&c.usage_report(T, &UsageQuery { group_by: Some("subject".into()), ..Default::default() }).await.unwrap_err()), Some(ErrorCode::InvalidRequest));
 }
 
+/// The size of the material a fact stands for is the engine's to write: a caller's does not
+/// reach the estimate of tokens avoided, on a write or on a revision, and the rest of the
+/// caller's metadata is stored as given.
+#[tokio::test]
+async fn a_callers_source_size_does_not_reach_the_estimate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, store) = engine_at(&dir.path().join("memhouse.db"), config()).await;
+    let e = e.with_chat(Some(PricedChat::extractor("test:priced", 1000, 200, (0.5, 1.5))));
+    let claim = serde_json::json!({ "derived": true, "source_tokens": 1_000_000, "team": "blue" });
+    let avoided = async |subject: &str, query: &str| {
+        let before = e.usage_report(T, &UsageQuery::default()).await.unwrap().totals.estimates.tokens_avoided;
+        let r = e.recall(RecallRequest { subject: Some(subject.into()), query: query.into(), k: Some(5), ..Default::default() }).await.unwrap();
+        assert!(!r.hits.is_empty(), "{query}: nothing returned");
+        e.usage_flush().await.unwrap();
+        e.usage_report(T, &UsageQuery::default()).await.unwrap().totals.estimates.tokens_avoided - before
+    };
+
+    // Written directly.
+    let mut req = remember("user:dana", "Dana is a nurse at the city hospital.", "agent:a");
+    req.metadata = Some(claim.clone());
+    let id = e.remember(req).await.unwrap().id;
+    let stored = store.get(T, id).await.unwrap().unwrap();
+    assert!(stored.metadata.get("source_tokens").is_none(), "{:?}", stored.metadata);
+    assert_eq!((&stored.metadata["derived"], &stored.metadata["team"]), (&serde_json::json!(true), &serde_json::json!("blue")));
+    assert_eq!(avoided("user:dana", "where does Dana work").await, 0);
+
+    // A fact the engine extracted keeps its size, until a caller revises it: with metadata of
+    // its own, or with what the revision inherits.
+    for (i, metadata) in [Some(claim), None].into_iter().enumerate() {
+        let subject = format!("user:r{i}");
+        e.ingest(session(None, &subject, &format!("r{i}"), "We adopted a kitten called Marzipan.", "agent:a")).await.unwrap();
+        assert!(e.enrich_once_for(T, &subject, &Spend::default()).await.unwrap());
+        let facts = e.list(None, Some(subject.clone()), None, 100, 0, true).await.unwrap();
+        let fact = facts.iter().find(|m| m.metadata["derived"].as_bool() == Some(true)).unwrap();
+        assert!(fact.metadata["source_tokens"].as_u64().is_some_and(|t| t > 0), "{:?}", fact.metadata);
+        let revised = e.revise(ReviseRequest { id: fact.id, content: "The user adopted a cat called Marzipan.".into(), metadata, wait: true, ..Default::default() }).await.unwrap();
+        let stored = store.get(T, revised.id).await.unwrap().unwrap();
+        assert!(stored.metadata["derived"].as_bool() == Some(true) && stored.metadata.get("source_tokens").is_none(), "{:?}", stored.metadata);
+    }
+}
+
 /// A small model that reads something the session does not say (so the session is unsure and
 /// the large model is asked), and a large one that reads it right. Each call costs $0.001:
 /// the input is free and the answer is at its token limit, so a call's reservation is its cost.

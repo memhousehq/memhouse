@@ -3920,9 +3920,15 @@ hosted checks; what changed:
     use a model: its spend is metered and capped, and it falls back to the rules, which are
     its floor. What is lost at the cap is a model's extra caution, not the gate.
   - **Verified** (22 December 2026, on this version of the change; stand-in models of a known
-    size and price; nothing was paid). Governance **113 of 113 applicable checks on a
-    throwaway SQLite file** (5 not applicable, as before); **the suite was not run on
-    Postgres**, where all 118 apply (`min_checks` is 118). New checks:
+    size and price; nothing was paid). Governance **118 of 118 on Postgres** (a
+    throwaway pgvector container) and **113 of 113 applicable checks on a throwaway SQLite
+    file** (5 not applicable, as before); `min_checks` is 118. The tier 1 benchmark guard on the same container: every
+    quality metric equal to its baseline; its timings were reported and not gated, on a busy
+    machine (search p50 23.5 ms on LongMemEval and 18.5 ms on LoCoMo, over their limits of 14.7
+    and 14.0; 15.1 ms on LongMemEval when repeated with less load). **Upgrade:** a Postgres database that a build of the previous version filled at
+    schema 14 opened at 15 with every existing table unchanged but for the version, the
+    exported records identical and the audit chain intact; the previous build refuses it
+    afterwards. New checks:
     `usage_meter_accurate` (17 operations by two agents, 3 model calls and 4 recalls on two
     engines over one database, across a flush, read after a restart: every count exact, the
     cost exact to the micro-dollar, against the requirement's 5%), `budget_spend_stops_at_cap`
@@ -3934,29 +3940,30 @@ hosted checks; what changed:
     call that straddles a period, the audited budget change, tenant isolation and erasure,
     a deferred job) and passes on SQLite (29 of 29 applicable in the governance suite).
     Tests: core 157 (period boundaries, the decision on a reservation, the
-    estimate formulas, the meter's bound); store-sqlite 90, with `tests/economics.rs`
-    (seven tests: the known workload, the cap, fail-closed on a store error, the quota,
+    estimate formulas, the meter's bound); store-sqlite 91, with `tests/economics.rs`
+    (eight tests: the known workload, the cap, fail-closed on a store error, the quota,
     governance on an exhausted budget, unpriced calls and a lost reservation, two writers
-    on one file); server 49 with `tests/usage.rs`; cli 25 with `tests/economics.rs`;
+    on one file, a caller's source size kept out of the estimate); server 49 with
+    `tests/usage.rs`; cli 25 with `tests/economics.rs`;
     conformance 24; bench 29; providers 117. Also `cargo clippy --workspace --all-targets
     -- -D warnings`, `cargo xtask links`, `spdx`, `sdk --check` and `version`.
   - **Differs from the plan.** Storage is measured by a new per-tenant store
     function (records and content bytes); the existing usage function counts every tenant
     together. A quota on operations per period was not built: it needs a store write per
     operation. Budgets are per tenant; an agent has no budget of its own.
-  - **Not done, not verified.** The Postgres side (the schema step to version 15 and the
-    store's budget and meter functions) was compiled and not run on this version of the
-    change. The estimates are estimates: nothing compares them with a
+  - **Not done, not verified.** The estimates are estimates: nothing compares them with a
     no-memory holdout (ECON-02, a later part), and facts extracted before this change carry
-    no source size, so they count as avoiding nothing. A writer that sets `derived` and
-    `source_tokens` in a record's metadata can inflate the estimate: the keys are not
-    reserved at admission yet. No real model or provider was called:
+    no source size, so they count as avoiding nothing. `source_tokens` in a
+    caller's metadata is dropped on `remember` and `revise`; an imported file is an
+    operator's and keeps what it says. The upgrade was exercised on a small database (12
+    records), not on a large one. No real model or provider was called:
     cost reporting by a provider, a provider's retries inside one call and real token counts
     against the byte-based reservation were not exercised. Two processes were stood in for
     by two engines on one database (and two connections on one SQLite file), not by two
     running servers; the flush interval and the loss bound are stated from the code, not
-    measured under a kill. The benchmark guard was not run at any tier, nor `cargo xtask
-    ci`, the SDKs' own tests or the end-to-end script. A model classifier used outside an
+    measured under a kill. The benchmark guard's timings were not confirmed within
+    their limits, tier 2 was not run, and the SDKs' own tests were not run. A
+    model classifier used outside an
     engine (called directly, not through the write gate) is not metered. Embedding and
     reranking are not metered. Consolidation, taxonomic memory in use, re-embedding under
     load, shadow mode, the holdout and the value report are the later parts; the goal's
