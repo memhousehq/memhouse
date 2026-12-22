@@ -56,7 +56,10 @@ cargo xtask version            # one product version everywhere (--set <x.y.z> w
   without it.
 - **`main` is protected:** pull requests only, linear history, required checks `checks` and
   `end-to-end and governance suite`. Work on a branch; never force-push `main`.
-- **SPDX header** on every source and doc file: `Apache-2.0` for code, `CC-BY-4.0` under `docs/`.
+- **SPDX header** on every source and doc file: `Apache-2.0` for code, `CC-BY-4.0` under `docs/`,
+  `LicenseRef-MemHouse-Commercial` under `ee/`.
+- **Commercial features live in `ee/`** and nothing outside it may depend on it (`cargo xtask boundary`,
+  [ADR 0009](docs/adr/0009-commercial-directory.md)).
 - **No secrets** in any file, commit or log; refer to them by environment-variable name
   ([docs/security/secrets.md](docs/security/secrets.md)).
 - **Public repository:** only material meant to be public goes here: no private planning notes,
