@@ -492,6 +492,8 @@ impl Mode {
 pub struct TemplatePlan {
     pub commit: TemplateCommit,
     result: TemplateResult,
+    /// The regression gate's replays of the package's policy, stored with the outcome.
+    replays: Vec<crate::eval::EvalRun>,
 }
 
 fn event(by: &str, action: &str, detail: serde_json::Value) -> AuditEntry {
@@ -624,7 +626,9 @@ impl Engine {
     /// written, if the tenant is no longer what the plan read.
     #[doc(hidden)]
     pub async fn template_commit(&self, plan: TemplatePlan) -> anyhow::Result<TemplateResult> {
-        self.store.template_commit(&plan.commit).await?;
+        let committed = self.store.template_commit(&plan.commit).await;
+        self.eval_gate_settle(plan.replays, committed.is_ok()).await;
+        committed?;
         // Only now: the commit may have activated a policy.
         self.policies.invalidate(&plan.commit.tenant);
         Ok(plan.result)
@@ -757,6 +761,7 @@ impl Engine {
 
         let now = Utc::now().trunc_subsecs(6);
         let mut commit = TemplateCommit::new(tenant, by);
+        let mut replays = vec![];
         commit.if_active = active.as_ref().map(|a| a.id);
 
         // 3. The suites: those of the install this one replaces go, the package's come. A
@@ -821,14 +826,16 @@ impl Engine {
                     // be refused over them (QUAL-05 guards what stays). The commit still holds
                     // the tenant to the whole set read above.
                     let replayed: Vec<StoredSuite> = registered.iter().filter(|s| !suites.delete.contains(&s.name)).cloned().collect();
-                    if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &replayed).await? {
+                    if let Some((report, of_candidate)) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &replayed).await? {
                         let gate =
                             json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
                         if !report.passed {
+                            self.eval_gate_settle(of_candidate, false).await;
                             self.template_refused(tenant, by, package, "regression_gate", json!({ "gate": gate })).await;
                             return Err(error::conflict(format!("the policy of template package {label} is not approved: {}", report.text(false))));
                         }
                         commit.audit.push(event(by, "policy.gate", gate));
+                        replays = of_candidate;
                     }
                     commit.audit.push(event(by, "policy.approve", json!({ "version": version, "compiled": compiled.version, "proposed_by": by })));
                     commit.policy = Some(PolicyWrite::Propose {
@@ -900,7 +907,7 @@ impl Engine {
             suites_kept: suites.kept,
         };
         commit.insert = Some(row);
-        Ok(TemplatePlan { commit, result })
+        Ok(TemplatePlan { commit, result, replays })
     }
 
     /// The reads and checks of a rollback, and what it will write. Nothing is written here.
@@ -986,7 +993,7 @@ impl Engine {
             suites_removed: suites.delete,
             suites_kept: suites.kept,
         };
-        Ok(TemplatePlan { commit, result })
+        Ok(TemplatePlan { commit, result, replays: vec![] })
     }
 }
 
