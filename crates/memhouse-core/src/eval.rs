@@ -46,6 +46,9 @@ pub const SCRATCH_MARK: &str = "~eval~";
 /// After this long without a sign of its replay a scratch tenant that is still noted is taken
 /// for abandoned (the replay was killed, or its erasure failed) and erased.
 const SCRATCH_ABANDONED_SECS: i64 = 24 * 3600;
+/// The time in the note of a scratch tenant that a sweep has taken over: no replay's own, and
+/// always due, so that a sweep that fails or is stopped is tried again by the next one.
+const SCRATCH_TAKEN: i64 = 0;
 /// How often a running replay renews its note, however long it runs.
 const SCRATCH_RENEW: std::time::Duration = std::time::Duration::from_secs(600);
 
@@ -835,9 +838,15 @@ impl Engine {
         }
     }
 
-    /// Erase one scratch tenant. The engine must have a policy pinned for it.
+    /// Erase one scratch tenant; an error if records are left. The engine must have a policy
+    /// pinned for it.
     async fn scratch_erase(&self, scratch: &str) -> anyhow::Result<()> {
-        self.forget_by(ForgetRequest { tenant: Some(scratch.into()), all: true, confirm: Some(scratch.into()), actor: Some("eval".into()), ..Default::default() }).await.map(drop)
+        self.forget_by(ForgetRequest { tenant: Some(scratch.into()), all: true, confirm: Some(scratch.into()), actor: Some("eval".into()), ..Default::default() }).await?;
+        // The store erases what it finds, and leaves the rest for a later pass: what is written
+        // meanwhile (a replay that was suspended and came back) or held.
+        let left = self.store.stats(scratch).await?.memories;
+        anyhow::ensure!(left == 0, "{left} records are left in the scratch tenant {scratch}");
+        Ok(())
     }
 
     /// Change the note of the tenant's scratch tenants and return it as it was before. A store
@@ -889,12 +898,15 @@ impl Engine {
             anyhow::ensure!(scratch.starts_with(&format!("{tenant}{SCRATCH_MARK}")), "the state {} names {scratch}, which is no scratch tenant of {tenant}", scratch_key(tenant));
             // Taken over first: a replay that was only suspended and comes back finds that the
             // note is no longer its own, and one that renewed it in the meantime keeps it.
-            if !self.scratch_renewed(tenant, &scratch, renewed, Utc::now().timestamp()).await? {
+            if !self.scratch_renewed(tenant, &scratch, renewed, SCRATCH_TAKEN).await? {
                 continue;
             }
             self.clone().with_policy_pin(&scratch, self.policy_for(tenant).await?).scratch_erase(&scratch).await?;
             self.scratch_noted(tenant, |open| {
-                open.remove(&scratch);
+                // Unless its replay noted it again: that one erases what it wrote since.
+                if open.get(&scratch) == Some(&SCRATCH_TAKEN) {
+                    open.remove(&scratch);
+                }
             })
             .await?;
             erased += 1;
@@ -1518,10 +1530,17 @@ impl Engine {
     /// The regression gate for a policy change (QUAL-05), between two policies the caller
     /// names and over the suites the caller read: `suites` are replayed under `active` and
     /// under `candidate`, on the same items, whatever is active or registered for the tenant
-    /// by now. Both runs are stored. The caller commits the change under the condition that
-    /// both still are the tenant's (an approval, a template command). `None` when `suites` is
-    /// empty or the gate is turned off.
-    pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+    /// by now. The caller commits the change under the condition that both still are the
+    /// tenant's (an approval, a template command), and hands the candidate's replays, which
+    /// come with the report, to [`Engine::eval_gate_settle`] with the outcome. `None` when
+    /// `suites` is empty or the gate is turned off.
+    pub async fn eval_gate_between(
+        &self,
+        tenant: &str,
+        active: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+    ) -> anyhow::Result<Option<(GateReport, Vec<EvalRun>)>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
         }
@@ -1540,14 +1559,22 @@ impl Engine {
             findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
             replays.push(after);
         }
-        // The gate is one decision over all suites: every replay made for it carries that
-        // decision, so none of a refused change's replays is a reference later.
         let passed = findings.iter().all(|f| f.passed);
+        Ok(Some((GateReport { passed, before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }, replays)))
+    }
+
+    /// Store the replays of a candidate with what became of the change: every one carries that
+    /// one decision, so none of a change that was refused, by the gate or by the commit after
+    /// it, is a reference later. Stored after the commit, so that none ever is one for a
+    /// policy that did not become active; a replay that can't be stored is only missing, and
+    /// does not undo what was committed.
+    pub(crate) async fn eval_gate_settle(&self, replays: Vec<EvalRun>, committed: bool) {
         for mut run in replays {
-            run.gate_passed = Some(passed);
-            self.store.eval_run_put(&run).await?;
+            run.gate_passed = Some(committed);
+            if let Err(e) = self.store.eval_run_put(&run).await {
+                tracing::warn!("the regression gate's replay of suite {} for tenant {} was not stored: {e:#}", run.suite, run.tenant);
+            }
         }
-        Ok(Some(GateReport { passed: findings.iter().all(|f| f.passed), before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }))
     }
 
     /// The regression gate for an engine or model change (QUAL-05): replay every suite of the

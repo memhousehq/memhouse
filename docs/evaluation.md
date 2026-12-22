@@ -18,7 +18,8 @@ policy version: `GET /v1/eval/suites`, `/v1/eval/runs` and `/v1/eval/trend`).
   Tenant names containing `~eval~` are reserved for this: a write to one from anything but a
   replay is refused. A replay that is killed can leave its scratch tenant behind. It is noted
   before the first write, and a running replay renews the note every ten minutes; the next
-  replay for the tenant, or a retention pass, erases one that was not renewed for a day. A
+  replay for the tenant, or a retention pass, erases one that was not renewed for a day (an
+  erasure that fails or is incomplete is tried again by the pass after it). A
   replay that finds its scratch tenant erased ends with an error, and nothing is scored.
   A write the policy refuses (a type it forbids, a text over its limit) is scored as not
   stored. A failure is never scored: if a write can't be processed (a model or the store is
@@ -323,7 +324,9 @@ engine with the same fingerprint. If another version is activated, or a suite is
 changed or removed, while the gate runs, the approval answers `409` and asks to be made again,
 so that the comparison is always with the policy that is running, on the suites that are there.
 Both are checked in the approval's own transaction: the suites always, also when the gate found
-none, and the running policy when a suite was replayed against it.
+none, and the running policy when a suite was replayed against it. The proposed policy's
+replays are stored with the outcome: those of a version that was not approved, for either
+reason, count as a failed gate's and are never a reference.
 
 A replay of generated conversations (16 turns and 14 questions each)
 takes about 0.15 seconds a conversation on the Lite profile and 0.6 seconds on Postgres, on
@@ -341,7 +344,11 @@ classifier or the reranker. A stored replay names the version of the scoring it 
 (`scoring` in its fingerprint): after an upgrade that scores differently it is not compared
 with (the newest one scored like this engine is), and without any the first
 `memhouse eval gate` says that there is nothing to compare with yet and
-stores its replays as the new reference. Upgrade first and change a
+stores its replays as the new reference. Releases up to 2.0.0-rc.3 don't know the scoring
+version: on a store that a newer release has replayed suites in, their gates (`eval gate`, and
+that of an approval) can compare across the two scorings, and such a verdict means nothing.
+Run them with the newest release that uses the store; after going back to such a release, register the suites under new names,
+which gives it a reference of its own. Upgrade first and change a
 model afterwards, not both at once, so that the model change has a reference to be compared
 with. The repository's own engine changes are gated by the benchmark
 guard, which replays `bench/suites/personal` against `bench/baselines.json`.
