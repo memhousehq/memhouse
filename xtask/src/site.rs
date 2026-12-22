@@ -173,6 +173,11 @@ pub fn build(root: &Path, files: &[String], out: &Path, site: &Site) -> Result<u
     if !docs.contains(&"README.md") {
         return Err("no docs/README.md among the repository's files: nothing to build a site from".into());
     }
+    // A page's name is its address, in links and in HTML: only names that need no escaping in either.
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-');
+    if let Some(doc) = docs.iter().find(|d| !d.chars().all(plain)) {
+        return Err(format!("docs/{doc}: a page's name may have only ASCII letters, digits, '.', '_' and '-'"));
+    }
     let mut pages = vec![];
     for doc in &docs {
         let text = std::fs::read_to_string(root.join("docs").join(doc)).map_err(|e| format!("docs/{doc}: {e}"))?;
@@ -294,6 +299,10 @@ mod tests {
         assert_eq!(build(&root, &files, &root.join("empty"), &SITE).unwrap(), 2);
         // No documents (a tree whose file list is empty) is an error, not an empty site.
         assert!(build(&root, &[], &root.join("none"), &SITE).is_err());
+        // A name that would need escaping in a link is refused by name, and nothing is written.
+        let quoted = ["docs/README.md", "docs/a\"b.md"].map(String::from);
+        assert!(build(&root, &quoted, &root.join("none"), &SITE).unwrap_err().contains("a\"b.md"));
+        assert!(!root.join("none").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -26,6 +26,8 @@ tasks:
   ci              fmt, SPDX headers, licence boundary, links, versions, secret scan, generated SDK clients, cargo-deny, clippy, tests, release build, e2e, benchmark guard
     --tier <n>      guard tier: 1 (default, free) or 2 (adds cached enrichment, ~$0.01)
     --fix           apply rustfmt, add missing SPDX headers and regenerate the SDK clients instead of checking them
+    --skip-sources  skip the steps before clippy, which read the sources
+    --skip-build    stop before clippy, the first step that compiles the workspace
     --skip-e2e      skip scripts/e2e.sh (no Docker needed)
     --skip-guard    skip the benchmark guard (no benchmark database needed)
     --skip-latency  report the guard's timings without failing on them (a machine known to be busy);
@@ -90,6 +92,7 @@ fn workspace_root() -> PathBuf {
 
 fn ci(root: &Path, args: &[String]) -> Result<(), String> {
     let mut tier = "1".to_string();
+    let (mut skip_sources, mut skip_build) = (false, false);
     let (mut fix, mut skip_e2e, mut skip_guard, mut skip_latency) = (false, false, false, false);
     // The pre-push hook passes no options: on a machine known to be busy, the environment says so.
     // Only timings stop gating; every quality metric and every other step still does.
@@ -101,6 +104,8 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--tier" => tier = it.next().ok_or("--tier needs a value")?.clone(),
             "--fix" => fix = true,
+            "--skip-sources" => skip_sources = true,
+            "--skip-build" => skip_build = true,
             "--skip-e2e" => skip_e2e = true,
             "--skip-guard" => skip_guard = true,
             "--skip-latency" => skip_latency = true,
@@ -126,39 +131,44 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
 
     let started = Instant::now();
     let result = (|| {
-        run("fmt", cargo(if fix { &["fmt", "--all"] } else { &["fmt", "--all", "--", "--check"] }), &mut record)?;
-        eprintln!("\n== spdx headers");
-        let t = Instant::now();
-        let ok = spdx_task(root, fix).map_err(|e| eprintln!("{e}")).is_ok();
-        record("spdx headers", t, ok)?;
-        eprintln!("\n== licence boundary");
-        let t = Instant::now();
-        let ok = boundary_task(root).map_err(|e| eprintln!("{e}")).is_ok();
-        record("licence boundary", t, ok)?;
-        eprintln!("\n== links");
-        let t = Instant::now();
-        let ok = links_task(root, false).map_err(|e| eprintln!("{e}")).is_ok();
-        record("links", t, ok)?;
-        // One product version everywhere it is stated (RL-01): a drift stops here.
-        eprintln!("\n== versions");
-        let t = Instant::now();
-        let ok = version_task(root, &[]).map_err(|e| eprintln!("{e}")).is_ok();
-        record("versions", t, ok)?;
-        eprintln!("\n== secret scan");
-        let t = Instant::now();
-        let ok = report(secrets::scan_tree(root)?, "working tree").is_ok();
-        record("secret scan", t, ok)?;
-        // A change to the API without regenerated SDK clients stops here (G18).
-        eprintln!("\n== generated SDK clients");
-        let t = Instant::now();
-        let ok = sdk::task(root, !fix).map_err(|e| eprintln!("{e}")).is_ok();
-        record("generated SDKs", t, ok)?;
-        if which("cargo-deny").is_none() {
-            eprintln!("\n== dependency policy\ncargo-deny is not installed: `cargo install cargo-deny --locked`");
-            record("dependency policy", Instant::now(), false)?;
+        if !skip_sources {
+            run("fmt", cargo(if fix { &["fmt", "--all"] } else { &["fmt", "--all", "--", "--check"] }), &mut record)?;
+            eprintln!("\n== spdx headers");
+            let t = Instant::now();
+            let ok = spdx_task(root, fix).map_err(|e| eprintln!("{e}")).is_ok();
+            record("spdx headers", t, ok)?;
+            eprintln!("\n== licence boundary");
+            let t = Instant::now();
+            let ok = boundary_task(root).map_err(|e| eprintln!("{e}")).is_ok();
+            record("licence boundary", t, ok)?;
+            eprintln!("\n== links");
+            let t = Instant::now();
+            let ok = links_task(root, false).map_err(|e| eprintln!("{e}")).is_ok();
+            record("links", t, ok)?;
+            // One product version everywhere it is stated (RL-01): a drift stops here.
+            eprintln!("\n== versions");
+            let t = Instant::now();
+            let ok = version_task(root, &[]).map_err(|e| eprintln!("{e}")).is_ok();
+            record("versions", t, ok)?;
+            eprintln!("\n== secret scan");
+            let t = Instant::now();
+            let ok = report(secrets::scan_tree(root)?, "working tree").is_ok();
+            record("secret scan", t, ok)?;
+            // A change to the API without regenerated SDK clients stops here (G18).
+            eprintln!("\n== generated SDK clients");
+            let t = Instant::now();
+            let ok = sdk::task(root, !fix).map_err(|e| eprintln!("{e}")).is_ok();
+            record("generated SDKs", t, ok)?;
+            if which("cargo-deny").is_none() {
+                eprintln!("\n== dependency policy\ncargo-deny is not installed: `cargo install cargo-deny --locked`");
+                record("dependency policy", Instant::now(), false)?;
+            }
+            // A banned crate reached through anything but its listed wrapper is an error (deny.toml).
+            run("dependency policy", cargo(&["deny", "--all-features", "check", "-D", "unmatched-wrapper"]), &mut record)?;
         }
-        // A banned crate reached through anything but its listed wrapper is an error (deny.toml).
-        run("dependency policy", cargo(&["deny", "--all-features", "check", "-D", "unmatched-wrapper"]), &mut record)?;
+        if skip_build {
+            return Ok(());
+        }
         // Release profile throughout, so clippy, tests and the binary share one build.
         run("clippy", cargo(&["clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"]), &mut record)?;
         run("unit tests", cargo(&["test", "--workspace", "--release"]), &mut record)?;

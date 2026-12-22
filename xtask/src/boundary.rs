@@ -3,9 +3,9 @@
 //! it may use them, so the open source build is complete and Apache-2.0 throughout. The other
 //! direction is allowed. Crates in `ee/` are also kept off the public registries (PK-01).
 //!
-//! This reads manifests, symbolic links and source text, so it names the place that is wrong. It
-//! cannot see a path that is put together while building; for the CLI, the bindings and the SDKs,
-//! hosted CI covers that by building them with `ee/` removed (`.github/workflows/ci.yml`).
+//! This reads manifests and symbolic links. Source can also reach a file of `ee/` without a
+//! dependency (`include!`, `#[path]`, a build script), and only a build resolves those for certain:
+//! hosted CI deletes `ee/` before it compiles and tests the workspace (`.github/workflows/ci.yml`).
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -41,155 +41,6 @@ fn manifest_problems(root: &Path, metadata: &Value) -> Vec<String> {
         }
     }
     problems
-}
-
-/// A piece of Rust source, as far as the search for included files needs it.
-#[derive(Debug, PartialEq)]
-enum Token {
-    Word(String),
-    /// The content of a string literal of any kind or of a character, escapes left as written.
-    Text(String),
-    Mark(char),
-}
-
-/// `source` without its comments and white space.
-fn tokens(source: &str) -> Vec<Token> {
-    let c: Vec<char> = source.chars().collect();
-    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
-    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-    let mut out = vec![];
-    let mut i = 0;
-    while i < c.len() {
-        if at(i) == '/' && at(i + 1) == '/' {
-            while i < c.len() && at(i) != '\n' {
-                i += 1;
-            }
-        } else if at(i) == '/' && at(i + 1) == '*' {
-            // Block comments nest.
-            let mut depth = 1;
-            i += 2;
-            while i < c.len() && depth > 0 {
-                match (at(i), at(i + 1)) {
-                    ('/', '*') => (depth, i) = (depth + 1, i + 2),
-                    ('*', '/') => (depth, i) = (depth - 1, i + 2),
-                    _ => i += 1,
-                }
-            }
-        } else if at(i) == '"' {
-            let start = i + 1;
-            i = start;
-            while i < c.len() && at(i) != '"' {
-                i += if at(i) == '\\' { 2 } else { 1 };
-            }
-            out.push(Token::Text(c[start.min(c.len())..i.min(c.len())].iter().collect()));
-            i += 1;
-        } else if at(i) == '\'' {
-            // A character, or a lifetime, which has no closing quote.
-            if at(i + 1) == '\\' {
-                i += 3;
-                while i < c.len() && at(i) != '\'' {
-                    i += 1;
-                }
-                i += 1;
-            } else {
-                if at(i + 2) == '\'' {
-                    out.push(Token::Text(at(i + 1).to_string()));
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
-        } else if word(at(i)) {
-            let start = i;
-            while i < c.len() && word(at(i)) {
-                i += 1;
-            }
-            let w: String = c[start..i].iter().collect();
-            let hashes = c[i..].iter().take_while(|&&x| x == '#').count();
-            if matches!(w.as_str(), "r" | "br" | "cr") && at(i + hashes) == '"' {
-                let start = i + hashes + 1;
-                i = start;
-                while i < c.len() && !(at(i) == '"' && (1..=hashes).all(|h| at(i + h) == '#')) {
-                    i += 1;
-                }
-                out.push(Token::Text(c[start.min(c.len())..i.min(c.len())].iter().collect()));
-                i += 1 + hashes;
-            } else {
-                out.push(Token::Word(w));
-            }
-        } else {
-            if !at(i).is_whitespace() {
-                out.push(Token::Mark(at(i)));
-            }
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The tokens inside the bracket that opens at `open`, up to the one that closes it.
-fn bracketed(t: &[Token], open: usize) -> &[Token] {
-    let mut depth = 0;
-    for (n, token) in t[open..].iter().enumerate() {
-        match token {
-            Token::Mark('(' | '[' | '{') => depth += 1,
-            Token::Mark(')' | ']' | '}') => {
-                depth -= 1;
-                if depth == 0 {
-                    return &t[open + 1..open + n];
-                }
-            }
-            _ => {}
-        }
-    }
-    &t[open + 1..]
-}
-
-/// The path an `include!` argument builds, as far as the source tells: what `concat!` joins, with
-/// `/` for a value only the build knows (`env!`), so that what follows it starts a new name.
-fn built_path(t: &[Token]) -> String {
-    let mut path = String::new();
-    let mut i = 0;
-    while i < t.len() {
-        match &t[i] {
-            Token::Text(s) => path.push_str(s),
-            Token::Word(w) => match t.get(i + 1) {
-                Some(Token::Mark('!')) if matches!(w.as_str(), "env" | "option_env") && i + 2 < t.len() => {
-                    path.push('/');
-                    i += 2 + bracketed(t, i + 2).len() + 1;
-                }
-                // The name of a macro (`concat!`), or of the module it comes from.
-                Some(Token::Mark('!' | ':')) => {}
-                // A number, or a word inside `stringify!`.
-                _ => path.push_str(w),
-            },
-            Token::Mark(_) => {}
-        }
-        i += 1;
-    }
-    path
-}
-
-/// Whether a path goes through a directory `ee`: `../ee/a`, and not `../eel/a`.
-fn names_ee(path: &str) -> bool {
-    path.split(['/', '\\']).any(|part| part == "ee")
-}
-
-/// Source outside `ee/` can also reach into it without a dependency: by including a file.
-fn includes_ee(source: &str) -> bool {
-    let t = tokens(source);
-    (0..t.len()).any(|i| match &t[i] {
-        // include!, include_str!, include_bytes!, with any argument.
-        Token::Word(w) if matches!(w.as_str(), "include" | "include_str" | "include_bytes") => {
-            t.get(i + 1) == Some(&Token::Mark('!')) && matches!(t.get(i + 2), Some(Token::Mark('(' | '[' | '{'))) && names_ee(&built_path(bracketed(&t, i + 2)))
-        }
-        // #[path = "..."], also inside cfg_attr.
-        Token::Mark('#') if t.get(i + 1) == Some(&Token::Mark('[')) => bracketed(&t, i + 1).windows(3).any(|w| match w {
-            [Token::Word(p), Token::Mark('='), Token::Text(s)] => p == "path" && names_ee(s),
-            _ => false,
-        }),
-        _ => false,
-    })
 }
 
 /// `cargo metadata` for one manifest: its package, or its whole workspace.
@@ -236,9 +87,6 @@ pub fn check(root: &Path, files: &[String]) -> Result<Vec<String>, String> {
         if path.is_symlink() && path.canonicalize().is_ok_and(|to| to.starts_with(&ee)) {
             problems.push(format!("{f}: is a symbolic link into {DIR}"));
         }
-        if f.ends_with(".rs") && std::fs::read_to_string(&path).is_ok_and(|t| includes_ee(&t)) {
-            problems.push(format!("{f}: includes a file of {DIR}"));
-        }
     }
     Ok(problems)
 }
@@ -279,42 +127,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn including_a_commercial_file_is_found() {
-        for bad in [
-            r#"#[path = "../../../ee/crates/x/src/a.rs"] mod a;"#,
-            r##"#[path = r#"../ee/a.rs"#] mod a;"##,
-            r#"#[cfg_attr(unix, path = "../ee/a.rs")] mod a;"#,
-            r#"include!("../../ee/a.rs")"#,
-            r#"include!(r"../ee/a.rs")"#,
-            "include_str!(\n    \"ee/a.sql\")",
-            r#"include_bytes! /* why */ ["../ee/a.bin"]"#,
-            r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ee/a.sql"))"#,
-            r#"include_str!(concat!("../e", "e/a.sql"))"#,
-            r#"include_str!(concat!("../", "ee", "/a.sql"))"#,
-            r#"include_str!(concat!("../e", 'e', "/a.sql"))"#,
-            r#"include_str!(std::concat!(std::env!("ROOT", "set ROOT"), "ee/a.sql"))"#,
-            r#"include_str!(concat!("../", stringify!(ee), "/a.sql"))"#,
-            // What stands before must not hide it: a quote as a character, a lifetime.
-            r#"const Q: char = '"'; fn f<'a>(x: &'a str) {} include!("../ee/a.rs");"#,
-        ] {
-            assert!(includes_ee(bad), "{bad}");
-        }
-        for good in [
-            r#"include_str!("../tree/a.sql")"#,
-            r#"include_str!("../fee/a.sql")"#,
-            r#"include_str!(concat!("../", "ee", "l/data.txt"))"#,
-            r#"include_str!(concat!("../tr", "ee", "/data.txt"))"#,
-            r#"include_str!(concat!(env!("ee"), "/data.txt"))"#,
-            r#"// include!("../ee/a.rs");"#,
-            r#"/* /* */ include!("../ee/a.rs"); */"#,
-            r#"const DIR: &str = "ee/"; let path = "ee/a";"#,
-            r##"let s = r#"include!("../ee/a.rs")"#;"##,
-        ] {
-            assert!(!includes_ee(good), "{good}");
-        }
-    }
-
     /// A repository on disk that breaks every rule `check` reads from files, each found once.
     #[cfg(unix)]
     #[test]
@@ -329,7 +141,7 @@ mod tests {
         let package = |name: &str, more: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n{more}");
         write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"ee/crates/in\"]\nexclude = [\"b\", \"ee/crates/out\"]\n");
         write("a/Cargo.toml", &package("a", ""));
-        write("a/src/lib.rs", "include!(\"../../ee/x.rs\");\n");
+        write("a/src/lib.rs", "");
         // Outside the root workspace, and so not in its metadata.
         write("b/Cargo.toml", &package("b", "[dependencies]\nmemhouse-ee-out = { path = \"../ee/crates/out\" }\n[workspace]\n"));
         write("b/src/lib.rs", "");
@@ -338,7 +150,7 @@ mod tests {
         write("ee/crates/out/Cargo.toml", &package("memhouse-ee-out", "[workspace]\n"));
         write("ee/crates/out/src/lib.rs", "");
         std::os::unix::fs::symlink("ee", root.join("alias")).unwrap();
-        let files = ["Cargo.toml", "a/Cargo.toml", "a/src/lib.rs", "alias", "b/Cargo.toml", "ee/crates/in/Cargo.toml", "ee/crates/out/Cargo.toml"].map(String::from);
+        let files = ["Cargo.toml", "a/Cargo.toml", "alias", "b/Cargo.toml", "ee/crates/in/Cargo.toml", "ee/crates/out/Cargo.toml"].map(String::from);
         let found = check(&root, &files);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(
@@ -347,7 +159,6 @@ mod tests {
                 "memhouse-ee-in: is a member of the root workspace, which must build without ee/",
                 "b: depends on memhouse-ee-out, which is in ee/",
                 "memhouse-ee-out: a crate in ee/ must set `publish = false`",
-                "a/src/lib.rs: includes a file of ee/",
                 "alias: is a symbolic link into ee/",
             ]
         );

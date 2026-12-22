@@ -64,8 +64,15 @@ jobs:
             echo "::error::commits without a Signed-off-by line:$missing (see CONTRIBUTING.md)"
             exit 1
           fi
-      - name: fmt, SPDX headers, links, secret scan, dependency policy, clippy, unit tests, release build
-        run: cargo xtask ci --skip-e2e --skip-guard
+      - name: fmt, SPDX headers, licence boundary, links, secret scan, dependency policy
+        run: cargo xtask ci --skip-build
+      # The open source part is complete without the commercial directory (ADR 0009). Every target
+      # of the workspace is compiled and tested with the directory gone, here and in the jobs
+      # below, so whatever reaches into it fails, however it does so.
+      - name: remove ee/
+        run: rm -rf ee
+      - name: clippy, unit tests, release build
+        run: cargo xtask ci --skip-sources --skip-e2e --skip-guard
       - name: secret scan of the whole history
         run: cargo xtask secrets --history
 
@@ -95,8 +102,6 @@ jobs:
         with:
           path: ${{ runner.temp }}/models
           key: models-${{ hashFiles('crates/memhouse-models/src/lib.rs') }}
-      # The open source part is complete without the commercial directory (ADR 0009): this job
-      # builds and tests the CLI with the directory gone.
       - name: remove ee/
         run: rm -rf ee
       - name: build
@@ -205,8 +210,6 @@ jobs:
           pipx install uv==0.13.8
           npm install --global pnpm@12.18.0
           uv --version && pnpm --version
-      # The open source part is complete without the commercial directory (ADR 0009): this job
-      # builds and tests it with the directory gone.
       - name: remove ee/
         run: rm -rf ee
       - name: build
