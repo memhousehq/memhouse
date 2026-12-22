@@ -107,8 +107,8 @@ fn report(reference: CommitmentRef, settlement: Option<Settlement>) -> SettleReq
 
 const FULFILLED: Option<Settlement> = Some(Settlement { outcome: Outcome::Fulfilled, at: None });
 
-async fn settle(e: &Engine, who: &Caller, req: &SettleRequest, fence: Option<&ProviderFence>) -> anyhow::Result<commitment::SettleReport> {
-    let linked = e.commitments_linked(T, req).await?;
+async fn settle(_: &Engine, who: &Caller, req: &SettleRequest, fence: Option<&ProviderFence>) -> anyhow::Result<commitment::SettleReport> {
+    let linked = who.commitments_linked(req).await?;
     who.commitments_settle(req, linked, fence).await
 }
 
@@ -1223,14 +1223,20 @@ async fn a_promise_still_in_intake_is_settled() {
     };
     let (named, other) = (write(CUSTOMER, "10").await.unwrap().id, write("customer:2", "11").await.unwrap().id);
     assert!(e.store.get(T, named).await.unwrap().is_none(), "queued, not stored");
-    // An agent whose writes are proposals settles nothing, though it may revise the record.
+    // An agent whose writes are proposals settles nothing, though it may revise the record. It
+    // is refused before anything is waited for, and again once the record is stored.
     let solved = report(ticket("10"), FULFILLED);
     let proposer = agent(&e, "agent:proposer", &[CUSTOMER], false).await;
     let refused = settle(&e, &proposer, &solved, None).await.unwrap();
-    assert_eq!((refused.changed(), refused.refused), (0, 1));
-    assert!(audits(&e, "access.denied").await.iter().any(|a| a.actor == "agent:proposer" && a.detail["rule"] == "propose_only"));
+    assert_eq!((refused.changed(), refused.refused), (0, 0));
+    let denied = async || audits(&e, "access.denied").await.iter().filter(|a| a.actor == "agent:proposer" && a.detail["rule"] == "propose_only").count();
+    assert_eq!(denied().await, 1);
+    // Nor is a promise made after the ticket was solved waited for: it is another one.
+    let earlier = report(ticket("10"), Some(Settlement { outcome: Outcome::Fulfilled, at: Some(chrono::Utc::now() - chrono::Duration::hours(1)) }));
+    assert!(admin(&e).commitments_linked(&earlier).await.unwrap().is_empty());
     assert_eq!(settle(&e, &admin(&e), &solved, None).await.unwrap().fulfilled, 1);
     assert_eq!(commitment::state(&get(&e, named).await), Some(CommitmentState::Fulfilled));
+    assert_eq!(denied().await, 1);
     // The other ticket's promise was not waited for, and is as it was.
     assert!(e.settle_subject(Some(T.into()), "customer:2", std::time::Duration::from_secs(5)).await.unwrap());
     assert_eq!(commitment::state(&get(&e, other).await), Some(CommitmentState::Open));

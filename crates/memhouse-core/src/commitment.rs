@@ -600,6 +600,13 @@ pub fn withdraw(m: &Memory, by: &str, reason: &str) -> CommitmentChange {
     change(m, MemoryStatus::Rejected, json!({}), false, by, "memory.reject", json!({ "reason": reason }))
 }
 
+/// Whether a promise was made after what a report calls done. That is not the promise kept: a
+/// page applied a second time, or late, does not reach what was recorded since. Whole
+/// seconds, as outside systems count them. A deletion ends a promise whenever it was made.
+fn promised_after(m: &Memory, s: &Settlement, now: DateTime<Utc>) -> bool {
+    s.outcome == Outcome::Fulfilled && promised_at(m).timestamp() > s.at.filter(|t| *t <= now).unwrap_or(now).timestamp()
+}
+
 /// What a report about an outside object changes on one commitment linked to it, if anything.
 fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Option<CommitmentChange> {
     let object = json!(req.reference);
@@ -609,10 +616,7 @@ fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Op
             // Never later than now: a confirmation is not dated into the future.
             let at = s.at.filter(|t| *t <= now).unwrap_or(now);
             match s.outcome {
-                // What was done before the promise was made is not the promise kept: a page
-                // applied a second time, or late, does not reach what was recorded since.
-                // Whole seconds, as outside systems count them.
-                Outcome::Fulfilled if promised_at(m).timestamp() > at.timestamp() => None,
+                _ if promised_after(m, &s, now) => None,
                 Outcome::Fulfilled if waits_for_review(m) => (!confirmed_by_it()).then(|| keep_confirmation(m, by, object.clone(), at)),
                 Outcome::Fulfilled => Some(fulfil(m, by, object, at)),
                 Outcome::Cancelled => Some(expire(m, by, req.reason.as_deref().unwrap_or("cancelled"), Some(object), at)),
@@ -737,13 +741,12 @@ impl crate::Engine {
     }
 
     /// The commitments a report about an outside object concerns: what [`Self::commitments_settle`]
-    /// may change, before anyone is asked whether they may. All of them, read in pages of
+    /// may change, before anyone is asked whether they may. Only what is stored:
+    /// [`crate::caller::Caller::commitments_linked`] takes them out of the intake queue first.
+    /// All of them, read in pages of
     /// [`SETTLE_BATCH`]: the sync goes on to the next event after this one, so what were left
     /// out here would stay open although its object is done.
     pub async fn commitments_linked(&self, tenant: &str, req: &SettleRequest) -> anyhow::Result<Vec<Memory>> {
-        if req.settlement.is_some() {
-            self.commitments_stored(tenant, req).await?;
-        }
         let mut found: Vec<Memory> = vec![];
         let q = |statuses: &[MemoryStatus]| CommitmentQuery { tenant: tenant.to_string(), statuses: statuses.to_vec(), ..Default::default() };
         let own = req.own_subject.as_ref().map(|own| CommitmentQuery { subject: Some(own.clone()), unlinked: true, ..q(&[MemoryStatus::Candidate]) });
@@ -781,29 +784,27 @@ impl crate::Engine {
         Ok(own)
     }
 
-    /// Take the commitments a report concerns out of the intake queue first. One that was
-    /// accepted and is not stored yet is a promise already, and the sync goes on to the next
-    /// event after this one: missed here, it would run out as overdue although its object is
-    /// done. When the pipeline does not get through them in time the report is not applied,
-    /// and the sync tries it again; a proposal that keeps failing is set aside after
-    /// `intake.max_attempts`, so it holds a sync back only that long.
-    async fn commitments_stored(&self, tenant: &str, req: &SettleRequest) -> anyhow::Result<()> {
-        let concerns = |m: &Memory| {
-            let linked = match reference(m) {
-                Some(r) => r == req.reference,
-                None => req.own_subject.as_ref() == Some(&m.subject),
-            };
-            linked && req.since.is_none_or(|t| promised_at(m) >= t)
-        };
+    /// The commitments a report about an outside object concerns that are still in the intake
+    /// queue: accepted, and not stored yet. Not those it would not change anyway, promised
+    /// before `since` or after what it reports.
+    pub(crate) async fn commitments_queued(&self, tenant: &str, req: &SettleRequest) -> anyhow::Result<Vec<Memory>> {
+        let Some(settlement) = req.settlement else { return Ok(vec![]) };
+        let mut queued = self.intake.pending_commitments(tenant, &req.reference, req.own_subject.as_deref()).await?;
+        queued.retain(|m| req.since.is_none_or(|t| promised_at(m) >= t) && !promised_after(m, &settlement, Utc::now()));
+        Ok(queued)
+    }
+
+    /// Take these queued commitments through the pipeline, or wait until a worker has. When
+    /// that takes longer than `intake.wait_timeout_ms` it is an error, and the sync applies the
+    /// report again; a proposal that keeps failing is set aside after `intake.max_attempts`,
+    /// so it holds a sync back only that long.
+    pub(crate) async fn commitments_store(&self, tenant: &str, queued: &[Memory]) -> anyhow::Result<()> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(self.cfg.intake.wait_timeout_ms);
-        for m in self.intake.pending_of_kind(tenant, MemoryKind::Commitment).await?.iter().filter(|m| concerns(m)) {
+        for m in queued {
             let Some(proposal) = self.intake.pending_proposal(tenant, m.id).await? else { continue };
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if !self.settle(tenant, &m.subject, proposal, left).await? {
-                return Err(error::unavailable(format!(
-                    "commitment {} about {} {} is still in the intake queue: nothing was settled, the report is applied again later",
-                    m.id, req.reference.object, req.reference.id
-                )));
+                return Err(error::unavailable(format!("commitment {} is still in the intake queue: what was reported about its object is applied again later", m.id)));
             }
         }
         Ok(())
