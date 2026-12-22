@@ -19,6 +19,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
+/// The name of a suite run's time per conversation among its values: milliseconds of
+/// wall-clock time a replay took, divided by its conversations.
+pub const CONVERSATION_MS: &str = "eval/conversation_ms";
+
 /// Conversations to generate instead of listing them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

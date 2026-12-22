@@ -42,6 +42,35 @@ pub enum EvalCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Build a suite from a sample of the tenant's own memory: each sampled subject is a
+    /// conversation, each record a turn that expects what the store did with it, each recorded
+    /// recall a question. The file holds the records' text: see docs/evaluation.md
+    Sample {
+        /// Write the suite here as YAML
+        #[arg(long)]
+        out: PathBuf,
+        /// Only these subjects (repeat the option); default: the most recently written ones
+        #[arg(long = "subject")]
+        subjects: Vec<String>,
+        /// Only subjects that start with this, e.g. `customer:`
+        #[arg(long)]
+        prefix: Option<String>,
+        /// Subjects to take, each one conversation
+        #[arg(long, default_value_t = 500)]
+        limit: usize,
+        /// Records to take of a subject, its newest
+        #[arg(long, default_value_t = 40)]
+        max_turns: usize,
+        /// Take questions from the recalls recorded in the last so many days (0: none)
+        #[arg(long, default_value_t = 30)]
+        question_days: i64,
+        /// The suite's name
+        #[arg(long, default_value = "own-sample")]
+        name: String,
+        /// Who samples (default: cli:$USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
     /// The regression gate for an engine or model change: replay every suite and compare with
     /// its last stored replay; exits with status 1 if quality fell past the limits
     Gate,
@@ -121,6 +150,32 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: EvalCmd) -> anyhow::
                 }
             }
         }
+        EvalCmd::Sample { out, subjects, prefix, limit, max_turns, question_days, name, by } => {
+            // Refused before anything is read: a sample is never written over a file.
+            anyhow::ensure!(!out.exists(), "{} exists: a sample is not written over a file", out.display());
+            let opts = memhouse_core::eval::SampleOptions { name, subjects, prefix, limit, max_turns, question_days };
+            let s = eng.eval_sample(&tenant, &opts, &who(by)).await?;
+            let yaml = memhouse_bench::suites::to_yaml(&s.suite)?;
+            write_private(&out, &yaml)?;
+            println!(
+                "✓ suite {} written to {}: {} subjects, {} records, {} questions from recorded recalls (hash {})",
+                s.suite.name,
+                out.display(),
+                s.subjects,
+                s.records,
+                s.questions,
+                &s.hash[..12]
+            );
+            if !s.skipped.is_empty() {
+                println!("  left out: {}", s.skipped.iter().map(|(why, n)| format!("{n} {why}")).collect::<Vec<_>>().join(", "));
+            }
+            println!("  the file holds the text of those records and the recorded questions: keep it where the tenant's data may be");
+            println!(
+                "  `memhouse eval add {}` registers it; a registered suite is a copy that deleting a record or a subject does not reach (`memhouse eval remove {}`)",
+                out.display(),
+                s.suite.name
+            );
+        }
         EvalCmd::Gate => match eng.eval_gate_now(&tenant).await? {
             None => println!("nothing to compare with yet: the replays were stored as the reference"),
             Some(report) => {
@@ -132,4 +187,60 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: EvalCmd) -> anyhow::
         },
     }
     Ok(())
+}
+
+/// Write a sampled suite for its owner only: it holds memory content.
+fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+    fill(path, file, text)
+}
+
+/// Write `text` to the file this call created at `path`. If that fails, the file goes: part of
+/// a suite is of no use, holds memory content, and would refuse the next attempt.
+fn fill(path: &std::path::Path, mut file: impl std::io::Write, text: &str) -> anyhow::Result<()> {
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.flush());
+    drop(file);
+    written.map_err(|e| match std::fs::remove_file(path) {
+        Ok(()) => anyhow::anyhow!("writing {}: {e}", path.display()),
+        Err(left) => anyhow::anyhow!("writing {}: {e}; the incomplete file is still there: {left}", path.display()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk that takes a few bytes and is full then.
+    struct Full(std::fs::File);
+    impl std::io::Write for Full {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.metadata()?.len() > 0 {
+                return Err(std::io::Error::other("no space left"));
+            }
+            self.0.write(&buf[..buf.len().min(4)])
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn a_sample_that_cannot_be_written_whole_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("own.yaml");
+        let err = fill(&path, Full(std::fs::File::create_new(&path).unwrap()), "format: 1").unwrap_err();
+        assert!(err.to_string().contains("no space left"), "{err}");
+        assert!(!path.exists());
+        // The next attempt is not refused by it, and a file that is there stays as it is.
+        write_private(&path, "format: 1").unwrap();
+        assert!(write_private(&path, "other").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "format: 1");
+    }
 }

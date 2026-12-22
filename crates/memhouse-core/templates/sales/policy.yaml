@@ -1,6 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-# What the "sales" template sets through the tenant's policy when it is installed: newer
-# memories rank a little higher. The name and the scope of the spec are set at install.
-description: "Ranking of the sales template: a small bonus for recent memories."
+# What the "sales" template sets through the tenant's policy when it is installed. The name
+# and the scope of the spec are set at install.
+description: "Sales template 2: a small bonus for recent memories, two years of conversations, contact details redacted. Commitments are stored as they are written."
 ranking:
+  # Newer memories rank a little higher.
   recency_weight: 0.05
+retention:
+  # Conversations are kept for two years: a deal that is lost or postponed comes back within
+  # a budget cycle or two. Facts about the account are not conversations and stay.
+  episodic_days: 730
+redaction:
+  # Contact details stay in the CRM: e-mail addresses and telephone numbers are redacted
+  # before anything is stored, beside the secrets and payment details that always are.
+  categories: [secret, card, ssn, iban, email, phone]
+# Not set, on purpose: `types.commitment.hold_until_fulfilled`. A next step is confirmed by
+# nothing a connector reads today (the CRM connectors have no settling object), so a held
+# commitment could only ever expire. It is stored as a commitment when it is written.

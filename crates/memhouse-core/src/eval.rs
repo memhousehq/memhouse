@@ -18,6 +18,7 @@
 //! erases it afterwards: evaluating never touches a tenant's memory. No model is called beyond
 //! what the write path itself is configured to call.
 
+use crate::commitment::CommitmentState;
 use crate::policy::CompiledPolicy;
 use crate::types::*;
 use crate::Engine;
@@ -41,6 +42,22 @@ pub const SUITE_FORMAT_CODE: u32 = 2;
 /// replays into it, so the intake queue hands its proposals only to a caller that asks for them
 /// by tenant and subject (the replaying engine), never to a worker.
 pub const SCRATCH_MARK: &str = "~eval~";
+
+/// After this long without a sign of its replay a scratch tenant that is still noted is taken
+/// for abandoned (the replay was killed, or its erasure failed) and erased.
+const SCRATCH_ABANDONED_SECS: i64 = 24 * 3600;
+/// The time in the note of a scratch tenant that a sweep has taken over: no replay's own, and
+/// always due, so that a sweep that fails or is stopped is tried again by the next one.
+const SCRATCH_TAKEN: i64 = 0;
+/// How often a running replay renews its note, however long it runs.
+const SCRATCH_RENEW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Where the store's state notes the scratch tenants of `tenant`'s replays that are not erased
+/// yet: a JSON object, each with the time (Unix seconds) its
+/// replay last renewed it.
+pub fn scratch_key(tenant: &str) -> String {
+    format!("eval.scratch.{tenant}")
+}
 
 /// What should become of a turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -422,7 +439,16 @@ pub struct Fingerprint {
     /// `correction_threshold` change what a replay stores without changing the policy.
     #[serde(default)]
     pub intake: String,
+    /// How replays are scored ([`SCORING`]): metrics of two versions are not comparable. 0
+    /// for a replay stored before it was recorded.
+    #[serde(default)]
+    pub scoring: u32,
 }
+
+/// The version of the scoring: raised with every change of what a metric counts, so that a
+/// replay scored another way is never the reference of a gate. 1: the open commitments a
+/// recall lists first are passed over when the first hit is looked for.
+pub const SCORING: u32 = 1;
 
 /// Why a suite was replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -470,7 +496,8 @@ pub struct EvalRun {
     pub outcomes: Vec<String>,
     pub took_ms: f64,
     pub created_at: DateTime<Utc>,
-    /// Set on a replay made for a gate: whether the gate passed with it. A replay that failed
+    /// Set on a replay made for a gate: whether the gate passed with it, and for a policy
+    /// change whether the change was then committed. A replay that failed
     /// its gate is kept for the record but is never the reference of a later comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_passed: Option<bool>,
@@ -503,6 +530,147 @@ impl StoredSuite {
 /// The audit event of removing a registered suite (`eval.suite_delete`).
 pub(crate) fn suite_delete_event(by: &str, name: &str) -> crate::intake::AuditEntry {
     crate::intake::AuditEntry { actor: by.to_string(), action: "eval.suite_delete".into(), subject: None, memory_id: None, detail: serde_json::json!({ "suite": name }) }
+}
+
+/// What [`Engine::eval_sample`] takes from a tenant's memory (TPL-08).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleOptions {
+    /// The suite's name.
+    pub name: String,
+    /// Only these subjects; empty: the tenant's most recently written ones.
+    pub subjects: Vec<String>,
+    /// Only subjects that start with this (`customer:`), when `subjects` is empty.
+    pub prefix: Option<String>,
+    /// At most this many subjects, each one conversation of the suite (1 to 5,000).
+    pub limit: usize,
+    /// At most this many records of a subject, its newest (1 to 1,000).
+    pub max_turns: usize,
+    /// Recorded recalls of the last so many days become questions; 0 leaves questions out.
+    pub question_days: i64,
+}
+
+impl Default for SampleOptions {
+    fn default() -> Self {
+        SampleOptions { name: "own-sample".into(), subjects: vec![], prefix: None, limit: 500, max_turns: 40, question_days: 30 }
+    }
+}
+
+/// A suite sampled from a tenant's memory, and what it was made from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Sampled {
+    pub suite: Suite,
+    pub hash: String,
+    pub subjects: usize,
+    pub records: usize,
+    pub questions: usize,
+    /// Records left out, by reason (`derived`, `working`, `quarantined`, `empty`).
+    pub skipped: std::collections::BTreeMap<String, usize>,
+}
+
+/// At most this many questions of one conversation are taken from recorded recalls.
+const SAMPLE_QUESTIONS: usize = 20;
+/// At most this many recorded recalls are read for a sample's questions.
+const SAMPLE_RECALLS: usize = 20_000;
+
+/// One subject's records as a conversation (see [`Engine::eval_sample`]): oldest first, a
+/// session per stored session id or else per day, each record a turn that expects what the
+/// store did with it. A record and the versions it replaced share a key, so the earlier ones
+/// are stale. `asked` are recorded recalls of the subject, `(query, ids of the records
+/// returned, best first)`: one becomes a question when the first record it returned is the
+/// current version of its key. Commitments that are not committed facts are passed over
+/// first: a recall under a policy that holds commitments lists the open ones ahead of its
+/// ranking, as a replay's scoring knows too.
+pub(crate) fn sample_conversation(
+    id: &str,
+    mut records: Vec<Memory>,
+    asked: &[(String, Vec<Uuid>)],
+    skipped: &mut std::collections::BTreeMap<String, usize>,
+) -> Option<(SuiteConversation, usize)> {
+    let mut skip = |why: &str| *skipped.entry(why.to_string()).or_default() += 1;
+    records.retain(|m| {
+        let why = if m.metadata.get("derived").and_then(|d| d.as_bool()) == Some(true) {
+            // An extracted fact was written by enrichment, not by an agent: a replay with
+            // `remember` writes what agents wrote.
+            Some("derived")
+        } else if m.kind == MemoryKind::Working {
+            Some("working")
+        } else if m.status == MemoryStatus::Quarantined {
+            // Text the gate held back as hostile is not copied into a suite.
+            Some("quarantined")
+        } else if m.content.trim().is_empty() {
+            Some("empty")
+        } else {
+            None
+        };
+        why.map(&mut skip).is_none()
+    });
+    if records.is_empty() {
+        return None;
+    }
+    let time = |m: &Memory| m.occurred_at.unwrap_or(m.created_at);
+    records.sort_by_key(|a| (time(a), a.created_at, a.id));
+    // What a record should become when it is said again: what it became. A superseded record
+    // was a fact until its newer version came; a candidate, a rejected or an expired record
+    // never was one (a held commitment that nothing confirmed among them).
+    let expect = |m: &Memory| match m.status {
+        MemoryStatus::Committed | MemoryStatus::Superseded => Expect::Commit,
+        _ => Expect::Hold,
+    };
+    // Keys: a record has the key of the version it replaced, when that one is in the sample.
+    let index: HashMap<Uuid, usize> = records.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+    let mut keys: Vec<Option<String>> = vec![None; records.len()];
+    let mut n = 0;
+    for i in 0..records.len() {
+        if expect(&records[i]) != Expect::Commit {
+            continue;
+        }
+        // The version before is earlier in time, so it has its key already; one that sorts
+        // later (a clock that went back) starts a key of its own.
+        let inherited = records[i].supersedes.and_then(|prev| index.get(&prev)).filter(|p| **p < i).and_then(|p| keys[*p].clone());
+        keys[i] = Some(inherited.unwrap_or_else(|| {
+            n += 1;
+            format!("f{n}")
+        }));
+    }
+    // The current version of each key: its last commit turn.
+    let mut current: HashMap<&str, Uuid> = HashMap::new();
+    for (m, key) in records.iter().zip(&keys) {
+        if let Some(key) = key {
+            current.insert(key.as_str(), m.id);
+        }
+    }
+    let mut ask: Vec<SuiteQuestion> = vec![];
+    let listed = |id: &Uuid| index.get(id).is_some_and(|i| records[*i].kind == MemoryKind::Commitment && expect(&records[*i]) == Expect::Hold);
+    for (query, returned) in asked {
+        let Some(first) = returned.iter().find(|id| !listed(id)) else { continue };
+        let Some(key) = index.get(first).and_then(|i| keys[*i].as_deref()) else { continue };
+        if current.get(key) == Some(first) && !query.trim().is_empty() && ask.len() < SAMPLE_QUESTIONS && !ask.iter().any(|q| q.q == *query) {
+            ask.push(SuiteQuestion { q: query.clone(), key: key.to_string(), ..Default::default() });
+        }
+    }
+    let questions = ask.len();
+    let mut sessions: Vec<SuiteSession> = vec![];
+    let mut last: Option<(Option<String>, chrono::NaiveDate)> = None;
+    for (m, key) in records.iter().zip(keys) {
+        let at = time(m);
+        let mark = (m.session_id.clone(), at.date_naive());
+        let same = last.as_ref().is_some_and(|l| if mark.0.is_some() || l.0.is_some() { l.0 == mark.0 } else { l.1 == mark.1 });
+        if !same {
+            sessions.push(SuiteSession { at: Some(at), ..Default::default() });
+        }
+        last = Some(mark);
+        let e = expect(m);
+        sessions.last_mut().expect("a session was started").turns.push(SuiteTurn {
+            say: m.content.clone(),
+            expect: e,
+            key: key.filter(|_| e == Expect::Commit),
+            kind: Some(m.kind).filter(|k| *k != MemoryKind::Semantic),
+            ..Default::default()
+        });
+    }
+    // Asked at the end: a recorded recall is paired with the record that is current now.
+    sessions.last_mut().expect("the subject has a record").ask = ask;
+    Some((SuiteConversation { id: id.to_string(), sessions }, questions))
 }
 
 /// The regression gate's limits (QUAL-05), in points (hundredths).
@@ -667,7 +835,95 @@ impl Engine {
             ),
             reranker: self.reranker.as_ref().filter(|_| self.cfg.rerank.enabled).map(|_| self.cfg.rerank.model.clone()),
             intake: crate::engine::content_hash(&serde_json::to_string(&self.cfg.intake).unwrap_or_default())[..12].to_string(),
+            scoring: SCORING,
         }
+    }
+
+    /// Erase one scratch tenant; an error if records are left. The engine must have a policy
+    /// pinned for it.
+    async fn scratch_erase(&self, scratch: &str) -> anyhow::Result<()> {
+        self.forget_by(ForgetRequest { tenant: Some(scratch.into()), all: true, confirm: Some(scratch.into()), actor: Some("eval".into()), ..Default::default() }).await?;
+        // The store erases what it finds, and leaves the rest for a later pass: what is written
+        // meanwhile (a replay that was suspended and came back) or held.
+        let left = self.store.stats(scratch).await?.memories;
+        anyhow::ensure!(left == 0, "{left} records are left in the scratch tenant {scratch}");
+        Ok(())
+    }
+
+    /// Change the note of the tenant's scratch tenants and return it as it was before. A store
+    /// that keeps no state has no note.
+    async fn scratch_noted(&self, tenant: &str, change: impl Fn(&mut std::collections::BTreeMap<String, i64>)) -> anyhow::Result<std::collections::BTreeMap<String, i64>> {
+        if !self.store.keeps_state() {
+            return Ok(Default::default());
+        }
+        let key = scratch_key(tenant);
+        for attempt in 0..100u64 {
+            let current = self.store.state_get(&key).await?;
+            let before: std::collections::BTreeMap<String, i64> = match &current {
+                Some(c) => serde_json::from_str(c).map_err(|e| anyhow::anyhow!("the state {key} can't be read: {e}"))?,
+                None => Default::default(),
+            };
+            let mut after = before.clone();
+            change(&mut after);
+            if after == before || self.store.state_cas(&key, current.as_deref(), &serde_json::to_string(&after)?).await? {
+                return Ok(before);
+            }
+            // Another replay of the tenant changed it in between.
+            tokio::time::sleep(std::time::Duration::from_millis(attempt.min(20))).await;
+        }
+        anyhow::bail!("the state {key} kept changing")
+    }
+
+    /// Set the note of `scratch` to `now` if it still is `last`. False, with nothing changed, if
+    /// it is not: it was taken over, or renewed by its replay.
+    async fn scratch_renewed(&self, tenant: &str, scratch: &str, last: i64, now: i64) -> anyhow::Result<bool> {
+        let before = self
+            .scratch_noted(tenant, |open| {
+                if let Some(t) = open.get_mut(scratch).filter(|t| **t == last) {
+                    *t = now;
+                }
+            })
+            .await?;
+        Ok(!self.store.keeps_state() || before.get(scratch) == Some(&last))
+    }
+
+    /// Erase the scratch tenants that replays of `tenant` left behind: a replay that was killed
+    /// between its first write and its erasure leaves a copy of the suite's text, which for a
+    /// suite sampled from the tenant's memory is the tenant's data. Run before every replay
+    /// and by every retention pass. One that can't be erased keeps its note for the next
+    /// sweep and does not keep the others from being erased; the first such error is
+    /// returned at the end. Two sweeps at once may both erase the same one, which does no
+    /// harm: an erasure is idempotent.
+    pub(crate) async fn eval_scratch_sweep(&self, tenant: &str) -> anyhow::Result<()> {
+        let before = Utc::now().timestamp() - SCRATCH_ABANDONED_SECS;
+        let mut failed = None;
+        for (scratch, renewed) in self.scratch_noted(tenant, |_| ()).await?.into_iter().filter(|(_, renewed)| *renewed < before) {
+            if let Err(e) = self.scratch_swept(tenant, &scratch, renewed).await {
+                failed.get_or_insert(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Erase one scratch tenant whose note was last renewed at `renewed`, unless its replay
+    /// has renewed it since.
+    async fn scratch_swept(&self, tenant: &str, scratch: &str, renewed: i64) -> anyhow::Result<()> {
+        // Only a scratch tenant is ever erased here, whatever the state says.
+        anyhow::ensure!(scratch.starts_with(&format!("{tenant}{SCRATCH_MARK}")), "the state {} names {scratch}, which is no scratch tenant of {tenant}", scratch_key(tenant));
+        // Taken over first: a replay that was only suspended and comes back finds that the
+        // note is no longer its own, and one that renewed it in the meantime keeps it.
+        if !self.scratch_renewed(tenant, scratch, renewed, SCRATCH_TAKEN).await? {
+            return Ok(());
+        }
+        self.clone().with_policy_pin(scratch, self.policy_for(tenant).await?).scratch_erase(scratch).await?;
+        self.scratch_noted(tenant, |open| {
+            // Unless its replay noted it again: that one erases what it wrote since.
+            if open.get(scratch) == Some(&SCRATCH_TAKEN) {
+                open.remove(scratch);
+            }
+        })
+        .await
+        .map(drop)
     }
 
     /// Replay a suite under `policy` (the tenant's active policy when `None`) and score it. The
@@ -703,8 +959,18 @@ impl Engine {
             Some(p) => p,
             None => self.policy_for(tenant).await?,
         };
-        let id = Uuid::now_v7();
+        let (id, mut noted_at) = (Uuid::now_v7(), Utc::now().timestamp());
         let scratch = format!("{tenant}{SCRATCH_MARK}{}", &id.simple().to_string()[20..]);
+        // What an earlier replay left behind when it was killed goes first. Then this one is
+        // noted before its first write, so that whatever ends it, its copy of the suite's
+        // text is found and erased.
+        if let Err(e) = self.eval_scratch_sweep(tenant).await {
+            tracing::warn!("erasing what earlier replays of tenant {tenant} left behind failed; the next replay or retention pass tries again: {e:#}");
+        }
+        self.scratch_noted(tenant, |open| {
+            open.insert(scratch.clone(), noted_at);
+        })
+        .await?;
         // The scratch tenant runs the policy being evaluated; its records carry that version.
         self.store.policy_put(&policy.line()).await?;
         // No recall explanation is kept: it is written off the request path and could land
@@ -716,7 +982,7 @@ impl Engine {
         let mut cfg = (*engine.cfg).clone();
         cfg.memory.recall_timeout_ms = 0;
         engine.cfg = Arc::new(cfg);
-        let replayed = futures::future::join_all(suite.conversations.chunks(suite.conversations.len().div_ceil(8).max(1)).map(|chunk| {
+        let replay = futures::future::join_all(suite.conversations.chunks(suite.conversations.len().div_ceil(8).max(1)).map(|chunk| {
             let engine = &engine;
             let scratch = &scratch;
             async move {
@@ -726,13 +992,60 @@ impl Engine {
                 }
                 out
             }
-        }))
-        .await;
-        let erased =
-            engine.forget_by(ForgetRequest { tenant: Some(scratch.clone()), all: true, confirm: Some(scratch.clone()), actor: Some("eval".into()), ..Default::default() }).await;
+        }));
+        // The note is renewed for as long as the replay runs. One that is no longer this
+        // replay's means that a sweep took the scratch tenant for abandoned (a machine that was
+        // suspended for a day) and erased it: what is missing then is no outcome to score.
+        let renewals = async {
+            loop {
+                tokio::time::sleep(SCRATCH_RENEW).await;
+                let now = Utc::now().timestamp();
+                match self.scratch_renewed(tenant, &scratch, noted_at, now).await {
+                    Ok(true) => noted_at = now,
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!("renewing the note of a running replay of tenant {tenant} failed; tried again later: {e:#}"),
+                }
+            }
+        };
+        let replayed = tokio::select! {
+            r = replay => Some(r),
+            () = renewals => None,
+        };
+        let held = match &replayed {
+            Some(_) => self.scratch_renewed(tenant, &scratch, noted_at, noted_at).await,
+            None => Ok(false),
+        };
+        if !matches!(held, Ok(true)) {
+            // Noted again until it is erased: this replay may have written since the sweep.
+            let _ = self
+                .scratch_noted(tenant, |open| {
+                    open.insert(scratch.clone(), Utc::now().timestamp());
+                })
+                .await;
+        }
+        let erased = match engine.scratch_erase(&scratch).await {
+            Ok(()) => self
+                .scratch_noted(tenant, |open| {
+                    open.remove(&scratch);
+                })
+                .await
+                .map(drop),
+            Err(e) => {
+                // This replay is over: the next sweep tries again, not one a day later.
+                let _ = self
+                    .scratch_noted(tenant, |open| {
+                        open.insert(scratch.clone(), SCRATCH_TAKEN);
+                    })
+                    .await;
+                Err(e)
+            }
+        };
         let mut counts = EvalCounts::default();
         let (mut per_conversation, mut outcomes) = (vec![], vec![]);
-        for r in replayed.into_iter().flatten() {
+        if !held? {
+            return Err(crate::error::unavailable("the replay's scratch tenant was erased while it ran, as one that was left behind; nothing was scored, replay again"));
+        }
+        for r in replayed.into_iter().flatten().flatten() {
             let (c, o) = r?;
             counts.add(&c);
             per_conversation.push(c);
@@ -1087,7 +1400,13 @@ impl Engine {
                     continue;
                 }
                 counts.questions += 1;
-                counts.first_correct += u64::from(ids.first().is_some_and(|id| right.contains(id)));
+                // Under a policy that holds commitments (TPL-02) a recall lists the subject's
+                // open and overdue commitments ahead of the ranking, whatever was asked. They
+                // are a fixed list, not the ranking's first answer: the first hit is looked
+                // for after them, unless such a commitment is itself what the question asks
+                // for. They still take places among the `k` hits, which `found` measures.
+                let listed = |h: &Hit| matches!(h.commitment, Some(CommitmentState::Open | CommitmentState::Expired)) && !right.contains(&h.memory.id);
+                counts.first_correct += u64::from(r.hits.iter().find(|h| !listed(h)).is_some_and(|h| right.contains(&h.memory.id)));
                 counts.found += u64::from(ids.iter().any(|id| right.contains(id)));
                 if corrected {
                     counts.corrected_questions += 1;
@@ -1126,6 +1445,82 @@ impl Engine {
         Ok((counts, outcomes))
     }
 
+    /// A suite made from a sample of the tenant's own memory (TPL-08): each sampled subject is
+    /// a conversation, each of its records a turn that expects what the store did with it,
+    /// and each recorded recall whose first record is still current a question. It is a
+    /// reference of how the engine treats the tenant's data today, for the regression gate
+    /// and `memhouse eval run`; nobody labelled it. Nothing is stored but one audit event
+    /// (`eval.sample`: the counts and the suite's hash, never content). The suite holds the
+    /// records' text and the recorded queries: registering it keeps a copy that a later
+    /// deletion of a record or a subject does not reach.
+    pub async fn eval_sample(&self, tenant: &str, opts: &SampleOptions, by: &str) -> anyhow::Result<Sampled> {
+        if !(1..=5000).contains(&opts.limit) || !(1..=1000).contains(&opts.max_turns) || !(0..=3650).contains(&opts.question_days) {
+            return Err(crate::error::invalid("a sample takes 1 to 5000 subjects, 1 to 1000 records of each, and questions from 0 to 3650 days"));
+        }
+        let subjects: Vec<String> = if opts.subjects.is_empty() {
+            // The tenant's most recently written subjects. A replay's own subjects (`eval:`)
+            // are in scratch tenants only, so none is among them.
+            let all = self.store.subjects_sampled(tenant, if opts.prefix.is_some() { 100_000 } else { opts.limit }).await?;
+            all.into_iter().filter(|s| opts.prefix.as_deref().is_none_or(|p| s.starts_with(p))).take(opts.limit).collect()
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            opts.subjects.iter().filter(|s| seen.insert(s.as_str())).take(opts.limit).cloned().collect()
+        };
+        // Recorded recalls by subject, oldest first: `(query, records returned, best first)`.
+        let mut asked: HashMap<String, Vec<(String, Vec<Uuid>)>> = HashMap::new();
+        if opts.question_days > 0 {
+            let since = Utc::now() - chrono::Duration::days(opts.question_days);
+            for r in self.store.recalls_recent(tenant, since, SAMPLE_RECALLS).await?.into_iter().rev() {
+                let mut returned = r.returned;
+                returned.sort_by_key(|x| x.rank);
+                asked.entry(r.subject).or_default().push((r.query, returned.into_iter().map(|x| x.id).collect()));
+            }
+        }
+        let mut skipped = std::collections::BTreeMap::new();
+        let (mut conversations, mut records, mut questions) = (vec![], 0, 0);
+        for subject in &subjects {
+            // The subject's newest records, as a list returns them, within the labels the
+            // tenant's governance and policy let anyone read.
+            let (mut taken, mut offset) = (vec![], 0);
+            while taken.len() < opts.max_turns {
+                let page = self.list(Some(tenant.into()), Some(subject.clone()), None, (opts.max_turns - taken.len()).min(1000), offset, true).await?;
+                let n = page.len();
+                offset += n;
+                taken.extend(page);
+                if n == 0 {
+                    break;
+                }
+            }
+            let id = format!("s{:05}", conversations.len() + 1);
+            if let Some((c, q)) = sample_conversation(&id, taken, asked.get(subject).map(Vec::as_slice).unwrap_or(&[]), &mut skipped) {
+                records += c.sessions.iter().map(|s| s.turns.len()).sum::<usize>();
+                questions += q;
+                conversations.push(c);
+            }
+        }
+        if conversations.is_empty() {
+            return Err(crate::error::invalid(format!("tenant {tenant} has no record to sample in {} subject(s)", subjects.len())));
+        }
+        let suite = Suite {
+            format: SUITE_FORMAT,
+            name: opts.name.clone(),
+            description: format!(
+                "Sampled from the memory of tenant {tenant} on {}: {} subjects, {records} records, {questions} recorded questions. The expectations are what the store held then.",
+                Utc::now().format("%Y-%m-%d"),
+                conversations.len()
+            ),
+            language: None,
+            k: 5,
+            conversations,
+        };
+        suite.validate()?;
+        let hash = suite.hash();
+        let detail =
+            serde_json::json!({ "suite": suite.name, "hash": hash, "subjects": suite.conversations.len(), "records": records, "questions": questions, "skipped": skipped });
+        self.store.audit(by, "eval.sample", tenant, None, None, detail).await?;
+        Ok(Sampled { subjects: suite.conversations.len(), suite, hash, records, questions, skipped })
+    }
+
     /// Register a suite for the tenant (QUAL-04), replacing one of the same name.
     pub async fn eval_suite_put(&self, tenant: &str, suite: &Suite, by: &str) -> anyhow::Result<StoredSuite> {
         suite.validate()?;
@@ -1152,27 +1547,23 @@ impl Engine {
         Ok(run)
     }
 
-    /// The regression gate for a policy change (QUAL-05): replay every suite of the tenant under
-    /// the active policy and under `candidate`, on the same items, and compare. Both runs are
-    /// stored. `None` when the tenant has no suite or the gate is turned off.
-    pub async fn eval_gate_policy(&self, tenant: &str, candidate: Arc<CompiledPolicy>) -> anyhow::Result<Option<GateReport>> {
-        if !self.cfg.eval.gate {
-            return Ok(None);
-        }
-        let suites = self.store.eval_suites(tenant).await?;
-        if suites.is_empty() {
-            return Ok(None);
-        }
-        let active = self.policy_for(tenant).await?;
-        self.eval_gate_between(tenant, active, candidate, &suites).await
-    }
-
-    /// The regression gate between two policies the caller names, over the suites the caller
-    /// read: `candidate` is compared with `active` on exactly `suites`, whatever is active
-    /// or registered for the tenant by now. For a caller that commits the change under the
-    /// condition that both still are the tenant's (a template command). `None` when `suites`
-    /// is empty or the gate is turned off.
-    pub async fn eval_gate_between(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+    /// The regression gate for a policy change (QUAL-05), between two policies the caller
+    /// names and over the suites the caller read: `suites` are replayed under `active` and
+    /// under `candidate`, on the same items, whatever is active or registered for the tenant
+    /// by now. The caller commits the change under the condition that both still are the
+    /// tenant's (an approval, a template command). `None` when `suites` is empty or the gate
+    /// is turned off.
+    ///
+    /// Both runs are stored; the candidate's, whose ids come with the report, as those of a
+    /// refused change: evidence, and never a reference. The commit itself marks them passed,
+    /// in its own transaction, so they are references exactly when the change is there.
+    pub async fn eval_gate_between(
+        &self,
+        tenant: &str,
+        active: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+    ) -> anyhow::Result<Option<(GateReport, Vec<Uuid>)>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
         }
@@ -1191,14 +1582,14 @@ impl Engine {
             findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
             replays.push(after);
         }
-        // The gate is one decision over all suites: every replay made for it carries that
-        // decision, so none of a refused change's replays is a reference later.
-        let passed = findings.iter().all(|f| f.passed);
+        let mut ids = vec![];
         for mut run in replays {
-            run.gate_passed = Some(passed);
+            run.gate_passed = Some(false);
             self.store.eval_run_put(&run).await?;
+            ids.push(run.id);
         }
-        Ok(Some(GateReport { passed: findings.iter().all(|f| f.passed), before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }))
+        let passed = findings.iter().all(|f| f.passed);
+        Ok(Some((GateReport { passed, before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }, ids)))
     }
 
     /// The regression gate for an engine or model change (QUAL-05): replay every suite of the
@@ -1212,7 +1603,9 @@ impl Engine {
         for s in &suites {
             // The reference: the last replay of these items that did not belong to a failed
             // gate, however many failed ones came after it, so a failed gate fails again.
-            let last = self.store.eval_reference(tenant, &s.name, &s.hash).await?;
+            // One that was scored another way says nothing about this one: with none scored
+            // like it, this replay is the first reference.
+            let last = self.store.eval_reference(tenant, &s.name, &s.hash, SCORING).await?;
             let now = self.eval_replay(tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let compared = last.is_some();
             if let Some(last) = last {

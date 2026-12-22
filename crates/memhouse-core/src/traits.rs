@@ -245,9 +245,15 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store keeps no evaluation runs")
     }
     /// The newest replay of a suite's items (by hash) that did not belong to a failed gate: the
-    /// reference a gate compares with. Looked up as such, not within a page of recent runs.
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<crate::eval::EvalRun>> {
-        Ok(self.eval_runs(tenant, Some(suite), usize::MAX >> 1).await?.into_iter().find(|r| r.suite_hash == suite_hash && r.gate_passed != Some(false)))
+    /// reference a gate compares with. Only a replay scored under `scoring` (its fingerprint's;
+    /// a stored replay without one has 0) is one: a newer replay of a build that scores
+    /// another way does not hide it. Looked up as such, not within a page of recent runs.
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<crate::eval::EvalRun>> {
+        Ok(self
+            .eval_runs(tenant, Some(suite), usize::MAX >> 1)
+            .await?
+            .into_iter()
+            .find(|r| r.suite_hash == suite_hash && r.fingerprint.scoring == scoring && r.gate_passed != Some(false)))
     }
     /// A tenant's replays, newest first, of one suite or of all.
     async fn eval_runs(&self, _tenant: &str, _suite: Option<&str>, _limit: usize) -> anyhow::Result<Vec<crate::eval::EvalRun>> {
@@ -293,6 +299,10 @@ pub trait Store: Send + Sync {
     async fn audit_verify(&self) -> anyhow::Result<(u64, Option<i64>)>;
     async fn stats(&self, tenant: &str) -> anyhow::Result<Stats>;
     async fn subjects(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<(String, i64)>>;
+    /// The subjects a suite can be sampled from (TPL-08), those written to last first: with a
+    /// record in any state but quarantine, and of any type but working memory. A subject that
+    /// has only a held plan or an open commitment is one of them, unlike in `subjects`.
+    async fn subjects_sampled(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<String>>;
     /// Records by id, in any order (missing ids are skipped).
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>>;
 
@@ -351,8 +361,10 @@ pub trait Store: Send + Sync {
     /// Every spec version of a tenant, oldest first.
     async fn policy_specs(&self, tenant: &str) -> anyhow::Result<Vec<crate::policy::PolicySpecRecord>>;
     /// Mark a `proposed` version approved and activate it, in one transaction. False if it
-    /// was not `proposed`.
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool>;
+    /// was not `proposed`. With `gate`, the same transaction first compares the tenant's
+    /// suites and, if named, its last activation with what the regression gate read, and
+    /// answers a conflict (`policy::gate_inputs_changed`), writing nothing, if they differ.
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&crate::policy::GateInputs>) -> anyhow::Result<bool>;
     /// Activate an approved version, or the default policy (`None`). The store refuses a
     /// version that is not approved.
     async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()>;
@@ -394,6 +406,13 @@ pub trait Store: Send + Sync {
     }
     async fn recall_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         Ok(None)
+    }
+    /// The tenant's recall explanations written at or after `since`, newest first: the recorded
+    /// questions a suite sampled from the tenant's own data asks (TPL-08). They hold the query
+    /// as it was asked, which is why retention purges them after
+    /// `telemetry.explanation_retention_days`.
+    async fn recalls_recent(&self, _tenant: &str, _since: chrono::DateTime<chrono::Utc>, _limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        Ok(vec![])
     }
     /// Delete recall records of a tenant: all, or one acting user's, or those older than `days`.
     async fn recalls_delete(&self, _tenant: &str, _user: Option<&str>, _older_than_days: Option<u32>) -> anyhow::Result<u64> {

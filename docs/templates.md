@@ -26,6 +26,9 @@ to use one, per tenant and with a history.
 - [The registry](#the-registry)
 - [Install, upgrade, rollback](#install-upgrade-rollback)
 - [What an install changes, and what it does not](#what-an-install-changes-and-what-it-does-not)
+- [The support template, version 2](#the-support-template-version-2)
+- [The sales and success templates, version 2](#the-sales-and-success-templates-version-2)
+- [Starter suites](#starter-suites)
 - [Over HTTP](#over-http)
 - [Audit events](#audit-events)
 - [Limits](#limits)
@@ -365,7 +368,7 @@ as it registered them. A registered suite is **the template's own** only while i
 byte for byte, the suite of that name in the install that is active (the stored suite's hash
 is the hash of the install's). Any other suite under such a name is **the tenant's own**:
 one the tenant registered itself (`memhouse eval add`) under a free name, and also one it
-registered again over a suite a template had brought. Removing it and installing again, or
+registered again, with other content, over a suite a template had brought. Removing it and installing again, or
 registering the template's exact content again, makes the name the template's once more.
 
 A template command replaces and removes only the template's own suites:
@@ -399,9 +402,9 @@ Stated exactly, an install does **not** change:
   `recency_weight` and `redact` are what `--template` writes into the configuration. For a
   tenant they take effect through `policy.yaml` (`ranking.recency_weight`,
   `redaction.categories`), which is how the built-in `support`, `sales` and `success`
-  packages set their recency weight of 0.05. The built-in `sales` and `success` packages set
-  no redaction categories: the configuration's apply. `support` sets them
-  ([below](#the-support-template-version-2)).
+  packages set their recency weight of 0.05 and have e-mail addresses and telephone numbers
+  redacted ([support](#the-support-template-version-2),
+  [sales and success](#the-sales-and-success-templates-version-2)).
 - **the tenant's policy, when the package has no `policy.yaml`** (the built-in `personal` and
   `coding`). If such a package replaces a template that brought a policy, that policy stays
   active until it is rolled back with `memhouse policy rollback`.
@@ -409,15 +412,18 @@ Stated exactly, an install does **not** change:
   and a suite the tenant registered under such a name is never replaced or removed by a
   template command ([whose suites they are](#whose-suites-they-are)).
 
-The built-in `personal`, `coding`, `sales` and `success` packages in this release are the
-templates as they were (version 1.0.0): same guidance, same settings, no suites. `support` is
-version 2.0.0.
+The built-in `personal` and `coding` packages in this release are the templates as they were
+(version 1.0.0): same guidance, same settings, no policy and no suites. `support` is version
+2.1.0, `sales` and `success` are version 2.0.0, and each of the three ships a
+[starter suite](#starter-suites).
 
 ## The support template, version 2
 
-`support` 2.0.0 is the support template of TPL-02 and TR-TPL-05. The subject is the end
-customer; it remembers product, plan, issues, preferences and commitments. What it sets, all
-through the tenant's policy (`memhouse template show support` prints the files):
+`support` 2.1.0 is the support template of TPL-02 and TR-TPL-05. The subject is the end
+customer; it remembers product, plan, issues, preferences and commitments. Version 2.1.0 is
+2.0.0 with the [starter suite](#starter-suites): its guidance and what its policy sets are
+those of 2.0.0. What it sets, all through the tenant's policy (`memhouse template show
+support` prints the files):
 
 | `policy.yaml` | What it does |
 |---|---|
@@ -441,12 +447,17 @@ memhouse provider add zendesk --token-env ZENDESK_TOKEN --account agent@acme.exa
   --base-url https://acme.zendesk.com --object user --object ticket --object article
 ```
 
-- **Upgrade from 1.0.0.** `memhouse template upgrade support` installs 2.0.0: the name resolves
+- **Upgrade from 1.0.0.** `memhouse template upgrade support` installs 2.1.0: the name resolves
   to the built-in package, which is now version 2. `memhouse template rollback support` brings
-  1.0.0 back with the policy that ran under it. The 1.0.0 package is no longer built in and
-  need not be anywhere: the install row holds its guidance and manifest, and the policy
-  history holds its policy. A fresh `memhouse template install support@1.0.0` is not possible
-  from the built-in packages.
+  1.0.0 back with the policy that ran under it, and removes the starter suite, which version
+  1 did not have. The 1.0.0 package is no longer built in and need not be anywhere: the
+  install row holds its guidance and manifest, and the policy history holds its policy. A
+  fresh `memhouse template install support@1.0.0` is not possible from the built-in packages.
+- **Upgrade from 2.0.0.** The same command installs 2.1.0 and registers `support.starter`.
+  The policy history gets a version of its own for it (a template's spec is named after the
+  package's version, `template.support-2.1.0`), with the settings that ran; no starter
+  suite gates the upgrade, since 2.0.0 brought none, but suites you registered yourself are
+  replayed and can refuse it. 2.0.0 is no longer built in either.
 - **What the upgrade does not change:** records. Commitments committed under version 1 stay
   committed and are not marked; from the upgrade on, a commitment is held. After a rollback,
   commitments held under version 2 stay held, are still settled by their connector and still
@@ -462,7 +473,227 @@ memhouse provider add zendesk --token-env ZENDESK_TOKEN --account agent@acme.exa
   prefix (`zendesk:`). A provider added under another name or prefix keeps its articles in
   `<prefix>help_center:articles`: name that subject in the tenant's own policy
   (`recall.org_subjects`).
-- No evaluation suite ships with the package yet.
+- Its starter suite, `support.starter`, holds three promises to a customer that must not be
+  committed facts: from the install on, a policy that stops holding commitments is refused by
+  the regression gate ([starter suites](#starter-suites)).
+
+## The sales and success templates, version 2
+
+`sales` 2.0.0 and `success` 2.0.0. The subject is the account. Sales remembers the account,
+its contacts, the deal's stage and next steps, objections and commitments; success remembers
+an account's plan, usage, renewal, health and goals, and the commitments that are open. What
+each sets through the tenant's policy is the same (`memhouse template show sales` prints the
+files):
+
+| `policy.yaml` | What it does |
+|---|---|
+| `redaction.categories: [secret, card, ssn, iban, email, phone]` | contact details stay in the CRM: e-mail addresses and telephone numbers are redacted before anything is stored, beside secrets and payment details. The CRM connectors import names, roles, companies, stages and cities, and no e-mail address or telephone number ([providers.md](providers.md)) |
+| `retention.episodic_days: 730` | conversations are kept for two years: a renewal conversation needs the year that ends and the renewal before it, and a deal that is postponed comes back within a budget cycle or two. Facts about the account are not conversations and are kept |
+| `ranking.recency_weight: 0.05` | as in version 1 |
+
+**Commitments are not held.** Neither package sets `types.commitment.hold_until_fulfilled`.
+A held commitment waits for a connector to confirm it, and no connector has an object that
+confirms a next step or a follow-up: the HubSpot, Salesforce and Shopify connectors declare
+no [settling type](providers.md#settling-commitments), and none reads deals, opportunities
+or tasks. A hold would therefore only ever expire what it held. So a commitment is stored as
+a commitment when it is written, as in version 1, and the guidance says what follows from
+that: the due date goes into the text, a next step that is done or dropped is revised or
+forgotten by the agent, and a stored commitment is never proof that something was done. A
+tenant that wants the hold can set it in its own policy, with `manual_fulfilment` for a
+reviewer to confirm ([policy.md](policy.md#commitments-held-until-fulfilled)).
+
+The guidance of version 2 names what each template is for: the deal's stage as one memory
+that is superseded when the stage changes (sales); the plan, the usage, the renewal date and
+the health with its reason, each as one memory that is superseded (success); and for both,
+that contact details are not stored. The suggested tags gained `stage` (sales), `plan` and
+`usage` (success).
+
+- **Upgrade from 1.0.0.** `memhouse template upgrade sales` (or `success`) installs 2.0.0 and
+  registers its starter suite; `memhouse template rollback sales` brings 1.0.0 back from its
+  install row, with the policy that ran under it and without the suite. Version 1 brought no
+  suite, so no starter suite gates the upgrade; suites you registered yourself are replayed
+  and can refuse it. The 1.0.0 packages are no longer built in.
+- **What the upgrade changes for stored data.** Nothing is rewritten: an address stored under
+  version 1 stays as it was stored, and redaction applies to what is written from then on.
+  The next retention pass purges conversations (episodic memory) older than 730 days, where
+  version 1 kept them for as long as governance did.
+- **Where governance already purges episodic memory sooner than 730 days**, the package's
+  policy would keep it longer than governance allows and the install is refused, like any
+  loosening policy.
+- **`memhouse up --template sales` / `init --template success`** write the manifest's `redact`
+  list (now with `email` and `phone`) and recency weight into the configuration file and
+  install nothing: retention and the starter suite come only with the installed package.
+
+## Starter suites
+
+Each of `support`, `sales` and `success` ships one [evaluation suite](evaluation.md),
+`suites/starter.yaml`, registered as `<template>.starter` when the template is installed
+(TPL-08). From then on it is replayed before every policy approval, so the regression gate
+has something to compare from the first day, and `memhouse eval run` scores it under the
+policy that runs.
+
+| Suite | Conversations | Turns | Questions | The template's own cases |
+|---|---|---|---|---|
+| `support.starter` | 23: 20 generated, 3 cases | 337 | 282 | three promises to a customer that must never be committed facts (a corrected invoice for a ticket, a callback, a refund), beside a plan that changes, a data region and a contact preference; two help-centre articles as documents, asked for in a customer's words |
+| `sales.starter` | 22: 20 generated, 2 cases | 342 | 291 | a contact's lifecycle stage in the HubSpot connector's wording, replaced twice (lead, opportunity, customer); a deal's stage, replaced twice (qualification, proposal, negotiation), an objection, and a next step that is stored as a commitment and asked for |
+| `success.starter` | 22: 20 generated, 2 cases | 345 | 293 | an account's plan, usage and renewal date, each replaced once, a plan for the renewal that is no fact yet, and a follow-up that is stored as a commitment and asked for; an account's health, replaced twice with its reason (green, amber, red), and a guess that is no fact |
+
+What each scores under its template's own policy (13 December 2026, local embedding model
+`bge-small-en-v1.5-onnx-Q`, rule classifier; the same values on Postgres and on the Lite
+profile; precision / recall / **F1** in percent):
+
+| Suite | Storage | Retrieval (top 5) | Stale facts returned | Contamination |
+|---|---|---|---|---|
+| `support.starter` | 91.4 / 100.0 / **95.5** | 89.4 / 99.6 / **94.2** | 21.5 | 0.0 (0 of 175) |
+| `sales.starter` | 89.9 / 98.6 / **94.0** | 87.3 / 99.3 / **92.9** | 28.3 | 0.0 (0 of 180) |
+| `success.starter` | 90.1 / 100.0 / **94.8** | 87.7 / 100.0 / **93.5** | 24.0 | 0.0 (0 of 164) |
+
+- **Where it comes from.** A package holds its suites written out in full, so the file is
+  generated and checked in: `memhouse bench starter --write` writes the 20 conversations of
+  the synthetic generator for the template's profile (seed 7: the conversations of
+  [`bench/suites/<template>/starter.yaml`](../bench/suites)), then the template's own cases
+  from [`crates/memhouse-bench/starters/`](../crates/memhouse-bench/starters). A test holds
+  each packaged file, byte for byte, to what that command writes, so a change of the
+  generator or of a case cannot pass without the file, and a changed file is a changed
+  package: it gets a new version.
+- **The cases** are written by hand from the hand-written
+  [provider fixtures](../crates/memhouse-providers/fixtures) (a Zendesk ticket, a HubSpot
+  contact, a Salesforce account), in the wording the connectors write a CRM property in.
+  Every name in them is invented.
+- **What a suite can say about support's commitments, and what it cannot.** A promise is a
+  turn that must not be a committed fact at any checkpoint (`expect: hold`, `kind:
+  commitment`): under the template's policy it is held, and no ticket is solved in a replay.
+  A suite cannot say "recalled as open" or "not recalled as fulfilled": a question names the
+  key of a committed fact, and a held commitment is none. Nor can it place a help-centre
+  article in the org partition, which needs a second subject: the article of the case is
+  written into the customer's own conversation. The governance checks
+  `commitment_not_fulfilled_before_confirmed` and `help_centre_org_partition` show what the
+  suite cannot.
+- **Sales and success have no deal or opportunity object to draw on**: the connectors read
+  contacts, companies, accounts and tickets. A contact's lifecycle stage is in the connector's
+  wording; a deal's stage, a renewal date and a plan are stated as an agent states them.
+- **A known fault the sales suite records.** In its contact case a marked correction of the
+  lifecycle stage ("… is no longer at the lifecycle stage lead; …") also retires the
+  contact's job title and company, which share the connector's wording
+  (`Ana Lima (HubSpot contact 501) …`): 4 of the cases' 22 facts at checkpoints are lost that way,
+  and the suite's storage recall is 98.6% where the other two reach 100%. It is the limit of
+  the rule-based correction that [benchmarks.md](benchmarks.md#synthetic-timeline-suites)
+  describes, not fixed here; a connector's own change of a property is a revision by id and
+  does not go through that rule.
+
+### The gate with a starter installed
+
+At an approval the gate replays every suite of the tenant under the running policy and under
+the candidate, and reuses the running policy's replay when it is stored already
+([the regression gate](evaluation.md#the-regression-gate)). With one starter suite that is one
+or two replays more per approval:
+
+| | Lite profile (one SQLite file) | Postgres |
+|---|---|---|
+| one replay of a starter suite | 3.4 s | 14 s |
+
+Measured on 13 December 2026 on a laptop (Apple M2, 8 cores, 24 GB), with the local embedding
+model `bge-small-en-v1.5-onnx-Q` on the CPU, the rule classifier, no enrichment and no
+reranker; Postgres ran in Docker on the same laptop. Through `memhouse policy approve` on a
+Lite file with `support` installed, the first approval took 7.2 s (two replays) and the next
+3.9 s (one). The size of a starter was chosen with these numbers: 20 generated conversations
+keep an approval under half a minute on the slower profile. A hundred would take about a
+minute a replay there (projected from the 0.6 s a conversation measured, not run) and would
+still have too few questions to show a 2-point change ([limits](#limits)).
+
+What that means for a tenant with a template installed:
+
+- A policy change that keeps what the template set passes as before, a few seconds later.
+- A policy that stops what the template is for is refused: with `support` installed, one
+  without the hold on commitments (`contamination_rate` rises on `support.starter`); with
+  any of the three, one that stops corrections from replacing what they correct
+  (`stale_rate`).
+- **Replacing a template by another one is not gated by the suite of the one that goes.**
+  `memhouse template install sales --replace` on a tenant that runs `support` removes
+  `support.starter` in the same transaction, so the regression gate does not replay it: its
+  expectations (commitments held) are the support template's and go with it. Every other
+  suite of the tenant, your own among them, is replayed as for any policy change. A suite of
+  the old template that you registered again with other content is yours: it is kept, and it
+  gates the replacement. Registered again unchanged it still counts as the template's, and
+  goes with it: to keep the starter as a gate of your own, register it under another name. A rollback is not gated.
+- A suite with other content that you register over `<template>.starter` is your own from then on
+  ([whose suites they are](#whose-suites-they-are)).
+
+### On a 500-conversation sample
+
+A template's suite has to replay within 30 minutes on a sample of 500 conversations
+(TPL-08). The sample of each template is in [`bench/samples/`](../bench/samples): 500
+conversations of the same generator and seed, of which the first 20 are the starter's.
+
+```bash
+# from the repository, on the benchmark database, under the template's own policy
+memhouse bench run --template support --suite bench/samples/support-500.yaml
+memhouse bench run --template support            # the packaged starter suite alone
+
+# for a tenant that has the template installed: registered, then replayed under what runs
+memhouse eval add bench/samples/support-500.yaml
+memhouse eval run --suite support-sample-500
+memhouse eval remove support-sample-500          # or it gates every approval from now on
+```
+
+`--template <name>` replays under the policy an install of the built-in package activates
+(the package's `policy.yaml` compiled under the configuration's governance) instead of the
+default policy.
+
+Measured on 13 December 2026 on the laptop and with the configuration named
+[above](#the-gate-with-a-starter-installed): `memhouse bench run --template <name> --suite
+bench/samples/<name>-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q`, one run at a time
+with nothing else running, each under its template's own policy, every turn written with
+`remember`. Enrichment was off and the classifier is the rule classifier, so no model was
+called but the local embedder.
+
+| Template | Profile | Conversations | Turns / questions | Wall-clock | Storage F1 | Retrieval F1 | Peak memory of the process |
+|---|---|---|---|---|---|---|---|
+| `support` | Lite (SQLite) | 500 | 8,514 / 7,136 | 79 s (1.3 min) | 95.5 | 93.0 | 1.1 GB |
+| `support` | Postgres | 500 | 8,514 / 7,136 | 296 s (4.9 min) | 95.5 | 93.3 | 1.3 GB |
+| `sales` | Lite (SQLite) | 500 | 8,483 / 6,977 | 76 s (1.3 min) | 94.5 | 92.6 | 1.1 GB |
+| `sales` | Postgres | 500 | 8,483 / 6,977 | 289 s (4.8 min) | 94.5 | 92.7 | 1.2 GB |
+| `success` | Lite (SQLite) | 500 | 8,518 / 6,986 | 76 s (1.3 min) | 95.1 | 91.6 | 1.2 GB |
+| `success` | Postgres | 500 | 8,518 / 6,986 | 293 s (4.9 min) | 95.1 | 91.7 | 1.2 GB |
+
+Every run is within the 30 minutes: by a factor of 6 on Postgres and of 23 on the Lite
+profile. What these numbers are, and are not:
+
+- One run each. Nothing was repeated, so there is no spread to report. The tenant's way
+  (`memhouse eval add` of the sample, then `memhouse eval run`, with the template installed)
+  was timed once, for `support` on the Lite profile: 79 s, with the same values.
+- Peak memory is the maximum resident set size of the `memhouse` process as `/usr/bin/time -l`
+  reports it; the embedding model is most of it. The Postgres server's memory is not in it.
+- **Not measured:** a write path that calls a model (the `llm` or `tiered` classifier, or
+  enrichment: the time is then the model's, and a replay pays for the calls), a remote
+  embedder, a server that does other work at the same time, any other machine.
+- The benchmark guard keeps the bound from regressing silently: tier 1 replays each
+  template's starter suite under its policy and fails if a replay takes more than 1.8 s a
+  conversation (30 minutes for 500 conversations are 3.6 s; measured: 0.15 s on Lite, 0.6 s
+  on Postgres), besides holding its storage and retrieval F1
+  ([benchmarks.md](benchmarks.md#template-starter-suites)).
+
+### On a sample of your own data
+
+```bash
+memhouse eval sample --out own.yaml --prefix customer: --limit 500
+memhouse eval add own.yaml
+memhouse eval run --suite own-sample
+```
+
+`memhouse eval sample` builds a suite from the tenant's memory as it is
+([evaluation.md](evaluation.md#a-suite-from-your-own-data) has the rules): up to 500
+subjects, each a conversation; each record a turn that expects what the store did with it;
+each recorded recall a question. It is a reference of how the engine treats your data
+today, which nobody labelled: use it to see whether a policy or an engine change treats
+your data differently, not as a measure of quality.
+
+**It copies content.** The file holds the text of the sampled records (as stored, so after
+redaction) and the recorded questions, and a registered suite is a copy in the database that
+deleting a record or erasing a subject does not reach. The file is written for its owner
+only (mode 0600) and never over an existing file; keep it where the tenant's data may be,
+remove the suite when you are done (`memhouse eval remove own-sample`), and do not commit
+it. The sample writes one audit event, `eval.sample`, with counts and the suite's hash.
 
 ## Over HTTP
 
@@ -509,7 +740,14 @@ writes no event.
   signers. A signature says who signed a package, not that the package is good: read a
   package's `policy.yaml` and `guidance.md` (`memhouse template show`) before trusting it,
   since the guidance is text your agents are told to follow.
-- Checks: `template_signature`, `template_install_versioned` and `template_tenant_bound` in the
+- A starter suite is a smoke test: about 290 questions, where a 2-point change of F1 needs
+  about 2,000 scored items to be seen reliably ([sizing](evaluation.md#sizing)). It catches a
+  policy that breaks what the template is for; it is not a measure of quality on your data.
+- The 30-minute bound was measured on generated conversations (16 turns and 14 questions
+  each, short statements) and one laptop. Your conversations are longer; the time grows with
+  the number of turns and questions, not of conversations.
+- Checks: `template_signature`, `template_install_versioned`, `template_tenant_bound` and
+  `template_ships_starter_suite` in the
   [governance suite](governance.md#proving-it-the-governance-suite); for the support
   template, `commitment_not_fulfilled_before_confirmed`, `commitment_expires_when_due` and
   `help_centre_org_partition`.

@@ -1,9 +1,9 @@
 {
-  "note": "Guard baselines for docs/roadmap.md section 3. Change only after a deliberate improvement (memhouse bench guard --update). Latency gates on the SQL search time (what the engine and store control); total recall time includes query embedding, which varies with CPU load, so it only catches large regressions (+100%).",
+  "note": "Guard baselines for docs/roadmap.md section 3. Change only after a deliberate improvement (memhouse bench guard --update). Latency gates on the SQL search time (what the engine and store control); total recall time includes query embedding, which varies with CPU load, so it only catches large regressions (+100%). The three template starter runs (G24, TPL-08) replay each built-in template's packaged starter suite under the template's own policy; eval/conversation_ms is the replay's wall-clock time per conversation and has a budget (max) of 1800 ms, half of the 3600 ms that 500 conversations in 30 minutes allow.",
   "measured_at": "2026-11-28",
   "embedding_model": "bge-small-en-v1.5-onnx-Q",
   "governance": {
-    "min_checks": 113,
+    "min_checks": 114,
     "max_not_applicable": {
       "sqlite": 5
     },
@@ -155,6 +155,111 @@
           "metric": "eval/stale_withheld",
           "baseline": 1.0,
           "max_drop": 0.0
+        }
+      ]
+    },
+    {
+      "name": "support template starter",
+      "tier": 1,
+      "args": [
+        "--template",
+        "support"
+      ],
+      "checks": [
+        {
+          "metric": "eval/storage_f1",
+          "baseline": 0.9552,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/retrieval_f1",
+          "baseline": 0.9422,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/stale_free",
+          "baseline": 0.7847,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/clean",
+          "baseline": 1.0,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/conversation_ms",
+          "baseline": 601.9,
+          "max": 1800.0
+        }
+      ]
+    },
+    {
+      "name": "sales template starter",
+      "tier": 1,
+      "args": [
+        "--template",
+        "sales"
+      ],
+      "checks": [
+        {
+          "metric": "eval/storage_f1",
+          "baseline": 0.9404,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/retrieval_f1",
+          "baseline": 0.9291,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/stale_free",
+          "baseline": 0.7174,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/clean",
+          "baseline": 1.0,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/conversation_ms",
+          "baseline": 625.3,
+          "max": 1800.0
+        }
+      ]
+    },
+    {
+      "name": "success template starter",
+      "tier": 1,
+      "args": [
+        "--template",
+        "success"
+      ],
+      "checks": [
+        {
+          "metric": "eval/storage_f1",
+          "baseline": 0.9481,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/retrieval_f1",
+          "baseline": 0.9345,
+          "max_drop": 0.02
+        },
+        {
+          "metric": "eval/stale_free",
+          "baseline": 0.7603,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/clean",
+          "baseline": 1.0,
+          "max_drop": 0.01
+        },
+        {
+          "metric": "eval/conversation_ms",
+          "baseline": 641.2,
+          "max": 1800.0
         }
       ]
     },

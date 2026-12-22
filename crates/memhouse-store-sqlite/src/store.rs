@@ -295,6 +295,15 @@ pub(crate) fn policy_base_in(c: &Connection, tenant: &str) -> anyhow::Result<Opt
     })
 }
 
+/// Mark the regression gate's replays of a change as passed, in the change's transaction. One
+/// that an erasure has removed stays removed.
+pub(crate) fn gate_passed_in(c: &Connection, tenant: &str, replays: &[Uuid]) -> anyhow::Result<()> {
+    for id in replays {
+        exec(c, "UPDATE mh_eval_run SET run = json_set(run, '$.gate_passed', json('true')) WHERE tenant = ?1 AND id = ?2", params![tenant, id.to_string()])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn suite_put_in(c: &Connection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
     exec(
         c,
@@ -1172,13 +1181,13 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         // The newest replay that did not belong to a failed gate (`gate_passed` absent or true).
         first(
             &self.conn(),
             "SELECT run FROM mh_eval_run WHERE tenant = ?1 AND suite = ?2 AND suite_hash = ?3 AND json_extract(run, '$.gate_passed') IS NOT 0 \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-            [tenant, suite, suite_hash],
+             AND coalesce(json_extract(run, '$.fingerprint.scoring'), 0) = ?4 ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![tenant, suite, suite_hash, scoring],
             |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?),
         )
     }
@@ -1366,6 +1375,15 @@ impl Store for SqliteStore {
             "SELECT subject, count(*) FROM mh_memory WHERE tenant = ?1 AND status = 'committed' GROUP BY subject ORDER BY max(created_at) DESC LIMIT ?2",
             params![tenant, lim(limit)],
             |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    async fn subjects_sampled(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        rows(
+            &self.conn(),
+            "SELECT subject FROM mh_memory WHERE tenant = ?1 AND status <> 'quarantined' AND kind <> 'working' GROUP BY subject ORDER BY max(created_at) DESC LIMIT ?2",
+            params![tenant, lim(limit)],
+            |r| Ok(r.get(0)?),
         )
     }
 
@@ -1588,12 +1606,26 @@ impl Store for SqliteStore {
         rows(&self.conn(), &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 ORDER BY version"), [tenant], spec_of)
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
         let mut c = self.conn();
+        // The write lock from the first statement: nothing changes between the conditions and
+        // the approval.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(gate) = gate {
+            let now: Vec<(String, String)> = rows(&tx, "SELECT name, hash FROM mh_eval_suite WHERE tenant = ?1", [tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
+                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+            }
+            if let Some(base) = gate.compared_with {
+                if policy_base_in(&tx, tenant)? != base {
+                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                }
+            }
+        }
         if !policy_approve_in(&tx, tenant, version, approver, compiled)? {
             return Ok(false);
         }
+        gate_passed_in(&tx, tenant, gate.map_or(&[], |g| &g.replays))?;
         tx.commit()?;
         Ok(true)
     }
@@ -1742,6 +1774,12 @@ impl Store for SqliteStore {
 
     async fn recall_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         first(&self.conn(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND id = ?2", [tenant, id.to_string().as_str()], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
+    }
+
+    async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        rows(&self.read(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND at >= ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![tenant, us(since), lim(limit)], |r| {
+            Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)
+        })
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
