@@ -416,6 +416,11 @@ pub struct ObjectType {
     /// ([`ExternalItem::settles`]), and a deleted one cancels. A settlement reported for a
     /// type that does not declare this is left out by the sync engine.
     pub settles: bool,
+    /// Only objects everyone may read are imported, and a [`Change::Delete`] from `pull`
+    /// says that one is no longer such (an article unpublished, or limited to some readers).
+    /// That is an access decision, not a clean-up: the records go also where
+    /// [`ProviderConfig::propagate_deletions`] is off.
+    pub public_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

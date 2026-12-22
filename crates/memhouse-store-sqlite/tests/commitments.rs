@@ -732,18 +732,26 @@ async fn a_rewording_into_a_promise_that_waits_accepts_that_one() {
     let a = bot.remember(promise(CUSTOMER, "We will refund the March invoice.", json!({ "due_at": due }))).await.unwrap().id;
     let b = bot.remember(promise(CUSTOMER, "We will send a replacement router.", json!({ "due_at": due }))).await.unwrap().id;
     // Not into a promise about another object, or due at another time: what is confirmed of
-    // the one would be said of the other.
-    for (text, c) in [("We will call back on Friday.", json!({ "due_at": due, "ref": "zendesk:ticket:7" })), ("We will visit the site.", json!({ "due_at": ahead(9) }))] {
+    // the one would be said of the other. The same words are then a promise of their own.
+    for (i, (text, c)) in
+        [("We will call back on Friday.", json!({ "due_at": due, "ref": "zendesk:ticket:7" })), ("We will visit the site.", json!({ "due_at": ahead(9) }))].into_iter().enumerate()
+    {
+        let one = bot.remember(promise(CUSTOMER, &format!("We will do what was asked in letter {i}."), json!({ "due_at": due }))).await.unwrap().id;
         let other = bot.remember(promise(CUSTOMER, text, c)).await.unwrap().id;
-        says(admin(&e).review(ReviewRequest { content: Some(text.into()), ..commit(a) }).await, "about another object or with another due date");
-        for id in [a, other] {
-            let m = get(&e, id).await;
-            assert!(m.status == MemoryStatus::Candidate && commitment::waits_for_review(&m));
-        }
+        let out = admin(&e).review(ReviewRequest { content: Some(text.into()), ..commit(one) }).await.unwrap();
+        let (new, other) = (get(&e, out.id).await, get(&e, other).await);
+        assert!(new.id != other.id && !commitment::same_promise(&new, &other), "{:?} {:?}", new.metadata, other.metadata);
+        assert_eq!((commitment::due_at(&new).map(commitment::stamp), commitment::reference(&new)), (Some(due.clone()), None));
+        assert!(!commitment::waits_for_review(&new) && other.status == MemoryStatus::Candidate && commitment::waits_for_review(&other));
+        assert_eq!(get(&e, one).await.status, MemoryStatus::Rejected);
     }
+    let made = get(&e, a).await.created_at;
+    assert!(made < get(&e, b).await.created_at);
     let out = admin(&e).review(ReviewRequest { content: Some("We will send a replacement router.".into()), ..commit(a) }).await.unwrap();
     assert_eq!((out.id, out.status), (b, MemoryStatus::Candidate));
-    assert!(!commitment::waits_for_review(&get(&e, b).await));
+    let kept = get(&e, b).await;
+    assert!(!commitment::waits_for_review(&kept));
+    assert!((commitment::promised_at(&kept) - made).num_milliseconds().abs() <= 1, "one promise, made when the first of the two was: {:?}", kept.metadata);
     assert_eq!(get(&e, a).await.status, MemoryStatus::Rejected);
 }
 
@@ -920,4 +928,99 @@ async fn a_limit_on_the_customers_kinds_is_none_on_the_organisations() {
     let all = org(admin(&e).recall(ask(None)).await.unwrap());
     assert!(all.contains(&doc) && all.contains(&fact), "{all:?}");
     assert_eq!(org(admin(&e).recall(ask(Some(vec![MemoryKind::Semantic]))).await.unwrap()), [fact]);
+    // An empty list asks for no kind: not for every kind the organisation has.
+    assert_eq!(admin(&e).recall(ask(Some(vec![]))).await.unwrap().hits.len(), 0);
+}
+
+/// The same sentence about another ticket, or due at another time, is another promise, with
+/// and without the hold; the same one given again is not.
+#[tokio::test]
+async fn the_same_words_about_another_ticket_are_another_promise() {
+    for hold in [Some(HOLD), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path(), hold).await;
+        let text = "We will refund the difference.";
+        let (soon, late) = (ahead(3), ahead(9));
+        let mut ids = vec![];
+        for c in
+            [json!({ "ref": "zendesk:ticket:10", "due_at": soon }), json!({ "ref": "zendesk:ticket:11", "due_at": soon }), json!({ "ref": "zendesk:ticket:10", "due_at": late })]
+        {
+            let first = e.remember(promise(CUSTOMER, text, c.clone())).await.unwrap();
+            assert!(!first.deduplicated && !ids.contains(&first.id), "{hold:?} {c}: {:?}", first.note);
+            let m = get(&e, first.id).await;
+            assert_eq!(
+                (commitment::reference(&m).map(|r| r.id), commitment::due_at(&m).map(commitment::stamp)),
+                (c["ref"].as_str().map(|r| r[15..].to_string()), c["due_at"].as_str().map(String::from))
+            );
+            let again = e.remember(promise(CUSTOMER, text, c)).await.unwrap();
+            assert_eq!((again.id, again.deduplicated), (first.id, true));
+            ids.push(first.id);
+        }
+        // The reference as an object is the reference as a text.
+        let same = json!({ "ref": { "provider": "zendesk", "object": "ticket", "id": 11 }, "due_at": soon });
+        assert_eq!(e.remember(promise(CUSTOMER, text, same)).await.unwrap().id, ids[1]);
+    }
+    // One solved ticket confirms its own promises only. Under the hold `valid_to` is a due date.
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let mut ids = vec![];
+    for t in ["10", "11"] {
+        ids.push(e.remember(promise(CUSTOMER, "We will call back.", json!({ "ref": format!("zendesk:ticket:{t}") }))).await.unwrap().id);
+    }
+    assert_eq!(settle(&e, &admin(&e), &report(ticket("10"), FULFILLED), None).await.unwrap().fulfilled, 1);
+    assert_eq!([commitment::state(&get(&e, ids[0]).await), commitment::state(&get(&e, ids[1]).await)], [Some(CommitmentState::Fulfilled), Some(CommitmentState::Open)]);
+    let until = |days: i64| RememberRequest { valid_to: Some(chrono::Utc::now() + chrono::Duration::days(days)), ..promise(CUSTOMER, "We will visit the site.", json!({})) };
+    assert_ne!(e.remember(until(2)).await.unwrap().id, e.remember(until(4)).await.unwrap().id);
+}
+
+/// A rewording that is open already, promised later than the record it replaces, keeps the
+/// time of the first promise, audited.
+#[tokio::test]
+async fn a_rewording_into_an_open_promise_keeps_the_earlier_date() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let c = json!({ "ref": "zendesk:ticket:10", "due_at": ahead(3) });
+    let old = e.remember(promise(CUSTOMER, "We will refund the invoice.", c.clone())).await.unwrap().id;
+    let new = e.remember(promise(CUSTOMER, "The March invoice is paid back in full by us.", c)).await.unwrap().id;
+    // No provider of that name: which account the two mean cannot be told.
+    let review = || ReviewRequest { content: Some("The March invoice is paid back in full by us.".into()), ..commit(old) };
+    says(admin(&e).review(review()).await, "another account");
+    let (a, b) = (get(&e, old).await, get(&e, new).await);
+    let changes = commitment::reword(&a, &b, "user:dana", json!({ "replaced_by": new }));
+    assert_eq!(changes.len(), 2);
+    assert_eq!(e.store.commitments_apply(T, &changes, None).await.unwrap().len(), 2);
+    let kept = get(&e, new).await;
+    assert_eq!((commitment::state(&kept), get(&e, old).await.status), (Some(CommitmentState::Open), MemoryStatus::Rejected));
+    assert!((commitment::promised_at(&kept) - a.created_at).num_milliseconds().abs() <= 1, "{:?}", kept.metadata);
+    let merged = audits(&e, "commitment.merge").await;
+    assert_eq!((merged.len(), merged[0].memory_id, merged[0].detail["replaces"].clone()), (1, Some(new), json!(old)));
+}
+
+/// Lets a caller revise, and hides what carries a label only from the decision's own limits.
+struct HidesBilling;
+
+#[async_trait::async_trait]
+impl memhouse_core::access::Authorizer for HidesBilling {
+    fn name(&self) -> &str {
+        "hides-billing"
+    }
+    async fn authorize(&self, who: &Identity, req: &memhouse_core::access::AccessRequest) -> memhouse_core::access::Decision {
+        let mut d = memhouse_core::access::ScopeAuthorizer::new(&Config::default()).authorize(who, req).await;
+        d.denied_labels = vec!["billing".into()];
+        d
+    }
+}
+
+#[tokio::test]
+async fn a_settlement_hidden_from_the_settler_is_audited_as_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(HOLD)).await;
+    let id =
+        e.remember(RememberRequest { labels: vec!["billing".into()], ..promise(CUSTOMER, "We will refund the invoice.", json!({ "ref": "zendesk:ticket:10" })) }).await.unwrap().id;
+    let e = e.with_authorizer(Arc::new(HidesBilling));
+    let r = settle(&e, &admin(&e), &report(ticket("10"), FULFILLED), None).await.unwrap();
+    assert_eq!((r.fulfilled, r.refused), (0, 1));
+    assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Open));
+    let denied = audits(&e, "access.denied").await;
+    assert_eq!((denied.len(), denied[0].detail["rule"].as_str(), denied[0].subject.as_deref()), (1, Some("visibility"), Some(CUSTOMER)));
 }

@@ -812,9 +812,11 @@ answer's `status` is `committed`.
 `commit` with `content` replaces it with the new wording, which is an open commitment with
 the same due date and reference (`status: "candidate"`), or a fulfilled one (`"committed"`)
 if the connector confirmed the promise before it was reworded and accepted. `409` answers a
-wording that is the text of an existing promise about another object or with another due date,
-and a record that changed while it was reworded: nothing is changed then, and the review can
-be made again. `reject` works as for any candidate.
+wording that is already another record's and cannot stand for this promise, and a record that
+changed while it was reworded. The record under review is then not replaced, but the new
+wording had been written: it can remain stored, as a `rejected` record with its audit events
+(or as it is, when the message says that it could not be rejected). Read the record under
+review again before you retry. `reject` works as for any candidate.
 
 ```bash
 curl -s localhost:7077/v1/review -H "authorization: Bearer $KEY" -H "content-type: application/json" \

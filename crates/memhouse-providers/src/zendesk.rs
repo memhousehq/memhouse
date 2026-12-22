@@ -119,13 +119,13 @@ pub fn descriptor() -> Descriptor {
     Descriptor {
         kind: KIND,
         objects: vec![
-            ObjectType { name: "user", owns_subject: true, deletions: Deletions::Reported, settles: false },
+            ObjectType { name: "user", owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false },
             // A solved or closed ticket fulfils what was promised about it (TR-TPL-05).
-            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported, settles: true },
+            ObjectType { name: "ticket", owns_subject: false, deletions: Deletions::Reported, settles: true, public_only: false },
             // The help centre itself is never pulled or deleted: it is the owner whose
             // subject the articles are kept in (the org partition, TPL-02).
-            ObjectType { name: HELP_CENTER, owns_subject: true, deletions: Deletions::Reported, settles: false },
-            ObjectType { name: "article", owns_subject: false, deletions: Deletions::Snapshot, settles: false },
+            ObjectType { name: HELP_CENTER, owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false },
+            ObjectType { name: "article", owns_subject: false, deletions: Deletions::Snapshot, settles: false, public_only: true },
         ],
         // Every Zendesk account has its own host: there is no default.
         default_base_url: None,

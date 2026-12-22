@@ -1455,7 +1455,7 @@ impl Syncer {
             let gone = Settlement { outcome: Outcome::Cancelled, at: None };
             self.settle(run, o, "", Some(gone), Some("object_deleted")).await?;
         }
-        if !run.rec.config.propagate_deletions {
+        if !run.rec.config.propagate_deletions && !kind.public_only {
             return Ok(());
         }
         let tenant = run.rec.tenant.clone();

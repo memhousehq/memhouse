@@ -344,6 +344,26 @@ async fn help_centre_articles_are_organisation_knowledge() {
     assert!(!w.records(KB).await.is_empty(), "the quarantined article's record is still the reviewer's to judge");
 }
 
+/// Keeping what is deleted outside is a choice about clean-up. An article that not everyone
+/// may read any more is taken back all the same.
+#[tokio::test]
+async fn a_restricted_article_is_erased_also_where_deletions_are_kept() {
+    let w = world().await;
+    let rec = w.add(&["user", "ticket", "article"]).await;
+    let keep = ProviderConfig { propagate_deletions: false, ..rec.config };
+    w.syncer.add(AddProvider { tenant: None, name: "zendesk".into(), kind: "zendesk".into(), config: keep }, "admin:test").await.unwrap();
+    let ids: Vec<String> = ["Reset the router", "Read the lights", "Move the router"].iter().map(|t| w.account.create("article", article(t, "<p>Hold the button.</p>"))).collect();
+    w.sync().await;
+    assert_eq!(w.records(KB).await.len(), 3);
+    w.account.catch_up();
+    w.account.update("article", &ids[0], json!({ "user_segment_id": 4401 }));
+    w.account.update("article", &ids[1], json!({ "draft": true }));
+    w.account.delete("article", &ids[2]);
+    w.sync().await;
+    let left = w.records(KB).await;
+    assert!(left.len() == 1 && left[0].content.contains("Move the router"), "{left:?}");
+}
+
 #[tokio::test]
 async fn articles_are_pulled_only_when_asked_for() {
     let w = world().await;
