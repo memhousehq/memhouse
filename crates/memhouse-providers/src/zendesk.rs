@@ -38,10 +38,13 @@ use async_trait::async_trait;
 use memhouse_core::provider::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub const KIND: &str = "zendesk";
 /// Pages of 100 comments read for one ticket; a longer thread is imported up to here.
 const COMMENT_PAGES: usize = 10;
+/// The object types it pulls, and so those a configuration may name.
+pub const PULLED: [&str; 3] = ["user", "ticket", "article"];
 /// The object that stands for the help centre as a whole: its subject holds the articles.
 pub const HELP_CENTER: &str = "help_center";
 /// The one help centre of an account.
@@ -55,12 +58,14 @@ pub const ARTICLE_PART: usize = 2_000;
 /// Where the articles' export stands: the change time (whole seconds, as the export counts)
 /// and the articles of that second already handed over. The export is asked from that second
 /// again, and those are passed over. By their ids, not by the highest of them: the API orders
-/// by time, and does not say how it orders articles of one second.
+/// by time, and does not say how it orders articles of one second. And by what they said
+/// ([`article_state`]): one that changes again within that second comes back with the same id
+/// and time, and may be a draft by then.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct ArticleMark {
     at: i64,
     #[serde(default)]
-    ids: Vec<u64>,
+    seen: BTreeMap<u64, String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -90,7 +95,7 @@ pub struct Zendesk {
 
 impl Zendesk {
     pub fn new(api: Api, objects: &[String]) -> anyhow::Result<Zendesk> {
-        if let Some(unknown) = objects.iter().find(|o| !["user", "ticket", "article"].contains(&o.as_str())) {
+        if let Some(unknown) = objects.iter().find(|o| !PULLED.contains(&o.as_str())) {
             anyhow::bail!("zendesk pulls no object type {unknown:?} (it pulls: user, ticket, and article when asked for)");
         }
         let has = |o: &str| objects.is_empty() || objects.iter().any(|x| x == o);
@@ -266,6 +271,13 @@ fn article_is_public(a: &Value) -> bool {
         && a.get("user_segment_ids").is_none_or(|ids| ids.is_null() || ids.as_array().is_some_and(Vec::is_empty))
 }
 
+/// A digest of what is read of an article: two versions of one that differ in it are two
+/// changes, whatever their times.
+fn article_state(a: &Value) -> String {
+    let read = ["draft", "user_segment_id", "user_segment_ids", "title", "name", "body", "label_names"].map(|k| &a[k]);
+    memhouse_core::engine::content_hash(&serde_json::json!(read).to_string())
+}
+
 /// A help-centre article as the export returns one. A draft, and an article limited to a
 /// user segment, is a deletion: it is not imported, and what was imported of it goes.
 pub fn article_change(a: &Value) -> Option<Change> {
@@ -433,8 +445,8 @@ impl Zendesk {
         let returned = v["articles"].as_array().map(Vec::len).unwrap_or(0);
         // In order of time, whatever order the page came in; what the mark covers was handed
         // over before.
-        let new = |&(at, id): &(i64, u64)| at > mark.at || (at == mark.at && !mark.ids.contains(&id));
-        let mut fresh: Vec<((i64, u64), &Value)> = v["articles"].as_array().into_iter().flatten().filter_map(|a| Some((key(a)?, a))).filter(|(k, _)| new(k)).collect();
+        let new = |&(at, id): &(i64, u64), a: &Value| at > mark.at || (at == mark.at && mark.seen.get(&id) != Some(&article_state(a)));
+        let mut fresh: Vec<((i64, u64), &Value)> = v["articles"].as_array().into_iter().flatten().filter_map(|a| Some((key(a)?, a))).filter(|(k, a)| new(k, a)).collect();
         fresh.sort_by_key(|(k, _)| *k);
         let more_here = fresh.len() > limit;
         fresh.truncate(limit);
@@ -442,9 +454,9 @@ impl Zendesk {
         let more_there = returned >= ARTICLE_PAGE && v["next_page"].is_string();
         match fresh.last() {
             Some(((at, _), _)) => {
-                let mut ids = if *at == mark.at { mark.ids.clone() } else { vec![] };
-                ids.extend(fresh.iter().filter(|((t, _), _)| t == at).map(|((_, id), _)| *id));
-                c.articles = Some(ArticleMark { at: *at, ids });
+                let mut seen = if *at == mark.at { mark.seen.clone() } else { BTreeMap::new() };
+                seen.extend(fresh.iter().filter(|((t, _), _)| t == at).map(|((_, id), a)| (*id, article_state(a))));
+                c.articles = Some(ArticleMark { at: *at, seen });
             }
             // A full page of articles that all changed in the mark's own second, and more
             // behind it: asking from that second again returns the same page. Said, not

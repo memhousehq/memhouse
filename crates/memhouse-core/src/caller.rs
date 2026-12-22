@@ -701,6 +701,9 @@ impl Caller {
     /// One the caller may not change is left as it is and counted in `refused`; the refusal
     /// is audited by the authorizer (`access.denied`), as every refused write is. `found` is
     /// what [`Engine::commitments_linked`] read for `req`.
+    ///
+    /// The caller's principal is read again before each batch is authorized and written: one
+    /// that was disabled or narrowed in between changes nothing more than the batch under way.
     pub async fn commitments_settle(
         &self,
         req: &crate::commitment::SettleRequest,
@@ -710,23 +713,11 @@ impl Caller {
         let mut found = found;
         let mut report = crate::commitment::SettleReport::default();
         for _ in 0..crate::commitment::SETTLE_ROUNDS {
-            let mut allowed = vec![];
-            for m in found.iter().filter(|m| m.tenant == self.tenant()) {
-                let a = AccessRequest::new(Operation::Revise).record(m);
-                match self.decide(&a).await {
-                    // Like a revision: not one the decision's own limits hide. That refusal is
-                    // audited here, since the authorizer allowed the operation.
-                    Ok(d) if d.visible(m) => allowed.push(m.id),
-                    Ok(d) => {
-                        let hidden =
-                            Decision { allowed: false, rule: "visibility".into(), reasons: vec!["the record is outside what this decision lets the caller see".into()], ..d };
-                        self.denied(&a, &hidden).await;
-                    }
-                    Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
-                    Err(e) => return Err(e),
-                }
+            let mut round = crate::commitment::SettleReport::default();
+            for batch in found.chunks(crate::commitment::SETTLE_BATCH) {
+                round.add_batch(self.as_stored().await?.settle_batch(req, batch, fence).await?);
             }
-            report += self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, &found).await?;
+            report += round;
             if report.lost == 0 {
                 return Ok(report);
             }
@@ -737,6 +728,43 @@ impl Caller {
         }
         // The caller applies the report again: a sync does not go on to the next event.
         anyhow::bail!("{} commitments of {} {} kept changing while they were settled", report.lost, req.reference.object, req.reference.id)
+    }
+
+    /// This caller with its principal as it is stored now; refused when that is disabled. An
+    /// identity that is stored nowhere (an operator at the command line) stays as it is.
+    async fn as_stored(&self) -> anyhow::Result<Caller> {
+        let mut who = self.who.clone();
+        if let Some(p) = self.engine.store.principal_get(self.who.id()).await?.filter(|p| p.tenant == self.tenant()) {
+            if p.disabled_at.is_some() {
+                return Err(error::forbidden(format!("principal {} is disabled", p.id)));
+            }
+            who.principal = p;
+        }
+        Ok(self.engine.caller(who))
+    }
+
+    async fn settle_batch(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        batch: &[Memory],
+        fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<crate::commitment::SettleReport> {
+        let mut allowed = vec![];
+        for m in batch.iter().filter(|m| m.tenant == self.tenant()) {
+            let a = AccessRequest::new(Operation::Revise).record(m);
+            match self.decide(&a).await {
+                // Like a revision: not one the decision's own limits hide. That refusal is
+                // audited here, since the authorizer allowed the operation.
+                Ok(d) if d.visible(m) => allowed.push(m.id),
+                Ok(d) => {
+                    let hidden = Decision { allowed: false, rule: "visibility".into(), reasons: vec!["the record is outside what this decision lets the caller see".into()], ..d };
+                    self.denied(&a, &hidden).await;
+                }
+                Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, batch).await
     }
 
     /// The records waiting for a reviewer (GOV-11): candidates and quarantined records of the

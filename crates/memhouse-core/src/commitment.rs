@@ -485,6 +485,13 @@ impl std::ops::AddAssign for SettleReport {
 }
 
 impl SettleReport {
+    /// The counts of a further batch of the same round: all of them add up.
+    pub(crate) fn add_batch(&mut self, b: SettleReport) {
+        let (refused, lost) = (self.refused + b.refused, self.lost + b.lost);
+        *self += b;
+        (self.refused, self.lost) = (refused, lost);
+    }
+
     pub fn changed(&self) -> u64 {
         self.fulfilled + self.cancelled + self.reopened
     }
@@ -499,6 +506,17 @@ impl SettleReport {
             _ => {}
         }
     }
+}
+
+/// Whether `m` is a reviewer's wording (`metadata.rephrased_from`) that no review has put in
+/// use: written, but not yet in the place of the reviewed record, or never, when that review
+/// was refused or cut off. The mark that it is in use (`metadata.commitment.adopted_at`) is set
+/// by the change that puts it there and by a reviewer who accepts the wording itself. That the
+/// reviewed record is `rejected` says nothing: another review may have rejected it, or
+/// replaced it with another wording.
+pub fn is_unadopted(m: &Memory) -> bool {
+    let id = m.id.to_string();
+    m.metadata.get("rephrased_from").and_then(Value::as_str).is_some_and(|from| from != id) && of(m).is_none_or(|c| c.get("adopted_at").is_none())
 }
 
 fn with(c: &Value, add: Value) -> Value {
@@ -612,10 +630,22 @@ fn settling(m: &Memory, req: &SettleRequest, by: &str, now: DateTime<Utc>) -> Op
 /// What a reviewer's acceptance makes of a commitment that waited for one: an open promise,
 /// or, when its connector confirmed it while it waited, a fulfilled one.
 fn accepted(m: &Memory, confirmed: Option<(Value, DateTime<Utc>)>, by: &str) -> CommitmentChange {
-    match confirmed {
-        Some((object, at)) => fulfil(m, by, object, at),
-        None => accept(m, by),
+    adopting(
+        m,
+        match confirmed {
+            Some((object, at)) => fulfil(m, by, object, at),
+            None => accept(m, by),
+        },
+    )
+}
+
+/// A reviewer's decision for `m` also puts it in use, when it is a wording that was not yet
+/// ([`is_unadopted`]).
+fn adopting(m: &Memory, mut c: CommitmentChange) -> CommitmentChange {
+    if is_unadopted(m) {
+        c.commitment = with(&c.commitment, json!({ "adopted_at": stamp(Utc::now()) }));
     }
+    c
 }
 
 /// A reviewer's rewording: `new` takes the place of `old`, which is rejected with a pointer to
@@ -634,7 +664,7 @@ pub fn reword(old: &Memory, new: &Memory, by: &str, detail: Value) -> Vec<Commit
     let mut taken = if new.status == MemoryStatus::Candidate && (confirmed.is_some() || waits_for_review(new)) {
         accepted(new, confirmed.or_else(|| confirmation(new)), by)
     } else {
-        change(new, new.status, json!({}), false, by, "commitment.reword", json!({ "replaces": old.id, "promised_at": made.to_rfc3339() }))
+        adopting(new, change(new, new.status, json!({}), false, by, "commitment.reword", json!({ "replaces": old.id, "promised_at": made.to_rfc3339() })))
     };
     if new.status == MemoryStatus::Candidate && made < promised_at(new) {
         taken.commitment = with(&taken.commitment, json!({ "promised_at": made.to_rfc3339() }));
@@ -728,27 +758,24 @@ impl crate::Engine {
                 found.extend(self.commitments_all(q).await?.into_iter().filter(|m| confirmation(m).is_some()));
             }
         }
+        let concerned = |m: &Memory| is_held(m) && req.since.is_none_or(|t| promised_at(m) >= t);
         let mut seen = std::collections::HashSet::new();
-        found.retain(|m| is_held(m) && req.since.is_none_or(|t| promised_at(m) >= t) && seen.insert(m.id));
+        found.retain(|m| concerned(m) && seen.insert(m.id));
+        // A reviewer's wording that is not in use is no promise: the reviewed record is, and is
+        // the one to settle. Settled too, the wording could not be taken back when the review is
+        // refused, and one promise would be fulfilled twice. It is read again, after all of the
+        // pages: put in use between two of them, it is settled here, since the record it
+        // replaced may have been gone when its page was read. Put in use after this, it is found
+        // when the change planned on that record does not apply and the report is planned again.
         let mut own = vec![];
         for m in found {
-            if !self.stands_in(tenant, &m).await? {
+            if !is_unadopted(&m) {
                 own.push(m);
+            } else if let Some(now) = self.store.get(tenant, m.id).await?.filter(|now| !is_unadopted(now) && concerned(now)) {
+                own.push(now);
             }
         }
         Ok(own)
-    }
-
-    /// Whether `m` is a reviewer's new wording that has not taken the place of the reviewed
-    /// record yet (or never did: the review was cut off). That record is the promise until
-    /// then, and is the one to settle: settled too, the wording could not be taken back when
-    /// the review is refused, and one promise would be fulfilled twice. The order cannot turn
-    /// round: once the reviewed record is `rejected` it stays so, and a settlement planned on
-    /// it is planned again on what replaced it.
-    async fn stands_in(&self, tenant: &str, m: &Memory) -> anyhow::Result<bool> {
-        let from = m.metadata.get("rephrased_from").and_then(Value::as_str).and_then(|v| v.parse::<Uuid>().ok());
-        let Some(from) = from.filter(|from| *from != m.id) else { return Ok(false) };
-        Ok(self.store.get(tenant, from).await?.is_some_and(|old| old.status != MemoryStatus::Rejected))
     }
 
     /// Everything a query matches, page by page.
@@ -792,13 +819,15 @@ impl crate::Engine {
     /// - One that waits for a reviewer is accepted as a promise: it stays an open commitment
     ///   and is recalled as one from now on. If its connector confirmed it while it waited
     ///   ([`confirmation`]), accepting it fulfils it, with that confirmation.
+    /// - So is a wording of a review that was cut off ([`is_unadopted`]): it is in use as a
+    ///   promise of its own from then on.
     /// - One that is open already is fulfilled only where the policy allows a person to say
     ///   so (`types.commitment.manual_fulfilment`); otherwise the approval is refused, with
     ///   a `commitment.refuse` event: its connector confirms it.
     pub(crate) async fn commitment_approve(&self, tenant: &str, m: &Memory, by: &str) -> anyhow::Result<MemoryStatus> {
         let policy = self.policy_for(tenant).await?;
         let manual = policy.of(MemoryKind::Commitment).commitments.as_ref().is_some_and(|r| r.manual_fulfilment);
-        let (change, status) = if waits_for_review(m) {
+        let (change, status) = if waits_for_review(m) || is_unadopted(m) {
             let c = accepted(m, confirmation(m), by);
             let to = c.to;
             (c, to)
