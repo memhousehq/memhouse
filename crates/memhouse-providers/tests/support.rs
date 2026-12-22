@@ -419,6 +419,28 @@ async fn another_account_under_the_same_name_settles_nothing_promised_before_it(
     assert_eq!(commitment::state(&w.get(before).await), Some(CommitmentState::Open));
 }
 
+/// The requester of a ticket is erased, and the ticket is solved after that. Nothing of it is
+/// written again, but a promise about it that is kept elsewhere is settled.
+#[tokio::test]
+async fn a_ticket_of_an_erased_requester_still_settles() {
+    let w = world().await;
+    w.add(&[]).await;
+    let user = w.account.create("user", json!({ "name": "Jo Marsh", "role": "end-user" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Invoice", "description": "Please help.", "status": "open", "priority": "normal" }));
+    w.account.set_owner("ticket", &ticket, &user);
+    w.sync().await;
+    let bot = w.agent("agent:support-bot", &["zendesk:*"]).await;
+    let kept = bot.remember(promise("zendesk:followups", "We will send the corrected invoice to accounting.", Some(&ticket))).await.unwrap().id;
+    w.account.delete("user", &user);
+    assert_eq!(w.sync().await.state.last.erased, 1);
+    w.account.catch_up();
+    w.account.update("ticket", &ticket, json!({ "status": "solved" }));
+    let last = w.sync().await.state.last;
+    assert!(last.suppressed > 0 && last.settled == 1, "{last:?}");
+    assert_eq!(commitment::state(&w.get(kept).await), Some(CommitmentState::Fulfilled));
+    assert!(w.records(&format!("zendesk:user:{user}")).await.is_empty());
+}
+
 /// The commitments that name a provider's tickets mean the account it is connected to: the
 /// provider is not moved to another one under them. Its credential changes in place.
 #[tokio::test]

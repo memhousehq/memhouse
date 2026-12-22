@@ -209,6 +209,21 @@ impl memhouse_core::IntakeQueue for SqliteStore {
         )
     }
 
+    async fn pending_of_kind(&self, tenant: &str, kind: MemoryKind) -> anyhow::Result<Vec<Memory>> {
+        let queued = rows(
+            &self.conn(),
+            "SELECT payload FROM mh_intake WHERE tenant = ?1 AND status IN ('pending', 'running') AND payload IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM json_each(payload, '$.records') r WHERE json_extract(r.value, '$.memory.kind') = ?2) ORDER BY seq",
+            [tenant, kind.as_str()],
+            |r| Ok(r.get::<_, String>(0)?),
+        )?;
+        let mut held = vec![];
+        for payload in queued {
+            held.extend(proposal_of(&payload)?.records.into_iter().map(|r| r.memory).filter(|m| m.kind == kind));
+        }
+        Ok(held)
+    }
+
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(first(&self.conn(), "SELECT 1 FROM mh_intake WHERE id = ?1 AND status IN ('pending', 'running')", [id.to_string()], |_| Ok(()))?.is_some())
     }
