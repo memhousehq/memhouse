@@ -3,7 +3,7 @@
 
 | Field | Value |
 |---|---|
-| Status | **Accepted** (confirmed by the founder for publication, 2 November 2026) |
+| Status | **Accepted** (confirmed by the founder for publication, 2 November 2026); [ADR 0009](0009-commercial-directory.md) adds `ee/` |
 | Date | 1 November 2026 |
 | Goal | G02 |
 
@@ -11,8 +11,9 @@
 
 | Path | Licence | SPDX identifier |
 |---|---|---|
-| everything except `docs/` | Apache License 2.0 | `Apache-2.0` |
+| everything except `docs/` and `ee/` | Apache License 2.0 | `Apache-2.0` |
 | `docs/` | Creative Commons Attribution 4.0 International | `CC-BY-4.0` |
+| `ee/` (since 21 December 2026) | commercial, [ADR 0009](0009-commercial-directory.md) | `LicenseRef-MemHouse-Commercial` |
 
 Every source and documentation file carries its identifier; `cargo xtask spdx` enforces the
 path rule. Third-party dependencies must be permissively licensed (`deny.toml`); copyleft needs a
