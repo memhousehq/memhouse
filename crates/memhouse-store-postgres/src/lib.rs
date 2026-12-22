@@ -1715,6 +1715,22 @@ impl memhouse_core::IntakeQueue for PgStore {
             .await?)
     }
 
+    async fn pending_of_kind(&self, tenant: &str, kind: MemoryKind) -> anyhow::Result<Vec<Memory>> {
+        let queued: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT payload FROM mh_intake WHERE tenant = $1 AND status IN ('pending', 'running') AND payload IS NOT NULL \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(payload -> 'records') r WHERE r #>> '{memory,kind}' = $2) ORDER BY seq",
+        )
+        .bind(tenant)
+        .bind(kind.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut held = vec![];
+        for payload in queued {
+            held.extend(proposal_of(payload)?.records.into_iter().map(|r| r.memory).filter(|m| m.kind == kind));
+        }
+        Ok(held)
+    }
+
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_intake WHERE id = $1 AND status IN ('pending', 'running'))").bind(id).fetch_one(&self.pool).await?)
     }
