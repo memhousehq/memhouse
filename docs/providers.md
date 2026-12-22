@@ -522,6 +522,11 @@ exists, or one added without naming its object types, does not start importing a
   article pull. Before a downgrade, or while old and new versions run side by side, add the
   provider again without `article` and let the new version finish one sync (status `ok`): the
   cursor is then one the old version reads. Rolling back the policy template changes neither.
+  The articles that were imported stay, and from then on nothing withdraws one that is
+  unpublished or restricted in Zendesk: forget their subject
+  (`<prefix>help_center:articles`) as part of the downgrade, or whenever `article` is taken out
+  of a provider. The provider does not import what was forgotten again; to have the articles
+  back after an upgrade, remove the provider and add it anew.
 - **Built against the public documentation of these two routes and a mock account, not
   against a real help centre.** Not covered: translations (each article is read in the locale
   the API returns it in), comments and attachments of articles, sections and categories, more
