@@ -815,7 +815,7 @@ if the connector confirmed the promise before it was reworded and accepted. `409
 wording that is already another record's and cannot stand for this promise, and a record that
 changed while it was reworded. The record under review is then not replaced, but the new
 wording had been written: it can remain stored, as a `rejected` record with its audit events
-(or as it is, when the message says that it could not be rejected). Read the record under
+(or as it is, when the message says that it was not rejected). Read the record under
 review again before you retry. `reject` works as for any candidate.
 
 ```bash
