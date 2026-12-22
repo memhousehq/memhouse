@@ -43,6 +43,12 @@ pub fn descriptor(kind: &str) -> Option<Descriptor> {
     }
 }
 
+/// The object types a configuration may name: those a provider pulls. Not every type it
+/// describes is one (Zendesk's help centre only owns the subject its articles are kept in).
+pub fn selectable(d: &Descriptor) -> Vec<&'static str> {
+    d.objects.iter().map(|t| t.name).filter(|name| d.kind != zendesk::KIND || zendesk::PULLED.contains(name)).collect()
+}
+
 /// The connector of a kind for a configuration, with its credential.
 pub fn build(kind: &str, cfg: &ProviderConfig, secret: Secret, http: Arc<dyn HttpClient>) -> anyhow::Result<Arc<dyn ContextProvider>> {
     let d = descriptor(kind).ok_or_else(|| anyhow::anyhow!("unknown provider kind {kind:?} (known: {})", KINDS.join(", ")))?;
