@@ -3,10 +3,11 @@
 # binary: `memhouse template show support` prints it, `memhouse template install support` installs it.
 # Version 2 (TPL-02, TR-TPL-05): commitments are held until the ticketing connector confirms
 # them, help-centre content is read from the org partition, PII is redacted and conversations
-# are kept for twelve months. What it sets is in policy.yaml.
+# are kept for twelve months. What it sets is in policy.yaml. Version 2.1 adds the starter
+# evaluation suite (TPL-08); its policy and guidance are those of 2.0.0.
 format: 1
 name: support
-version: 2.0.0
+version: 2.1.0
 title: Customer support
 description: "Customer support: the customer's product, plan, issues, preferences and commitments. Commitments stay open until the ticketing system confirms them; help-centre articles are shared knowledge."
 subject_hint: "customer:<account-or-contact-id>"

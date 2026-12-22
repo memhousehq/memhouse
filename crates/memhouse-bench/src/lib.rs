@@ -30,6 +30,7 @@ pub mod report;
 pub mod runner;
 mod schema_checks;
 mod scratch;
+pub mod starter;
 pub mod suites;
 mod support_checks;
 pub mod synth;
@@ -109,6 +110,22 @@ pub enum BenchCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// The starter suites the support, sales and success template packages ship: print one,
+    /// or write or check the packaged files (generated conversations plus the template's cases)
+    Starter {
+        /// support, sales or success (default with --write or --check: all three)
+        #[arg(long)]
+        template: Option<String>,
+        /// Write `<packages>/<template>/suites/starter.yaml`
+        #[arg(long)]
+        write: bool,
+        /// Exit with an error if a packaged file is not what --write would write
+        #[arg(long)]
+        check: bool,
+        /// The directory of the built-in template packages
+        #[arg(long, default_value = "crates/memhouse-core/templates")]
+        packages: PathBuf,
+    },
     /// Regression guard: run the benchmark tiers and compare them with bench/baselines.json
     Guard(guard::GuardArgs),
     /// Rebuild report.md for a results directory, or compare several runs
@@ -126,6 +143,11 @@ pub struct RunArgs {
     /// Suite to run: `governance`, or an evaluation suite file or folder (YAML; see docs/evaluation.md)
     #[arg(long)]
     pub suite: Option<String>,
+    /// Replay under this built-in template's policy (support, sales, success) instead of the
+    /// default policy. Without --suite, the suites the template's package ships are replayed
+    /// (its starter suite); with --suite, that file or folder
+    #[arg(long)]
+    pub template: Option<String>,
     /// Evaluation suites: replay this many times and report how many records ended the same (QUAL-10)
     #[arg(long, default_value_t = 1)]
     pub repeat: usize,
@@ -412,15 +434,31 @@ pub async fn main(cmd: BenchCmd, cfg: Config) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        BenchCmd::Starter { template, write, check, packages } => starter::command(template.as_deref(), write, check, &packages),
         BenchCmd::Guard(args) => guard::run(args, cfg).await,
     }
 }
 
 /// Run one benchmark and write its results directory. `quiet` skips printing the report.
 pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Result<(report::Summary, PathBuf)> {
-    if args.dataset.is_none() && args.suite.is_none() {
+    if args.dataset.is_none() && args.suite.is_none() && args.template.is_none() {
         anyhow::bail!("give --dataset <name> and/or --suite governance (see `memhouse bench list`)");
     }
+    // A template's policy is for evaluation suites: its own, or those of --suite.
+    let template = match &args.template {
+        None => None,
+        Some(name) => {
+            anyhow::ensure!(
+                args.dataset.is_none() && args.suite.as_deref() != Some("governance"),
+                "--template replays evaluation suites under a template's policy: it goes with no dataset and not with the governance suite"
+            );
+            let package = memhouse_core::templates::packages().iter().find(|p| p.name() == name.as_str()).ok_or_else(|| {
+                anyhow::anyhow!("unknown template '{name}' (one of: {})", memhouse_core::templates::packages().iter().map(|p| p.name()).collect::<Vec<_>>().join(", "))
+            })?;
+            anyhow::ensure!(args.suite.is_some() || !package.suites().is_empty(), "the {name} template ships no suite: give one with --suite");
+            Some(package)
+        }
+    };
     if let Some(m) = &args.embedding_model {
         let (_, dim, _) = memhouse_models::local::resolve_embedding(m)?;
         cfg.embedding.provider = "local".into();
@@ -512,8 +550,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     };
     let run_id = format!("{}-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"), &uuid::Uuid::new_v4().to_string()[..6]);
     // A suite given as a file or folder is named after it, not after its whole path.
-    let suite_name =
-        args.suite.as_deref().map(|s| std::path::Path::new(s).file_stem().and_then(|n| n.to_str()).filter(|_| std::path::Path::new(s).exists()).unwrap_or(s).to_string());
+    let suite_name = args
+        .suite
+        .as_deref()
+        .map(|s| std::path::Path::new(s).file_stem().and_then(|n| n.to_str()).filter(|_| std::path::Path::new(s).exists()).unwrap_or(s).to_string())
+        .or_else(|| template.map(|p| format!("template-{}", p.name())));
     let name = args.dataset.clone().unwrap_or_else(|| suite_name.unwrap_or_default());
     let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("bench-results")).join(format!(
         "{}_{}{}",
@@ -602,7 +643,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         }
         eprintln!("  {}", g.summary());
         summary.governance = Some(g);
-    } else if let Some(s) = args.suite.as_deref().filter(|s| std::path::Path::new(s).exists()) {
+    } else if args.suite.as_deref().is_some_and(|s| std::path::Path::new(s).exists()) || (args.suite.is_none() && template.is_some()) {
         // Evaluation suites (G13): replayed through the real write and recall paths.
         // A replay recalls as an agent does, in the default mode, and its values are the run's
         // results: it is not combined with a dataset or run in another retrieval mode.
@@ -611,8 +652,30 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             mode == RetrievalMode::Hybrid && !args.rerank,
             "an evaluation suite is replayed with the engine's own recall settings: --mode and --rerank don't apply to it"
         );
-        let loaded = suites::load_all(std::path::Path::new(s))?;
+        let loaded = match (&args.suite, template) {
+            (Some(s), _) => suites::load_all(std::path::Path::new(s))?,
+            // The suites of the template's package, under the names an install registers.
+            (None, Some(package)) => package.suites().to_vec(),
+            (None, None) => unreachable!("the branch needs a suite or a template"),
+        };
         let tenant = engine.cfg.memory.tenant.clone();
+        // With --template the replay runs the policy an install of the built-in package
+        // activates for a tenant: the package's policy compiled under this configuration's
+        // governance (TPL-08). Without it, the tenant's active policy, as before.
+        let policy = match template {
+            None => None,
+            Some(package) => match package.policy_spec(&tenant)? {
+                None => None,
+                Some(spec) => Some(std::sync::Arc::new(
+                    memhouse_core::policy::compile(&spec, &engine.cfg, &tenant, None)
+                        .map_err(|v| anyhow::anyhow!("the policy of template {} does not compile under this configuration: {v:?}", package.id()))?,
+                )),
+            },
+        };
+        if let Some(package) = template {
+            eprintln!("Under the policy of template {} ({})", package.id(), policy.as_ref().map(|p| p.version.as_str()).unwrap_or("it has none: the default policy"));
+        }
+        let (mut replay_ms, mut replayed) = (0.0, 0usize);
         let mut sum = memhouse_core::eval::EvalCounts::default();
         let mut per = vec![];
         let mut sections = String::new();
@@ -626,8 +689,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
                 // With --enrich the sessions are ingested and their facts extracted: the replay
                 // then scores extraction together with the gate.
                 let mode = if args.enrich { memhouse_core::eval::ReplayMode::Ingest } else { memhouse_core::eval::ReplayMode::Remember };
-                runs.push(engine.eval_replay_with(&tenant, suite, None, memhouse_core::eval::EvalTrigger::Manual, mode, &replay_spend).await?);
+                runs.push(engine.eval_replay_with(&tenant, suite, policy.clone(), memhouse_core::eval::EvalTrigger::Manual, mode, &replay_spend).await?);
             }
+            replay_ms += runs[0].took_ms;
+            replayed += suite.conversations.len();
             let repeats = (runs.len() > 1).then(|| (runs.len(), suites::agreement(&runs)));
             let run = &runs[0];
             sum.add(&run.counts);
@@ -651,7 +716,15 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             created_at: chrono::Utc::now(),
             gate_passed: None,
         };
-        summary.results = Some(runner::Aggregate { questions: sum.questions as usize, scored: sum.questions as usize, retrieval: suites::estimates(&all), ..Default::default() });
+        let mut values = suites::estimates(&all);
+        // What a replay costs per conversation, in milliseconds of wall-clock time (the first
+        // replay of each suite): the guard holds it under a budget, so that a template's
+        // suite on a 500-conversation sample stays within its 30 minutes (TPL-08).
+        if replayed > 0 {
+            let ms = replay_ms / replayed as f64;
+            values.insert(suites::CONVERSATION_MS.to_string(), metrics::Estimate { mean: ms, lo: ms, hi: ms, n: replayed });
+        }
+        summary.results = Some(runner::Aggregate { questions: sum.questions as usize, scored: sum.questions as usize, retrieval: values, ..Default::default() });
         summary.eval = Some(sections);
     } else if let Some(s) = &args.suite {
         anyhow::bail!("unknown suite '{s}': give `governance` or the path of an evaluation suite file or folder");

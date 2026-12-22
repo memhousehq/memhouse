@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# The 500-conversation sample of the support template (TPL-08, docs/templates.md): the size its
+# suite must replay within 30 minutes. Generated when it is read; its first 20 conversations
+# are those of the template's starter suite.
+#   memhouse bench run --template support --suite bench/samples/support-500.yaml
+#   memhouse eval add bench/samples/support-500.yaml && memhouse eval run --suite support-sample-500
+# It is kept outside bench/suites/, whose folders are replayed whole by `memhouse bench run --suite <folder>`.
+name: support-sample-500
+description: 500 synthetic support conversations (facts, corrections, plans carried out or dropped, guesses, small talk).
+generate: { profile: support, seed: 7, conversations: 500 }

@@ -163,7 +163,7 @@ impl PolicyBase {
 /// written: one store transaction ([`crate::Store::template_commit`]).
 ///
 /// Under the tenant's lock the store checks, in this order, `if_active`, `if_policy`,
-/// `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `suites_delete`, `suites_put`,
+/// `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `gate_replays`, `suites_delete`, `suites_put`,
 /// `retire`, `revive`, `insert`, `audit`. A condition that does not hold is a conflict that
 /// names it; so is a `retire` or `revive` that finds its row in another state, a policy
 /// version number that was taken meanwhile, and a second active install for the tenant,
@@ -189,6 +189,9 @@ pub struct TemplateCommit {
     /// the command writes no policy version (there was nothing to gate), or the gate is
     /// turned off by configuration (`[eval] gate = false`).
     pub if_gate_suites: Option<Vec<(String, String)>>,
+    /// The regression gate's stored replays of the command's policy, which the commit marks
+    /// passed; until then, and if it is refused, they are those of a failed gate.
+    pub gate_replays: Vec<Uuid>,
     pub policy: Option<PolicyWrite>,
     pub suites_delete: Vec<String>,
     pub suites_put: Vec<StoredSuite>,
@@ -211,6 +214,7 @@ impl TemplateCommit {
             if_policy: None,
             if_suites: vec![],
             if_gate_suites: None,
+            gate_replays: vec![],
             policy: None,
             suites_delete: vec![],
             suites_put: vec![],
@@ -633,14 +637,16 @@ impl Engine {
     /// The tenant's last policy activation with the spec it activated, read together: the
     /// base of a command's policy. A conflict if an activation came between the two reads.
     async fn template_policy_base(&self, tenant: &str) -> anyhow::Result<(Option<PolicyBase>, Option<crate::policy::PolicySpecRecord>)> {
-        let last = self.policy_source.history(tenant, 1).await?;
-        let base = PolicyBase::of(last.first());
+        self.policy_base(tenant).await?.ok_or_else(|| changed("the tenant's active policy version"))
+    }
+
+    /// The tenant's last policy activation with the spec it activated, read together; `None`
+    /// if an activation came between the two reads.
+    pub(crate) async fn policy_base(&self, tenant: &str) -> anyhow::Result<Option<(Option<PolicyBase>, Option<crate::policy::PolicySpecRecord>)>> {
+        let base = PolicyBase::of(self.policy_source.history(tenant, 1).await?.first());
         let spec = self.policy_source.active(tenant).await?;
         let again = PolicyBase::of(self.policy_source.history(tenant, 1).await?.first());
-        if again != base || spec.as_ref().map(|r| r.version) != base.and_then(|b| b.version) {
-            return Err(changed("the tenant's active policy version"));
-        }
-        Ok((base, spec))
+        Ok((again == base && spec.as_ref().map(|r| r.version) == base.and_then(|b| b.version)).then_some((base, spec)))
     }
 
     /// The suites part of a commit, with the audit events the evaluation harness writes for
@@ -814,7 +820,12 @@ impl Engine {
                     if self.cfg.eval.gate {
                         commit.if_gate_suites = Some(registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect());
                     }
-                    if let Some(report) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &registered).await? {
+                    // The suites this command removes are not replayed: they are the
+                    // expectations of the template that goes, and a replacement would always
+                    // be refused over them (QUAL-05 guards what stays). The commit still holds
+                    // the tenant to the whole set read above.
+                    let replayed: Vec<StoredSuite> = registered.iter().filter(|s| !suites.delete.contains(&s.name)).cloned().collect();
+                    if let Some((report, replays)) = self.eval_gate_between(tenant, reference.clone(), Arc::new(compiled.clone()), &replayed).await? {
                         let gate =
                             json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
                         if !report.passed {
@@ -822,6 +833,7 @@ impl Engine {
                             return Err(error::conflict(format!("the policy of template package {label} is not approved: {}", report.text(false))));
                         }
                         commit.audit.push(event(by, "policy.gate", gate));
+                        commit.gate_replays = replays;
                     }
                     commit.audit.push(event(by, "policy.approve", json!({ "version": version, "compiled": compiled.version, "proposed_by": by })));
                     commit.policy = Some(PolicyWrite::Propose {

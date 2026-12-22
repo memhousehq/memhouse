@@ -105,7 +105,7 @@ fn a_package_is_packed_signed_verified_and_published_without_a_database() {
     assert!(home.join("templates/helpdesk/1.0.0/template.sig").is_file());
     let (ok, stdout, stderr) = memhouse(&home, &["template", "list", "--available"], &trusted);
     assert!(ok, "{stderr}");
-    for expected in ["personal@1.0.0", "coding@1.0.0", "support@2.0.0", "sales@1.0.0", "success@1.0.0", "helpdesk@1.0.0"] {
+    for expected in ["personal@1.0.0", "coding@1.0.0", "support@2.1.0", "sales@2.0.0", "success@2.0.0", "helpdesk@1.0.0"] {
         assert!(stdout.contains(expected), "{expected} is missing:\n{stdout}");
     }
     assert!(stdout.lines().any(|l| l.contains("helpdesk@1.0.0") && l.contains("registry") && l.contains("trusted (")), "{stdout}");
@@ -135,9 +135,9 @@ fn a_package_is_packed_signed_verified_and_published_without_a_database() {
 #[test]
 fn the_built_in_templates_are_shown_and_up_still_takes_them_by_name() {
     let tmp = tempfile::tempdir().unwrap();
-    let (ok, stdout, stderr) = memhouse(tmp.path(), &["template", "show", "support@2.0.0"], &[]);
+    let (ok, stdout, stderr) = memhouse(tmp.path(), &["template", "show", "support@2.1.0"], &[]);
     assert!(ok, "{stderr}");
-    assert!(stdout.contains("support@2.0.0  Customer support") && stdout.contains("built in (trusted)") && stdout.contains("customer:<account-or-contact-id>"), "{stdout}");
+    assert!(stdout.contains("support@2.1.0  Customer support") && stdout.contains("built in (trusted)") && stdout.contains("customer:<account-or-contact-id>"), "{stdout}");
     assert!(stdout.contains("recency_weight: 0.05") && stdout.contains("every promise made to the customer as `commitment`"), "{stdout}");
     // Version 2 (TPL-02): what it sets is in the policy it shows.
     assert!(stdout.contains("hold_until_fulfilled: true") && stdout.contains("episodic_days: 365") && stdout.contains("org_subjects"), "{stdout}");
@@ -148,6 +148,31 @@ fn the_built_in_templates_are_shown_and_up_still_takes_them_by_name() {
     assert!(!ok && stderr.contains("not found"), "{stderr}");
     let (ok, stdout, _) = memhouse(tmp.path(), &["agents"], &[]);
     assert!(ok && stdout.contains("support") && stdout.contains("customer:<account-or-contact-id>") && stdout.contains("success"), "{stdout}");
+    // G24 part 3 (TPL-08): the three customer-facing templates show their starter suite, and
+    // the sales and success templates what their version 2 sets; `up --template` takes the
+    // wider redaction list from the manifest.
+    for (name, version) in [("support", "2.1.0"), ("sales", "2.0.0"), ("success", "2.0.0")] {
+        let (ok, stdout, stderr) = memhouse(tmp.path(), &["template", "show", name], &[]);
+        assert!(ok && stdout.contains(&format!("{name}@{version}")) && stdout.contains(&format!("{name}.starter")), "{stdout}\n{stderr}");
+        assert!(stdout.contains("redact:   secret, card, ssn, iban, email, phone") && stdout.contains("suites/starter.yaml"), "{stdout}");
+        if name != "support" {
+            assert!(stdout.contains("episodic_days: 730") && !stdout.contains("hold_until_fulfilled: true") && stdout.contains("nothing confirms it for you"), "{stdout}");
+        }
+    }
+    let (ok, stdout, _) = memhouse(tmp.path(), &["template", "show", "personal"], &[]);
+    assert!(ok && stdout.contains("suites:   none"), "{stdout}");
+    // The packaged starter suites are what `memhouse bench starter --write` writes.
+    let packages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../memhouse-core/templates");
+    let (ok, _, stderr) = memhouse(tmp.path(), &["bench", "starter", "--check", "--packages", packages.to_str().unwrap()], &[]);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, _) = memhouse(tmp.path(), &["bench", "starter", "--template", "sales"], &[]);
+    assert!(
+        ok && stdout.starts_with("# SPDX-License-Identifier: Apache-2.0") && stdout.contains("name: starter") && stdout.contains("case-deal-stage-and-next-step"),
+        "{}",
+        &stdout[..stdout.len().min(400)]
+    );
+    let (ok, _, stderr) = memhouse(tmp.path(), &["bench", "starter", "--template", "coding"], &[]);
+    assert!(!ok && stderr.contains("ships no starter suite"), "{stderr}");
     let (ok, stdout, _) = memhouse(tmp.path(), &["template", "--help"], &[]);
     for sub in ["list", "show", "pack", "keygen", "sign", "verify", "publish", "install", "upgrade", "rollback"] {
         assert!(ok && stdout.contains(sub), "{sub} is missing:\n{stdout}");

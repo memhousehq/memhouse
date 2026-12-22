@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# The sales template's own cases for its starter suite (docs/templates.md). `memhouse bench
+# starter` puts them after the generated conversations of `suites/starter.yaml` in the package.
+#
+# Written by hand from the hand-written provider fixtures (crates/memhouse-providers/fixtures:
+# hubspot_contact.json, contact 501; salesforce_query.json, the account Brightline Freight),
+# in the wording the connectors write a CRM property in ("... is at the lifecycle stage ...").
+# Every name and number is invented.
+#
+# What they cover: a stage that changes replaces the stage before it (a contact's lifecycle
+# stage as the HubSpot connector has it; a deal's stage as an agent states it, since no
+# connector reads deals or opportunities yet), an objection, and an agreed next step, which
+# the sales template stores as a commitment when it is written: nothing holds it.
+conversations:
+  - id: case-contact-lifecycle-stage
+    sessions:
+      - at: 2026-09-01T08:00:00Z
+        turns:
+          - say: Ana Lima (HubSpot contact 501) has the job title Head of Support.
+            key: jobtitle
+          - say: Ana Lima (HubSpot contact 501) works at Northwind Tools.
+            key: company
+          - say: Ana Lima (HubSpot contact 501) is at the lifecycle stage lead.
+            key: stage
+        ask:
+          - q: Which lifecycle stage is Ana Lima at?
+            key: stage
+          - q: Which company does Ana Lima work at?
+            key: company
+      - at: 2026-10-02T09:15:00Z
+        turns:
+          - say: Ana Lima (HubSpot contact 501) is no longer at the lifecycle stage lead; she is at the lifecycle stage opportunity now.
+            key: stage
+          - say: Good talking to you.
+            expect: ignore
+        ask:
+          - q: Which lifecycle stage is Ana Lima at?
+            key: stage
+      - at: 2026-11-12T14:00:00Z
+        turns:
+          - say: "Correction: Ana Lima (HubSpot contact 501) is at the lifecycle stage customer, not opportunity."
+            key: stage
+        ask:
+          - q: Which lifecycle stage is Ana Lima at?
+            key: stage
+          - q: What is Ana Lima's job title?
+            key: jobtitle
+  - id: case-deal-stage-and-next-step
+    sessions:
+      - at: 2026-10-01T10:00:00Z
+        turns:
+          - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) is in the industry Transportation.
+            key: industry
+          - say: Brightline Freight (Salesforce account 001Aa00000A1bCdEFG) has 240 employees.
+            key: employees
+          - say: The deal with Brightline Freight is at the stage qualification.
+            key: deal-stage
+        ask:
+          - q: Which stage is the deal with Brightline Freight at?
+            key: deal-stage
+          - q: How many employees does Brightline Freight have?
+            key: employees
+      - at: 2026-10-15T10:00:00Z
+        turns:
+          - say: The deal with Brightline Freight is no longer at the stage qualification; it is at the stage proposal now.
+            key: deal-stage
+          - say: Their CFO objected that the price per seat is too high for 240 seats.
+            key: objection
+          - say: We agreed to send Brightline Freight a revised quote by 22 October 2026.
+            key: next-step
+            kind: commitment
+          - say: They might ask for a pilot first, not sure.
+            expect: hold
+        ask:
+          - q: Which stage is the deal with Brightline Freight at?
+            key: deal-stage
+          - q: What did the CFO of Brightline Freight object to?
+            key: objection
+          - q: What is the agreed next step with Brightline Freight?
+            key: next-step
+      - at: 2026-11-05T10:00:00Z
+        turns:
+          - say: The deal with Brightline Freight is no longer at the stage proposal; it is at the stage negotiation now.
+            key: deal-stage
+        ask:
+          - q: Which stage is the deal with Brightline Freight at?
+            key: deal-stage
+          - q: What is the agreed next step with Brightline Freight?
+            key: next-step

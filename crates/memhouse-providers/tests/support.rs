@@ -44,7 +44,7 @@ async fn world() -> World {
     let engine = Engine::new(store, embedder, None, cfg);
     let support = memhouse_core::templates::packages().iter().find(|p| p.name() == "support").unwrap();
     let installed = engine.template_install(T, support, "admin:test", Default::default()).await.unwrap();
-    assert_eq!(installed.active.map(|a| a.version), Some("2.0.0".to_string()));
+    assert_eq!(installed.active.map(|a| a.version), Some("2.1.0".to_string()));
     let account = MockAccount::start(TOKEN).await;
     let syncer = Syncer::new(engine.clone()).unwrap().with_env(HashMap::from([("ZD_TOKEN".to_string(), TOKEN.to_string())]));
     World { engine, account, syncer, _dir: dir }

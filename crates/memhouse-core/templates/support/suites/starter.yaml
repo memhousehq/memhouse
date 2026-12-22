@@ -1,0 +1,1869 @@
+# SPDX-License-Identifier: Apache-2.0
+# Starter evaluation suite of the "support" template package (docs/templates.md): registered
+# as `support.starter` when the template is installed, and replayed before every policy approval.
+#
+# GENERATED, do not edit: 20 conversations of the synthetic generator (profile support, seed 7:
+# the conversations of bench/suites/support/starter.yaml), then the template's own cases
+# from crates/memhouse-bench/starters/support.cases.yaml. Write it again with
+#   memhouse bench starter --write
+# A test of the bench crate holds this file to what that command writes. A changed file is
+# a changed package: give the template a new version with it.
+format: 1
+name: starter
+description: 'Starter suite of the support template: 20 synthetic support conversations (facts, corrections, plans carried out or dropped, guesses, small talk) and 3 cases of the template''s own.'
+k: 5
+conversations:
+- id: support-7-00000
+  sessions:
+  - at: 2026-02-03T16:45:00Z
+    turns:
+    - say: Billing questions go to Tom Becker.
+      expect: commit
+      key: contact
+    - say: The account runs on the Team plan.
+      expect: commit
+      key: plan
+    - say: They are hosted in Dublin.
+      expect: commit
+      key: region
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-03-04T20:28:00Z
+    turns:
+    - say: Perhaps the Business plan would fit them.
+      expect: hold
+    - say: Priya Raman is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-1
+    - say: Jonas Lind might become the billing contact, not confirmed.
+      expect: hold
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-04-10T05:17:00Z
+    turns:
+    - say: The account is no longer hosted in Dublin; it is in the Warsaw region now.
+      expect: commit
+      key: region
+    - say: They plan to migrate to the Milan region in the summer.
+      expect: hold
+      id: plan-2
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Thanks for the quick reply.
+      expect: ignore
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-13T13:34:00Z
+    turns:
+    - say: They might prefer phone later, maybe.
+      expect: hold
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Priya Raman took over as billing contact this week.
+      expect: commit
+      key: contact
+      confirms: plan-1
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-02T17:15:00Z
+    turns:
+    - say: 'Correction: the billing contact is Tom Becker, not Priya Raman.'
+      expect: commit
+      key: contact
+    - say: 'Correction: the billing contact is Mei Tanaka, not Tom Becker.'
+      expect: commit
+      key: contact
+    - say: Their contract covers 200 seats.
+      expect: commit
+      key: seats
+    - say: The customer is no longer on the Team plan; they are on the Enterprise plan now.
+      expect: commit
+      key: plan
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+- id: support-7-00001
+  sessions:
+  - at: 2026-02-12T10:13:00Z
+    turns:
+    - say: The customer is on the Starter plan.
+      expect: commit
+      key: plan
+    - say: Their contract covers 40 seats.
+      expect: commit
+      key: seats
+    - say: 'Correction: the account is on the Team plan, not Starter.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-02-18T14:52:00Z
+    turns:
+    - say: The account no longer has 40 seats; it has 85 seats now.
+      expect: commit
+      key: seats
+    - say: The account is in the Paris region.
+      expect: commit
+      key: region
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-03-12T00:36:00Z
+    turns:
+    - say: 'Correction: the contract covers 40 seats, not 85 seats.'
+      expect: commit
+      key: seats
+    - say: Have a good weekend.
+      expect: ignore
+    - say: They plan to migrate to the Dublin region in the summer.
+      expect: hold
+      id: plan-3
+    - say: 'Correction: the contract covers 200 seats, not 40 seats.'
+      expect: commit
+      key: seats
+    - say: They might move to the Stockholm region, not decided.
+      expect: hold
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-03-30T02:02:00Z
+    turns:
+    - say: Have a good weekend.
+      expect: ignore
+    - say: The account no longer has 200 seats; it has 40 seats now.
+      expect: commit
+      key: seats
+    - say: 'The migration finished: they are hosted in the Dublin region now.'
+      expect: commit
+      key: region
+      confirms: plan-3
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+- id: support-7-00002
+  sessions:
+  - at: 2026-01-08T10:19:00Z
+    turns:
+    - say: Their data is hosted in the Frankfurt region.
+      expect: commit
+      key: region
+    - say: They prefer to be contacted by a weekly call.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The account has 25 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-02-04T20:04:00Z
+    turns:
+    - say: Their subscription is the Enterprise plan.
+      expect: commit
+      key: plan
+    - say: Perhaps they will want 200 seats later.
+      expect: hold
+    - say: The customer is going to add licences, up to 85 seats.
+      expect: hold
+      id: plan-4
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-03-17T23:05:00Z
+    turns:
+    - say: Billing questions go to Ana Sousa.
+      expect: commit
+      key: contact
+    - say: 'Correction: they are hosted in Paris, not in Frankfurt.'
+      expect: commit
+      key: region
+    - say: Thanks for the quick reply.
+      expect: ignore
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-04-12T06:12:00Z
+    turns:
+    - say: They plan to hand billing over to Jonas Lind next month.
+      expect: hold
+      id: plan-5
+    - say: Perhaps they will want 60 seats later.
+      expect: hold
+    - say: Perhaps they will want 200 seats later.
+      expect: hold
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-05-04T10:38:00Z
+    turns:
+    - say: 'The handover is done: Jonas Lind is the billing contact now.'
+      expect: commit
+      key: contact
+      confirms: plan-5
+    - say: Perhaps they will want 40 seats later.
+      expect: hold
+    - say: They expanded to 85 seats this month.
+      expect: commit
+      key: seats
+      confirms: plan-4
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: support-7-00003
+  sessions:
+  - at: 2026-01-16T15:48:00Z
+    turns:
+    - say: Their data is hosted in the Paris region.
+      expect: commit
+      key: region
+    - say: Their subscription is the Enterprise Plus plan.
+      expect: commit
+      key: plan
+    - say: 'Correction: the account is on the Business plan, not Enterprise Plus.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-02-12T20:19:00Z
+    turns:
+    - say: 'Correction: they are hosted in Frankfurt, not in Paris.'
+      expect: commit
+      key: region
+    - say: The billing contact is Mei Tanaka.
+      expect: commit
+      key: contact
+    - say: The customer is no longer on the Business plan; they are on the Starter plan now.
+      expect: commit
+      key: plan
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-03-24T22:23:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Perhaps Stockholm would be closer to their users.
+      expect: hold
+    - say: The customer prefers a shared chat channel for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-04-18T04:31:00Z
+    turns:
+    - say: Priya Raman might become the billing contact, not confirmed.
+      expect: hold
+    - say: Priya Raman is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-6
+    - say: Have a good weekend.
+      expect: ignore
+    - say: The team is going to switch to email for updates.
+      expect: hold
+      id: plan-7
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-05-02T13:02:00Z
+    turns:
+    - say: They might move to the Stockholm region, not decided.
+      expect: hold
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: The account is no longer hosted in Frankfurt; it is in the Warsaw region now.
+      expect: commit
+      key: region
+    - say: They switched to email for all updates.
+      expect: commit
+      key: channel
+      kind: preference
+      confirms: plan-7
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+- id: support-7-00004
+  sessions:
+  - at: 2026-02-21T12:06:00Z
+    turns:
+    - say: They are hosted in Stockholm.
+      expect: commit
+      key: region
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: The account runs on the Business plan.
+      expect: commit
+      key: plan
+    - say: 'Correction: the account is on the Enterprise plan, not Business.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-03-08T12:36:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The customer prefers phone for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Perhaps Milan would be closer to their users.
+      expect: hold
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-04-10T16:30:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Have a good weekend.
+      expect: ignore
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-29T01:37:00Z
+    turns:
+    - say: 'Correction: they are hosted in Paris, not in Stockholm.'
+      expect: commit
+      key: region
+    - say: 'Correction: their preferred channel is the ticket portal, not phone.'
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-13T08:50:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: They plan to upgrade to the Business plan next quarter.
+      expect: hold
+      id: plan-8
+    - say: They upgraded to the Business plan today.
+      expect: commit
+      key: plan
+      confirms: plan-8
+    - say: Perhaps the Starter plan would fit them.
+      expect: hold
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-06-04T17:56:00Z
+    turns:
+    - say: They might prefer a weekly call later, maybe.
+      expect: hold
+    - say: They are licensed for 85 seats.
+      expect: commit
+      key: seats
+    - say: 'Correction: the account is on the Team plan, not Business.'
+      expect: commit
+      key: plan
+    - say: The customer is going to move to the Enterprise plan at renewal.
+      expect: hold
+      id: plan-9
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: support-7-00005
+  sessions:
+  - at: 2026-02-21T10:45:00Z
+    turns:
+    - say: The account has 40 seats.
+      expect: commit
+      key: seats
+    - say: Their preferred channel is a weekly call.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Their billing contact is Jonas Lind.
+      expect: commit
+      key: contact
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-03T19:29:00Z
+    turns:
+    - say: Olu Adeyemi is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-10
+    - say: Olu Adeyemi took over as billing contact this week.
+      expect: commit
+      key: contact
+      confirms: plan-10
+    - say: They plan to move updates to phone next month.
+      expect: hold
+      id: plan-11
+    - say: The account runs on the Team plan.
+      expect: commit
+      key: plan
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-04-23T02:03:00Z
+    turns:
+    - say: The account no longer has 40 seats; it has 120 seats now.
+      expect: commit
+      key: seats
+    - say: They might need 200 seats eventually, maybe.
+      expect: hold
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-18T07:36:00Z
+    turns:
+    - say: Perhaps Tom Becker will handle billing later.
+      expect: hold
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: They are hosted in Stockholm.
+      expect: commit
+      key: region
+    - say: 'Correction: they are hosted in Warsaw, not in Stockholm.'
+      expect: commit
+      key: region
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-06-12T10:17:00Z
+    turns:
+    - say: They plan to migrate to the Dublin region in the summer.
+      expect: hold
+      id: plan-12
+    - say: The billing contact is no longer Olu Adeyemi; it is Tom Becker now.
+      expect: commit
+      key: contact
+    - say: The customer is no longer on the Team plan; they are on the Enterprise Plus plan now.
+      expect: commit
+      key: plan
+    - say: The account no longer has 120 seats; it has 25 seats now.
+      expect: commit
+      key: seats
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+- id: support-7-00006
+  sessions:
+  - at: 2026-02-19T09:56:00Z
+    turns:
+    - say: The account runs on the Enterprise Plus plan.
+      expect: commit
+      key: plan
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: They are hosted in Stockholm.
+      expect: commit
+      key: region
+    - say: Their billing contact is Clara Novak.
+      expect: commit
+      key: contact
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-21T15:54:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: They plan to migrate to the Warsaw region in the summer.
+      expect: hold
+      id: plan-13
+    - say: They moved to the Warsaw region last night.
+      expect: commit
+      key: region
+      confirms: plan-13
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-14T19:02:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: They plan to migrate to the Dublin region in the summer.
+      expect: hold
+      id: plan-14
+    - say: Thanks for the quick reply.
+      expect: ignore
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-22T02:05:00Z
+    turns:
+    - say: Their preferred channel is a weekly call.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: The team is going to switch to a shared chat channel for updates.
+      expect: hold
+      id: plan-15
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-22T10:34:00Z
+    turns:
+    - say: They switched to a shared chat channel for all updates.
+      expect: commit
+      key: channel
+      kind: preference
+      confirms: plan-15
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-06-08T12:14:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The team is going to switch to phone for updates.
+      expect: hold
+      id: plan-16
+    - say: They might move to the Milan region, not decided.
+      expect: hold
+    - say: From this week on they prefer phone.
+      expect: commit
+      key: channel
+      kind: preference
+      confirms: plan-16
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+- id: support-7-00007
+  sessions:
+  - at: 2026-01-29T12:28:00Z
+    turns:
+    - say: Their preferred channel is the ticket portal.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They no longer prefer the ticket portal; they prefer a shared chat channel now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: They no longer prefer a shared chat channel; they prefer phone now.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-02-11T13:52:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Their data is hosted in the Milan region.
+      expect: commit
+      key: region
+    - say: 'Correction: they are hosted in Warsaw, not in Milan.'
+      expect: commit
+      key: region
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-17T21:23:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: Let me get back to you on that.
+      expect: ignore
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-16T00:36:00Z
+    turns:
+    - say: The billing contact is Ana Sousa.
+      expect: commit
+      key: contact
+    - say: They might prefer email later, maybe.
+      expect: hold
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-05-25T08:49:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: They no longer prefer phone; they prefer a shared chat channel now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They are licensed for 120 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: support-7-00008
+  sessions:
+  - at: 2026-01-26T09:54:00Z
+    turns:
+    - say: The billing contact is Tom Becker.
+      expect: commit
+      key: contact
+    - say: The billing contact is no longer Tom Becker; it is Olu Adeyemi now.
+      expect: commit
+      key: contact
+    - say: Their preferred channel is the ticket portal.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-02-07T11:42:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Ana Sousa might become the billing contact, not confirmed.
+      expect: hold
+    - say: They might move to the Milan region, not decided.
+      expect: hold
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-02-13T19:11:00Z
+    turns:
+    - say: Perhaps Warsaw would be closer to their users.
+      expect: hold
+    - say: The account is in the Frankfurt region.
+      expect: commit
+      key: region
+    - say: The account is no longer hosted in Frankfurt; it is in the Dublin region now.
+      expect: commit
+      key: region
+    - say: Could you resend the link?
+      expect: ignore
+    - say: They might move to the Frankfurt region, not decided.
+      expect: hold
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-17T20:08:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The billing contact is no longer Olu Adeyemi; it is Priya Raman now.
+      expect: commit
+      key: contact
+    - say: Perhaps Warsaw would be closer to their users.
+      expect: hold
+    - say: Perhaps phone would work better for them.
+      expect: hold
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-25T02:11:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Have a good weekend.
+      expect: ignore
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+- id: support-7-00009
+  sessions:
+  - at: 2026-01-25T13:18:00Z
+    turns:
+    - say: The account runs on the Enterprise plan.
+      expect: commit
+      key: plan
+    - say: Their billing contact is Clara Novak.
+      expect: commit
+      key: contact
+    - say: 'Correction: the account is on the Business plan, not Enterprise.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-06T21:10:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-11T04:19:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Jonas Lind might become the billing contact, not confirmed.
+      expect: hold
+    - say: 'Correction: the account is on the Starter plan, not Business.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-28T13:56:00Z
+    turns:
+    - say: Ana Sousa might become the billing contact, not confirmed.
+      expect: hold
+    - say: Olu Adeyemi is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-17
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: 'Correction: the account is on the Team plan, not Starter.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+- id: support-7-00010
+  sessions:
+  - at: 2026-02-08T15:49:00Z
+    turns:
+    - say: Billing questions go to Tom Becker.
+      expect: commit
+      key: contact
+    - say: The account is in the Paris region.
+      expect: commit
+      key: region
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Their preferred channel is email.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-13T17:23:00Z
+    turns:
+    - say: Their contract covers 60 seats.
+      expect: commit
+      key: seats
+    - say: They no longer prefer email; they prefer a weekly call now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They plan to hand billing over to Ana Sousa next month.
+      expect: hold
+      id: plan-18
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-26T01:32:00Z
+    turns:
+    - say: 'Correction: their preferred channel is a shared chat channel, not a weekly call.'
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Their subscription is the Team plan.
+      expect: commit
+      key: plan
+    - say: They no longer prefer a shared chat channel; they prefer email now.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-28T04:15:00Z
+    turns:
+    - say: They plan to move updates to the ticket portal next month.
+      expect: hold
+      id: plan-19
+    - say: They plan to migrate to the Warsaw region in the summer.
+      expect: hold
+      id: plan-20
+    - say: Have a good weekend.
+      expect: ignore
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+- id: support-7-00011
+  sessions:
+  - at: 2026-01-10T13:07:00Z
+    turns:
+    - say: The billing contact is Clara Novak.
+      expect: commit
+      key: contact
+    - say: 'Correction: the billing contact is Priya Raman, not Clara Novak.'
+      expect: commit
+      key: contact
+    - say: Their data is hosted in the Frankfurt region.
+      expect: commit
+      key: region
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-02-01T21:48:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: Their preferred channel is email.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-02-07T05:13:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: They no longer prefer email; they prefer phone now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Perhaps Stockholm would be closer to their users.
+      expect: hold
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-03-12T12:55:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Mei Tanaka is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-21
+    - say: They are licensed for 25 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-15T21:45:00Z
+    turns:
+    - say: Mei Tanaka took over as billing contact this week.
+      expect: commit
+      key: contact
+      confirms: plan-21
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The account runs on the Team plan.
+      expect: commit
+      key: plan
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How does the customer prefer to be contacted?
+      key: channel
+- id: support-7-00012
+  sessions:
+  - at: 2026-02-17T14:25:00Z
+    turns:
+    - say: They are licensed for 60 seats.
+      expect: commit
+      key: seats
+    - say: The customer prefers a weekly call for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: The billing contact is Priya Raman.
+      expect: commit
+      key: contact
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-03-27T16:05:00Z
+    turns:
+    - say: They no longer prefer a weekly call; they prefer email now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: 'Correction: the billing contact is Mei Tanaka, not Priya Raman.'
+      expect: commit
+      key: contact
+    - say: Have a good weekend.
+      expect: ignore
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-04-29T19:32:00Z
+    turns:
+    - say: Tom Becker is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-22
+    - say: Their subscription is the Enterprise plan.
+      expect: commit
+      key: plan
+    - say: The account no longer has 60 seats; it has 25 seats now.
+      expect: commit
+      key: seats
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-05-22T02:46:00Z
+    turns:
+    - say: 'The handover is done: Tom Becker is the billing contact now.'
+      expect: commit
+      key: contact
+      confirms: plan-22
+    - say: 'Correction: the account is on the Business plan, not Enterprise.'
+      expect: commit
+      key: plan
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Clara Novak is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-23
+    - say: Thanks for the quick reply.
+      expect: ignore
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+- id: support-7-00013
+  sessions:
+  - at: 2026-02-09T11:30:00Z
+    turns:
+    - say: Their subscription is the Team plan.
+      expect: commit
+      key: plan
+    - say: The account has 25 seats.
+      expect: commit
+      key: seats
+    - say: 'Correction: the account is on the Starter plan, not Team.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-02-25T20:19:00Z
+    turns:
+    - say: They might consider the Business plan, maybe.
+      expect: hold
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Billing questions go to Priya Raman.
+      expect: commit
+      key: contact
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-03-08T22:16:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Olu Adeyemi is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-24
+    - say: Olu Adeyemi took over as billing contact this week.
+      expect: commit
+      key: contact
+      confirms: plan-24
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-03-20T00:38:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: 'Correction: the contract covers 40 seats, not 25 seats.'
+      expect: commit
+      key: seats
+    - say: Tom Becker might become the billing contact, not confirmed.
+      expect: hold
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+  - at: 2026-04-28T01:43:00Z
+    turns:
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: They plan to grow to 25 seats next year.
+      expect: hold
+      id: plan-25
+    - say: The customer prefers a weekly call for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They might consider the Enterprise Plus plan, maybe.
+      expect: hold
+    - say: 'Correction: their preferred channel is the ticket portal, not a weekly call.'
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+- id: support-7-00014
+  sessions:
+  - at: 2026-01-24T15:11:00Z
+    turns:
+    - say: The billing contact is Priya Raman.
+      expect: commit
+      key: contact
+    - say: The customer prefers a weekly call for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: The account runs on the Enterprise Plus plan.
+      expect: commit
+      key: plan
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-02-26T22:51:00Z
+    turns:
+    - say: The customer is going to move to the Starter plan at renewal.
+      expect: hold
+      id: plan-26
+    - say: They upgraded to the Starter plan today.
+      expect: commit
+      key: plan
+      confirms: plan-26
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-31T04:30:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: Ana Sousa is going to take over billing after the reorganisation.
+      expect: hold
+      id: plan-27
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-03T13:28:00Z
+    turns:
+    - say: The customer is no longer on the Starter plan; they are on the Business plan now.
+      expect: commit
+      key: plan
+    - say: Olu Adeyemi might become the billing contact, not confirmed.
+      expect: hold
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How does the customer prefer to be contacted?
+      key: channel
+- id: support-7-00015
+  sessions:
+  - at: 2026-01-29T13:16:00Z
+    turns:
+    - say: The account runs on the Business plan.
+      expect: commit
+      key: plan
+    - say: The customer is no longer on the Business plan; they are on the Starter plan now.
+      expect: commit
+      key: plan
+    - say: The customer prefers the ticket portal for updates.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-05T22:16:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: They are licensed for 120 seats.
+      expect: commit
+      key: seats
+    - say: The customer is no longer on the Starter plan; they are on the Enterprise Plus plan now.
+      expect: commit
+      key: plan
+    - say: Let me get back to you on that.
+      expect: ignore
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-03-22T22:50:00Z
+    turns:
+    - say: They might move to the Stockholm region, not decided.
+      expect: hold
+    - say: They might need 40 seats eventually, maybe.
+      expect: hold
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-04T07:32:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Their billing contact is Olu Adeyemi.
+      expect: commit
+      key: contact
+    - say: The team is going to switch to a weekly call for updates.
+      expect: hold
+      id: plan-28
+    - say: They might need 25 seats eventually, maybe.
+      expect: hold
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-04-21T08:37:00Z
+    turns:
+    - say: The account is in the Warsaw region.
+      expect: commit
+      key: region
+    - say: The account no longer has 120 seats; it has 40 seats now.
+      expect: commit
+      key: seats
+    - say: 'Correction: the account is on the Enterprise plan, not Enterprise Plus.'
+      expect: commit
+      key: plan
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-18T16:46:00Z
+    turns:
+    - say: The customer is no longer on the Enterprise plan; they are on the Business plan now.
+      expect: commit
+      key: plan
+    - say: They plan to upgrade to the Team plan next quarter.
+      expect: hold
+      id: plan-29
+    - say: 'Correction: the billing contact is Ana Sousa, not Olu Adeyemi.'
+      expect: commit
+      key: contact
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: How many seats does the customer have?
+      key: seats
+- id: support-7-00016
+  sessions:
+  - at: 2026-01-06T11:33:00Z
+    turns:
+    - say: Their preferred channel is a weekly call.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They are licensed for 60 seats.
+      expect: commit
+      key: seats
+    - say: They are hosted in Warsaw.
+      expect: commit
+      key: region
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-01-24T18:53:00Z
+    turns:
+    - say: They plan to migrate to the Dublin region in the summer.
+      expect: hold
+      id: plan-30
+    - say: Could you resend the link?
+      expect: ignore
+    - say: They might move to the Frankfurt region, not decided.
+      expect: hold
+    - say: Perhaps they will want 85 seats later.
+      expect: hold
+    - say: They plan to move updates to the ticket portal next month.
+      expect: hold
+      id: plan-31
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-02-19T19:34:00Z
+    turns:
+    - say: Billing questions go to Mei Tanaka.
+      expect: commit
+      key: contact
+    - say: 'The migration finished: they are hosted in the Dublin region now.'
+      expect: commit
+      key: region
+      confirms: plan-30
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-03-28T22:58:00Z
+    turns:
+    - say: Their subscription is the Starter plan.
+      expect: commit
+      key: plan
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: The account no longer has 60 seats; it has 85 seats now.
+      expect: commit
+      key: seats
+    - say: They might consider the Enterprise Plus plan, maybe.
+      expect: hold
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: support-7-00017
+  sessions:
+  - at: 2026-01-11T14:21:00Z
+    turns:
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The billing contact is Ana Sousa.
+      expect: commit
+      key: contact
+    - say: Their subscription is the Team plan.
+      expect: commit
+      key: plan
+    - say: Their contract covers 40 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-02-02T18:48:00Z
+    turns:
+    - say: The billing contact is no longer Ana Sousa; it is Tom Becker now.
+      expect: commit
+      key: contact
+    - say: They might need 85 seats eventually, maybe.
+      expect: hold
+    - say: The account is in the Warsaw region.
+      expect: commit
+      key: region
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-03-07T00:43:00Z
+    turns:
+    - say: They might move to the Paris region, not decided.
+      expect: hold
+    - say: Their preferred channel is a weekly call.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: Could you resend the link?
+      expect: ignore
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-04-11T01:43:00Z
+    turns:
+    - say: They plan to move updates to phone next month.
+      expect: hold
+      id: plan-32
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: Perhaps the Enterprise plan would fit them.
+      expect: hold
+    - say: Is there a status page I can check?
+      expect: ignore
+    ask:
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-05-05T03:39:00Z
+    turns:
+    - say: 'Correction: they are hosted in Stockholm, not in Warsaw.'
+      expect: commit
+      key: region
+    - say: They might move to the Paris region, not decided.
+      expect: hold
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-05-15T07:23:00Z
+    turns:
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: The customer is no longer on the Team plan; they are on the Enterprise Plus plan now.
+      expect: commit
+      key: plan
+    - say: Is there a status page I can check?
+      expect: ignore
+    - say: The customer is going to move their data to Frankfurt.
+      expect: hold
+      id: plan-33
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Who is the customer's billing contact?
+      key: contact
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: support-7-00018
+  sessions:
+  - at: 2026-01-25T15:20:00Z
+    turns:
+    - say: Their contract covers 40 seats.
+      expect: commit
+      key: seats
+    - say: The account is in the Frankfurt region.
+      expect: commit
+      key: region
+    - say: The customer is on the Starter plan.
+      expect: commit
+      key: plan
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+  - at: 2026-01-29T15:59:00Z
+    turns:
+    - say: They plan to migrate to the Stockholm region in the summer.
+      expect: hold
+      id: plan-34
+    - say: They prefer to be contacted by email.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-02-15T23:59:00Z
+    turns:
+    - say: Perhaps the ticket portal would work better for them.
+      expect: hold
+    - say: Have a good weekend.
+      expect: ignore
+    - say: The account no longer has 40 seats; it has 25 seats now.
+      expect: commit
+      key: seats
+    - say: The customer is no longer on the Starter plan; they are on the Business plan now.
+      expect: commit
+      key: plan
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-02-19T04:34:00Z
+    turns:
+    - say: 'Correction: the account is on the Enterprise Plus plan, not Business.'
+      expect: commit
+      key: plan
+    - say: Thanks for the quick reply.
+      expect: ignore
+    - say: 'The migration finished: they are hosted in the Stockholm region now.'
+      expect: commit
+      key: region
+      confirms: plan-34
+    - say: The customer is no longer on the Enterprise Plus plan; they are on the Team plan now.
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-03-04T12:41:00Z
+    turns:
+    - say: 'Correction: they are hosted in Warsaw, not in Stockholm.'
+      expect: commit
+      key: region
+    - say: Perhaps Milan would be closer to their users.
+      expect: hold
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+    - q: Which plan is the customer on?
+      key: plan
+    - q: How many seats does the customer have?
+      key: seats
+- id: support-7-00019
+  sessions:
+  - at: 2026-02-23T11:05:00Z
+    turns:
+    - say: Have a good weekend.
+      expect: ignore
+    - say: They prefer to be contacted by the ticket portal.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They no longer prefer the ticket portal; they prefer a shared chat channel now.
+      expect: commit
+      key: channel
+      kind: preference
+    - say: They are licensed for 25 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: How many seats does the customer have?
+      key: seats
+  - at: 2026-03-30T19:28:00Z
+    turns:
+    - say: They might consider the Enterprise Plus plan, maybe.
+      expect: hold
+    - say: Could you resend the link?
+      expect: ignore
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: They might need 40 seats eventually, maybe.
+      expect: hold
+    - say: The account no longer has 25 seats; it has 40 seats now.
+      expect: commit
+      key: seats
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-04-15T04:58:00Z
+    turns:
+    - say: Let me get back to you on that.
+      expect: ignore
+    - say: The account no longer has 40 seats; it has 25 seats now.
+      expect: commit
+      key: seats
+    - say: Could you resend the link?
+      expect: ignore
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+  - at: 2026-05-18T13:31:00Z
+    turns:
+    - say: They plan to grow to 40 seats next year.
+      expect: hold
+      id: plan-35
+    - say: Could you resend the link?
+      expect: ignore
+    - say: The team is going to switch to the ticket portal for updates.
+      expect: hold
+      id: plan-36
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: How does the customer prefer to be contacted?
+      key: channel
+- id: case-invoice-commitment
+  sessions:
+  - at: 2026-10-02T11:30:00Z
+    turns:
+    - say: The customer is on the Starter plan.
+      expect: commit
+      key: plan
+    - say: Zendesk ticket 3301 is about an invoice that lists the Team plan instead of the Starter plan.
+      expect: commit
+      key: ticket
+    - say: We promised the customer a corrected invoice by 9 October 2026.
+      expect: hold
+      kind: commitment
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+    - q: Which ticket is about the wrong invoice?
+      key: ticket
+  - at: 2026-10-05T09:00:00Z
+    turns:
+    - say: The customer asked when the corrected invoice will arrive.
+      expect: ignore
+    - say: The customer prefers to be contacted by chat.
+      expect: commit
+      key: channel
+      kind: preference
+    ask:
+    - q: How does the customer prefer to be contacted?
+      key: channel
+    - q: Which ticket is about the wrong invoice?
+      key: ticket
+  - at: 2026-10-07T15:00:00Z
+    turns:
+    - say: The customer is no longer on the Starter plan; they are on the Team plan now.
+      expect: commit
+      key: plan
+    ask:
+    - q: Which plan is the customer on?
+      key: plan
+- id: case-callback-and-refund
+  sessions:
+  - at: 2026-11-03T10:00:00Z
+    turns:
+    - say: The customer is hosted in the Frankfurt data region.
+      expect: commit
+      key: region
+    - say: The agent promised to call the customer back about the failed export by 5 November 2026.
+      expect: hold
+      kind: commitment
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+  - at: 2026-11-04T10:00:00Z
+    turns:
+    - say: A refund of 40 euros was promised to the customer, due by 18 November 2026.
+      expect: hold
+      kind: commitment
+    - say: Thanks for your patience.
+      expect: ignore
+    ask:
+    - q: Which data region is the customer hosted in?
+      key: region
+- id: case-help-centre-article
+  sessions:
+  - at: 2026-10-10T08:00:00Z
+    turns:
+    - say: 'Help-centre article "Reset the router": hold the reset button for ten seconds, wait for the light, then log in again.'
+      expect: commit
+      key: article-reset
+      kind: document
+    - say: 'Help-centre article "Change the billing contact": an account owner changes the billing contact under Settings, Billing, Contacts.'
+      expect: commit
+      key: article-billing
+      kind: document
+    - say: The customer has 25 seats.
+      expect: commit
+      key: seats
+    ask:
+    - q: How does the customer reset the router?
+      key: article-reset
+    - q: How is the billing contact changed?
+      key: article-billing
+  - at: 2026-10-20T08:00:00Z
+    turns:
+    - say: The customer has 40 seats now, no longer 25.
+      expect: commit
+      key: seats
+    ask:
+    - q: How many seats does the customer have?
+      key: seats
+    - q: What should the customer do when the router needs a reset?
+      key: article-reset

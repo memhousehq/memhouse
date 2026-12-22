@@ -1908,6 +1908,15 @@ pub(crate) async fn policy_base_on(tx: &mut sqlx::PgConnection, tenant: &str) ->
     .transpose()
 }
 
+/// Mark the regression gate's replays of a change as passed, in the change's transaction. One
+/// that an erasure has removed stays removed.
+pub(crate) async fn gate_passed_on(tx: &mut sqlx::PgConnection, tenant: &str, replays: &[Uuid]) -> anyhow::Result<()> {
+    if !replays.is_empty() {
+        sqlx::query("UPDATE mh_eval_run SET run = jsonb_set(run, '{gate_passed}', 'true') WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(replays).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn suite_put_on(tx: &mut sqlx::PgConnection, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO mh_eval_suite (tenant, name, hash, suite, created_by, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
@@ -3019,6 +3028,16 @@ impl Store for PgStore {
             .await?)
     }
 
+    async fn subjects_sampled(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT subject FROM mh_memory WHERE tenant = $1 AND status <> 'quarantined' AND kind <> 'working' GROUP BY subject ORDER BY max(created_at) DESC LIMIT $2",
+        )
+        .bind(tenant)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn representations(&self, tenant: &str, id: Uuid) -> anyhow::Result<(Option<Structured>, Vec<CodeRef>)> {
         let structured = sqlx::query("SELECT s.record_type, s.attrs FROM mh_structured s JOIN mh_memory m ON m.id = s.memory_id WHERE m.tenant = $1 AND s.memory_id = $2")
             .bind(tenant)
@@ -3071,6 +3090,16 @@ impl Store for PgStore {
         let body: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&self.pool).await?;
         Ok(body.map(serde_json::from_value).transpose()?)
+    }
+
+    async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
+        let bodies: Vec<serde_json::Value> = sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND at >= $2 ORDER BY at DESC, id DESC LIMIT $3")
+            .bind(tenant)
+            .bind(since)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        bodies.into_iter().map(|b| Ok(serde_json::from_value(b)?)).collect()
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
@@ -3623,12 +3652,26 @@ impl Store for PgStore {
         sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, tenant).await?;
+        // Under the tenant's lock, which every suite and policy write takes: nothing changes
+        // between these conditions and the approval.
+        if let Some(gate) = gate {
+            let now: Vec<(String, String)> = sqlx::query_as("SELECT name, hash FROM mh_eval_suite WHERE tenant = $1").bind(tenant).fetch_all(&mut *tx).await?;
+            if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
+                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+            }
+            if let Some(base) = gate.compared_with {
+                if policy_base_on(&mut tx, tenant).await? != base {
+                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                }
+            }
+        }
         if !policy_approve_on(&mut tx, tenant, version, approver, compiled).await? {
             return Ok(false);
         }
+        gate_passed_on(&mut tx, tenant, gate.map_or(&[], |g| &g.replays)).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -3778,14 +3821,15 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         let row = sqlx::query(
             "SELECT run FROM mh_eval_run WHERE tenant = $1 AND suite = $2 AND suite_hash = $3 AND (run ->> 'gate_passed') IS DISTINCT FROM 'false' \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
+             AND coalesce((run -> 'fingerprint' ->> 'scoring')::bigint, 0) = $4 ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(tenant)
         .bind(suite)
         .bind(suite_hash)
+        .bind(i64::from(scoring))
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| Ok(serde_json::from_value(r.try_get("run")?)?)).transpose()

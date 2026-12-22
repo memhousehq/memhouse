@@ -17,7 +17,12 @@
 //!   registered again over the template's, is neither replaced nor removed), and a policy
 //!   the operator activated itself (the package's exact spec) survives the install's rollback;
 //! - `template_tenant_bound` (TPL-01, GOV-02): installing, upgrading or rolling back a
-//!   template for one tenant changes nothing for another.
+//!   template for one tenant changes nothing for another;
+//! - `template_ships_starter_suite` (TPL-08): each of the built-in `support`, `sales` and
+//!   `success` packages registers its starter suite at install, as the install's own; the
+//!   regression gate replays it at the next policy approval, refuses a policy that degrades
+//!   the template's cases and passes one that does not; an upgrade and a rollback replace
+//!   it only while it is the template's own.
 
 use crate::gov2_checks::{engine_on, scratched, verdict};
 use crate::governance::{check, Check};
@@ -53,6 +58,12 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "TPL-01 / GOV-02 (G24)",
             "Installing, upgrading or rolling back a template for one tenant changes no install, policy, suite or guidance of another tenant",
             scratched(engine, "tplten", tenant_bound).await,
+        ),
+        (
+            "template_ships_starter_suite",
+            "TPL-08 / QUAL-05 (G24)",
+            "Installing the built-in support, sales or success template registers its starter suite as the install's own (the generated conversations and the template's cases, byte for byte what the package holds); at the next policy approval the regression gate replays it, refuses a policy that degrades the template's cases (corrections that no longer replace a deal stage, a plan or a renewal date; for support, commitments no longer held) and approves one that does not; an upgrade replaces the suite and a rollback brings it back, and one the tenant registered over it is neither replaced nor removed",
+            scratched(engine, "tplstart", ships_starter_suite).await,
         ),
     ];
     list.into_iter()
@@ -621,5 +632,199 @@ async fn tenant_bound(base: &Engine, url: String) -> Outcome {
         problems,
         format!("{steps} of {steps} steps left the other tenant unchanged"),
         "installs, an upgrade and rollbacks for one tenant changed no install, policy version, running policy, suite or audit event of the other",
+    )
+}
+
+/// A spec made from a package's own policy with one change: the settings a template brings
+/// stay, so what the gate compares is that change alone.
+fn spec_with(package: &Package, tenant: &str, name: &str, change: impl FnOnce(&mut serde_json::Value)) -> anyhow::Result<memhouse_core::policy::PolicySpec> {
+    let spec = package.policy_spec(tenant)?.ok_or_else(|| anyhow::anyhow!("{} has no policy", package.id()))?;
+    let mut v = serde_json::to_value(&spec)?;
+    v["name"] = name.into();
+    change(&mut v);
+    Ok(serde_json::from_value(v)?)
+}
+
+/// The counts of a starter's replay over the template's own cases: the conversations after
+/// the generated ones.
+fn case_counts(run: &memhouse_core::eval::EvalRun) -> memhouse_core::eval::EvalCounts {
+    let mut sum = memhouse_core::eval::EvalCounts::default();
+    for c in run.per_conversation.iter().skip(crate::starter::CONVERSATIONS) {
+        sum.add(c);
+    }
+    sum
+}
+
+/// TPL-08: a built-in template ships a starter suite that gates the tenant's policy changes
+/// from the install on.
+async fn ships_starter_suite(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |c| c.eval.gate = true).await?;
+    let mut problems = vec![];
+    let (mut replays, mut refused, mut approved) = (0usize, 0usize, 0usize);
+    for template in crate::starter::TEMPLATES {
+        let tenant = format!("starter-{template}");
+        let tenant = tenant.as_str();
+        let name = format!("{template}.{}", crate::starter::NAME);
+        let builtin = memhouse_core::templates::packages().iter().find(|p| p.name() == template).ok_or_else(|| anyhow::anyhow!("no built-in {template} package"))?;
+        let Some(shipped) = builtin.suites().iter().find(|s| s.name == name) else {
+            problems.push(format!("the built-in {template} package ships no suite named {name}"));
+            continue;
+        };
+        // What the package holds is what the generator and the cases give (the bench crate's
+        // unit test holds the file to it; here it is the suite as the binary carries it).
+        let mut expected = crate::starter::suite(template)?;
+        expected.name = name.clone();
+        if *shipped != expected {
+            problems.push(format!("{name} in the binary is not the suite the generator and the cases give"));
+        }
+
+        // 1. The install registers it, as the install's own, under the operator's name.
+        let installed = e.template_install(tenant, builtin, "ops:ada", STRICT).await?;
+        let registered = e.store.eval_suites(tenant).await?;
+        let row = e.template_active(tenant).await?;
+        if installed.suites_registered != [name.clone()]
+            || registered.len() != 1
+            || registered[0].name != name
+            || registered[0].hash != shipped.hash()
+            || registered[0].created_by != "ops:ada"
+            || row.as_ref().map(|r| r.suites.iter().map(|s| s.hash()).collect::<Vec<_>>()) != Some(vec![shipped.hash()])
+        {
+            problems.push(format!(
+                "{template}: after the install the registered suites are {:?}",
+                registered.iter().map(|s| (&s.name, &s.hash[..12], &s.created_by)).collect::<Vec<_>>()
+            ));
+        }
+        if !events(&e, tenant, "eval.suite_put").await?.iter().any(|(by, d)| by == "ops:ada" && d["suite"] == name.as_str() && d["hash"] == shipped.hash().as_str()) {
+            problems.push(format!("{template}: the install wrote no eval.suite_put event for {name}"));
+        }
+        // No policy was running before, so the install's own approval had nothing to replay.
+        if !e.store.eval_runs(tenant, Some(&name), 50).await?.is_empty() {
+            problems.push(format!("{template}: the install replayed the suite it brought"));
+        }
+        let under_template = e.policy_for(tenant).await?.version.clone();
+
+        // 2. A policy that degrades the template's cases is refused by the gate, which
+        // replayed the starter under the running policy and under the candidate.
+        let breaking = spec_with(builtin, tenant, "ops-keep-everything", |v| v["write_gate"] = serde_json::json!({ "corrections": false }))?;
+        let p = e.policy_propose(tenant, &breaking, "ops:ada", Some("keep every statement")).await?;
+        match e.policy_approve(tenant, p.version, "ops:bo").await {
+            Ok(c) => problems.push(format!("{template}: a policy that stops corrections from replacing what they correct was approved as {}", c.version)),
+            Err(err) => {
+                refused += 1;
+                let text = format!("{err:#}");
+                if !text.contains("regression gate failed") || !text.contains(&name) || !text.contains("stale_rate") {
+                    problems.push(format!("{template}: the refusal does not name the starter suite and what degraded: {text}"));
+                }
+            }
+        }
+        if e.policy_for(tenant).await?.version != under_template {
+            problems.push(format!("{template}: the refused policy changed what runs"));
+        }
+        let runs = e.store.eval_runs(tenant, Some(&name), 50).await?;
+        let of = |version: &str| runs.iter().find(|r| r.policy_version == version && r.suite_hash == shipped.hash());
+        let reference = of(&under_template);
+        let worse = runs.iter().find(|r| r.gate_passed == Some(false));
+        match (reference, worse) {
+            (Some(reference), Some(worse)) if runs.len() == 2 => {
+                let (before, after) = (case_counts(reference), case_counts(worse));
+                // The template's own cases are what went stale: the deal stage, the plan, the
+                // renewal date and the seats that a correction no longer replaces.
+                if before.corrected_questions == 0 || after.stale_returned <= before.stale_returned {
+                    problems.push(format!(
+                        "{template}: the template's cases did not degrade under the refused policy ({} of {} stale answers before, {} of {} after)",
+                        before.stale_returned, before.corrected_questions, after.stale_returned, after.corrected_questions
+                    ));
+                }
+            }
+            _ => problems.push(format!("{template}: after a refused approval {} replays of {name} are stored; expected the running policy's and the candidate's", runs.len())),
+        }
+        replays += runs.len();
+
+        // 3. A policy that changes nothing the suite measures is approved; the running
+        // policy's replay is the one already stored.
+        let harmless = spec_with(builtin, tenant, "ops-eight-hits", |v| v["ranking"]["default_k"] = 8.into())?;
+        let p = e.policy_propose(tenant, &harmless, "ops:ada", None).await?;
+        match e.policy_approve(tenant, p.version, "ops:bo").await {
+            Ok(_) => approved += 1,
+            Err(err) => problems.push(format!("{template}: a policy that only changes the default number of hits was refused: {err:#}")),
+        }
+        let runs = e.store.eval_runs(tenant, Some(&name), 50).await?;
+        let gates = events(&e, tenant, "policy.gate").await?;
+        if runs.len() != 3 || gates.len() != 1 || gates[0].1["passed"] != true {
+            problems.push(format!("{template}: after the approval {} replays and {} policy.gate events", runs.len(), gates.len()));
+        }
+        replays += 1;
+
+        // 4. Support only: a policy that stops holding commitments commits the promises of
+        // the template's cases, and the gate refuses it for that.
+        if template == "support" {
+            let unheld = spec_with(builtin, tenant, "ops-no-hold", |v| {
+                v["ranking"]["default_k"] = 8.into();
+                if let Some(types) = v.get_mut("types").and_then(|t| t.as_object_mut()) {
+                    types.remove("commitment");
+                }
+            })?;
+            let p = e.policy_propose(tenant, &unheld, "ops:ada", None).await?;
+            match e.policy_approve(tenant, p.version, "ops:bo").await {
+                Ok(c) => problems.push(format!("support: a policy that no longer holds commitments was approved as {}", c.version)),
+                Err(err) => {
+                    refused += 1;
+                    let text = format!("{err:#}");
+                    if !text.contains("regression gate failed") || !text.contains("contamination_rate") {
+                        problems.push(format!("support: the refusal of a policy without the hold does not report the contamination: {text}"));
+                    }
+                }
+            }
+            let runs = e.store.eval_runs(tenant, Some(&name), 50).await?;
+            let committed: Vec<u64> = runs.iter().filter(|r| r.gate_passed == Some(false)).map(|r| case_counts(r).held_committed).collect();
+            let held = runs.iter().filter(|r| r.gate_passed != Some(false)).map(|r| case_counts(r).held_committed).max();
+            if held != Some(0) || !committed.iter().any(|n| *n > 0) {
+                problems.push(format!("support: promises committed in the cases: {held:?} under the template's hold, {committed:?} under the refused policies"));
+            }
+            replays += 1;
+        }
+
+        // 5. Whose suite it is. An upgrade replaces the template's own suite and a rollback
+        // brings it back, byte for byte.
+        let next = package(template, "9.0.0", None, &[crate::starter::NAME, "extra"], None)?;
+        let theirs = next.suites().iter().find(|s| s.name == name).map(|s| s.hash()).unwrap_or_default();
+        e.template_upgrade(tenant, &next, "ops:ada", ALLOWED).await?;
+        let now: BTreeMap<String, String> = e.store.eval_suites(tenant).await?.into_iter().map(|s| (s.name, s.hash)).collect();
+        if now.get(&name) != Some(&theirs) || !now.contains_key(&format!("{template}.extra")) || now.len() != 2 || theirs == shipped.hash() {
+            problems.push(format!("{template}: after an upgrade the suites are {:?}", now.keys().collect::<Vec<_>>()));
+        }
+        let back = e.template_rollback(tenant, template, "ops:ada").await?;
+        let now: BTreeMap<String, String> = e.store.eval_suites(tenant).await?.into_iter().map(|s| (s.name, s.hash)).collect();
+        if now.len() != 1 || now.get(&name) != Some(&shipped.hash()) || back.suites_removed != [format!("{template}.extra")] || !back.suites_kept.is_empty() {
+            problems.push(format!("{template}: after the rollback the suites are {:?}", now.keys().collect::<Vec<_>>()));
+        }
+        // One the tenant registered over it is the tenant's own: an upgrade that would
+        // replace it is refused and changes nothing, and a rollback leaves it and says so.
+        let mut own = shipped.clone();
+        own.description = "The tenant's own version.".into();
+        e.eval_suite_put(tenant, &own, "ops:eve").await?;
+        let before = state(&e, tenant).await?;
+        refusal(
+            e.template_upgrade(tenant, &next, "ops:ada", ALLOWED).await,
+            &format!("{template}: an upgrade over a suite the tenant registered itself"),
+            "registered",
+            &mut problems,
+        );
+        if state(&e, tenant).await? != before {
+            problems.push(format!("{template}: the refused upgrade changed the tenant"));
+        }
+        let gone = e.template_rollback(tenant, template, "ops:ada").await?;
+        let now: BTreeMap<String, String> = e.store.eval_suites(tenant).await?.into_iter().map(|s| (s.name, s.hash)).collect();
+        if now.get(&name) != Some(&own.hash()) || gone.suites_kept.iter().map(|k| k.name.as_str()).collect::<Vec<_>>() != [name.as_str()] || gone.active.is_some() {
+            problems.push(format!("{template}: a rollback over the tenant's own suite left {:?} and reported {:?}", now.keys().collect::<Vec<_>>(), gone.suites_kept));
+        }
+    }
+    if e.store.audit_verify().await?.1.is_some() {
+        problems.push("the audit chain does not verify".into());
+    }
+    verdict(
+        problems,
+        format!("3 of 3 templates; {refused} degrading policies refused, {approved} approved, {replays} replays"),
+        "each built-in template registered its starter suite as its own; the gate replayed it at the next approval, refused the policy that degraded the template's cases and approved the one that did not; an upgrade and a rollback replaced only the template's own suite",
     )
 }
