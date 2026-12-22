@@ -3828,6 +3828,14 @@ hosted checks; what changed:
     change itself is covered by the engine test, not by a hand run) and its rollback; `eval sample`, `eval add` and `eval run` on a tenant of four records; and
     `eval add bench/samples/support-500.yaml` with `eval run` under the installed support
     template (79 s, storage F1 95.5, retrieval F1 93.0, as the benchmark run).
+  - **From the pull request's review (22 December 2026).** An ordinary policy approval is now
+    written only while the tenant's suites and running policy are what its gate read, checked
+    in the approval's transaction (a suite registered in between, a starter for one, was not
+    replayed); a stored replay names the scoring it was made with, and one scored another way
+    is not a reference; a scratch tenant is noted before a replay's first write, and what a
+    killed replay left is erased once it is a day old; `eval sample` finds subjects that have
+    only held records, and leaves no partial file. Each has a test, and the store kit's
+    `template_installs` check holds an adapter to the approval's conditions.
   - **Not done, not verified.** The benchmark guard was not run on the rebuilt change (on the
     first branch it passed at T2 on 14 December 2026, the three new runs included); their
     baselines were written by hand from one run each of `memhouse bench run --template` on
