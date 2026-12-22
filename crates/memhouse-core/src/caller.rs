@@ -431,6 +431,9 @@ impl Caller {
         a.scope = req.scope.clone();
         let mut d = self.decide(&a).await?;
         self.with_grants(&mut d, &subject).await?;
+        // What was asked for, before this subject's decision narrows it: each org subject's
+        // decision is taken on the same request.
+        let (asked_kinds, asked_scope) = (req.kinds.clone().unwrap_or_default(), req.scope.clone());
         req.tenant = Some(d.tenant.clone());
         req.subject = Some(subject);
         req.scope = Some(d.scope.clone()).filter(|s| !s.is_empty());
@@ -439,17 +442,27 @@ impl Caller {
         }
         req.actor = Some(self.who.id().into());
         // TPL-02, the org partition: the subjects the policy names are searched too, each
-        // only when the authorizer lets this caller recall it, with that decision's labels.
+        // only when the authorizer lets this caller recall it, with that decision's labels,
+        // kinds and scope, and the grants given to the caller for that subject: neither a
+        // decision nor a grant about the customer says anything about another subject.
         // Not being let is not a refusal of this recall, so nothing is audited as one: the
         // caller asked for its subject and gets it.
         let policy = self.engine.policy_for(&d.tenant).await?;
         let mut org = vec![];
         for o in policy.policy.recall.org_subjects.iter().filter(|o| Some(*o) != req.subject.as_ref()) {
             let mut a = AccessRequest::new(Operation::Recall).subject(o);
-            a.kinds = req.kinds.clone().unwrap_or_default();
-            let od = self.engine.authorizer.authorize(&self.who, &a).await;
+            a.kinds = asked_kinds.clone();
+            a.scope = asked_scope.clone();
+            let mut od = self.engine.authorizer.authorize(&self.who, &a).await;
             if od.allowed && od.tenant == d.tenant {
-                org.push(crate::engine::OrgRead { subject: o.clone(), denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy) });
+                self.with_grants(&mut od, o).await?;
+                org.push(crate::engine::OrgRead {
+                    subject: o.clone(),
+                    denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy),
+                    kinds: od.kinds,
+                    scope: od.scope,
+                    shared_agents: od.shared_agents,
+                });
             }
         }
         let ctx = crate::engine::RecallContext {

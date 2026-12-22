@@ -359,3 +359,26 @@ async fn articles_are_pulled_only_when_asked_for() {
     assert_eq!(with.state.last.created, 1, "{:?}", with.state.last);
     assert_eq!(w.records(KB).await.len(), 1);
 }
+
+/// A `ref` names the provider by its name. The name given to another account after the first
+/// one was removed is no authority over what was promised about the first one's tickets.
+#[tokio::test]
+async fn another_account_under_the_same_name_settles_nothing_promised_before_it() {
+    let w = world().await;
+    w.add(&[]).await;
+    let user = w.account.create("user", json!({ "name": "Jo Marsh", "role": "end-user" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Invoice", "description": "Please help.", "status": "open", "priority": "normal" }));
+    w.account.set_owner("ticket", &ticket, &user);
+    w.sync().await;
+    let subject = format!("zendesk:user:{user}");
+    let bot = w.agent("agent:support-bot", &["zendesk:*"]).await;
+    let before = bot.remember(promise(&subject, "We will refund the March invoice.", Some(&ticket))).await.unwrap().id;
+
+    w.syncer.remove(None, "zendesk", "admin:test").await.unwrap();
+    w.add(&[]).await;
+    let after = bot.remember(promise(&subject, "We will send a corrected invoice.", Some(&ticket))).await.unwrap().id;
+    w.account.update("ticket", &ticket, json!({ "status": "solved" }));
+    assert_eq!(w.sync().await.state.last.settled, 1);
+    assert_eq!(commitment::state(&w.get(after).await), Some(CommitmentState::Fulfilled));
+    assert_eq!(commitment::state(&w.get(before).await), Some(CommitmentState::Open));
+}

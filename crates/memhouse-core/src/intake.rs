@@ -381,6 +381,9 @@ pub(crate) struct Item {
     /// Queued under another policy than the one in force now: what its writer was allowed to
     /// commit then says nothing about a gate that has since been raised.
     pub policy_changed: bool,
+    /// The new wording of a commitment that was held until fulfilled: held too, whatever the
+    /// policy in force says of new commitments.
+    pub stays_held: bool,
 }
 
 impl Item {
@@ -401,6 +404,7 @@ impl Item {
             confirms: vec![],
             signal: None,
             policy_changed: false,
+            stays_held: false,
         }
     }
 }
@@ -511,6 +515,38 @@ impl Engine {
             }
             v => v.clone(),
         })
+    }
+
+    /// Metadata, redacted like the content. The object a commitment names (`commitment.ref`)
+    /// is an identifier of the connector's system: a ticket number of ten digits reads as a
+    /// telephone number, and redacted it would name nothing. A reference in its strict form is
+    /// kept as it is when the other categories find nothing in it; anything they do find (a
+    /// card number, a credential, an address) is redacted there like everywhere (TR-TPL-05).
+    pub(crate) async fn redact_metadata(
+        &self,
+        policy: &CompiledPolicy,
+        kind: MemoryKind,
+        v: &serde_json::Value,
+        found: &mut Vec<String>,
+        keep_rejected: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let named = v.get("commitment").and_then(|c| c.get("ref")).filter(|_| kind == MemoryKind::Commitment);
+        if let (Some(raw), Some(r)) = (named, named.and_then(crate::commitment::CommitmentRef::parse)) {
+            let rules: Vec<String> = policy.policy.redaction.rules().into_iter().filter(|c| c.split(':').next() != Some("phone")).collect();
+            let mut clean = true;
+            for part in [&r.provider, &r.object, &r.id] {
+                let (text, hits) = self.pii.redact(part, &rules).await?;
+                clean &= hits.is_empty() && text == *part;
+            }
+            if clean {
+                let mut rest = v.clone();
+                rest["commitment"]["ref"] = serde_json::Value::Null;
+                let mut out = self.redact_value(policy, &rest, found, keep_rejected).await?;
+                out["commitment"]["ref"] = raw.clone();
+                return Ok(out);
+            }
+        }
+        self.redact_value(policy, v, found, keep_rejected).await
     }
 
     /// Stage 3: queue the proposal durably. A queue that is down refuses the write as retryable
@@ -771,6 +807,16 @@ impl Engine {
                 it.note = Some("rejected: a source of the promotion was deleted before it was written".into());
             }
         }
+        // A held commitment under a new wording (a reviewer's rephrasing) is held still, also
+        // when the policy in force no longer holds new ones: like the record it replaces, it
+        // carries its own mark, and only its connector says that it was done (TR-TPL-05).
+        for it in items.iter_mut() {
+            let m = &it.rec.memory;
+            let from = m.metadata.get("rephrased_from").and_then(|v| v.as_str()).and_then(|v| v.parse::<Uuid>().ok());
+            if let Some(from) = from.filter(|_| m.kind == MemoryKind::Commitment) {
+                it.stays_held = self.store.get(&p.tenant, from).await?.is_some_and(|o| o.subject == p.subject && crate::commitment::is_held(&o));
+            }
+        }
         self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
@@ -865,7 +911,7 @@ impl Engine {
             it.focus = Some(f);
             found.extend(more);
         }
-        m.metadata = self.redact_value(policy, &m.metadata, &mut found, true).await?;
+        m.metadata = self.redact_metadata(policy, m.kind, &m.metadata, &mut found, true).await?;
         if let Some(st) = &it.rec.structured {
             let attrs = self.redact_value(policy, &st.attrs, &mut found, true).await?;
             it.rec.structured = Some(Structured { attrs, record_type: st.record_type.clone() });
@@ -1037,8 +1083,9 @@ impl Engine {
                 // whoever wrote it and whatever the statement gate read it as. Quarantine and
                 // rejection stand. One that would also have waited for a reviewer (an
                 // untrusted source, a proposal under review) still does, as a promise.
-                if let Some(rules) = policy.of(MemoryKind::Commitment).commitments.as_ref().filter(|_| matches!(m.status, MemoryStatus::Committed | MemoryStatus::Candidate)) {
-                    crate::commitment::hold(m, rules, untrusted || reviewed);
+                let rules = policy.of(MemoryKind::Commitment).commitments.clone().or_else(|| it.stays_held.then(crate::policy::CommitmentRules::default));
+                if let Some(rules) = rules.filter(|_| matches!(m.status, MemoryStatus::Committed | MemoryStatus::Candidate)) {
+                    crate::commitment::hold(m, &rules, untrusted || reviewed);
                     let due = crate::commitment::due_at(m).map(crate::commitment::stamp).unwrap_or_default();
                     it.note = Some(if untrusted || reviewed {
                         format!("held as an open commitment, due {due}; it waits for a reviewer to accept it as a promise, and is fulfilled only when its connector confirms it (TR-TPL-05)")

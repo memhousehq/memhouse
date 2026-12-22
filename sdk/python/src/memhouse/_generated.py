@@ -2939,7 +2939,7 @@ class GeneratedClient:
     def recall(self, body: RecallRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> RecallResult:
         """Retrieve memories for a context.
 
-        Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt. Under a policy that holds commitments until they are fulfilled (1.16), the subject's open commitments and those that ran past their due date in the last 30 days are listed first, soonest due first, each marked by `commitment` on the hit (`open`, `expired`; a confirmed one found by the search says `fulfilled`): an open or expired commitment is not a fact. Where the policy names an org partition (`recall.org_subjects`), the organisation's knowledge is searched too for a caller who may recall those subjects, and its hits take the last places, marked `org`.
+        Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt. Under a policy that holds commitments until they are fulfilled (1.16), the subject's open commitments and those that expired as overdue in the last 30 days are listed first, soonest due first, each marked by `commitment` on the hit (`open`, `expired`; a confirmed one found by the search says `fulfilled`): an open or expired commitment is not a fact. Where the policy names an org partition (`recall.org_subjects`), the organisation's knowledge is searched too for a caller who may recall those subjects, and its hits take the last places, marked `org`.
 
         `POST /v1/recall`. Stability: stable.
 

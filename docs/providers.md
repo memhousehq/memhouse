@@ -346,6 +346,7 @@ After the object's facts are written, the sync settles the open commitments **li
 | Reported | The commitment becomes | Counted as |
 |---|---|---|
 | `fulfilled` | `committed`, with `fulfilled_at` (the object's last change, never later than now) and `fulfilled_by: { provider, object, id }`; event `commitment.fulfil` | `settled` |
+| `fulfilled`, for a commitment that still waits for a [reviewer](policy.md#commitments-held-until-fulfilled) | unchanged, with `confirmed_at` and `confirmed_by`: the reviewer's approval then fulfils it; event `commitment.confirm`. Taken back (`commitment.unconfirm`) when the object is opened again first | not counted |
 | the object deleted | `expired`, `expired_reason: "object_deleted"`, `cancelled_by`; event `commitment.expire` | `settled` |
 | nothing, for an object that fulfilled a commitment earlier (a solved ticket opened again) | unchanged, still fulfilled, with `reopened_at`; event `commitment.reopen`. Only commitments kept in the object's own (its owner's) subject are noted | `settled` |
 
@@ -353,12 +354,17 @@ After the object's facts are written, the sync settles the open commitments **li
   stored at that moment, so the authorizer decides it. A commitment in a subject the
   principal may not use is left as it is, the refusal is audited (`access.denied`) and
   counted as `denied`.
-- It is **one store transaction**: the status, the metadata and the audit event of every
-  commitment the event settles, or none. Each record is read again inside it: one that was
+- It is written in **store transactions of at most 200 commitments**: the status, the metadata
+  and the audit event of each of them together, or none. The page the event came in counts as
+  done only after the last one, so an event cut off between two is applied again and settles
+  the rest. Each record is read again inside it: one that was
   settled, expired or rejected since the sync looked is not changed. The transaction also
   looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
-- A commitment that already **expired** is not revived by a later confirmation.
+- A commitment that already **expired** is not revived by a later confirmation, and one
+  recorded about an object that was done before is settled when the object next changes.
+- Only commitments recorded **since the provider was added** are settled: a provider's name can
+  be given to another account after it was removed.
 - The engine's settle operation (`Engine::commitments_linked`, `Caller::commitments_settle`)
   is not Zendesk's: any provider that declares a settling type, with any kind of object,
   uses it.

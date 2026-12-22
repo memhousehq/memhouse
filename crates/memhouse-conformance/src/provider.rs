@@ -514,6 +514,16 @@ async fn settling_checks(fx: &dyn ProviderFixture, p: &dyn ContextProvider, d: &
     // The settlement of the object in the last state a drain handed over; `Err` when the
     // drain did not hand it over at all.
     let state = |changes: &[Change], id: &str| upserts(changes, object).get(id).map(|i| i.settles).ok_or_else(|| "not handed over".to_string());
+    // Every settlement of a drain, in order, with its object: the sync engine applies each as
+    // it comes, so one that a later change of the same object takes back has settled already.
+    let every = |changes: &[Change]| -> Vec<(ObjectRef, Settlement)> {
+        changes.iter().filter_map(|c| if let Change::Upsert(i) = c { Some((i.object.clone(), i.settles?)) } else { None }).collect()
+    };
+    // While nothing was settled since the drain before, there is none of any object.
+    let none = |what: &'static str, changes: &[Change]| match every(changes) {
+        v if v.is_empty() => Ok(()),
+        v => Err(format!("{what}: settlements came with it: {v:?}")),
+    };
     let outcome: anyhow::Result<Result<(), String>> = async {
         let mut cursor = cursor;
         let step = |what: &'static str, got: Result<Option<Settlement>, String>, want_settled: bool| match got {
@@ -524,13 +534,13 @@ async fn settling_checks(fx: &dyn ProviderFixture, p: &dyn ContextProvider, d: &
         let id = sf.create().await;
         let open = drain(p, cursor.clone(), 3).await?;
         cursor = open.cursor.clone();
-        if let Err(e) = step("created open", state(&open.changes, &id), false) {
+        if let Err(e) = step("created open", state(&open.changes, &id), false).and_then(|()| none("created open", &open.changes)) {
             return Ok(Err(e));
         }
         sf.touch(&id).await;
         let touched = drain(p, cursor.clone(), 3).await?;
         cursor = touched.cursor.clone();
-        if let Err(e) = step("changed while open", state(&touched.changes, &id), false) {
+        if let Err(e) = step("changed while open", state(&touched.changes, &id), false).and_then(|()| none("changed while open", &touched.changes)) {
             return Ok(Err(e));
         }
         sf.fulfil(&id).await;
@@ -540,26 +550,20 @@ async fn settling_checks(fx: &dyn ProviderFixture, p: &dyn ContextProvider, d: &
         if let Err(e) = step("settled", state(&done.changes, &id), true) {
             return Ok(Err(e));
         }
-        // A page can be replayed: the same settlement, not a second or a missing one.
+        // A page can be replayed: the same settlements, of the same objects, not a second or
+        // a missing one.
         let again = drain(p, from, 3).await?;
-        if state(&again.changes, &id) != state(&done.changes, &id) {
-            return Ok(Err("settled, pulled again from the same cursor: another settlement than the first time".into()));
+        if state(&again.changes, &id) != state(&done.changes, &id) || every(&again.changes) != every(&done.changes) {
+            return Ok(Err("settled, pulled again from the same cursor: other settlements than the first time".into()));
         }
-        // Nothing else was settled by it.
-        let others: Vec<String> = done
-            .changes
-            .iter()
-            .filter_map(|c| match c {
-                Change::Upsert(i) if i.settles.is_some() && !(i.object.object == object && i.object.id == id) => Some(format!("{} {}", i.object.object, i.object.id)),
-                _ => None,
-            })
-            .collect();
+        // Nothing else was settled by it, and it in no other way.
+        let others: Vec<_> = every(&done.changes).into_iter().filter(|(o, s)| !(o.object == object && o.id == id && s.outcome == Outcome::Fulfilled)).collect();
         if !others.is_empty() {
-            return Ok(Err(format!("settled one object, and settlements came for others: {others:?}")));
+            return Ok(Err(format!("settled one object, and other settlements came with it: {others:?}")));
         }
         sf.reopen(&id).await;
         let reopened = drain(p, cursor.clone(), 3).await?;
-        Ok(step("opened again", state(&reopened.changes, &id), false))
+        Ok(step("opened again", state(&reopened.changes, &id), false).and_then(|()| none("opened again", &reopened.changes)))
     }
     .await;
     r.outcome(
@@ -648,6 +652,12 @@ mod tests {
         SettlesWhileOpen,
         /// A case that was reopened is still reported as fulfilled.
         StaysSettled,
+        /// A change of an open case comes as fulfilled first, and then as it is.
+        SettlesThenTakesBack,
+        /// A page with a settlement, pulled a second time, also settles another case.
+        SettlesAnotherOnReplay,
+        /// The change of an open case comes with the settlement of another.
+        SettlesAnotherCase,
     }
 
     #[derive(Default)]
@@ -661,6 +671,8 @@ mod tests {
         after_limit: bool,
         /// Pulls from the beginning so far.
         from_start: usize,
+        /// Pulls that handed over a settlement so far.
+        settling: usize,
     }
 
     fn item(id: &str, version: usize) -> Change {
@@ -758,6 +770,12 @@ mod tests {
                 }
             }
             let next = from + changes.len();
+            if self.fault == Fault::SettlesAnotherOnReplay && changes.iter().any(|c| matches!(c, Change::Upsert(i) if i.settles.is_some())) {
+                a.settling += 1;
+                if a.settling > 1 {
+                    changes.push(case("c9", 1, true));
+                }
+            }
             if after_limit && self.fault == Fault::DeletesOnRetry {
                 changes.push(Change::Delete(ObjectRef::new("contact", "6")));
             }
@@ -851,6 +869,12 @@ mod tests {
             "c1".into()
         }
         async fn touch(&self, id: &str) {
+            if self.fault == Fault::SettlesThenTakesBack {
+                self.push_case(id, true);
+            }
+            if self.fault == Fault::SettlesAnotherCase {
+                self.push_case("c9", true);
+            }
             self.push_case(id, self.fault == Fault::SettlesWhileOpen);
         }
         async fn fulfil(&self, id: &str) {
@@ -883,6 +907,11 @@ mod tests {
         // For a settling type, while the object is open, and after it was opened again.
         assert_eq!(failed(&kit(Fault::SettlesWhileOpen).await), ["a_settlement_is_what_the_outside_system_returned"]);
         assert_eq!(failed(&kit(Fault::StaysSettled).await), ["a_settlement_is_what_the_outside_system_returned"]);
+        // One that the next change of the object takes back, one of another object, and one
+        // that comes only when the page is pulled again: the sync applies each as it comes.
+        for fault in [Fault::SettlesThenTakesBack, Fault::SettlesAnotherCase, Fault::SettlesAnotherOnReplay] {
+            assert_eq!(failed(&kit(fault).await), ["a_settlement_is_what_the_outside_system_returned"]);
+        }
     }
 
     #[tokio::test]
