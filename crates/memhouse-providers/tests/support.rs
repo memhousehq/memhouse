@@ -9,7 +9,7 @@
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::commitment::{self, CommitmentState};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
-use memhouse_core::provider::{ContextProvider, Descriptor, ExternalStatus, Page, ProviderConfig, ProviderError, ProviderRecord};
+use memhouse_core::provider::{Change, ContextProvider, Descriptor, ExternalStatus, Page, ProviderConfig, ProviderError, ProviderRecord};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
 use memhouse_providers::sync::{AddProvider, RunOptions, Syncer};
@@ -230,6 +230,8 @@ async fn a_sync_that_lost_its_lease_fulfils_nothing() {
     w.account.set_owner("ticket", &ticket, &user);
     w.sync().await;
     let open = w.engine.remember(promise(&format!("zendesk:user:{user}"), "We will fix the login loop.", Some(&ticket))).await.unwrap();
+    // Solved after it was promised: only the lost lease keeps it from being fulfilled.
+    w.account.catch_up();
     w.account.update("ticket", &ticket, json!({ "status": "solved" }));
 
     // The lease as `Syncer::sync` takes it; while the pull is on its way another sync takes
@@ -439,6 +441,60 @@ async fn a_ticket_of_an_erased_requester_still_settles() {
     assert!(last.suppressed > 0 && last.settled == 1, "{last:?}");
     assert_eq!(commitment::state(&w.get(kept).await), Some(CommitmentState::Fulfilled));
     assert!(w.records(&format!("zendesk:user:{user}")).await.is_empty());
+}
+
+/// Answers every pull with the changes it was given.
+struct Replay(Arc<dyn ContextProvider>, Vec<Change>);
+
+#[async_trait::async_trait]
+impl ContextProvider for Replay {
+    fn descriptor(&self) -> Descriptor {
+        self.0.descriptor()
+    }
+
+    async fn pull(&self, _cursor: Option<&str>, _limit: usize) -> Result<Page, ProviderError> {
+        Ok(Page { changes: self.1.clone(), next_cursor: "replayed".into(), done: true })
+    }
+}
+
+/// An old solved state of an erased requester's ticket, pulled again after the ticket was
+/// opened again, settles nothing: a newer state of it was applied.
+#[tokio::test]
+async fn a_replayed_solve_of_an_erased_requesters_ticket_settles_nothing() {
+    let w = world().await;
+    w.add(&[]).await;
+    let user = w.account.create("user", json!({ "name": "Jo Marsh", "role": "end-user" }));
+    let ticket = w.account.create("ticket", json!({ "subject": "Invoice", "description": "Please help.", "status": "open", "priority": "normal" }));
+    w.account.set_owner("ticket", &ticket, &user);
+    w.sync().await;
+    let bot = w.agent("agent:support-bot", &["zendesk:*"]).await;
+    let kept = bot.remember(promise("zendesk:followups", "We will send the corrected invoice to accounting.", Some(&ticket))).await.unwrap().id;
+    w.account.delete("user", &user);
+    w.sync().await;
+
+    // Solved, and opened again before the next sync: that one sees only the open ticket.
+    let mut rec = w.engine.store.provider_get(T, "zendesk").await.unwrap().unwrap();
+    let inner = w.syncer.build(&rec).unwrap();
+    w.account.catch_up();
+    w.account.update("ticket", &ticket, json!({ "status": "solved" }));
+    let (mut solved, mut cursor) = (vec![], None);
+    loop {
+        let page = inner.pull(cursor.as_deref(), 100).await.unwrap();
+        solved.extend(page.changes.into_iter().filter(|c| matches!(c, Change::Upsert(i) if i.settles.is_some())));
+        cursor = Some(page.next_cursor);
+        if page.done {
+            break;
+        }
+    }
+    assert_eq!(solved.len(), 1);
+    w.account.update("ticket", &ticket, json!({ "status": "open" }));
+    w.sync().await;
+
+    let lease = w.engine.store.provider_lease(T, "zendesk", chrono::Utc::now(), 300).await.unwrap().expect("the provider is free");
+    rec.lease_until = Some(lease);
+    w.syncer.run_with(&mut rec, &Replay(inner, solved), RunOptions::of(&w.engine.cfg.providers)).await.unwrap();
+    assert_eq!((rec.state.status.as_str(), rec.state.last.settled), ("ok", 0), "{:?}", rec.state);
+    assert_eq!(commitment::state(&w.get(kept).await), Some(CommitmentState::Open));
 }
 
 /// The commitments that name a provider's tickets mean the account it is connected to: the

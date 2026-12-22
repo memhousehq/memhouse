@@ -374,10 +374,12 @@ After the object's facts are written, the sync settles the open commitments **li
   the one that is settled. A wording whose review was refused or cut off is not settled because
   that record is rejected.
 - A commitment that was accepted and is **still in the intake queue** is stored first, and then
-  settled. When that takes longer than `intake.wait_timeout_ms`, nothing of the event is
-  settled, and the sync ends with an error and applies its page again at the next try.
+  settled; one the principal may not settle is not waited for. When that takes longer than
+  `intake.wait_timeout_ms`, the sync ends with an error and applies its page again at the
+  next try. Usually nothing of the event is settled then. If records changed while a long list
+  was being settled, so that the sync read the list again, what it had settled stays settled.
 - A ticket whose requester was erased is not written again, but it still settles what was
-  promised about it in other subjects.
+  promised about it in other subjects, unless a newer state of it was applied before.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
   **promised after the object's last change** (compared in whole seconds) is not fulfilled by
@@ -390,7 +392,7 @@ After the object's facts are written, the sync settles the open commitments **li
 - When a promise was made is the creation of its record; a reviewer's
   [rewording](policy.md#commitments-held-until-fulfilled) keeps the time of the first wording
   (`metadata.commitment.promised_at`, the server's own).
-- The engine's settle operation (`Engine::commitments_linked`, `Caller::commitments_settle`)
+- The engine's settle operation (`Caller::commitments_linked`, `Caller::commitments_settle`)
   is not Zendesk's: any provider that declares a settling type, with any kind of object,
   uses it.
 
