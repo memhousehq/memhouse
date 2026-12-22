@@ -214,13 +214,15 @@ fn files(repo: &Path) -> Result<Vec<String>, String> {
 
 /// What git lists, also what is not a file to read: a symbolic link to a directory.
 fn entries(repo: &Path) -> Result<Vec<String>, String> {
-    let out = Command::new("git").args(["ls-files", "-co", "--exclude-standard"]).current_dir(repo).output().map_err(|e| format!("git: {e}"))?;
+    // `-z`: otherwise git quotes a name that isn't ASCII, and no file has the quoted name.
+    let out = Command::new("git").args(["ls-files", "-coz", "--exclude-standard"]).current_dir(repo).output().map_err(|e| format!("git: {e}"))?;
     // Outside a repository git answers with an error and no files: every check over "no files"
     // would then pass, and the site would be written without a page.
     if !out.status.success() {
         return Err(format!("git ls-files in {}: {}", repo.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|f| repo.join(f).symlink_metadata().is_ok()).map(String::from).collect())
+    let names = String::from_utf8(out.stdout).map_err(|e| format!("git ls-files in {}: a file name is not UTF-8: {e}", repo.display()))?;
+    Ok(names.split_terminator('\0').filter(|f| repo.join(f).symlink_metadata().is_ok()).map(String::from).collect())
 }
 
 fn links_task(root: &Path, external: bool) -> Result<(), String> {

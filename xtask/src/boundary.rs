@@ -47,7 +47,7 @@ fn manifest_problems(root: &Path, metadata: &Value) -> Vec<String> {
 #[derive(Debug, PartialEq)]
 enum Token {
     Word(String),
-    /// The content of a string literal of any kind, escapes left as written.
+    /// The content of a string literal of any kind or of a character, escapes left as written.
     Text(String),
     Mark(char),
 }
@@ -92,7 +92,12 @@ fn tokens(source: &str) -> Vec<Token> {
                 }
                 i += 1;
             } else {
-                i += if at(i + 2) == '\'' { 3 } else { 1 };
+                if at(i + 2) == '\'' {
+                    out.push(Token::Text(at(i + 1).to_string()));
+                    i += 3;
+                } else {
+                    i += 1;
+                }
             }
         } else if word(at(i)) {
             let start = i;
@@ -140,11 +145,34 @@ fn bracketed(t: &[Token], open: usize) -> &[Token] {
     &t[open + 1..]
 }
 
-/// Whether the literals of one path, in order, name a directory `ee`: `"../ee/a"`, and also
-/// `concat!(env!("CARGO_MANIFEST_DIR"), "/../e", "e/a")`.
-fn names_ee(literals: &[&str]) -> bool {
-    let names = |s: &str| s.split(['/', '\\']).any(|part| part == "ee");
-    literals.iter().any(|s| names(s)) || names(&literals.concat())
+/// The path an `include!` argument builds, as far as the source tells: what `concat!` joins, with
+/// `/` for a value only the build knows (`env!`), so that what follows it starts a new name.
+fn built_path(t: &[Token]) -> String {
+    let mut path = String::new();
+    let mut i = 0;
+    while i < t.len() {
+        match &t[i] {
+            Token::Text(s) => path.push_str(s),
+            Token::Word(w) => match t.get(i + 1) {
+                Some(Token::Mark('!')) if matches!(w.as_str(), "env" | "option_env") && i + 2 < t.len() => {
+                    path.push('/');
+                    i += 2 + bracketed(t, i + 2).len() + 1;
+                }
+                // The name of a macro (`concat!`), or of the module it comes from.
+                Some(Token::Mark('!' | ':')) => {}
+                // A number, or a word inside `stringify!`.
+                _ => path.push_str(w),
+            },
+            Token::Mark(_) => {}
+        }
+        i += 1;
+    }
+    path
+}
+
+/// Whether a path goes through a directory `ee`: `../ee/a`, and not `../eel/a`.
+fn names_ee(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| part == "ee")
 }
 
 /// Source outside `ee/` can also reach into it without a dependency: by including a file.
@@ -153,13 +181,11 @@ fn includes_ee(source: &str) -> bool {
     (0..t.len()).any(|i| match &t[i] {
         // include!, include_str!, include_bytes!, with any argument.
         Token::Word(w) if matches!(w.as_str(), "include" | "include_str" | "include_bytes") => {
-            t.get(i + 1) == Some(&Token::Mark('!'))
-                && matches!(t.get(i + 2), Some(Token::Mark('(' | '[' | '{')))
-                && names_ee(&bracketed(&t, i + 2).iter().filter_map(|x| if let Token::Text(s) = x { Some(s.as_str()) } else { None }).collect::<Vec<_>>())
+            t.get(i + 1) == Some(&Token::Mark('!')) && matches!(t.get(i + 2), Some(Token::Mark('(' | '[' | '{'))) && names_ee(&built_path(bracketed(&t, i + 2)))
         }
         // #[path = "..."], also inside cfg_attr.
         Token::Mark('#') if t.get(i + 1) == Some(&Token::Mark('[')) => bracketed(&t, i + 1).windows(3).any(|w| match w {
-            [Token::Word(p), Token::Mark('='), Token::Text(s)] => p == "path" && names_ee(&[s]),
+            [Token::Word(p), Token::Mark('='), Token::Text(s)] => p == "path" && names_ee(s),
             _ => false,
         }),
         _ => false,
@@ -265,6 +291,10 @@ mod tests {
             r#"include_bytes! /* why */ ["../ee/a.bin"]"#,
             r#"include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../ee/a.sql"))"#,
             r#"include_str!(concat!("../e", "e/a.sql"))"#,
+            r#"include_str!(concat!("../", "ee", "/a.sql"))"#,
+            r#"include_str!(concat!("../e", 'e', "/a.sql"))"#,
+            r#"include_str!(std::concat!(std::env!("ROOT", "set ROOT"), "ee/a.sql"))"#,
+            r#"include_str!(concat!("../", stringify!(ee), "/a.sql"))"#,
             // What stands before must not hide it: a quote as a character, a lifetime.
             r#"const Q: char = '"'; fn f<'a>(x: &'a str) {} include!("../ee/a.rs");"#,
         ] {
@@ -273,6 +303,9 @@ mod tests {
         for good in [
             r#"include_str!("../tree/a.sql")"#,
             r#"include_str!("../fee/a.sql")"#,
+            r#"include_str!(concat!("../", "ee", "l/data.txt"))"#,
+            r#"include_str!(concat!("../tr", "ee", "/data.txt"))"#,
+            r#"include_str!(concat!(env!("ee"), "/data.txt"))"#,
             r#"// include!("../ee/a.rs");"#,
             r#"/* /* */ include!("../ee/a.rs"); */"#,
             r#"const DIR: &str = "ee/"; let path = "ee/a";"#,
@@ -318,6 +351,25 @@ mod tests {
                 "alias: is a symbolic link into ee/",
             ]
         );
+    }
+
+    /// Git quotes a name that isn't ASCII unless asked not to; the file must not drop out for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_outside_ascii_is_listed() {
+        let root = std::env::temp_dir().join(format!("memhouse-entries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ee/crates/café")).unwrap();
+        std::fs::write(root.join("ee/crates/café/Cargo.toml"), "").unwrap();
+        std::os::unix::fs::symlink("ee", root.join("alias")).unwrap();
+        let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+        let mut listed = crate::entries(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(git.unwrap().success());
+        if let Ok(l) = &mut listed {
+            l.sort();
+        }
+        assert_eq!(listed.unwrap(), ["alias", "ee/crates/café/Cargo.toml"]);
     }
 
     /// The repository itself keeps the boundary: the same files as `cargo xtask boundary` reads.
