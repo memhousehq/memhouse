@@ -577,6 +577,46 @@ async fn a_connector_does_not_fulfil_what_no_reviewer_accepted() {
     assert_eq!(dana.review(commit(id)).await.unwrap().status, MemoryStatus::Candidate);
 }
 
+/// A reviewer may accept a commitment between the moment a report or the retention pass read
+/// it and the moment the change is written: what was planned on the proposal is not written
+/// on the promise.
+#[tokio::test]
+async fn an_acceptance_in_between_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), Some(&format!("{HOLD}\n[write_gate]\nadmission = \"review\""))).await;
+    let bot = agent(&e, "agent:support-bot", &["zendesk:*"], false).await;
+    let dana = admin(&e);
+
+    // The connector read it as a proposal: accepted since, it is fulfilled, not only marked.
+    let id = bot.remember(promise(CUSTOMER, "We will extend the trial.", json!({ "ref": "zendesk:ticket:20" }))).await.unwrap().id;
+    let solved = report(ticket("20"), FULFILLED);
+    let read = e.commitments_linked(T, &solved).await.unwrap();
+    assert!(read.len() == 1 && commitment::waits_for_review(&read[0]));
+    assert_eq!(dana.review(commit(id)).await.unwrap().status, MemoryStatus::Candidate);
+    let r = e.commitments_settle(T, &solved, "agent:desk", None, &[id], &read).await.unwrap();
+    assert_eq!((r.fulfilled, r.kept), (1, 0));
+    assert_eq!(commitment::state(&get(&e, id).await), Some(CommitmentState::Fulfilled));
+    assert_eq!((audits(&e, "commitment.confirm").await.len(), audits(&e, "commitment.fulfil").await.len()), (0, 1));
+
+    // Rejected since: nothing is left to settle, and that is no error.
+    let id = bot.remember(promise(CUSTOMER, "We will waive the fee.", json!({ "ref": "zendesk:ticket:21" }))).await.unwrap().id;
+    let solved = report(ticket("21"), FULFILLED);
+    let read = e.commitments_linked(T, &solved).await.unwrap();
+    dana.review(ReviewRequest { action: ReviewAction::Reject, ..commit(id) }).await.unwrap();
+    assert_eq!(e.commitments_settle(T, &solved, "agent:desk", None, &[id], &read).await.unwrap(), Default::default());
+
+    // The retention pass read it as a proposal: the pass leaves it, the next one expires it as
+    // the promise it is by then, and a recall lists it as overdue.
+    let id = bot.remember(promise(CUSTOMER, "We will refund the invoice.", json!({ "due_at": past(1) }))).await.unwrap().id;
+    let stale = commitment::expire(&get(&e, id).await, "system", "due", None, chrono::Utc::now());
+    dana.review(commit(id)).await.unwrap();
+    assert!(e.store.commitments_apply(T, &[stale], None).await.unwrap().is_empty());
+    assert_eq!(e.commitments_expire_due(T, chrono::Utc::now(), 10).await.unwrap(), 1);
+    assert!(get(&e, id).await.metadata["commitment"].get("unaccepted").is_none());
+    let ask = RecallRequest { tenant: Some(T.into()), subject: Some(CUSTOMER.into()), query: "refund".into(), ..Default::default() };
+    assert!(e.recall(ask).await.unwrap().hits.iter().any(|h| h.memory.id == id));
+}
+
 #[tokio::test]
 async fn one_event_settles_every_commitment_that_names_its_object() {
     let dir = tempfile::tempdir().unwrap();
