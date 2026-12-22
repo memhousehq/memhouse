@@ -1049,19 +1049,22 @@ impl Syncer {
         }
         self.guard(run).await?;
         let fence = memhouse_core::commitment::ProviderFence { provider: run.rec.name.clone(), lease: run.lease };
-        let report = match run.caller.commitments_settle(&req, linked, Some(&fence)).await {
-            Ok(r) => r,
-            // The store found the lease gone in the transaction that would have written.
-            Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
-                return Err(Stop("error", format!("the lease on provider {} is no longer held by this sync: it settled no commitment", run.rec.name)).into())
-            }
-            // Its principal was disabled while a long list was being settled.
-            Err(e) if error::code_of(&e) == ErrorCode::Forbidden => return Err(Stop("disabled", format!("{e:#}: it settled nothing more")).into()),
-            Err(e) => return Err(e.context(format!("settling the commitments of {} {}", o.object, o.id))),
-        };
+        let mut report = memhouse_core::commitment::SettleReport::default();
+        let settled = run.caller.commitments_settle_into(&req, linked, Some(&fence), &mut report).await;
+        // Counted first: what was settled before a failure is settled, and no later sync finds
+        // it open to count it again.
         run.counts.settled += report.changed();
         run.counts.denied += report.refused;
-        Ok(())
+        match settled {
+            Ok(()) => Ok(()),
+            // The store found the lease gone in the transaction that would have written.
+            Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
+                Err(Stop("error", format!("the lease on provider {} is no longer held by this sync: it settled nothing more", run.rec.name)).into())
+            }
+            // Its principal was disabled while a long list was being settled.
+            Err(e) if error::code_of(&e) == ErrorCode::Forbidden => Err(Stop("disabled", format!("{e:#}: it settled nothing more")).into()),
+            Err(e) => Err(e.context(format!("settling the commitments of {} {}", o.object, o.id))),
+        }
     }
 
     /// A fact whose object belongs to another owner than when it was written (a ticket given

@@ -248,7 +248,7 @@ settled, expired or rejected in between is not made.
 | The due date passes without a confirmation | `expired`, `expired_reason: "due"`, by the [retention pass](governance.md#retention) (`memhouse retention`, hourly in `memhouse serve`), at most 500 a pass, soonest due first | `commitment.expire`, by `system` |
 | A reviewer rejects it (`POST /v1/review`, `reject`) | `rejected` | `memory.reject` |
 | A reviewer approves it (`commit`) | refused with `409`: "it is fulfilled when the connector of its ticket confirms it". With `manual_fulfilment = true`: `committed`, `fulfilled_by: { "reviewer": … }` | `commitment.refuse`, or `commitment.fulfil` by the reviewer |
-| A reviewer approves it with another wording (`content`) | the new wording replaces the record and is an open commitment with the same due date and `ref`, also when the policy no longer holds new ones. It is the same promise: it keeps the time it was made (`promised_at`; when the wording is already another open promise's, the earlier of the two times), and a connector's confirmation that waited for the reviewer, in the transaction that retires the old wording. A text that is already another record's is taken only when that one is the same promise: the same `ref`, the same due date, and both made since the provider of that name was added, so that they are known to mean one account (`409` otherwise). The same words with another `ref` or due date are no obstacle: they are another promise. A wording whose review was cut off stays an open commitment that no connector settles, until a reviewer approves or rejects it | `memory.rephrase`, and `commitment.reword` on the new wording |
+| A reviewer approves it with another wording (`content`) | the new wording replaces the record and is an open commitment with the same due date and `ref`, also when the policy no longer holds new ones. It is the same promise: it keeps the time it was made (`promised_at`; when the wording is already another open promise's, the earlier of the two times), and a connector's confirmation that waited for the reviewer, in the transaction that retires the old wording. A text that is already another record's is taken only when that one is the same promise: the same `ref`, the same due date, and both made since the provider of that name was added, so that they are known to mean one account (`409` otherwise). The same words with another `ref` or due date are no obstacle: they are another promise. A wording whose review was cut off stays an open commitment that no connector settles, and no recall lists, until a reviewer approves or rejects it | `memory.rephrase`, and `commitment.reword` on the new wording |
 
 A commitment that would also have waited for a reviewer without the hold (a write from an
 [untrusted source](governance.md), an agent's proposal under `admission = "review"`) still
@@ -331,6 +331,9 @@ org_subjects = ["zendesk:help_center:articles"]
   [grants](memory-types.md#sharing-across-agents) it was given for that subject. A decision or
   a grant about the customer gives nothing here. A caller that may not is not refused: it gets its own subject's
   memory and nothing of the org partition, and nothing is audited as denied.
+- Within each of them the rules of a recall of that subject apply: a procedure comes only for a
+  task it matches, and a [keyed preference](memory-types.md) as it is set at the narrowest
+  scope the caller is in.
 - The org partition's best hits take the **last places** of the answer: a quarter of `k`, and
   at least one, never the only place (`k = 1` returns the subject's own hit). Each is marked
   `org: true` on the hit (`organisation knowledge` in a rendered block), and its

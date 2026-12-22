@@ -306,7 +306,7 @@ A write the intake queue can't take (the database is down) is refused with `503 
 | `render_format` | `plain` \| `markdown` \| `xml` \| `context` | `plain` | the form of the block; naming one also asks for it. `context` is the answer context, and comes with `instructions` |
 | `reference_time` | time | `as_of`, else now | the "now" used to read "two weeks ago" in the query; filters nothing |
 | `mode` | `hybrid` \| `dense` \| `keyword` | `hybrid` | |
-| `rerank` | bool | config | cross-encoder rerank (+~0.9 s on CPU) |
+| `rerank` | bool | config | cross-encoder rerank (about 1.6 s a recall on CPU) |
 | `analyze` | bool | config | date-aware query analysis on or off; it also finds record identifiers for the exact probe |
 | `include_candidates` | bool | false | also return candidates (held plans and speculation, proposals waiting for review), each with `status: candidate` (PR-7) |
 | `exact` | `{record_type?, attrs}` | none | an exact query over structured records, answered first (see below) |

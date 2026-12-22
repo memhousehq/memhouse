@@ -285,8 +285,8 @@ Measured on a laptop CPU (Apple M-series, `bge-small-en-v1.5`, 384 dimensions):
 
 | Operation | Typical cost |
 |---|---|
-| Recall (embed query + one SQL statement for all probes) | p50 26–35 ms, p95 ~40 ms with ~500 rounds per subject |
-| Recall with the cross-encoder rerank | +~0.9 s |
+| Recall (embed query + one SQL statement for all probes) | p50 37–40 ms, p95 50–55 ms with ~500 rounds per subject |
+| Recall with the cross-encoder rerank | about 1.6 s one at a time. With four at once, about 6 s without a deadline; with the default 5 s deadline, 36 of 50 recalls skipped the rerank ([benchmarks](benchmarks.md#latency)) |
 | Ingest | dominated by embedding: about 2 vectors per round, batched |
 | Embedding cache | ~2.2 KB per cached vector |
 | One episodic round in `mh_memory` | roughly 5–10 KB (two vectors, text, `tsvector`, indexes) |
@@ -369,8 +369,8 @@ stateDiagram-v2
 
 **Cost control:**
 
-- Facts are about $0.00007 per session with `qwen/qwen3.7-flash`. LongMemEval_S cost $1.54 for
-  21,000 sessions; LoCoMo cost $0.03.
+- Facts are about $0.00008 per session with `qwen/qwen3.7-flash`. LongMemEval_S costs about
+  $1.90 for its 23,838 sessions; LoCoMo about $0.03.
 - `max_cost_usd` stops LLM calls in that process once its spend reaches the limit. Jobs claimed
   after that fail with `reached max_cost_usd`, are retried with backoff and end up `failed`. Raise
   the limit or restart, then re-queue them with the `UPDATE` below.
