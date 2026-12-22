@@ -45,15 +45,15 @@ release pipeline fails if a binary asks for a newer glibc than 2.39.
 ## Install script
 
 ```bash
-curl -fsSLO https://github.com/memhousehq/memhouse/releases/latest/download/install.sh
-sh install.sh
+curl -fsSLO https://github.com/memhousehq/memhouse/releases/latest/download/install.sh &&
+  sh install.sh
 ```
 
 Until 2.0.0 is released, that link has nothing to download. Install the pre-release by name:
 
 ```bash
-curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh
-sh install.sh --version 2.0.0-rc.3
+curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh &&
+  sh install.sh --version 2.0.0-rc.3
 ```
 
 The script is short and meant to be read before it is run. It:

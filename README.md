@@ -38,8 +38,8 @@ Debian 13) or macOS on Apple silicon. Needs `curl`; no database, no Docker, no a
 > published pre-release with these two instead, then go on from `export PATH`:
 >
 > ```bash
-> curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh
-> sh install.sh --version 2.0.0-rc.3
+> curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh &&
+>   sh install.sh --version 2.0.0-rc.3
 > ```
 
 <!-- quickstart:begin -->
@@ -226,7 +226,7 @@ Current results on a laptop CPU, no LLM in the loop (details and baselines in [d
 | LongMemEval_S (470 scored) | 91.7 | 97.2 | 94.6 | 37 / 50 ms |
 | LoCoMo (1,536 scored) | 78.8 | 87.6 | 78.7 | 40 / 55 ms |
 
-On the harder 500-session LongMemEval_M split (all 500 questions) MemHouse scores 73.6 / 84.3 / 80.4, against 76.2 / 86.2 / 65.8 for the best retriever in the LongMemEval paper (Contriever + LLM-extracted keys): close on recall (inside the confidence interval), well ahead on ranking.
+On the harder 500-session LongMemEval_M split (470 of its 500 questions scored) MemHouse scores 73.6 / 84.3 / 80.4, against 76.2 / 86.2 / 65.8 for the best retriever in the LongMemEval paper (Contriever + LLM-extracted keys): close on recall (inside the confidence interval), well ahead on ranking.
 
 End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 
@@ -246,7 +246,7 @@ Enrichment is optional and asynchronous: ingest stores rounds and queues a job; 
 provider = "local"               # or "openai" for any OpenAI-compatible /embeddings endpoint (OpenAI, Ollama, vLLM)
 model = "bge-small-en-v1.5"      # dimension is fixed per database
 [rerank]
-enabled = false                  # cross-encoder reranking (jina-reranker-v1-turbo-en, top 20): better ordering, ~1.6 s per recall on CPU
+enabled = false                  # cross-encoder reranking (jina-reranker-v1-turbo-en, top 20): better ordering, ~1.6 s per recall on CPU, one at a time (~6 s with four at once)
 [memory]
 template = "support"             # personal | coding | support | sales | success
 default_subject = "customer:unknown"
