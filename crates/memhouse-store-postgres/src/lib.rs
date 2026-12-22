@@ -951,9 +951,13 @@ fn search_sql(v: Variant, ts: &[String]) -> String {
 
 /// Several probes of one recall as one statement (PERF-02: one round trip): each probe's search,
 /// with its own parameters, under `UNION ALL`, rows tagged with the probe's position.
-fn multi_search_sql(n: usize, v: Variant, ts: &[String]) -> String {
-    let one = search_sql(v, ts);
-    (0..n).map(|i| format!("({})", renumber(&one, i * SEARCH_PARAMS).replace("0 AS probe", &format!("{i} AS probe")))).collect::<Vec<_>>().join("\nUNION ALL\n")
+fn multi_search_sql(probes: &[Variant], ts: &[String]) -> String {
+    probes
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("({})", renumber(&search_sql(*v, ts), i * SEARCH_PARAMS).replace("0 AS probe", &format!("{i} AS probe"))))
+        .collect::<Vec<_>>()
+        .join("\nUNION ALL\n")
 }
 
 /// Parameters of one recall statement (`$26`, the granting agents, is only read by the
@@ -1035,6 +1039,8 @@ fn row_to_hit(r: &PgRow) -> anyhow::Result<Hit> {
         rerank_score: None,
         exact: false,
         working: false,
+        commitment: None,
+        org: false,
         // The exact lookup's rows have no vector column; a vector that is there must decode.
         embedding: match r.try_get::<Option<&[u8]>, _>("emb") {
             Ok(bytes) => bytes.map(vector_from_wire).transpose()?,
@@ -1706,6 +1712,27 @@ impl memhouse_core::IntakeQueue for PgStore {
             .await?)
     }
 
+    async fn pending_commitments(&self, tenant: &str, object: &memhouse_core::commitment::CommitmentRef, own_subject: Option<&str>) -> anyhow::Result<Vec<Memory>> {
+        // Compared here, not after reading: a sync asks this for every object that settles,
+        // and only what concerns the object is read. A `ref` is queued in its object form.
+        let held: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT r.value -> 'memory' FROM mh_intake q, jsonb_array_elements(q.payload -> 'records') WITH ORDINALITY r(value, n) \
+             WHERE q.tenant = $1 AND q.status IN ('pending', 'running') AND q.payload IS NOT NULL AND r.value #>> '{memory,kind}' = 'commitment' \
+             AND ((r.value #>> '{memory,metadata,commitment,ref,provider}' = $2 AND r.value #>> '{memory,metadata,commitment,ref,object}' = $3 \
+                   AND r.value #>> '{memory,metadata,commitment,ref,id}' = $4) \
+                  OR (q.subject = $5 AND r.value #> '{memory,metadata,commitment,ref}' IS NULL)) \
+             ORDER BY q.seq, r.n",
+        )
+        .bind(tenant)
+        .bind(&object.provider)
+        .bind(&object.object)
+        .bind(&object.id)
+        .bind(own_subject)
+        .fetch_all(&self.pool)
+        .await?;
+        held.into_iter().map(|m| serde_json::from_value(m).map_err(|e| anyhow::anyhow!("unreadable record of an intake proposal: {e}"))).collect()
+    }
+
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_intake WHERE id = $1 AND status IN ('pending', 'running'))").bind(id).fetch_one(&self.pool).await?)
     }
@@ -2248,8 +2275,11 @@ impl Store for PgStore {
         }
         self.ensure_current().await?;
         let probes: Vec<Probe> = qs.iter().map(Probe::of).collect();
-        // The probes of one recall share its reader, so its variant.
-        let sql = multi_search_sql(qs.len(), qs.first().map(Variant::of).unwrap_or_default(), &self.ts());
+        // Each probe in its own form: the org partition of a recall is read under a decision
+        // and grants of its own. Only the columns must be the same for all of them.
+        let vectors = qs.iter().any(|q| q.with_vectors);
+        let variants: Vec<Variant> = qs.iter().map(|q| Variant { vectors, ..Variant::of(q) }).collect();
+        let sql = multi_search_sql(&variants, &self.ts());
         // Planned for its values, like the statement of one probe (`search_query`).
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for (q, p) in qs.iter().zip(&probes) {
@@ -2522,9 +2552,10 @@ impl Store for PgStore {
     async fn provider_configure(
         &self,
         p: &memhouse_core::provider::ProviderRecord,
+        same_account: bool,
         audit: &memhouse_core::intake::AuditEntry,
     ) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
-        self.provider_change(p, audit).await
+        self.provider_change(p, same_account, audit).await
     }
 
     async fn provider_set_enabled(
@@ -2593,6 +2624,120 @@ impl Store for PgStore {
 
     async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
         self.external_live_objects(tenant, provider, object, after, limit).await
+    }
+
+    async fn commitments(&self, q: &memhouse_core::commitment::CommitmentQuery) -> anyhow::Result<Vec<Memory>> {
+        let statuses: Vec<&str> = q.statuses.iter().map(|s| s.as_str()).collect();
+        let part = |r: &Option<memhouse_core::commitment::CommitmentRef>, f: fn(&memhouse_core::commitment::CommitmentRef) -> &String| r.as_ref().map(|r| f(r).clone());
+        // The mark is the JSON value `true`, not a text that reads "true": compared as JSON.
+        // The due date is a text of one fixed form (`commitment::stamp`): compared byte by
+        // byte it orders as the times do, whatever the database's collation.
+        let rows = sqlx::query(trusted_sql!(
+            "SELECT {COLS} FROM mh_memory m WHERE m.tenant = $1 AND m.kind = 'commitment' AND m.status = ANY($2) \
+             AND m.metadata->'commitment'->'held' = 'true'::jsonb \
+             AND ($3::text IS NULL OR m.subject = $3) \
+             AND ($4::text IS NULL OR (m.metadata->'commitment'->'ref'->>'provider' = $4 AND m.metadata->'commitment'->'ref'->>'object' = $5 \
+                  AND m.metadata->'commitment'->'ref'->>'id' = $6)) \
+             AND ($7::text IS NULL OR (m.metadata->'commitment'->'fulfilled_by'->>'provider' = $7 AND m.metadata->'commitment'->'fulfilled_by'->>'object' = $8 \
+                  AND m.metadata->'commitment'->'fulfilled_by'->>'id' = $9)) \
+             AND (NOT $10 OR m.metadata->'commitment'->'ref' IS NULL) \
+             AND ($11::text IS NULL OR (m.metadata->'commitment'->>'due_at') COLLATE \"C\" < $11) \
+             AND ($13::text IS NULL OR m.status <> 'expired' OR (m.metadata->'commitment'->>'expired_reason' = 'due' \
+                  AND (m.metadata->'commitment'->>'expired_at') COLLATE \"C\" >= $13 AND coalesce(m.metadata->'commitment'->'unaccepted', 'false'::jsonb) <> 'true'::jsonb)) \
+             AND ($14::text IS NULL OR (coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id) > ($14 COLLATE \"C\", $15::uuid)) \
+             ORDER BY coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id LIMIT $12"
+        ))
+        .bind(&q.tenant)
+        .bind(&statuses)
+        .bind(&q.subject)
+        .bind(part(&q.reference, |r| &r.provider))
+        .bind(part(&q.reference, |r| &r.object))
+        .bind(part(&q.reference, |r| &r.id))
+        .bind(part(&q.fulfilled_by, |r| &r.provider))
+        .bind(part(&q.fulfilled_by, |r| &r.object))
+        .bind(part(&q.fulfilled_by, |r| &r.id))
+        .bind(q.unlinked)
+        .bind(q.due_before.map(memhouse_core::commitment::stamp))
+        .bind(q.limit.clamp(1, 10_000) as i64)
+        .bind(q.overdue_since.map(memhouse_core::commitment::stamp))
+        .bind(q.after.as_ref().map(|(due, _)| due.clone()))
+        .bind(q.after.as_ref().map(|(_, id)| *id))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row_to_memory).collect()
+    }
+
+    async fn commitments_apply(
+        &self,
+        tenant: &str,
+        changes: &[memhouse_core::commitment::CommitmentChange],
+        fence: Option<&memhouse_core::commitment::ProviderFence>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let mut tx = self.pool.begin().await?;
+        // First the lock a tenant erasure takes exclusively before it removes the tenant's
+        // rows, the provider's among them: taken after the provider's row it could wait for an
+        // erasure that waits for that row.
+        sqlx::query(governance::TENANT_ERASE_SHARED).bind(tenant).execute(&mut *tx).await?;
+        if let Some(f) = fence {
+            // The provider's row is locked for the transaction: its lease cannot be taken
+            // or the provider removed between this look and the writes below.
+            let ours = sqlx::query("SELECT 1 FROM mh_provider WHERE tenant = $1 AND name = $2 AND lease_until = $3 FOR SHARE")
+                .bind(tenant)
+                .bind(&f.provider)
+                .bind(f.lease)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if ours.is_none() {
+                return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: no commitment was settled", f.provider)));
+            }
+        }
+        // Subjects are locked in one order, whatever order the changes came in, so two of
+        // these transactions never wait for each other.
+        let ids: Vec<Uuid> = changes.iter().map(|c| c.id).collect();
+        let mut subjects: Vec<(String, Uuid)> =
+            sqlx::query_as("SELECT subject, id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(tenant).bind(&ids).fetch_all(&mut *tx).await?;
+        subjects.sort();
+        let mut planned = vec![];
+        for (subject, id) in subjects {
+            let Some(c) = changes.iter().find(|c| c.id == id) else { continue };
+            sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
+            // The record as it is now, under its row lock: what the change was planned on is
+            // compared with this, not with what was read before the transaction.
+            let row: Option<(String, String, Vec<String>, serde_json::Value)> =
+                sqlx::query_as("SELECT kind, status, labels, metadata FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE")
+                    .bind(tenant)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some((kind, status, labels, metadata)) = row else { continue };
+            let (Some(kind), Some(status)) = (MemoryKind::parse(&kind), MemoryStatus::parse(&status)) else { continue };
+            if c.applies(kind, status, &labels, &metadata) {
+                planned.push((c, metadata));
+            }
+        }
+        if planned.iter().filter(|(c, _)| c.together).count() != changes.iter().filter(|c| c.together).count() {
+            planned.retain(|(c, _)| !c.together);
+        }
+        let mut done = vec![];
+        let mut events = vec![];
+        for (c, metadata) in planned {
+            sqlx::query("UPDATE mh_memory SET status = $3, metadata = $4, updated_at = greatest(now(), created_at) WHERE tenant = $1 AND id = $2")
+                .bind(tenant)
+                .bind(c.id)
+                .bind(c.to.as_str())
+                .bind(c.metadata(metadata))
+                .execute(&mut *tx)
+                .await?;
+            done.push(c.id);
+            events.push(&c.audit);
+        }
+        // The events last: the first one takes the audit chain's lock until the commit, and a
+        // writer that holds the lock of a subject still to come may be waiting for it.
+        for audit in events {
+            self.audit_in(&mut tx, tenant, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(done)
     }
 
     async fn template_commit(&self, commit: &memhouse_core::template_install::TemplateCommit) -> anyhow::Result<()> {
@@ -4171,7 +4316,8 @@ mod tests {
     /// G38: the returned rows are fetched by id alone, and the subject filter stays on them.
     #[test]
     fn the_top_rows_are_fetched_by_primary_key_inside_the_subject() {
-        for sql in [search_sql(Variant::default(), &[]), search_sql_with(false, Variant::default(), &[]), multi_search_sql(2, Variant { vectors: true, ..Default::default() }, &[])]
+        for sql in
+            [search_sql(Variant::default(), &[]), search_sql_with(false, Variant::default(), &[]), multi_search_sql(&[Variant { vectors: true, ..Default::default() }; 2], &[])]
         {
             let fetches: Vec<&str> = sql.match_indices("FROM mh_memory x WHERE ").map(|(i, _)| sql[i..].lines().next().unwrap()).collect();
             assert!(!fetches.is_empty());

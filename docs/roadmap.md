@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 110 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 113 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -99,6 +99,13 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   holds plans and speculation, supersedes what a correction or a changed value updates; intake
   routing with exact recall over structured records; degradation to an empty flagged result
   (G10, API 1.4, schema v6);
+- support template 2 (G24 part 2, API 1.16, no schema change): under its policy a commitment
+  is a candidate with a due date until the ticketing connector reports its ticket solved, and
+  expires when it is due; recall says of each commitment whether it is open, overdue or
+  fulfilled; Zendesk help-centre articles are imported (opt-in) as organisation knowledge
+  that a customer conversation reads when its caller may; PII redaction and twelve months of
+  conversations. Tested against a mock Zendesk account only
+  ([templates.md](templates.md#the-support-template-version-2));
 - memory types with their own gate, retention, retrieval method and access rules in the compiled
   policy; session working memory served first from a per-session cache; scopes that inherit from
   tenant to session, with preferences resolved user over team over org; audited promotion
@@ -186,7 +193,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 110 / 110 (13 December 2026, G24 part 1) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 113 / 113 (21 December 2026, G24 part 2) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -3393,7 +3400,7 @@ hosted checks; what changed:
 
 #### G24 — Templates as packages; policies II
 
-- [ ] **Done** (in progress: the first deliverable is done, 13 December 2026)
+- [ ] **Done** (in progress: template packages and support template 2 are done, 21 December 2026)
 
 > `/goal Turn templates into signed, versioned packages that compile to policies and install, upgrade or roll back in one command; ship support v2 (commitments as candidates with due dates, promoted or expired by connector events; help-centre content in the org partition), sales v2 and success v2 with starter evaluation suites; add layered policies with conflict detection, dry runs against recent traffic, and plain-language authoring compiled to a structured spec. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -3402,7 +3409,10 @@ hosted checks; what changed:
 - **Deliverables:**
   - [x] template package format, signing and registry (local directory first) (13 December 2026)
   - [x] added: install, upgrade and rollback of a package for a tenant on both profiles (schema v14, `mh_template_install`), the `/v1/templates` routes (API 1.15, preview) and three governance checks (13 December 2026)
-  - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites)
+  - [ ] added: the v2 content of the support, sales and success packages (the built-in packages hold the v1 templates as they were, without suites) — support is done (the three boxes below, 13 December 2026); sales and success are open
+  - [x] added: support template 2.0.0, commitments held until confirmed (TPL-02, TR-TPL-05): `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`; a commitment is a candidate with a due date whoever writes it, fulfilled only by a connector event (settling objects in the provider seam, Zendesk tickets), marked on every recall hit; API 1.16, no schema change; governance check `commitment_not_fulfilled_before_confirmed` (13 December 2026)
+  - [x] added: expiry of unconfirmed commitments by due date in the retention pass, recalled as overdue; governance check `commitment_expires_when_due` (13 December 2026)
+  - [x] added: help-centre content in the org partition (TPL-02): the Zendesk object type `article` (opt-in), `recall.org_subjects`, `org` on a recall hit; governance check `help_centre_org_partition`. Built against the documented Help Center API and a mock account only (13 December 2026)
   - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
   - [ ] support, sales and success suites from the synthetic generator plus provider fixtures
   - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
@@ -3491,6 +3501,156 @@ hosted checks; what changed:
     detection (POL-06), `memhouse policy dry-run` (POL-05), plain-language authoring
     (POL-02), support v2 with commitments (TPL-02, TR-TPL-05), the sales and success v2
     content (TPL-08), the starter suites inside the packages, and "Done when".
+- **Result (2026-12-13), part 2:** support template 2 (TPL-02, TR-TPL-05): commitments held
+  until a connector confirms them, their expiry, and help-centre content in the org
+  partition. **No real Zendesk account was used:** the connector's new parts were built
+  against the public documentation of the Zendesk APIs as the session knew it and run against
+  the mock account only. Sales and success version 2, and the starter suites with their
+  30-minute bound, are the next part, and the policy work of the goal (POL-02, POL-05, POL-06)
+  is still open; "Done when" is therefore half shown (its second
+  clause, below).
+  - **Built: commitments.** Three options of a policy spec
+    ([policy.md](policy.md#commitments-held-until-fulfilled)): `types.commitment.hold_until_fulfilled`,
+    `default_due_days` (14) and `manual_fulfilment` (false); compiled into
+    `types.commitment.commitments`, absent from every policy that does not set the hold, so
+    no existing policy's version changes. Under the hold the gate stores every `commitment`
+    as a `candidate` (`core/src/commitment.rs`, `intake::gate_stage`), whoever wrote it and
+    whatever the statement gate read; quarantine and rejection stand. `metadata.commitment`
+    carries `held`, `due_at` (from the write's `metadata.commitment.due_at`, a `due_at` of its
+    structured form or its `valid_to`, else the write time plus the default) and `ref`
+    (`{provider, object, id}`, given by the writer). Every other key of that object is the
+    server's and is dropped from every write, with or without the hold. A held commitment
+    is not written as a revision. Every path that admits a candidate ends in
+    `Engine::admit`, which refuses a held commitment: a reviewer's approval is a `409` with
+    a `commitment.refuse` event (or, with `manual_fulfilment`, a fulfilment that names the
+    reviewer); a commitment that also waited for a reviewer is accepted as a promise
+    (`commitment.accept`), not committed; a rewording stays an open commitment; a rejection
+    works as before.
+  - **Built: settlement by connector events.** The provider seam has settling objects
+    ([providers.md](providers.md#settling-commitments)): `ObjectType::settles` in a
+    descriptor and `ExternalItem::settles: Option<Settlement { outcome: fulfilled | cancelled,
+    at }>` on a pulled item. After an object's facts are written the sync settles the open
+    commitments linked to it (`Caller::commitments_linked`, `Caller::commitments_settle`;
+    general, not Zendesk's): as the provider's principal, each commitment authorized like a
+    revision (one outside its subjects is refused, audited as `access.denied` and left as it
+    is), in batches of at most 200, each one store operation, `Store::commitments_apply`, which
+    reads each record again under its lock, changes status and metadata and writes the audit
+    event together, and writes nothing unless the provider's row still carries the sync's lease.
+    `fulfilled` commits with `fulfilled_at` and `fulfilled_by` (`commitment.fulfil`); a
+    deleted settling object expires with `object_deleted` (`commitment.expire`). Zendesk
+    declares `ticket`: the statuses `solved` and `closed` fulfil. HubSpot, Salesforce and
+    Shopify declare no settling type. `settled` is a new sync counter.
+  - **Built: expiry.** The retention pass (`Engine::retention_run`, hourly in `serve`, and
+    `memhouse retention`) calls `Engine::commitments_expire_due`: held commitments past
+    `due_at` become `expired` with `expired_at` and the reason `due`, one `commitment.expire`
+    event each, in the same store operation; at most 500 a pass, soonest due first; the next
+    pass goes on with what is left. No new worker type.
+  - **Built: recall.** A recall under the hold reads the subject's open commitments, and
+    those expired with the reason `due` in the last 30 days, in one statement
+    (`Store::commitments`) and lists them first, soonest due first, in at most 5 and at most
+    half of the places; every hit that is a held commitment carries `commitment`: `open`,
+    `expired` or `fulfilled`, and each rendered form says it in words ("open commitment, due
+    …, not yet fulfilled"). One that waits for a reviewer is left out.
+  - **Built: help-centre content.** The Zendesk connector has the object type `article`,
+    pulled only with `--object article` (`GET /api/v2/help_center/incremental/articles`,
+    and `GET /api/v2/help_center/articles` for the comparison of ids, since the export does
+    not list deletions). A published article that everyone may read is written as `document`
+    memory, in parts of 2,000 characters, into `<prefix>help_center:articles`; a draft or an
+    article for a user segment is not imported and one that becomes either is erased; the
+    HTML is reduced to text (script, style and similar elements dropped with their content)
+    and passes the write gate. `recall.org_subjects` in a policy names such subjects as the
+    org partition ([policy.md](policy.md#the-org-partition)): a recall of another subject
+    searches them in the same statement for a caller the authorizer lets recall them, and
+    places their best hits last (a quarter of `k`), marked `org`.
+  - **Built: the package.** `crates/memhouse-core/templates/support/` is 2.0.0
+    ([templates.md](templates.md#the-support-template-version-2)): the hold with 14 days,
+    `recall.org_subjects: ["zendesk:help_center:articles"]`, redaction of `email` and
+    `phone`, `retention.episodic_days: 365`, and guidance for commitments. `memhouse template
+    upgrade support` moves a tenant from 1.0.0 and `rollback` brings 1.0.0 back from its
+    install row; 1.0.0 is no longer built in. API 1.16.0 (additive; the generated SDK clients
+    follow). No schema change and no new configuration key.
+  - **Decided in the session that built it.**
+    The due date is in `metadata.commitment.due_at`, not in `valid_to` or `expires_at`:
+    recall leaves out a record past either (an overdue promise would vanish when it matters,
+    a fulfilled one at its due date) and the retention pass expires everything past
+    `expires_at` in one statement without a reason or an event per record; the price is a
+    comparison of a fixed-form text inside the statement, without an index of its own.
+    A commitment is linked to a ticket by the `ref` its writer gave; without one it is
+    settled only by an object in whose own subject it was written, which no shipped
+    connector has: a commitment in a requester's subject is not tied to "the requester's
+    ticket", since a requester can have several and confirming the wrong promise is what
+    the hold prevents. It then expires as overdue.
+    A ticket reopened after it fulfilled a commitment leaves the commitment fulfilled, with
+    `reopened_at` and a `commitment.reopen` event: the lifecycle has no way from `committed`
+    back to `candidate`, and what is promised after a reopening is a new commitment. A
+    confirmation that arrives after a commitment expired does not revive it.
+    Only a deleted ticket cancels: Zendesk has no state for "closed without a solution".
+    The org partition is a list of exactly named subjects in the policy, read through the
+    authorizer per subject; the connector's subject mapping was left as it is, so the
+    template names the subject of a provider with the default prefix.
+    Overdue commitments are recalled for 30 days, and the pass, the recall list and the
+    places for org hits are bounded by constants, not configuration keys.
+  - **Verified.** Unit tests of the module (`core/src/commitment.rs`: what a write may state,
+    the hold, that only a confirmed record is called fulfilled, the text form of a time, a
+    reference), of the package's compiled policy (`core/src/templates.rs`) and of the
+    connector (`providers/src/zendesk.rs`: the HTML reader with hostile markup, which articles
+    are imported, which statuses settle, which types a selection pulls). Through the engine on
+    SQLite (`store-sqlite/tests/commitments.rs`, ten tests): a commitment written by the
+    operator, a committing and a proposing agent, with fulfilment stated in the write, with
+    `valid_to` and with a structured due date is a candidate with its due date; nothing is
+    held without the option; a reviewer's approval is refused, a rewording stays open, a
+    rejection works, manual fulfilment names the reviewer, a proposal under review is
+    accepted as a promise; a settlement fulfils what names the object and nothing else, is
+    refused outside the settler's subjects with an `access.denied` event, changes nothing
+    when repeated, notes a reopening once, cancels on deletion, and writes nothing under a
+    lease that is not held; the pass expires what is due and only that, in bounded calls,
+    and a late confirmation does not revive an expired commitment; recall lists and words
+    open, overdue and fulfilled commitments in each rendered form; a recall for a customer
+    reads the org partition for the operator and for a caller who may, not for one who may
+    not, with denied labels kept; which specs compile. `store-sqlite/tests/templates.rs`:
+    support 1.0.0 (a test-only package with the files of the former built-in) installed,
+    upgraded to the built-in 2.0.0, rolled back and upgraded again, with what each step
+    does to commitments. With the mock Zendesk account (`providers/tests/support.rs`, four
+    tests): a commitment stays open through syncs with other changes and an unsolved
+    ticket, is fulfilled when the ticket is solved, is noted when it is reopened and
+    cancelled when it is deleted; a sync that lost its lease fulfils nothing; articles are
+    imported published only, superseded on change, erased when unpublished and when deleted,
+    without markup, a hostile one quarantined; they are not pulled unless asked for. The
+    provider kit has two new checks (12 for each connector, 13 for Zendesk) and its own
+    tests name a provider that reports a settlement the system did not return in three
+    ways. The store kit has one new check, `held_commitments_are_read_and_changed_with_their_audit_event`,
+    which on its first run on Postgres failed: the Postgres statement took the text
+    `"true"` for the server's mark where the SQLite one took only the JSON value; both now
+    compare the JSON value, and the kit holds them to it. Three governance checks,
+    `commitment_not_fulfilled_before_confirmed` (the second clause of "Done when": 4 writers,
+    0 shown as fulfilled before the ticket was solved, 4 after),
+    `commitment_expires_when_due` and `help_centre_org_partition`: the governance suite now
+    has 113 checks on Postgres and 108 that apply to the Lite profile (`min_checks` in
+    `bench/baselines.json` is 113, set by hand). This part was first built on 13 December 2026
+    on a branch that also held the open policy work, where the whole suite passed on both
+    profiles; on 21 December it was rebuilt on `main` without that work. On the rebuilt
+    change the workspace's unit and integration tests passed, with clippy, the format, link
+    and SPDX checks and `sdk --check`; the governance suite and the end-to-end script are run
+    by the hosted checks of its pull request.
+  - **Not done, not verified.** No real Zendesk account, for tickets or for the help centre:
+    the status values, the shape and paging of the two Help Center routes, and the fields
+    `draft` and `user_segment_id` are from the documentation as remembered, not from an
+    answer of the service. Enrichment was not run with a model: that an extracted fact of
+    kind `commitment` is held is the gate's rule for every record, shown by the unit and
+    engine tests for writes, and "a later statement that it was done" was a direct write.
+    Not exercised: two syncs or a sync and the pass settling the same commitment at the same
+    moment (each change is re-checked in its transaction, tested in sequence only); more
+    than a few dozen commitments per tenant (no latency measurement of the scan by
+    reference, of the expiry pass or of the extra recall statement); a tenant with
+    row-level security on; `memhouse template upgrade support` and `memhouse provider add
+    zendesk --object article` through the binary (the engine functions they call are what
+    the tests run); the console, which shows open commitments in the review queue and has no
+    view of commitments or of the org partition. `memhouse up --template support` now writes
+    `email` and `phone` into `[governance] redact`: a changed default for new set-ups. The
+    benchmark guard (T1, or the T2 this goal names) was not run on the rebuilt change. Still open in this goal:
+    the sales and success v2 content (TPL-08), the starter suites inside the three packages
+    with "each suite in ≤ 30 minutes on a 500-conversation sample", and with them "Done
+    when".
 
 #### G25 — Economics, consolidation and re-embedding
 

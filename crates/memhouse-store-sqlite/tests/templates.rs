@@ -253,7 +253,7 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     // A built-in package needs no signature and no flag.
     let support = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
     let r = e.template_install(T, &support, "ops:ada", STRICT).await.unwrap();
-    assert_eq!(r.active.as_ref().map(|a| (a.signer.as_str(), a.version.as_str(), a.policy_version)), Some(("builtin", "1.0.0", Some(1))));
+    assert_eq!(r.active.as_ref().map(|a| (a.signer.as_str(), a.version.as_str(), a.policy_version)), Some(("builtin", "2.0.0", Some(1))));
     assert_eq!(e.policy_for(T).await.unwrap().policy.ranking.recency_weight, 0.05);
     // The installed template's guidance is the built-in one's.
     let installed = e.template_active(T).await.unwrap().unwrap().template();
@@ -314,15 +314,15 @@ async fn built_ins_tenants_replacement_and_a_command_run_twice() {
     let key = PrivateKey::generate();
     let registry = memhouse_core::template_pkg::Registry::new(e.cfg.templates.registry());
     registry.publish(&package("helpdesk", "2.0.0", None, &["basics"], Some(&key)), &[]).unwrap();
-    registry.publish(&package("support", "1.5.0", None, &[], None), &[]).unwrap();
+    registry.publish(&package("support", "2.5.0", None, &[], None), &[]).unwrap();
     let list = e.template_list(T).await.unwrap();
     assert_eq!(list.active.as_ref().map(|a| a.name.as_str()), Some("sales"));
     assert_eq!(list.available.iter().filter(|a| a.source == "builtin" && a.trusted && a.signer == "builtin").count(), 5);
     let helpdesk = list.available.iter().find(|a| a.name == "helpdesk").unwrap();
     assert_eq!((helpdesk.source.as_str(), helpdesk.trusted, helpdesk.signer.clone()), ("registry", false, format!("untrusted:{}", key.public().id())));
     // The highest version of a name wins, wherever it is; a version can be asked for.
-    assert_eq!(memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap().manifest.version, "1.5.0");
-    assert!(memhouse_core::template_install::resolve(&e.cfg, "support", Some("1.0.0")).unwrap().is_builtin());
+    assert_eq!(memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap().manifest.version, "2.5.0");
+    assert!(memhouse_core::template_install::resolve(&e.cfg, "support", Some("2.0.0")).unwrap().is_builtin());
     says(memhouse_core::template_install::resolve(&e.cfg, "support", Some("3.0.0")), "not found");
     says(memhouse_core::template_install::resolve(&e.cfg, "../support", None), "not a template name");
 }
@@ -957,4 +957,88 @@ async fn the_active_install_is_listed_however_old_its_row_is() {
     assert_eq!(list.installs[50].id, active.id);
     assert_eq!(list.active.as_ref().map(|a| (a.id, a.status)), Some((active.id, InstallStatus::Active)));
     assert_eq!(list.installs.iter().filter(|i| i.status == InstallStatus::Active).count(), 1);
+}
+/// The support template as version 1.0.0 had it (G24 part 1): the files of the package that
+/// was built in before version 2 took its place. Only tests have it now; a tenant that
+/// installed it has everything a rollback needs in its install row.
+fn support_1() -> Package {
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "template.yaml".into(),
+        b"format: 1\nname: support\nversion: 1.0.0\ntitle: Customer support\ndescription: \"Customer support: the customer's environment, plan, preferences, commitments, issues and resolutions.\"\nsubject_hint: \"customer:<account-or-contact-id>\"\ndefault_subject: \"customer:unknown\"\nredact: [secret, card, ssn, iban]\nrecency_weight: 0.05\ntags: [issue, resolution, plan, sentiment, environment, escalation]\n".to_vec(),
+    );
+    files.insert(
+        "guidance.md".into(),
+        b"The subject is the customer. Recall before replying. Remember every promise made to the customer as `commitment` (with the due date in the text).\n".to_vec(),
+    );
+    files.insert("policy.yaml".into(), b"description: \"Ranking of the support template: a small bonus for recent memories.\"\nranking:\n  recency_weight: 0.05\n".to_vec());
+    Package::from_files(files).unwrap()
+}
+
+/// TPL-02: a tenant on support 1.0.0 gets version 2 with `memhouse template upgrade support`
+/// (the built-in package is what the name resolves to), and a rollback brings version 1 back
+/// with the policy that ran under it, without the 1.0.0 package being anywhere.
+#[tokio::test]
+async fn support_1_upgrades_to_the_built_in_2_and_rolls_back() {
+    use memhouse_core::commitment::{self, CommitmentState};
+    use memhouse_core::types::{MemoryKind, MemoryStatus, RememberRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path(), |c| c.memory.tenant = T.into()).await;
+    let promise = |text: &str| RememberRequest {
+        tenant: Some(T.into()),
+        subject: Some("customer:1".into()),
+        content: text.into(),
+        kind: Some(MemoryKind::Commitment),
+        wait: true,
+        ..Default::default()
+    };
+    let installed = e.template_install(T, &support_1(), "ops:ada", InstallOptions { allow_unsigned: true, replace: false }).await.unwrap();
+    assert_eq!(installed.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("1.0.0", "unsigned")));
+    let under_1 = e.policy_for(T).await.unwrap();
+    assert!(under_1.of(MemoryKind::Commitment).commitments.is_none() && under_1.policy.recall.org_subjects.is_empty());
+    // Under version 1 a commitment is committed as it is written.
+    let old = e.remember(promise("We will refund the January invoice.")).await.unwrap();
+    assert_eq!(old.status, MemoryStatus::Committed);
+
+    // `memhouse template upgrade support`: the name resolves to the built-in package, which is 2.0.0.
+    let v2 = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
+    assert!(v2.is_builtin() && v2.manifest.version == "2.0.0");
+    says(memhouse_core::template_install::resolve(&e.cfg, "support", Some("1.0.0")), "1.0.0");
+    let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    assert_eq!((up.action.as_str(), up.policy.as_str(), up.policy_version), ("upgrade", "activated", Some(2)));
+    assert_eq!(up.previous.as_ref().map(|p| (p.version.as_str(), p.status)), Some(("1.0.0", InstallStatus::Superseded)));
+    assert_eq!(up.active.as_ref().map(|a| (a.version.as_str(), a.signer.as_str())), Some(("2.0.0", "builtin")));
+    let under_2 = e.policy_for(T).await.unwrap();
+    assert_eq!(under_2.of(MemoryKind::Commitment).commitments.as_ref().map(|c| (c.default_due_days, c.manual_fulfilment)), Some((14, false)));
+    assert_eq!((under_2.policy.retention.episodic_days, under_2.policy.recall.org_subjects.clone()), (365, vec!["zendesk:help_center:articles".to_string()]));
+    assert!(under_2.policy.redaction.categories.iter().any(|c| c == "email") && under_2.policy.redaction.categories.iter().any(|c| c == "phone"));
+    assert!(e.template_active(T).await.unwrap().unwrap().guidance.contains("stays open until the ticketing system reports that ticket solved"));
+    // From now on a commitment is held, and PII is redacted; what was committed before stays
+    // what it was: it is not called fulfilled, and it is not reopened.
+    let held = e.remember(promise("We will refund the February invoice; write to jo@example.com when it is done.")).await.unwrap();
+    let m = e.store.get(T, held.id).await.unwrap().unwrap();
+    assert_eq!((held.status, commitment::state(&m)), (MemoryStatus::Candidate, Some(CommitmentState::Open)));
+    assert!(!m.content.contains("jo@example.com") && held.redactions.iter().any(|r| r == "email"), "{} {:?}", m.content, held.redactions);
+    let before = e.store.get(T, old.id).await.unwrap().unwrap();
+    assert_eq!((before.status, commitment::state(&before)), (MemoryStatus::Committed, None));
+
+    // Rollback: version 1 again, from the install row; its policy holds nothing.
+    let back = e.template_rollback(T, "support", "ops:cy").await.unwrap();
+    assert_eq!((back.action.as_str(), back.policy.as_str(), back.policy_version), ("rollback", "rolled_back", Some(1)));
+    assert_eq!(back.active.as_ref().map(|a| a.version.as_str()), Some("1.0.0"));
+    assert_eq!(rows(&e, T).await.iter().map(|i| (i.version.as_str(), i.status)).collect::<Vec<_>>(), [("1.0.0", InstallStatus::Active), ("2.0.0", InstallStatus::RolledBack)]);
+    let again = e.policy_for(T).await.unwrap();
+    assert_eq!(again.version, under_1.version);
+    assert!(e.template_active(T).await.unwrap().unwrap().guidance.starts_with("The subject is the customer. Recall before replying. Remember every promise"));
+    let committed = e.remember(promise("We will refund the April invoice.")).await.unwrap();
+    assert_eq!(committed.status, MemoryStatus::Committed);
+    // What was held under version 2 is still held: it carries its own mark and due date, is
+    // not committed by the rollback, and still ends when it is due.
+    assert_eq!(commitment::state(&e.store.get(T, held.id).await.unwrap().unwrap()), Some(CommitmentState::Open));
+    assert_eq!(e.commitments_expire_due(T, chrono::Utc::now() + chrono::Duration::days(15), 10).await.unwrap(), 1);
+    assert_eq!(commitment::state(&e.store.get(T, held.id).await.unwrap().unwrap()), Some(CommitmentState::Expired));
+    // And up again.
+    let up = e.template_upgrade(T, &v2, "ops:bo", STRICT).await.unwrap();
+    assert_eq!(up.active.as_ref().map(|a| a.version.as_str()), Some("2.0.0"));
+    assert_eq!(e.store.audit_verify().await.unwrap().1, None);
 }

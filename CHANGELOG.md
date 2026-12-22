@@ -320,3 +320,50 @@ path from 0.x data other than export and import.
   remote registry, new template content, and layered policies. The governance suite has 110
   checks (105 apply on Lite): `template_signature`, `template_install_versioned` and
   `template_tenant_bound` are new.
+- Support template 2.0.0 (API 1.16.0, no schema change; `docs/templates.md`, `docs/policy.md`,
+  `docs/providers.md`; TPL-02, TR-TPL-05). The built-in `support` package is now version 2:
+  `memhouse template upgrade support` moves a tenant from 1.0.0, `rollback` brings it back.
+  - **Commitments held until fulfilled.** New policy options:
+    `types.commitment.hold_until_fulfilled`, `default_due_days` (14) and `manual_fulfilment`
+    (false). Under the hold every `commitment` is stored as a `candidate` with a due date
+    (`metadata.commitment.due_at`), whoever writes it, and may name the outside object that
+    settles it (`metadata.commitment.ref`). It becomes `committed` only when a context
+    provider reports that object as done (`commitment.fulfil`), and `expired` when the object
+    is deleted or the due date passes (`commitment.expire`, the latter by the retention pass).
+    A reviewer can reject it; an approval is refused (`409`, `commitment.refuse`) unless the
+    policy allows manual fulfilment. One that waits for a reviewer is not fulfilled by a
+    connector before the reviewer accepts it (`commitment.confirm`). Every key of `metadata.commitment` other than `due_at`
+    and `ref` is the server's and is dropped from a write, with or without the hold.
+  - **Recall** lists a subject's open and recently overdue commitments first and marks every
+    held commitment on its hit: `commitment: open | expired | fulfilled`; rendered blocks say
+    it in words. Clients that read hits as committed facts must read `memory.status` or
+    `commitment` once a tenant turns the hold on.
+  - **Settling objects in the provider seam.** An object type declares `settles`, a pulled
+    item carries `settles: Option<Settlement>`, and the sync settles the commitments linked
+    to the object as the provider's principal, each together with its audit event,
+    under its lease (`settled` in the sync counters). Zendesk tickets settle (`solved` and
+    `closed` fulfil, a deleted ticket cancels, a reopened one leaves a note); HubSpot,
+    Salesforce and Shopify declare no settling type. The provider kit has two new checks
+    against fabricated settlements (12 checks for every provider, 13 for one that declares a
+    settling type) and a `SettlingFixture`.
+  - **Help-centre articles as organisation knowledge.** The Zendesk connector has an opt-in
+    object type `article` (`--object article`; not pulled by default): published articles
+    that everyone may read are written as `document` memory into `<prefix>help_center:articles`,
+    their HTML reduced to text, through the write gate; drafts and restricted articles are not
+    imported, and an unpublished, restricted or deleted article is erased (the first two also
+    for a provider that keeps what is deleted). New policy option
+    `recall.org_subjects` (the org partition): a recall of any other subject also searches
+    those subjects for a caller who may recall them, and marks what it found (`org` on the
+    hit). Built against the documented Help Center API and a mock account, not a real one.
+  - The package also turns on PII redaction (`email`, `phone`) and keeps conversations for
+    365 days. `memhouse up --template support` writes the wider `redact` list.
+  - A provider with a settling type is not pointed at another account (`base_url`) in place:
+    remove it first. A commitment is fulfilled only by a change of its object that is not older
+    than the promise (compared in whole seconds; a deleted object cancels it whenever it was
+    promised), and keeps that time when a reviewer rewords it
+    (`metadata.commitment.promised_at`). The same words with another `ref` or due date are
+    another commitment, not a duplicate.
+  - Store interface: `commitments` and `commitments_apply` on both stores, with a store-kit
+    check. The governance suite has 113 checks (108 apply on Lite):
+    `commitment_not_fulfilled_before_confirmed`, `commitment_expires_when_due` and
+    `help_centre_org_partition` are new.

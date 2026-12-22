@@ -35,6 +35,27 @@ pub trait ProviderFixture: Send + Sync {
     async fn throttle(&self, requests: usize, retry_after_secs: u64);
     /// The next `requests` requests are answered with a server error.
     async fn fail(&self, requests: usize);
+    /// For a provider that declares object types that settle commitments (TR-TPL-05): how
+    /// the kit makes such an object and moves it between its states. A provider that
+    /// declares none leaves this out.
+    fn settling(&self) -> Option<&dyn SettlingFixture> {
+        None
+    }
+}
+
+/// An object of a settling type in the account, for the kit to open, settle and open again.
+#[async_trait]
+pub trait SettlingFixture: Send + Sync {
+    /// The settling object type (`ticket`).
+    fn object(&self) -> &'static str;
+    /// Create one in a state that settles nothing (an open ticket); its id.
+    async fn create(&self) -> String;
+    /// Change it without settling it (another priority, a comment).
+    async fn touch(&self, id: &str);
+    /// Put it in the state the outside system has for "done" (solved).
+    async fn fulfil(&self, id: &str);
+    /// Put it back in a state that settles nothing (reopened).
+    async fn reopen(&self, id: &str);
 }
 
 /// The pages of one drain, and where it ended.
@@ -115,6 +136,8 @@ struct Seen {
     /// The changes of every page and the ids of every snapshot page, as they print: object
     /// types and ids, facets, the text of facts, tags, structured forms.
     contents: std::sync::Mutex<Vec<String>>,
+    /// Every settlement a page carried, by the object it came with.
+    settlements: std::sync::Mutex<Vec<ObjectRef>>,
 }
 
 impl Recording {
@@ -135,6 +158,10 @@ impl ContextProvider for Recording {
             Ok(p) => {
                 self.seen.cursors.lock().expect("the recorded cursors").push(p.next_cursor.clone());
                 self.seen.contents.lock().expect("the recorded contents").extend(texts_of(&p.changes));
+                self.seen.settlements.lock().expect("the recorded settlements").extend(p.changes.iter().filter_map(|c| match c {
+                    Change::Upsert(i) if i.settles.is_some() => Some(i.object.clone()),
+                    _ => None,
+                }));
             }
             Err(e) => self.error(e),
         }
@@ -435,6 +462,11 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str, seen: &Arc<Seen>) -> Repo
         .await,
     );
 
+    if let Ok(drained) = &deleted {
+        cursor = drained.cursor.clone();
+    }
+    settling_checks(fx, p.as_ref(), &d, cursor, seen, &mut r).await;
+
     let foreign = p.pull(Some("not-a-cursor-of-this-provider"), 3).await;
     r.check(
         "a_foreign_cursor_is_refused",
@@ -458,6 +490,89 @@ async fn checks(fx: &dyn ProviderFixture, wrong: &str, seen: &Arc<Seen>) -> Repo
     r
 }
 
+/// TR-TPL-05, "no fabricated settlements": a settlement makes the engine call a commitment
+/// fulfilled or cancelled, so a provider reports one only for an object type it declares as
+/// settling, and only while the outside system has the object in that state.
+async fn settling_checks(fx: &dyn ProviderFixture, p: &dyn ContextProvider, d: &Descriptor, cursor: Option<String>, seen: &Arc<Seen>, r: &mut Report) {
+    let declared: HashSet<&str> = d.objects.iter().filter(|o| o.settles).map(|o| o.name).collect();
+    // Until here the kit settled nothing in the account: every settlement so far is made up.
+    let so_far: Vec<String> = seen.settlements.lock().expect("the recorded settlements").iter().map(|o| format!("{} {}", o.object, o.id)).collect();
+    let fixture = fx.settling();
+    r.check(
+        "no_settlement_before_anything_settled",
+        "while no object of the account is in a settling state, no pulled object carries a settlement, whatever its type; and a provider that declares settling object types brings a fixture for one of them",
+        unless(so_far.is_empty() && (declared.is_empty() || fixture.is_some_and(|f| declared.contains(f.object()))), || {
+            if so_far.is_empty() {
+                format!("the provider declares the settling types {declared:?} and the fixture has none of them to act on")
+            } else {
+                format!("settlements of objects that were not settled: {so_far:?}")
+            }
+        }),
+    );
+    let Some(sf) = fixture.filter(|f| declared.contains(f.object())) else { return };
+    let object = sf.object();
+    // The settlement of the object in the last state a drain handed over; `Err` when the
+    // drain did not hand it over at all.
+    let state = |changes: &[Change], id: &str| upserts(changes, object).get(id).map(|i| i.settles).ok_or_else(|| "not handed over".to_string());
+    // Every settlement of a drain, in order, with its object: the sync engine applies each as
+    // it comes, so one that a later change of the same object takes back has settled already.
+    let every = |changes: &[Change]| -> Vec<(ObjectRef, Settlement)> {
+        changes.iter().filter_map(|c| if let Change::Upsert(i) = c { Some((i.object.clone(), i.settles?)) } else { None }).collect()
+    };
+    // While nothing was settled since the drain before, there is none of any object.
+    let none = |what: &'static str, changes: &[Change]| match every(changes) {
+        v if v.is_empty() => Ok(()),
+        v => Err(format!("{what}: settlements came with it: {v:?}")),
+    };
+    let outcome: anyhow::Result<Result<(), String>> = async {
+        let mut cursor = cursor;
+        let step = |what: &'static str, got: Result<Option<Settlement>, String>, want_settled: bool| match got {
+            Ok(s) if s.is_some() == want_settled && s.is_none_or(|s| s.outcome == Outcome::Fulfilled) => Ok(()),
+            Ok(s) => Err(format!("{what}: the settlement was {s:?}")),
+            Err(e) => Err(format!("{what}: {e}")),
+        };
+        let id = sf.create().await;
+        let open = drain(p, cursor.clone(), 3).await?;
+        cursor = open.cursor.clone();
+        if let Err(e) = step("created open", state(&open.changes, &id), false).and_then(|()| none("created open", &open.changes)) {
+            return Ok(Err(e));
+        }
+        sf.touch(&id).await;
+        let touched = drain(p, cursor.clone(), 3).await?;
+        cursor = touched.cursor.clone();
+        if let Err(e) = step("changed while open", state(&touched.changes, &id), false).and_then(|()| none("changed while open", &touched.changes)) {
+            return Ok(Err(e));
+        }
+        sf.fulfil(&id).await;
+        let from = cursor.clone();
+        let done = drain(p, from.clone(), 3).await?;
+        cursor = done.cursor.clone();
+        if let Err(e) = step("settled", state(&done.changes, &id), true) {
+            return Ok(Err(e));
+        }
+        // A page can be replayed: the same settlements, of the same objects, not a second or
+        // a missing one.
+        let again = drain(p, from, 3).await?;
+        if state(&again.changes, &id) != state(&done.changes, &id) || every(&again.changes) != every(&done.changes) {
+            return Ok(Err("settled, pulled again from the same cursor: other settlements than the first time".into()));
+        }
+        // Nothing else was settled by it, and it in no other way.
+        let others: Vec<_> = every(&done.changes).into_iter().filter(|(o, s)| !(o.object == object && o.id == id && s.outcome == Outcome::Fulfilled)).collect();
+        if !others.is_empty() {
+            return Ok(Err(format!("settled one object, and other settlements came with it: {others:?}")));
+        }
+        sf.reopen(&id).await;
+        let reopened = drain(p, cursor.clone(), 3).await?;
+        Ok(step("opened again", state(&reopened.changes, &id), false).and_then(|()| none("opened again", &reopened.changes)))
+    }
+    .await;
+    r.outcome(
+        "a_settlement_is_what_the_outside_system_returned",
+        "an object of a settling type carries no settlement while it is open or changed, carries `fulfilled` once the outside system has it as done (the same when the page is pulled again), no other object is settled with it, and it carries none again once it is reopened",
+        outcome.map(|o| o.err()),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     //! The kit on a provider that keeps its account in memory, and on the same provider with
@@ -476,6 +591,7 @@ mod tests {
                     updated_at: None,
                     facts: vec![fact(content)],
                     partial: false,
+                    settles: None,
                 }),
                 Change::Delete(ObjectRef::new("contact", "5")),
             ]
@@ -530,6 +646,18 @@ mod tests {
         RefusalShowsTheValidCredential,
         /// The text of every fact ends with the credential.
         FactsShowTheCredential,
+        /// Every contact comes with a settlement, though contacts settle nothing.
+        SettlesAnotherType,
+        /// A case is reported as fulfilled from the moment it exists.
+        SettlesWhileOpen,
+        /// A case that was reopened is still reported as fulfilled.
+        StaysSettled,
+        /// A change of an open case comes as fulfilled first, and then as it is.
+        SettlesThenTakesBack,
+        /// A page with a settlement, pulled a second time, also settles another case.
+        SettlesAnotherOnReplay,
+        /// The change of an open case comes with the settlement of another.
+        SettlesAnotherCase,
     }
 
     #[derive(Default)]
@@ -543,6 +671,8 @@ mod tests {
         after_limit: bool,
         /// Pulls from the beginning so far.
         from_start: usize,
+        /// Pulls that handed over a settlement so far.
+        settling: usize,
     }
 
     fn item(id: &str, version: usize) -> Change {
@@ -552,6 +682,19 @@ mod tests {
             updated_at: None,
             facts: vec![ExternalFact::semantic("name", format!("Contact {id}, version {version}."))],
             partial: false,
+            settles: None,
+        })
+    }
+
+    /// A case (the fake's settling type) in one of its states.
+    fn case(id: &str, version: usize, done: bool) -> Change {
+        Change::Upsert(ExternalItem {
+            object: ObjectRef::new("case", id),
+            owner: Some(ObjectRef::new("contact", "1")),
+            updated_at: None,
+            facts: vec![ExternalFact::semantic("state", format!("Case {id}, version {version}, is {}.", if done { "done" } else { "open" }))],
+            partial: false,
+            settles: done.then_some(Settlement { outcome: Outcome::Fulfilled, at: None }),
         })
     }
 
@@ -564,8 +707,13 @@ mod tests {
     #[async_trait]
     impl ContextProvider for Fake {
         fn descriptor(&self) -> Descriptor {
-            let object = |name| ObjectType { name, owns_subject: true, deletions: Deletions::Reported };
-            Descriptor { kind: if self.fault == Fault::KindIsCredential { VALID } else { "fake" }, objects: vec![object("contact"), object("company")], default_base_url: None }
+            let object = |name| ObjectType { name, owns_subject: true, deletions: Deletions::Reported, settles: false, public_only: false };
+            let cases = ObjectType { name: "case", owns_subject: false, deletions: Deletions::Reported, settles: true, public_only: false };
+            Descriptor {
+                kind: if self.fault == Fault::KindIsCredential { VALID } else { "fake" },
+                objects: vec![object("contact"), object("company"), cases],
+                default_base_url: None,
+            }
         }
 
         async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError> {
@@ -605,6 +753,15 @@ mod tests {
                 a.from_start += 1;
             }
             let mut changes: Vec<Change> = a.log.iter().skip(from).take(limit).cloned().collect();
+            if self.fault == Fault::SettlesAnotherType {
+                for c in &mut changes {
+                    if let Change::Upsert(i) = c {
+                        if i.object.object == "contact" {
+                            i.settles = Some(Settlement { outcome: Outcome::Fulfilled, at: None });
+                        }
+                    }
+                }
+            }
             if self.fault == Fault::FactsShowTheCredential {
                 for c in &mut changes {
                     if let Change::Upsert(i) = c {
@@ -613,6 +770,12 @@ mod tests {
                 }
             }
             let next = from + changes.len();
+            if self.fault == Fault::SettlesAnotherOnReplay && changes.iter().any(|c| matches!(c, Change::Upsert(i) if i.settles.is_some())) {
+                a.settling += 1;
+                if a.settling > 1 {
+                    changes.push(case("c9", 1, true));
+                }
+            }
             if after_limit && self.fault == Fault::DeletesOnRetry {
                 changes.push(Change::Delete(ObjectRef::new("contact", "6")));
             }
@@ -681,6 +844,45 @@ mod tests {
         async fn fail(&self, requests: usize) {
             self.account.lock().unwrap().fail = requests;
         }
+        fn settling(&self) -> Option<&dyn SettlingFixture> {
+            Some(self)
+        }
+    }
+
+    impl Fixture {
+        fn push_case(&self, id: &str, done: bool) {
+            let mut a = self.account.lock().unwrap();
+            let v = a.versions.entry(format!("case:{id}")).or_insert(0);
+            *v += 1;
+            let change = case(id, *v, done);
+            a.log.push(change);
+        }
+    }
+
+    #[async_trait]
+    impl SettlingFixture for Fixture {
+        fn object(&self) -> &'static str {
+            "case"
+        }
+        async fn create(&self) -> String {
+            self.push_case("c1", self.fault == Fault::SettlesWhileOpen);
+            "c1".into()
+        }
+        async fn touch(&self, id: &str) {
+            if self.fault == Fault::SettlesThenTakesBack {
+                self.push_case(id, true);
+            }
+            if self.fault == Fault::SettlesAnotherCase {
+                self.push_case("c9", true);
+            }
+            self.push_case(id, self.fault == Fault::SettlesWhileOpen);
+        }
+        async fn fulfil(&self, id: &str) {
+            self.push_case(id, true);
+        }
+        async fn reopen(&self, id: &str) {
+            self.push_case(id, self.fault == Fault::StaysSettled);
+        }
     }
 
     async fn kit(fault: Fault) -> Report {
@@ -695,7 +897,21 @@ mod tests {
     async fn a_provider_that_keeps_the_contract_passes_every_check() {
         let r = kit(Fault::None).await;
         r.assert_passed();
-        assert_eq!(r.checks.len(), 11);
+        assert_eq!(r.checks.len(), 13);
+    }
+
+    #[tokio::test]
+    async fn a_settlement_that_the_outside_system_did_not_return_is_caught() {
+        // For a type that settles nothing: made up before anything settled.
+        assert_eq!(failed(&kit(Fault::SettlesAnotherType).await), ["no_settlement_before_anything_settled"]);
+        // For a settling type, while the object is open, and after it was opened again.
+        assert_eq!(failed(&kit(Fault::SettlesWhileOpen).await), ["a_settlement_is_what_the_outside_system_returned"]);
+        assert_eq!(failed(&kit(Fault::StaysSettled).await), ["a_settlement_is_what_the_outside_system_returned"]);
+        // One that the next change of the object takes back, one of another object, and one
+        // that comes only when the page is pulled again: the sync applies each as it comes.
+        for fault in [Fault::SettlesThenTakesBack, Fault::SettlesAnotherCase, Fault::SettlesAnotherOnReplay] {
+            assert_eq!(failed(&kit(fault).await), ["a_settlement_is_what_the_outside_system_returned"]);
+        }
     }
 
     #[tokio::test]

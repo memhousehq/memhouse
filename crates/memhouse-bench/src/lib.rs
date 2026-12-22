@@ -31,6 +31,7 @@ pub mod runner;
 mod schema_checks;
 mod scratch;
 pub mod suites;
+mod support_checks;
 pub mod synth;
 mod telemetry_checks;
 mod template_checks;

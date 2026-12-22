@@ -927,7 +927,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 lease_until: None,
                 ..p.clone()
             };
-            let configured = store.provider_configure(&stale, &audit("provider.add")).await?;
+            let configured = store.provider_configure(&stale, false, &audit("provider.add")).await?;
             let untouched = |m: &ProviderRecord| before.as_ref().is_some_and(|b| m.state == b.state && m.lease_until == b.lease_until && m.lease_until == anew && m.next_due_at == b.next_due_at);
             let off = store.provider_set_enabled(t, "kit-crm", false, now, &audit("provider.disable")).await?;
             let not_due = store.provider_claim_due(now + chrono::Duration::days(1), 300).await?.is_none();
@@ -947,9 +947,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // call is refused and writes nothing, also not the rest of that configuration.
             let other_prefix = ProviderRecord { config: ProviderConfig { subject_prefix: "elsewhere:".into(), interval_secs: Some(77), ..p.config.clone() }, ..p.clone() };
             let other_kind = ProviderRecord { kind: "zendesk".into(), config: ProviderConfig { interval_secs: Some(78), ..p.config.clone() }, ..p.clone() };
-            let refused_prefix = store.provider_configure(&other_prefix, &audit("provider.add")).await;
-            let refused_kind = store.provider_configure(&other_kind, &audit("provider.add")).await;
+            let refused_prefix = store.provider_configure(&other_prefix, false, &audit("provider.add")).await;
+            let refused_kind = store.provider_configure(&other_kind, false, &audit("provider.add")).await;
+            // Its account is not changed either where the caller says so; it may be otherwise.
+            let other_account = ProviderRecord { config: ProviderConfig { base_url: Some("https://other.example.test".into()), ..configured.config.clone() }, ..configured.clone() };
+            let refused_account = store.provider_configure(&other_account, true, &audit("provider.add")).await;
+            let same_account = store.provider_configure(&configured, true, &audit("provider.add")).await.is_ok_and(|m| m.config == configured.config);
             let admin = admin
+                && same_account
+                && refused_account.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict)
                 && refused_prefix.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict)
                 && refused_kind.is_err()
                 && store.provider_get(t, "kit-crm").await?.is_some_and(|m| m.config == configured.config && m.kind == "hubspot");
@@ -1045,6 +1051,321 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     keys(&rest)
                 )
             }))
+        }
+        .await,
+    );
+    r.outcome(
+        "held_commitments_are_read_and_changed_with_their_audit_event",
+        "commitments held until fulfilled are read by subject, status, the object they name, the object that fulfilled them and their due date, soonest due first, and only those that carry the server's mark; a change is made together with its audit event, only while the record is still what the change was planned on, and under a provider's lease only while that lease is held",
+        async {
+            use memhouse_core::commitment::{self, CommitmentQuery, CommitmentRef, ProviderFence};
+            use memhouse_core::intake::AuditEntry;
+            use memhouse_core::provider::{ProviderConfig, ProviderRecord, SyncState};
+            let now = chrono::Utc::now();
+            let subject = "kit:promises";
+            let record = |n: i64, kind: MemoryKind, status: MemoryStatus, c: serde_json::Value| {
+                let at = now + chrono::Duration::milliseconds(n);
+                let memory = Memory {
+                    id: Uuid::now_v7(),
+                    tenant: tenant.clone(),
+                    subject: subject.into(),
+                    kind,
+                    status,
+                    content: format!("Promise number {n} of the kit."),
+                    session_id: None,
+                    turn_ref: None,
+                    occurred_at: Some(at),
+                    valid_from: at,
+                    valid_to: None,
+                    supersedes: None,
+                    labels: vec![],
+                    tags: vec![],
+                    source: "conformance".into(),
+                    confidence: 1.0,
+                    metadata: serde_json::json!({ "commitment": c, "held": "commitment", "note": "kept ☂" }),
+                    created_at: at,
+                    expires_at: None,
+                    scope: Scope::default(),
+                    provenance: Provenance::default(),
+                    language: None,
+                    stale_since: None,
+                };
+                NewMemory::new(memory, memhouse_core::engine::content_hash(&format!("kit-promise-{n}-{}", Uuid::new_v4().simple())))
+            };
+            let stamp = |days: i64| commitment::stamp(now + chrono::Duration::days(days));
+            let ticket = |id: &str| CommitmentRef::new("kit-desk", "ticket", id);
+            let held = |due: i64, r: Option<&str>| {
+                let mut c = serde_json::json!({ "held": true, "due_at": stamp(due) });
+                if let Some(id) = r {
+                    c["ref"] = serde_json::json!(ticket(id));
+                }
+                c
+            };
+            let rows = vec![
+                record(1, MemoryKind::Commitment, MemoryStatus::Candidate, held(5, Some("10"))),
+                record(2, MemoryKind::Commitment, MemoryStatus::Candidate, held(-2, Some("11"))),
+                record(3, MemoryKind::Commitment, MemoryStatus::Candidate, held(-1, None)),
+                // Not held here: no mark, a mark that is not the JSON value `true` (a text, and
+                // below a number), another kind, another status.
+                record(4, MemoryKind::Commitment, MemoryStatus::Candidate, serde_json::json!({ "due_at": stamp(-3), "ref": ticket("10") })),
+                record(5, MemoryKind::Commitment, MemoryStatus::Candidate, serde_json::json!({ "held": "true", "due_at": stamp(-3) })),
+                record(6, MemoryKind::Semantic, MemoryStatus::Candidate, held(-3, Some("10"))),
+                record(7, MemoryKind::Commitment, MemoryStatus::Rejected, held(-3, Some("10"))),
+                record(8, MemoryKind::Commitment, MemoryStatus::Candidate, serde_json::json!({ "held": 1, "due_at": stamp(-3) })),
+            ];
+            store.insert(&rows).await?;
+            let id = |i: usize| rows[i].memory.id;
+            let q = |f: &dyn Fn(&mut CommitmentQuery)| {
+                let mut q = CommitmentQuery { tenant: tenant.clone(), statuses: vec![MemoryStatus::Candidate], limit: 10, ..Default::default() };
+                f(&mut q);
+                q
+            };
+            let ids = |v: Vec<Memory>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
+            let all = ids(store.commitments(&q(&|_| {})).await?);
+            let of_subject = ids(store.commitments(&q(&|q| q.subject = Some(subject.into()))).await?);
+            let elsewhere = ids(store.commitments(&q(&|q| q.subject = Some("kit:nobody".into()))).await?);
+            let named = ids(store.commitments(&q(&|q| q.reference = Some(ticket("10")))).await?);
+            let unlinked = ids(store.commitments(&q(&|q| q.unlinked = true)).await?);
+            let due = ids(store.commitments(&q(&|q| q.due_before = Some(now))).await?);
+            let one = ids(store.commitments(&q(&|q| q.limit = 1)).await?);
+            let other_tenant = ids(store.commitments(&CommitmentQuery { tenant: format!("{tenant}-other"), ..q(&|_| {}) }).await?);
+            // Page by page, each from where the one before ended: every record once, in order.
+            let mut paged = vec![];
+            let mut after = None;
+            loop {
+                let page = store.commitments(&CommitmentQuery { after: after.clone(), limit: 1, ..q(&|_| {}) }).await?;
+                let Some(m) = page.last() else { break };
+                after = Some(commitment::position(m));
+                paged.extend(ids(page));
+                if paged.len() > rows.len() {
+                    break;
+                }
+            }
+            // Soonest due first: 11 (two days ago), the unlinked one (yesterday), 10 (in five days).
+            let read = all == [id(1), id(2), id(0)]
+                && of_subject == all
+                && elsewhere.is_empty()
+                && named == [id(0)]
+                && unlinked == [id(2)]
+                && due == [id(1), id(2)]
+                && one == [id(1)]
+                && paged == all
+                && other_tenant.is_empty();
+
+            // A change and its event, together.
+            let open = store.get(t, id(0)).await?.ok_or_else(|| anyhow::anyhow!("a held commitment is gone"))?;
+            let fulfil = commitment::fulfil(&open, "agent:provider-kit-desk", serde_json::json!(ticket("10")), now);
+            let before = store.audit_log(t, 100_000).await?.len();
+            let done = store.commitments_apply(t, std::slice::from_ref(&fulfil), None).await?;
+            let after = store.get(t, id(0)).await?;
+            let changed = done == [id(0)]
+                && after.as_ref().is_some_and(|m| {
+                    m.status == MemoryStatus::Committed
+                        && commitment::state(m) == Some(commitment::CommitmentState::Fulfilled)
+                        && m.metadata["note"] == "kept ☂"
+                        && m.metadata.get("held").is_none()
+                        && m.content == open.content
+                })
+                && store.audit_log(t, 100_000).await?.len() == before + 1
+                && store.audit_find(t, "commitment.fulfil", "fulfilled_at", &commitment::stamp(now)).await?;
+            // The same change again, and a change planned on what the record no longer is
+            // (it was expired in between): neither is made, and neither leaves an event.
+            let stale = store.get(t, id(1)).await?.ok_or_else(|| anyhow::anyhow!("a held commitment is gone"))?;
+            let expire = commitment::expire(&stale, "system", "due", None, now);
+            let late = commitment::fulfil(&stale, "agent:provider-kit-desk", serde_json::json!(ticket("11")), now);
+            let first_wins = store.commitments_apply(t, std::slice::from_ref(&expire), None).await? == [id(1)];
+            let events = store.audit_log(t, 100_000).await?.len();
+            let again = store.commitments_apply(t, &[fulfil.clone(), late, expire.clone()], None).await?;
+            let unchanged = first_wins
+                && again.is_empty()
+                && store.audit_log(t, 100_000).await?.len() == events
+                && store.get(t, id(1)).await?.is_some_and(|m| m.status == MemoryStatus::Expired && commitment::state(&m) == Some(commitment::CommitmentState::Expired));
+            // Of the expired ones, those a recall may list: due, not long ago, and accepted.
+            // The records of other statuses are read as without the condition.
+            let mut proposed = record(9, MemoryKind::Commitment, MemoryStatus::Candidate, held(-1, Some("12")));
+            proposed.memory.metadata["review"] = serde_json::json!(true);
+            let waiting = proposed.memory.clone();
+            store.insert(&[proposed]).await?;
+            let both = |since| CommitmentQuery { statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired], overdue_since: since, ..q(&|_| {}) };
+            let day = chrono::Duration::days(1);
+            let recent = ids(store.commitments(&both(Some(now - day))).await?);
+            let later = ids(store.commitments(&both(Some(now + day))).await?);
+            // A change planned before a reviewer spoke, or after, is not made on the other.
+            let mut accepted = waiting.clone();
+            accepted.metadata.as_object_mut().map(|o| o.remove("review"));
+            let as_planned = store.commitments_apply(t, &[commitment::expire(&accepted, "system", "due", None, now)], None).await?.is_empty();
+            let ended = store.commitments_apply(t, &[commitment::expire(&waiting, "system", "due", None, now)], None).await? == [waiting.id];
+            let without = ids(store.commitments(&both(Some(now - day))).await?);
+            let every = ids(store.commitments(&both(None)).await?);
+            let narrowed = recent.len() == 3
+                && recent.contains(&id(1))
+                && later.len() == 2
+                && !later.contains(&id(1))
+                && as_planned
+                && ended
+                && without == [id(1), id(2)]
+                && every.len() == 3
+                && every.contains(&waiting.id);
+            let by = ids(store.commitments(&CommitmentQuery { statuses: vec![MemoryStatus::Committed], fulfilled_by: Some(ticket("10")), ..q(&|_| {}) }).await?);
+            let none_by = ids(store.commitments(&CommitmentQuery { statuses: vec![MemoryStatus::Committed], fulfilled_by: Some(ticket("11")), ..q(&|_| {}) }).await?);
+            // A record that is not a commitment, or not in the status the change was planned
+            // on, is never changed, whatever the change says.
+            let wrong_kind = store.get(t, id(5)).await?.ok_or_else(|| anyhow::anyhow!("a record is gone"))?;
+            let mut forged = commitment::fulfil(&wrong_kind, "kit", serde_json::json!(ticket("10")), now);
+            forged.from = MemoryStatus::Candidate;
+            let refused_kind = store.commitments_apply(t, &[forged], None).await?.is_empty()
+                && store.get(t, id(5)).await?.is_some_and(|m| m.status == MemoryStatus::Candidate);
+
+            // Planned under other labels: not made. Marked `together`: all or none, also when
+            // one names a record that is not there, whatever else the call changes.
+            let pair = [record(20, MemoryKind::Commitment, MemoryStatus::Candidate, held(6, None)), record(21, MemoryKind::Commitment, MemoryStatus::Candidate, held(6, None))];
+            store.insert(&pair).await?;
+            let [a, b] = [&pair[0].memory, &pair[1].memory];
+            let relabelled = Memory { labels: vec!["kit-restricted".into()], ..a.clone() };
+            let by_label = store.commitments_apply(t, &[commitment::expire(&relabelled, "system", "due", None, now)], None).await?.is_empty();
+            let planned = commitment::reword(a, b, "conformance", serde_json::json!({}));
+            let mut with_gone = planned.clone();
+            with_gone.push(commitment::CommitmentChange { id: Uuid::now_v7(), ..planned[0].clone() });
+            let mut with_stale = commitment::reword(a, b, "conformance", serde_json::json!({}));
+            with_stale.push(commitment::CommitmentChange { together: true, ..commitment::expire(&stale, "system", "due", None, now) });
+            let events = store.audit_log(t, 100_000).await?.len();
+            let none_made = store.commitments_apply(t, &with_gone, None).await?.is_empty()
+                && store.commitments_apply(t, &with_stale, None).await?.is_empty()
+                && store.audit_log(t, 100_000).await?.len() == events
+                && store.get(t, a.id).await?.is_some_and(|m| m.status == MemoryStatus::Candidate);
+            let all_made = store.commitments_apply(t, &planned, None).await?.len() == planned.len()
+                && store.audit_log(t, 100_000).await?.len() == events + planned.len()
+                && store.get(t, a.id).await?.is_some_and(|m| m.status == MemoryStatus::Rejected);
+            let whole = by_label && none_made && all_made;
+
+            // Under a provider's lease: written while it is held, refused once it is not.
+            let audit = AuditEntry { actor: "conformance".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: serde_json::json!({ "provider": "kit-desk" }) };
+            let p = ProviderRecord {
+                tenant: tenant.clone(),
+                name: "kit-desk".into(),
+                kind: "zendesk".into(),
+                principal_id: "agent:provider-kit-desk".into(),
+                config: ProviderConfig { secret_env: "KIT_TOKEN".into(), subject_prefix: "kit-desk:".into(), ..Default::default() },
+                enabled: true,
+                state: SyncState { status: "never".into(), ..Default::default() },
+                next_due_at: None,
+                lease_until: None,
+                created_at: now,
+                created_by: "conformance".into(),
+                updated_at: now,
+            };
+            store.provider_put(&p, &audit).await?;
+            let lease = store.provider_lease(t, "kit-desk", now, 300).await?.ok_or_else(|| anyhow::anyhow!("a free provider was not leased"))?;
+            let third = store.get(t, id(2)).await?.ok_or_else(|| anyhow::anyhow!("a held commitment is gone"))?;
+            let cancel = commitment::expire(&third, "agent:provider-kit-desk", "object_deleted", Some(serde_json::json!(ticket("12"))), now);
+            let not_held = ProviderFence { provider: "kit-desk".into(), lease: lease + chrono::Duration::seconds(1) };
+            let no_provider = ProviderFence { provider: "kit-no-such".into(), lease };
+            let events = store.audit_log(t, 100_000).await?.len();
+            let refused_a = store.commitments_apply(t, std::slice::from_ref(&cancel), Some(&not_held)).await;
+            let refused_b = store.commitments_apply(t, std::slice::from_ref(&cancel), Some(&no_provider)).await;
+            let conflict = |r: &anyhow::Result<Vec<Uuid>>| r.as_ref().is_err_and(|e| memhouse_core::error::code_of(e) == memhouse_core::error::ErrorCode::Conflict);
+            let fenced = conflict(&refused_a)
+                && conflict(&refused_b)
+                && store.audit_log(t, 100_000).await?.len() == events
+                && store.get(t, id(2)).await?.is_some_and(|m| m.status == MemoryStatus::Candidate)
+                && store.commitments_apply(t, std::slice::from_ref(&cancel), Some(&ProviderFence { provider: "kit-desk".into(), lease })).await? == [id(2)]
+                && store.get(t, id(2)).await?.is_some_and(|m| m.status == MemoryStatus::Expired && m.metadata["commitment"]["expired_reason"] == "object_deleted");
+            store.provider_delete(t, "kit-desk", &AuditEntry { action: "provider.remove".into(), ..audit }).await?;
+            Ok(unless(read && narrowed && changed && unchanged && by == [id(0)] && none_by.is_empty() && refused_kind && whole && fenced, || {
+                format!(
+                    "read as asked: {read} (all {} of 3, named {}, unlinked {}, due {}); of the expired only those to recall: {narrowed}; changed with its event: {changed}; a stale or repeated change left alone: {unchanged}; read by what fulfilled it: {}; another kind left alone: {refused_kind}; labels compared ({by_label}) and changes marked together made all ({all_made}) or none ({none_made}); held to the lease: {fenced}",
+                    all.len(),
+                    named.len(),
+                    unlinked.len(),
+                    due.len(),
+                    by == [id(0)]
+                )
+            }))
+        }
+        .await,
+    );
+    r.outcome(
+        "limits_of_each_search",
+        "searches sent together are each answered under their own grants and session, whichever comes first: a grant for one subject is not lost, and is none for another; a reader of no session reads what was noted in one, and a reader of another session does not",
+        async {
+            let tenant = format!("{tenant}-grants");
+            let mut rows = vec![];
+            for subject in ["kit:customer", "kit:org"] {
+                let now = chrono::Utc::now();
+                let memory = Memory {
+                    id: Uuid::now_v7(),
+                    tenant: tenant.clone(),
+                    subject: subject.into(),
+                    kind: MemoryKind::Semantic,
+                    status: MemoryStatus::Committed,
+                    content: format!("The router of {subject} was reset."),
+                    session_id: None,
+                    turn_ref: None,
+                    occurred_at: None,
+                    valid_from: now,
+                    valid_to: None,
+                    supersedes: None,
+                    labels: vec![],
+                    tags: vec![],
+                    source: "conformance".into(),
+                    confidence: 1.0,
+                    metadata: serde_json::json!({}),
+                    created_at: now,
+                    expires_at: None,
+                    scope: Scope { agent: Some("agent:kit-a".into()), ..Default::default() },
+                    provenance: Provenance::default(),
+                    language: None,
+                    stale_since: None,
+                };
+                rows.push(NewMemory::new(memory, memhouse_core::engine::content_hash(subject)));
+            }
+            store.insert(&rows).await?;
+            let search = |subject: &str, granted: bool| SearchQuery {
+                tenant: tenant.clone(),
+                subject: subject.into(),
+                text: "router reset".into(),
+                embedding: None,
+                kinds: None,
+                tags: None,
+                denied_labels: vec![],
+                as_of: None,
+                valid_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+                mode: RetrievalMode::Keyword,
+                per_retriever: 10,
+                limit: 10,
+                rrf_k: 60.0,
+                keyword_weight: 1.0,
+                vector_weight: 1.0,
+                windows: vec![],
+                scope: Scope { agent: Some("agent:kit-b".into()), ..Default::default() },
+                include_candidates: false,
+                shared_agents: if granted { vec![shared_key("agent:kit-a", None)] } else { vec![] },
+                with_vectors: false,
+                include_stale: false,
+            };
+            let mut wrong = vec![];
+            for granted in [[false, true], [true, false], [true, true], [false, false]] {
+                let got = store.search_many(&[search("kit:customer", granted[0]), search("kit:org", granted[1])]).await?;
+                let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
+                if found != granted {
+                    wrong.push(format!("granted {granted:?}, found {found:?}"));
+                }
+            }
+            let mut noted = rows[0].clone();
+            noted.memory.id = Uuid::now_v7();
+            noted.memory.subject = "kit:session".into();
+            noted.memory.scope = Scope { session: Some("kit-1".into()), ..Default::default() };
+            noted.content_hash = memhouse_core::engine::content_hash("kit:session");
+            store.insert(&[noted]).await?;
+            let of_session = |session: &str| SearchQuery { scope: Scope { session: Some(session.into()), ..Default::default() }, ..search("kit:session", false) };
+            for sessions in [[memhouse_core::access::NOBODY, "kit-2"], ["kit-2", memhouse_core::access::NOBODY], ["kit-1", "kit-2"]] {
+                let got = store.search_many(&sessions.map(of_session)).await?;
+                let found: Vec<bool> = got.iter().map(|hits| !hits.is_empty()).collect();
+                if found != sessions.map(|s| s != "kit-2") {
+                    wrong.push(format!("read as {sessions:?}, found {found:?}"));
+                }
+            }
+            Ok(unless(wrong.is_empty(), || wrong.join("; ")))
         }
         .await,
     );

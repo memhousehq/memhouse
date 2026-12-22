@@ -646,11 +646,30 @@ impl Engine {
             // the reviewed record's labels and scope; the lookup that found the other record
             // does not compare labels. Unless it carries exactly those, this review neither
             // commits it nor points at it: it may be a record the reviewer cannot see.
-            let same = |a: &[String], b: &[String]| a.iter().collect::<std::collections::BTreeSet<_>>() == b.iter().collect::<std::collections::BTreeSet<_>>();
             let other = self.store.get(tenant, written.id).await?;
-            if !other.as_ref().is_some_and(|o| same(&o.labels, &m.labels) && o.scope == m.scope && o.subject == m.subject) {
+            if !other.as_ref().is_some_and(|o| crate::intake::same_labels(&o.labels, &m.labels) && o.scope == m.scope && o.subject == m.subject) {
                 return Err(error::conflict("the rephrased text is the text of another record; the record under review is unchanged (use another wording, or review that record)"));
             }
+        }
+        // A commitment held until fulfilled stays an open promise under its new wording
+        // (TR-TPL-05): the reviewer's wording replaces the record, it does not confirm it.
+        // What the store holds now, not what the write answered: its connector may have
+        // confirmed the new wording already.
+        let current = self.store.get(tenant, written.id).await?;
+        if let Some(w) = current.as_ref().filter(|w| crate::commitment::is_held(w)) {
+            let open = w.status == MemoryStatus::Candidate;
+            let fulfilled = !written.deduplicated && crate::commitment::state(w) == Some(crate::commitment::CommitmentState::Fulfilled);
+            if open || fulfilled {
+                return self.reword(tenant, m, w, &written, by, reason).await;
+            }
+        }
+        if crate::commitment::is_held(m) && written.deduplicated {
+            // The wording is that of a record that is no open promise: put in the place of
+            // this one, the connector would find nothing left to confirm.
+            return Err(error::conflict(format!(
+                "the rephrased text is the text of memory {}, which is not an open commitment; the record under review is unchanged (use another wording)",
+                written.id
+            )));
         }
         let status = match written.status {
             MemoryStatus::Committed => MemoryStatus::Committed,
@@ -683,6 +702,85 @@ impl Engine {
             )
             .await?;
         Ok(ReviewResult { id: written.id, status, superseded: written.superseded, rephrased_from: Some(m.id) })
+    }
+
+    /// Whether the object two commitments name is of one account: a provider's name can be
+    /// given to another account once its provider was removed, and what was promised before it
+    /// was added again means the former one ([`crate::commitment::SettleRequest::since`]). Known
+    /// only for two promises made since the provider that is there now was added: which account
+    /// an earlier one meant, or one of a provider that is gone, is recorded nowhere, and what
+    /// cannot be told is not taken for the same.
+    async fn one_account(&self, tenant: &str, a: &Memory, b: &Memory) -> anyhow::Result<bool> {
+        let Some(r) = crate::commitment::reference(a) else { return Ok(true) };
+        let Some(p) = self.store.provider_get(tenant, &r.provider).await? else { return Ok(false) };
+        let since = |m: &Memory| crate::commitment::promised_at(m) >= p.created_at;
+        Ok(since(a) && since(b))
+    }
+
+    /// The last step of rephrasing a commitment held until fulfilled (TR-TPL-05): the new
+    /// wording `w` takes the place of the reviewed record, accepted as a promise, and fulfilled
+    /// if a connector confirmed it while it waited. The confirmation is taken from the record
+    /// as it is now, and moved in the transaction that retires it.
+    async fn reword(&self, tenant: &str, m: &Memory, w: &Memory, written: &RememberResult, by: &str, reason: Option<&str>) -> anyhow::Result<ReviewResult> {
+        // A wording that was not taken into use is not left in the queue as a second promise.
+        // No connector settles it before it is in use ([`Engine::commitments_linked`]). Where it
+        // could not be taken back all the same (another reviewer decided on it), the answer says
+        // that it is there.
+        let undo = |why: String| async move {
+            if written.deduplicated {
+                return Err(error::conflict(why));
+            }
+            // Relabelled since it was written, it is no longer this reviewer's to reject either;
+            // the store looks at the labels again in the transaction that would reject it.
+            let kept = if !crate::intake::same_labels(&w.labels, &m.labels) {
+                "its labels were changed".to_string()
+            } else {
+                let back = crate::commitment::withdraw(w, by, "a rephrasing that did not replace the record under review");
+                match self.store.commitments_apply(tenant, &[back], None).await {
+                    Ok(done) if !done.is_empty() => {
+                        self.working.drop_record(w.id);
+                        return Err(error::conflict(why));
+                    }
+                    Ok(_) => "it changed".to_string(),
+                    Err(e) => format!("{e:#}"),
+                }
+            };
+            tracing::warn!(memory = %w.id, "a rephrasing that replaced nothing was not rejected: {kept}");
+            Err(error::conflict(format!("{why}. Its new wording is stored as memory {} and was not rejected ({kept}); it needs a review of its own", w.id)))
+        };
+        // The reviewer was authorized for the labels, the scope and the subject of the record
+        // under review. `w` was read again since the write: relabelled in between, it is no
+        // longer theirs to accept. From here on the store compares its labels with `w`'s.
+        if !crate::intake::same_labels(&w.labels, &m.labels) || w.scope != m.scope || w.subject != m.subject {
+            return undo(format!("memory {}, the new wording, changed its labels while the review was made; the record under review is unchanged", w.id)).await;
+        }
+        self.settle_record(tenant, m.id).await?;
+        let old = match self.store.get(tenant, m.id).await? {
+            Some(old) if old.status == m.status && old.content == m.content && old.labels == m.labels => old,
+            _ => return undo(format!("memory {} changed while it was rephrased; read it again", m.id)).await,
+        };
+        if written.deduplicated && !crate::commitment::same_promise(&old, w) {
+            return undo(format!(
+                "the rephrased text is the text of memory {}, a promise about another object or with another due date; the record under review is unchanged (use another wording, or review the two on their own)",
+                w.id
+            ))
+            .await;
+        }
+        if written.deduplicated && !self.one_account(tenant, &old, w).await? {
+            return undo(format!(
+                "the rephrased text is the text of memory {}, a promise about an object of another account under the same provider name; the record under review is unchanged (use another wording, or review the two on their own)",
+                w.id
+            ))
+            .await;
+        }
+        let detail = json!({ "replaced_by": w.id, "from": old.status.as_str(), "reason": reason, "deduplicated": written.deduplicated });
+        let changes = crate::commitment::reword(&old, w, by, detail);
+        let status = changes.iter().find(|c| c.id == w.id).map(|c| c.to).unwrap_or(w.status);
+        if self.store.commitments_apply(tenant, &changes, None).await?.len() != changes.len() {
+            return undo(format!("memory {} changed while it was rephrased; read it again", m.id)).await;
+        }
+        self.working.clear();
+        Ok(ReviewResult { id: w.id, status, superseded: written.superseded, rephrased_from: Some(m.id) })
     }
 }
 

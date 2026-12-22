@@ -431,6 +431,9 @@ impl Caller {
         a.scope = req.scope.clone();
         let mut d = self.decide(&a).await?;
         self.with_grants(&mut d, &subject).await?;
+        // What was asked for, before this subject's decision narrows it: each org subject's
+        // decision is taken on the same request.
+        let (asked_kinds, asked_scope) = (req.kinds.clone(), req.scope.clone());
         req.tenant = Some(d.tenant.clone());
         req.subject = Some(subject);
         req.scope = Some(d.scope.clone()).filter(|s| !s.is_empty());
@@ -438,12 +441,43 @@ impl Caller {
             req.kinds = Some(d.kinds.clone());
         }
         req.actor = Some(self.who.id().into());
+        // TPL-02, the org partition: the subjects the policy names are searched too, each
+        // only when the authorizer lets this caller recall it, with that decision's labels,
+        // kinds and scope, and the grants given to the caller for that subject: neither a
+        // decision nor a grant about the customer says anything about another subject.
+        // Not being let is not a refusal of this recall, so nothing is audited as one: the
+        // caller asked for its subject and gets it.
+        let policy = self.engine.policy_for(&d.tenant).await?;
+        let mut org = vec![];
+        for o in policy.policy.recall.org_subjects.iter().filter(|o| Some(*o) != req.subject.as_ref()) {
+            let mut a = AccessRequest::new(Operation::Recall).subject(o);
+            a.kinds = asked_kinds.clone().unwrap_or_default();
+            a.scope = asked_scope.clone();
+            let mut od = self.engine.authorizer.authorize(&self.who, &a).await;
+            if od.allowed && od.tenant == d.tenant {
+                self.with_grants(&mut od, o).await?;
+                org.push(crate::engine::OrgRead {
+                    subject: o.clone(),
+                    denied_labels: crate::engine::with_policy_labels(&od.denied_labels, &policy),
+                    // Of the kinds asked for: what the customer's decision made of them says
+                    // nothing about this subject.
+                    // An empty list asks for no kind, not for all of them.
+                    kinds: match asked_kinds.clone() {
+                        None => Some(od.kinds).filter(|k| !k.is_empty()),
+                        Some(asked) => Some(asked.into_iter().filter(|k| od.kinds.is_empty() || od.kinds.contains(k)).collect()),
+                    },
+                    scope: od.scope,
+                    shared_agents: od.shared_agents,
+                });
+            }
+        }
         let ctx = crate::engine::RecallContext {
             principal: self.who.id().into(),
             user: self.who.user.clone(),
             denied_labels: d.denied_labels,
             authorizer: self.engine.authorizer.name().into(),
             shared_agents: d.shared_agents,
+            org: Some(org),
         };
         self.engine.recall_with(req, ctx).await
     }
@@ -469,6 +503,7 @@ impl Caller {
             denied_labels: d.denied_labels.clone(),
             authorizer: self.engine.authorizer.name().into(),
             shared_agents: d.shared_agents.clone(),
+            org: Some(vec![]),
         };
         self.engine.file_touched_with(req, &d, ctx, mark).await
     }
@@ -658,6 +693,133 @@ impl Caller {
             ReviewAction::Reject => (self.engine.reject(self.tenant(), m.id, self.who.id(), req.reason.as_deref().unwrap_or("rejected by a reviewer")).await?, None),
         };
         Ok(ReviewResult { id: m.id, status, superseded, rephrased_from: None })
+    }
+
+    /// Apply what a connector reported about an outside object to the commitments that name
+    /// it (TR-TPL-05), as this caller: each commitment is changed only if the authorizer lets
+    /// the caller write in its subject, under its labels and scope, as it would a revision,
+    /// and commit there: an agent that only proposes settles nothing.
+    /// One the caller may not change is left as it is and counted in `refused`; the refusal
+    /// is audited by the authorizer (`access.denied`), as every refused write is. `found` is
+    /// what [`Self::commitments_linked`] read for `req`.
+    ///
+    /// The caller's principal is read again before each batch is authorized and written: one
+    /// that was disabled or narrowed in between changes nothing more than the batch under way.
+    pub async fn commitments_settle(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        found: Vec<Memory>,
+        fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<crate::commitment::SettleReport> {
+        let mut report = crate::commitment::SettleReport::default();
+        self.commitments_settle_into(req, found, fence, &mut report).await?;
+        Ok(report)
+    }
+
+    /// [`Self::commitments_settle`] for a caller that counts what was done also when it fails
+    /// part of the way: the batches written before the failure stay written, and are in `report`.
+    pub async fn commitments_settle_into(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        mut found: Vec<Memory>,
+        fence: Option<&crate::commitment::ProviderFence>,
+        report: &mut crate::commitment::SettleReport,
+    ) -> anyhow::Result<()> {
+        for _ in 0..crate::commitment::SETTLE_ROUNDS {
+            let mut round = crate::commitment::SettleReport::default();
+            let mut failed = None;
+            for batch in found.chunks(crate::commitment::SETTLE_BATCH) {
+                let done = async { self.as_stored().await?.settle_batch(req, batch, fence).await };
+                match done.await {
+                    Ok(b) => round.add_batch(b),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            *report += round;
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if report.lost == 0 {
+                return Ok(());
+            }
+            // Something changed under the plan: accepted, reworded into another record,
+            // relabelled, settled by another run. What the report means now, and whether it is
+            // this caller's to apply, is decided on what is there now.
+            found = self.commitments_linked(req).await?;
+        }
+        // The caller applies the report again: a sync does not go on to the next event.
+        anyhow::bail!("{} commitments of {} {} kept changing while they were settled", report.lost, req.reference.object, req.reference.id)
+    }
+
+    /// This caller with its principal as it is stored now; refused when that is disabled. An
+    /// identity that is stored nowhere (an operator at the command line) stays as it is.
+    async fn as_stored(&self) -> anyhow::Result<Caller> {
+        let mut who = self.who.clone();
+        if let Some(p) = self.engine.store.principal_get(self.who.id()).await?.filter(|p| p.tenant == self.tenant()) {
+            if p.disabled_at.is_some() {
+                return Err(error::forbidden(format!("principal {} is disabled", p.id)));
+            }
+            who.principal = p;
+        }
+        Ok(self.engine.caller(who))
+    }
+
+    async fn settle_batch(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        batch: &[Memory],
+        fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<crate::commitment::SettleReport> {
+        let mut allowed = vec![];
+        for m in batch.iter().filter(|m| m.tenant == self.tenant()) {
+            if self.may_settle(m).await? {
+                allowed.push(m.id);
+            }
+        }
+        self.engine.commitments_settle(self.tenant(), req, self.who.id(), fence, &allowed, batch).await
+    }
+
+    /// Whether this caller may settle `m`; a refusal is audited.
+    async fn may_settle(&self, m: &Memory) -> anyhow::Result<bool> {
+        let a = AccessRequest::new(Operation::Revise).record(m);
+        match self.decide(&a).await {
+            // Like a revision: not one the decision's own limits hide. And there is no
+            // proposing here: a settlement takes effect at once, so one whose writes are
+            // proposals (GOV-08) settles nothing. Both refusals are audited here, since the
+            // authorizer allowed the operation.
+            Ok(d) if d.visible(m) && !d.propose_only => Ok(true),
+            Ok(d) => {
+                let (rule, why) = if d.visible(m) {
+                    ("propose_only", "the caller's writes are proposals; settling a commitment commits it")
+                } else {
+                    ("visibility", "the record is outside what this decision lets the caller see")
+                };
+                let refused = Decision { allowed: false, rule: rule.into(), reasons: vec![why.into()], ..d };
+                self.denied(&a, &refused).await;
+                Ok(false)
+            }
+            Err(e) if error::code_of(&e) == error::ErrorCode::Forbidden => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// What [`Engine::commitments_linked`] reads for `req`, with the commitments that are still
+    /// in the intake queue stored first. One that was accepted is a promise already, and a
+    /// sync goes on to the next event after this one: missed here, it would run out as overdue
+    /// although its object is done. Only those this caller may settle are waited for: the
+    /// writes of a subject it has no part in don't hold it up.
+    pub async fn commitments_linked(&self, req: &crate::commitment::SettleRequest) -> anyhow::Result<Vec<Memory>> {
+        let mut ours = vec![];
+        for m in self.engine.commitments_queued(self.tenant(), req).await? {
+            if self.may_settle(&m).await? {
+                ours.push(m);
+            }
+        }
+        self.engine.commitments_store(self.tenant(), &ours).await?;
+        self.engine.commitments_linked(self.tenant(), req).await
     }
 
     /// The records waiting for a reviewer (GOV-11): candidates and quarantined records of the

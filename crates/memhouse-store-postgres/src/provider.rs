@@ -111,14 +111,16 @@ impl PgStore {
 
     /// Insert, or on an existing row write the configuration and the principal only: the
     /// state, the schedule, the lease and `enabled` stay as they are stored.
-    /// An existing row of another kind or subject prefix is not written at all (a conflict).
-    pub(crate) async fn provider_change(&self, p: &ProviderRecord, audit: &AuditEntry) -> anyhow::Result<ProviderRecord> {
+    /// An existing row of another kind or subject prefix, or with `same_account` of another
+    /// `base_url`, is not written at all (a conflict).
+    pub(crate) async fn provider_change(&self, p: &ProviderRecord, same_account: bool, audit: &AuditEntry) -> anyhow::Result<ProviderRecord> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             "INSERT INTO mh_provider (tenant, name, kind, principal_id, config, enabled, state, next_due_at, lease_until, created_at, created_by, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (tenant, name) DO UPDATE SET principal_id = excluded.principal_id, config = excluded.config, updated_at = excluded.updated_at \
-               WHERE mh_provider.kind = excluded.kind AND mh_provider.config->>'subject_prefix' = excluded.config->>'subject_prefix' RETURNING *",
+               WHERE mh_provider.kind = excluded.kind AND mh_provider.config->>'subject_prefix' = excluded.config->>'subject_prefix' \
+               AND (NOT $13 OR mh_provider.config->>'base_url' IS NOT DISTINCT FROM excluded.config->>'base_url') RETURNING *",
         )
         .bind(&p.tenant)
         .bind(&p.name)
@@ -132,13 +134,14 @@ impl PgStore {
         .bind(p.created_at)
         .bind(&p.created_by)
         .bind(p.updated_at)
+        .bind(same_account)
         .fetch_optional(&mut *tx)
         .await?;
-        // No row back: the provider exists with another kind or subject prefix. Decided by the
+        // No row back: the provider exists with another kind, subject prefix or account. Decided by the
         // statement that would have written, so two adds at once cannot both get their way.
         let Some(row) = row else {
             return Err(memhouse_core::error::conflict(format!(
-                "provider {} exists with another kind or subject prefix: neither can be changed while its id map exists (remove the provider first)",
+                "provider {} exists with another kind, subject prefix or account (base_url): these can't be changed in place (remove the provider first)",
                 p.name
             )));
         };

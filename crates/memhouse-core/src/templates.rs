@@ -108,7 +108,8 @@ mod tests {
     use super::*;
     use crate::template_pkg::Trust;
 
-    /// The templates as they were written in this file before they became packages (G24).
+    /// The templates as they were written in this file before they became packages (G24),
+    /// and the support template as its version 2 has it.
     struct Before {
         name: &'static str,
         title: &'static str,
@@ -142,15 +143,17 @@ mod tests {
             tags: &["convention", "decision", "gotcha", "command", "architecture"],
             guidance: "The subject is the repository. Remember conventions, build and test commands, architecture decisions and gotchas as `procedural` or `semantic` with tags. Link a memory to the files it is about with code_refs (path and `git hash-object` hash): when a file changes, the memory is held back until it is checked. When the user corrects how you work, store the rule as `procedural` with metadata {\"correction\": true}. When a remembered fact turns out to be wrong, call revise instead of storing a contradicting memory. Recall at the start of a task; call file_memories when you open or edit a file, and for each memory it lists as needing revalidation, check it against the file and call revalidate (with code_refs: the path and the hash of the file as you checked it), revise or forget.",
         },
+        // Version 2 of the package (G24 part 5; TPL-02, TR-TPL-05): PII redaction, and
+        // guidance for commitments that stay open until the ticketing system confirms them.
         Before {
             name: "support",
             title: "Customer support",
             subject_hint: "customer:<account-or-contact-id>",
             default_subject: "customer:unknown",
-            redact: &["secret", "card", "ssn", "iban"],
+            redact: &["secret", "card", "ssn", "iban", "email", "phone"],
             recency_weight: 0.05,
             tags: &["issue", "resolution", "plan", "sentiment", "environment", "escalation"],
-            guidance: "The subject is the customer. Recall before replying. Remember the customer's environment and plan as `semantic`, communication preferences as `preference`, every promise made to the customer as `commitment` (with the due date in the text), and issue/resolution pairs tagged `issue` and `resolution`. Never store payment details or passwords. When an issue is resolved or a plan changes, supersede the old memory with revise.",
+            guidance: "The subject is the customer. Recall before replying. Remember the customer's product, environment and plan as `semantic`, communication preferences as `preference`, and issue/resolution pairs tagged `issue` and `resolution`. Remember every promise made to the customer as `commitment`: say what is promised and by when in the text, give the due date as metadata {\"commitment\": {\"due_at\": \"<RFC 3339 time>\"}} and name the ticket it belongs to as metadata {\"commitment\": {\"ref\": \"zendesk:ticket:<ticket id>\"}}. A commitment stays open until the ticketing system reports that ticket solved: never tell the customer that something promised was done because a commitment exists, only when recall shows it as fulfilled. Recall lists open and overdue commitments first; bring up an overdue one yourself. Help-centre articles come back marked as organisation knowledge: use them to answer, and do not attribute them to the customer. Never store payment details or passwords. When a fact about the customer changes, supersede the old memory with revise.",
         },
         Before {
             name: "sales",
@@ -197,7 +200,7 @@ mod tests {
         let mut cfg = Config::default();
         apply(&mut cfg, find("support").unwrap());
         assert_eq!((cfg.memory.template.as_deref(), cfg.memory.default_subject.as_str(), cfg.memory.recency_weight), (Some("support"), "customer:unknown", 0.05));
-        assert_eq!(cfg.governance.redact, ["secret", "card", "ssn", "iban"]);
+        assert_eq!(cfg.governance.redact, ["secret", "card", "ssn", "iban", "email", "phone"]);
         cfg.check_floor().unwrap();
         let g = guidance(&cfg);
         assert!(g.starts_with("MemHouse is long-term memory shared across sessions and agents. Template: Customer support . Subjects look like `customer:<account-or-contact-id>`; the default subject is `customer:unknown`. The subject is the customer."), "{g}");
@@ -215,7 +218,7 @@ mod tests {
         let cfg = Config::default();
         for p in packages() {
             assert_eq!(p.trust(&[]).unwrap(), Trust::Builtin, "{}", p.id());
-            assert_eq!(p.manifest.version, "1.0.0");
+            assert_eq!(p.manifest.version, if p.name() == "support" { "2.0.0" } else { "1.0.0" });
             assert_eq!(p.digest().len(), 64);
             if let Some(spec) = p.policy_spec("acme").unwrap() {
                 let compiled = crate::policy::compile(&spec, &cfg, "acme", None).unwrap_or_else(|v| panic!("{}: {v:?}", p.id()));
@@ -226,5 +229,29 @@ mod tests {
             }
         }
         assert_eq!(packages().iter().filter(|p| p.has_policy()).map(|p| p.name()).collect::<Vec<_>>(), ["support", "sales", "success"]);
+    }
+
+    /// TPL-02: what version 2 of the support template sets through the tenant's policy.
+    #[test]
+    fn support_2_holds_commitments_redacts_pii_keeps_a_year_and_names_the_org_partition() {
+        use crate::types::MemoryKind;
+        let support = packages().iter().find(|p| p.name() == "support").unwrap();
+        let spec = support.policy_spec("acme").unwrap().unwrap();
+        let p = crate::policy::compile(&spec, &Config::default(), "acme", None).unwrap();
+        assert_eq!(p.of(MemoryKind::Commitment).commitments, Some(crate::policy::CommitmentRules { default_due_days: 14, manual_fulfilment: false }));
+        assert!(MemoryKind::ALL.iter().all(|k| *k == MemoryKind::Commitment || p.of(*k).commitments.is_none()));
+        assert_eq!((p.policy.retention.episodic_days, p.of(MemoryKind::Episodic).retention_days), (365, 365));
+        for category in ["email", "phone", "card", "secret"] {
+            assert!(p.policy.redaction.categories.iter().any(|c| c == category), "{category}: {:?}", p.policy.redaction.categories);
+        }
+        assert_eq!(p.policy.recall.org_subjects, ["zendesk:help_center:articles"]);
+        // The other templates hold nothing and name no org partition: their compiled policy
+        // has neither field.
+        for other in packages().iter().filter(|p| p.name() != "support") {
+            if let Some(spec) = other.policy_spec("acme").unwrap() {
+                let body = serde_json::to_value(&crate::policy::compile(&spec, &Config::default(), "acme", None).unwrap().policy).unwrap();
+                assert!(body["types"]["commitment"].get("commitments").is_none() && body["recall"].get("org_subjects").is_none(), "{}", other.id());
+            }
+        }
     }
 }

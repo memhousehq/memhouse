@@ -246,8 +246,8 @@ impl Syncer {
         if config.base_url.is_none() && d.default_base_url.is_none() {
             return Err(error::invalid(format!("{} has no default base URL: give the account's own (--base-url)", req.kind)));
         }
-        if let Some(unknown) = config.objects.iter().find(|o| !d.objects.iter().any(|t| t.name == o.as_str())) {
-            let known: Vec<&str> = d.objects.iter().map(|t| t.name).collect();
+        let known = crate::selectable(&d);
+        if let Some(unknown) = config.objects.iter().find(|o| !known.contains(&o.as_str())) {
             return Err(error::invalid(format!("{} has no object type {unknown:?} (known: {})", req.kind, known.join(", "))));
         }
         config.objects.sort();
@@ -275,6 +275,10 @@ impl Syncer {
     /// finds no usable principal, ends `disabled` and is due again after the long wait; it
     /// writes nothing.
     async fn add_as_seen(&self, tenant: &str, name: &str, kind: &str, config: ProviderConfig, existing: Option<ProviderRecord>, by: &str) -> anyhow::Result<ProviderRecord> {
+        // The commitments that name this provider's objects mean the account it is connected
+        // to: another account's ticket 12 must not fulfil them (TR-TPL-05). The credential is
+        // another matter, and is changed in place.
+        let settles = crate::descriptor(kind).is_some_and(|d| d.objects.iter().any(|o| o.settles));
         if let Some(e) = &existing {
             if e.kind != kind {
                 return Err(error::conflict(format!("provider {name} exists and is a {} provider; remove it first to make it a {kind} one", e.kind)));
@@ -283,6 +287,12 @@ impl Syncer {
                 return Err(error::conflict(format!(
                     "provider {name} maps its objects to subjects under {:?}; the prefix can't be changed while its id map exists (remove the provider first)",
                     e.config.subject_prefix
+                )));
+            }
+            if settles && e.config.base_url != config.base_url {
+                return Err(error::conflict(format!(
+                    "provider {name} is connected to {}; commitments are settled by its objects, so it can't be pointed at another account: remove the provider first",
+                    e.config.base_url.as_deref().unwrap_or("its default URL")
                 )));
             }
         }
@@ -323,7 +333,7 @@ impl Syncer {
             "propagate_deletions": new.config.propagate_deletions, "labels": new.config.labels,
         });
         let audit = AuditEntry { actor: by.into(), action: "provider.add".into(), subject: None, memory_id: None, detail };
-        let rec = store.provider_configure(&new, &audit).await?;
+        let rec = store.provider_configure(&new, settles, &audit).await?;
         let created = existing.is_none() && rec.created_at == new.created_at;
         let grant = memhouse_core::admin::PrincipalRequest {
             name: Some(format!("Context provider {} ({})", rec.name, rec.kind)),
@@ -839,18 +849,26 @@ impl Syncer {
         let (tenant, provider) = (run.rec.tenant.clone(), run.rec.name.clone());
         let subject = Self::subject(run.rec, owner);
         let rows = self.engine.store.external_ids_of(&tenant, &provider, &item.object.object, &item.object.id).await?;
+        let newest = rows.iter().filter_map(|r| r.external_updated_at).max();
+        let older = matches!((newest, item.updated_at), (Some(have), Some(got)) if got < have);
         // Deleted here, or its owner was: nothing of it is written again.
         if rows.iter().any(|r| r.facet.is_empty() && r.status.is_tombstone()) || (owner != &item.object && self.tombstoned(run, owner).await?) {
             run.counts.suppressed += n;
-            return Ok(());
-        }
-        // An older state of the object than the one already applied (a replayed page).
-        let newest = rows.iter().filter_map(|r| r.external_updated_at).max();
-        if let (Some(have), Some(got)) = (newest, item.updated_at) {
-            if got < have {
-                run.counts.unchanged += n;
+            if older {
                 return Ok(());
             }
+            // The rows it has say how new the last state was that is applied below, so an
+            // older one that is pulled again settles nothing.
+            let seen: Vec<ExternalId> = rows.iter().map(|r| ExternalId { external_updated_at: item.updated_at.or(r.external_updated_at), ..r.clone() }).collect();
+            self.map_put(run, &seen).await?;
+            // What was promised about it may be kept elsewhere, and is done all the same
+            // (TR-TPL-05). A settlement writes no fact of the object, only that it is done.
+            return self.settle(run, &item.object, &subject, item.settles, None).await;
+        }
+        // An older state of the object than the one already applied (a replayed page).
+        if older {
+            run.counts.unchanged += n;
+            return Ok(());
         }
         let by_facet: BTreeMap<&str, &ExternalId> = rows.iter().map(|r| (r.facet.as_str(), r)).collect();
         // Rows of unchanged facts whose timestamp moved: no write of a record goes with them.
@@ -998,7 +1016,63 @@ impl Syncer {
                 self.map_put(run, &[Self::row(run, &item.object, &old.facet, &old.subject, (None, None, status), item.updated_at)]).await?;
             }
         }
-        self.map_put(run, &touched).await
+        self.map_put(run, &touched).await?;
+        // After the object's facts: what its state settles (TR-TPL-05).
+        self.settle(run, &item.object, &subject, item.settles, None).await
+    }
+
+    /// What the state of an outside object means for the commitments that name it
+    /// (TR-TPL-05): fulfilled, cancelled, or, for one that is open again after it fulfilled
+    /// something, a note. Only for a type its provider declares as settling: a settlement
+    /// that comes with any other type is left out and counted as skipped.
+    ///
+    /// The change is the provider's own, like every write of a sync: made through
+    /// [`Caller`] as its principal as it is stored now, so a commitment in a subject that
+    /// principal may not use is refused by the authorizer, audited there and left as it is;
+    /// and written in one store transaction that looks at the lease this run holds, so a
+    /// run that lost its provider or its lease settles nothing.
+    async fn settle(&self, run: &mut Run<'_>, o: &ObjectRef, home: &str, settlement: Option<Settlement>, reason: Option<&str>) -> anyhow::Result<()> {
+        let Some(kind) = run.objects.get(o.object.as_str()).cloned() else { return Ok(()) };
+        if !kind.settles {
+            if settlement.is_some() {
+                run.counts.skipped += 1;
+            }
+            return Ok(());
+        }
+        let req = memhouse_core::commitment::SettleRequest {
+            reference: memhouse_core::commitment::CommitmentRef::new(&run.rec.name, &o.object, &o.id),
+            own_subject: kind.owns_subject.then(|| Self::subject(run.rec, o)),
+            home_subject: home.to_string(),
+            settlement,
+            reason: reason.map(String::from),
+            // A `ref` names the provider by its name, and a name can be given to another
+            // account once its provider was removed: ticket 12 there is not the ticket 12 that
+            // was promised about. What was promised before this provider was added is left alone.
+            since: Some(run.rec.created_at),
+        };
+        // A read first: most objects settle nothing, and then nothing is written or guarded.
+        let linked = run.caller.commitments_linked(&req).await?;
+        if linked.is_empty() {
+            return Ok(());
+        }
+        self.guard(run).await?;
+        let fence = memhouse_core::commitment::ProviderFence { provider: run.rec.name.clone(), lease: run.lease };
+        let mut report = memhouse_core::commitment::SettleReport::default();
+        let settled = run.caller.commitments_settle_into(&req, linked, Some(&fence), &mut report).await;
+        // Counted first: what was settled before a failure is settled, and no later sync finds
+        // it open to count it again.
+        run.counts.settled += report.changed();
+        run.counts.denied += report.refused;
+        match settled {
+            Ok(()) => Ok(()),
+            // The store found the lease gone in the transaction that would have written.
+            Err(e) if error::code_of(&e) == ErrorCode::Conflict => {
+                Err(Stop("error", format!("the lease on provider {} is no longer held by this sync: it settled nothing more", run.rec.name)).into())
+            }
+            // Its principal was disabled while a long list was being settled.
+            Err(e) if error::code_of(&e) == ErrorCode::Forbidden => Err(Stop("disabled", format!("{e:#}: it settled nothing more")).into()),
+            Err(e) => Err(e.context(format!("settling the commitments of {} {}", o.object, o.id))),
+        }
     }
 
     /// A fact whose object belongs to another owner than when it was written (a ticket given
@@ -1387,7 +1461,14 @@ impl Syncer {
             run.counts.skipped += 1;
             return Ok(());
         }
-        if !run.rec.config.propagate_deletions {
+        // TR-TPL-05: what was promised about an object that is gone will not be done through
+        // it. The open commitments that name it are cancelled, whether or not the object's
+        // records are deleted here; one never synced can still have been named.
+        if kind.settles {
+            let gone = Settlement { outcome: Outcome::Cancelled, at: None };
+            self.settle(run, o, "", Some(gone), Some("object_deleted")).await?;
+        }
+        if !run.rec.config.propagate_deletions && !kind.public_only {
             return Ok(());
         }
         let tenant = run.rec.tenant.clone();
@@ -1691,6 +1772,12 @@ mod tests {
         let p = engine.store.principal_get(&id).await.unwrap().unwrap();
         assert!(p.disabled_at.is_some(), "a refused add does not enable a principal");
         assert_eq!(p.subjects, ["hubspot:*"], "nor move its subjects");
+        // One that settles commitments is held to the account that was stored first as well.
+        let desk = |url: &str| ProviderConfig { base_url: Some(url.into()), ..config("desk:") };
+        syncer.add(AddProvider { tenant: None, name: "desk".into(), kind: "zendesk".into(), config: desk("https://a.example.test") }, "admin:test").await.unwrap();
+        let refused = syncer.add_as_seen(T, "desk", "zendesk", desk("https://b.example.test"), None, "admin:late").await.unwrap_err();
+        assert_eq!(error::code_of(&refused), ErrorCode::Conflict);
+        assert_eq!(engine.store.provider_get(T, "desk").await.unwrap().unwrap().config.base_url.as_deref(), Some("https://a.example.test"));
         // The same add with the stored prefix is a change of the provider's settings: it is
         // made, and the principal is still not enabled by it.
         let changed = syncer.add_as_seen(T, "hubspot", "hubspot", ProviderConfig { interval_secs: Some(60), ..config("hubspot:") }, None, "admin:late").await.unwrap();
@@ -1744,7 +1831,7 @@ mod tests {
             updated_at: now,
         };
         let audit = AuditEntry { actor: "admin:test".into(), action: "provider.add".into(), subject: None, memory_id: None, detail: json!({ "provider": "second" }) };
-        store.provider_configure(&row, &audit).await.unwrap();
+        store.provider_configure(&row, false, &audit).await.unwrap();
         let lease = store.provider_lease(T, "second", Utc::now(), LEASE_SECS).await.unwrap().unwrap();
         let again = AddProvider { tenant: None, name: "second".into(), kind: "hubspot".into(), config: config() };
         let e = syncer.add(again.clone(), "admin:test").await.unwrap_err();

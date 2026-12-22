@@ -5,9 +5,11 @@
 
 use crate::{unless, Report};
 use chrono::Utc;
+use memhouse_core::commitment::CommitmentRef;
 use memhouse_core::intake::{Entry, Op, PendingRecord, Proposal};
 use memhouse_core::traits::IntakeQueue;
 use memhouse_core::types::*;
+use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -105,6 +107,32 @@ pub async fn run_intake_queue_kit(q: Arc<dyn IntakeQueue>) -> Report {
                 && q.subject_unfinished(t, a).await?
                 && q.pending_proposal(t, first.id).await? == Some(first.id);
             Ok(unless(ok, || format!("pending: {:?}", m.map(|m| (m.status.as_str().to_string(), m.content)))))
+        }
+        .await,
+    );
+    r.outcome(
+        "pending_commitments",
+        "the queued commitments about an outside object are found, those that name it and those of its own subject that name none, in their tenant only",
+        async {
+            let (tenant, subject) = (format!("{t}-commitments"), "kit:object-10");
+            let t = tenant.as_str();
+            let object = |id: &str| CommitmentRef::new("kit", "ticket", id);
+            let promise = |subject: &str, about: Option<CommitmentRef>| {
+                let mut p = proposal(t, subject, "We will answer by Friday.");
+                p.records[0].memory.kind = MemoryKind::Commitment;
+                p.records[0].memory.metadata = about.map_or(json!({}), |o| json!({ "commitment": { "ref": o } }));
+                p
+            };
+            let (named, unnamed) = (promise("kit:elsewhere", Some(object("10"))), promise(subject, None));
+            let others = [promise(subject, Some(object("11"))), promise("kit:elsewhere", None), proposal(t, subject, "Not a promise.")];
+            for p in [&named, &unnamed].into_iter().chain(&others) {
+                q.enqueue(p).await?;
+            }
+            let ids = async |tenant: &str, own: Option<&str>| anyhow::Ok(q.pending_commitments(tenant, &object("10"), own).await?.iter().map(|m| m.id).collect::<Vec<Uuid>>());
+            let found = (ids(t, Some(subject)).await?, ids(t, None).await?, ids("kit-someone-else", Some(subject)).await?);
+            q.discard(t, ForgetScope::Tenant, t).await?;
+            let ok = found == (vec![named.id, unnamed.id], vec![named.id], vec![]);
+            Ok(unless(ok, || format!("found {found:?}, queued {:?}", (named.id, unnamed.id))))
         }
         .await,
     );

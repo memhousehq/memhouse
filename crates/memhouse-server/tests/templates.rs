@@ -88,7 +88,7 @@ async fn templates_are_listed_installed_upgraded_and_rolled_back_over_http() {
         [
             "personal@1.0.0 builtin true",
             "coding@1.0.0 builtin true",
-            "support@1.0.0 builtin true",
+            "support@2.0.0 builtin true",
             "sales@1.0.0 builtin true",
             "success@1.0.0 builtin true",
             "helpdesk@1.0.0 registry true",

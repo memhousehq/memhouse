@@ -22,6 +22,7 @@ For one-off imports of a Mem0 export, a Zep export or a chat log, see
 - [Scheduling, rate limits and failures](#scheduling-rate-limits-and-failures)
 - [Changes: supersede, not overwrite](#changes-supersede-not-overwrite)
 - [Deletions](#deletions)
+- [Settling commitments](#settling-commitments)
 - [The external-id map](#the-external-id-map)
 - [The providers](#the-providers)
 - [In the console and the API](#in-the-console-and-the-api)
@@ -283,7 +284,10 @@ Recall returns the new one.
 ## Deletions
 
 An object deleted in the outside system is deleted here, unless the provider was added with
-`--keep-deleted`.
+`--keep-deleted`. An object that is imported only because everyone may read it (a help-centre
+article) and that the API reports as unpublished or restricted is deleted here **also with
+`--keep-deleted`**: that is a change of who may read it, not a clean-up. Only such an object
+that is deleted outright is then kept.
 
 - An object that has **a subject of its own** (a contact, a company, a user, an account, a
   customer) has that subject **erased**: everything held about it, whoever wrote it. It is the
@@ -305,14 +309,95 @@ An object deleted in the outside system is deleted here, unless the provider was
   outside is not written again either: its map row becomes `erased` the next time the object
   comes by.
 
-HubSpot, Zendesk and Salesforce report deletions. Shopify does not, so the engine **compares**:
-it lists every customer id that exists and deletes the mapped ones that are gone
+HubSpot, Zendesk (users and tickets) and Salesforce report deletions. Shopify does not, and
+neither does Zendesk's export of help-centre articles, so the engine **compares**:
+it lists every customer (or article) id that exists and deletes the mapped ones that are gone
 (`reconcile_interval_secs`, hourly by default). An incomplete listing must not erase a shop, so
 a comparison that would delete more than `max_delete_fraction` of the mapped customers (20%;
 at least one is always allowed) deletes nothing, ends the sync `blocked`, and writes a
 `provider.reconcile_refused` audit event. If the deletions are real, run
 `memhouse provider sync <name> --allow-deletions`. That run compares the ids again whether or
 not a comparison is due: a blocked comparison is not counted as done.
+
+## Settling commitments
+
+Where the tenant's policy [holds commitments until they are fulfilled](policy.md#commitments-held-until-fulfilled)
+(the [support template](templates.md#the-support-template-version-2) does), a commitment
+stays a candidate until the outside object it names is done. A connector says when that is
+(TR-TPL-05):
+
+- A provider **declares** which of its object types settle commitments (`settles` in its
+  descriptor; `memhouse provider kinds` shows it). Of the shipped connectors only Zendesk
+  declares one: `ticket`. HubSpot, Salesforce and Shopify declare none in this release.
+- With each pulled object of such a type the connector reports whether the object is, right
+  now, in a state that settles: `fulfilled` (a Zendesk ticket with the status `solved` or
+  `closed`), or nothing (any other status). It reports the state the outside system returned,
+  never one it concluded from comments or tags; the provider kit checks that
+  ([no fabricated settlements](#what-is-checked)). A settlement that comes with a type that
+  does not declare it is left out and counted as `skipped`.
+- A **deleted** object of a settling type cancels: what was promised about it will not be
+  done through it. Zendesk has no state for "closed without a solution" (a ticket is closed
+  only after it was solved), so nothing else cancels.
+
+After the object's facts are written, the sync settles the open commitments **linked** to it:
+
+| Link | How |
+|---|---|
+| by reference | the commitment's `metadata.commitment.ref` is `{ provider: <this provider's name>, object, id }`, set by whoever wrote the commitment, in whatever subject it is kept |
+| by subject | the object's type has a subject of its own, and the commitment was written in that subject without a `ref`. No shipped connector has such a settling type: a Zendesk ticket lives in its requester's subject, and a commitment there without a `ref` is linked to no ticket, since a requester can have several |
+
+| Reported | The commitment becomes | Counted as |
+|---|---|---|
+| `fulfilled` | `committed`, with `fulfilled_at` (the object's last change, never later than now) and `fulfilled_by: { provider, object, id }`; event `commitment.fulfil` | `settled` |
+| `fulfilled`, for a commitment that still waits for a [reviewer](policy.md#commitments-held-until-fulfilled) | unchanged, with `confirmed_at` and `confirmed_by`: the reviewer's approval then fulfils it; event `commitment.confirm`. Taken back (`commitment.unconfirm`) when the object is opened again first | not counted |
+| the object deleted | `expired`, `expired_reason: "object_deleted"`, `cancelled_by`; event `commitment.expire` | `settled` |
+| nothing, for an object that fulfilled a commitment earlier (a solved ticket opened again) | unchanged, still fulfilled, with `reopened_at`; event `commitment.reopen`. Only commitments kept in the object's own (its owner's) subject are noted | `settled` |
+
+- The change is **the provider's own**, like its writes: made as its principal as it is
+  stored at that moment, so the authorizer decides it. A commitment in a subject the
+  principal may not use is left as it is, the refusal is audited (`access.denied`) and
+  counted as `denied`. So it is for a principal whose writes are only proposals: a
+  settlement takes effect at once.
+- It is written in **store transactions of at most 200 commitments**: the status, the metadata
+  and the audit event of each of them together, or none. The page the event came in counts as
+  done only after the last one, so an event cut off between two is applied again and settles
+  the rest. Each record is read again inside it: one that was
+  settled, expired or rejected since the sync looked is not changed, and one that was
+  accepted, reworded or relabelled in between is read and authorized again, and settled as it
+  is then. The transaction also
+  looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
+- The provider's principal is read again before each of those transactions: disabled or
+  narrowed while a long list is being settled, it changes nothing after the one under way.
+- A reviewer's new wording is settled only once it is in use
+  (`metadata.commitment.adopted_at`): when it has taken the place of the record under review,
+  or a reviewer accepted it by itself. Until then the record under review is the promise, and
+  the one that is settled. A wording whose review was refused or cut off is not settled because
+  that record is rejected.
+- A commitment that was accepted and is **still in the intake queue** is stored first, and then
+  settled; one the principal may not settle is not waited for. When that takes longer than
+  `intake.wait_timeout_ms`, the sync ends with an error and applies its page again at the
+  next try. Usually nothing of the event is settled then. If records changed while a long list
+  was being settled, so that the sync read the list again, what it had settled stays settled.
+- A ticket whose requester was erased is not written again, but it still settles what was
+  promised about it in other subjects, unless a newer state of it was applied before.
+- It is **idempotent**: the same state pulled again finds nothing open that names the object.
+- A commitment that already **expired** is not revived by a later confirmation, and one
+  **promised after the object's last change** (compared in whole seconds) is not fulfilled by
+  it, also when a page is applied late or twice: it is settled when the object next changes. A
+  deletion ends every open commitment about the object.
+- Only commitments promised **since the provider was added** are settled: a provider's name can
+  be given to another account after it was removed. For the same reason a provider with a
+  settling type is not pointed at another account (`base_url`) in place: that is refused with
+  `409` until it is removed. Its credential can be changed at any time.
+- When a promise was made is the creation of its record; a reviewer's
+  [rewording](policy.md#commitments-held-until-fulfilled) keeps the time of the first wording
+  (`metadata.commitment.promised_at`, the server's own).
+- The engine's settle operation (`Caller::commitments_linked`, `Caller::commitments_settle`)
+  is not Zendesk's: any provider that declares a settling type, with any kind of object,
+  uses it.
+
+A commitment that nothing confirms by its due date expires in the
+[retention pass](policy.md#commitments-held-until-fulfilled), not in a sync.
 
 ## The external-id map
 
@@ -388,7 +473,8 @@ address (`--account`, HTTP Basic), or an OAuth access token.
 | Object | Subject | Facts | Deletions |
 |---|---|---|---|
 | `user` (end users only) | its own | name, organization id, time zone, locale, tags, suspended | reported: a user that is no longer active |
-| `ticket` | its requester | the description and every public comment (episodic, each at its time), status, priority, type | reported: the status `deleted` |
+| `ticket` | its requester | the description and every public comment (episodic, each at its time), status, priority, type. **Settles commitments**: `solved` and `closed` fulfil, a deleted ticket cancels ([settling commitments](#settling-commitments)) | reported: the status `deleted` |
+| `article` (opt-in: `--object article`) | `<prefix>help_center:articles`, the [org partition](policy.md#the-org-partition): no customer's | the article's text as `document` memory, in parts of at most 2,000 characters (the first 24,000 of an article), each with the title; the article's labels as tags, with `help-centre` | reported: an article that became a draft or was limited to a user segment; compared: an article that is deleted or archived ([deletions](#deletions)) |
 
 `GET /api/v2/incremental/users/cursor.json`, `GET /api/v2/incremental/tickets/cursor.json`, and
 `GET /api/v2/tickets/<id>/comments.json` for each changed ticket (one more request per
@@ -398,8 +484,62 @@ deletions, so a ticket lives in its requester's subject and a deleted user still
 Not covered:
 organizations as subjects, internal notes (private comments are not imported, and neither is
 the description of a ticket that was opened with one, which is that note), attachments,
-satisfaction ratings, the help centre, and threads over 1,000 comments (the first 1,000 are
+satisfaction ratings, and threads over 1,000 comments (the first 1,000 are
 imported and nothing of the thread is taken for removed).
+
+**Help-centre articles** (TPL-02) are pulled only when the provider is added with
+`--object article` (with `--object user --object ticket` to keep those): a provider that
+exists, or one added without naming its object types, does not start importing a help centre.
+
+- `GET /api/v2/help_center/incremental/articles?start_time=…` for changes, and
+  `GET /api/v2/help_center/articles` (cursor paging) for the ids that exist, since the export
+  does not list deleted articles. An article that changes again within the second in which it
+  was read is read again: it is known by its text and audience, not only by its id and time. The comparison of ids is subject to
+  `[providers] max_delete_fraction` like every other.
+- Only a **published article that everyone may read** is imported: `draft` is `false` and
+  `user_segment_id` is null. A draft, an article limited to a user segment (signed-in users,
+  staff), and an article that does not say it is published, are not imported; one that
+  becomes any of these is erased here, every version of it. It is not written again if it is
+  published again later (a deletion is not undone by a sync; remove and add the provider, or
+  write it by hand).
+- The body is HTML and is **read as text**: `script`, `style`, `template`, `noscript`,
+  `iframe`, `object`, `svg`, `head` and `title` elements and comments are dropped with their
+  content (to the end of the document when one is never closed), every other tag is dropped
+  and its text kept, block tags end a line, character references are decoded once after the
+  tags are gone (so `&lt;script&gt;` is the text `<script>`, never a tag), control characters
+  are dropped. What is stored is text, never markup.
+- That text **passes the write gate like every write**, as the provider's principal: it is
+  redacted, and an article that reads as an instruction to the agent is quarantined (its map
+  row is `pending`) and never recalled until a reviewer approves another wording.
+- Articles are **organisation knowledge**: all of them are kept in one subject,
+  `<prefix>help_center:articles`, attributed to no customer. A recall for a customer reads
+  them when the tenant's policy names that subject as its
+  [org partition](policy.md#the-org-partition) and the caller may read it. `help_center` is
+  listed as an object type because it owns that subject; it is never pulled or deleted, and
+  cannot be asked for with `--object`.
+- A provider pulls its object types **in one order, articles after customers and tickets**, and
+  a pull that fails ends the sync, which goes on from there the next time: a help centre that
+  keeps answering with an error holds up users and tickets too, and the provider's status says
+  so. To keep the two apart, add the first provider again without `article` (`--object user
+  --object ticket`), so that it stops asking the help centre, then add a second one, under
+  another `--name`, with `--object article` alone, and name its
+  `<prefix>help_center:articles` in the policy in the place of the first one's. The articles
+  the first one imported are not kept up to date any more: forget that subject.
+- **Going back to an older version.** A release from before articles existed refuses a
+  provider whose selection has `article`, and cannot read a cursor saved in the middle of an
+  article pull. Before a downgrade, or while old and new versions run side by side, add the
+  provider again without `article` and let the new version finish one sync (status `ok`): the
+  cursor is then one the old version reads. Rolling back the policy template changes neither.
+  The articles that were imported stay, and from then on nothing withdraws one that is
+  unpublished or restricted in Zendesk: forget their subject
+  (`<prefix>help_center:articles`) as part of the downgrade, or whenever `article` is taken out
+  of a provider. The provider does not import what was forgotten again; to have the articles
+  back after an upgrade, remove the provider and add it anew.
+- **Built against the public documentation of these two routes and a mock account, not
+  against a real help centre.** Not covered: translations (each article is read in the locale
+  the API returns it in), comments and attachments of articles, sections and categories, more
+  than 100 articles changed in one second (the export cannot be paged past them: the sync
+  ends with an error that says so, and nothing is skipped).
 
 ### Salesforce (thinner)
 
@@ -473,7 +613,7 @@ A provider is an implementation of `memhouse_core::provider::ContextProvider`:
 ```rust
 #[async_trait]
 pub trait ContextProvider: Send + Sync {
-    fn descriptor(&self) -> Descriptor;   // the kind, its object types, how deletions are learned
+    fn descriptor(&self) -> Descriptor;   // the kind, its object types, how deletions are learned, which types settle commitments
     async fn pull(&self, cursor: Option<&str>, limit: usize) -> Result<Page, ProviderError>;
     async fn snapshot(&self, object: &str, cursor: Option<&str>) -> Result<IdPage, ProviderError>;  // only for Deletions::Snapshot
 }
@@ -487,6 +627,13 @@ pub trait ContextProvider: Send + Sync {
   anything more is waiting.
 - Errors are `RateLimited` (with the wait), `Unauthorized`, `Unavailable`, `Invalid` or
   `Unsupported`. None of their texts may hold the credential.
+- An object type that [settles commitments](#settling-commitments) says so in the descriptor
+  (`ObjectType::settles`), and each pulled item of it carries `settles: Some(Settlement)`
+  exactly while the outside system has the object in its state for "done", and `None`
+  otherwise. Every other type always carries `None`.
+- An object type that is imported only while everyone may read it says so
+  (`ObjectType::public_only`): a deletion that `pull` reports of it means that it is no longer
+  public, and is carried out also with `--keep-deleted`.
 
 All network access goes through `memhouse_core::provider::HttpClient`, a seam with one method.
 The shipped implementation is `reqwest`; a test gives recorded answers or a local mock server.
@@ -551,16 +698,27 @@ test talks to.
 | a cursor survives a change of the object types | `a_cursor_survives_a_change_of_the_object_types`, `crates/memhouse-providers/tests/hubspot.rs`, `tests/salesforce.rs` |
 | HubSpot's search window with one timestamp, and objects a listing shows late | `crates/memhouse-providers/tests/hubspot.rs`, `tests/salesforce.rs`, `tests/shopify.rs` |
 | a credential is not sent over plain HTTP to another machine | `a_credential_is_not_sent_to_a_remote_host_over_plain_http` |
-| each of the four providers keeps the provider contract | `crates/memhouse-providers/tests/kit.rs`: 11 checks each |
+| each of the four providers keeps the provider contract | `crates/memhouse-providers/tests/kit.rs`: 12 checks each, 13 for Zendesk, which declares a settling type |
+| no fabricated settlements: no object carries a settlement before anything was settled or for a type that does not declare it; a settling object carries one only while the outside system has it as done, the same on a replayed page, and none once it is reopened | `no_settlement_before_anything_settled` and `a_settlement_is_what_the_outside_system_returned` in the provider kit; `a_settlement_that_the_outside_system_did_not_return_is_caught` (`crates/memhouse-conformance/src/provider.rs`) |
+| a commitment stays open through every sync until its ticket is solved; a reopened ticket leaves a note, a deleted one cancels; a commitment outside the provider's subjects is refused and audited; a sync that lost its lease fulfils nothing | `a_commitment_stays_open_until_its_ticket_is_solved`, `a_sync_that_lost_its_lease_fulfils_nothing` (`crates/memhouse-providers/tests/support.rs`), `commitment_not_fulfilled_before_confirmed` (governance suite) |
+| help-centre articles: published ones only, in the org subject, superseded on change, erased when unpublished or deleted, read as text, hostile text quarantined, pulled only when asked for | `help_centre_articles_are_organisation_knowledge`, `articles_are_pulled_only_when_asked_for` (`tests/support.rs`), `an_article_body_is_read_as_text`, `only_a_published_article_for_everyone_is_imported` (`crates/memhouse-providers/src/zendesk.rs`), `help_centre_org_partition` |
 | the store's provider rows and id map, on both stores | `providers_and_the_external_id_map` in the store kit |
+| held commitments are read and changed with their audit event, only while unchanged and only under a held lease, on both stores | `held_commitments_are_read_and_changed_with_their_audit_event` in the store kit |
 
 The governance checks run on Postgres and on the Lite profile
 ([governance.md](governance.md#proving-it-the-governance-suite)).
 
 ## Limits
 
+- **Settling commitments.** Only Zendesk tickets settle. A commitment is linked to a ticket by
+  the `ref` its writer gave; one without a `ref` in a requester's subject is confirmed by no
+  ticket and expires when due. Looking for the commitments a settling ticket names reads the
+  tenant's open commitments (there is no index on the reference). A reopened ticket is noted
+  only on commitments kept in its requester's subject. A ticket's `updated_at` stands for the
+  time it was solved.
 - **Tested against mock accounts only.** No provider has been run against a real HubSpot,
-  Zendesk, Salesforce or Shopify account. The mocks follow the public API documentation as it
+  Zendesk, Salesforce or Shopify account. That includes the Zendesk Help Center routes and
+  the statuses of tickets. The mocks follow the public API documentation as it
   was understood when they were written; a real account may answer differently (other field
   names in an edition, limits, API versions that have moved on).
 - **A margin, not a guarantee, for late changes.** The one-minute margins above cover a

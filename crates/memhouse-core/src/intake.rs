@@ -179,6 +179,27 @@ mod same_labels_tests {
     }
 }
 
+#[cfg(test)]
+mod record_id_tests {
+    use super::is_record_id;
+
+    /// GOV-05: only a whole id of a record is kept from redaction, never text that holds one.
+    #[test]
+    fn a_record_id_is_told_from_digits() {
+        assert!(is_record_id("01a29cc2-04b8-73c1-8293-989773815223") && is_record_id(&uuid::Uuid::now_v7().to_string()));
+        for no in [
+            "4111 1111 1111 1111",
+            "id 01a29cc2-04b8-73c1-8293-989773815223",
+            "01a29cc204b873c18293989773815223",
+            "01a29cc2-04b8-43c1-8293-989773815223",
+            "01a29cc2-04b8-73c1-4293-989773815223",
+            "",
+        ] {
+            assert!(!is_record_id(no), "{no}");
+        }
+    }
+}
+
 /// One audit event written with an insert.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEntry {
@@ -327,6 +348,9 @@ impl IntakeQueue for NoQueue {
     async fn pending_proposal(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(None)
     }
+    async fn pending_commitments(&self, _t: &str, _o: &crate::commitment::CommitmentRef, _s: Option<&str>) -> anyhow::Result<Vec<Memory>> {
+        Ok(vec![])
+    }
     async fn unfinished(&self, _id: Uuid) -> anyhow::Result<bool> {
         Ok(false)
     }
@@ -381,6 +405,11 @@ pub(crate) struct Item {
     /// Queued under another policy than the one in force now: what its writer was allowed to
     /// commit then says nothing about a gate that has since been raised.
     pub policy_changed: bool,
+    /// The new wording of a commitment that was held until fulfilled: held too, whatever the
+    /// policy in force says of new commitments.
+    pub stays_held: bool,
+    /// When that commitment was promised ([`crate::commitment::promised_at`]).
+    pub promised_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Item {
@@ -401,6 +430,8 @@ impl Item {
             confirms: vec![],
             signal: None,
             policy_changed: false,
+            stays_held: false,
+            promised_at: None,
         }
     }
 }
@@ -456,6 +487,15 @@ fn outcome_json(items: &[Item]) -> serde_json::Value {
     })).collect::<Vec<_>>() })
 }
 
+/// Whether a text is, whole, an id as this server gives them (a UUID of version 7 in its usual
+/// form). The digits of one can read as a card or a telephone number (one id in some 24,000
+/// passes for a card), and metadata points at other records by id: the record a wording
+/// replaces, the sources of a promotion. Redacted, such a link would be lost, and with it what
+/// follows it, up to the deletion of what was made from a deleted record.
+fn is_record_id(s: &str) -> bool {
+    s.len() == 36 && Uuid::try_parse(s).is_ok_and(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
+}
+
 impl Engine {
     /// Stage 2: validate and redact a write's text under the policy (TR-IN-04).
     pub(crate) async fn redact(&self, policy: &CompiledPolicy, content: &str) -> anyhow::Result<(String, Vec<String>)> {
@@ -485,6 +525,7 @@ impl Engine {
     /// changed is stored rejected and sanitised, not retried into the poison path).
     async fn redact_value(&self, policy: &CompiledPolicy, v: &serde_json::Value, found: &mut Vec<String>, keep_rejected: bool) -> anyhow::Result<serde_json::Value> {
         Ok(match v {
+            serde_json::Value::String(s) if is_record_id(s) => v.clone(),
             serde_json::Value::String(s) => {
                 let redacted = self.pii.redact(s, &policy.policy.redaction.rules()).await?;
                 let (t, r) = if keep_rejected { redacted } else { refuse_rejected(redacted)? };
@@ -511,6 +552,38 @@ impl Engine {
             }
             v => v.clone(),
         })
+    }
+
+    /// Metadata, redacted like the content. The object a commitment names (`commitment.ref`)
+    /// is an identifier of the connector's system: a ticket number of ten digits reads as a
+    /// telephone number, and redacted it would name nothing. A reference in its strict form is
+    /// kept as it is when the other categories find nothing in it; anything they do find (a
+    /// card number, a credential, an address) is redacted there like everywhere (TR-TPL-05).
+    pub(crate) async fn redact_metadata(
+        &self,
+        policy: &CompiledPolicy,
+        kind: MemoryKind,
+        v: &serde_json::Value,
+        found: &mut Vec<String>,
+        keep_rejected: bool,
+    ) -> anyhow::Result<serde_json::Value> {
+        let named = v.get("commitment").and_then(|c| c.get("ref")).filter(|_| kind == MemoryKind::Commitment);
+        if let (Some(raw), Some(r)) = (named, named.and_then(crate::commitment::CommitmentRef::parse)) {
+            let rules: Vec<String> = policy.policy.redaction.rules().into_iter().filter(|c| c.split(':').next() != Some("phone")).collect();
+            let mut clean = true;
+            for part in [&r.provider, &r.object, &r.id] {
+                let (text, hits) = self.pii.redact(part, &rules).await?;
+                clean &= hits.is_empty() && text == *part;
+            }
+            if clean {
+                let mut rest = v.clone();
+                rest["commitment"]["ref"] = serde_json::Value::Null;
+                let mut out = self.redact_value(policy, &rest, found, keep_rejected).await?;
+                out["commitment"]["ref"] = raw.clone();
+                return Ok(out);
+            }
+        }
+        self.redact_value(policy, v, found, keep_rejected).await
     }
 
     /// Stage 3: queue the proposal durably. A queue that is down refuses the write as retryable
@@ -771,6 +844,18 @@ impl Engine {
                 it.note = Some("rejected: a source of the promotion was deleted before it was written".into());
             }
         }
+        // A held commitment under a new wording (a reviewer's rephrasing) is held still, also
+        // when the policy in force no longer holds new ones: like the record it replaces, it
+        // carries its own mark, and only its connector says that it was done (TR-TPL-05).
+        for it in items.iter_mut() {
+            let m = &it.rec.memory;
+            let from = m.metadata.get("rephrased_from").and_then(|v| v.as_str()).and_then(|v| v.parse::<Uuid>().ok());
+            if let Some(from) = from.filter(|_| m.kind == MemoryKind::Commitment) {
+                let old = self.store.get(&p.tenant, from).await?.filter(|o| o.subject == p.subject && crate::commitment::is_held(o));
+                it.stays_held = old.is_some();
+                it.promised_at = old.as_ref().map(crate::commitment::promised_at);
+            }
+        }
         self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
@@ -865,7 +950,7 @@ impl Engine {
             it.focus = Some(f);
             found.extend(more);
         }
-        m.metadata = self.redact_value(policy, &m.metadata, &mut found, true).await?;
+        m.metadata = self.redact_metadata(policy, m.kind, &m.metadata, &mut found, true).await?;
         if let Some(st) = &it.rec.structured {
             let attrs = self.redact_value(policy, &st.attrs, &mut found, true).await?;
             it.rec.structured = Some(Structured { attrs, record_type: st.record_type.clone() });
@@ -1028,6 +1113,29 @@ impl Engine {
             } else {
                 MemoryStatus::Committed
             };
+            if m.kind == MemoryKind::Commitment {
+                // What a commitment says of itself is its due date and the object that
+                // settles it; that it was fulfilled or expired is never a writer's to say
+                // (TR-TPL-05), whichever way the record came in.
+                crate::commitment::clean(&mut m.metadata);
+                // TPL-02: under the policy's hold a commitment is a candidate with a due date
+                // whoever wrote it and whatever the statement gate read it as. Quarantine and
+                // rejection stand. One that would also have waited for a reviewer (an
+                // untrusted source, a proposal under review) still does, as a promise.
+                let rules = policy.of(MemoryKind::Commitment).commitments.clone().or_else(|| it.stays_held.then(crate::policy::CommitmentRules::default));
+                if let Some(rules) = rules.filter(|_| matches!(m.status, MemoryStatus::Committed | MemoryStatus::Candidate)) {
+                    crate::commitment::hold(m, &rules, untrusted || reviewed);
+                    if let Some(t) = it.promised_at {
+                        m.metadata["commitment"]["promised_at"] = json!(t.to_rfc3339());
+                    }
+                    let due = crate::commitment::due_at(m).map(crate::commitment::stamp).unwrap_or_default();
+                    it.note = Some(if untrusted || reviewed {
+                        format!("held as an open commitment, due {due}; it waits for a reviewer to accept it as a promise, and is fulfilled only when its connector confirms it (TR-TPL-05)")
+                    } else {
+                        format!("held as an open commitment, due {due}: it is fulfilled only when its connector confirms it (TR-TPL-05)")
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -1206,10 +1314,25 @@ impl Engine {
                     let marked = class == Some(Statement::Correction) && pack.marker(&m.content, m.kind).is_some_and(|c| c.statement == Statement::Correction);
                     let wide = marked && !it.derived;
                     // The sweep looks further than the closest few: every older version counts.
-                    let near = self.store.nearest_many(tenant, subject, m.kind, &emb, if wide { 20 } else { 5 }, &m.scope).await?;
+                    let mut near = self.store.nearest_many(tenant, subject, m.kind, &emb, if wide { 20 } else { 5 }, &m.scope).await?;
+                    // The same words about another ticket are another promise: it neither
+                    // repeats nor corrects this one. Due at another time, it may be corrected
+                    // by it, and is no duplicate.
+                    let mut other_due = false;
+                    if m.kind == MemoryKind::Commitment && crate::commitment::terms(&m.metadata, None).is_some() {
+                        let mut alike = vec![];
+                        for (id, sim) in near {
+                            let Some(old) = self.store.get(tenant, id).await? else { continue };
+                            if !crate::commitment::other_object(m, &old) {
+                                other_due |= alike.is_empty() && crate::commitment::other_terms(m, &old);
+                                alike.push((id, sim));
+                            }
+                        }
+                        near = alike;
+                    }
                     // A structured record is told apart by its attributes, not its wording.
                     let comparable = it.route != Route::Structured;
-                    if let Some((dup, sim)) = near.first().copied().filter(|(_, s)| comparable && *s >= policy.policy.write_gate.dedup_threshold) {
+                    if let Some((dup, sim)) = near.first().copied().filter(|(_, s)| comparable && !other_due && *s >= policy.policy.write_gate.dedup_threshold) {
                         m.status = MemoryStatus::Rejected;
                         m.metadata["duplicate_of"] = json!(dup);
                         it.duplicate_of = Some(dup);

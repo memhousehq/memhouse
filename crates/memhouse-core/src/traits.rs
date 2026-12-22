@@ -82,6 +82,10 @@ pub trait IntakeQueue: Send + Sync {
     async fn pending(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Memory>>;
     /// The id of the unfinished proposal holding this record.
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>>;
+    /// The commitments about an outside object that unfinished proposals of a tenant hold, in
+    /// the order they were queued: those that name it (`metadata.commitment.ref`), and those
+    /// that name none in `own_subject`, the object's own. Accepted, and not stored yet.
+    async fn pending_commitments(&self, tenant: &str, object: &crate::commitment::CommitmentRef, own_subject: Option<&str>) -> anyhow::Result<Vec<Memory>>;
     /// Whether the proposal is still pending or running.
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool>;
     /// Whether any proposal of this subject is still pending or running.
@@ -796,8 +800,14 @@ pub trait Store: Send + Sync {
     /// its principal's subjects are built on them): a row that has another of either is
     /// refused with a conflict and nothing is written. The store decides this in the
     /// statement that writes, so of two calls at once for a new provider the second is held
-    /// to what the first stored.
-    async fn provider_configure(&self, _p: &crate::provider::ProviderRecord, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::provider::ProviderRecord> {
+    /// to what the first stored. With `_same_account` the same holds for its `base_url`: a
+    /// provider whose objects settle commitments (TR-TPL-05) stays with its account.
+    async fn provider_configure(
+        &self,
+        _p: &crate::provider::ProviderRecord,
+        _same_account: bool,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<crate::provider::ProviderRecord> {
         anyhow::bail!("this store keeps no context providers")
     }
     /// Turn a provider's scheduled syncs on or off, with the audit event in the same
@@ -884,6 +894,28 @@ pub trait Store: Send + Sync {
     async fn external_id_counts(&self, _tenant: &str, _provider: &str) -> anyhow::Result<Vec<(crate::provider::ExternalStatus, u64)>> {
         Ok(vec![])
     }
+    /// Commitments held until fulfilled (TPL-02, TR-TPL-05): records of kind `commitment`
+    /// that carry the server's mark (`metadata.commitment.held`), in the statuses and under
+    /// the conditions the query gives, soonest due first.
+    async fn commitments(&self, _q: &crate::commitment::CommitmentQuery) -> anyhow::Result<Vec<Memory>> {
+        Ok(vec![])
+    }
+
+    /// Change held commitments, each with its audit event, in one transaction: a change is
+    /// made only if the record is still what the change was planned on (its status and its
+    /// `metadata.commitment`, its review mark and its labels, read again under the
+    /// transaction's lock: [`crate::commitment::CommitmentChange::applies`]), and its event is
+    /// written with it or not at all. Of the changes marked `together` all are made or none. With `fence`, nothing is written unless the provider's
+    /// row still carries that lease (a conflict). The ids of the records that were changed.
+    async fn commitments_apply(
+        &self,
+        _tenant: &str,
+        _changes: &[crate::commitment::CommitmentChange],
+        _fence: Option<&crate::commitment::ProviderFence>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        anyhow::bail!("this store does not hold commitments until they are fulfilled")
+    }
+
     /// The distinct external ids of one object type that have a row that is not a tombstone,
     /// in order, after `after`: what a snapshot of the outside system is compared with.
     async fn external_objects(&self, _tenant: &str, _provider: &str, _object: &str, _after: Option<&str>, _limit: usize) -> anyhow::Result<Vec<String>> {

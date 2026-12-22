@@ -569,6 +569,8 @@ impl Store for SqliteStore {
                 rerank_score: None,
                 exact: false,
                 working: false,
+                commitment: None,
+                org: false,
                 embedding: None,
                 features: None,
             });
@@ -827,8 +829,13 @@ impl Store for SqliteStore {
         self.provider_save(p, audit)
     }
 
-    async fn provider_configure(&self, p: &memhouse_core::provider::ProviderRecord, audit: &AuditEntry) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
-        self.provider_change(p, audit)
+    async fn provider_configure(
+        &self,
+        p: &memhouse_core::provider::ProviderRecord,
+        same_account: bool,
+        audit: &AuditEntry,
+    ) -> anyhow::Result<memhouse_core::provider::ProviderRecord> {
+        self.provider_change(p, same_account, audit)
     }
 
     async fn provider_set_enabled(
@@ -897,6 +904,98 @@ impl Store for SqliteStore {
 
     async fn external_objects(&self, tenant: &str, provider: &str, object: &str, after: Option<&str>, limit: usize) -> anyhow::Result<Vec<String>> {
         self.external_live_objects(tenant, provider, object, after, limit)
+    }
+
+    async fn commitments(&self, q: &memhouse_core::commitment::CommitmentQuery) -> anyhow::Result<Vec<Memory>> {
+        let statuses = json(&q.statuses.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+        let part = |r: &Option<memhouse_core::commitment::CommitmentRef>, f: fn(&memhouse_core::commitment::CommitmentRef) -> &String| r.as_ref().map(|r| f(r).clone());
+        // The mark is the JSON value `true`: not the number 1, and not a text that reads
+        // "true". The due date is a text of one fixed form (`commitment::stamp`): compared
+        // as text (SQLite's default, byte by byte) it orders as the times do.
+        rows(
+            &self.read(),
+            &format!(
+                "SELECT {COLS} FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = 'commitment' AND m.status IN (SELECT value FROM json_each(?2)) \
+                 AND json_type(m.metadata, '$.commitment.held') = 'true' \
+                 AND (?3 IS NULL OR m.subject = ?3) \
+                 AND (?4 IS NULL OR (json_extract(m.metadata, '$.commitment.ref.provider') = ?4 AND json_extract(m.metadata, '$.commitment.ref.object') = ?5 \
+                      AND json_extract(m.metadata, '$.commitment.ref.id') = ?6)) \
+                 AND (?7 IS NULL OR (json_extract(m.metadata, '$.commitment.fulfilled_by.provider') = ?7 AND json_extract(m.metadata, '$.commitment.fulfilled_by.object') = ?8 \
+                      AND json_extract(m.metadata, '$.commitment.fulfilled_by.id') = ?9)) \
+                 AND (?10 = 0 OR json_extract(m.metadata, '$.commitment.ref') IS NULL) \
+                 AND (?11 IS NULL OR json_extract(m.metadata, '$.commitment.due_at') < ?11) \
+                 AND (?13 IS NULL OR m.status <> 'expired' OR (json_extract(m.metadata, '$.commitment.expired_reason') = 'due' \
+                      AND json_extract(m.metadata, '$.commitment.expired_at') >= ?13 AND coalesce(json_type(m.metadata, '$.commitment.unaccepted'), 'false') <> 'true')) \
+                 AND (?14 IS NULL OR (coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id) > (?14, ?15)) \
+                 ORDER BY coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id LIMIT ?12"
+            ),
+            params![
+                q.tenant,
+                statuses,
+                q.subject,
+                part(&q.reference, |r| &r.provider),
+                part(&q.reference, |r| &r.object),
+                part(&q.reference, |r| &r.id),
+                part(&q.fulfilled_by, |r| &r.provider),
+                part(&q.fulfilled_by, |r| &r.object),
+                part(&q.fulfilled_by, |r| &r.id),
+                q.unlinked,
+                q.due_before.map(memhouse_core::commitment::stamp),
+                lim(q.limit.clamp(1, 10_000)),
+                q.overdue_since.map(memhouse_core::commitment::stamp),
+                q.after.as_ref().map(|(due, _)| due.clone()),
+                q.after.as_ref().map(|(_, id)| id.to_string()),
+            ],
+            memory_of,
+        )
+    }
+
+    async fn commitments_apply(
+        &self,
+        tenant: &str,
+        changes: &[memhouse_core::commitment::CommitmentChange],
+        fence: Option<&memhouse_core::commitment::ProviderFence>,
+    ) -> anyhow::Result<Vec<Uuid>> {
+        let mut c = self.conn();
+        // One writer at a time from here on: the lease and every record are read and written
+        // in this transaction.
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(f) = fence {
+            let ours = first(&tx, "SELECT 1 FROM mh_provider WHERE tenant = ?1 AND name = ?2 AND lease_until = ?3", params![tenant, f.provider, us(f.lease)], |_| Ok(()))?;
+            if ours.is_none() {
+                return Err(memhouse_core::error::conflict(format!("the lease on provider {} is no longer held: no commitment was settled", f.provider)));
+            }
+        }
+        let mut planned = vec![];
+        for change in changes {
+            let id = change.id.to_string();
+            // The record as it is now: what the change was planned on is compared with this.
+            let row = first(&tx, "SELECT kind, status, labels, metadata FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, strings(&r.get::<_, String>(2)?)?, value(&r.get::<_, String>(3)?)?))
+            })?;
+            let Some((kind, status, labels, metadata)) = row else { continue };
+            let (Some(kind), Some(status)) = (MemoryKind::parse(&kind), MemoryStatus::parse(&status)) else { continue };
+            if change.applies(kind, status, &labels, &metadata) {
+                planned.push((change, metadata));
+            }
+        }
+        if planned.iter().filter(|(c, _)| c.together).count() != changes.iter().filter(|c| c.together).count() {
+            planned.retain(|(c, _)| !c.together);
+        }
+        let mut done = vec![];
+        for (change, metadata) in planned {
+            let id = change.id.to_string();
+            exec(
+                &tx,
+                "UPDATE mh_memory SET status = ?3, metadata = ?4, updated_at = max(?5, created_at) WHERE tenant = ?1 AND id = ?2",
+                params![tenant, id, change.to.as_str(), change.metadata(metadata).to_string(), now()],
+            )?;
+            let a = &change.audit;
+            audit_in(&tx, &a.actor, &a.action, tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+            done.push(change.id);
+        }
+        tx.commit()?;
+        Ok(done)
     }
 
     async fn template_commit(&self, commit: &memhouse_core::template_install::TemplateCommit) -> anyhow::Result<()> {

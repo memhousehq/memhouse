@@ -209,6 +209,23 @@ impl memhouse_core::IntakeQueue for SqliteStore {
         )
     }
 
+    async fn pending_commitments(&self, tenant: &str, object: &memhouse_core::commitment::CommitmentRef, own_subject: Option<&str>) -> anyhow::Result<Vec<Memory>> {
+        // Compared here, not after reading: a sync asks this for every object that settles,
+        // and only what concerns the object is parsed. A `ref` is queued in its object form.
+        let held = rows(
+            &self.conn(),
+            "SELECT json_extract(r.value, '$.memory') FROM mh_intake q, json_each(q.payload, '$.records') r \
+             WHERE q.tenant = ?1 AND q.status IN ('pending', 'running') AND q.payload IS NOT NULL AND json_extract(r.value, '$.memory.kind') = 'commitment' \
+             AND ((json_extract(r.value, '$.memory.metadata.commitment.ref.provider') = ?2 AND json_extract(r.value, '$.memory.metadata.commitment.ref.object') = ?3 \
+                   AND json_extract(r.value, '$.memory.metadata.commitment.ref.id') = ?4) \
+                  OR (q.subject = ?5 AND json_extract(r.value, '$.memory.metadata.commitment.ref') IS NULL)) \
+             ORDER BY q.seq, r.key",
+            params![tenant, object.provider, object.object, object.id, own_subject],
+            |r| Ok(r.get::<_, String>(0)?),
+        )?;
+        held.iter().map(|m| serde_json::from_str(m).map_err(|e| anyhow::anyhow!("unreadable record of an intake proposal: {e}"))).collect()
+    }
+
     async fn unfinished(&self, id: Uuid) -> anyhow::Result<bool> {
         Ok(first(&self.conn(), "SELECT 1 FROM mh_intake WHERE id = ?1 AND status IN ('pending', 'running')", [id.to_string()], |_| Ok(()))?.is_some())
     }
