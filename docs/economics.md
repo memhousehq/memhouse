@@ -39,10 +39,10 @@ Per tenant, per principal and per hour (UTC):
 |---|---|---|
 | Memory operations | `remember`, `recall`, `revise`, `forget`, `ingest`, `promote`, `review` by the principal that made them, and `enrich` (one per extraction job) by `enrich`; each with its outcome: `ok` or an [error code](api.md#errors) | a write refused at the storage quota is `quota_exceeded`; a job the budget put back is `enrich` with outcome `deferred` |
 | Model spend | calls, input tokens, output tokens and cost in micro-USD, by purpose (`enrichment`, `classification`, `consolidation`) and tier (`small`, `large`) | every chat-model call the service makes goes through one gate, which is where it is counted |
-| Calls without a cost | `unpriced_calls` | a call that reports tokens and no cost is **never added to the cost as zero**: it is counted apart, and the report says so |
+| Calls without a cost | `unpriced_calls` | a call that reports tokens and no cost, or no usage at all, is **never added to the cost as zero**: it is counted apart, and the report says so |
 | Calls that failed, calls the budget refused | `failed_calls`, `refused_calls` | a refused call was not made |
 | Recall | recalls, and the tokens of what each returned (`tokens_injected`) | counted for every recall, also where recall explanations are off; the query and the content are not kept |
-| Storage | the tenant's records (every state: a superseded version takes room) and the bytes of their content | a sample taken when the meter is flushed, one per hour kept; `GET /v1/usage` for a window that ends now reads it live. It is content bytes, not the size of the database on disk |
+| Storage | the tenant's records (every state: a superseded version takes room) and the bytes of their content | a sample taken when the meter is flushed, at most every five minutes per tenant and process (counting reads the tenant's records), one per hour kept; `GET /v1/usage` for a window that ends now reads it live. It is content bytes, not the size of the database on disk |
 | Estimates | tokens avoided and turns avoided | see [The estimates](#the-estimates) |
 
 "Per principal" is the meter's "per agent": an agent's key or token names its principal, and a
@@ -234,7 +234,8 @@ Without a configured price: `[budgets] unpriced_call_usd` (0.01).
 - With a cost that only the provider reports, a call can cost more than `unpriced_call_usd`.
   The excess is charged when it settles, so spend can pass the cap by that excess, once per
   call that was in flight. Set prices, or set `unpriced_call_usd` to what a call can cost.
-- A call that reports **tokens and no cost** is charged its reservation and counted as
+- A call that reports **tokens and no cost**, or answers with **no usage at all** (also when a
+  price is configured: there are no tokens to price), is charged its reservation and counted as
   unpriced. It is never free.
 - A call that **fails** is charged nothing. What a provider bills for a request it did not
   answer (a timeout) is not known to the service and not counted.
@@ -265,9 +266,9 @@ once, and so does a raised quota.
 
 So that a write does not count the tenant's records each time, a process reads what the tenant
 stores at most once per `[usage] flush_secs` and adds what it has admitted since. A refusal is
-always decided on a fresh read. What can exceed a quota is therefore bounded: one admitted
-request (an `ingest` of many messages is one request), the facts enrichment derives from
-sessions already stored, and what other processes admit within one interval. An extraction job
+always decided on a fresh read. What can exceed a quota is therefore bounded: the last admitted
+request (an `ingest` of many messages is one request), the requests in flight at the moment the
+store is read, the facts enrichment derives from sessions already stored, and what other processes admit within one interval. An extraction job
 of a tenant at its quota waits an hour instead of paying for facts there is no room for.
 
 If the quota cannot be read, the write is refused with `503 unavailable` (retry): a quota that
