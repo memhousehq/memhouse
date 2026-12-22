@@ -384,6 +384,8 @@ pub(crate) struct Item {
     /// The new wording of a commitment that was held until fulfilled: held too, whatever the
     /// policy in force says of new commitments.
     pub stays_held: bool,
+    /// When that commitment was promised ([`crate::commitment::promised_at`]).
+    pub promised_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl Item {
@@ -405,6 +407,7 @@ impl Item {
             signal: None,
             policy_changed: false,
             stays_held: false,
+            promised_at: None,
         }
     }
 }
@@ -814,7 +817,9 @@ impl Engine {
             let m = &it.rec.memory;
             let from = m.metadata.get("rephrased_from").and_then(|v| v.as_str()).and_then(|v| v.parse::<Uuid>().ok());
             if let Some(from) = from.filter(|_| m.kind == MemoryKind::Commitment) {
-                it.stays_held = self.store.get(&p.tenant, from).await?.is_some_and(|o| o.subject == p.subject && crate::commitment::is_held(&o));
+                let old = self.store.get(&p.tenant, from).await?.filter(|o| o.subject == p.subject && crate::commitment::is_held(o));
+                it.stays_held = old.is_some();
+                it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
         self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
@@ -1086,6 +1091,9 @@ impl Engine {
                 let rules = policy.of(MemoryKind::Commitment).commitments.clone().or_else(|| it.stays_held.then(crate::policy::CommitmentRules::default));
                 if let Some(rules) = rules.filter(|_| matches!(m.status, MemoryStatus::Committed | MemoryStatus::Candidate)) {
                     crate::commitment::hold(m, &rules, untrusted || reviewed);
+                    if let Some(t) = it.promised_at {
+                        m.metadata["commitment"]["promised_at"] = json!(t.to_rfc3339());
+                    }
                     let due = crate::commitment::due_at(m).map(crate::commitment::stamp).unwrap_or_default();
                     it.note = Some(if untrusted || reviewed {
                         format!("held as an open commitment, due {due}; it waits for a reviewer to accept it as a promise, and is fulfilled only when its connector confirms it (TR-TPL-05)")

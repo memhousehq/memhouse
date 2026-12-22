@@ -83,8 +83,8 @@ pub(crate) struct RecallContext {
 pub(crate) struct OrgRead {
     pub subject: String,
     pub denied_labels: Vec<String>,
-    /// Kinds the reader may recall there; empty is all.
-    pub kinds: Vec<MemoryKind>,
+    /// Kinds to read there: those asked for that its decision allows. `None` is all.
+    pub kinds: Option<Vec<MemoryKind>>,
     pub scope: Scope,
     /// Agents whose memory was granted to the reader there.
     pub shared_agents: Vec<String>,
@@ -487,7 +487,14 @@ impl Engine {
         self.remember_with(req, Entry::Commit).await
     }
 
-    pub(crate) async fn remember_with(&self, req: RememberRequest, entry: Entry) -> anyhow::Result<RememberResult> {
+    pub(crate) async fn remember_with(&self, mut req: RememberRequest, entry: Entry) -> anyhow::Result<RememberResult> {
+        if req.kind == Some(MemoryKind::Commitment) {
+            // Which commitment another one replaces, and so when it was promised, is a
+            // review's to say (`rephrase`), not a writer's.
+            if let Some(o) = req.metadata.as_mut().and_then(|m| m.as_object_mut()) {
+                o.remove("rephrased_from");
+            }
+        }
         self.remember_taking(req, entry, Refs::Own).await
     }
 
@@ -1162,8 +1169,8 @@ impl Engine {
         }
         // TPL-02, the org partition: the same query in each subject of the organisation's
         // knowledge this reader may recall, in the same statement as the other probes. The
-        // labels, the kinds, the scope and the grants are that subject's decision; the recall's
-        // own kinds, tags and validity narrow it further.
+        // labels, the kinds, the scope and the grants are that subject's decision on what was
+        // asked for; the recall's tags and validity narrow it further.
         let org_reads: Vec<OrgRead> = if working_only {
             vec![]
         } else {
@@ -1174,7 +1181,7 @@ impl Engine {
                     .map(|o| OrgRead {
                         subject: o.clone(),
                         denied_labels: ctx.denied_labels.clone(),
-                        kinds: vec![],
+                        kinds: q.kinds.clone(),
                         scope: scope.clone(),
                         shared_agents: ctx.shared_agents.clone(),
                     })
@@ -1191,13 +1198,10 @@ impl Engine {
                 oq.denied_labels = o.denied_labels.clone();
                 oq.scope = o.scope.clone();
                 oq.shared_agents = o.shared_agents.clone();
-                if !o.kinds.is_empty() {
-                    // Both must hold. No kind in common is nothing to read, not every kind.
-                    let kinds: Vec<MemoryKind> = o.kinds.iter().copied().filter(|k| q.kinds.as_ref().is_none_or(|asked| asked.contains(k))).collect();
-                    if kinds.is_empty() {
-                        return None;
-                    }
-                    oq.kinds = Some(kinds);
+                oq.kinds = o.kinds.clone();
+                if oq.kinds.as_ref().is_some_and(|k| k.is_empty()) {
+                    // No kind both asked for and allowed is nothing to read, not every kind.
+                    return None;
                 }
                 oq.limit = org_places(k);
                 oq.per_retriever = oq.per_retriever.max(oq.limit);

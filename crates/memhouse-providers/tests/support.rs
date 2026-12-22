@@ -139,6 +139,7 @@ async fn a_commitment_stays_open_until_its_ticket_is_solved() {
 
     // The ticket is solved in Zendesk: the commitment that names it is fulfilled, by the
     // provider's principal, with the ticket in its provenance. Nothing else is.
+    w.account.catch_up();
     w.account.update("ticket", &invoice, json!({ "status": "solved" }));
     let solved = w.sync().await;
     assert_eq!((solved.state.last.settled, solved.state.last.denied), (1, 1), "{:?}", solved.state.last);
@@ -377,8 +378,46 @@ async fn another_account_under_the_same_name_settles_nothing_promised_before_it(
     w.syncer.remove(None, "zendesk", "admin:test").await.unwrap();
     w.add(&[]).await;
     let after = bot.remember(promise(&subject, "We will send a corrected invoice.", Some(&ticket))).await.unwrap().id;
+    // The one from before in other words is still the one from before.
+    let review = serde_json::from_value(json!({ "id": before, "action": "commit", "content": "We will refund the March invoice in full." })).unwrap();
+    let before = w.engine.caller(Identity::operator(&w.engine.cfg, "admin:test")).review(review).await.unwrap().id;
+    w.account.catch_up();
     w.account.update("ticket", &ticket, json!({ "status": "solved" }));
     assert_eq!(w.sync().await.state.last.settled, 1);
     assert_eq!(commitment::state(&w.get(after).await), Some(CommitmentState::Fulfilled));
     assert_eq!(commitment::state(&w.get(before).await), Some(CommitmentState::Open));
+}
+
+/// The commitments that name a provider's tickets mean the account it is connected to: the
+/// provider is not moved to another one under them. Its credential changes in place.
+#[tokio::test]
+async fn a_provider_that_settles_is_not_pointed_at_another_account() {
+    let w = world().await;
+    let rec = w.add(&[]).await;
+    let to = |config: ProviderConfig| w.syncer.add(AddProvider { tenant: None, name: "zendesk".into(), kind: "zendesk".into(), config }, "admin:test");
+    let other = MockAccount::start(TOKEN).await;
+    let refused = to(ProviderConfig { base_url: Some(other.url.clone()), ..rec.config.clone() }).await.unwrap_err();
+    assert_eq!(memhouse_core::error::code_of(&refused), memhouse_core::error::ErrorCode::Conflict);
+    assert!(refused.to_string().contains("remove the provider first"), "{refused}");
+    assert_eq!(w.engine.store.provider_get(T, "zendesk").await.unwrap().unwrap().config.base_url, rec.config.base_url);
+    let rotated = to(ProviderConfig { secret_env: "ZD_NEXT_TOKEN".into(), ..rec.config.clone() }).await.unwrap();
+    assert_eq!((rotated.config.secret_env.as_str(), rotated.config.base_url), ("ZD_NEXT_TOKEN", rec.config.base_url));
+}
+
+/// The export orders articles by time and says nothing of the order within one second: an
+/// article is passed over because it was handed over, not because its id is lower.
+#[tokio::test]
+async fn articles_of_one_second_are_all_pulled_whatever_their_ids() {
+    let w = world().await;
+    w.add(&["user", "ticket", "article"]).await;
+    w.account.create_as("article", "900", article("Reset the router", "<p>Hold the reset button.</p>"));
+    w.account.hold_clock(true);
+    assert_eq!(w.sync().await.state.last.created, 1);
+    w.account.create_as("article", "20", article("Read the lights", "<p>Green means connected.</p>"));
+    assert_eq!(w.sync().await.state.last.created, 1);
+    w.account.create_as("article", "500", article("Move the router", "<p>Unplug it first.</p>"));
+    let last = w.sync().await.state.last;
+    assert_eq!((last.created, last.pulled), (1, 1), "{last:?}");
+    assert_eq!(w.sync().await.state.last.pulled, 0);
+    assert_eq!(w.records(KB).await.len(), 3);
 }
