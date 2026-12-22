@@ -710,16 +710,39 @@ impl Caller {
         found: Vec<Memory>,
         fence: Option<&crate::commitment::ProviderFence>,
     ) -> anyhow::Result<crate::commitment::SettleReport> {
-        let mut found = found;
         let mut report = crate::commitment::SettleReport::default();
+        self.commitments_settle_into(req, found, fence, &mut report).await?;
+        Ok(report)
+    }
+
+    /// [`Self::commitments_settle`] for a caller that counts what was done also when it fails
+    /// part of the way: the batches written before the failure stay written, and are in `report`.
+    pub async fn commitments_settle_into(
+        &self,
+        req: &crate::commitment::SettleRequest,
+        mut found: Vec<Memory>,
+        fence: Option<&crate::commitment::ProviderFence>,
+        report: &mut crate::commitment::SettleReport,
+    ) -> anyhow::Result<()> {
         for _ in 0..crate::commitment::SETTLE_ROUNDS {
             let mut round = crate::commitment::SettleReport::default();
+            let mut failed = None;
             for batch in found.chunks(crate::commitment::SETTLE_BATCH) {
-                round.add_batch(self.as_stored().await?.settle_batch(req, batch, fence).await?);
+                let done = async { self.as_stored().await?.settle_batch(req, batch, fence).await };
+                match done.await {
+                    Ok(b) => round.add_batch(b),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
             }
-            report += round;
+            *report += round;
+            if let Some(e) = failed {
+                return Err(e);
+            }
             if report.lost == 0 {
-                return Ok(report);
+                return Ok(());
             }
             // Something changed under the plan: accepted, reworded into another record,
             // relabelled, settled by another run. What the report means now, and whether it is

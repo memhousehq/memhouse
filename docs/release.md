@@ -5,10 +5,14 @@ For maintainers: how MemHouse is versioned, what a release publishes, how to cut
 has to be set up once before the first. Users who want to check a release:
 [supply chain](security/supply-chain.md).
 
-> **Status (27 November 2026).** The pipeline is in the repository and each part that can run
-> on a developer's machine has been run there (`scripts/release-dry-run.sh`). The workflow
-> itself has not run on GitHub yet, and nothing has been published: the
-> [one-time setup](#one-time-setup) comes first, then a [dry run](#dry-run).
+> **Status (30 November 2026).** The workflow has run on GitHub for three release candidates.
+> v2.0.0-rc.1 failed while assembling, before anything was signed or published. v2.0.0-rc.2
+> published to PyPI, the container image, the Helm chart and two of the eight crates; its npm
+> and crates.io jobs failed, so its GitHub release was never made. v2.0.0-rc.3 published
+> everything a pre-release publishes: crates.io, PyPI, npm (`next`), the image and chart, and
+> the GitHub pre-release; the documentation site is not deployed for a pre-release. 2.0.0
+> itself has not been released, and the Homebrew tap of the [one-time setup](#one-time-setup)
+> does not exist yet.
 
 ## Contents
 

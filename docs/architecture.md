@@ -164,8 +164,10 @@ both vectors (`embedding_alt`, cache key in `alt_hash` so deletion purges it too
 **Recall degrades, never errs, on a failed dependency** (PERF-07): retrieval that fails or takes
 longer than `recall_timeout_ms` (450 ms) answers, within 500 ms, an empty result with `degraded` set; a refused
 caller still gets `403` and no data. Reranking, when on, has a deadline of its own
-(`[rerank] timeout_ms`); past it, or when the reranker fails, the recall returns the fused
-results with `rerank_skipped` set.
+(`[rerank] timeout_ms`, 5 s); past it, or when the reranker fails, the recall returns the fused
+results with `rerank_skipped` set. The default covers one recall at a time on a laptop CPU
+(about 1.6 s); with four at once they queue for the one model, and most pass it
+([benchmarks](benchmarks.md#latency): p95 5.9 s without a deadline).
 
 ## Enrichment: asynchronous LLM fact extraction (optional)
 
@@ -179,7 +181,7 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    a time, in order, so a fact that corrects an earlier one finds it stored. Failures back off (2^attempt seconds) and
    are marked `failed` after `max_attempts`.
 2. **Extraction:** the session's committed rounds go to a small chat model (default
-   `qwen/qwen3.7-flash` on OpenRouter, about $0.00007 per session; any OpenAI-compatible endpoint
+   `qwen/qwen3.7-flash` on OpenRouter, about $0.00008 per session; any OpenAI-compatible endpoint
    works, including a local Ollama). User text is sent in full and assistant replies are cut to
    `assistant_chars` (300). Sessions with less than `min_user_chars` of user text are skipped
    without a call. The model returns short, self-contained facts (events, facts, preferences,
