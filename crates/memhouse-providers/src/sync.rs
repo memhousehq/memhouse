@@ -849,20 +849,26 @@ impl Syncer {
         let (tenant, provider) = (run.rec.tenant.clone(), run.rec.name.clone());
         let subject = Self::subject(run.rec, owner);
         let rows = self.engine.store.external_ids_of(&tenant, &provider, &item.object.object, &item.object.id).await?;
+        let newest = rows.iter().filter_map(|r| r.external_updated_at).max();
+        let older = matches!((newest, item.updated_at), (Some(have), Some(got)) if got < have);
         // Deleted here, or its owner was: nothing of it is written again.
         if rows.iter().any(|r| r.facet.is_empty() && r.status.is_tombstone()) || (owner != &item.object && self.tombstoned(run, owner).await?) {
             run.counts.suppressed += n;
+            if older {
+                return Ok(());
+            }
+            // The rows it has say how new the last state was that is applied below, so an
+            // older one that is pulled again settles nothing.
+            let seen: Vec<ExternalId> = rows.iter().map(|r| ExternalId { external_updated_at: item.updated_at.or(r.external_updated_at), ..r.clone() }).collect();
+            self.map_put(run, &seen).await?;
             // What was promised about it may be kept elsewhere, and is done all the same
             // (TR-TPL-05). A settlement writes no fact of the object, only that it is done.
             return self.settle(run, &item.object, &subject, item.settles, None).await;
         }
         // An older state of the object than the one already applied (a replayed page).
-        let newest = rows.iter().filter_map(|r| r.external_updated_at).max();
-        if let (Some(have), Some(got)) = (newest, item.updated_at) {
-            if got < have {
-                run.counts.unchanged += n;
-                return Ok(());
-            }
+        if older {
+            run.counts.unchanged += n;
+            return Ok(());
         }
         let by_facet: BTreeMap<&str, &ExternalId> = rows.iter().map(|r| (r.facet.as_str(), r)).collect();
         // Rows of unchanged facts whose timestamp moved: no write of a record goes with them.
@@ -1045,7 +1051,7 @@ impl Syncer {
             since: Some(run.rec.created_at),
         };
         // A read first: most objects settle nothing, and then nothing is written or guarded.
-        let linked = self.engine.commitments_linked(&run.rec.tenant, &req).await?;
+        let linked = run.caller.commitments_linked(&req).await?;
         if linked.is_empty() {
             return Ok(());
         }
