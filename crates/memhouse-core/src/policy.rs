@@ -1483,6 +1483,9 @@ pub struct GateInputs {
     /// The tenant's last activation, whose policy the version was compared with. The outer
     /// `None`: nothing was replayed, so nothing depends on which policy runs.
     pub compared_with: Option<Option<crate::template_install::PolicyBase>>,
+    /// The gate's stored replays of the version. The approval marks them passed in its own
+    /// transaction; until then, and if it is refused, they are those of a failed gate.
+    pub replays: Vec<uuid::Uuid>,
 }
 
 /// The conflict of an approval whose [`GateInputs`] no longer hold; `what` changed.
@@ -1671,20 +1674,15 @@ impl Engine {
         self.store.policy_put(&compiled.line()).await?;
         // QUAL-05: a policy that degrades the tenant's suites is not promoted.
         let (gate, report) = self.policy_gate(tenant, version, &compiled).await?;
-        let mut replays = vec![];
-        if let Some((report, of_candidate)) = report {
+        if let Some(report) = report {
             let detail = json!({ "version": version, "compiled": compiled.version, "against": report.before_policy, "passed": report.passed, "findings": report.findings });
             if !report.passed {
-                self.eval_gate_settle(of_candidate, false).await;
                 self.store.audit(approver, "policy.refuse", tenant, None, None, json!({ "version": version, "reason": "regression_gate", "gate": detail })).await?;
                 return Err(error::conflict(format!("policy v{version} is not approved: {}", report.text(false))));
             }
             self.store.audit(approver, "policy.gate", tenant, None, None, detail).await?;
-            replays = of_candidate;
         }
-        let approved = self.policy_source.approve(tenant, version, approver, &compiled.version, gate.as_ref()).await;
-        self.eval_gate_settle(replays, matches!(approved, Ok(true))).await;
-        if !approved? {
+        if !self.policy_source.approve(tenant, version, approver, &compiled.version, gate.as_ref()).await? {
             return Err(error::conflict(format!("policy v{version} was approved meanwhile")));
         }
         self.policies.invalidate(tenant);
@@ -1695,17 +1693,12 @@ impl Engine {
     /// The regression gate of an approval: `candidate` against the policy running now, over
     /// the tenant's suites, and what both were, for the approval to be written under. No
     /// condition with the gate turned off, and no report without a suite.
-    async fn policy_gate(
-        &self,
-        tenant: &str,
-        version: u32,
-        candidate: &CompiledPolicy,
-    ) -> anyhow::Result<(Option<GateInputs>, Option<(crate::eval::GateReport, Vec<crate::eval::EvalRun>)>)> {
+    async fn policy_gate(&self, tenant: &str, version: u32, candidate: &CompiledPolicy) -> anyhow::Result<(Option<GateInputs>, Option<crate::eval::GateReport>)> {
         if !self.cfg.eval.gate {
             return Ok((None, None));
         }
         let suites = self.store.eval_suites(tenant).await?;
-        let mut inputs = GateInputs { suites: suites.iter().map(|s| (s.name.clone(), s.hash.clone())).collect(), compared_with: None };
+        let mut inputs = GateInputs { suites: suites.iter().map(|s| (s.name.clone(), s.hash.clone())).collect(), compared_with: None, replays: vec![] };
         if suites.is_empty() {
             return Ok((Some(inputs), None));
         }
@@ -1714,7 +1707,10 @@ impl Engine {
         // The base itself, compiled here, and not what this node believes is running.
         let running = Arc::new(self.policy_running(tenant, active.as_ref()));
         self.store.policy_put(&running.line()).await?;
-        let report = self.eval_gate_between(tenant, running, Arc::new(candidate.clone()), &suites).await?;
+        let report = self.eval_gate_between(tenant, running, Arc::new(candidate.clone()), &suites).await?.map(|(report, replays)| {
+            inputs.replays = replays;
+            report
+        });
         Ok((Some(inputs), report))
     }
 
