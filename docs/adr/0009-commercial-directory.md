@@ -23,8 +23,10 @@
 
 `cargo xtask spdx` enforces the path rule. `cargo xtask boundary` enforces the direction of
 dependencies and keeps the crates in `ee/` from being published. Both run in `cargo xtask ci`.
-Hosted CI also deletes `ee/` before it builds and tests the open source part, which catches what
-reading the source can't.
+The boundary check reads source and can't see a path that is put together while building. For that,
+two hosted CI jobs delete `ee/` first and then build the CLI and run the end-to-end, governance,
+SDK and binding tests. The workspace's unit tests run with `ee/` present, so a target that only
+they build isn't covered by this.
 
 ## Why
 

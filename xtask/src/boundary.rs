@@ -4,8 +4,8 @@
 //! direction is allowed. Crates in `ee/` are also kept off the public registries (PK-01).
 //!
 //! This reads manifests, symbolic links and source text, so it names the place that is wrong. It
-//! cannot see a path that is put together while building; hosted CI covers that by building and
-//! testing the open source part with `ee/` removed (`.github/workflows/ci.yml`).
+//! cannot see a path that is put together while building; for the CLI, the bindings and the SDKs,
+//! hosted CI covers that by building them with `ee/` removed (`.github/workflows/ci.yml`).
 
 use serde_json::Value;
 use std::collections::BTreeSet;

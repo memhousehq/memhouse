@@ -96,7 +96,7 @@ jobs:
           path: ${{ runner.temp }}/models
           key: models-${{ hashFiles('crates/memhouse-models/src/lib.rs') }}
       # The open source part is complete without the commercial directory (ADR 0009): this job
-      # builds and tests it with the directory gone.
+      # builds and tests the CLI with the directory gone.
       - name: remove ee/
         run: rm -rf ee
       - name: build
