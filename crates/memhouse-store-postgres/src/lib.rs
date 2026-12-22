@@ -3951,14 +3951,15 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
+    async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         let row = sqlx::query(
             "SELECT run FROM mh_eval_run WHERE tenant = $1 AND suite = $2 AND suite_hash = $3 AND (run ->> 'gate_passed') IS DISTINCT FROM 'false' \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
+             AND coalesce((run -> 'fingerprint' ->> 'scoring')::bigint, 0) = $4 ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(tenant)
         .bind(suite)
         .bind(suite_hash)
+        .bind(i64::from(scoring))
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| Ok(serde_json::from_value(r.try_get("run")?)?)).transpose()
