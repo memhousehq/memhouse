@@ -365,6 +365,8 @@ After the object's facts are written, the sync settles the open commitments **li
   accepted, reworded or relabelled in between is read and authorized again, and settled as it
   is then. The transaction also
   looks at the provider's lease: a sync that lost its provider or its lease settles nothing.
+- A reviewer's new wording is settled only once it has taken the place of the record under
+  review. Until then that record is the promise, and the one that is settled.
 - It is **idempotent**: the same state pulled again finds nothing open that names the object.
 - A commitment that already **expired** is not revived by a later confirmation, and one
   **promised after the object's last change** (compared in whole seconds) is not fulfilled by
