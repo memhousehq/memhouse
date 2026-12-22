@@ -670,6 +670,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         let g = governance::run(&engine, &run_id).await?;
         for c in &g.checks {
             eprintln!("  {} {:<22} {}", c.mark(), c.id, c.value);
+            // The report file is gone with a CI runner: its log is where the reason is read.
+            if c.applies() && !c.passed {
+                eprintln!("      {}", c.detail);
+            }
         }
         eprintln!("  {}", g.summary());
         summary.governance = Some(g);
