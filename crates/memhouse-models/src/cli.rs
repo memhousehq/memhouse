@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Enrichment through an agent command line the user is signed in to (Claude Code, Codex,
-//! Antigravity, Gemini CLI, Copilot, or any other command), so it runs on their subscription
-//! and needs no API key. Which model each is asked for and under which terms is data in
+//! Gemini CLI, Copilot, or any other command), so it runs on their subscription and needs no
+//! API key. No provider clearly allows this on a personal plan, so it is opt-in; the supported
+//! route is [`crate::chatgpt`]. Which model each is asked for and under which terms is data in
 //! [`memhouse_core::harness`].
 //!
 //! The session text is untrusted, and the program reading it is an agent. So each call:
@@ -16,25 +17,18 @@
 //!   its environment it would bill the key instead of using the subscription;
 //! - repeats nothing of what the program printed in an error (threat model T13).
 
+use crate::throttle::{Throttle, PAUSE};
 use anyhow::Context;
 use async_trait::async_trait;
 use memhouse_core::config::LlmConfig;
 use memhouse_core::harness::{self, Harness};
-use memhouse_core::traits::ModelUnavailable;
 use memhouse_core::types::LlmUsage;
 use memhouse_core::ChatModel;
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
-
-/// How long nothing is sent after a usage limit, a missing sign-in or a missing program. The
-/// programs give the reset time as free text, if at all, so the limit is probed instead.
-const PAUSE: Duration = Duration::from_secs(15 * 60);
-const HOUR: Duration = Duration::from_secs(3600);
 
 /// API keys and endpoints that would take a program off its subscription, and the marker
 /// Claude Code sets for programs it starts.
@@ -59,12 +53,9 @@ pub struct CliChat {
     model: String,
     argv: Vec<String>,
     timeout: Duration,
-    max_calls_per_hour: usize,
     /// Its settings and working directory.
     dir: PathBuf,
-    /// When the calls of the last hour started.
-    calls: Mutex<VecDeque<Instant>>,
-    paused_until: Mutex<Option<Instant>>,
+    throttle: Throttle,
 }
 
 /// Why a call gave no answer, told from what the program printed.
@@ -89,10 +80,10 @@ impl CliChat {
 
     fn in_dir(cfg: &LlmConfig, dir: PathBuf) -> anyhow::Result<CliChat> {
         let harness = harness::find(&cfg.provider);
-        let argv = match (cfg.cli.command.is_empty(), harness) {
-            (false, _) => cfg.cli.command.clone(),
+        let argv = match (cfg.subscription.command.is_empty(), harness) {
+            (false, _) => cfg.subscription.command.clone(),
             (true, Some(h)) => vec![h.program.to_string()],
-            (true, None) => anyhow::bail!("provider = \"command\" needs cli.command: the program and its arguments. It gets the prompt on stdin and prints the answer"),
+            (true, None) => anyhow::bail!("provider = \"command\" needs subscription.command: the program and its arguments. It gets the prompt on stdin and prints the answer"),
         };
         anyhow::ensure!(harness.is_none() || !cfg.model.is_empty(), "provider = {:?} needs a model here", cfg.provider);
         // It is an argument of the program: a value that reads as an option is a mistake at best.
@@ -102,11 +93,9 @@ impl CliChat {
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
             argv,
-            timeout: Duration::from_secs(cfg.cli.timeout_secs.max(1)),
-            max_calls_per_hour: cfg.cli.max_calls_per_hour,
+            timeout: Duration::from_secs(cfg.subscription.timeout_secs.max(1)),
             dir,
-            calls: Mutex::new(VecDeque::new()),
-            paused_until: Mutex::new(None),
+            throttle: Throttle::new(cfg.subscription.max_calls_per_hour),
         })
     }
 
@@ -196,21 +185,6 @@ impl CliChat {
                 s(&["--model", model, "--skip-trust", "--extensions", "none", "--allowed-mcp-server-names", "memhouse-none", "--output-format", "json"]),
                 vec![("GEMINI_CLI_SYSTEM_SETTINGS_PATH", file("settings.json")), ("GEMINI_SYSTEM_MD", file("system.md"))],
             ),
-            "antigravity" => (
-                s(&[
-                    "--input-format",
-                    "stream-json",
-                    "--output-format",
-                    "stream-json",
-                    "--model",
-                    model,
-                    "--sandbox",
-                    "--disable-slash-commands",
-                    "--settings",
-                    ANTIGRAVITY_SETTINGS,
-                ]),
-                vec![],
-            ),
             "copilot" => (
                 s(&[
                     "--model",
@@ -234,25 +208,12 @@ impl CliChat {
     fn input(&self, system: &str, user: &str) -> String {
         match self.provider.as_str() {
             "claude-code" | "codex" | "gemini-cli" => user.to_string(),
-            "antigravity" => format!("{}\n", serde_json::json!({ "event": "user", "message": { "content": format!("{system}\n\n{user}") } })),
             _ => format!("{system}\n\n{user}"),
         }
     }
 
-    /// Take one call from the hour's allowance.
-    fn admit(&self) -> anyhow::Result<()> {
-        if let Some(wait) = self.paused() {
-            return Err(ModelUnavailable { reason: format!("{} is paused", self.provider), retry_after: wait }.into());
-        }
-        self.calls.lock().expect("calls").push_back(Instant::now());
-        Ok(())
-    }
-
-    /// An error that is not the job's: nothing is sent for a while.
     fn unavailable(&self, reason: String) -> anyhow::Error {
-        tracing::warn!("enrichment is paused for {} minutes: {reason}", PAUSE.as_secs() / 60);
-        *self.paused_until.lock().expect("paused_until") = Some(Instant::now() + PAUSE);
-        ModelUnavailable { reason, retry_after: PAUSE }.into()
+        self.throttle.pause(reason, PAUSE)
     }
 
     async fn run(&self, system: &str, user: &str) -> anyhow::Result<Answer> {
@@ -272,7 +233,7 @@ impl CliChat {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.unavailable(format!("{} is not installed, or not on this process's PATH (set its full path in cli.command)", self.argv[0])))
+                return Err(self.unavailable(format!("{} is not installed, or not on this process's PATH (set its full path in subscription.command)", self.argv[0])))
             }
             Err(e) => return Err(anyhow::Error::new(e).context(format!("starting {}", self.argv[0]))),
         };
@@ -321,7 +282,7 @@ impl ChatModel for CliChat {
     }
 
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
-        self.admit()?;
+        self.throttle.admit(&self.provider)?;
         let start = Instant::now();
         let a = self.run(system, user).await?;
         // The plan covers the call, so it adds nothing to `max_cost_usd`; `max_calls_per_hour`
@@ -338,22 +299,13 @@ impl ChatModel for CliChat {
     }
 
     fn paused(&self) -> Option<Duration> {
-        let now = Instant::now();
-        let limit = self.paused_until.lock().expect("paused_until").and_then(|t| t.checked_duration_since(now)).filter(|d| !d.is_zero());
-        let mut calls = self.calls.lock().expect("calls");
-        while calls.front().is_some_and(|t| now.duration_since(*t) >= HOUR) {
-            calls.pop_front();
-        }
-        let full = (self.max_calls_per_hour > 0 && calls.len() >= self.max_calls_per_hour).then(|| calls.front().map(|t| HOUR.saturating_sub(now.duration_since(*t)))).flatten();
-        limit.max(full)
+        self.throttle.paused()
     }
 }
 
 /// Settings that win over the user's own: no tools, hooks, skills, MCP servers or context files.
 const GEMINI_SETTINGS: &str =
     r#"{"tools":{"core":[]},"hooksConfig":{"enabled":false},"skills":{"enabled":false},"mcp":{"allowed":[]},"context":{"fileName":["MEMHOUSE_NO_CONTEXT.md"]}}"#;
-/// Antigravity has no switch for "no tools"; its deny rules win over what the user allowed.
-const ANTIGRAVITY_SETTINGS: &str = r#"{"permissions":{"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
 /// Write a file another process may be reading at this moment.
 fn replace(path: &Path, text: &str) -> anyhow::Result<()> {
@@ -423,17 +375,6 @@ fn parse(provider: &str, stdout: &str) -> Result<Answer, String> {
             let sum = |k: &str| v["stats"]["models"].as_object().map_or(0, |m| m.values().map(|x| n(&x["tokens"][k])).sum());
             Ok(Answer { prompt_tokens: sum("prompt"), completion_tokens: sum("candidates") + sum("thoughts"), ..plain(text) })
         }
-        "antigravity" => {
-            let result = stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).rfind(|v| v["event"] == "result").ok_or_else(|| stdout.to_string())?;
-            let r = &result["result"];
-            match (r["status"].as_str(), r["response"].as_str()) {
-                (Some("SUCCESS"), Some(text)) => {
-                    let u = &r["usage"];
-                    Ok(Answer { prompt_tokens: n(&u["input_tokens"]), completion_tokens: n(&u["output_tokens"]), ..plain(text) })
-                }
-                _ => Err(r["error"].as_str().map_or_else(|| r["error"].to_string(), String::from)),
-            }
-        }
         _ => Ok(plain(stdout.trim())),
     }
 }
@@ -474,6 +415,7 @@ fn failure(message: &str) -> Failure {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use memhouse_core::traits::ModelUnavailable;
     use std::os::unix::fs::PermissionsExt;
 
     /// A stand-in for a provider's program: a shell script, with what it was given kept in `dir`.
@@ -493,7 +435,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut cfg: LlmConfig = serde_json::from_value(serde_json::json!({ "provider": provider })).unwrap();
             // Through `sh`: a script written a moment ago can still be "busy" when run directly.
-            cfg.cli.command = vec!["/bin/sh".into(), script.display().to_string()];
+            cfg.subscription.command = vec!["/bin/sh".into(), script.display().to_string()];
             Fake { dir, cfg }
         }
         fn chat(&self) -> CliChat {
@@ -513,21 +455,17 @@ mod tests {
     const CLAUDE: &str =
         r#"echo '{"type":"result","is_error":false,"result":"{\"facts\": []}","total_cost_usd":0.1,"usage":{"input_tokens":3,"cache_read_input_tokens":8,"output_tokens":7}}'"#;
     // Shapes printed by codex-cli 0.179.0 and Gemini CLI 0.74.1, read against a local stand-in for
-    // their APIs. Antigravity's is from its documentation.
+    // their APIs.
     const CODEX: &str = r#"echo '{"type":"thread.started","thread_id":"t"}
 {"type":"error","message":"Reconnecting... 2/5"}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"facts\": []}"}}
 {"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":0,"output_tokens":7}}'"#;
     const GEMINI: &str = r#"echo 'Warning: something
 {"session_id":"s","response":"{\"facts\": []}","stats":{"models":{"gemini-3.5-flash-lite":{"tokens":{"prompt":11,"candidates":7,"thoughts":0}}}}}'"#;
-    const AGY: &str = r#"echo '{"event":"init","init":{}}
-{"event":"result","result":{"status":"SUCCESS","response":"{\"facts\": []}","usage":{"input_tokens":11,"output_tokens":7}}}'"#;
 
     #[tokio::test]
     async fn each_program_is_asked_for_its_cheap_model_and_its_answer_is_read() {
-        for (provider, body, tokens) in
-            [("claude-code", CLAUDE, 11), ("codex", CODEX, 11), ("gemini-cli", GEMINI, 11), ("antigravity", AGY, 11), ("copilot", "echo '{\"facts\": []}'", 0)]
-        {
+        for (provider, body, tokens) in [("claude-code", CLAUDE, 11), ("codex", CODEX, 11), ("gemini-cli", GEMINI, 11), ("copilot", "echo '{\"facts\": []}'", 0)] {
             let f = Fake::new(provider, provider, body);
             let chat = f.chat();
             let model = harness::find(provider).unwrap().model;
@@ -554,10 +492,8 @@ mod tests {
             assert!(codex.contains(want), "{want}: {codex}");
         }
         assert!(args("copilot").contains("--available-tools  --disable-builtin-mcps"));
-        assert!(args("antigravity").contains("\"command(*)\"") && !args("antigravity").contains("dangerously"));
         let settings: Value = serde_json::from_str(GEMINI_SETTINGS).unwrap();
         assert_eq!((settings["tools"]["core"].as_array().unwrap().len(), &settings["hooksConfig"]["enabled"]), (0, &Value::Bool(false)));
-        assert!(serde_json::from_str::<Value>(ANTIGRAVITY_SETTINGS).is_ok());
     }
 
     /// An API key in the environment would be billed instead of the subscription.
@@ -596,7 +532,7 @@ mod tests {
         let e = Fake::new("empty", "copilot", "exit 0");
         assert!(e.chat().chat("s", "u").await.is_err());
         let mut f = Fake::new("missing", "codex", "");
-        f.cfg.cli.command = vec!["memhouse-no-such-program".into()];
+        f.cfg.subscription.command = vec!["memhouse-no-such-program".into()];
         let chat = f.chat();
         assert!(chat.program().is_none());
         assert!(chat.chat("s", "u").await.unwrap_err().is::<ModelUnavailable>());
@@ -608,7 +544,7 @@ mod tests {
         // The launcher starts the real program and waits for it, as npm's do.
         let pid = f.dir.join("pid");
         std::fs::write(f.dir.join("fake.sh"), format!("sleep 60 & echo $! > {}; wait", pid.display())).unwrap();
-        f.cfg.cli.timeout_secs = 1;
+        f.cfg.subscription.timeout_secs = 1;
         let e = f.chat().chat("s", "u").await.unwrap_err();
         assert!(e.to_string().contains("no answer in 1 s"), "{e:#}");
         let pid = std::fs::read_to_string(pid).unwrap();
@@ -625,7 +561,7 @@ mod tests {
     #[tokio::test]
     async fn the_hourly_cap_holds_the_queue_back() {
         let mut f = Fake::new("cap", "copilot", "echo '{\"facts\": []}'");
-        f.cfg.cli.max_calls_per_hour = 2;
+        f.cfg.subscription.max_calls_per_hour = 2;
         let chat = f.chat();
         for _ in 0..2 {
             chat.chat("s", "u").await.unwrap();
@@ -637,12 +573,12 @@ mod tests {
     #[tokio::test]
     async fn any_other_command_reads_stdin_and_answers_on_stdout() {
         let mut f = Fake::new("own", "command", "echo '{\"facts\": []}'");
-        f.cfg.cli.command.push("--model={model}".into());
+        f.cfg.subscription.command.push("--model={model}".into());
         f.cfg.model = "small-1".into();
         assert_eq!(f.chat().chat("RULES", "text").await.unwrap().0, "{\"facts\": []}");
         assert_eq!(f.saw("args"), "--model=small-1\n");
         assert_eq!(f.saw("stdin"), "RULES\n\ntext");
-        f.cfg.cli.command.clear();
+        f.cfg.subscription.command.clear();
         assert!(CliChat::in_dir(&f.cfg, f.dir.clone()).is_err());
         // A provider's program with no model (the large tier has no default), or an option for one.
         f.cfg = LlmConfig { provider: "codex".into(), model: "".into(), ..Default::default() };

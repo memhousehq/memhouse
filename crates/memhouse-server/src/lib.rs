@@ -368,10 +368,10 @@ pub async fn serve_listener(listener: tokio::net::TcpListener, engine: Engine) -
 }
 
 /// A subscription is one person's, and its terms don't cover serving others with it
-/// ([`memhouse_core::harness`]): with a command-line model, the server answers this machine only.
+/// ([`memhouse_core::harness`]): with one, the server answers this machine only.
 fn check_subscription_is_local(cfg: &Config) -> anyhow::Result<()> {
     let e = &cfg.enrich;
-    if !e.enabled || !(e.llm.is_cli() || (e.escalate && e.large_llm.is_cli())) {
+    if !e.enabled || !(e.llm.is_subscription() || (e.escalate && e.large_llm.is_subscription())) {
         return Ok(());
     }
     let host = cfg.server.bind.rsplit_once(':').map_or(cfg.server.bind.as_str(), |(h, _)| h).trim_matches(['[', ']']);
@@ -401,10 +401,10 @@ mod subscription_tests {
             check_subscription_is_local(&c).is_ok()
         };
         for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
-            assert!(ok("claude-code", bind, None), "{bind}");
+            assert!(ok("claude-code", bind, None) && ok("chatgpt", bind, None), "{bind}");
         }
         for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
-            assert!(!ok("codex", bind, None), "{bind}");
+            assert!(!ok("codex", bind, None) && !ok("chatgpt", bind, None), "{bind}");
             assert!(ok("openai", bind, None), "{bind}");
         }
         assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
@@ -428,8 +428,11 @@ pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     if embedded::enrichment_runs(&engine) {
         let e = &engine.cfg.enrich;
         eprintln!("Enrichment: {} worker(s), model {} ({})", e.effective_workers(), e.llm.model, e.llm.provider);
-        if e.llm.is_cli() {
-            eprintln!("  It runs on your own subscription, under that plan's terms of use: `memhouse enrich terms`");
+        if e.llm.is_subscription() {
+            match e.llm.provider.as_str() {
+                memhouse_core::harness::CHATGPT => eprintln!("  Using ChatGPT plan. Manage usage: {}", memhouse_core::harness::CHATGPT_USAGE),
+                _ => eprintln!("  It runs on your own subscription, under that plan's terms of use: `memhouse enrich terms`"),
+            }
         }
     }
     let guard = engine.cfg.governance.restore_guard.then(|| {

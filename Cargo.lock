@@ -1625,16 +1625,20 @@ version = "2.0.0-rc.3"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
+ "chrono",
  "fastembed",
  "hex",
  "memhouse-core",
  "ort",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.1",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

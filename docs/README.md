@@ -7,7 +7,7 @@
 | [API stability policy](api-stability.md) | know what can change in API v1 and what can't, how deprecation works, and how compatibility is checked |
 | [Install](install.md) | get MemHouse: the install script, Homebrew, the container image, the Helm chart, Cargo, or a build from source; which platforms have a release binary |
 | [Configuration reference](configuration.md) | change a setting: every key, its default, its environment variable, templates, recipes |
-| [Background processing on your own subscription](subscriptions.md) | run fact extraction on Claude Code, Codex, Antigravity, Gemini CLI or Copilot instead of an API key: setup, default models, each plan's terms of use, limits |
+| [Background processing on your own subscription](subscriptions.md) | run fact extraction on your ChatGPT plan or a Claude plan's API credits: setup, default models, each plan's terms of use, limits, and the agent command lines as a grey area |
 | [Operations guide](operations.md) | run it on a server or in the cloud: deployment, TLS, sizing, enrichment workers, backups, upgrades, monitoring, troubleshooting |
 | [Governance and compliance](governance.md) | answer a security or privacy review: data flows, redaction, quarantine, erasure, audit chain, control mapping, known gaps |
 | [Developer guide](development.md) | change MemHouse itself: crate layout, build and test, extension points, schema changes, benchmarking a change |

@@ -376,8 +376,8 @@ stateDiagram-v2
 - Repeated sessions are free: answers are cached under the hash of the prompt version, model,
   endpoint and prompt.
 - Sessions with less than `min_user_chars` of user text are skipped without a call.
-- No API key: run it on your own Claude, ChatGPT, Google or Copilot subscription, on a local
-  server only (see [subscriptions.md](subscriptions.md)). A usage limit pauses the queue for 15
+- On a plan you already pay for: your ChatGPT plan, on a local server only, or the API credits of a
+  Claude plan (see [subscriptions.md](subscriptions.md)). A usage limit pauses the queue for 15
   minutes at a time and uses up no attempts (`memhouse_operations_total{op="enrich",outcome="deferred"}`).
 - Zero cost: point `[enrich.llm]` at a local Ollama (see [configuration.md](configuration.md#enrich)).
 

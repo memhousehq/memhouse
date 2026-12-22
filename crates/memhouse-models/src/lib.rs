@@ -10,9 +10,11 @@ use memhouse_core::{ChatModel, EmbedKind, Embedder, Reranker};
 use serde_json::json;
 use std::sync::Arc;
 
+pub mod chatgpt;
 pub mod cli;
 #[cfg(feature = "local")]
 pub mod hub;
+mod throttle;
 
 #[cfg(feature = "local")]
 pub mod local {
@@ -476,12 +478,20 @@ pub struct Llm {
     http: reqwest::Client,
     /// USD per million (prompt, completion) tokens, used when the provider reports no cost.
     price: Option<(f64, f64)>,
+    /// Holds the calls back while the account has no credit left.
+    throttle: Arc<throttle::Throttle>,
 }
 
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
-        anyhow::ensure!(!cfg.is_cli(), "provider {:?} is a command line: only [enrich.llm] and [enrich.large_llm] can use one", cfg.provider);
-        Ok(Llm { cfg: cfg.clone(), key: api_key(&cfg.api_key_env), http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?, price: None })
+        anyhow::ensure!(!cfg.is_subscription(), "provider {:?} is a personal subscription: only [enrich.llm] and [enrich.large_llm] can use one", cfg.provider);
+        Ok(Llm {
+            cfg: cfg.clone(),
+            key: api_key(&cfg.api_key_env),
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?,
+            price: None,
+            throttle: Arc::new(throttle::Throttle::new(0)),
+        })
     }
 
     pub fn with_price(mut self, price: Option<(f64, f64)>) -> Llm {
@@ -510,7 +520,7 @@ impl Llm {
                     c.usage.attempts = attempt;
                     return Ok(c);
                 }
-                Err(e) if attempt < 5 => {
+                Err(e) if attempt < 5 && !e.is::<memhouse_core::traits::ModelUnavailable>() => {
                     tracing::warn!("llm call failed (attempt {attempt}): {e:#}");
                     tokio::time::sleep(std::time::Duration::from_millis(500 * 2u64.pow(attempt))).await;
                 }
@@ -525,7 +535,9 @@ impl Llm {
             (
                 format!("{base}/messages"),
                 json!({
-                    "model": self.cfg.model, "max_tokens": self.cfg.max_tokens, "temperature": self.cfg.temperature,
+                    // No `temperature`: current Claude models refuse every value but their default.
+                    // An older one can still be given it in `extra`.
+                    "model": self.cfg.model, "max_tokens": self.cfg.max_tokens,
                     "system": system, "messages": [{"role": "user", "content": user}]
                 }),
             )
@@ -555,7 +567,12 @@ impl Llm {
         let resp = req.send().await.with_context(|| format!("calling {url}"))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(provider_error(&url, status, &resp.text().await.unwrap_or_default()));
+            let body = resp.text().await.unwrap_or_default();
+            if self.cfg.provider == "anthropic" && out_of_credit(&body) {
+                // Not the job's fault: the credits of a plan come back with its next month.
+                return Err(self.throttle.pause("the Claude API account has no credit left (see Billing in the Claude Console)".into(), throttle::PAUSE));
+            }
+            return Err(provider_error(&url, status, &body));
         }
         let v: serde_json::Value = resp.json().await?;
         let text = if self.cfg.provider == "anthropic" {
@@ -584,6 +601,16 @@ impl ChatModel for Llm {
         let c = self.complete_with_usage(system, user).await?;
         Ok((c.text, c.usage))
     }
+    fn paused(&self) -> Option<std::time::Duration> {
+        self.throttle.paused()
+    }
+}
+
+/// Anthropic's answer when the credits are used up: a `billing_error`, or an
+/// `invalid_request_error` that only its message tells apart.
+fn out_of_credit(body: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    v["error"]["type"] == "billing_error" || v["error"]["message"].as_str().is_some_and(|m| m.to_lowercase().starts_with("your credit balance is too low"))
 }
 
 /// The enrichment LLM from config, priced from `price` when the provider reports no cost.
@@ -611,7 +638,10 @@ pub fn build_classifier(cfg: &Config) -> anyhow::Result<Option<Arc<dyn memhouse_
 }
 
 fn enrich_model(cfg: &LlmConfig, key: &str, price: Option<(f64, f64)>) -> anyhow::Result<Arc<dyn ChatModel>> {
-    if cfg.is_cli() {
+    if cfg.provider == memhouse_core::harness::CHATGPT {
+        return Ok(Arc::new(chatgpt::ChatGpt::new(cfg).with_context(|| format!("[{key}]"))?));
+    }
+    if cfg.is_subscription() {
         return Ok(Arc::new(cli::CliChat::new(cfg).with_context(|| format!("[{key}]"))?));
     }
     Ok(Arc::new(Llm::new(cfg)?.with_price(price)))
@@ -837,6 +867,30 @@ mod api_tests {
         assert_eq!(provider_error("x", s, &anthropic).to_string(), "x returned 400 Bad Request (invalid_request_error)");
         assert_eq!(provider_error("x", s, "upstream said: secret").to_string(), "x returned 400 Bad Request");
         assert_eq!(provider_error("x", s, r#"{"error": {"code": "bad input: secret"}}"#).to_string(), "x returned 400 Bad Request");
+    }
+
+    /// Claude: no `temperature`, which current models refuse; and a plan's used-up API credits
+    /// pause the queue instead of failing its jobs.
+    #[tokio::test]
+    async fn claude_is_called_as_its_api_takes_it_and_waits_for_credit() {
+        let ok = json!({"content": [{"type": "text", "text": "{}"}], "usage": {"input_tokens": 5, "output_tokens": 2}}).to_string();
+        let broke = json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing"}});
+        let (url, seen) = scripted(vec![(200, ok), (400, broke.to_string())]).await;
+        let c = LlmConfig {
+            provider: "anthropic".into(),
+            base_url: url,
+            model: "claude-haiku-5-5".into(),
+            extra: Some(json!({"thinking": {"type": "disabled"}})),
+            ..Default::default()
+        };
+        let llm = Llm::new(&c).unwrap();
+        let (text, usage) = llm.chat("s", "u").await.unwrap();
+        assert_eq!((text.as_str(), usage.prompt_tokens), ("{}", 5));
+        assert!(!seen.lock().unwrap()[0].contains("temperature") && seen.lock().unwrap()[0].contains("\"thinking\""));
+        assert!(llm.paused().is_none());
+        assert!(llm.chat("s", "u").await.unwrap_err().is::<memhouse_core::traits::ModelUnavailable>());
+        assert!(llm.paused().is_some());
+        assert_eq!(seen.lock().unwrap().len(), 2, "it is not retried");
     }
 
     #[test]

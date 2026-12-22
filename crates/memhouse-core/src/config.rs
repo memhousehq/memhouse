@@ -510,9 +510,9 @@ impl Default for RerankConfig {
 #[serde(from = "LlmTable")]
 pub struct LlmConfig {
     /// `openai` (OpenAI-compatible chat completions) or `anthropic`. For `[enrich.llm]` and
-    /// `[enrich.large_llm]` also an agent command line on the user's own subscription
-    /// ([`crate::harness`]): `claude-code`, `codex`, `antigravity`, `gemini-cli`, `copilot`, or
-    /// `command` for any other.
+    /// `[enrich.large_llm]` also the user's own subscription ([`crate::harness`]): `chatgpt`
+    /// (Sign in with ChatGPT), or an agent command line, whose terms are a grey area:
+    /// `claude-code`, `codex`, `gemini-cli`, `copilot`, or `command` for any other.
     pub provider: String,
     pub base_url: String,
     pub model: String,
@@ -521,16 +521,17 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Extra JSON merged into every request body (e.g. `{"reasoning": {"enabled": false}}`).
     pub extra: Option<serde_json::Value>,
-    /// How a command-line provider is run; the HTTP providers ignore it.
-    #[serde(skip_serializing_if = "CliConfig::is_default")]
-    pub cli: CliConfig,
+    /// How a subscription provider is used; the API providers ignore it.
+    #[serde(skip_serializing_if = "SubscriptionConfig::is_default")]
+    pub subscription: SubscriptionConfig,
 }
 
-/// How a command-line provider (`[enrich.llm] provider = "claude-code"`, ...) is run.
+/// How a subscription provider (`[enrich.llm] provider = "chatgpt"`, `"claude-code"`, ...) is used.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct CliConfig {
-    /// The program and any leading arguments. Empty: the provider's own program, from `PATH`.
+pub struct SubscriptionConfig {
+    /// The program and any leading arguments of a command line. Empty: the provider's own
+    /// program, from `PATH`. `chatgpt` starts no program and ignores it.
     /// Required for `provider = "command"`, which gets the prompt on stdin and answers on
     /// stdout; `{model}` in an argument is replaced by `model`.
     pub command: Vec<String>,
@@ -541,20 +542,20 @@ pub struct CliConfig {
     pub max_calls_per_hour: usize,
 }
 
-impl Default for CliConfig {
+impl Default for SubscriptionConfig {
     fn default() -> Self {
-        CliConfig { command: vec![], timeout_secs: 120, max_calls_per_hour: 60 }
+        SubscriptionConfig { command: vec![], timeout_secs: 120, max_calls_per_hour: 60 }
     }
 }
 
-impl CliConfig {
+impl SubscriptionConfig {
     fn is_default(&self) -> bool {
-        *self == CliConfig::default()
+        *self == SubscriptionConfig::default()
     }
 }
 
-/// A model table as it is written: with a command-line provider, a `model` that is left out is
-/// that provider's cheap default, not the HTTP default, which the program would not know.
+/// A model table as it is written: with a subscription provider, a `model` that is left out is
+/// that provider's cheap default, not the API default, which the plan would not know.
 #[derive(Deserialize)]
 #[serde(default)]
 struct LlmTable {
@@ -565,7 +566,7 @@ struct LlmTable {
     max_tokens: u32,
     temperature: f32,
     extra: Option<serde_json::Value>,
-    cli: CliConfig,
+    subscription: SubscriptionConfig,
 }
 
 impl Default for LlmTable {
@@ -579,7 +580,7 @@ impl Default for LlmTable {
             max_tokens: d.max_tokens,
             temperature: d.temperature,
             extra: d.extra,
-            cli: d.cli,
+            subscription: d.subscription,
         }
     }
 }
@@ -599,15 +600,15 @@ impl From<LlmTable> for LlmConfig {
             max_tokens: t.max_tokens,
             temperature: t.temperature,
             extra: t.extra,
-            cli: t.cli,
+            subscription: t.subscription,
         }
     }
 }
 
 impl LlmConfig {
-    /// Whether this model is an agent command line rather than an HTTP endpoint.
-    pub fn is_cli(&self) -> bool {
-        crate::harness::is_cli(&self.provider)
+    /// Whether this model runs on the user's own subscription rather than an API key.
+    pub fn is_subscription(&self) -> bool {
+        crate::harness::is_subscription(&self.provider)
     }
 }
 
@@ -621,7 +622,7 @@ impl Default for LlmConfig {
             max_tokens: 512,
             temperature: 0.0,
             extra: None,
-            cli: CliConfig::default(),
+            subscription: SubscriptionConfig::default(),
         }
     }
 }
@@ -692,9 +693,9 @@ fn overlay<'de, D: serde::Deserializer<'de>>(d: D, base: LlmConfig) -> Result<Ll
     match (merged.as_object_mut(), given.as_object()) {
         (Some(m), Some(g)) => {
             m.extend(g.iter().map(|(k, v)| (k.clone(), v.clone())));
-            // The tier's default model belongs to its HTTP endpoint. A command line has no
+            // The tier's default model belongs to its HTTP endpoint. A subscription has no
             // default for a large tier: empty, which the start refuses with what to set.
-            if g.get("provider").and_then(|p| p.as_str()).is_some_and(crate::harness::is_cli) && !g.contains_key("model") {
+            if g.get("provider").and_then(|p| p.as_str()).is_some_and(crate::harness::is_subscription) && !g.contains_key("model") {
                 m.insert("model".into(), "".into());
             }
         }
@@ -712,10 +713,10 @@ fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig,
 }
 
 impl EnrichConfig {
-    /// The workers this process starts. One for a command-line provider: `workers` is meant
-    /// for an HTTP endpoint, and a personal plan is not one to send parallel jobs to.
+    /// The workers this process starts. One for a subscription: `workers` is meant
+    /// for an API endpoint, and a personal plan is not one to send parallel jobs to.
     pub fn effective_workers(&self) -> usize {
-        if self.llm.is_cli() {
+        if self.llm.is_subscription() {
             self.workers.min(1)
         } else {
             self.workers
@@ -1104,13 +1105,16 @@ impl Config {
         }
         for (name, llm) in [("intake.llm", &self.intake.llm), ("intake.large_llm", &self.intake.large_llm)] {
             anyhow::ensure!(
-                self.intake.classifier == ClassifierKind::Rules || !llm.is_cli(),
-                "{name}: provider {:?} is a command line, which only [enrich] can use: it takes seconds to start, and the write gate reads every write. Keep intake.classifier = \"rules\" (free) or give an HTTP endpoint",
+                self.intake.classifier == ClassifierKind::Rules || !llm.is_subscription(),
+                "{name}: provider {:?} is a personal subscription, which only [enrich] can use: the write gate reads every write, and a plan's limits would stop it. Keep intake.classifier = \"rules\" (free) or give an API endpoint",
                 llm.provider
             );
         }
         for (name, llm) in [("enrich.llm", &self.enrich.llm), ("enrich.large_llm", &self.enrich.large_llm)] {
-            anyhow::ensure!(!llm.is_cli() || (1..=280).contains(&llm.cli.timeout_secs), "{name}.cli.timeout_secs is between 1 and 280 (a job is leased for 300 seconds)");
+            anyhow::ensure!(
+                !llm.is_subscription() || (1..=280).contains(&llm.subscription.timeout_secs),
+                "{name}.subscription.timeout_secs is between 1 and 280 (a job is leased for 300 seconds)"
+            );
         }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
@@ -1276,9 +1280,9 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// A command-line provider gets its own cheap model, never the HTTP default's name.
+    /// A subscription gets its own cheap model, never the API default's name.
     #[test]
-    fn a_command_line_provider_defaults_to_its_own_cheap_model() {
+    fn a_subscription_defaults_to_its_own_cheap_model() {
         let cfg = |t: &str| toml::from_str::<Config>(t).unwrap();
         for h in crate::harness::HARNESSES {
             let c = cfg(&format!("[enrich.llm]\nprovider = \"{}\"", h.provider));
@@ -1286,19 +1290,19 @@ mod tests {
             assert_eq!((c.enrich.workers, c.enrich.effective_workers()), (8, 1));
             c.check_ranges().unwrap();
         }
-        let c = cfg("[enrich.llm]\nprovider = \"claude-code\"\nmodel = \"sonnet\"\n[enrich.llm.cli]\nmax_calls_per_hour = 5");
-        assert_eq!((c.enrich.llm.model.as_str(), c.enrich.llm.cli.max_calls_per_hour, c.enrich.llm.cli.timeout_secs), ("sonnet", 5, 120));
+        let c = cfg("[enrich.llm]\nprovider = \"claude-code\"\nmodel = \"sonnet\"\n[enrich.llm.subscription]\nmax_calls_per_hour = 5");
+        assert_eq!((c.enrich.llm.model.as_str(), c.enrich.llm.subscription.max_calls_per_hour, c.enrich.llm.subscription.timeout_secs), ("sonnet", 5, 120));
         // The HTTP defaults are what they were, and a written configuration reads back the same.
         assert_eq!(cfg("[enrich.llm]\nmax_tokens = 9").enrich.llm.model, "gpt-4o-mini");
         assert_eq!((cfg("").enrich.llm.model, cfg("").enrich.effective_workers()), ("qwen/qwen3.7-flash".into(), 8));
         let back = cfg(&toml::to_string_pretty(&c).unwrap());
-        assert_eq!((back.enrich.llm.model, back.enrich.llm.cli), (c.enrich.llm.model, c.enrich.llm.cli));
+        assert_eq!((back.enrich.llm.model, back.enrich.llm.subscription), (c.enrich.llm.model, c.enrich.llm.subscription));
         // The large tier has no cheap default to fall back on.
         assert_eq!(cfg("[enrich.large_llm]\nprovider = \"codex\"").enrich.large_llm.model, "");
         assert_eq!(cfg("[enrich.large_llm]\napi_key_env = \"K\"").enrich.large_llm.model, "openai/gpt-4o-mini");
         // The write gate can't use one, and a call must end within its job's lease.
         assert!(cfg("[intake]\nclassifier = \"llm\"\n[intake.llm]\nprovider = \"codex\"").check_ranges().unwrap_err().to_string().contains("only [enrich]"));
-        assert!(cfg("[enrich.llm]\nprovider = \"codex\"\ncli = { timeout_secs = 600 }").check_ranges().is_err());
+        assert!(cfg("[enrich.llm]\nprovider = \"codex\"\nsubscription = { timeout_secs = 600 }").check_ranges().is_err());
     }
 
     /// GOV-10: untrusted-source patterns match whole labels, with `*` for any run of characters.

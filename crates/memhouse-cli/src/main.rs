@@ -153,7 +153,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: principals::PrincipalCmd,
     },
-    /// Background memory processing: run it on your Claude, ChatGPT, Gemini or Copilot subscription, or turn it off
+    /// Background memory processing: run it on your ChatGPT plan or a Claude API key, test it, or turn it off
     Enrich {
         #[command(subcommand)]
         cmd: enrich::EnrichCmd,
