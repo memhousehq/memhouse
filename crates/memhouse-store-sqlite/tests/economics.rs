@@ -704,6 +704,38 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
     assert_eq!(e.budget_state(T).await.unwrap().spend.spent_usd, 0.8);
 }
 
+/// A call a subscription covers is charged nothing, also when the program that made it counts
+/// no tokens: it is not one of unknown cost.
+#[tokio::test]
+async fn a_call_a_subscription_covers_costs_the_budget_nothing() {
+    struct Covered;
+    #[async_trait::async_trait]
+    impl ChatModel for Covered {
+        fn id(&self) -> String {
+            "test:covered".into()
+        }
+        async fn chat(&self, _: &str, _: &str) -> anyhow::Result<(String, LlmUsage)> {
+            Ok(("{}".into(), LlmUsage { cost_usd: Some(0.0), cost_reported: true, ..Default::default() }))
+        }
+        fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
+            Some(memhouse_core::economics::Pricing::COVERED)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // One call of unknown cost would use the whole cap.
+    let mut cfg = capped(1.0, 80, 90);
+    cfg.budgets.unpriced_call_usd = 1.0;
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let chat: Arc<dyn ChatModel> = Arc::new(Covered);
+    for _ in 0..2 {
+        let r = e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+        assert!(matches!(r, memhouse_core::economics::ModelCall::Done { .. }));
+    }
+    let s = e.budget_state(T).await.unwrap().spend;
+    assert_eq!((s.spent_usd, s.reserved_usd, s.calls), (0.0, 0.0, 2));
+}
+
 /// A repeated request gets the answer it got, also when the write it repeats filled the quota;
 /// a preview of a tenant's erasure clears no count; and a window that ends before it starts is
 /// refused, also within one hour.

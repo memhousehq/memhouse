@@ -22,6 +22,7 @@ mod backup;
 mod connect;
 mod consolidation;
 mod economics;
+mod enrich;
 mod eval;
 mod governance;
 mod hook;
@@ -153,6 +154,11 @@ enum Cmd {
     Principal {
         #[command(subcommand)]
         cmd: principals::PrincipalCmd,
+    },
+    /// Background memory processing: run it on your ChatGPT plan or a Claude API key, test it, or turn it off
+    Enrich {
+        #[command(subcommand)]
+        cmd: enrich::EnrichCmd,
     },
     /// Evaluation suites: add, list, replay, and the regression gate
     Eval {
@@ -791,6 +797,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Key { cmd: Some(c) } => principals::key(&engine(Config::load(cfg_path.as_deref())?).await?, c).await?,
         Cmd::Principal { cmd } => principals::principal(&engine(Config::load(cfg_path.as_deref())?).await?, cmd).await?,
         Cmd::Policy { tenant, cmd: policy::PolicyCmd::Validate { file } } => policy::validate(&Config::load(cfg_path.as_deref())?, tenant, &file)?,
+        Cmd::Enrich { cmd } => enrich::run(cfg_path.as_deref(), cmd).await?,
         Cmd::Lang { cmd } => lang::run(cfg_path.as_deref(), cmd)?,
         Cmd::Eval { tenant, cmd } => eval::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
         Cmd::Policy { tenant, cmd } => policy::run(&engine(Config::load(cfg_path.as_deref())?).await?, tenant, cmd).await?,
@@ -1232,6 +1239,13 @@ async fn doctor(cfg_path: &Option<PathBuf>) -> anyhow::Result<()> {
                     Some(Ok(pinned)) => ok(&format!("model files verified: {pinned}")),
                     Some(Err(unpinned)) => bad(&format!("model {unpinned}")),
                     None => {}
+                }
+            }
+            if let Some((found, line)) = enrich::status(&cfg) {
+                if found {
+                    ok(&line)
+                } else {
+                    bad(&line)
                 }
             }
             let packs: Vec<String> = eng.languages.packs().iter().map(|p| format!("{} ({})", p.code(), p.source)).collect();

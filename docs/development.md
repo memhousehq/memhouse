@@ -369,6 +369,12 @@ pub trait ChatModel: Send + Sync {
 }
 ```
 
+An optional third method, `paused`, says how long the model is out of reach (a usage limit);
+workers claim no job meanwhile, and a call that fails with `ModelUnavailable` costs the job no
+attempt. The subscriptions ([subscriptions.md](subscriptions.md)) use both: the code is
+`memhouse-models/src/chatgpt.rs` (Sign in with ChatGPT) and `cli.rs` (agent command lines), and their
+models and terms are data in `memhouse-core/src/harness.rs`.
+
 Any OpenAI-compatible or Anthropic endpoint already works through `memhouse_models::Llm`, so a new
 implementation is only needed for a different protocol. Include the endpoint in `id()` (the
 built-in one uses `provider:model@host`). Otherwise answers cached from one endpoint are served

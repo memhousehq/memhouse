@@ -580,6 +580,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             extra: None,
             input_usd_per_mtok: None,
             output_usd_per_mtok: None,
+            subscription: Default::default(),
         };
         Some(runner::QaSetup {
             answer: memhouse_models::Llm::new(&mk(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }))?

@@ -142,3 +142,98 @@ async fn a_cached_extraction_goes_with_its_job_whenever_a_round_is_deleted() {
     assert!(!store.llm_cache_put_for(job, "key-small", "small", "the PIN is 4471").await.unwrap());
     assert_eq!(store.llm_cache_get("key-small").await.unwrap(), None);
 }
+
+/// A model that is out of reach (a subscription's usage limit) until it is given back.
+struct OutOfReach(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl ChatModel for OutOfReach {
+    fn id(&self) -> String {
+        "test:out-of-reach".into()
+    }
+    async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(memhouse_core::traits::ModelUnavailable { reason: "the plan's usage limit is reached".into(), retry_after: std::time::Duration::from_secs(1) }.into());
+        }
+        EchoExtractor.chat(system, user).await
+    }
+}
+
+/// A usage limit outlasts any number of retries: the job waits for it and is not given up,
+/// even when it had one attempt only.
+#[tokio::test]
+async fn a_job_outlives_the_models_usage_limit() {
+    let store = SqliteStore::in_memory("").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(8));
+    store.migrate(8, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.memory.tenant = T.into();
+    cfg.embedding.dim = 8;
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.max_attempts = 1;
+    let chat = Arc::new(OutOfReach(true.into()));
+    let e = Engine::new(Arc::new(store.clone()), embedder, None, cfg).with_chat(Some(chat.clone()));
+    e.ingest(IngestRequest {
+        subject: Some(S.into()),
+        session_id: Some("s1".into()),
+        messages: vec![Message { role: "user".into(), content: "We adopted a kitten called Marzipan last weekend.".into(), timestamp: None, id: Some("m1".into()) }],
+        actor: Some("test".into()),
+        wait: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let spend = Spend::default();
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    let st = store.enrich_status(T, Some(S)).await.unwrap();
+    assert_eq!((st.pending, st.failed), (1, 0));
+    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap(), "not before the model's time");
+    chat.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    let st = store.enrich_status(T, Some(S)).await.unwrap();
+    assert_eq!((st.pending, st.failed, st.done), (0, 0, 1));
+}
+
+/// A model whose plan is used up for an hour.
+struct UsedUp;
+
+#[async_trait::async_trait]
+impl ChatModel for UsedUp {
+    fn id(&self) -> String {
+        "test:used-up".into()
+    }
+    async fn chat(&self, _system: &str, _user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        Err(memhouse_core::traits::ModelUnavailable { reason: "the plan's usage limit is reached".into(), retry_after: std::time::Duration::from_secs(3600) }.into())
+    }
+    fn paused(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(3600))
+    }
+}
+
+/// An ingested replay ends at once when its model is out for longer than it would wait, but a
+/// session that needs no model call is scored all the same.
+#[tokio::test]
+async fn a_replay_fails_on_a_paused_model_only_if_it_needs_the_model() {
+    use memhouse_core::eval::{EvalTrigger, ReplayMode, Suite};
+    let store = SqliteStore::in_memory("").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(8));
+    store.migrate(8, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.memory.tenant = T.into();
+    cfg.embedding.dim = 8;
+    cfg.enrich.enabled = true;
+    let e = Engine::new(Arc::new(store), embedder, None, cfg).with_chat(Some(Arc::new(UsedUp)));
+    let replay = |say: &str| {
+        let suite: Suite = serde_json::from_value(serde_json::json!({
+            "name": "paused", "conversations": [{ "id": "c1", "sessions": [{ "turns": [{ "say": say, "expect": "commit", "key": "f1" }] }] }]
+        }))
+        .unwrap();
+        let e = e.clone();
+        async move { tokio::time::timeout(std::time::Duration::from_secs(30), e.eval_replay_as(T, &suite, None, EvalTrigger::Manual, ReplayMode::Ingest)).await.expect("no long wait") }
+    };
+    replay("I moved to Lisbon.").await.unwrap();
+    let err = replay("We adopted a kitten called Marzipan last weekend, and it sleeps all day.").await.unwrap_err();
+    assert!(format!("{err:#}").contains("the model can't be called"), "{err:#}");
+}

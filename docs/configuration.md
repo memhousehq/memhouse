@@ -541,6 +541,33 @@ Both price keys are accepted on every model table (`[enrich.llm]`, `[enrich.larg
 `[intake.llm]`, `[intake.large_llm]`, `[llm]`). They are your own numbers: what the provider
 charges you for the model. A cost the provider reports with an answer is used in preference.
 
+With `anthropic`, `temperature` is not sent, because current Claude models refuse it; for an older
+one, set it in `extra`. `memhouse enrich use claude` writes this table for Claude Haiku.
+
+`provider` can also be your own subscription, which needs no API key: `chatgpt` (Sign in with
+ChatGPT), or, as a grey area of their terms, an agent command line you are signed in to:
+`claude-code`, `codex`, `gemini-cli`, `copilot`, or `command` for any other. `memhouse enrich use
+<provider>` sets it up, shows the terms of use and asks for your consent; read
+[subscriptions.md](subscriptions.md) first. Only `provider`, `model`, `extra` (`chatgpt` alone) and
+these keys apply then, and one worker runs whatever `workers` says:
+
+| Key of `[enrich.llm.subscription]` | Default | Notes |
+|---|---|---|
+| `command` | `[]` | command lines: the program and any leading arguments; empty = the provider's own program, from `PATH`. Required for `provider = "command"`, where `{model}` is replaced by `model` |
+| `timeout_secs` | 120 | a call that takes longer is stopped and retried; 1 to 280 |
+| `max_calls_per_hour` | 60 | the rest of the queue waits; 0 = no cap |
+
+```toml
+[enrich]
+enabled = true
+
+[enrich.llm]
+provider = "chatgpt"                # model: the provider's cheap default (here: gpt-6-luna)
+```
+
+A left-out `model` is the provider's cheap default in `[enrich.llm]`. In `[enrich.large_llm]` it
+must be set. `[intake.llm]` and `[intake.large_llm]` accept API endpoints only.
+
 Example: free, fully local enrichment with Ollama.
 
 ```toml
