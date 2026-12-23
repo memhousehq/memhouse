@@ -2121,9 +2121,6 @@ impl Store for PgStore {
         if stored_version.is_some_and(|v| v < 10) {
             self.canonical_code_paths().await?;
         }
-        if stored_version.is_some_and(|v| v < 16) {
-            self.unmark_older_records().await?;
-        }
         sqlx::query("UPDATE mh_meta SET value = $1 WHERE key = 'schema_version' AND value::int < $2")
             .bind(SCHEMA_VERSION.to_string())
             .bind(SCHEMA_VERSION as i32)
