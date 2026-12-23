@@ -2300,12 +2300,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             ("imported, an event of another user", MemoryStatus::Expired),
                             ("imported as a candidate, an event missing", MemoryStatus::Expired),
                             ("imported quarantined, an event missing", MemoryStatus::Rejected),
+                            ("imported quarantined, an event of another subject", MemoryStatus::Rejected),
                         ] {
                             let s = "kit:cons-import";
                             let ev: Vec<NewMemory> = (0..2)
                                 .map(|i| {
                                     event(s, &format!("event {i}"), 200, &|m| {
-                                        if i == 0 && case.ends_with("scope") {
+                                        if i == 0 && case.ends_with("another subject") {
+                                            m.subject = "kit:cons-elsewhere".into();
+                                        } else if i == 0 && case.ends_with("scope") {
                                             m.scope.team = Some("team:x".into());
                                         } else if i == 0 && case.ends_with("user") {
                                             m.provenance.user = Some("user:lee".into());
@@ -2335,7 +2338,14 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             if status(id).await? != Some(expect) || store.consolidation_drop_withdrawn(t, 10).await? != u64::from(expect != MemoryStatus::Committed) {
                                 failed.push(case);
                             }
-                            store.delete_subject(t, s, "conformance", true).await?;
+                            // The refusal of the summary says nothing about the event that was not its own.
+                            let elsewhere = store.consolidation_groups(t, before, 1, 50).await?.iter().any(|g| g.key.subject == "kit:cons-elsewhere");
+                            if elsewhere != case.ends_with("another subject") {
+                                failed.push(case);
+                            }
+                            for s in [s, "kit:cons-elsewhere"] {
+                                store.delete_subject(t, s, "conformance", true).await?;
+                            }
                         }
                         // Records whose own metadata uses the key, from before it was reserved, also
                         // by an agent of that name.
