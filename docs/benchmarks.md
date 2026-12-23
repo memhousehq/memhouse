@@ -435,6 +435,21 @@ A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-
 your own work; `--plan-calls-per-hour` holds it back. Such a run compares MemHouse with itself,
 not with results published for GPT-4o.
 
+**Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
+
+| 250 questions | One recall | `--answer-steps 4 --search-first` |
+|---|---|---|
+| Right answers | 209 (83.6%) | 210 (84.0%) |
+| Mean input tokens per answer | 6,120 | 16,574 |
+
+Further searches made no measurable difference: 18 questions were right only without them, 19
+only with them, 191 both ways and 22 neither (exact McNemar p = 1.0). They had little to find:
+the first recall missed part of the labelled evidence in 6 of 241 questions. They cost 2.7 times the
+input tokens, so they stay an option, not a default. Of the 40 wrong answers with searches, read
+one by one, 18 said that the information was not enough although it was there; the answer
+instructions are what to improve next. 9 sessions had no extracted facts in either run (the model
+that extracts them was not available).
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed
