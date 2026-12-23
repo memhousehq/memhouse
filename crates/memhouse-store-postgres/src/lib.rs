@@ -3550,12 +3550,8 @@ impl Store for PgStore {
         Ok(st)
     }
 
-    async fn enrich_defer(&self, id: i64, until: DateTime<Utc>, reason: &str) -> anyhow::Result<()> {
-        self.enrich_put_back(id, until, reason).await
-    }
-
-    async fn enrich_resume(&self, tenant: &str) -> anyhow::Result<u64> {
-        self.enrich_due(tenant).await
+    async fn enrich_defer(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        self.enrich_put_back(id, until, reason, budget_at).await
     }
 
     async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {
@@ -3604,6 +3600,10 @@ impl Store for PgStore {
 
     async fn budget_reserved(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<i64> {
         self.budget_reserved_sum(tenant, period_start).await
+    }
+
+    async fn budget_reserved_all(&self, period_start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
+        self.budget_reserved_sums(period_start).await
     }
 
     async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {

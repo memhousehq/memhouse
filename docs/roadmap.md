@@ -3935,8 +3935,8 @@ hosted checks; what changed:
   - **Governance at the cap, decided per step.** The injection screen, redaction, labels,
     type gates, access checks, the audit log, retention, deletion and legal holds call no
     model and do not consult the budget. The statement classifier is the one step that can
-    use a model: its spend is metered and capped, and it falls back to the rules, which are
-    its floor. What is lost at the cap is a model's extra caution, not the gate.
+    use a model: its spend is metered and capped, and it falls back to the rules. What is
+    lost at the cap is a model's extra caution, not the gate.
   - **Verified** (22 December 2026, on this version of the change; stand-in models of a known
     size and price; nothing was paid). Governance **118 of 118 on Postgres** (a
     throwaway pgvector container) and **113 of 113 applicable checks on a throwaway SQLite

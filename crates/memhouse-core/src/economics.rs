@@ -26,7 +26,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
@@ -397,6 +397,8 @@ pub struct ReserveOutcome {
     pub reserved_micro_usd: i64,
     /// Marks set by this request (each written with its audit event).
     pub marked: Vec<Mark>,
+    /// `updated_at` of the tenant's own budget this was decided on; none when it has none.
+    pub budget_at: Option<DateTime<Utc>>,
 }
 
 /// The decision on one reservation, from what the store read under its lock.
@@ -485,6 +487,22 @@ pub fn expired_audit(period_start: DateTime<Utc>, reservations: u64, micro_usd: 
         subject: None,
         memory_id: None,
         detail: json!({ "period_start": period_start, "reservations": reservations, "charged_micro_usd": micro_usd }),
+    }
+}
+
+/// How long a lapsed reservation keeps its row: a settlement that comes late (a slow model, a
+/// database that was away) still finds it, and the charge in full becomes the real cost.
+pub const LAPSED_KEPT: Duration = Duration::days(1);
+
+/// The audit event of a reservation settled after it had lapsed (`budget.reservation_settled_late`):
+/// the charge in full was replaced by what the call cost.
+pub fn late_audit(period_start: DateTime<Utc>, charged_micro_usd: i64, cost_micro_usd: i64) -> AuditEntry {
+    AuditEntry {
+        actor: "budget".into(),
+        action: "budget.reservation_settled_late".into(),
+        subject: None,
+        memory_id: None,
+        detail: json!({ "period_start": period_start, "charged_micro_usd": charged_micro_usd, "cost_micro_usd": cost_micro_usd }),
     }
 }
 
@@ -691,6 +709,12 @@ const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 /// The meter of one process: counts in memory between two flushes.
 pub struct Meter {
     pending: Mutex<HashMap<MeterKey, i64>>,
+    /// Counters a flush has taken and not written yet. They count against `usage.max_pending`,
+    /// since a flush that fails puts them back.
+    in_flight: AtomicUsize,
+    /// Settlements the store did not take, with what the call really cost: tried again by each
+    /// flush. Until then the reservation stands.
+    unsettled: Mutex<HashMap<Uuid, Settlement>>,
     /// Counts refused at `usage.max_pending` since the process started.
     dropped: AtomicU64,
     quota: Mutex<HashMap<String, QuotaSeen>>,
@@ -709,6 +733,8 @@ impl Default for Meter {
     fn default() -> Self {
         Meter {
             pending: Default::default(),
+            in_flight: AtomicUsize::new(0),
+            unsettled: Default::default(),
             dropped: AtomicU64::new(0),
             quota: Default::default(),
             marked: Default::default(),
@@ -738,7 +764,7 @@ impl Meter {
             detail: what.1.to_string(),
         };
         let mut p = self.pending.lock().expect("meter");
-        if p.len() >= max_pending.max(1) && !p.contains_key(&key) {
+        if p.len() + self.in_flight.load(Ordering::Relaxed) >= max_pending.max(1) && !p.contains_key(&key) {
             drop(p);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             crate::metrics::inc("memhouse_usage_dropped_total", &[], 1.0);
@@ -757,8 +783,21 @@ impl Meter {
         self.pending.lock().expect("meter").len()
     }
 
+    /// Whether something counted here is not in the store yet: waiting for a flush, or taken by
+    /// one that has not ended.
+    pub fn unwritten(&self) -> bool {
+        self.pending() > 0 || self.in_flight.load(Ordering::Relaxed) > 0 || !self.unsettled.lock().expect("unsettled").is_empty()
+    }
+
+    /// Wait for a flush in progress, and hold off the next one for as long as the guard lives.
+    /// A tenant's erasure holds it, so that no flush writes back what the erasure removes; a
+    /// shutdown holds it while it ends the flush timer.
+    pub async fn quiet(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flushing.lock().await
+    }
+
     /// Forget what is pending for a tenant (its erasure: nothing of it is written afterwards
-    /// by this process).
+    /// by this process, as long as the caller holds [`Self::quiet`] from before the deletion).
     pub fn forget_tenant(&self, tenant: &str) {
         self.pending.lock().expect("meter").retain(|k, _| k.tenant != tenant);
         self.quota.lock().expect("quota").remove(tenant);
@@ -767,7 +806,11 @@ impl Meter {
     }
 
     fn take(&self) -> Vec<UsageDelta> {
-        let taken = std::mem::take(&mut *self.pending.lock().expect("meter"));
+        let taken = {
+            let mut p = self.pending.lock().expect("meter");
+            self.in_flight.store(p.len(), Ordering::Relaxed);
+            std::mem::take(&mut *p)
+        };
         let mut rows: Vec<(MeterKey, i64)> = taken.into_iter().collect();
         rows.sort();
         rows.into_iter()
@@ -798,6 +841,23 @@ impl Meter {
             })
             .or_default() += r.value;
         }
+        self.in_flight.store(0, Ordering::Relaxed);
+    }
+
+    /// Settle again what the store did not take.
+    async fn settle_again(&self, store: &Arc<dyn Store>) {
+        let waiting: Vec<(Uuid, Settlement)> = self.unsettled.lock().expect("unsettled").iter().map(|(id, how)| (*id, *how)).collect();
+        for (id, how) in waiting {
+            match store.budget_settle(id, how).await {
+                Ok(_) => {
+                    self.unsettled.lock().expect("unsettled").remove(&id);
+                }
+                Err(e) => {
+                    tracing::warn!("budget: {} call(s) are still not settled ({e:#})", self.unsettled.lock().expect("unsettled").len());
+                    return;
+                }
+            }
+        }
     }
 
     /// Write what is pending to the store, with a storage sample of each tenant that has
@@ -806,7 +866,10 @@ impl Meter {
     pub async fn flush(&self, store: &Arc<dyn Store>, cfg: &Config) -> anyhow::Result<FlushReport> {
         let _one = self.flushing.lock().await;
         let now = Utc::now();
-        let rows = self.take();
+        // Before reservations are charged in full for want of a settlement.
+        self.settle_again(store).await;
+        let mut batch = Batch { meter: self, rows: self.take(), writing: false, ended: false };
+        let rows = &batch.rows;
         let tenants: Vec<String> = rows.iter().map(|r| r.tenant.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let mut samples = vec![];
         for t in &tenants {
@@ -821,12 +884,17 @@ impl Meter {
             }
         }
         if !rows.is_empty() || !samples.is_empty() {
-            if let Err(e) = store.usage_add(&rows, &samples).await {
-                self.put_back(&rows);
+            batch.writing = true;
+            let wrote = store.usage_add(&batch.rows, &samples).await;
+            batch.ended = true;
+            if let Err(e) = wrote {
+                self.put_back(&batch.rows);
                 crate::metrics::inc("memhouse_usage_flush_total", &[("outcome", "error")], 1.0);
                 return Err(e.context("usage meter: the flush failed; its counts are kept for the next one"));
             }
         }
+        batch.ended = true;
+        self.in_flight.store(0, Ordering::Relaxed);
         {
             let mut sampled = self.sampled.lock().expect("sampled");
             // One of an hour that has passed decides nothing any more.
@@ -847,7 +915,7 @@ impl Meter {
             crate::metrics::set("memhouse_budget_tenants", &[("stage", "capped")], capped as f64);
             crate::metrics::set("memhouse_budget_tenants", &[("stage", "quota")], quota as f64);
         }
-        Ok(FlushReport { rows: rows.len(), tenants: tenants.len(), expired_reservations: expired })
+        Ok(FlushReport { rows: batch.rows.len(), tenants: tenants.len(), expired_reservations: expired })
     }
 
     /// True the first time this process refuses a write at this quota in this period.
@@ -876,6 +944,31 @@ impl Meter {
     }
 }
 
+/// The counters a flush has taken, until it has written them or put them back. A flush that is
+/// cancelled before it writes puts them back too. Cancelled while it writes, it cannot know
+/// whether the write was committed: the counts are given up and said, never counted twice.
+struct Batch<'a> {
+    meter: &'a Meter,
+    rows: Vec<UsageDelta>,
+    writing: bool,
+    ended: bool,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        if !self.writing {
+            return self.meter.put_back(&self.rows);
+        }
+        self.meter.in_flight.store(0, Ordering::Relaxed);
+        self.meter.dropped.fetch_add(self.rows.len() as u64, Ordering::Relaxed);
+        crate::metrics::inc("memhouse_usage_dropped_total", &[], self.rows.len() as f64);
+        tracing::warn!("usage meter: a flush was cancelled while it wrote; {} counter(s) may not be stored", self.rows.len());
+    }
+}
+
 const METRICS: [&str; 14] = [
     metric::OP,
     metric::MODEL_CALLS,
@@ -894,22 +987,34 @@ const METRICS: [&str; 14] = [
 ];
 
 /// Tenants past the soft threshold, with the tier lowered, at the cap, and at a storage quota
-/// in the period that starts at `start`: by their spend now, not by the marks.
+/// in the period that starts at `start`: by what is spent and reserved now, as the gate reads
+/// it, and by what is stored now, not by the marks. A tenant's storage is counted here only
+/// when a write of it was refused in the period.
 async fn stage_counts(store: &Arc<dyn Store>, cfg: &BudgetsConfig, start: DateTime<Utc>) -> anyhow::Result<(u64, u64, u64, u64)> {
     let budgets: HashMap<String, TenantBudget> = store.budgets().await?.into_iter().map(|b| (b.tenant.clone(), b)).collect();
+    let reserved: HashMap<String, i64> = store.budget_reserved_all(start).await?.into_iter().collect();
     let (mut soft, mut lowered, mut capped, mut quota) = (0, 0, 0, 0);
     for p in store.budget_periods(start).await? {
+        let own = budgets.get(&p.tenant);
         if p.quota_at.is_some() {
-            quota += 1;
+            let max_records = own.map(|b| b.records).unwrap_or_default().effective(cfg.max_records);
+            let max_bytes = own.map(|b| b.bytes).unwrap_or_default().effective(cfg.max_bytes);
+            let (records, bytes) = store.tenant_storage(&p.tenant).await?;
+            quota += over_quota(max_records, max_bytes, records, bytes) as u64;
         }
-        let limit = budgets.get(&p.tenant).map(|b| b.spend).unwrap_or_default();
+        let limit = own.map(|b| b.spend).unwrap_or_default();
         let Some(cap) = limit.effective(micro_usd(cfg.spend_usd) as u64).map(|c| c as i64) else { continue };
-        let stage = Stage::of(p.spent_micro_usd, cap, cfg.soft_pct, cfg.lower_tier_pct);
+        let used = p.spent_micro_usd.saturating_add(reserved.get(&p.tenant).copied().unwrap_or(0));
+        let stage = Stage::of(used, cap, cfg.soft_pct, cfg.lower_tier_pct);
         soft += (stage >= Stage::Soft) as u64;
         lowered += (stage >= Stage::Lowered) as u64;
         capped += (stage >= Stage::Capped) as u64;
     }
     Ok((soft, lowered, capped, quota))
+}
+
+fn over_quota(max_records: Option<u64>, max_bytes: Option<u64>, records: i64, bytes: i64) -> bool {
+    max_records.is_some_and(|m| records.max(0) as u64 >= m) || max_bytes.is_some_and(|m| bytes.max(0) as u64 >= m)
 }
 
 /// Where a tenant's spend stands in its period.
@@ -957,6 +1062,8 @@ pub struct Refusal {
     pub message: String,
     /// When the period ends: work refused at the cap can run from then on.
     pub until: DateTime<Utc>,
+    /// [`ReserveOutcome::budget_at`]: work that is put back to wait says which budget refused it.
+    pub budget_at: Option<DateTime<Utc>>,
 }
 
 /// The result of asking for a model call.
@@ -1013,12 +1120,26 @@ impl ModelGate {
             RefusalKind::Deferred => format!("the tenant's model budget is past {}%{state}: {} waits for the next period", req.soft_pct, work.purpose()),
             RefusalKind::Unavailable => "the tenant's budget could not be read, so no model is called".to_string(),
         };
-        Refusal { kind, message, until: req.period_end }
+        Refusal { kind, message, until: req.period_end, budget_at: out.and_then(|o| o.budget_at) }
     }
 
     fn refused(&self, who: &Spender<'_>, work: Work) {
         self.meter.add(self.cfg.usage.max_pending, (who.tenant, who.principal), metric::MODEL_REFUSED, (work.purpose(), work.tier()), 1);
         crate::metrics::inc("memhouse_budget_refusals_total", &[("purpose", work.purpose()), ("tier", work.tier())], 1.0);
+    }
+
+    /// End a reservation. When the store does not take it, the settlement is kept with the
+    /// call's real cost and tried again by each flush: the reservation stands until then, and
+    /// if this process dies first it is charged in full when it lapses.
+    async fn settle(&self, id: Uuid, how: Settlement) {
+        match self.store.budget_settle(id, how).await {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("budget: a call's reservation was gone when it was settled (its tenant was erased, or it had lapsed more than a day ago)"),
+            Err(e) => {
+                tracing::warn!("budget: a call was not settled ({e:#}); it is tried again with the next flush of the usage meter");
+                self.meter.unsettled.lock().expect("unsettled").insert(id, how);
+            }
+        }
     }
 
     /// Whether work of this kind may start now (the seam consolidation asks before a batch).
@@ -1069,9 +1190,7 @@ impl ModelGate {
             Ok(r) => r,
             Err(e) => {
                 count(metric::MODEL_FAILED, 1);
-                if let Err(s) = self.store.budget_settle(req.id, Settlement::Failed).await {
-                    tracing::warn!("budget: a failed call's reservation was not released ({s:#}); it is charged when it lapses");
-                }
+                self.settle(req.id, Settlement::Failed).await;
                 return Err(e);
             }
         };
@@ -1084,11 +1203,7 @@ impl ModelGate {
             Some(c) => Settlement::Spent { micro_usd: micro_usd(c), priced: true },
             None => Settlement::Spent { micro_usd: amount, priced: false },
         };
-        if let Err(e) = self.store.budget_settle(req.id, settlement).await {
-            // The reservation stands, and is charged in full when it lapses: the budget is
-            // never under what was spent.
-            tracing::warn!("budget: a call was not settled ({e:#}); its reservation is charged when it lapses");
-        }
+        self.settle(req.id, settlement).await;
         count(metric::MODEL_CALLS, 1);
         count(metric::MODEL_INPUT_TOKENS, usage.prompt_tokens as i64);
         count(metric::MODEL_OUTPUT_TOKENS, usage.completion_tokens as i64);
@@ -1434,11 +1549,6 @@ impl crate::Engine {
         // This process sees the change at once; another sees it within `usage.flush_secs`.
         self.meter.quota.lock().expect("quota").remove(tenant);
         self.meter.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
-        // Jobs the old limits put back are tried again now, under the new ones: a job the
-        // budget still refuses is put back again. The change is committed either way.
-        if let Err(e) = self.store.enrich_resume(tenant).await {
-            tracing::warn!("budget: the tenant's deferred extraction jobs were not made due ({e:#}); they run when their own time comes");
-        }
         Ok(b)
     }
 
@@ -1527,7 +1637,7 @@ impl crate::Engine {
         let (records, bytes) = self.store.tenant_storage(tenant).await?;
         let max_records = budget.as_ref().map(|x| x.records).unwrap_or_default().effective(b.max_records);
         let max_bytes = budget.as_ref().map(|x| x.bytes).unwrap_or_default().effective(b.max_bytes);
-        let exceeded = max_records.is_some_and(|m| records.max(0) as u64 >= m) || max_bytes.is_some_and(|m| bytes.max(0) as u64 >= m);
+        let exceeded = over_quota(max_records, max_bytes, records, bytes);
         let since = |at: Stage, mark: Option<DateTime<Utc>>| (stage >= at).then(|| mark.unwrap_or(now));
         Ok(BudgetState {
             period_start: start,
@@ -1563,11 +1673,12 @@ impl crate::Engine {
     /// The usage report of a tenant (`GET /v1/usage`, `memhouse usage`).
     pub async fn usage_report(&self, tenant: &str, q: &UsageQuery) -> anyhow::Result<UsageReport> {
         let now = Utc::now();
-        let from = bucket_of(q.from.unwrap_or_else(|| self.cfg.budgets.period.bounds(now).0));
+        let from = q.from.unwrap_or_else(|| self.cfg.budgets.period.bounds(now).0);
         let to = q.to.unwrap_or(now);
         if to <= from {
-            return Err(crate::error::invalid("`to` is after `from`"));
+            return Err(crate::error::invalid("`to` must be after `from`"));
         }
+        let from = bucket_of(from);
         let by_agent = match q.group_by.as_deref() {
             None => false,
             Some("agent") => true,
@@ -1855,6 +1966,26 @@ mod tests {
         m.add(9, ("u", "a"), metric::OP, ("recall", "ok"), 1);
         m.forget_tenant("t");
         assert_eq!(m.take().iter().map(|r| r.tenant.as_str()).collect::<Vec<_>>(), vec!["u"]);
+    }
+
+    #[test]
+    fn counters_of_a_flush_under_way_count_against_the_bound_and_a_cancelled_one_keeps_them() {
+        let m = Meter::default();
+        let count = |name: &'static str| m.add(3, ("t", "a"), metric::OP, (name, "ok"), 1);
+        count("recall");
+        count("remember");
+        let batch = Batch { meter: &m, rows: m.take(), writing: false, ended: false };
+        assert!(m.pending() == 0 && m.unwritten());
+        // Two are in flight: there is room for one more, not for two.
+        count("forget");
+        count("revise");
+        assert_eq!((m.pending(), m.dropped()), (1, 1));
+        // Cancelled before it wrote: its counters are back, and the bound holds.
+        drop(batch);
+        assert_eq!((m.pending(), m.dropped()), (3, 1));
+        // Cancelled while it wrote: whether they are stored is not known, and it is said.
+        drop(Batch { meter: &m, rows: m.take(), writing: true, ended: false });
+        assert_eq!((m.pending(), m.dropped(), m.unwritten()), (0, 4, false));
     }
 
     #[test]
