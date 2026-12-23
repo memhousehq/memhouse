@@ -786,7 +786,13 @@ impl Meter {
     /// Whether something counted here is not in the store yet: waiting for a flush, or taken by
     /// one that has not ended.
     pub fn unwritten(&self) -> bool {
-        self.pending() > 0 || self.in_flight.load(Ordering::Relaxed) > 0 || !self.unsettled.lock().expect("unsettled").is_empty()
+        // Both numbers under the one lock that moves counters between them: read one after the
+        // other, a flush that puts its batch back in between would show neither.
+        let counters = {
+            let p = self.pending.lock().expect("meter");
+            p.len() + self.in_flight.load(Ordering::Relaxed)
+        };
+        counters > 0 || !self.unsettled.lock().expect("unsettled").is_empty()
     }
 
     /// Wait for a flush in progress, and hold off the next one for as long as the guard lives.
@@ -2026,6 +2032,31 @@ mod tests {
         assert_eq!((t.model_cost_usd, t.unpriced_calls, t.recalls, t.tokens_injected), (0.003, 1, 5, 500));
         assert!(t.estimates.estimate);
         assert_eq!((t.estimates.tokens_avoided, t.estimates.turns_avoided, t.estimates.inputs.source_tokens, t.estimates.inputs.recalls), (1500, 4, 2000, 5));
+    }
+
+    /// A command that ends asks `unwritten` while the flush timer may be putting a failed batch
+    /// back: at no moment of that do the counts look written.
+    #[test]
+    fn counts_put_back_by_a_failed_flush_are_never_seen_as_written() {
+        let m = Meter::default();
+        m.add(100, ("t", "p"), metric::RECALLS, ("", ""), 1);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let seen_written = std::thread::scope(|s| {
+            let flushes = s.spawn(|| {
+                for _ in 0..200_000 {
+                    let rows = m.take();
+                    m.put_back(&rows);
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+            let mut seen = 0;
+            while !done.load(Ordering::Relaxed) && !flushes.is_finished() {
+                seen += !m.unwritten() as u32;
+            }
+            seen
+        });
+        assert_eq!(seen_written, 0, "a count that no store has was reported as written");
+        assert_eq!(m.pending(), 1);
     }
 
     #[test]
