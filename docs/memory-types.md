@@ -76,13 +76,23 @@ model:
   `"analyze": false`, and not when the request asks for attributes with `exact`.
 - **In a session.** When facts are [extracted](architecture.md#enrichment-asynchronous-llm-fact-extraction-optional) from a conversation, the terms it
   names are given to the model with their definitions (at most 20, each up to 300 characters), so
-  it keeps the term and understands it. A fact can be read by everyone who may read the
+  it keeps the term and understands it. A definition is the record's text, with the `meaning` of a
+  structured record when the text does not give it. A fact can be read by everyone who may read the
   subject, so a term with a label or a scope is never given to the model. **Label a definition
   that not every reader of every subject may know.** A session that names no term is extracted
   with the prompt it always had.
 
-**What a term is called** is worked out when it is written, and kept in `metadata.terms` (the
-server's: what a caller puts there is replaced):
+**Deleting a term** deletes what extraction may have taken from its definition. A fact with a word
+or a date that the conversation does not have is tied to every term the model was given: they are
+listed in its `source_ids`, with the rounds, and in `term_ids`. This errs on the side of
+deletion, so a fact the model merely put in other words goes too; the conversation stays, and so
+does a fact in the conversation's own words. The model's answer is not cached when it was given a
+definition, and a term deleted while the model reads it makes the session be read again without
+it. Erasing the whole subject that holds the organisation's terms does not reach facts of other
+subjects: delete its terms one by one first. Revising a term leaves the facts as they are.
+
+**What a term is called** is worked out when it is written, and kept in
+`metadata.memhouse_term_names_v16` (the server's: what a caller puts there is replaced):
 
 | Written as | Names |
 |---|---|
@@ -98,7 +108,11 @@ than eight words.
 account", so give the plural as an alias where it matters. An abbreviation spelled like an
 everyday word ("IT", "US") matches only in capitals.
 
-A term approved before the version that added this has no names yet: revise it once.
+A period, `?`, `!` or `;` between two words keeps them from being one name; the periods of "U.S."
+or of an initial do not.
+
+A term written before the version that added this has no names, whatever its metadata holds, also
+when it is approved later: revise it once.
 
 ## Procedural memory
 
