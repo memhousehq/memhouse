@@ -446,9 +446,16 @@ Further searches made no measurable difference: 18 questions were right only wit
 only with them, 191 both ways and 22 neither (exact McNemar p = 1.0). They had little to find:
 the first recall missed part of the labelled evidence in 6 of 241 questions. They cost 2.7 times the
 input tokens, so they stay an option, not a default. Of the 40 wrong answers with searches, read
-one by one, 18 said that the information was not enough although it was there; the answer
-instructions are what to improve next. 9 sessions had no extracted facts in either run (the model
+one by one, 18 said that the information was not enough although it was there. 9 sessions had no extracted facts in either run (the model
 that extracts them was not available).
+
+- **Chance.** An exact repeat of the one-recall run also gave 209, but 22 questions changed, 11
+  each way. One pair of 250-question runs can't show a difference smaller than about 4 points.
+- **Tried and not kept: telling the model to answer when the parts of an answer are there**
+  (commit 1a2c1b1). 209 again; 15 wrong refusals against 18 and 14 in the two runs without it, so
+  nothing beyond chance, for 130 more tokens in every prompt.
+- **The judge.** `gpt-6-luna` as judge marked 4 to 6 refusals per run as right because their
+  explanation held the answer.
 
 ## Synthetic timeline suites
 
