@@ -6,7 +6,7 @@ use crate::records::{audit_in, ledger_deleted};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{marks_summary, Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED};
+use memhouse_core::consolidation::{marks_summary, unmark_audit, unmarked, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED, MARK};
 use memhouse_core::format::RecordLine;
 use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
@@ -46,11 +46,12 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     for s in &sources {
         linked += exec(
             c,
-            // An event that is not there gets no row: nothing would ever remove it. Nor does one
-            // with another access key: what becomes of this summary is not to say anything about it.
+            // An event that is not there gets no row: nothing would ever remove it. Nor does a
+            // record of another kind, whose changes would not withdraw the summary, or one with
+            // another access key: what becomes of this summary is not to say anything about it.
             &format!(
                 "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, ?3, ?4, ?5 \
-                 FROM mh_memory m JOIN mh_memory o ON o.id = ?4 WHERE m.tenant = ?1 AND m.id = ?2 AND {SAME_KEY}"
+                 FROM mh_memory m JOIN mh_memory o ON o.id = ?4 WHERE m.tenant = ?1 AND m.id = ?2 AND m.kind = 'episodic' AND {SAME_KEY}"
             ),
             params![r.tenant, s.to_string(), r.subject, r.id.to_string(), us(r.created_at)],
         )? as usize;
@@ -59,7 +60,7 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
         c,
         &format!(
             "SELECT count(*) FROM mh_memory m JOIN mh_memory o ON o.id = ?2 WHERE m.tenant = ?1 AND m.id IN (SELECT value FROM json_each(?3)) \
-             AND {SAME_KEY} AND {LIVE}"
+             AND m.kind = 'episodic' AND {SAME_KEY} AND {LIVE}"
         ),
         params![r.tenant, r.id.to_string(), ids_json(&sources)],
         |r| Ok(r.get(0)?),
@@ -127,17 +128,46 @@ fn events_of(c: &Connection, sql: &str, p: impl rusqlite::Params) -> anyhow::Res
     rows(c, sql, p, |r| Ok((uuid_of(&r.get::<_, String>(0)?)?, r.get(1)?)))
 }
 
+/// That an event `m` is still the version the model read: one of the list of [`read_json`], bound as `?n`.
+fn as_read(n: usize) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM json_each(?{n}) e WHERE json_extract(e.value, '$[0]') = m.id AND json_extract(e.value, '$[1]') = m.content \
+         AND json_extract(e.value, '$[2]') IS m.occurred_at AND json_extract(e.value, '$[3]') = m.created_at)"
+    )
+}
+
+fn read_json(events: &[ReadEvent]) -> anyhow::Result<String> {
+    json(&events.iter().map(|e| (e.id.to_string(), &e.content, e.occurred_at.map(us), us(e.created_at))).collect::<Vec<_>>())
+}
+
 /// Whether every source of this summary is still an event it may be made from, with its labels.
 pub(crate) fn sources_unchanged(c: &Connection, w: &IntakeWrite) -> anyhow::Result<bool> {
     let [n] = w.records.as_slice() else { anyhow::bail!("a consolidation writes one summary") };
     let there: i64 = first(
         c,
-        &format!("SELECT count(*) FROM mh_memory m WHERE {ELIGIBLE} AND m.id IN (SELECT value FROM json_each(?2)) AND m.subject = ?3 AND m.labels = ?4"),
-        params![w.tenant, ids_json(&w.requires), n.memory.subject, json(&n.memory.labels)?],
+        &format!("SELECT count(*) FROM mh_memory m WHERE {ELIGIBLE} AND {} AND m.subject = ?3 AND m.labels = ?4", as_read(2)),
+        params![w.tenant, read_json(&w.consolidates)?, n.memory.subject, json(&n.memory.labels)?],
         |r| Ok(r.get(0)?),
     )?
     .unwrap_or(0);
-    Ok(!w.requires.is_empty() && there as usize == w.requires.len())
+    Ok(there as usize == w.consolidates.len() && w.requires.len() == w.consolidates.len())
+}
+
+/// Part of the upgrade to version 16: a record an older build stored that looks like a summary
+/// is an ordinary one, and stays so (`unmarked`).
+pub(crate) fn unmark_older_records(c: &Connection) -> anyhow::Result<()> {
+    let found = rows(
+        c,
+        &format!("SELECT {COLS} FROM mh_memory m WHERE m.prov_agent = ?1 AND m.kind = 'episodic' AND json_type(m.metadata, '$.{MARK}') IS NOT NULL ORDER BY m.id"),
+        [AGENT],
+        memory_of,
+    )?;
+    for m in found {
+        let Some(metadata) = unmarked(m.kind, &m.provenance, &m.metadata) else { continue };
+        exec(c, "UPDATE mh_memory SET metadata = ?3 WHERE tenant = ?1 AND id = ?2", params![m.tenant, m.id.to_string(), metadata.to_string()])?;
+        audit(c, &m.tenant, &unmark_audit(&m.subject, m.id))?;
+    }
+    Ok(())
 }
 
 fn audit(c: &Connection, tenant: &str, a: &AuditEntry) -> anyhow::Result<()> {
@@ -229,24 +259,25 @@ impl SqliteStore {
         .unwrap_or_default())
     }
 
-    pub(crate) fn keep_out(&self, tenant: &str, key: &GroupKey, ids: &[Uuid], why: KeepOut, entry: &AuditEntry) -> anyhow::Result<bool> {
+    pub(crate) fn keep_out(&self, tenant: &str, key: &GroupKey, events: &[ReadEvent], why: KeepOut, entry: &AuditEntry) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Only while every one is still due, as it was read: one that was deleted or relabelled
-        // meanwhile is another batch's.
+        // Only while every one is still due, as it was read: one that was deleted, replaced or
+        // relabelled meanwhile is another batch's.
         let kept = exec(
             &tx,
             &format!(
                 "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, ?4, ?5, ?6 FROM mh_memory m \
-                 WHERE {ELIGIBLE} AND m.subject = ?2 AND m.id IN (SELECT value FROM json_each(?3)) AND m.labels = ?7"
+                 WHERE {ELIGIBLE} AND m.subject = ?2 AND {} AND m.labels = ?7",
+                as_read(3)
             ),
-            params![tenant, key.subject, ids_json(ids), why.as_str(), entry.actor, now(), json(&key.labels)?],
+            params![tenant, key.subject, read_json(events)?, why.as_str(), entry.actor, now(), json(&key.labels)?],
         )?;
-        if kept as usize != ids.len() {
+        if kept as usize != events.len() {
             return Ok(false);
         }
         // A backup from before this holds no mark: the ledger brings it back (TR-WF-03).
-        let events: Vec<(Uuid, String)> = ids.iter().map(|id| (*id, key.subject.clone())).collect();
+        let events: Vec<(Uuid, String)> = events.iter().map(|e| (e.id, key.subject.clone())).collect();
         ledger_rows(&tx, tenant, &events, &why.ledger_scope(), &entry.actor)?;
         audit(&tx, tenant, entry)?;
         tx.commit()?;

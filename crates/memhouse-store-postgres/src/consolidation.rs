@@ -4,7 +4,7 @@
 
 use crate::{row_to_memory, PgStore, COLS, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{marks_summary, Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED};
+use memhouse_core::consolidation::{marks_summary, unmark_audit, unmarked, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED, MARK};
 use memhouse_core::format::RecordLine;
 use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
@@ -74,6 +74,31 @@ const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope
 /// read it, or which erasure or hold matches it ([`GROUP`], by which the job makes batches).
 const SAME_KEY: &str = "(m.subject = o.subject AND m.labels = o.labels AND m.session_id IS NOT DISTINCT FROM o.session_id AND m.scope_org IS NOT DISTINCT FROM o.scope_org AND m.scope_team IS NOT DISTINCT FROM o.scope_team AND m.scope_agent IS NOT DISTINCT FROM o.scope_agent AND m.scope_user IS NOT DISTINCT FROM o.scope_user AND m.scope_session IS NOT DISTINCT FROM o.scope_session AND m.source IS NOT DISTINCT FROM o.source AND m.prov_user IS NOT DISTINCT FROM o.prov_user)";
 
+/// That an event `m` is still the version the model read: joined to one row per event of
+/// [`read_arrays`], bound from `$n`.
+fn as_read(n: usize) -> String {
+    format!(
+        "JOIN unnest(${n}::uuid[], ${}::text[], ${}::timestamptz[], ${}::timestamptz[]) AS e(id, content, occurred_at, created_at) \
+         ON e.id = m.id AND e.content = m.content AND e.occurred_at IS NOT DISTINCT FROM m.occurred_at AND e.created_at = m.created_at",
+        n + 1,
+        n + 2,
+        n + 3
+    )
+}
+
+type ReadArrays<'a> = (Vec<Uuid>, Vec<&'a str>, Vec<Option<DateTime<Utc>>>, Vec<DateTime<Utc>>);
+
+fn read_arrays(events: &[ReadEvent]) -> ReadArrays<'_> {
+    let mut a: ReadArrays = Default::default();
+    for e in events {
+        a.0.push(e.id);
+        a.1.push(&e.content);
+        a.2.push(e.occurred_at);
+        a.3.push(e.created_at);
+    }
+    a
+}
+
 /// The rows of a summary that was just inserted, also by an import: they follow from the
 /// record. One is withdrawn in the same transaction, so it is never recalled, when any of its
 /// events has another summary, is kept out, is not there, or is no longer what a summary with
@@ -88,11 +113,11 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
         return Ok(());
     }
     let sources: Vec<Uuid> = r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect();
-    // An event that is not there gets no row: nothing would ever remove it. Nor does one with
-    // another access key: what becomes of this summary is not to say anything about it.
+    // An event that is not there gets no row: nothing would ever remove it. Nor does a record of
+    // another kind, whose changes would not withdraw the summary, or one with another access key: what becomes of this summary is not to say anything about it.
     let linked = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, $3, $4, $5 \
-         FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $4 WHERE m.tenant = $1 AND m.id = ANY($2) AND {SAME_KEY} ON CONFLICT DO NOTHING"
+         FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $4 WHERE m.tenant = $1 AND m.id = ANY($2) AND m.kind = 'episodic' AND {SAME_KEY} ON CONFLICT DO NOTHING"
     )))
     .bind(&r.tenant)
     .bind(&sources)
@@ -106,7 +131,7 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
     // withdraws the summary through them.
     let sound: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM (SELECT 1 FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $2 \
-         WHERE m.tenant = $1 AND m.id = ANY($3) AND {SAME_KEY} AND {LIVE} ORDER BY m.id FOR SHARE OF m) s"
+         WHERE m.tenant = $1 AND m.id = ANY($3) AND m.kind = 'episodic' AND {SAME_KEY} AND {LIVE} ORDER BY m.id FOR SHARE OF m) s"
     )))
     .bind(&r.tenant)
     .bind(r.id)
@@ -209,23 +234,49 @@ async fn sources_of(tx: &mut PgConnection, tenant: &str, id: Uuid) -> anyhow::Re
 }
 
 impl PgStore {
-    /// Whether every source of this summary is still an event it may be made from, with its
-    /// labels. The rows are locked until the transaction ends: a change to one waits for the
+    /// Whether every source of this summary is still an event it may be made from, as the model
+    /// read it and with the summary's labels. The rows are locked until the transaction ends: a change to one waits for the
     /// summary, then withdraws it.
     pub(crate) async fn sources_unchanged(&self, tx: &mut PgConnection, w: &IntakeWrite) -> anyhow::Result<bool> {
         let [n] = w.records.as_slice() else { anyhow::bail!("a consolidation writes one summary") };
+        let (ids, texts, occurred, created) = read_arrays(&w.consolidates);
         // One summary at a time over a subject: the caller holds the subject's lock, so the
         // table read here has every row another worker has written.
         let there: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT count(*) FROM (SELECT 1 FROM mh_memory m WHERE {ELIGIBLE} AND m.id = ANY($2) AND m.subject = $3 AND m.labels = $4 FOR SHARE OF m) s"
+            "SELECT count(*) FROM (SELECT 1 FROM mh_memory m {} WHERE {ELIGIBLE} AND m.subject = $2 AND m.labels = $3 FOR SHARE OF m) s",
+            as_read(4)
         )))
         .bind(&w.tenant)
-        .bind(&w.requires)
         .bind(&n.memory.subject)
         .bind(&n.memory.labels)
+        .bind(ids)
+        .bind(texts)
+        .bind(occurred)
+        .bind(created)
         .fetch_one(&mut *tx)
         .await?;
-        Ok(!w.requires.is_empty() && there as usize == w.requires.len())
+        Ok(there as usize == w.consolidates.len() && w.requires.len() == w.consolidates.len())
+    }
+
+    /// Part of the upgrade to version 16: a record an older build stored that looks like a
+    /// summary is an ordinary one, and stays so (`unmarked`).
+    pub(crate) async fn unmark_older_records(&self) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLS} FROM mh_memory m WHERE m.prov_agent = $1 AND m.kind = 'episodic' AND m.metadata ? $2 ORDER BY m.id FOR UPDATE"
+        )))
+        .bind(AGENT)
+        .bind(MARK)
+        .fetch_all(&mut *tx)
+        .await?;
+        for m in rows.iter().map(row_to_memory) {
+            let m = m?;
+            let Some(metadata) = unmarked(m.kind, &m.provenance, &m.metadata) else { continue };
+            sqlx::query("UPDATE mh_memory SET metadata = $3 WHERE tenant = $1 AND id = $2").bind(&m.tenant).bind(m.id).bind(metadata).execute(&mut *tx).await?;
+            self.audit_in(&mut tx, &m.tenant, &unmark_audit(&m.subject, m.id)).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn due_groups(&self, tenant: &str, before: DateTime<Utc>, min: usize, limit: usize) -> anyhow::Result<Vec<DueGroup>> {
@@ -310,22 +361,27 @@ impl PgStore {
         Ok(Counts { summaries: summaries as u64, sources: sources as u64, kept_out: kept_out as u64 })
     }
 
-    pub(crate) async fn keep_out(&self, tenant: &str, key: &GroupKey, ids: &[Uuid], why: KeepOut, audit: &AuditEntry) -> anyhow::Result<bool> {
+    pub(crate) async fn keep_out(&self, tenant: &str, key: &GroupKey, events: &[ReadEvent], why: KeepOut, audit: &AuditEntry) -> anyhow::Result<bool> {
+        let (ids, texts, occurred, created) = read_arrays(events);
         let mut tx = self.pool.begin().await?;
-        // Only while every one is still due, as it was read: one that was deleted or relabelled
-        // meanwhile is another batch's. The subject's lock is the one a deletion takes, and the
+        // Only while every one is still due, as it was read: one that was deleted, replaced or
+        // relabelled meanwhile is another batch's. The subject's lock is the one a deletion takes, and the
         // rows are locked, so none changes in between.
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&key.subject).execute(&mut *tx).await?;
         let kept = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, $4, $5, now() FROM mh_memory m \
-             WHERE {ELIGIBLE} AND m.subject = $2 AND m.id = ANY($3) AND m.labels = $6 FOR SHARE OF m ON CONFLICT DO NOTHING"
+            "INSERT INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, $3, $4, now() FROM mh_memory m {} \
+             WHERE {ELIGIBLE} AND m.subject = $2 AND m.labels = $5 FOR SHARE OF m ON CONFLICT DO NOTHING",
+            as_read(6)
         )))
         .bind(tenant)
         .bind(&key.subject)
-        .bind(ids)
         .bind(why.as_str())
         .bind(&audit.actor)
         .bind(&key.labels)
+        .bind(&ids)
+        .bind(texts)
+        .bind(occurred)
+        .bind(created)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -340,8 +396,8 @@ impl PgStore {
         Ok(true)
     }
 
-    /// Found by the summary's own mark (`marks_summary`, in the words of its partial index): one that a hold kept has no links left once its events
-    /// are gone.
+    /// Found by the summary's own mark (`marks_summary`, in the words of its partial index): one
+    /// that a hold kept has no links left once its events are gone.
     pub(crate) async fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
         const WITHDRAWN: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') AND m.prov_agent = 'consolidate' \
             AND jsonb_typeof(m.metadata -> 'consolidation' -> 'sources') = 'number' AND jsonb_typeof(m.metadata -> 'source_ids') = 'array'";
