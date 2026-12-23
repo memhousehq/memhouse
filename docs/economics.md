@@ -223,13 +223,19 @@ the cap is enforced against does not go through the meter:
 3. **Settle.** The reservation is removed and the actual cost added to the period, in one
    transaction. A call that failed is settled at nothing.
 
-The largest cost of a call, with a configured price: the prompt at one token per byte (a token
-is never less than a byte, so this cannot be under) plus the answer at the token limit of the
+The largest cost of a call, with a configured price: the prompt and the model table's `extra` at
+one token per byte (a token is never less than a byte, so this cannot be under) plus the answer at the token limit of the
 request as it is sent: `max_tokens`, or what the model table's `extra` puts in its place
 (`max_tokens`, `max_completion_tokens`, times `n` answers). A request without any limit has no
-largest cost, so a model table that has prices and whose `extra` removes the limit is refused
-when the configuration is loaded.
+largest cost, nor has one with input that is not known before the call. So a model table that
+has prices is refused when its `extra` removes the limit, or sets a field that replaces the
+prompt or brings input of its own: `messages`, `system`, `tools`, `functions`, `plugins`,
+`web_search_options`, `mcp_servers`, `container`.
 Without a configured price: `[budgets] unpriced_call_usd` (0.01).
+
+A call that would fit but for what calls in progress have reserved is refused too. Extraction
+is then tried again after a minute, since those calls settle soon and usually below what they
+reserved; work that the spend itself keeps out waits for the next period.
 
 **The bound.** Settled plus reserved spend never exceeds the cap. So:
 
@@ -259,6 +265,11 @@ comes after the reservation lapsed (a call slower than the timeout) replaces the
 by the real cost, with an audit event (`budget.reservation_settled_late`), for a day after the
 lapse. What a process still held when it died stays charged at the reservation.
 
+**A limit binds the processes that know it.** During a rolling upgrade from a version without
+budgets, a process of the old version keeps writing and calling models without asking. Set
+limits when every server, worker and embedded process that uses the database runs the new
+version; what the old ones did before that is not charged to the budget.
+
 **A call that straddles the end of a period** is spend of the period it was reserved in.
 
 **If the budget cannot be read or the reservation cannot be written** (a database error), the
@@ -271,7 +282,9 @@ At `max_records` or `max_bytes`, **new writes are refused** with `507 quota_exce
 `remember`, `ingest`, `revise` (a revision is a new version beside the old one) and `promote`.
 The first refusal of a period is audited (`budget.quota_reached`, with the counts); every
 refusal is counted in the meter and in `memhouse_quota_refusals_total`. A request repeated with
-its `Idempotency-Key` gets the answer it got before, also when that write filled the quota.
+its `Idempotency-Key` gets the answer it got before, also when that write filled the quota. One
+exception: the key is stored after the write it belongs to, and if that fails (the log says so)
+the repeated request is a new one, which a full quota refuses.
 
 Recall, `forget`, erasure and every governance step work at the quota. A deletion frees room at
 once, and so does a raised quota.

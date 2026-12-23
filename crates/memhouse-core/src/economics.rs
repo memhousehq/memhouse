@@ -411,6 +411,35 @@ pub struct Decision {
     pub marks: Vec<(Mark, AuditEntry)>,
 }
 
+/// What a class of work may use of a cap, given in its request.
+fn class_limit(req: &ReserveRequest, cap: i64) -> i64 {
+    let soft = req.soft_pct.min(100);
+    match req.class {
+        WorkClass::Deferrable => share(cap, soft),
+        WorkClass::LargeTier => share(cap, req.lower_tier_pct.clamp(soft, 100)),
+        WorkClass::Required => cap,
+    }
+}
+
+/// Whether a call of this request fits with `used` already spent and reserved. Deferrable work
+/// and the large tier stop when their threshold is reached, not only when it would be passed:
+/// at 80% consolidation waits, even for a call that costs nothing.
+fn fits(req: &ReserveRequest, cap: i64, used: i64) -> bool {
+    let limit = class_limit(req, cap);
+    let after = used.saturating_add(req.amount_micro_usd.max(0));
+    after <= limit && (matches!(req.class, WorkClass::Required) || used < limit)
+}
+
+/// How soon work is tried again that only calls in progress keep out: they settle in seconds,
+/// and usually below what they reserved.
+pub const RESERVED_RETRY: Duration = Duration::seconds(60);
+
+/// Whether a refused call would fit if the calls in progress cost nothing: what refused it is
+/// their reservations, not what is spent, so it need not wait for the next period.
+fn only_reserved(req: &ReserveRequest, out: &ReserveOutcome) -> bool {
+    out.cap_micro_usd.is_some_and(|cap| fits(req, cap, out.spent_micro_usd))
+}
+
 fn share(cap: i64, pct: u32) -> i64 {
     ((cap as i128 * pct.min(100) as i128) / 100) as i64
 }
@@ -426,18 +455,14 @@ pub fn decide(req: &ReserveRequest, budget: Option<&TenantBudget>, period: &Budg
     let Some(cap) = cap else { return Decision { granted: true, refusal: None, cap_micro_usd: None, marks: vec![] } };
     let soft = req.soft_pct.min(100);
     let lower = req.lower_tier_pct.clamp(soft, 100);
-    let after = period.spent_micro_usd.saturating_add(reserved).saturating_add(req.amount_micro_usd.max(0));
-    let (limit, refusal, mark) = match req.class {
-        WorkClass::Deferrable => (share(cap, soft), RefusalKind::Deferred, Mark::Deferred),
-        WorkClass::LargeTier => (share(cap, lower), RefusalKind::TierLowered, Mark::Lowered),
-        WorkClass::Required => (cap, RefusalKind::Cap, Mark::Capped),
+    let used = period.spent_micro_usd.saturating_add(reserved);
+    let after = used.saturating_add(req.amount_micro_usd.max(0));
+    let (refusal, mark) = match req.class {
+        WorkClass::Deferrable => (RefusalKind::Deferred, Mark::Deferred),
+        WorkClass::LargeTier => (RefusalKind::TierLowered, Mark::Lowered),
+        WorkClass::Required => (RefusalKind::Cap, Mark::Capped),
     };
-    // Deferrable work and the large tier stop when the threshold is reached, not only when
-    // it would be passed: at 80% consolidation waits, even for a call that costs nothing.
-    let granted = match req.class {
-        WorkClass::Required => after <= limit,
-        _ => after <= limit && period.spent_micro_usd.saturating_add(reserved) < limit,
-    };
+    let granted = fits(req, cap, used);
     let mut wanted = vec![];
     if !granted {
         wanted.push(mark);
@@ -558,6 +583,8 @@ pub struct Pricing {
     pub output_usd_per_mtok: f64,
     /// The most tokens an answer may have.
     pub max_output_tokens: u32,
+    /// Bytes the adapter adds to the prompt it is given: configured fields of the request.
+    pub added_input_bytes: u32,
 }
 
 /// The largest cost of one call, micro-USD: what is reserved for it.
@@ -568,7 +595,7 @@ pub struct Pricing {
 pub fn reservation_for(pricing: Option<Pricing>, system: &str, user: &str, unpriced_call_usd: f64) -> i64 {
     match pricing {
         Some(p) => {
-            let input = (system.len() + user.len() + 64) as f64;
+            let input = (system.len() + user.len() + 64) as f64 + p.added_input_bytes as f64;
             micro_usd((input * p.input_usd_per_mtok + p.max_output_tokens as f64 * p.output_usd_per_mtok) / 1e6).max(1)
         }
         None => micro_usd(unpriced_call_usd).max(1),
@@ -717,6 +744,10 @@ pub struct Meter {
     unsettled: Mutex<HashMap<Uuid, Settlement>>,
     /// Counts refused at `usage.max_pending` since the process started.
     dropped: AtomicU64,
+    /// When this process last erased a tenant. Work that began before it is not counted
+    /// afterwards: its counts would bring rows of an erased tenant back. Changed under the lock
+    /// of `pending`.
+    erased: Mutex<HashMap<String, std::time::Instant>>,
     quota: Mutex<HashMap<String, QuotaSeen>>,
     /// Marks this process has already written this period, so a refused write does not ask
     /// the store again.
@@ -736,6 +767,7 @@ impl Default for Meter {
             in_flight: AtomicUsize::new(0),
             unsettled: Default::default(),
             dropped: AtomicU64::new(0),
+            erased: Default::default(),
             quota: Default::default(),
             marked: Default::default(),
             sampled: Default::default(),
@@ -751,7 +783,10 @@ impl Meter {
     /// count for a counter not yet in the map is dropped and counted in
     /// `memhouse_usage_dropped_total`; counters already in the map keep adding, so memory
     /// stays bounded and the loss is said.
-    pub fn add(&self, max_pending: usize, who: (&str, &str), metric: &'static str, what: (&str, &str), value: i64) {
+    ///
+    /// `began` is when the work that is counted began: a count of work from before the tenant's
+    /// erasure is not taken.
+    pub fn add(&self, max_pending: usize, began: std::time::Instant, who: (&str, &str), metric: &'static str, what: (&str, &str), value: i64) {
         if value == 0 {
             return;
         }
@@ -764,6 +799,9 @@ impl Meter {
             detail: what.1.to_string(),
         };
         let mut p = self.pending.lock().expect("meter");
+        if self.erased.lock().expect("erased").get(who.0).is_some_and(|at| began <= *at) {
+            return;
+        }
         if p.len() + self.in_flight.load(Ordering::Relaxed) >= max_pending.max(1) && !p.contains_key(&key) {
             drop(p);
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -804,8 +842,16 @@ impl Meter {
 
     /// Forget what is pending for a tenant (its erasure: nothing of it is written afterwards
     /// by this process, as long as the caller holds [`Self::quiet`] from before the deletion).
+    /// Work of the tenant that is still under way is not counted when it ends.
     pub fn forget_tenant(&self, tenant: &str) {
-        self.pending.lock().expect("meter").retain(|k, _| k.tenant != tenant);
+        {
+            let mut p = self.pending.lock().expect("meter");
+            p.retain(|k, _| k.tenant != tenant);
+            let mut erased = self.erased.lock().expect("erased");
+            // No work is under way for a day.
+            erased.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(86_400));
+            erased.insert(tenant.to_string(), std::time::Instant::now());
+        }
         self.quota.lock().expect("quota").remove(tenant);
         self.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
         self.sampled.lock().expect("sampled").remove(tenant);
@@ -954,6 +1000,22 @@ impl Meter {
     }
 }
 
+/// A settlement on its way to the store: kept for the next flush unless the store answered.
+struct Unsettled<'a> {
+    meter: &'a Meter,
+    id: Uuid,
+    how: Settlement,
+    ended: bool,
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.meter.unsettled.lock().expect("unsettled").insert(self.id, self.how);
+        }
+    }
+}
+
 /// Say that a call's cost could not be charged in the place of its reservation.
 fn reservation_gone(how: Settlement) {
     tracing::warn!(
@@ -1077,7 +1139,8 @@ pub struct Spender<'a> {
 pub struct Refusal {
     pub kind: RefusalKind,
     pub message: String,
-    /// When the period ends: work refused at the cap can run from then on.
+    /// When to ask again: at the end of the period, or after [`RESERVED_RETRY`] when only the
+    /// reservations of calls in progress were in the way.
     pub until: DateTime<Utc>,
     /// [`ReserveOutcome::budget_at`]: work that is put back to wait says which budget refused it.
     pub budget_at: Option<DateTime<Utc>>,
@@ -1127,7 +1190,9 @@ impl ModelGate {
     fn refusal(&self, kind: RefusalKind, req: &ReserveRequest, out: Option<&ReserveOutcome>, work: Work) -> Refusal {
         let state = out.map(|o| format!(" (${:.4} spent and ${:.4} reserved of ${:.4})", usd(o.spent_micro_usd), usd(o.reserved_micro_usd), usd(o.cap_micro_usd.unwrap_or(0))));
         let state = state.unwrap_or_default();
+        let soon = out.is_some_and(|o| only_reserved(req, o)).then(|| (req.now + RESERVED_RETRY).min(req.period_end));
         let message = match kind {
+            _ if soon.is_some() => format!("calls in progress hold the rest of the tenant's model budget{state}: {} is tried again when they have ended", work.purpose()),
             RefusalKind::Cap => format!(
                 "the tenant's model budget for the period is used up{state}: no model is called for {} until {}",
                 work.purpose(),
@@ -1137,25 +1202,30 @@ impl ModelGate {
             RefusalKind::Deferred => format!("the tenant's model budget is past {}%{state}: {} waits for the next period", req.soft_pct, work.purpose()),
             RefusalKind::Unavailable => "the tenant's budget could not be read, so no model is called".to_string(),
         };
-        Refusal { kind, message, until: req.period_end, budget_at: out.and_then(|o| o.budget_at) }
+        Refusal { kind, message, until: soon.unwrap_or(req.period_end), budget_at: out.and_then(|o| o.budget_at) }
     }
 
-    fn refused(&self, who: &Spender<'_>, work: Work) {
-        self.meter.add(self.cfg.usage.max_pending, (who.tenant, who.principal), metric::MODEL_REFUSED, (work.purpose(), work.tier()), 1);
+    fn refused(&self, began: std::time::Instant, who: &Spender<'_>, work: Work) {
+        self.meter.add(self.cfg.usage.max_pending, began, (who.tenant, who.principal), metric::MODEL_REFUSED, (work.purpose(), work.tier()), 1);
         crate::metrics::inc("memhouse_budget_refusals_total", &[("purpose", work.purpose()), ("tier", work.tier())], 1.0);
     }
 
     /// End a reservation. When the store does not take it, the settlement is kept with the
     /// call's real cost and tried again by each flush: the reservation stands until then, and
     /// if this process dies first it is charged in full when it lapses.
+    ///
+    /// The same when this is cancelled while the store is asked (a shutdown that gives up on a
+    /// worker): the final flush settles the call. Had the store done it after all, that try
+    /// finds no reservation and charges nothing.
     async fn settle(&self, id: Uuid, how: Settlement) {
+        let mut open = Unsettled { meter: &self.meter, id, how, ended: false };
         match self.store.budget_settle(id, how).await {
-            Ok(true) => {}
-            Ok(false) => reservation_gone(how),
-            Err(e) => {
-                tracing::warn!("budget: a call was not settled ({e:#}); it is tried again with the next flush of the usage meter");
-                self.meter.unsettled.lock().expect("unsettled").insert(id, how);
+            Ok(true) => open.ended = true,
+            Ok(false) => {
+                open.ended = true;
+                reservation_gone(how);
             }
+            Err(e) => tracing::warn!("budget: a call was not settled ({e:#}); it is tried again with the next flush of the usage meter"),
         }
     }
 
@@ -1185,6 +1255,7 @@ impl ModelGate {
     /// with a cost only the provider reports it is that cost less `unpriced_call_usd`, per
     /// call in flight.
     pub async fn call(&self, who: &Spender<'_>, work: Work, chat: &Arc<dyn ChatModel>, system: &str, user: &str) -> anyhow::Result<ModelCall> {
+        let began = std::time::Instant::now();
         let who = Spender { tenant: owner_of(who.tenant), principal: who.principal };
         let amount = reservation_for(chat.pricing(), system, user, self.cfg.budgets.unpriced_call_usd);
         let req = self.request(who.tenant, work, amount, true);
@@ -1193,16 +1264,16 @@ impl ModelGate {
             Err(e) => {
                 // Fail closed: a budget that cannot be read is not "no budget".
                 tracing::warn!("budget: the reservation could not be written ({e:#}); no model call for {}", work.purpose());
-                self.refused(&who, work);
+                self.refused(began, &who, work);
                 return Ok(ModelCall::Refused(self.refusal(RefusalKind::Unavailable, &req, None, work)));
             }
         };
         if !out.granted {
-            self.refused(&who, work);
+            self.refused(began, &who, work);
             return Ok(ModelCall::Refused(self.refusal(out.refusal.unwrap_or(RefusalKind::Cap), &req, Some(&out), work)));
         }
         let max = self.cfg.usage.max_pending;
-        let count = |m: &'static str, v: i64| self.meter.add(max, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
+        let count = |m: &'static str, v: i64| self.meter.add(max, began, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
         let (answer, usage) = match chat.chat(system, user).await {
             Ok(r) => r,
             Err(e) => {
@@ -1220,7 +1291,7 @@ impl ModelGate {
             Some(c) => Settlement::Spent { micro_usd: micro_usd(c), priced: true },
             None => Settlement::Spent { micro_usd: amount, priced: false },
         };
-        self.settle(req.id, settlement).await;
+        // Counted first: a call that was answered is one also when this is cancelled below.
         count(metric::MODEL_CALLS, 1);
         count(metric::MODEL_INPUT_TOKENS, usage.prompt_tokens as i64);
         count(metric::MODEL_OUTPUT_TOKENS, usage.completion_tokens as i64);
@@ -1228,6 +1299,7 @@ impl ModelGate {
             Some(c) => count(metric::MODEL_COST, micro_usd(c)),
             None => count(metric::MODEL_UNPRICED, 1),
         }
+        self.settle(req.id, settlement).await;
         Ok(ModelCall::Done { answer, usage })
     }
 }
@@ -1504,19 +1576,19 @@ impl crate::Engine {
         self.cfg.usage.enabled && !is_scratch(tenant)
     }
 
-    /// Count one operation of a principal (ECON-01).
-    pub(crate) fn meter_op(&self, tenant: &str, principal: &str, op: &'static str, outcome: &str) {
+    /// Count one operation of a principal (ECON-01), which began at `began`.
+    pub(crate) fn meter_op(&self, began: std::time::Instant, tenant: &str, principal: &str, op: &'static str, outcome: &str) {
         if self.metered(tenant) {
-            self.meter.add(self.cfg.usage.max_pending, (tenant, principal), metric::OP, (op, outcome), 1);
+            self.meter.add(self.cfg.usage.max_pending, began, (tenant, principal), metric::OP, (op, outcome), 1);
         }
     }
 
-    /// Count one recall's tokens and estimates.
-    pub(crate) fn meter_recall(&self, tenant: &str, principal: &str, n: RecallNumbers) {
+    /// Count one recall's tokens and estimates. It began at `began`.
+    pub(crate) fn meter_recall(&self, began: std::time::Instant, tenant: &str, principal: &str, n: RecallNumbers) {
         if !self.metered(tenant) {
             return;
         }
-        let add = |m: &'static str, v: u64| self.meter.add(self.cfg.usage.max_pending, (tenant, principal), m, ("", ""), v as i64);
+        let add = |m: &'static str, v: u64| self.meter.add(self.cfg.usage.max_pending, began, (tenant, principal), m, ("", ""), v as i64);
         add(metric::RECALLS, 1);
         add(metric::TOKENS_INJECTED, n.tokens_injected);
         add(metric::SOURCE_TOKENS, n.source_tokens);
@@ -1800,7 +1872,7 @@ mod tests {
 
     #[test]
     fn a_reservation_is_the_largest_cost_of_the_call() {
-        let p = Pricing { input_usd_per_mtok: 1.0, output_usd_per_mtok: 2.0, max_output_tokens: 100 };
+        let p = Pricing { input_usd_per_mtok: 1.0, output_usd_per_mtok: 2.0, max_output_tokens: 100, added_input_bytes: 0 };
         // 10 + 20 bytes of prompt and 64 of framing at $1 per million, 100 tokens at $2.
         assert_eq!(reservation_for(Some(p), &"s".repeat(10), &"u".repeat(20), 0.01), 94 + 200);
         // No price: the configured amount, and never nothing.
@@ -1962,25 +2034,25 @@ mod tests {
     fn the_meter_adds_up_and_is_bounded() {
         let m = Meter::default();
         for _ in 0..3 {
-            m.add(2, ("t", "agent:a"), metric::OP, ("remember", "ok"), 1);
+            m.add(2, std::time::Instant::now(), ("t", "agent:a"), metric::OP, ("remember", "ok"), 1);
         }
-        m.add(2, ("t", "agent:a"), metric::OP, ("recall", "ok"), 1);
+        m.add(2, std::time::Instant::now(), ("t", "agent:a"), metric::OP, ("recall", "ok"), 1);
         // The map is full: a new counter is dropped and counted, an old one still adds.
-        m.add(2, ("t", "agent:b"), metric::OP, ("recall", "ok"), 1);
-        m.add(2, ("t", "agent:a"), metric::OP, ("recall", "ok"), 4);
-        m.add(2, ("t", "agent:a"), metric::OP, ("forget", "ok"), 0);
+        m.add(2, std::time::Instant::now(), ("t", "agent:b"), metric::OP, ("recall", "ok"), 1);
+        m.add(2, std::time::Instant::now(), ("t", "agent:a"), metric::OP, ("recall", "ok"), 4);
+        m.add(2, std::time::Instant::now(), ("t", "agent:a"), metric::OP, ("forget", "ok"), 0);
         assert_eq!((m.pending(), m.dropped()), (2, 1));
         let rows = m.take();
         assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.value)).collect::<Vec<_>>(), vec![("recall", 5), ("remember", 3)]);
         assert_eq!(m.pending(), 0);
         // A failed flush puts its rows back, and they add to what was counted meanwhile.
-        m.add(9, ("t", "agent:a"), metric::OP, ("recall", "ok"), 1);
+        m.add(9, std::time::Instant::now(), ("t", "agent:a"), metric::OP, ("recall", "ok"), 1);
         m.put_back(&rows);
         let again = m.take();
         assert_eq!(again.iter().map(|r| (r.name.as_str(), r.value)).collect::<Vec<_>>(), vec![("recall", 6), ("remember", 3)]);
         // An erased tenant's counts are not written afterwards.
-        m.add(9, ("t", "a"), metric::OP, ("recall", "ok"), 1);
-        m.add(9, ("u", "a"), metric::OP, ("recall", "ok"), 1);
+        m.add(9, std::time::Instant::now(), ("t", "a"), metric::OP, ("recall", "ok"), 1);
+        m.add(9, std::time::Instant::now(), ("u", "a"), metric::OP, ("recall", "ok"), 1);
         m.forget_tenant("t");
         assert_eq!(m.take().iter().map(|r| r.tenant.as_str()).collect::<Vec<_>>(), vec!["u"]);
     }
@@ -1988,7 +2060,7 @@ mod tests {
     #[test]
     fn counters_of_a_flush_under_way_count_against_the_bound_and_a_cancelled_one_keeps_them() {
         let m = Meter::default();
-        let count = |name: &'static str| m.add(3, ("t", "a"), metric::OP, (name, "ok"), 1);
+        let count = |name: &'static str| m.add(3, std::time::Instant::now(), ("t", "a"), metric::OP, (name, "ok"), 1);
         count("recall");
         count("remember");
         let batch = Batch { meter: &m, rows: m.take(), writing: false, ended: false };
@@ -2045,12 +2117,80 @@ mod tests {
         assert_eq!((t.estimates.tokens_avoided, t.estimates.turns_avoided, t.estimates.inputs.source_tokens, t.estimates.inputs.recalls), (1500, 4, 2000, 5));
     }
 
+    /// A shutdown may give up on a worker while the store is asked to settle its call: the
+    /// settlement is then kept, with the real cost, for the final flush.
+    #[test]
+    fn a_settlement_cancelled_on_its_way_is_kept_for_the_next_flush() {
+        let m = Meter::default();
+        let (id, how) = (Uuid::new_v4(), Settlement::Spent { micro_usd: 800, priced: true });
+        drop(Unsettled { meter: &m, id, how, ended: true });
+        assert!(!m.unwritten());
+        drop(Unsettled { meter: &m, id, how, ended: false });
+        assert!(m.unwritten());
+        assert_eq!(m.unsettled.lock().unwrap().get(&id), Some(&how));
+    }
+
+    /// What a call in progress has reserved is not spent: work it keeps out is tried again soon,
+    /// and work that the spend itself keeps out waits for the next period.
+    #[test]
+    fn work_that_only_reservations_keep_out_does_not_wait_for_the_next_period() {
+        let req = |class, amount| {
+            let now = Utc::now();
+            ReserveRequest {
+                id: Uuid::new_v4(),
+                tenant: "t".into(),
+                period_start: now,
+                period_end: now + Duration::days(9),
+                amount_micro_usd: amount,
+                purpose: "enrichment".into(),
+                class,
+                now,
+                expires_at: now,
+                default_cap_micro_usd: 1000,
+                soft_pct: 80,
+                lower_tier_pct: 90,
+                hold: true,
+            }
+        };
+        let out = |spent, reserved| ReserveOutcome {
+            granted: false,
+            refusal: Some(RefusalKind::Cap),
+            cap_micro_usd: Some(1000),
+            spent_micro_usd: spent,
+            reserved_micro_usd: reserved,
+            marked: vec![],
+            budget_at: None,
+        };
+        assert!(only_reserved(&req(WorkClass::Required, 100), &out(300, 650)));
+        assert!(!only_reserved(&req(WorkClass::Required, 100), &out(950, 0)));
+        // More than is left whatever the calls in progress cost.
+        assert!(!only_reserved(&req(WorkClass::Required, 800), &out(300, 650)));
+        assert!(only_reserved(&req(WorkClass::Deferrable, 100), &out(300, 500)));
+        assert!(!only_reserved(&req(WorkClass::Deferrable, 0), &out(800, 0)));
+        assert!(!only_reserved(&req(WorkClass::LargeTier, 0), &out(900, 0)));
+    }
+
+    /// Work that began before its tenant was erased leaves no count when it ends; the tenant's
+    /// later work is counted, and other tenants' always.
+    #[test]
+    fn work_from_before_an_erasure_is_not_counted_after_it() {
+        let m = Meter::default();
+        let began = std::time::Instant::now();
+        m.add(9, began, ("t", "a"), metric::RECALLS, ("", ""), 1);
+        m.forget_tenant("t");
+        m.add(9, began, ("t", "a"), metric::MODEL_CALLS, ("enrichment", "small"), 1);
+        assert_eq!(m.pending(), 0, "a call that straddled the erasure was counted");
+        m.add(9, began, ("u", "a"), metric::RECALLS, ("", ""), 1);
+        m.add(9, std::time::Instant::now(), ("t", "a"), metric::RECALLS, ("", ""), 1);
+        assert_eq!(m.pending(), 2);
+    }
+
     /// A command that ends asks `unwritten` while the flush timer may be putting a failed batch
     /// back: at no moment of that do the counts look written.
     #[test]
     fn counts_put_back_by_a_failed_flush_are_never_seen_as_written() {
         let m = Meter::default();
-        m.add(100, ("t", "p"), metric::RECALLS, ("", ""), 1);
+        m.add(100, std::time::Instant::now(), ("t", "p"), metric::RECALLS, ("", ""), 1);
         let done = std::sync::atomic::AtomicBool::new(false);
         let seen_written = std::thread::scope(|s| {
             let flushes = s.spawn(|| {

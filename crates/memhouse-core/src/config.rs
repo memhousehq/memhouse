@@ -672,7 +672,38 @@ impl Default for LlmConfig {
     }
 }
 
+/// Fields of a request that replace the prompt, or make the provider add input of its own to it
+/// (tool definitions with their instructions, search results).
+const INPUT_FIELDS: [&str; 8] = ["messages", "system", "tools", "functions", "plugins", "web_search_options", "mcp_servers", "container"];
+
 impl LlmConfig {
+    /// ECON-06: with prices, spend never passes a tenant's cap. That needs a largest cost for
+    /// each call, so `extra` may neither take the limit off the answer nor bring input that is
+    /// not known before the call.
+    pub fn check_priced(&self) -> anyhow::Result<()> {
+        if self.input_usd_per_mtok.is_none() || self.output_usd_per_mtok.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.answer_limit().is_some(),
+            "extra takes the token limit out of the request of a model with prices, so the largest cost of a call is unknown: set max_completion_tokens (or max_tokens) in extra to a number, or remove the prices"
+        );
+        if let Err(field) = self.added_input_bytes() {
+            anyhow::bail!("extra sets {field:?} for a model with prices, so the largest cost of a call is unknown: remove it, or remove the prices");
+        }
+        Ok(())
+    }
+
+    /// Bytes `extra` adds to a request: more than the tokens it can add, since a token is at
+    /// least a byte. An error names a field whose input cannot be bounded that way.
+    pub fn added_input_bytes(&self) -> Result<u32, &'static str> {
+        let Some(extra) = self.extra.as_ref() else { return Ok(0) };
+        match INPUT_FIELDS.iter().find(|f| extra.get(**f).is_some_and(|v| !v.is_null())) {
+            Some(field) => Err(field),
+            None => Ok(u32::try_from(extra.to_string().len()).unwrap_or(u32::MAX)),
+        }
+    }
+
     /// The most completion tokens one request may bring back, after `extra` is merged into its
     /// body: `extra` can replace `max_tokens`, set the newer `max_completion_tokens`, and ask for
     /// several answers (`n`). None when the request carries no limit.
@@ -1179,12 +1210,7 @@ impl Config {
             for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
                 anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
             }
-            // ECON-06: with prices, spend never passes a tenant's cap. An answer of any length
-            // has no largest cost to reserve, so that promise needs a limit in the request.
-            anyhow::ensure!(
-                m.input_usd_per_mtok.is_none() || m.output_usd_per_mtok.is_none() || m.answer_limit().is_some(),
-                "{table}.extra takes the token limit out of the request, and {table} has prices: the largest cost of a call is then unknown. Set max_completion_tokens (or max_tokens) in {table}.extra to a number, or remove the prices"
-            );
+            m.check_priced().map_err(|e| anyhow::anyhow!("{table}: {e}"))?;
         }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
@@ -1428,8 +1454,14 @@ mod tests {
         cfg.enrich.llm.input_usd_per_mtok = Some(1.0);
         cfg.enrich.llm.output_usd_per_mtok = Some(2.0);
         let err = cfg.check_ranges().unwrap_err().to_string();
-        assert!(err.contains("enrich.llm.extra takes the token limit out of the request"), "{err}");
+        assert!(err.contains("enrich.llm: extra takes the token limit out of the request"), "{err}");
         cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null, "max_completion_tokens": 500 }));
+        cfg.check_ranges().unwrap();
+        // Nor may the request bring input the reservation does not know.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "tools": [{ "type": "web_search" }] }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"tools\""), "{err}");
+        cfg.enrich.llm.input_usd_per_mtok = None;
         cfg.check_ranges().unwrap();
     }
 

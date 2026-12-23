@@ -396,7 +396,7 @@ impl Engine {
         let start = Instant::now();
         let r = fut.instrument(span.clone()).await;
         let outcome = Self::observed(op, &span, start, &r);
-        self.meter_op(who.0, who.1.as_deref().unwrap_or("api"), op, outcome);
+        self.meter_op(start, who.0, who.1.as_deref().unwrap_or("api"), op, outcome);
         r
     }
 
@@ -1108,7 +1108,7 @@ impl Engine {
         };
         metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
         metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], start.elapsed().as_secs_f64());
-        self.meter_op(&tenant, &principal, "recall", outcome);
+        self.meter_op(start, &tenant, &principal, "recall", outcome);
         r
     }
 
@@ -1754,7 +1754,7 @@ impl Engine {
                 u.avoided_tokens_cap,
                 u.turn_min_age_secs,
             );
-            self.meter_recall(&tenant, &ctx.principal, numbers);
+            self.meter_recall(start, &tenant, &ctx.principal, numbers);
         }
         if self.explain_recalls {
             let t_instrument = Instant::now();
@@ -1996,10 +1996,10 @@ impl Engine {
     }
 
     pub async fn forget(&self, tenant: Option<String>, id: Uuid, actor: Option<String>) -> anyhow::Result<bool> {
-        let t = self.tenant(&tenant);
+        let (t, start) = (self.tenant(&tenant), Instant::now());
         let r = self.forget_record(&t, id, actor.clone()).await;
         // Counted for its principal like a `forget` by any other scope (ECON-01).
-        self.meter_op(&t, actor.as_deref().unwrap_or("api"), "forget", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
+        self.meter_op(start, &t, actor.as_deref().unwrap_or("api"), "forget", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
         r
     }
 
@@ -2027,14 +2027,12 @@ impl Engine {
         let policy = self.policy_for(&tenant).await?;
         let span = Self::write_span("memhouse.forget", &policy, &req.actor, &req.subject);
         // Deletion never asks the budget or the quota (ECON-06).
-        let (actor, erases) = (req.actor.clone(), req.all && !req.dry_run);
+        let actor = req.actor.clone();
         let start = Instant::now();
         let r = self.forget_untraced(req).instrument(span.clone()).await;
         let outcome = Self::observed("forget", &span, start, &r);
-        // Nothing is counted for a tenant that was just erased, its erasure included.
-        if !(erases && r.is_ok()) {
-            self.meter_op(&tenant, actor.as_deref().unwrap_or("api"), "forget", outcome);
-        }
+        // The erasure of a whole tenant counts nothing: it began before the tenant was erased.
+        self.meter_op(start, &tenant, actor.as_deref().unwrap_or("api"), "forget", outcome);
         r
     }
 
@@ -2170,7 +2168,8 @@ impl Engine {
         Ok(match scope {
             ForgetScope::Record => {
                 let id: Uuid = value.parse().map_err(|_| error::invalid(format!("{value:?} is not a record id")))?;
-                self.forget(Some(tenant.to_string()), id, Some(actor.to_string())).await? as u64
+                // Counted by whoever asked for it, not here a second time.
+                self.forget_record(tenant, id, Some(actor.to_string())).await? as u64
             }
             ForgetScope::Subject => {
                 let n = self.forget_subject(Some(tenant.to_string()), value, Some(actor.to_string())).await?;
@@ -2182,7 +2181,11 @@ impl Engine {
                 // forgotten: one would write back what the deletion removes.
                 let quiet = self.meter.quiet().await;
                 let n = self.store.delete_tenant(tenant, actor).await?;
-                self.meter.forget_tenant(tenant);
+                // With records left (a legal hold keeps them) the tenant is still there, and so
+                // is its stored usage: what is not written yet belongs with it.
+                if !matches!(self.store.forget_count(tenant, scope, value).await, Ok(left) if left > 0) {
+                    self.meter.forget_tenant(tenant);
+                }
                 drop(quiet);
                 self.forget_recent(|r| r.tenant != tenant);
                 self.working.clear();

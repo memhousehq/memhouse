@@ -731,3 +731,52 @@ async fn a_repeated_request_is_answered_at_the_quota_and_a_preview_forgets_no_co
     let backwards = UsageQuery { from: at("2026-12-14T10:45:00Z"), to: at("2026-12-14T10:30:00Z"), ..Default::default() };
     assert_eq!(coded(&e.usage_report(T, &backwards).await.unwrap_err()), Some(ErrorCode::InvalidRequest));
 }
+
+/// A deletion of one record is one operation, with or without the deletion workflow, and a
+/// tenant whose erasure a legal hold keeps open keeps the counts not written yet.
+#[tokio::test]
+async fn a_deletion_is_counted_once_and_a_held_erasure_keeps_the_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = false;
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
+    let a = e.remember(remember("user:a", "Ada prefers tea in the morning.", "agent:a")).await.unwrap();
+    e.remember(remember("user:b", "Bo prefers coffee in the morning.", "agent:a")).await.unwrap();
+    e.forget_by(ForgetRequest { id: Some(a.id), actor: Some("agent:a".into()), ..Default::default() }).await.unwrap();
+    let forgets = |r: memhouse_core::economics::UsageReport| r.totals.operations.iter().filter(|o| o.op == "forget").map(|o| o.count).sum::<u64>();
+    e.usage_flush().await.unwrap();
+    assert_eq!(forgets(e.usage_report(T, &UsageQuery::default()).await.unwrap()), 1);
+
+    e.hold_place(T, "subject", "user:b", "a dispute", "ops").await.unwrap();
+    e.remember(remember("user:c", "Cy prefers water in the morning.", "agent:c")).await.unwrap();
+    let erased = e.forget_by(ForgetRequest { all: true, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() }).await.unwrap();
+    assert_eq!((erased.deleted, erased.held), (1, 1));
+    e.usage_flush().await.unwrap();
+    let r = e.usage_report(T, &UsageQuery { group_by: Some("agent".into()), ..Default::default() }).await.unwrap();
+    assert!(r.by_agent.iter().flatten().any(|p| p.principal == "agent:c"), "the counts of a tenant that is still there were dropped: {r:?}");
+    assert_eq!(forgets(r), 2);
+}
+
+/// A promotion adds the bytes of the record it writes to what the byte quota counts.
+#[tokio::test]
+async fn a_promotion_counts_against_the_byte_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "The deploy failed twice because the token had expired.";
+    let mut cfg = config();
+    cfg.enrich.enabled = false;
+    cfg.budgets.max_bytes = text.len() as u64 * 2;
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
+    let note = e.remember(RememberRequest { kind: Some(MemoryKind::Working), ..remember("user:p", text, "agent:a") }).await.unwrap();
+    let promote = |content: &str| PromoteRequest {
+        sources: vec![note.id],
+        kind: MemoryKind::Semantic,
+        content: Some(content.into()),
+        actor: Some("agent:a".into()),
+        wait: true,
+        ..Default::default()
+    };
+    e.promote(promote(&format!("{text} Renew it first."))).await.unwrap();
+    // The tenant is over its byte quota now, by the promotion alone.
+    let refused = e.promote(promote("Renew the deploy token before each deploy.")).await.unwrap_err();
+    assert_eq!(coded(&refused), Some(ErrorCode::QuotaExceeded), "{refused:#}");
+}

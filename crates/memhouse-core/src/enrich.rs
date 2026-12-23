@@ -426,12 +426,13 @@ impl Engine {
     }
 
     async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend) -> anyhow::Result<bool> {
+        let began = std::time::Instant::now();
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
         match self.enrich_job(&job, spend).instrument(span.clone()).await {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
-                self.meter_op(&job.tenant, "enrich", "enrich", "ok");
+                self.meter_op(began, &job.tenant, "enrich", "enrich", "ok");
                 self.store.enrich_finish(job.id, key.as_deref(), &outcome).await?
             }
             // The budget or the quota said "not now" (ECON-06): the job waits, with the reason
@@ -440,18 +441,18 @@ impl Engine {
             Err(e) if e.downcast_ref::<Deferred>().is_some() => {
                 let d = e.downcast_ref::<Deferred>().cloned().expect("checked above");
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "deferred")], 1.0);
-                self.meter_op(&job.tenant, "enrich", "enrich", "deferred");
+                self.meter_op(began, &job.tenant, "enrich", "enrich", "deferred");
                 if crate::economics::is_scratch(&job.tenant) {
                     self.store.enrich_fail(job.id, &d.reason, 0).await?;
                 } else {
                     tracing::info!("enrichment job {} deferred until {}: {}", job.id, d.until, d.reason);
-                    self.store.enrich_defer(job.id, d.until, &d.reason, d.budget_at).await?;
+                    self.store.enrich_defer(job.id, job.attempts, d.until, &d.reason, d.budget_at).await?;
                 }
             }
             Err(e) => {
                 span.record("otel.status_code", "ERROR");
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "error")], 1.0);
-                self.meter_op(&job.tenant, "enrich", "enrich", "error");
+                self.meter_op(began, &job.tenant, "enrich", "enrich", "error");
                 tracing::warn!("enrichment job {} failed (attempt {}): {e:#}", job.id, job.attempts);
                 self.store.enrich_fail(job.id, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
             }
