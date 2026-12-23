@@ -462,7 +462,7 @@ path from 0.x data other than export and import.
     with `consolidation-`).
   - Its model calls are metered as `consolidation` and are the first to stop as a tenant's
     budget runs out.
-  - **Changed.** `metadata.consolidation` is the server's and is dropped from a caller's write.
+  - **Changed.** `metadata.consolidation` with the server's own `record` value is dropped from a caller's write.
   - The governance suite has 122 checks (117 apply on Lite): `consolidation_keeps_access`,
     `consolidation_rollback_exact`, `consolidation_follows_deletion` and `consolidation_once` are
     new.

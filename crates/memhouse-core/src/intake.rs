@@ -1018,7 +1018,7 @@ impl Engine {
                 o.remove("pref_key");
                 // The mark of a summary is the consolidation job's to set (MEM-06).
                 if !it.derived {
-                    o.remove(crate::consolidation::MARK);
+                    crate::consolidation::drop_mark(o);
                 }
             }
             if m.kind == MemoryKind::Preference {
