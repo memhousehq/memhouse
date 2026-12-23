@@ -295,14 +295,14 @@ fn a_hook_ends_at_its_deadline_when_its_work_blocks() {
     assert_eq!((out.status.code(), stdout.as_str()), (Some(0), ""), "{stderr}");
     assert!(stderr.contains("no answer within 300 ms"), "{stderr}");
 
-    // Nobody reads its output any more: it ends all the same.
+    // Nobody reads its diagnostics any more: the answer is written and it ends all the same.
     let started = std::time::Instant::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_memhouse"))
-        .args(["hook", "file-opened", "--url", "http://127.0.0.1:9", "--key-file", &pipe.display().to_string(), "--timeout-ms", "300"])
+        .args(["hook", "file-opened", "--format", "gemini", "--url", "http://127.0.0.1:9", "--key-file", &pipe.display().to_string(), "--timeout-ms", "300"])
         .env("MEMHOUSE_HOME", dir.path())
         .env_remove("MEMHOUSE_CONFIG")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -315,4 +315,6 @@ fn a_hook_ends_at_its_deadline_when_its_work_blocks() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let (stdout, _) = text(&child.wait_with_output().unwrap());
+    assert_eq!(stdout, "{}");
 }

@@ -1409,12 +1409,16 @@ impl Store for SqliteStore {
         self.claim_jobs(limit, lease_secs, Some((tenant, subject)))
     }
 
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
         let mut c = self.conn_relaxed();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now();
         // The lag is measured against the store's own enqueue time, not the worker's start.
-        let Some(enqueued) = first(&tx, "SELECT enqueued_at FROM mh_enrich_job WHERE id = ?1", [id], |r| Ok(r.get::<_, i64>(0)?))? else { return Ok(()) };
+        let Some(enqueued) =
+            first(&tx, "SELECT enqueued_at FROM mh_enrich_job WHERE id = ?1 AND status = 'running' AND attempts = ?2", params![id, attempt], |r| Ok(r.get::<_, i64>(0)?))?
+        else {
+            return Ok(());
+        };
         let mut outcome = serde_json::to_value(outcome)?;
         outcome["lag_ms"] = serde_json::json!((now - enqueued) as f64 / 1000.0);
         exec(
@@ -1539,10 +1543,6 @@ impl Store for SqliteStore {
 
     async fn budget_reserved(&self, tenant: &str, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
         self.budget_reserved_sum(tenant, period_start)
-    }
-
-    async fn budget_reserved_all(&self, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<(String, i64)>> {
-        self.budget_reserved_sums(period_start)
     }
 
     async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {

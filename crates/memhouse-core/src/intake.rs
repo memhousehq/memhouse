@@ -316,8 +316,9 @@ impl Job for IntakeWorker {
             self.engine.intake.prune(self.engine.cfg.intake.keep_done_secs).await?;
         }
         let e = &self.engine;
+        let began = Instant::now();
         let Some(job) = e.intake.claim(1, e.cfg.intake.lease_secs, None).await?.pop() else { return Ok(false) };
-        e.process_job(job).await?;
+        e.process_job(job, began).await?;
         Ok(true)
     }
 }
@@ -626,13 +627,14 @@ impl Engine {
             if !self.intake.unfinished(id).await? {
                 return Ok(true);
             }
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((tenant, subject))).await?.pop() {
                 Some(job) => {
                     let own = job.proposal.id == id;
                     // The job runs on its own task, so a slow model can't hold the answer past
                     // the deadline: the answer is then the candidate and the job finishes here.
                     let e = self.clone();
-                    let run = tokio::spawn(async move { e.process_job(job).await });
+                    let run = tokio::spawn(async move { e.process_job(job, began).await });
                     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await {
                         // This write's own attempt failed: answer now (still a candidate); the
                         // retries run in the background.
@@ -657,9 +659,10 @@ impl Engine {
         let tenant = self.tenant(&tenant);
         let deadline = Instant::now() + timeout;
         loop {
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((&tenant, subject))).await?.pop() {
                 Some(job) => {
-                    self.process_job(job).await?;
+                    self.process_job(job, began).await?;
                 }
                 // Nothing to claim: done once no proposal of this subject is unfinished (another
                 // process may be running its head).
@@ -679,12 +682,14 @@ impl Engine {
     /// Stages 4 to 7 for one claimed proposal, then its completion; a failure is retried after a
     /// backoff, and after `intake.max_attempts` the proposal is set aside as poison and its records
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
+    /// `began` is from before the claim: what the work counts and spends is dated by it, so an
+    /// erasure of the tenant at any time since is noticed.
     /// Returns whether the pipeline succeeded.
-    pub async fn process_job(&self, job: IntakeJob) -> anyhow::Result<bool> {
+    pub async fn process_job(&self, job: IntakeJob, began: Instant) -> anyhow::Result<bool> {
         let p = &job.proposal;
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
-        match self.run_pipeline(p).instrument(span.clone()).await {
+        match self.run_pipeline(p, began).instrument(span.clone()).await {
             Ok(outcome) => {
                 self.intake.finish(p.id, &outcome).await?;
                 metrics::inc("memhouse_intake_total", &[("outcome", "ok")], 1.0);
@@ -802,8 +807,7 @@ impl Engine {
     }
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
-    pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
-        let began = std::time::Instant::now();
+    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
