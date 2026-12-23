@@ -110,10 +110,9 @@ fn add_economics(c: &Connection) -> anyhow::Result<()> {
 }
 
 /// Version 16 (G25; MEM-06): which event has which summary. A new table that starts empty and
-/// the triggers that keep it: `schema::DDL`, run after the steps, creates them. A record that
-/// already looks like a summary is somebody's own, and is kept from being taken for one.
-fn add_consolidation(c: &Connection) -> anyhow::Result<()> {
-    crate::consolidation::unmark_older_records(c)
+/// the triggers that keep it: `schema::DDL`, run after the steps, creates them.
+fn add_consolidation(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// A file written by a newer MemHouse is not opened: this build does not know what it holds.
