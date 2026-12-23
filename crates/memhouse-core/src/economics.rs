@@ -733,6 +733,34 @@ type QuotaMarkKey = (String, i64, i64);
 /// often at most, not at every flush.
 const SAMPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The erasures this process has carried out, to tell work that began before one.
+#[derive(Debug, Default)]
+struct Erased {
+    /// Each tenant's last erasure.
+    at: HashMap<String, std::time::Instant>,
+    /// The latest erasure taken off the list. Which tenant it was is no longer known, so work
+    /// that began before it is not counted for any: only work under way for a day is that old.
+    before: Option<std::time::Instant>,
+}
+
+impl Erased {
+    fn covers(&self, tenant: &str, began: std::time::Instant) -> bool {
+        self.before.is_some_and(|at| began <= at) || self.at.get(tenant).is_some_and(|at| began <= *at)
+    }
+
+    /// Take erasures older than `keep` off the list.
+    fn prune(&mut self, keep: std::time::Duration) {
+        let before = &mut self.before;
+        self.at.retain(|_, at| {
+            let listed = at.elapsed() < keep;
+            if !listed {
+                *before = (*before).max(Some(*at));
+            }
+            listed
+        });
+    }
+}
+
 /// The meter of one process: counts in memory between two flushes.
 pub struct Meter {
     pending: Mutex<HashMap<MeterKey, i64>>,
@@ -747,7 +775,7 @@ pub struct Meter {
     /// When this process last erased a tenant. Work that began before it is not counted
     /// afterwards: its counts would bring rows of an erased tenant back. Changed under the lock
     /// of `pending`.
-    erased: Mutex<HashMap<String, std::time::Instant>>,
+    erased: Mutex<Erased>,
     quota: Mutex<HashMap<String, QuotaSeen>>,
     /// Marks this process has already written this period, so a refused write does not ask
     /// the store again.
@@ -799,7 +827,7 @@ impl Meter {
             detail: what.1.to_string(),
         };
         let mut p = self.pending.lock().expect("meter");
-        if self.erased.lock().expect("erased").get(who.0).is_some_and(|at| began <= *at) {
+        if self.erased.lock().expect("erased").covers(who.0, began) {
             return;
         }
         if p.len() + self.in_flight.load(Ordering::Relaxed) >= max_pending.max(1) && !p.contains_key(&key) {
@@ -848,9 +876,8 @@ impl Meter {
             let mut p = self.pending.lock().expect("meter");
             p.retain(|k, _| k.tenant != tenant);
             let mut erased = self.erased.lock().expect("erased");
-            // No work is under way for a day.
-            erased.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(86_400));
-            erased.insert(tenant.to_string(), std::time::Instant::now());
+            erased.prune(std::time::Duration::from_secs(86_400));
+            erased.at.insert(tenant.to_string(), std::time::Instant::now());
         }
         self.quota.lock().expect("quota").remove(tenant);
         self.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
@@ -2168,6 +2195,20 @@ mod tests {
         assert!(only_reserved(&req(WorkClass::Deferrable, 100), &out(300, 500)));
         assert!(!only_reserved(&req(WorkClass::Deferrable, 0), &out(800, 0)));
         assert!(!only_reserved(&req(WorkClass::LargeTier, 0), &out(900, 0)));
+    }
+
+    /// The list of erasures is kept short, and work that outlives an entry is still not counted.
+    #[test]
+    fn a_forgotten_erasure_still_covers_the_work_from_before_it() {
+        let m = Meter::default();
+        let began = std::time::Instant::now();
+        m.forget_tenant("t");
+        m.erased.lock().unwrap().prune(std::time::Duration::ZERO);
+        assert!(m.erased.lock().unwrap().at.is_empty());
+        m.add(9, began, ("t", "a"), metric::MODEL_CALLS, ("enrichment", "small"), 1);
+        assert_eq!(m.pending(), 0, "a call older than an erasure no longer listed was counted");
+        m.add(9, std::time::Instant::now(), ("t", "a"), metric::RECALLS, ("", ""), 1);
+        assert_eq!(m.pending(), 1);
     }
 
     /// Work that began before its tenant was erased leaves no count when it ends; the tenant's
