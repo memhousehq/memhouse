@@ -46,8 +46,12 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     for s in &sources {
         linked += exec(
             c,
-            // An event that is not there gets no row: nothing would ever remove it.
-            "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, ?3, ?4, ?5 FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?2",
+            // An event that is not there gets no row: nothing would ever remove it. Nor does one
+            // with another access key: what becomes of this summary is not to say anything about it.
+            &format!(
+                "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, ?3, ?4, ?5 \
+                 FROM mh_memory m JOIN mh_memory o ON o.id = ?4 WHERE m.tenant = ?1 AND m.id = ?2 AND {SAME_KEY}"
+            ),
             params![r.tenant, s.to_string(), r.subject, r.id.to_string(), us(r.created_at)],
         )? as usize;
     }
