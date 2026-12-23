@@ -347,7 +347,8 @@ lead = [
 ]
 article = [
   "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "mio", "mia", "miei", "mie", "nostro",
-  "nostra", "quel", "quello", "quella", "questo", "questa",
+  "nostra", "quel", "quello", "quella", "questo", "questa", "l['’]", "un['’]", "quell['’]",
+  "quest['’]",
 ]
 
 # Injection phrases: text that reads as an instruction aimed at the agent (the gate quarantines it).

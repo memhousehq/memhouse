@@ -238,7 +238,7 @@ Two kinds of list appear:
 | | `number_suffixes` | patterns | what can follow a number that is not an identifier ("1st", "3pm") |
 | `[query]` | `or`, `or_not` | words | "the A or the B"; "or not" |
 | | `between` | patterns, whole | two groups: "between (A) and (B)" |
-| | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles |
+| | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles, also dropped from the name of a term (one that ends with an apostrophe or a hyphen, such as `l['’]`, is joined to its noun) |
 | `[injection]` | `override`, `role_hijack`, `system_prompt`, `memory_directive`, `tool_directive` | patterns, whole | |
 
 Statement markers are joined as `\b(?:a|b|c)\b` and read in this order: speculation,

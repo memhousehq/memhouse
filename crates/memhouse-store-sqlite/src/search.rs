@@ -254,9 +254,10 @@ fn terms_in(c: &Connection, filters: &str, mut values: Vec<(&'static str, Value)
     let sql = format!(
         "SELECT {COLS} FROM mh_memory m WHERE m.tenant = :tenant AND m.subject = :subject AND m.kind = 'taxonomic' \
          AND m.status IN ('committed', 'superseded') {filters} \
-         AND json_type(m.metadata, '$.terms') = 'array' \
-         AND EXISTS (SELECT 1 FROM json_each(m.metadata, '$.terms') n WHERE instr(:text, ' ' || n.value || ' ') > 0) \
-         ORDER BY m.created_at DESC, m.id LIMIT :limit"
+         AND json_type(m.metadata, '$.{key}') = 'array' \
+         AND EXISTS (SELECT 1 FROM json_each(m.metadata, '$.{key}') n WHERE n.type = 'text' AND instr(:text, ' ' || n.value || ' ') > 0) \
+         ORDER BY m.created_at DESC, m.id LIMIT :limit",
+        key = memhouse_core::terms::KEY
     );
     let mut st = c.prepare_cached(&sql)?;
     values.push((":text", Value::Text(q.text.clone())));
