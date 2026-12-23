@@ -138,7 +138,8 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   from a plan's credits, which has no such limit ([subscriptions.md](subscriptions.md));
 - docs: API, configuration, operations, governance, policy, development, architecture, benchmarks.
 
-Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o), LoCoMo QA **83.9**
+Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o;
+[to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)), LoCoMo QA **83.9**
 (GPT-4o-mini), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
 
 **What diverged from plan v1:** v1 built *Lite first* (an embedded store). The code went Postgres
@@ -250,7 +251,7 @@ including the governance suite.
 | LoCoMo + enrich (T2) | round recall_all@10 | 66.1 (28 November 2026, G38) | drops by more than 1.0 |
 | | session recall_all@5 | 80.9 (28 November 2026, G38) | drops by more than 1.0 |
 | LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38) | drops by more than 1.5 |
-| LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38) | drops by more than 2.0 |
+| LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38; [to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)) | drops by more than 2.0 |
 
 The values and thresholds live in `bench/baselines.json`; `memhouse bench guard` applies them.
 

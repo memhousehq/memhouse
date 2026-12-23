@@ -256,7 +256,7 @@ in `report.md`.
 
 | Dataset | Answer / judge model | Questions | **Accuracy** | Enrichment cost | QA cost |
 |---|---|---|---|---|---|
-| LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2] | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
+| LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2], [to be measured again](#why-the-longmemeval_s-score-will-be-measured-again) | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
 | LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7] | about $0.03 (272 sessions) | $0.77 |
 
 Enrichment cost is paid once per extraction prompt: a rerun reads every extraction from the
@@ -267,6 +267,18 @@ excerpts together" (measured on half of the multi-session questions only: 46 of 
 The same code and models scored 85.2 and 82.1 at the start of that day, and 86.0 and 83.7 on
 1 November (answer prompt 2): the answer models as served drift by a point or so, and two
 identical LoCoMo runs differ on 65 of 1,540 verdicts but only 0.2 points in total.
+
+#### Why the LongMemEval_S score will be measured again
+
+Found on 23 December 2026: the premise check in the answer instructions (since answer prompt 2, so
+in the runs of 1 and 28 November) gives examples of similar things that are not the same, and they
+quote details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
+football, a Senior Software Engineer and a Software Engineer Manager, a train and a bus. The
+instructions should not have seen the test, so the score is not fully clean. Those four questions
+alone account for at most 0.8 points; what the examples did for other questions is unknown until
+a run without them. That run will replace the LongMemEval_S figures on this page, the table by question type
+included. The examples do not come from LoCoMo, and the retrieval results use no answer
+instructions.
 
 What the configuration is:
 
@@ -301,7 +313,7 @@ Published results with the same answer model (vendor-reported unless noted):
 | Mastra Observational Memory (Redis reproduced) | 84.2 |
 | Emergence, internal system (not released) | 86.0 |
 | Redis, its own system | 86.5 |
-| **MemHouse** | **88.6** |
+| **MemHouse** ([to be measured again](#why-the-longmemeval_s-score-will-be-measured-again)) | **88.6** |
 | Chronos Low (GPT-4o answers, Gemini 3 Flash writes its prompts) | 92.6 |
 
 | LoCoMo, GPT-4o-mini | Accuracy |
