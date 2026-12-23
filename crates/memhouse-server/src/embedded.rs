@@ -40,7 +40,7 @@ impl Background {
     /// Start the workers on the current tokio runtime.
     pub fn start(engine: &Engine) -> Background {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut workers = if enrichment_runs(engine) { engine.spawn_enrichment(engine.cfg.enrich.workers, stop.clone(), Default::default()) } else { vec![] };
+        let mut workers = if enrichment_runs(engine) { engine.spawn_enrichment(engine.cfg.enrich.effective_workers(), stop.clone(), Default::default()) } else { vec![] };
         // The write pipeline's workers resume proposals left by a restart (TR-LT-05).
         workers.extend(engine.spawn_intake(engine.cfg.intake.workers, stop.clone()));
         // Scheduled syncs of the context providers (G23), as a job of the same runner: each

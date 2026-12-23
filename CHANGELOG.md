@@ -294,6 +294,17 @@ path from 0.x data other than export and import.
 - Adapters for two more agent frameworks in the Python SDK, Pydantic AI
   (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
   Agents SDK and LangGraph ones (`docs/sdk.md`).
+- Background processing on your own subscription (`docs/subscriptions.md`): `memhouse enrich use
+  chatgpt` runs enrichment on your ChatGPT plan through Sign in with ChatGPT, after asking for
+  your consent to background use; `memhouse enrich use claude` sets up a Claude API key, which the
+  monthly API credits of a Max, Ultra or Team plan can pay for. Both pick a cheap model and write the
+  terms of use above the setting. `memhouse enrich test | terms | off | sign-out`. Agent command
+  lines (`claude-code`, `codex`, `gemini-cli`, `copilot`, or `command` for any other) work too, as a
+  grey area of their terms and after a warning. On a subscription one call runs at a time (at most 60
+  an hour by default), a usage limit pauses the queue without using up attempts, and the server
+  must be bound to loopback. New settings: `[enrich.llm.subscription]`.
+- `provider = "anthropic"` no longer sends `temperature`, which current Claude models refuse (set it
+  in `extra` for an older one), and pauses the queue when the account has no credit left.
 - Template packages (API 1.15.0, schema version 14; `docs/templates.md`): a template is a
   versioned package (a manifest, the agent's guidance, an optional policy and evaluation
   suites) with a SHA-256 digest and an optional Ed25519 signature. `memhouse template install
