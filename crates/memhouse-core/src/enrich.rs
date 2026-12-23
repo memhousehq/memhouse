@@ -405,6 +405,15 @@ impl crate::intake::Job for EnrichWorker {
     }
 }
 
+/// One try of a claimed job.
+struct Attempt<'a> {
+    job: &'a EnrichJob,
+    spend: &'a Spend,
+    /// When the job was claimed. What the job is counted under starts here, not at each model
+    /// call, so a tenant's erasure in between is noticed.
+    began: std::time::Instant,
+}
+
 impl Engine {
     /// Start `n` enrichment workers on this runtime. They poll the queue until `stop` is set.
     pub fn spawn_enrichment(&self, n: usize, stop: Arc<AtomicBool>, spend: Arc<Spend>) -> Vec<tokio::task::JoinHandle<()>> {
@@ -428,7 +437,7 @@ impl Engine {
     async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend) -> anyhow::Result<bool> {
         let began = std::time::Instant::now();
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
-        match self.enrich_job(&job, spend).instrument(span.clone()).await {
+        match self.enrich_job(&Attempt { job: &job, spend, began }).instrument(span.clone()).await {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
@@ -443,7 +452,7 @@ impl Engine {
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "deferred")], 1.0);
                 self.meter_op(began, &job.tenant, "enrich", "enrich", "deferred");
                 if crate::economics::is_scratch(&job.tenant) {
-                    self.store.enrich_fail(job.id, &d.reason, 0).await?;
+                    self.store.enrich_fail(job.id, job.attempts, &d.reason, 0).await?;
                 } else {
                     tracing::info!("enrichment job {} deferred until {}: {}", job.id, d.until, d.reason);
                     self.store.enrich_defer(job.id, job.attempts, d.until, &d.reason, d.budget_at).await?;
@@ -454,13 +463,14 @@ impl Engine {
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "error")], 1.0);
                 self.meter_op(began, &job.tenant, "enrich", "enrich", "error");
                 tracing::warn!("enrichment job {} failed (attempt {}): {e:#}", job.id, job.attempts);
-                self.store.enrich_fail(job.id, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
+                self.store.enrich_fail(job.id, job.attempts, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
             }
         }
         Ok(true)
     }
 
-    async fn enrich_job(&self, job: &EnrichJob, spend: &Spend) -> anyhow::Result<(Option<String>, EnrichOutcome)> {
+    async fn enrich_job(&self, attempt: &Attempt<'_>) -> anyhow::Result<(Option<String>, EnrichOutcome)> {
+        let Attempt { job, spend, .. } = *attempt;
         let chat = self.chat.as_ref().ok_or_else(|| anyhow::anyhow!("enrichment is enabled but no LLM is configured"))?;
         let cfg = &self.cfg.enrich;
         let model = chat.id();
@@ -508,7 +518,7 @@ impl Engine {
             }
             return Err(e);
         }
-        let (key, answer) = self.extract(chat, &prompt, job, spend, &mut outcome, false).await?;
+        let (key, answer) = self.extract(chat, &prompt, attempt, &mut outcome, false).await?;
         let (facts, complete) = parse_answer(&answer)?;
         let mut facts = with_confidence(facts, &rounds);
         let confidence = session_confidence(&facts.iter().map(|(_, c)| *c).collect::<Vec<_>>(), complete, user_chars);
@@ -522,7 +532,7 @@ impl Engine {
         if let Some(large) = self.chat_large.as_ref().filter(|_| cfg.escalate && confidence < cfg.escalate_below) {
             if spend.take_large(&job.tenant, &session, cfg.large_max_share) {
                 let mut again = EnrichOutcome { model: large.id(), ..Default::default() };
-                match self.extract(large, &prompt, job, spend, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
+                match self.extract(large, &prompt, attempt, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
                     Ok((better, _)) => {
                         facts = with_confidence(better, &rounds);
                         extractor = large.id();
@@ -552,7 +562,7 @@ impl Engine {
             }
         }
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
-        outcome.facts = self.store_facts(job, &rounds, session_time, facts, &extractor).await?;
+        outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor).await?;
         Ok((Some(key), outcome))
     }
 
@@ -563,11 +573,11 @@ impl Engine {
         &self,
         chat: &Arc<dyn crate::traits::ChatModel>,
         prompt: &str,
-        job: &EnrichJob,
-        spend: &Spend,
+        attempt: &Attempt<'_>,
         outcome: &mut EnrichOutcome,
         large: bool,
     ) -> anyhow::Result<(String, String)> {
+        let Attempt { job, spend, began } = *attempt;
         let cfg = &self.cfg.enrich;
         let model = chat.id();
         let key = cache_key(&model, prompt);
@@ -601,7 +611,7 @@ impl Engine {
             memhouse.enrich_job = job.id,
         );
         // Within the tenant's budget (ECON-06): the call's largest cost is reserved first.
-        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich" };
+        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began };
         let work = crate::economics::Work::Extraction { large };
         let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
             crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
@@ -635,7 +645,15 @@ impl Engine {
     /// The extracted facts through stages 4 to 7 of the write pipeline: the gate (injection
     /// check, statement classifier: plans held, corrections superseding the facts they correct),
     /// routing, embedding, and one insert with their audit events.
-    async fn store_facts(&self, job: &EnrichJob, rounds: &[Memory], session_time: Option<DateTime<Utc>>, facts: Vec<(ExtractedFact, f32)>, model: &str) -> anyhow::Result<usize> {
+    async fn store_facts(
+        &self,
+        attempt: &Attempt<'_>,
+        rounds: &[Memory],
+        session_time: Option<DateTime<Utc>>,
+        facts: Vec<(ExtractedFact, f32)>,
+        model: &str,
+    ) -> anyhow::Result<usize> {
+        let job = attempt.job;
         use crate::intake::{Entry, IntakeWrite, Item};
         let now = Utc::now();
         let policy = self.policy_for(&job.tenant).await?;
@@ -741,7 +759,7 @@ impl Engine {
         if items.is_empty() {
             return Ok(0);
         }
-        self.gate_stage(&policy, Entry::Commit, &mut items).await?;
+        self.gate_stage(&policy, Entry::Commit, &mut items, attempt.began).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &job.tenant, &job.subject, Entry::Commit, &mut items).await?;
