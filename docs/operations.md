@@ -34,9 +34,10 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 
 ## Deployment shapes
 
-MemHouse is one binary. The only state it keeps is in Postgres; the model files on disk are a
-cache that is downloaded again if lost. Every MemHouse process is stateless, so you can run as many
-as you like against one database.
+MemHouse is one binary. On the Standard profile, the only state it keeps is in Postgres; the model
+files on disk are a cache that is downloaded again if lost. Every MemHouse process is stateless, so
+you can run as many as you like against one database. This guide is about that profile. The
+[Lite profile](lite.md) keeps everything in one SQLite file, owned by one server process.
 
 ```mermaid
 flowchart TB
@@ -58,6 +59,7 @@ flowchart TB
 
 | Shape | Use it when | Postgres |
 |---|---|---|
+| Lite | one person or one machine, no database to run | none: `memhouse up --lite` ([lite.md](lite.md)) |
 | Laptop | one person, local agents | `memhouse up` (Docker) |
 | Server | a team, or an on-prem regulated deployment | your own Postgres 16+ with pgvector |
 | Cloud | several services and high availability | a managed Postgres with pgvector |
@@ -145,7 +147,7 @@ memhouse doctor
 
 ## Container image
 
-`ghcr.io/memhousehq/memhouse` (from release 2.0.0), for `linux/amd64` and `linux/arm64`, or
+`ghcr.io/memhousehq/memhouse` (published for the pre-release as `2.0.0-rc.3`), for `linux/amd64` and `linux/arm64`, or
 `docker build -t memhouse .` from a checkout. It runs as the unprivileged user 65532, has no
 shell, writes only to `/data` and `/tmp`, answers `GET /health`, carries its own health check
 (`memhouse health`) and stops cleanly on SIGTERM. The [install guide](install.md#container-image)
@@ -169,7 +171,7 @@ services:
     environment: { POSTGRES_USER: memhouse, POSTGRES_PASSWORD: change-me, POSTGRES_DB: memhouse }
     volumes: [pgdata:/var/lib/postgresql/data]
   memhouse:
-    image: ghcr.io/memhousehq/memhouse:2.0.0     # or `build: .` from a checkout
+    image: ghcr.io/memhousehq/memhouse:2.0.0-rc.3     # or `build: .` from a checkout
     depends_on: [db]
     ports: ["127.0.0.1:7077:7077"]
     read_only: true
@@ -296,7 +298,9 @@ Rules of thumb:
 
 - **CPU** goes on embedding. Give the process two or more cores and set `[embedding] sessions` /
   `threads` for heavy ingest. With a remote embedding provider the process needs very little CPU.
-- **Memory:** the local model plus runtime is about 300–500 MB. The rerank model adds about as much.
+- **Memory:** with the local model, plan for about 1 GB with one model session and 2 GB with the automatic
+  four (peaks of 850 MB and 1.6 GB were [measured on Lite](lite.md#footprint-and-performance)). The rerank model comes on top. With a
+  remote embedding provider no model is loaded.
 - **Postgres:** recall scans one subject exactly (there is no approximate index by design), so
   latency grows with the size of the *subject*, not of the database. Subjects up to tens of
   thousands of memories stay fast. Keep `shared_buffers` large enough to hold the hot subjects'
@@ -680,7 +684,8 @@ otlp_headers_env = { authorization = "SIEM_TOKEN" }
 ```
 
 - An event carries what the audit log holds: the action, the actor, the tenant, the subject and
-  record identifiers, the detail and the two hashes of the chain. Never memory content.
+  record identifiers, the detail and the two hashes of the chain. MemHouse puts no memory content in it; a
+  reason a person types, such as a reviewer's for a rejection, is in the detail as typed.
 - The exporter keeps a cursor per receiver in the database and moves it when a send
   succeeded on this side. What that means differs by protocol:
   - **OTLP**: the collector answered the request with a 2xx status. This is the only one of

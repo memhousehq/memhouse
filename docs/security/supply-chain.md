@@ -5,11 +5,11 @@ What stands between this repository and the file you run, and the commands that 
 step. For the release procedure itself see [release.md](../release.md); for credentials,
 [secrets.md](secrets.md).
 
-> **Status (27 November 2026).** The pipeline described here is in the repository and its
-> parts are tested locally. It has not yet run on GitHub, and no release has been published:
-> the verification commands below are written from the tools' documentation and are exercised
-> by the workflow itself (it verifies its own signatures before anything is published), not
-> yet against a published release.
+> **Status (23 December 2026).** The pipeline has run on GitHub for three release candidates.
+> The last, 2.0.0-rc.3, is published as a pre-release with its checksums, signatures,
+> provenance and SBOMs ([release.md](../release.md)). 2.0.0 is not released yet: the commands
+> below are written for it, so to check the pre-release put `2.0.0-rc.3` wherever they say
+> `2.0.0`. The Homebrew tap does not exist yet.
 
 ## Contents
 
