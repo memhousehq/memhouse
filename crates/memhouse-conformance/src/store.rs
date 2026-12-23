@@ -2233,7 +2233,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 );
                 r.outcome(
                     "consolidation_follows_its_sources",
-                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out",
+                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out; an imported summary is stored withdrawn when one of its events is missing or is not what it may stand for",
                     async {
                         let mut failed: Vec<&str> = vec![];
                         for case in ["status", "labels", "session", "delete", "quarantined"] {
@@ -2287,13 +2287,45 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             }
                             store.delete_subject(t, &s, "conformance", true).await?;
                         }
+                        for (case, expect) in [
+                            ("imported", MemoryStatus::Committed),
+                            ("imported, an event missing", MemoryStatus::Expired),
+                            ("imported, naming no event", MemoryStatus::Expired),
+                            ("imported, an event quarantined", MemoryStatus::Expired),
+                            ("imported, an event relabelled", MemoryStatus::Expired),
+                            ("imported quarantined, an event missing", MemoryStatus::Rejected),
+                        ] {
+                            let s = "kit:cons-import";
+                            let ev: Vec<NewMemory> = (0..2).map(|i| event(s, &format!("event {i}"), 200, &|_| {})).collect();
+                            store.insert(&ev).await?;
+                            let mut ids: Vec<Uuid> = ev.iter().map(|n| n.memory.id).collect();
+                            if case.ends_with("missing") {
+                                ids.push(Uuid::new_v4());
+                            } else if case.ends_with("no event") {
+                                ids.clear();
+                            } else if case.ends_with("event quarantined") {
+                                store.set_status(t, ids[0], MemoryStatus::Quarantined).await?;
+                            } else if case.ends_with("relabelled") {
+                                store.set_labels(t, ids[0], &["health".to_string()]).await?;
+                            }
+                            let mut n = summary(s, &ids).records.remove(0);
+                            if case.starts_with("imported quarantined") {
+                                n.memory.status = MemoryStatus::Quarantined;
+                            }
+                            let id = n.memory.id;
+                            store.insert(&[n]).await?;
+                            if status(id).await? != Some(expect) || store.consolidation_drop_withdrawn(t, 10).await? != u64::from(expect != MemoryStatus::Committed) {
+                                failed.push(case);
+                            }
+                            store.delete_subject(t, s, "conformance", true).await?;
+                        }
                         Ok(unless(failed.is_empty(), || format!("the summary did not follow its source: {failed:?}")))
                     }
                     .await,
                 );
                 r.outcome(
                     "consolidation_rollback",
-                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too; the events of a refused summary are kept out only if all of them are still as they were read",
+                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too; the events of a refused summary are kept out only if all of them are still as they were read, each with a row in the deletion ledger",
                     async {
                         let s = "kit:cons-back";
                         let ev: Vec<NewMemory> = (0..3).map(|i| event(s, &format!("event {i}"), 200, &|_| {})).collect();
@@ -2327,9 +2359,16 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                         store.set_labels(t, ids[0], &["health".to_string()]).await?;
                         unknown &= !refuse(ids.clone()).await? && store.consolidation_counts(t).await?.kept_out == 0;
                         unknown &= refuse(ids[1..].to_vec()).await? && store.consolidation_counts(t).await?.kept_out == 2;
+                        store.consolidation_allow(t, Some(s), "ops").await?;
+                        let mut in_ledger = store.consolidation_keep_out(t, &key, &ids[1..], KeepOut::Unusable, &entry("consolidation.refuse")).await?;
+                        let rows = store.ledger_export().await?;
+                        for why in [KeepOut::Refused, KeepOut::Unusable] {
+                            let of: Vec<Uuid> = rows.iter().filter(|l| l.tenant == t && l.scope == why.ledger_scope()).filter_map(|l| l.memory_id).filter(|id| ids.contains(id)).collect();
+                            in_ledger &= of.len() == 2 && ids[1..].iter().all(|id| of.contains(id));
+                        }
                         store.delete_subject(t, s, "conformance", true).await?;
-                        Ok(unless(no_summary && foreign && done && same && audited && out && allowed && forgotten && unknown, || {
-                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for a batch with an unknown or a relabelled event, and one for each of an unchanged batch {unknown}")
+                        Ok(unless(no_summary && foreign && done && same && audited && out && allowed && forgotten && unknown && in_ledger, || {
+                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for a batch with an unknown or a relabelled event, and one for each of an unchanged batch {unknown}; its rows in the deletion ledger {in_ledger}")
                         }))
                     }
                     .await,
