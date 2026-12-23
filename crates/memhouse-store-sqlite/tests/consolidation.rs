@@ -304,6 +304,38 @@ async fn an_imported_summary_is_checked_against_the_events_that_are_there() {
     }
 }
 
+/// A summary is written after the events it needs: an import that stops halfway leaves none, and
+/// one whose events are nowhere is never recalled.
+#[tokio::test]
+async fn an_import_that_stops_leaves_no_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = engine_at(&dir.path().join("a.db"), config(), PricedChat::summariser()).await;
+    insert(&a, "user:f", &walks(6), 120).await;
+    a.consolidate(&Default::default()).await.unwrap();
+    let mut out = vec![];
+    memhouse_core::format::export(&a, &mut out, T, None).await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    let (head, body) = text.split_once('\n').unwrap();
+    let (summary, events): (Vec<&str>, Vec<&str>) = body.lines().partition(|l| l.contains("\"consolidation\""));
+    assert_eq!((summary.len(), events.iter().filter(|l| l.contains("garden walk")).count()), (1, 6));
+    let file = |lines: &[&str]| format!("{head}\n{}\n", lines.join("\n"));
+
+    let b = engine_at(&dir.path().join("b.db"), config(), PricedChat::summariser()).await;
+    // Over one page of records, then a line that cannot be read.
+    let many = summary.iter().copied().chain(events.iter().copied().cycle().take(300)).chain(["not a record"]).collect::<Vec<_>>();
+    assert!(memhouse_core::format::import(&b, file(&many).as_bytes(), "test").await.is_err());
+    assert!(!b.list(None, Some("user:f".into()), None, 50, 0, true).await.unwrap().is_empty(), "the first page was written");
+    assert_eq!(summaries(&b, "user:f").await.len(), 0);
+    // Repeated with a file that is whole, the summary first: it stands.
+    let whole: Vec<&str> = summary.iter().chain(&events).copied().collect();
+    memhouse_core::format::import(&b, file(&whole).as_bytes(), "test").await.unwrap();
+    assert_eq!(summaries(&b, "user:f").await.iter().map(|m| m.status).collect::<Vec<_>>(), [MemoryStatus::Committed]);
+
+    let c = engine_at(&dir.path().join("c.db"), config(), PricedChat::summariser()).await;
+    memhouse_core::format::import(&c, file(&summary).as_bytes(), "test").await.unwrap();
+    assert_eq!(summaries(&c, "user:f").await.iter().map(|m| m.status).collect::<Vec<_>>(), [MemoryStatus::Expired]);
+}
+
 /// The mark of a summary is the job's own: a caller's is gone before the write is queued.
 #[tokio::test]
 async fn a_queued_write_does_not_pass_for_a_summary() {

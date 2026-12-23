@@ -12,8 +12,8 @@ use memhouse_core::types::*;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-/// Schema v16 (G25). Expand-only: one new table and two triggers; nothing a version 15 build
-/// reads is changed. Identifiers only, no content.
+/// Schema v16 (G25). Expand-only: one new table, an index and two triggers; nothing a version 15
+/// build reads is changed. Identifiers only, no content.
 ///
 /// One row per event, naming the summary that stands for it, or, without one, why it is kept
 /// out of later runs. The key is what makes two summaries of one event impossible. The rows go
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
   CHECK ((summary_id IS NULL) = (reason IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND metadata ? 'consolidation';
 CREATE OR REPLACE FUNCTION mh_memory_consolidation_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at)
@@ -69,9 +70,11 @@ const ELIGIBLE: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status = 'co
 const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, m.labels, m.source, m.prov_user";
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
-/// record. One whose events already have another summary, or are kept out, is withdrawn. While
-/// a database is being migrated into this one nothing follows from the record: the source's own
-/// rows are copied after it, and they differ where a hold kept a summary without its event.
+/// record. One is withdrawn in the same transaction, so it is never recalled, when any of its
+/// events has another summary, is kept out, is not there, or is no longer what a summary with
+/// its labels may stand for. While a database is being migrated into this one nothing follows
+/// from the record: the source's own rows are copied after it, and they differ where a hold
+/// kept a summary without its event.
 pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Result<()> {
     if r.kind != MemoryKind::Episodic || !r.metadata.get(MARK).is_some_and(|v| v.is_object()) {
         return Ok(());
@@ -80,7 +83,8 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
         return Ok(());
     }
     let sources: Vec<Uuid> = r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect();
-    let linked = sqlx::query("INSERT INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT $1, s, $3, $4, $5 FROM unnest($2::uuid[]) s ON CONFLICT DO NOTHING")
+    // An event that is not there gets no row: nothing would ever remove it.
+    let linked = sqlx::query("INSERT INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, $3, $4, $5 FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2) ON CONFLICT DO NOTHING")
         .bind(&r.tenant)
         .bind(&sources)
         .bind(&r.subject)
@@ -89,8 +93,26 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
         .execute(&mut *tx)
         .await?
         .rows_affected();
-    if (linked as usize) < sources.len() {
-        sqlx::query("UPDATE mh_memory SET status = 'expired' WHERE tenant = $1 AND id = $2 AND status = 'committed'").bind(&r.tenant).bind(r.id).execute(&mut *tx).await?;
+    // Locked until the transaction ends: a change to an event waits for the links, then
+    // withdraws the summary through them.
+    let sound: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM (SELECT 1 FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $2 \
+         WHERE m.tenant = $1 AND m.id = ANY($3) AND m.subject = o.subject AND m.labels = o.labels AND {LIVE} ORDER BY m.id FOR SHARE OF m) s"
+    )))
+    .bind(&r.tenant)
+    .bind(r.id)
+    .bind(&sources)
+    .fetch_one(&mut *tx)
+    .await?;
+    if sources.is_empty() || (linked as usize) < sources.len() || (sound as usize) < sources.len() {
+        sqlx::query(
+            "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END \
+             WHERE tenant = $1 AND id = $2 AND status IN ('committed', 'quarantined')",
+        )
+        .bind(&r.tenant)
+        .bind(r.id)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(())
 }
@@ -102,14 +124,15 @@ pub(crate) async fn forgotten(tx: &mut PgConnection, tenant: &str, id: Uuid, rep
 }
 
 async fn mark(tx: &mut PgConnection, tenant: &str, id: Uuid, why: KeepOut, by: Option<&str>, ledger: bool) -> anyhow::Result<()> {
-    let marked: Vec<(Uuid, String)> =
-        sqlx::query_as("UPDATE mh_consolidation SET summary_id = NULL, reason = $3, by_whom = $4, at = now() WHERE tenant = $1 AND summary_id = $2 RETURNING source_id, subject")
-            .bind(tenant)
-            .bind(id)
-            .bind(why.as_str())
-            .bind(by)
-            .fetch_all(&mut *tx)
-            .await?;
+    let marked: Vec<(Uuid, String)> = sqlx::query_as(
+        "UPDATE mh_consolidation SET summary_id = NULL, reason = $3, by_whom = $4, at = clock_timestamp() WHERE tenant = $1 AND summary_id = $2 RETURNING source_id, subject",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(why.as_str())
+    .bind(by)
+    .fetch_all(&mut *tx)
+    .await?;
     if ledger {
         ledger_rows(tx, tenant, &marked, &why.ledger_scope(), by.unwrap_or(AGENT)).await?;
     }
@@ -117,19 +140,23 @@ async fn mark(tx: &mut PgConnection, tenant: &str, id: Uuid, why: KeepOut, by: O
 }
 
 /// One row per event in the deletion ledger: a restore keeps out, or allows, the same events.
+/// Stamped as it is written, not with the start of the transaction: a replay applies rows by
+/// time, and of two transactions on one event the later writer has to come last.
 async fn ledger_rows(tx: &mut PgConnection, tenant: &str, events: &[(Uuid, String)], scope: &str, actor: &str) -> anyhow::Result<()> {
     if events.is_empty() {
         return Ok(());
     }
     let (ids, subjects): (Vec<Uuid>, Vec<&str>) = events.iter().map(|(i, s)| (*i, s.as_str())).unzip();
-    sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, s, i, $4, $5 FROM unnest($2::uuid[], $3::text[]) AS t(i, s)")
-        .bind(tenant)
-        .bind(&ids)
-        .bind(&subjects)
-        .bind(scope)
-        .bind(actor)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT clock_timestamp(), $1, s, i, $4, $5 FROM unnest($2::uuid[], $3::text[]) AS t(i, s)",
+    )
+    .bind(tenant)
+    .bind(&ids)
+    .bind(&subjects)
+    .bind(scope)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -296,34 +323,23 @@ impl PgStore {
         if kept as usize != ids.len() {
             return Ok(false);
         }
+        // A backup from before this holds no mark: the ledger brings it back (TR-WF-03).
+        let events: Vec<(Uuid, String)> = ids.iter().map(|id| (*id, key.subject.clone())).collect();
+        ledger_rows(&mut tx, tenant, &events, &why.ledger_scope(), &audit.actor).await?;
         self.audit_in(&mut tx, tenant, audit).await?;
         tx.commit().await?;
         Ok(true)
     }
 
-    pub(crate) async fn recheck(&self, tenant: &str) -> anyhow::Result<u64> {
-        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE mh_memory s SET status = CASE s.status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), s.created_at) \
-             WHERE s.tenant = $1 AND s.status IN ('committed', 'quarantined') AND s.id IN ( \
-               SELECT k.summary_id FROM mh_consolidation k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.source_id \
-                 JOIN mh_memory o ON o.tenant = k.tenant AND o.id = k.summary_id \
-                WHERE k.tenant = $1 AND (NOT {LIVE} OR m.labels <> o.labels))"
-        )))
-        .bind(tenant)
-        .execute(&self.pool)
-        .await?
-        .rows_affected())
-    }
-
+    /// Found by the summary's own mark: one that a hold kept has no links left once its events
+    /// are gone.
     pub(crate) async fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
-        const WITHDRAWN: &str = "m.tenant = $1 AND m.status IN ('expired', 'rejected')";
-        let found: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT DISTINCT m.id, m.subject FROM mh_consolidation k JOIN mh_memory m ON m.id = k.summary_id WHERE k.tenant = $1 AND {WITHDRAWN} AND NOT {HELD_SQL} LIMIT $2"
-        )))
-        .bind(tenant)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?;
+        const WITHDRAWN: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') AND m.metadata ? 'consolidation'";
+        let found: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT m.id, m.subject FROM mh_memory m WHERE {WITHDRAWN} AND NOT {HELD_SQL} LIMIT $2")))
+            .bind(tenant)
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
         let mut gone = 0;
         // One transaction each: a summary's locks are never held while waiting for another's.
         for (id, subject) in found {

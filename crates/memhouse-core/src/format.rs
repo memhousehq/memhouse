@@ -408,7 +408,9 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
     let mut rep = ImportReport { version, ..Default::default() };
     let mut pending: Vec<RecordLine> = vec![];
     let mut links: Vec<Link> = vec![];
-    let mut summarised: std::collections::BTreeSet<String> = Default::default();
+    // Summaries of events (MEM-06) go in last: a store judges one by its events when it is written,
+    // so none can be recalled before its events are there, also if the import stops halfway.
+    let mut summaries: Vec<RecordLine> = vec![];
     if version == 1 {
         let mut memories = vec![];
         for (n, l) in lines {
@@ -435,7 +437,8 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
                 }
                 Line::Record(r) => {
                     if r.metadata.get(crate::consolidation::MARK).is_some_and(|v| v.is_object()) {
-                        summarised.insert(r.tenant.clone());
+                        summaries.push(*r);
+                        continue;
                     }
                     pending.push(*r);
                     if pending.len() == 256 {
@@ -447,15 +450,13 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
             }
         }
         insert_records(engine, &pending, &mut rep).await?;
+        for chunk in summaries.chunks(256) {
+            insert_records(engine, chunk, &mut rep).await?;
+        }
         for l in &links {
             engine.store.link_put(l).await?;
             rep.links += 1;
         }
-    }
-    // Every source that comes with the file is there now, on whichever page it was; one that was
-    // there before the import was left as it is, whatever the file says of it.
-    for tenant in &summarised {
-        engine.store.consolidation_recheck(tenant).await?;
     }
     engine.store.audit(actor, "memory.import", &engine.cfg.memory.tenant, None, None, serde_json::to_value(&rep)?).await?;
     Ok(rep)

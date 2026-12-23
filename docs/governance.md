@@ -1039,7 +1039,7 @@ Short answers for vendor security reviews:
 |---|---|
 | Where is data stored? | In your own database only: Postgres, or one SQLite file on the Lite profile. |
 | Does the vendor have access? | No. It is self-hosted open source with no telemetry. |
-| Is data sent to third parties? | No by default. Only what you turn on: enrichment, a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
+| Is data sent to third parties? | No by default. Only what you turn on: enrichment, consolidation (it sends stored events to be summarised), a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
 | Encryption at rest? | Through your Postgres or disk encryption. |
 | Encryption in transit? | TLS at your reverse proxy and to the database. |
 | Authentication? | Bearer API keys, compared in constant time; there is no anonymous access. |

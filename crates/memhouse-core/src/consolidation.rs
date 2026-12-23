@@ -113,10 +113,11 @@ pub enum KeepOut {
 }
 
 /// The scopes of the deletion-ledger rows that say, for one event each, that it was kept out
-/// (its summary was rolled back, forgotten or not admitted) or allowed again. The ledger row of
+/// (its summary was rolled back, forgotten or not admitted, or there was no usable one) or
+/// allowed again. The ledger row of
 /// the summary alone cannot say it: a backup from before the summary was written holds no link
 /// from it to its events, and a restore would have them summarised again (TR-WF-03).
-pub const LEDGER_SCOPES: [&str; 4] = ["consolidation-rolled_back", "consolidation-forgotten", "consolidation-refused", LEDGER_ALLOWED];
+pub const LEDGER_SCOPES: [&str; 5] = ["consolidation-rolled_back", "consolidation-forgotten", "consolidation-refused", "consolidation-unusable", LEDGER_ALLOWED];
 pub const LEDGER_ALLOWED: &str = "consolidation-allowed";
 const LEDGER_PREFIX: &str = "consolidation-";
 

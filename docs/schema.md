@@ -436,6 +436,8 @@ Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation
   stores). The primary key on tenant and event is what makes a second summary impossible. The rows
   of a summary are written with it, from its `source_ids`, also by an import. They are not
   exported; they move with `memhouse migrate` and go with their event, subject or tenant.
+- **A partial index on the memory table** over withdrawn summaries, by the mark in their
+  metadata, for the sweep that removes them.
 - **Two triggers on the memory table**, for episodic records only. When a record is deleted, its
   rows go. When a source's `status`, `labels`, `valid_to`, `expires_at` or `stale_since` changes,
   the summary that covers it stops being recalled in the same transaction (`committed` becomes

@@ -1582,10 +1582,6 @@ impl Store for SqliteStore {
         self.keep_out(tenant, key, ids, why, audit)
     }
 
-    async fn consolidation_recheck(&self, tenant: &str) -> anyhow::Result<u64> {
-        self.recheck(tenant)
-    }
-
     async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
         self.drop_withdrawn(tenant, limit)
     }
