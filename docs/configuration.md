@@ -785,7 +785,10 @@ docker run --rm -p 7077:7077 \
 A template sets how subjects are named, the redaction set, recency and the guidance text an agent
 receives over MCP `initialize`. Apply one with `memhouse up --template support` or
 `memhouse init --template sales …`. That writes `template`, `default_subject`, `recency_weight`
-and `redact` into the file, and you can edit them afterwards.
+and `redact` into the file, and you can edit them afterwards. Running `memhouse up --template`
+again keeps and prints a `default_subject` or `recency_weight` that is not what the file's
+template wrote. The `redact` list gains the template's categories and loses none, also when you
+change to a template with fewer: remove the ones you don't want by hand.
 
 A template can also be **installed for a tenant** as a versioned, signed package, with its
 policy, its evaluation suites and a history that can be rolled back: `memhouse template

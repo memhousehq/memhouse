@@ -449,3 +449,7 @@ path from 0.x data other than export and import.
   - The governance suite has 118 checks (113 apply on Lite): `usage_meter_accurate`,
     `budget_spend_stops_at_cap`, `budget_never_skips_governance` and
     `quota_refuses_writes_only` are new.
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. The `redact` list gains the template's
+  categories and loses none, also when the template changes.
