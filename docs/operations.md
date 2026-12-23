@@ -840,7 +840,7 @@ Off by default. [consolidation.md](consolidation.md) says what it does; to start
 
 1. Set `enabled = true`, and the model and its price under `[consolidation.llm]`. Before you
    restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote. A summary is a
-   record with `metadata.consolidation.record`; `memhouse list` does not print metadata, so read
+   record whose `metadata.consolidation.record` is `memhouse-summary-v16`; `memhouse list` does not print metadata, so read
    them with `GET /v1/subjects/<subject>/memories`.
 2. If you want it only at night, set a `window` in UTC. Restart the server: it starts the schedule.
 3. Watch `memhouse_consolidation_lag_seconds`: with a window it rises during the day and should be
