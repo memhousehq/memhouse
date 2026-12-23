@@ -267,7 +267,6 @@ fn enrich_table(doc: &mut DocumentMut) -> anyhow::Result<&mut Table> {
 }
 
 fn use_provider(text: &str, provider: &str, model: Option<&str>, command: &[String]) -> anyhow::Result<String> {
-    anyhow::ensure!(provider != harness::COMMAND || !command.is_empty(), "`memhouse enrich use command` needs --command <program> [arguments]");
     let mut doc: DocumentMut = text.parse()?;
     let enrich = enrich_table(&mut doc)?;
     enrich.insert("enabled", toml_edit::value(true));
@@ -301,6 +300,8 @@ fn use_provider(text: &str, provider: &str, model: Option<&str>, command: &[Stri
     if !command.is_empty() {
         cli.insert("command", toml_edit::value(Value::Array(command.iter().map(String::as_str).collect::<Array>())));
     }
+    let has_command = cli.get("command").and_then(Item::as_array).is_some_and(|c| !c.is_empty());
+    anyhow::ensure!(provider != harness::COMMAND || has_command, "`memhouse enrich use command` needs --command <program> [arguments]");
     if !cli.is_empty() {
         llm.insert("subscription", Item::Table(cli));
     }
@@ -378,5 +379,8 @@ mod tests {
         assert!(use_provider("", "command", None, &[]).is_err());
         let own = use_provider("", "command", None, &["llm".into(), "-m".into(), "{model}".into()]).unwrap();
         assert_eq!(cfg(&own).enrich.llm.subscription.command.len(), 3);
+        // Another model for a command that is set already.
+        let other = cfg(&use_provider(&own, "command", Some("m2"), &[]).unwrap()).enrich.llm;
+        assert_eq!((other.model.as_str(), other.subscription.command.len()), ("m2", 3));
     }
 }

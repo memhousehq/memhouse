@@ -279,6 +279,12 @@ async fn signing_out_revokes_and_deletes_the_tokens() {
 
 #[tokio::test]
 async fn a_sign_out_while_the_browser_is_open_stands() {
+    signed_out_meanwhile(200).await;
+    signed_out_meanwhile(500).await;
+}
+
+/// `revoked`: what OpenAI answers when the access just granted is given back.
+async fn signed_out_meanwhile(revoked: u16) {
     let f = Fake::new().await;
     f.account().consent().await.unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
@@ -291,14 +297,17 @@ async fn a_sign_out_while_the_browser_is_open_stands() {
         let id_token = URL_SAFE_NO_PAD.encode(claims.to_string());
         f.reply(200, json!({ "access_token": "access-1", "refresh_token": "refresh-1", "id_token": id_token, "expires_in": 3600, "scope": SCOPES }));
         f.reply(200, json!({ "keys": [] }));
-        f.reply(200, "");
+        f.reply(revoked, "");
         let _ = reqwest::get(format!("{}?state={}&code=c&client_id=oaiapp_1", q("redirect_uri"), q("state"))).await.unwrap();
     };
     let (done, ()) = tokio::join!(account.sign_in(|u| tx.send(u.to_string()).unwrap(), Duration::from_secs(20)), browser);
-    assert!(done.unwrap_err().to_string().contains("another command"));
+    let e = done.unwrap_err().to_string();
+    assert!(e.contains("another command") && e.contains("disconnect") == (revoked != 200), "{e}");
     assert!(f.account().account().unwrap().refresh_token.is_none());
     // The access just granted is given back.
     assert!(f.requests().last().unwrap().contains("oauth/revoke"));
+    // Unconfirmed, the next sign-out says so too.
+    assert_eq!(f.account().sign_out(false).await.unwrap(), revoked == 200);
 }
 
 #[tokio::test]

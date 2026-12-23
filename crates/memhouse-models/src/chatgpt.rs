@@ -220,8 +220,15 @@ impl SignIn {
         let now = self.account()?;
         // Signed out, or in again, while the browser was open: that stands, not this.
         if now.refresh_token != before.refresh_token || now.client_id != started_as || (before.background_consent.is_some() && now.background_consent.is_none()) {
-            self.revoke(&known).await;
-            anyhow::bail!("the ChatGPT sign-in was changed by another command meanwhile: try again");
+            let revoked = self.revoke(&known).await;
+            // Remembered for the next sign-out, unless another sign-in is in use by now.
+            if !revoked && now.refresh_token.is_none() {
+                self.save(&Account { revoke_unconfirmed: true, ..now })?;
+            }
+            anyhow::bail!(
+                "the ChatGPT sign-in was changed by another command meanwhile: try again{}",
+                if revoked { "" } else { ". OpenAI did not confirm that the access just granted is revoked: disconnect MemHouse in ChatGPT, Settings > Security and login" }
+            );
         }
         known.background_consent = now.background_consent;
         self.save(&known)?;

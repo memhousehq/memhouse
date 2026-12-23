@@ -142,7 +142,9 @@ answer. The session text is untrusted and the program is an agent, so MemHouse:
   refuses to start with a subscription when the server can be reached from other machines
   (`server.bind` is not a loopback address, or `server.public_url` is set), and refuses requests
   that came through a proxy (a public `Host`, or a forwarding header). A proxy or tunnel set up to
-  hide both can't be told apart from you: don't put one in front of it.
+  hide both can't be told apart from you: don't put one in front of it. For the same reason, don't
+  share its Postgres database with a MemHouse server that others use: servers on one database share
+  the enrichment queue, so yours would process their sessions on your plan.
 - Every extraction counts against the same plan limits as your own work.
 - The redacted text of your sessions goes to the provider under your plan's data settings. On
   personal plans these can allow training on it: check them.

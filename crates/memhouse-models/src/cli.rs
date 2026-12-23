@@ -107,7 +107,7 @@ impl CliChat {
         if name.components().count() > 1 {
             return std::path::absolute(name).ok().filter(|p| p.is_file());
         }
-        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| executable(p))
     }
 
     /// Write the settings the program is started with; returns its (empty) working directory.
@@ -306,6 +306,17 @@ impl ChatModel for CliChat {
     }
 }
 
+/// Whether a file found on `PATH` can be run; one that can't is passed over, as a shell does.
+fn executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    p.is_file()
+}
+
 /// Settings that win over the user's own: no tools, hooks, skills, MCP servers or context files.
 const GEMINI_SETTINGS: &str =
     r#"{"tools":{"core":[]},"hooksConfig":{"enabled":false},"skills":{"enabled":false},"mcp":{"allowed":[]},"context":{"fileName":["MEMHOUSE_NO_CONTEXT.md"]}}"#;
@@ -489,6 +500,15 @@ mod tests {
         let cfg: LlmConfig = serde_json::from_value(serde_json::json!({ "provider": "gemini-cli" })).unwrap();
         let env = CliChat::in_dir(&cfg, "data/cli/gemini-cli".into()).unwrap().arguments("SYS").1;
         assert!(env.len() == 2 && env.iter().all(|(_, v)| Path::new(v).is_absolute()), "{env:?}");
+    }
+
+    #[test]
+    fn a_file_that_can_not_be_run_is_not_the_program() {
+        let f = Fake::new("mode", "copilot", "");
+        let script = f.dir.join("fake.sh");
+        assert!(executable(&script) && !executable(&f.dir));
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!executable(&script));
     }
 
     /// The text is untrusted: the agent that reads it gets no tools and none of the user's setup.

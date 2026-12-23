@@ -3473,10 +3473,12 @@ impl Store for PgStore {
     }
 
     async fn enrich_fail(&self, id: i64, error: &str, max_attempts: i32) -> anyhow::Result<()> {
+        // Only a job that is claimed: a worker that outlived its lease must not reopen a job
+        // another worker has completed or put back since.
         sqlx::query(
             "UPDATE mh_enrich_job SET error = $2, locked_until = NULL, \
                status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END, \
-               run_after = now() + make_interval(secs => 2 ^ attempts) WHERE id = $1",
+               run_after = now() + make_interval(secs => 2 ^ attempts) WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(error)

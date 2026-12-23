@@ -643,6 +643,11 @@ async fn write_stage_and_queues() {
     // A failed job waits out its backoff; after the last attempt it is failed for good.
     s.enrich_fail(claimed[0].id, "model unavailable", 3).await.unwrap();
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "backing off, and still ahead of the second job");
+    // A late failure of the same claim changes nothing.
+    s.enrich_fail(claimed[0].id, "late", 1).await.unwrap();
+    assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
     s.enrich_fail(claimed[0].id, "model unavailable", 1).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.failed, st.pending, st.oldest_pending_secs.is_some()), (1, 1, true));
