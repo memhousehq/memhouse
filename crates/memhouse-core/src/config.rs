@@ -69,7 +69,9 @@ pub struct ConsolidationConfig {
     /// The length a summary is asked to stay under, in characters. An answer more than twice
     /// as long is not stored.
     pub max_summary_chars: usize,
-    /// The model that writes the summaries. Keys left out of the table keep its defaults.
+    /// The model that writes the summaries. Keys left out of the table keep its defaults,
+    /// except where the events go and with which key, which have none: `base_url` must be
+    /// named to enable the job, and no key is sent unless `api_key_env` names one.
     #[serde(deserialize_with = "consolidation_llm")]
     pub llm: LlmConfig,
 }
@@ -86,8 +88,9 @@ impl Default for ConsolidationConfig {
             max_input_chars: 24_000,
             max_summary_chars: 1200,
             llm: LlmConfig {
-                base_url: "https://openrouter.ai/api/v1".into(),
+                base_url: String::new(),
                 model: "qwen/qwen3.7-flash".into(),
+                api_key_env: None,
                 max_tokens: 1000,
                 extra: Some(serde_json::json!({ "reasoning": { "enabled": false } })),
                 ..LlmConfig::default()
@@ -1596,6 +1599,15 @@ mod tests {
     }
 
     /// A model table that sets one key keeps its tier's other defaults.
+    /// Stored events and a key go only where the operator said both go.
+    #[test]
+    fn consolidation_has_no_default_endpoint_or_key() {
+        let c: Config = toml::from_str("[consolidation]\nenabled = true\n[consolidation.llm]\nmodel = \"m\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.base_url.as_str(), c.consolidation.llm.api_key_env), ("", None));
+        let c: Config = toml::from_str("[consolidation.llm]\nbase_url = \"http://127.0.0.1:8080/v1\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.api_key_env, c.consolidation.llm.max_tokens), (None, 1000));
+    }
+
     #[test]
     fn a_partial_large_model_table_keeps_the_tiers_defaults() {
         let cfg: Config = toml::from_str("[enrich.large_llm]\napi_key_env = \"MY_KEY\"\n\n[intake.large_llm]\nmodel = \"my-large\"\n").unwrap();

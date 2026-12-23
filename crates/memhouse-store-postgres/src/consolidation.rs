@@ -35,11 +35,11 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
   CHECK ((summary_id IS NULL) = (reason IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND metadata ? 'consolidation';
+CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND jsonb_typeof(metadata -> 'consolidation') = 'object';
 CREATE OR REPLACE FUNCTION mh_memory_consolidation_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at)
-   WHERE tenant = OLD.tenant AND status IN ('committed', 'quarantined')
+   WHERE tenant = OLD.tenant AND status IN ('committed', 'quarantined', 'candidate')
      AND id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id);
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id;
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND summary_id = OLD.id;
@@ -51,7 +51,7 @@ BEGIN
   SELECT summary_id INTO s FROM mh_consolidation WHERE tenant = NEW.tenant AND source_id = NEW.id;
   IF s IS NOT NULL THEN
     UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at)
-     WHERE tenant = NEW.tenant AND id = s AND status IN ('committed', 'quarantined');
+     WHERE tenant = NEW.tenant AND id = s AND status IN ('committed', 'quarantined', 'candidate');
   END IF;
   RETURN NEW;
 END $$;
@@ -68,6 +68,10 @@ const LIVE: &str = "(m.status = 'committed' AND m.expires_at IS NULL AND m.valid
 const ELIGIBLE: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status = 'committed' AND m.expires_at IS NULL AND m.valid_to IS NULL AND m.stale_since IS NULL \
     AND m.metadata -> 'source_ids' IS NULL AND NOT EXISTS (SELECT 1 FROM mh_consolidation k WHERE k.tenant = m.tenant AND k.source_id = m.id)";
 const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, m.labels, m.source, m.prov_user";
+
+/// That an event `m` has the access key of its summary `o`: everything that decides who may
+/// read it, or which erasure or hold matches it ([`GROUP`], by which the job makes batches).
+const SAME_KEY: &str = "(m.subject = o.subject AND m.labels = o.labels AND m.session_id IS NOT DISTINCT FROM o.session_id AND m.scope_org IS NOT DISTINCT FROM o.scope_org AND m.scope_team IS NOT DISTINCT FROM o.scope_team AND m.scope_agent IS NOT DISTINCT FROM o.scope_agent AND m.scope_user IS NOT DISTINCT FROM o.scope_user AND m.scope_session IS NOT DISTINCT FROM o.scope_session AND m.source IS NOT DISTINCT FROM o.source AND m.prov_user IS NOT DISTINCT FROM o.prov_user)";
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
 /// record. One is withdrawn in the same transaction, so it is never recalled, when any of its
@@ -97,7 +101,7 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
     // withdraws the summary through them.
     let sound: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM (SELECT 1 FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $2 \
-         WHERE m.tenant = $1 AND m.id = ANY($3) AND m.subject = o.subject AND m.labels = o.labels AND {LIVE} ORDER BY m.id FOR SHARE OF m) s"
+         WHERE m.tenant = $1 AND m.id = ANY($3) AND {SAME_KEY} AND {LIVE} ORDER BY m.id FOR SHARE OF m) s"
     )))
     .bind(&r.tenant)
     .bind(r.id)
@@ -107,7 +111,7 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
     if sources.is_empty() || (linked as usize) < sources.len() || (sound as usize) < sources.len() {
         sqlx::query(
             "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END \
-             WHERE tenant = $1 AND id = $2 AND status IN ('committed', 'quarantined')",
+             WHERE tenant = $1 AND id = $2 AND status IN ('committed', 'quarantined', 'candidate')",
         )
         .bind(&r.tenant)
         .bind(r.id)
@@ -334,7 +338,7 @@ impl PgStore {
     /// Found by the summary's own mark: one that a hold kept has no links left once its events
     /// are gone.
     pub(crate) async fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
-        const WITHDRAWN: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') AND m.metadata ? 'consolidation'";
+        const WITHDRAWN: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') AND jsonb_typeof(m.metadata -> 'consolidation') = 'object'";
         let found: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT m.id, m.subject FROM mh_memory m WHERE {WITHDRAWN} AND NOT {HELD_SQL} LIMIT $2")))
             .bind(tenant)
             .bind(limit as i64)
