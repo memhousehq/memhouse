@@ -15,6 +15,12 @@ use uuid::Uuid;
 /// The key under which a migration's marker is kept in `mh_meta`.
 const MARKER: &str = "migration";
 
+/// Whether another database is being migrated into this one at the moment.
+pub(crate) async fn copying(tx: &mut sqlx::PgConnection) -> anyhow::Result<bool> {
+    let marker: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = $1").bind(MARKER).fetch_optional(&mut *tx).await?;
+    Ok(marker.map(|m| serde_json::from_str::<serde_json::Value>(&m)).transpose()?.is_some_and(|m| m["state"] == "copying"))
+}
+
 type Query<'q> = sqlx::query::Query<'q, sqlx::Postgres, PgArguments>;
 
 fn col_of(t: &Table, name: &str) -> Col {

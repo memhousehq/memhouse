@@ -97,6 +97,7 @@ flowchart LR
 | Baseline floor (`secret` redaction, injection screen) | can't be turned off | — | start-up refuses a weaker config |
 | Behaviour policy that can only tighten governance; approved, versioned, rolled back | the configuration (no spec) | `memhouse policy`, `/v1/policies` | `policy_precedence`, `policy_approval`, `policy_rollback` checks; `policy.*` events |
 | Model budget and storage quota per tenant: at the cap consolidation waits, then the large model is not used, then no model is called; **no governance step is skipped**, and the write gate's rules read every statement the model may not ([economics.md](economics.md#what-is-never-affected)) | no limit | `[budgets]`, `memhouse budget set` | `budget_never_skips_governance`, `budget_spend_stops_at_cap`, `quota_refuses_writes_only` checks; `budget.set`, `budget.soft_threshold`, `budget.work_deferred`, `budget.tier_lowered`, `budget.cap_reached`, `budget.quota_reached`, `budget.reservation_expired` events |
+| Consolidation of old events: a summary has the access of its sources, passes redaction and the injection screen, goes with the first source that goes or changes, and can be rolled back ([consolidation.md](consolidation.md)) | off | `[consolidation]`, `memhouse consolidate` | `consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once` checks; `memory.consolidate`, `consolidation.refuse`, `consolidation.withdraw`, `consolidation.rollback`, `consolidation.allow` events |
 | Usage meter per tenant and agent, with no content and no query text ([economics.md](economics.md#the-usage-meter)) | on | `[usage]` | `usage_meter_accurate` check |
 | Content size limit | 20,000 chars | `max_content_chars` | 400 response |
 | Git-aware staleness: a memory about a file that changed is left out of recall until revalidated or revised ([coding.md](coding.md)) | always on, for memories with `code_refs` | — | `code_staleness`, `stale_until_revalidated`, `file_touched_access` checks; `memory.stale` / `memory.fresh` / `memory.revalidate` events |
@@ -439,7 +440,9 @@ memhouse hold release 0193a702-…
   with its certificate; the hourly retention pass does the same for anything left.
 - A hold matches a record the way the corresponding `forget` does: a `user` hold matches what
   the user wrote through an agent or what is scoped to the user, and so on. A record derived
-  or promoted from a held record is held only if a hold matches it too.
+  or promoted from a held record is held only if a hold matches it too. One exception: a
+  [consolidation summary](consolidation.md) is also held by a hold on the agent that wrote one of
+  its sources.
 - **A hold on a derived or promoted record keeps that record, not the request that passed
   it.** A forget by record tracks what it derived and stays `held`. A forget by user, agent or
   source matches records by their own fields: a promoted or derived record under a hold that
@@ -842,7 +845,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-118 checks pass on the current release on Postgres; on the Lite profile 113 apply and pass, and 5
+122 checks pass on the current release on Postgres; on the Lite profile 117 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -921,7 +924,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `retention_scopes` | thirteen records under a type rule and three scope rules are each kept or purged by the most specific rule that matches, with their derived facts; expired working memory is purged; one audit event per rule; the built-in default keeps episodic memory (GOV-06) |
 | `retention_resume` | a pass over 2,300 rounds stopped after its first batch is continued by a new process: every record removed and counted once, one ledger row per round, one `retention.purge` event with the total; two interrupted deletions are each finished with one certificate; one waiting for a clean probe erases a record left meanwhile and completes once; a recovery pass does nothing while another holds the lease (TR-WF-02) |
 | `restore_replay` | a copy of the database taken before a record is deleted, a subject erased and rounds purged is "restored": the restore guard refuses it, the data is back until the ledger is re-applied, then gone again; a second replay changes nothing; an unknown ledger row is refused whole; the audit chain verifies; the guard then accepts the database (TR-WF-03) |
-| `rls_bypass` | Postgres, with row-level security on: a direct connection as a role that does not own the tables reads 0 rows of every memory table without the session settings, only its tenant's and its subject's with them, cannot write another tenant's row, and cannot take the service scope; the service keeps working within its tenant (TR-DB-03) |
+| `rls_bypass` | Postgres, with row-level security on: a direct connection as a role that does not own the tables reads 0 rows of every memory table without the session settings, only its tenant's and its subject's with them, cannot write another tenant's row, and cannot take the service scope; the service keeps working within its tenant, and so does the consolidation job, also as a role the policies bind (TR-DB-03) |
 | `episodic_partitions` | Postgres: the memory table is converted in place with every record still there and recalled; rounds of three months land in three partitions; retention drops a due month whole with its derived fact, structured form and ledger rows, keeps the month that holds a row under legal hold until the hold is released, and purges rounds from before the conversion by row (TR-DB-04) |
 | `audit_anchor` | two anchors match an untouched log; after the end of the log is removed and the chain continued, the chain verifies and the later anchor does not; an anchor of another installation is not compared (GOV-12) |
 | `siem_export` | the events of 120 writes reach a syslog receiver as CEF and an OTLP collector as logs, each once, all within 60 seconds, without memory content; a second replica stands by; with the syslog receiver down its events wait and arrive when it is back; an event the collector refuses for good is skipped and named, and the events around it arrive (GOV-15) |
@@ -945,6 +948,10 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `budget_spend_stops_at_cap` | a tenant with a budget of $0.01 (deferrable work to 30% of it, the large model to 50%) and fourteen sessions, each of which would cost $0.002 with both models: consolidation is refused from 30% while the large model still reads; from 50% the large model is not called, the small model's facts stand and the job's record says why; at the cap six sessions' jobs wait with the reason and no model is called; the models were paid exactly the cap; each stage was audited once; the sessions that wait are stored and recalled; another tenant's session is read by both models meanwhile; and raising the budget, refused without a reason, is audited with who and why and lets a waiting job run |
 | `budget_never_skips_governance` | a tenant whose budget is set to $0, with a model classifier that reads every statement as a plain fact (shown first to let a plan through while there is budget) and an extractor: an injected instruction is quarantined, a card number is redacted before storage, a plan is held as a candidate because the rules read it, a record with a denied label is not recalled, the four writes are audited and the chain verifies, the session's extraction job waits, a forget under a legal hold deletes nothing and one outside it is carried out, the released hold's deletion is carried out, the retention pass runs to its end; and neither model was called once |
 | `quota_refuses_writes_only` | a tenant with a quota of three records, holding three: a `remember`, an `ingest` and a `revise` each answer `quota_exceeded` and store nothing; the three refusals are one `budget.quota_reached` audit event and three counts in the meter; recall and forget work; the deleted record's room takes the next write and the one after is refused again; the quota raised by the operator is audited with who and why and lets a write through; another tenant writes throughout; and the tenant is erased at a quota of one, with its meter rows, its budget and its period row |
+| `consolidation_keeps_access` | old events of two subjects, two label sets, two agents' scopes, two sessions and two users are [summarised](consolidation.md) by a stand-in model: no summary mixes any of them, each links to its sources and carries exactly their access attributes, a principal denied the label is given neither the labelled events nor their summary, records that are not recalled and recent ones are in none, no source is changed, a card number the model writes is redacted, a summary that reads as an instruction is not stored and not paid for again, and a caller cannot pass a record off as a summary |
+| `consolidation_rollback_exact` | a recall that returns a summary and its sources places the summary first and, after its rollback, exactly what it returned before the summary was written; the rollback is audited with who, why and the sources; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and one under a legal hold, also a hold on the agent that wrote a source, are refused; the deletion ledger, applied to the state from before the summary, keeps the same events out, and its later rows allow them again |
+| `consolidation_follows_deletion` | a summary goes with the first source that is forgotten (with a verified certificate), purged by retention or erased by origin; a source that is revised, quarantined or relabelled takes it out of recall at once and the retention pass removes it; under a legal hold neither goes until the release; a summary that alone is held is stored and no longer recalled once a source is deleted |
+| `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 
@@ -1028,7 +1035,7 @@ Short answers for vendor security reviews:
 |---|---|
 | Where is data stored? | In your own database only: Postgres, or one SQLite file on the Lite profile. |
 | Does the vendor have access? | No. It is self-hosted open source with no telemetry. |
-| Is data sent to third parties? | No by default. Only what you turn on: enrichment, a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
+| Is data sent to third parties? | No by default. Only what you turn on: enrichment, consolidation (it sends stored events to be summarised), a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
 | Encryption at rest? | Through your Postgres or disk encryption. |
 | Encryption in transit? | TLS at your reverse proxy and to the database. |
 | Authentication? | Bearer API keys, compared in constant time; there is no anonymous access. |
@@ -1039,4 +1046,4 @@ Short answers for vendor security reviews:
 | PII handling? | Secrets, card numbers, SSNs and IBANs (and optionally email, phone, IP) are redacted, masked or rejected before storage, per category. |
 | Evidence for SOC 2 / ISO 27001? | `memhouse evidence export` writes a bundle mapped to both, read from the running installation. |
 | AI-specific risks? | Instruction-like content is quarantined on every write path, including LLM-extracted facts. |
-| How are controls tested? | 118 automated checks (`memhouse bench run --suite governance`) on every release. |
+| How are controls tested? | Automated checks (`memhouse bench run --suite governance`) on every release. |

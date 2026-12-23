@@ -632,6 +632,62 @@ pub trait Store: Send + Sync {
     async fn budget_expire(&self, _now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
         anyhow::bail!("this store keeps no budgets")
     }
+
+    // Consolidation (MEM-06, `crate::consolidation`). A store that has it also withdraws a
+    // summary (committed to expired, quarantined to rejected) in the transaction that changes
+    // the status, labels, expiry, validity or staleness of one of its sources.
+
+    /// Events that are due for a summary: episodic, committed, stored before `before`, with no
+    /// end and no staleness, not themselves derived, without a summary and not kept out; in
+    /// groups of at least `min`, the oldest group first.
+    async fn consolidation_groups(&self, _tenant: &str, _before: chrono::DateTime<chrono::Utc>, _min: usize, _limit: usize) -> anyhow::Result<Vec<crate::consolidation::DueGroup>> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// The oldest due events of one group.
+    async fn consolidation_sources(
+        &self,
+        _tenant: &str,
+        _key: &crate::consolidation::GroupKey,
+        _before: chrono::DateTime<chrono::Utc>,
+        _limit: usize,
+    ) -> anyhow::Result<Vec<Memory>> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// All due events in groups of at least `min`.
+    async fn consolidation_backlog(&self, _tenant: &str, _before: chrono::DateTime<chrono::Utc>, _min: usize) -> anyhow::Result<crate::consolidation::Backlog> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    async fn consolidation_counts(&self, _tenant: &str) -> anyhow::Result<crate::consolidation::Counts> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Leave these events of a group out of later runs, all or none: false, writing nothing (no
+    /// audit event either), when one of them is no longer due, no longer has the group's labels,
+    /// or is not the version that was read.
+    async fn consolidation_keep_out(
+        &self,
+        _tenant: &str,
+        _key: &crate::consolidation::GroupKey,
+        _events: &[crate::consolidation::ReadEvent],
+        _why: crate::consolidation::KeepOut,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Remove up to `limit` withdrawn summaries that no legal hold matches, each with its
+    /// ledger rows and audit event. The events of an expired one are due again; those of a
+    /// rejected one are kept out. Returns how many went.
+    async fn consolidation_drop_withdrawn(&self, _tenant: &str, _limit: usize) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+    /// Remove a summary and keep its events out, with the ledger row and `audit` (completed
+    /// with the subject and the source ids), in one transaction.
+    async fn consolidation_rollback(&self, _tenant: &str, _id: Uuid, _by: &str, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::consolidation::Rollback> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Forget which events were kept out (of a subject, or all), with an audit event.
+    async fn consolidation_allow(&self, _tenant: &str, _subject: Option<&str>, _by: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("this store has no consolidation")
+    }
     /// Set a mark of the tenant's period if it is not set, with its audit event in the same
     /// transaction. True when this call set it.
     async fn budget_mark(

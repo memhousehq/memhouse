@@ -449,6 +449,23 @@ path from 0.x data other than export and import.
   - The governance suite has 118 checks (113 apply on Lite): `usage_meter_accurate`,
     `budget_spend_stops_at_cap`, `budget_never_skips_governance` and
     `quota_refuses_writes_only` are new.
+- Consolidation of old events (schema version 16; `docs/consolidation.md`). Off by default.
+  - A scheduled job (`[consolidation]`, with an optional nightly window) writes one summary per
+    batch of a subject's events older than 90 days. The events stay as they are; a summary names
+    them, has exactly their labels, scope, session, source and user, and passes redaction and the
+    injection screen. A recall that returns both
+    places it ahead of the events it covers.
+  - A summary goes with the first of its sources that is deleted or purged, and is withdrawn at
+    once when one is revised, quarantined or relabelled. `memhouse consolidate rollback` takes one
+    back; `run`, `status` and `allow` are the other commands. A rollback is in the deletion ledger
+    with the events it keeps out, so a restore keeps them out as well (new row scopes that begin
+    with `consolidation-`).
+  - Its model calls are metered as `consolidation` and are the first to stop as a tenant's
+    budget runs out.
+  - **Changed.** `metadata.consolidation` with the server's own `record` value is dropped from a caller's write.
+  - The governance suite has 122 checks (117 apply on Lite): `consolidation_keeps_access`,
+    `consolidation_rollback_exact`, `consolidation_follows_deletion` and `consolidation_once` are
+    new.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

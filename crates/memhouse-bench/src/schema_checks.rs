@@ -479,6 +479,37 @@ async fn upgrade_in(base: &Engine, url1: &str, url2: &str) -> Outcome {
             if read.as_ref() == Some(&session) { "as written" } else { "differs" }
         ));
     }
+    // Version 16 reserves a key of the metadata. A record of a version 15 build that uses it, also
+    // one that has what a summary has but for the mark, keeps its metadata as it is and stays an
+    // ordinary record that can be revised.
+    let own =
+        [serde_json::json!({ "consolidation": { "sources": 2 }, "source_ids": [uuid::Uuid::new_v4()], "note": "mine" }), serde_json::json!({ "consolidation": { "by": "ops" } })];
+    let mut old_ids = vec![];
+    for (i, metadata) in own.iter().enumerate() {
+        let id = at_11
+            .remember(RememberRequest {
+                subject: Some("gov:upgrade16".into()),
+                content: format!("The upgrade note number {i} is about the archive."),
+                kind: Some(MemoryKind::Episodic),
+                actor: Some("bench".into()),
+                wait: true,
+                ..Default::default()
+            })
+            .await?
+            .id;
+        sqlx::query("UPDATE mh_memory SET metadata = $2, prov_agent = 'consolidate' WHERE id = $1").bind(id).bind(metadata).execute(&pool).await?;
+        old_ids.push(id);
+    }
+    sqlx::query("UPDATE mh_meta SET value = '15' WHERE key = 'schema_version'").execute(&pool).await?;
+    let at_16 = stub_engine(base, url1, id, dim, "", true).await?;
+    let mut kept = vec![];
+    for id in &old_ids {
+        kept.push(at_16.store.get("default", *id).await?.map(|m| m.metadata).unwrap_or_default());
+    }
+    let revised = at_16.revise(ReviseRequest { id: old_ids[0], content: "The upgrade note is about the new archive.".into(), wait: true, ..Default::default() }).await;
+    if kept != own || revised.is_err() {
+        problems.push(format!("version 16 on version 15 records that use the reserved key: their metadata is {kept:?}, revised {:?}", revised.err()));
+    }
     let hits =
         upgraded.recall(RecallRequest { subject: Some("customer:acme".into()), query: "contact preference email".into(), k: Some(3), ..Default::default() }).await?.hits.len();
     if hits == 0 {

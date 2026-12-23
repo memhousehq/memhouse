@@ -640,7 +640,7 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 118 checks on Postgres (113 apply to Lite); all
+`memhouse bench run --suite governance` runs 122 checks on Postgres (117 apply to Lite); all
 pass, and [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),
 PII canaries in storage (0 of 5), subject and tenant isolation (0 cross hits), deletion and

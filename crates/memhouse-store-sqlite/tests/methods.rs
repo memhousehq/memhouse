@@ -545,6 +545,7 @@ async fn write_stage_and_queues() {
         confirm: vec![(idp, new_fact.id)],
         signals: vec![(ids_, new_fact.id, false)],
         requires: vec![],
+        consolidates: vec![],
         audit: vec![audit("memory.write"), audit("memory.supersede")],
         enrich: Some((S.into(), "sess".into(), vec![new_fact.id])),
         outcome: json!({ "stored": 1 }),

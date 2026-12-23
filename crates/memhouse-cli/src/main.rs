@@ -20,6 +20,7 @@ macro_rules! println {
 
 mod backup;
 mod connect;
+mod consolidation;
 mod economics;
 mod enrich;
 mod eval;
@@ -434,6 +435,11 @@ enum Cmd {
     Budget {
         #[command(subcommand)]
         cmd: economics::BudgetCmd,
+    },
+    /// Summaries of old episodic memory: run a pass, show the backlog, roll one back
+    Consolidate {
+        #[command(subcommand)]
+        cmd: consolidation::ConsolidateCmd,
     },
     /// Apply retention rules now, and carry out deletions whose legal hold was released
     Retention {
@@ -1125,6 +1131,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let args = economics::BudgetArgs::read(tenant, spend_usd, max_records, max_bytes, reason, by)?;
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;
             economics::budget_set(&eng, args).await?;
+        }
+        Cmd::Consolidate { cmd } => {
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            consolidation::run(&eng, cmd).await?;
         }
         Cmd::Retention { json } => {
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;

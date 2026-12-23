@@ -38,7 +38,7 @@ Per tenant, per principal and per hour (UTC):
 | What | Counted as | Notes |
 |---|---|---|
 | Memory operations | `remember`, `recall`, `revise`, `forget`, `ingest`, `promote`, `review` by the principal that made them, and `enrich` (one per extraction job) by `enrich`; each with its outcome: `ok` or an [error code](api.md#errors) | a write refused at the storage quota is `quota_exceeded`; a job the budget put back is `enrich` with outcome `deferred` |
-| Model spend | calls, input tokens, output tokens and cost in micro-USD, by purpose (`enrichment`, `classification`) and tier (`small`, `large`) | every chat-model call the service makes goes through one gate, which is where it is counted |
+| Model spend | calls, input tokens, output tokens and cost in micro-USD, by purpose (`enrichment`, `classification`, `consolidation`) and tier (`small`, `large`) | every chat-model call the service makes goes through one gate, which is where it is counted |
 | Calls without a cost | `unpriced_calls` | a call that reports tokens and no cost, or no usage at all, is **never added to the cost as zero**: it is counted apart, and the report says so |
 | Calls that failed, calls the budget refused | `failed_calls`, `refused_calls` | a refused call was not made |
 | Recall | recalls, and the tokens of what each returned (`tokens_injected`) | counted for every recall, also where recall explanations are off; the query and the content are not kept |
@@ -163,7 +163,7 @@ flight.
 | Stage | When | What changes |
 |---|---|---|
 | `normal` | below `soft_pct` (80%) | nothing |
-| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is consolidation (a later part of the roadmap; it asks `Engine::budget_allows` before each batch). No other deferrable model-spending work exists in this version |
+| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is [consolidation](consolidation.md), which asks `Engine::budget_allows` before each batch. No other deferrable model-spending work exists in this version |
 | `lowered` | at `lower_tier_pct` (90%) | **the large model is not used**: an unsure session keeps the small model's facts, and its job's record says why (`outcome.budget`); the tiered write gate stops at the small model. Audited once (`budget.tier_lowered`) |
 | `capped` | a call no longer fits under the cap | **no model is called for the tenant** until the period ends or the budget is raised. Audited once (`budget.cap_reached`) |
 

@@ -24,6 +24,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 13, what: "context providers and the external-id map", run: add_providers },
     Step { to: 14, what: "template installs", run: add_template_installs },
     Step { to: 15, what: "the usage meter and tenant budgets", run: add_economics },
+    Step { to: 16, what: "summaries of old episodic memory", run: add_consolidation },
 ];
 
 /// The oldest version the steps start from.
@@ -105,6 +106,12 @@ fn add_economics(c: &Connection) -> anyhow::Result<()> {
     if !has_column(c, "mh_enrich_job", "deferred_reason")? {
         exec(c, "ALTER TABLE mh_enrich_job ADD COLUMN deferred_reason TEXT", [])?;
     }
+    Ok(())
+}
+
+/// Version 16 (G25; MEM-06): which event has which summary. A new table that starts empty and
+/// the triggers that keep it: `schema::DDL`, run after the steps, creates them.
+fn add_consolidation(_c: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -207,6 +214,7 @@ mod tests {
     /// and the session table (version 11, `docs/schema.md`): the file a version-8 Lite build
     /// would have left.
     fn make_version_8(path: &Path) {
+        make_version_15(path);
         let c = Connection::open(path).unwrap();
         c.execute_batch(
             "ALTER TABLE mh_memory DROP COLUMN language; ALTER TABLE mh_memory DROP COLUMN stale_since; \
@@ -215,6 +223,39 @@ mod tests {
              UPDATE mh_meta SET value = '8' WHERE key = 'schema_version';",
         )
         .unwrap();
+    }
+
+    /// Take a file back to version 15: without what consolidation added (version 16).
+    fn make_version_15(path: &Path) {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch(
+            "DROP TRIGGER mh_memory_consolidation_ad; DROP TRIGGER mh_memory_consolidation_au; DROP TABLE mh_consolidation; \
+             UPDATE mh_meta SET value = '15' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+    }
+
+    /// Version 16 adds a table and two triggers and moves nothing: the events of an older file
+    /// are due for a summary, and a deletion works.
+    #[tokio::test]
+    async fn a_version_15_file_gains_consolidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memhouse.db");
+        let mut a = record("The first visit went well");
+        a.memory.kind = MemoryKind::Episodic;
+        {
+            let store = SqliteStore::open(&path, "").unwrap();
+            store.migrate(4, EMBEDDER).await.unwrap();
+            store.insert(std::slice::from_ref(&a)).await.unwrap();
+        }
+        make_version_15(&path);
+        let store = SqliteStore::open(&path, "").unwrap();
+        store.migrate(4, EMBEDDER).await.unwrap();
+        assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
+        let later = Utc::now() + chrono::Duration::minutes(1);
+        assert_eq!(store.consolidation_backlog("acme", later, 1).await.unwrap().records, 1);
+        assert!(store.delete("acme", a.memory.id, "test").await.unwrap());
+        assert_eq!(store.consolidation_backlog("acme", later, 1).await.unwrap().records, 0);
     }
 
     fn session(secret_hash: &str) -> memhouse_core::identity::Session {

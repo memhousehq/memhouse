@@ -51,6 +51,9 @@ const HELP: &[(&str, &str, &str)] = &[
     ("memhouse_budget_tenants", "gauge", "Tenants by budget stage in the current period: soft, lowered, capped, quota (no tenant label)"),
     ("memhouse_budget_refusals_total", "counter", "Model calls not made because a tenant's budget refused them, by purpose and tier"),
     ("memhouse_budget_reservations_expired_total", "counter", "Budget reservations never settled and charged in full"),
+    ("memhouse_consolidation_backlog_records", "gauge", "Old episodic records due for a summary that have none (PERF-12)"),
+    ("memhouse_consolidation_lag_seconds", "gauge", "How long the oldest record of the consolidation backlog has been due"),
+    ("memhouse_consolidation_batches_total", "counter", "Consolidation batches by outcome: stored, outrun, refused, deferred, failed"),
     ("memhouse_quota_refusals_total", "counter", "Writes refused at a tenant's storage quota"),
     ("memhouse_build_info", "gauge", "Build and API versions"),
 ];

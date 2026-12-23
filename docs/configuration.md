@@ -43,6 +43,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[providers]`](#providers): scheduling and limits of context-provider syncs
 - [`[templates]`](#templates-template-packages): trusted signing keys and the registry of template packages
 - [`[usage]`](#usage): the usage meter
+- [`[consolidation]`](#consolidation): summaries of old events
 - [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
@@ -195,6 +196,19 @@ max_records = 0                      # 0 = no limit
 max_bytes = 0                        # 0 = no limit
 unpriced_call_usd = 0.01             # reserved for a call whose price is not configured
 reservation_timeout_secs = 900
+
+[consolidation]
+enabled = false
+window = ""                          # UTC, such as "01:00-05:00"; empty = at any time
+interval_secs = 900
+min_age_days = 90                    # an event is summarised this long after it was stored
+min_records = 5
+batch_records = 20                   # events per summary, one model call
+max_input_chars = 24000
+max_summary_chars = 1200
+
+[consolidation.llm]                  # as [enrich.llm]; base_url and api_key_env have no default
+model = "qwen/qwen3.7-flash"
 ```
 
 ---
@@ -720,6 +734,23 @@ the period are the deployment's.
 At a cap the service defers consolidation, then stops using the large model, then calls no
 model; it never skips a governance step
 ([what is never affected](economics.md#what-is-never-affected)).
+
+## `[consolidation]`
+
+[Consolidation](consolidation.md) summarises old episodic memory in batches (MEM-06, ECON-05).
+Off by default: it sends stored content to a model.
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `false` | run the scheduled job in `memhouse serve`, and allow `memhouse consolidate run`. Off, nothing is sent to the model |
+| `window` | `""` | the hours the job may start batches in, in UTC: `01:00-05:00`, also over midnight (`22:00-04:00`). Empty: at any time |
+| `interval_secs` | 900 | seconds between two passes while the window is open; at least 1. A pass that ended at its limit of 25 batches is followed by the next at once |
+| `min_age_days` | 90 | how many days after it was stored an event is summarised |
+| `min_records` | 5 | the fewest events one summary is written for; at least 2 |
+| `batch_records` | 20 | the most events one summary is written for (one model call); not below `min_records` |
+| `max_input_chars` | 24000 | the most characters of events sent in one call. When even `min_records` events are longer, each is cut to its share |
+| `max_summary_chars` | 1200 | the length a summary is asked to stay under. An answer more than twice as long is not stored |
+| `llm` | `qwen/qwen3.7-flash` | the model, a table with the keys of [`[enrich.llm]`](#enrich), its own defaults (`max_tokens` 1000) and prices. It is an API endpoint: the `provider` values that use a personal subscription are refused. `base_url` has no default and must be set to enable the job; `api_key_env` has none either, and without it no key is sent. With the job enabled, `memhouse serve` and `memhouse consolidate run` stop if it names a variable that isn't set |
 
 ## `[siem]`
 

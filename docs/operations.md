@@ -22,6 +22,7 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 - [SIEM export](#siem-export)
 - [Context providers](#context-providers)
 - [Usage and budgets](#usage-and-budgets)
+- [Consolidation](#consolidation)
 - [Moving between profiles](#moving-between-profiles)
 - [Upgrades](#upgrades)
 - [Changing the embedding model](#changing-the-embedding-model)
@@ -547,6 +548,11 @@ a reset that leaves the caches. What is still *queued* is another matter: a repl
 `record` row also takes the record's own queued copy out of its proposal and removes queued
 promotions of it, so those proposals do not survive a restore.
 
+Rows whose scope begins with `consolidation-` delete nothing. They say, one row per event, that the
+event was kept out of [consolidation](consolidation.md#rollback) because its summary was
+`rolled_back`, `forgotten` or `refused`, because the model's answer was `unusable`, or that it was
+`allowed` again, and a replay sets the same mark.
+
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
 holds as they were when the backup was taken, so reconcile them with your hold history before
@@ -589,7 +595,7 @@ deleted after the backup) do not exist there either.
 subject filters (TR-DB-03). At the next start the service enables and forces a policy on every
 table that holds memory content or what is derived from it (`mh_memory` and its partitions,
 `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`,
-`mh_enrich_job`; the two content-addressed caches are readable by the service alone):
+`mh_enrich_job`, `mh_consolidation`; the two content-addressed caches are readable by the service alone):
 
 - a row is visible to a session whose settings name its tenant (`memhouse.tenant`) and, if the
   session names one, its subject (`memhouse.subject`);
@@ -827,6 +833,25 @@ room is there as soon as records are gone. Retention frees room too.
 
 A budget is the tenant's row in `mh_tenant_budget`; it is in your backups, moves with
 `memhouse migrate`, and is erased with the tenant.
+
+## Consolidation
+
+Off by default. [consolidation.md](consolidation.md) says what it does; to start it:
+
+1. Set `enabled = true`, and the model and its price under `[consolidation.llm]`. Before you
+   restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote. A summary is an
+   episodic record of the agent `consolidate` with a `source_ids` list and
+   `memhouse-summary-v16` in `metadata.consolidation.record`; `memhouse list` does not print
+   metadata, so read them with `GET /v1/subjects/<subject>/memories`.
+2. If you want it only at night, set a `window` in UTC. Restart the server: it starts the schedule.
+3. Watch `memhouse_consolidation_lag_seconds`: with a window it rises during the day and should be
+   back near 0 when the window closes. If it is not, the window is too short for the intake, or the
+   tenant's budget stopped the job (`memhouse budget show`).
+
+A summary that is wrong: `memhouse consolidate rollback <id> --reason "…" --by <you>`. A bad model or
+prompt: turn the job off and roll back the summaries it wrote. `memhouse forget --agent consolidate`
+removes them all at once, but also every record **scoped** to an agent named `consolidate`, events
+included: use it only if you have no such agent. Events under a legal hold keep their summary.
 
 ## Moving between profiles
 
@@ -1119,6 +1144,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_enrich_tier_total` | tier: rules, small, large | sessions by the tier that produced their facts |
 | `memhouse_enrich_tier_capped_total` | | escalations held back by the tenant's share |
 | `memhouse_budget_tenants`, `memhouse_budget_refusals_total`, `memhouse_budget_reservations_expired_total`, `memhouse_quota_refusals_total`, `memhouse_usage_flush_total`, `memhouse_usage_dropped_total` | stage; purpose, tier; outcome | budgets and the usage meter, without a tenant label: [Usage and budgets](#usage-and-budgets) |
+| `memhouse_consolidation_backlog_records`, `memhouse_consolidation_lag_seconds`, `memhouse_consolidation_batches_total` | outcome | [Consolidation](#consolidation): events that wait for a summary, how long the oldest has been due, batches by outcome |
 | `memhouse_build_info` | version, api_version | |
 
 ```yaml
