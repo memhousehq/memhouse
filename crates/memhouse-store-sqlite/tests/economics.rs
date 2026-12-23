@@ -540,6 +540,7 @@ async fn an_unpriced_call_and_a_lost_reservation_are_charged_not_forgotten() {
         purpose: "enrichment".into(),
         class: WorkClass::Required,
         now: now - chrono::Duration::minutes(30),
+        began: now,
         expires_at: now - chrono::Duration::minutes(15),
         default_cap_micro_usd: 25_000,
         soft_pct: 80,
@@ -638,6 +639,7 @@ fn two_writers_cannot_both_take_the_last_room() {
                     purpose: "enrichment".into(),
                     class: WorkClass::Required,
                     now,
+                    began: now,
                     expires_at: now + chrono::Duration::hours(1),
                     default_cap_micro_usd: 1000,
                     soft_pct: 80,
@@ -813,8 +815,12 @@ async fn a_call_of_work_from_before_an_erasure_is_not_counted() {
     e.forget_by(ForgetRequest { all: true, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() }).await.unwrap();
     e.usage_flush().await.unwrap();
     let counted = e.meter.pending();
-    e.model_gate().call(&before, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    // Nor does it make the call: its reservation would bring a row of the tenant back.
+    let r = e.model_gate().call(&before, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    assert!(matches!(r, memhouse_core::economics::ModelCall::Refused(_)));
     assert_eq!(e.meter.pending(), counted);
+    let start = PeriodKind::Month.bounds(chrono::Utc::now()).0;
+    assert!(e.store.budget_period(T, start).await.unwrap().is_none());
     e.model_gate().call(&spender(), Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
     assert!(e.meter.pending() > counted);
 }

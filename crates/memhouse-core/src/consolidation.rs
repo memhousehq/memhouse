@@ -319,6 +319,8 @@ impl Engine {
                         r.stopped = Some("another pass took over".into());
                         break 'pass;
                     }
+                    // Before the read: an erasure from here on is noticed by the budget and the meter.
+                    let began = std::time::Instant::now();
                     let due = self.store.consolidation_sources(tenant, &g.key, before, cfg.batch_records).await?;
                     if due.len() < cfg.min_records {
                         break;
@@ -330,7 +332,7 @@ impl Engine {
                         break 'pass;
                     }
                     r.batches += 1;
-                    let outcome = self.consolidate_batch(tenant, chat, &g.key, &sources, &mut r.cost_usd).await;
+                    let outcome = self.consolidate_batch(tenant, chat, &g.key, &sources, began, &mut r.cost_usd).await;
                     let label = match &outcome {
                         Ok(Batch::Stored { .. }) => "stored",
                         Ok(Batch::Outrun) => "outrun",
@@ -380,8 +382,15 @@ impl Engine {
         Ok(r)
     }
 
-    async fn consolidate_batch(&self, tenant: &str, chat: &Arc<dyn ChatModel>, key: &GroupKey, sources: &[Memory], cost: &mut f64) -> anyhow::Result<Batch> {
-        let began = std::time::Instant::now();
+    async fn consolidate_batch(
+        &self,
+        tenant: &str,
+        chat: &Arc<dyn ChatModel>,
+        key: &GroupKey,
+        sources: &[Memory],
+        began: std::time::Instant,
+        cost: &mut f64,
+    ) -> anyhow::Result<Batch> {
         let cfg = &self.cfg.consolidation;
         let policy = self.policy_for(tenant).await?;
         if !policy.allows(MemoryKind::Episodic) {

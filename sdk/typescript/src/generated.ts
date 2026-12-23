@@ -3049,7 +3049,7 @@ export interface UsageCoverage {
    */
   flush_secs: number;
   /**
-   * Counts are kept per hour: the window is widened to whole hours.
+   * Counts are kept per hour: the window is widened to whole hours, but not past now.
    */
   from: string;
   /**

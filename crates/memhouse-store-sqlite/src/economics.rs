@@ -39,6 +39,7 @@ fn period_of(r: &Row) -> anyhow::Result<BudgetPeriod> {
         period_end: at(r.get("period_end")?),
         spent_micro_usd: r.get("spent_micro_usd")?,
         expired_micro_usd: r.get("expired_micro_usd")?,
+        reserved_micro_usd: 0,
         calls: r.get("calls")?,
         unpriced_calls: r.get("unpriced_calls")?,
         failed_calls: r.get("failed_calls")?,
@@ -53,6 +54,14 @@ fn period_of(r: &Row) -> anyhow::Result<BudgetPeriod> {
 
 fn cap_of(l: Limit) -> anyhow::Result<Option<i64>> {
     l.cap().map(|c| i64::try_from(c).map_err(|_| anyhow::anyhow!("a budget limit of {c} is too large to store"))).transpose()
+}
+
+/// A period row with the sum of its open reservations, read in one statement.
+const PERIOD_WITH_RESERVED: &str = "SELECT p.*, (SELECT coalesce(sum(r.amount_micro_usd), 0) FROM mh_budget_reservation r \
+     WHERE r.tenant = p.tenant AND r.period_start = p.period_start AND r.lapsed_at IS NULL) AS reserved_micro_usd FROM mh_budget_period p";
+
+fn period_with_reserved(r: &Row) -> anyhow::Result<BudgetPeriod> {
+    Ok(BudgetPeriod { reserved_micro_usd: r.get("reserved_micro_usd")?, ..period_of(r)? })
 }
 
 /// The tenant's period row, created when it is not there.
@@ -186,11 +195,11 @@ impl SqliteStore {
     }
 
     pub(crate) fn budget_period_one(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<Option<BudgetPeriod>> {
-        first(&self.read(), "SELECT * FROM mh_budget_period WHERE tenant = ?1 AND period_start = ?2", params![tenant, us(start)], period_of)
+        first(&self.read(), &format!("{PERIOD_WITH_RESERVED} WHERE p.tenant = ?1 AND p.period_start = ?2"), params![tenant, us(start)], period_with_reserved)
     }
 
     pub(crate) fn budget_period_all(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<BudgetPeriod>> {
-        rows(&self.read(), "SELECT * FROM mh_budget_period WHERE period_start = ?1 ORDER BY tenant", [us(start)], period_of)
+        rows(&self.read(), &format!("{PERIOD_WITH_RESERVED} WHERE p.period_start = ?1 ORDER BY p.tenant"), [us(start)], period_with_reserved)
     }
 
     pub(crate) fn budget_reserved_sum(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<i64> {
@@ -203,21 +212,15 @@ impl SqliteStore {
         .unwrap_or(0))
     }
 
-    pub(crate) fn budget_reserved_sums(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
-        rows(
-            &self.read(),
-            "SELECT tenant, sum(amount_micro_usd) FROM mh_budget_reservation WHERE period_start = ?1 AND lapsed_at IS NULL GROUP BY tenant ORDER BY tenant",
-            [us(start)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-    }
-
     pub(crate) fn budget_take(&self, req: &ReserveRequest) -> anyhow::Result<ReserveOutcome> {
         anyhow::ensure!(req.amount_micro_usd >= 0, "a reservation is not negative");
         let mut c = self.conn();
         // The write lock of the file, taken before anything is read: a second caller, in this
         // process or another, waits here and then reads the first one's reservation.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // An erasure since the work began: a reservation would bring the tenant's rows back.
+        let erased = "SELECT 1 FROM mh_deletion_ledger WHERE tenant = ?1 AND scope = 'tenant' AND at >= ?2 LIMIT 1";
+        anyhow::ensure!(first(&tx, erased, params![req.tenant, us(req.began)], |_| Ok(()))?.is_none(), "the tenant was erased after this work began");
         let period = period_in(&tx, &req.tenant, req.period_start, req.period_end)?;
         let budget = first(&tx, "SELECT * FROM mh_tenant_budget WHERE tenant = ?1", [req.tenant.as_str()], budget_of)?;
         let reserved: i64 = first(
