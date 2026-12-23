@@ -3526,8 +3526,8 @@ impl Store for PgStore {
         Ok(st)
     }
 
-    async fn enrich_defer(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
-        self.enrich_put_back(id, until, reason, budget_at).await
+    async fn enrich_defer(&self, id: i64, attempt: i32, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        self.enrich_put_back(id, attempt, until, reason, budget_at).await
     }
 
     async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {

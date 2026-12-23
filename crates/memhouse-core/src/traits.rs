@@ -663,7 +663,16 @@ pub trait Store: Send + Sync {
     /// `budget_at` is the `updated_at` of the tenant's budget the refusal was decided on (none:
     /// it had none of its own). When the budget has changed since, the job is due at once: a
     /// change does not see a job that is still running. In one order with [`Store::budget_set`].
-    async fn enrich_defer(&self, _id: i64, _until: chrono::DateTime<chrono::Utc>, _reason: &str, _budget_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()> {
+    /// `attempt` is the claim's own count ([`EnrichJob::attempts`]): a worker that outlived its
+    /// lease changes nothing once another has claimed the job.
+    async fn enrich_defer(
+        &self,
+        _id: i64,
+        _attempt: i32,
+        _until: chrono::DateTime<chrono::Utc>,
+        _reason: &str,
+        _budget_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
         anyhow::bail!("this store cannot defer an enrichment job")
     }
     async fn signing_key(&self, _kid: &str) -> anyhow::Result<Option<Vec<u8>>> {

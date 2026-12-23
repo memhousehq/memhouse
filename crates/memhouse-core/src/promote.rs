@@ -89,8 +89,6 @@ impl Engine {
         if let Some(done) = self.replay::<RememberResult>(&tenant, &req.request_key, &req).await? {
             return Ok(done);
         }
-        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
-        self.quota_check(&tenant, &actor, 1, 0).await?;
         let kind = req.kind;
         let sources = self.promotion_sources(&tenant, &req.sources, kind).await?;
         let subject = sources[0].subject.clone();
@@ -99,6 +97,8 @@ impl Engine {
             None if sources.len() == 1 => sources[0].content.clone(),
             None => return Err(error::invalid("a promotion of several records needs the content of the promoted memory")),
         };
+        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
+        self.quota_check(&tenant, &actor, 1, content.len() as u64).await?;
         let scope = match &req.scope {
             Some(s) => s.clone(),
             None => Self::promotion_scope(&sources)?,

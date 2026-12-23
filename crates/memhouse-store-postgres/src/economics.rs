@@ -497,7 +497,7 @@ impl PgStore {
         Ok(set)
     }
 
-    pub(crate) async fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+    pub(crate) async fn enrich_put_back(&self, id: i64, attempt: i32, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let Some(tenant): Option<String> = sqlx::query_scalar("SELECT tenant FROM mh_enrich_job WHERE id = $1").bind(id).fetch_optional(&mut *tx).await? else { return Ok(()) };
         // The lock a budget change holds: this is wholly before one, which then makes the job
@@ -506,13 +506,14 @@ impl PgStore {
         sqlx::query(
             "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = greatest(attempts - 1, 0), deferred_reason = $3, \
                run_after = CASE WHEN (SELECT updated_at FROM mh_tenant_budget WHERE tenant = $4) IS DISTINCT FROM $5 THEN now() ELSE $2 END \
-             WHERE id = $1 AND status = 'running'",
+             WHERE id = $1 AND status = 'running' AND attempts = $6",
         )
         .bind(id)
         .bind(until)
         .bind(reason)
         .bind(&tenant)
         .bind(budget_at)
+        .bind(attempt)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

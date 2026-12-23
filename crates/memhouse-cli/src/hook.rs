@@ -11,6 +11,8 @@ use memhouse_server::hook::{self, Format, HookEvent, HookOpts, Transport};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Args, Clone)]
 pub struct Reach {
@@ -168,6 +170,11 @@ async fn file_hook(cfg_path: &Option<PathBuf>, event: HookEvent, a: &FileArgs, f
 /// line on stderr. Only the installer reports an error as a command does.
 pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()> {
     let began = std::time::Instant::now();
+    let answered = match &cmd {
+        HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => watchdog(a.reach.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
+        HookCmd::PostCommit { reach, .. } => watchdog(reach.timeout_ms, Format::Text),
+        HookCmd::InstallGit { .. } => Default::default(),
+    };
     let (result, format, timeout_ms) = match &cmd {
         HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => {
             let event = if matches!(cmd, HookCmd::FileOpened(_)) { HookEvent::FileOpened } else { HookEvent::FileEdited };
@@ -190,6 +197,19 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
         }
         HookCmd::InstallGit { repo, subject, key_file, agent, print } => return install_git(cfg_path, repo.as_deref(), subject.as_deref(), key_file.as_deref(), agent, *print),
     };
+    if answered.swap(true, Ordering::SeqCst) {
+        // The watchdog has answered, and is ending the process.
+        return Ok(());
+    }
+    answer(result, format);
+    // The hook's usage counts, in what is left of its deadline: a store that does not answer
+    // costs the counts, not the agent's time.
+    let left = std::time::Duration::from_millis(timeout_ms).saturating_sub(began.elapsed()).max(FLUSH_AT_LEAST);
+    let _ = tokio::time::timeout(left, crate::flush_usage()).await;
+    Ok(())
+}
+
+fn answer(result: anyhow::Result<String>, format: Format) {
     let (stdout, stderr) = hook::fail_open(result, format);
     if let Some(e) = stderr {
         eprintln!("{e}");
@@ -197,11 +217,23 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
     if !stdout.is_empty() {
         println!("{stdout}");
     }
-    // The hook's usage counts, in what is left of its deadline: a store that does not answer
-    // costs the counts, not the agent's time.
-    let left = std::time::Duration::from_millis(timeout_ms).saturating_sub(began.elapsed()).max(FLUSH_AT_LEAST);
-    let _ = tokio::time::timeout(left, crate::flush_usage()).await;
-    Ok(())
+}
+
+/// End the process when its time is up, whatever the runtime's threads do. The deadlines in
+/// [`run`] are timers: they fire when the work yields, and a Lite store does not while it waits
+/// for a lock another process holds on its file (up to ten seconds). Ending is safe at any
+/// moment: what a transaction had not committed is rolled back.
+fn watchdog(timeout_ms: u64, format: Format) -> Arc<AtomicBool> {
+    let answered = Arc::new(AtomicBool::new(false));
+    let seen = answered.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms) + 2 * FLUSH_AT_LEAST);
+        if !seen.swap(true, Ordering::SeqCst) {
+            answer(Err(anyhow::anyhow!("no answer within {timeout_ms} ms")), format);
+        }
+        std::process::exit(0);
+    });
+    answered
 }
 
 /// The time a hook gives its usage counts when its deadline has passed.

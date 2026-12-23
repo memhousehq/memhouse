@@ -977,6 +977,8 @@ laptop, verification included ([benchmarks.md](benchmarks.md#migration-at-size))
    A database upgraded to version 9 is refused by an older binary.
 
 Rolling restarts work: old and new processes can share the database while the changes are additive.
+A budget or a storage quota binds only processes of a version that has them (schema 15 and later):
+set the first limits after the last old process has stopped.
 Changing the embedding model is different: see [Changing the embedding model](#changing-the-embedding-model).
 
 ## Changing the embedding model

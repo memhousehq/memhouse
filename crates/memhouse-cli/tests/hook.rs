@@ -274,3 +274,23 @@ async fn the_hooks_of_two_harnesses_and_git() {
     assert!(out.status.success() && text(&out).0.contains("left as it is"));
     assert_eq!(std::fs::read_to_string(repo.join(".git/hooks/post-commit")).unwrap(), "#!/bin/sh\necho mine\n");
 }
+
+/// Work that never yields to the runtime (a Lite file another process has locked, a file on a
+/// device that does not answer) can't be stopped by a timer: the hook ends at its deadline all
+/// the same. The stand-in is a key file whose opening blocks: a pipe nobody writes to.
+#[cfg(unix)]
+#[test]
+fn a_hook_ends_at_its_deadline_when_its_work_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("agent.key");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let started = std::time::Instant::now();
+    let edited = json!({ "hook_event_name": "PostToolUse", "cwd": dir.path(), "tool_name": "Read", "tool_input": { "file_path": dir.path().join("a.rs") } });
+    git(dir.path(), &["init", "-q"]);
+    std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+    let out = hook(dir.path(), &["hook", "file-opened", "--url", "http://127.0.0.1:9", "--key-file", &pipe.display().to_string(), "--timeout-ms", "300"], Some(&edited));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "the hook took {:?}", started.elapsed());
+    let (stdout, stderr) = text(&out);
+    assert_eq!((out.status.code(), stdout.as_str()), (Some(0), ""), "{stderr}");
+    assert!(stderr.contains("no answer within 300 ms"), "{stderr}");
+}
