@@ -88,6 +88,8 @@ impl CliChat {
         anyhow::ensure!(harness.is_none() || !cfg.model.is_empty(), "provider = {:?} needs a model here", cfg.provider);
         // It is an argument of the program: a value that reads as an option is a mistake at best.
         anyhow::ensure!(!cfg.model.starts_with('-'), "{:?} is not a model name", cfg.model);
+        // The program runs in another directory, where a relative path means something else.
+        let dir = std::path::absolute(&dir).with_context(|| format!("resolving {}", dir.display()))?;
         Ok(CliChat {
             harness,
             provider: cfg.provider.clone(),
@@ -103,7 +105,7 @@ impl CliChat {
     pub fn program(&self) -> Option<PathBuf> {
         let name = Path::new(&self.argv[0]);
         if name.components().count() > 1 {
-            return name.is_file().then(|| name.to_path_buf());
+            return std::path::absolute(name).ok().filter(|p| p.is_file());
         }
         std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_file())
     }
@@ -219,7 +221,7 @@ impl CliChat {
     async fn run(&self, system: &str, user: &str) -> anyhow::Result<Answer> {
         let cwd = self.prepare(system)?;
         let (args, env) = self.arguments(system);
-        let mut cmd = tokio::process::Command::new(&self.argv[0]);
+        let mut cmd = tokio::process::Command::new(self.program().unwrap_or_else(|| PathBuf::from(&self.argv[0])));
         cmd.args(self.argv[1..].iter().map(|a| a.replace("{model}", &self.model))).args(args);
         cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         for (k, _) in std::env::vars_os() {
@@ -259,7 +261,8 @@ impl CliChat {
         // What was printed is read for the kind of failure and not repeated.
         let printed = match answer {
             Err(message) => format!("{message}\n{}", String::from_utf8_lossy(&out.stderr)),
-            Ok(_) => String::from_utf8_lossy(&out.stderr).into_owned(),
+            // A program without a structured answer can print its error where the answer goes.
+            Ok(_) => format!("{stdout}\n{}", String::from_utf8_lossy(&out.stderr)),
         };
         let sign_in = self.harness.map_or("sign in to it", |h| h.sign_in);
         Err(match failure(&printed) {
@@ -481,6 +484,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_relative_home_gives_the_program_paths_that_hold_in_its_own_directory() {
+        let cfg: LlmConfig = serde_json::from_value(serde_json::json!({ "provider": "gemini-cli" })).unwrap();
+        let env = CliChat::in_dir(&cfg, "data/cli/gemini-cli".into()).unwrap().arguments("SYS").1;
+        assert!(env.len() == 2 && env.iter().all(|(_, v)| Path::new(v).is_absolute()), "{env:?}");
+    }
+
     /// The text is untrusted: the agent that reads it gets no tools and none of the user's setup.
     #[test]
     fn no_program_is_given_tools() {
@@ -528,6 +538,10 @@ mod tests {
         let f = Fake::new("crash", "codex", "echo 'boom: PRIVATE' >&2; exit 3");
         let e = f.chat().chat("s", "u").await.unwrap_err();
         assert!(!e.is::<ModelUnavailable>() && !format!("{e:#}").contains("PRIVATE"), "{e:#}");
+        // The limit is told wherever it is printed.
+        let limit = Fake::new("limit-stdout", "copilot", "echo 'usage limit reached: PRIVATE'; exit 1");
+        let e = limit.chat().chat("s", "u").await.unwrap_err();
+        assert!(e.is::<ModelUnavailable>() && !format!("{e:#}").contains("PRIVATE"), "{e:#}");
         // An empty answer is a failure too, not a session without facts.
         let e = Fake::new("empty", "copilot", "exit 0");
         assert!(e.chat().chat("s", "u").await.is_err());

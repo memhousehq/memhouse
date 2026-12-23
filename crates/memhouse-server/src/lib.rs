@@ -371,7 +371,7 @@ pub async fn serve_listener(listener: tokio::net::TcpListener, engine: Engine) -
 /// ([`memhouse_core::harness`]): with one, the server answers this machine only.
 fn check_subscription_is_local(cfg: &Config) -> anyhow::Result<()> {
     let e = &cfg.enrich;
-    if !e.enabled || !(e.llm.is_subscription() || (e.escalate && e.large_llm.is_subscription())) {
+    if !e.enabled || !e.uses_subscription() {
         return Ok(());
     }
     let host = cfg.server.bind.rsplit_once(':').map_or(cfg.server.bind.as_str(), |(h, _)| h).trim_matches(['[', ']']);
@@ -386,9 +386,42 @@ fn check_subscription_is_local(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// With a subscription: refuse a request that came through a proxy, which the check of `bind`
+/// can't see. A proxy passes the public `Host` on or adds a forwarding header; one set up to
+/// hide both is the operator's own doing (docs/subscriptions.md).
+async fn local_requests_only(req: Request, next: Next) -> Response {
+    const FORWARDED: [&str; 5] = ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "via"];
+    let h = req.headers();
+    let host = h.get(axum::http::header::HOST).and_then(|v| v.to_str().ok()).or(req.uri().authority().map(|a| a.as_str()));
+    if host.is_some_and(console::loopback) && !FORWARDED.iter().any(|f| h.contains_key(*f)) {
+        return next.run(req).await;
+    }
+    ApiError(error::forbidden("enrichment runs on a personal subscription here, so this server answers its own machine only; to serve others, use an API key for enrichment"))
+        .into_response()
+}
+
 #[cfg(test)]
 mod subscription_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn requests_that_came_through_a_proxy_are_refused() {
+        use tower::ServiceExt;
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(local_requests_only));
+        let status = |headers: &[(&str, &str)]| {
+            let mut r = Request::builder().uri("/");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            let app = app.clone();
+            async move { app.oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(&[("host", "127.0.0.1:7077")]).await, 200);
+        assert_eq!(status(&[("host", "localhost:7077")]).await, 200);
+        assert_eq!(status(&[("host", "memhouse.example.com")]).await, 403);
+        assert_eq!(status(&[("host", "127.0.0.1:7077"), ("x-forwarded-for", "203.0.113.9")]).await, 403);
+        assert_eq!(status(&[]).await, 403);
+    }
 
     #[test]
     fn a_subscription_serves_this_machine_only() {
@@ -409,6 +442,16 @@ mod subscription_tests {
         }
         assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
         assert!(check_subscription_is_local(&Config::default()).is_ok());
+        // The large model counts once it can be called, for the workers too.
+        let mut c = Config::default();
+        (c.enrich.enabled, c.enrich.workers) = (true, 4);
+        c.enrich.large_llm.provider = "codex".into();
+        c.server.bind = "0.0.0.0:7077".into();
+        assert!(c.enrich.escalate || (check_subscription_is_local(&c).is_ok() && c.enrich.effective_workers() == 4));
+        c.enrich.escalate = true;
+        assert!(check_subscription_is_local(&c).is_err() && c.enrich.effective_workers() == 1);
+        c.enrich.workers = 0;
+        assert_eq!(c.enrich.effective_workers(), 0);
     }
 }
 
@@ -463,7 +506,12 @@ pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     }
     let mut background = embedded::Background::start(&engine);
     let store_at_exit = engine.store.clone();
-    let served = axum::serve(listener, router(engine)).with_graceful_shutdown(shutdown_signal()).await;
+    let own_machine_only = engine.cfg.enrich.enabled && engine.cfg.enrich.uses_subscription();
+    let mut app = router(engine);
+    if own_machine_only {
+        app = app.layer(middleware::from_fn(local_requests_only));
+    }
+    let served = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await;
     // Also when serving failed: the workers end their jobs before the process does.
     background.stop().await;
     if let Some(guard) = guard {

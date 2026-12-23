@@ -340,8 +340,10 @@ pub trait Store: Send + Sync {
     /// Retry later, or mark failed after `max_attempts`.
     async fn enrich_fail(&self, id: i64, error: &str, max_attempts: i32) -> anyhow::Result<()>;
     /// Put a claimed job back for `delay_secs` without counting the attempt: the model could
-    /// not be called, which says nothing about the job. The default counts it and never gives up.
-    async fn enrich_release(&self, id: i64, reason: &str, _delay_secs: i64) -> anyhow::Result<()> {
+    /// not be called, which says nothing about the job. `attempt` is [`EnrichJob::attempts`] as
+    /// claimed: a worker that outlived its lease must not release the claim of another. The
+    /// default counts the attempt and never gives up.
+    async fn enrich_release(&self, id: i64, _attempt: i32, reason: &str, _delay_secs: i64) -> anyhow::Result<()> {
         self.enrich_fail(id, reason, i32::MAX).await
     }
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus>;

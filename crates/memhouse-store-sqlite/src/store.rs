@@ -1438,12 +1438,12 @@ impl Store for SqliteStore {
         Ok(())
     }
 
-    async fn enrich_release(&self, id: i64, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
+    async fn enrich_release(&self, id: i64, attempt: i32, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
         exec(
             &self.conn(),
             "UPDATE mh_enrich_job SET error = ?2, locked_until = NULL, status = 'pending', attempts = max(attempts - 1, 0), \
-             run_after = ?3 WHERE id = ?1 AND status = 'running'",
-            params![id, reason, now() + delay_secs * 1_000_000],
+             run_after = ?3 WHERE id = ?1 AND status = 'running' AND attempts = ?4",
+            params![id, reason, now() + delay_secs * 1_000_000, attempt],
         )?;
         Ok(())
     }

@@ -438,7 +438,7 @@ impl Engine {
             Err(e) if e.is::<crate::traits::ModelUnavailable>() => {
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "deferred")], 1.0);
                 let secs = e.downcast_ref::<crate::traits::ModelUnavailable>().map_or(60, |u| u.retry_after.as_secs().max(1) as i64);
-                self.store.enrich_release(job.id, &format!("{e:#}"), secs).await?;
+                self.store.enrich_release(job.id, job.attempts, &format!("{e:#}"), secs).await?;
             }
             Err(e) => {
                 span.record("otel.status_code", "ERROR");

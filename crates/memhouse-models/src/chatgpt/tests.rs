@@ -81,6 +81,7 @@ impl Fake {
             expires_at: chrono::Utc::now().timestamp() + expires_in,
             plan_allowed: true,
             background_consent: Some("2026-12-22".into()),
+            revoke_unconfirmed: false,
         };
         self.account().save(&a).unwrap();
     }
@@ -198,7 +199,7 @@ async fn an_old_token_is_renewed_once_and_the_new_one_kept() {
     f.reply(200, json!({ "models": [{ "slug": "gpt-6-luna", "visibility": "list" }, { "slug": "x", "visibility": "hide" }] }));
     let account = f.account();
     let renewed = tokio::join!(account.access(None), account.access(None));
-    assert!(matches!(renewed, (Ok(a), Ok(b)) if a == "access-2" && b == "access-2"));
+    assert!(matches!(renewed, (Ok(a), Ok(b)) if a.token == "access-2" && b.token == "access-2"));
     assert_eq!(f.account().models().await.unwrap(), ["gpt-6-luna"]);
     let seen = f.requests();
     assert!(seen.len() == 2 && seen[0].contains("grant_type=refresh_token") && seen[0].contains("refresh_token=refresh-1") && !seen[0].contains("scope="));
@@ -235,6 +236,7 @@ async fn refusals_of_the_plan_pause_the_queue_and_repeat_nothing() {
         (429, error("subscription_sharing_usage_limit_exceeded", "").to_string(), "429, subscription_sharing_usage_limit_exceeded, request req_1", 900),
         (200, in_stream, CHATGPT_USAGE, 900),
         (429, error("rate_limit_exceeded", "").to_string(), "slow down (429, rate_limit_exceeded, request req_1)", 30),
+        (200, String::new(), "broke off", 30),
         (503, error("subscription_sharing_usage_unavailable", "").to_string(), "at the moment", 30),
         (403, error("subscription_sharing_user_not_eligible", "").to_string(), "API key", 900),
         (400, error("subscription_sharing_unsupported_capability", "model").to_string(), "gpt-6-luna", 900),
@@ -248,9 +250,7 @@ async fn refusals_of_the_plan_pause_the_queue_and_repeat_nothing() {
         assert!(chat.paused().is_some());
     }
     // These are the job's own: retried a few times, then given up.
-    for (status, body) in
-        [(400, error("context_length_exceeded", "input").to_string()), (200, stream(&[json!({ "type": "response.incomplete" })])), (200, String::new()), (200, answered("  "))]
-    {
+    for (status, body) in [(400, error("context_length_exceeded", "input").to_string()), (200, stream(&[json!({ "type": "response.incomplete" })])), (200, answered("  "))] {
         f.reply(status, body);
         let e = f.chat().chat("s", "u").await.unwrap_err();
         assert!(!e.is::<ModelUnavailable>() && !format!("{e:#}").contains("PRIVATE"), "{e:#}");
@@ -271,8 +271,64 @@ async fn signing_out_revokes_and_deletes_the_tokens() {
     f.signed_in(3600);
     f.reply(500, "");
     assert!(!f.account().sign_out(true).await.unwrap());
+    // It is said again: with the token gone, nothing here can confirm it later.
+    assert!(!f.account().sign_out(false).await.unwrap());
     let a = f.account().account().unwrap();
     assert!(a.refresh_token.is_none() && a.client_id.is_none() && a.subject.is_none() && a.host_id == "urn:uuid:h");
+}
+
+#[tokio::test]
+async fn a_sign_out_while_the_browser_is_open_stands() {
+    let f = Fake::new().await;
+    f.account().consent().await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let account = f.account();
+    let browser = async {
+        let url = reqwest::Url::parse(&rx.await.unwrap()).unwrap();
+        let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).unwrap().1.into_owned();
+        assert!(f.account().sign_out(true).await.unwrap());
+        let claims = json!({ "iss": f.url, "aud": "oaiapp_1", "nonce": q("nonce"), "exp": chrono::Utc::now().timestamp() + 60, "sub": "user-1" });
+        let id_token = URL_SAFE_NO_PAD.encode(claims.to_string());
+        f.reply(200, json!({ "access_token": "access-1", "refresh_token": "refresh-1", "id_token": id_token, "expires_in": 3600, "scope": SCOPES }));
+        f.reply(200, json!({ "keys": [] }));
+        f.reply(200, "");
+        let _ = reqwest::get(format!("{}?state={}&code=c&client_id=oaiapp_1", q("redirect_uri"), q("state"))).await.unwrap();
+    };
+    let (done, ()) = tokio::join!(account.sign_in(|u| tx.send(u.to_string()).unwrap(), Duration::from_secs(20)), browser);
+    assert!(done.unwrap_err().to_string().contains("another command"));
+    assert!(f.account().account().unwrap().refresh_token.is_none());
+    // The access just granted is given back.
+    assert!(f.requests().last().unwrap().contains("oauth/revoke"));
+}
+
+#[tokio::test]
+async fn a_repeated_call_stays_with_its_account_and_within_its_time() {
+    let f = Fake::new().await;
+    f.signed_in(3600);
+    // Refused; by the time the token is looked up again, another account has signed in.
+    let mut other = f.account().account().unwrap();
+    (other.subject, other.access_token) = (Some("user-2".into()), Some("access-9".into()));
+    f.reply(401, "{}");
+    let (file, text) = (f.dir.join("account.json"), serde_json::to_string(&other).unwrap());
+    let seen = f.seen.clone();
+    let change = async {
+        while seen.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        std::fs::write(file, text).unwrap();
+    };
+    let chat = f.chat();
+    let (e, ()) = tokio::join!(chat.chat("s", "u"), change);
+    assert!(e.unwrap_err().is::<ModelUnavailable>());
+    assert_eq!(f.requests().iter().filter(|r| r.contains("/v1/responses")).count(), 1);
+
+    // Another process holds the file for longer than a call may take.
+    f.signed_in(0);
+    let _held = f.account().lock().await.unwrap();
+    let mut chat = f.chat();
+    chat.timeout = Duration::from_millis(100);
+    let start = Instant::now();
+    assert!(chat.chat("s", "u").await.unwrap_err().is::<ModelUnavailable>() && start.elapsed() < Duration::from_secs(5));
 }
 
 /// The RS256 example of RFC 7515, appendix A.2.

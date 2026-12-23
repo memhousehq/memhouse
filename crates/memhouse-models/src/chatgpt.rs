@@ -25,6 +25,7 @@ use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -56,6 +57,8 @@ pub struct Account {
     plan_allowed: bool,
     /// When the user agreed to background use, at MemHouse's prompt.
     pub background_consent: Option<String>,
+    /// A sign-out that OpenAI did not confirm; said again until the next sign-in.
+    revoke_unconfirmed: bool,
 }
 
 impl Account {
@@ -76,6 +79,12 @@ pub struct SignIn {
     verify: Verify,
     /// One renewal at a time in this process; [`SignIn::lock`] covers the others.
     renewing: tokio::sync::Mutex<()>,
+}
+
+/// An access token and the account it is for.
+struct Access {
+    token: String,
+    subject: Option<String>,
 }
 
 /// Why no access token can be had.
@@ -202,11 +211,19 @@ impl SignIn {
             known.subject.as_ref().is_none_or(|s| *s == subject),
             "this is another ChatGPT account than before. To change accounts, run `memhouse enrich sign-out --forget` first"
         );
-        known.client_id = Some(client_id);
+        let started_as = known.client_id.replace(client_id);
         known.subject = Some(subject);
+        let before = known.clone();
         take_tokens(&mut known, &tokens);
+        known.revoke_unconfirmed = false;
         let _lock = self.lock().await?;
-        known.background_consent = self.account()?.background_consent;
+        let now = self.account()?;
+        // Signed out, or in again, while the browser was open: that stands, not this.
+        if now.refresh_token != before.refresh_token || now.client_id != started_as || (before.background_consent.is_some() && now.background_consent.is_none()) {
+            self.revoke(&known).await;
+            anyhow::bail!("the ChatGPT sign-in was changed by another command meanwhile: try again");
+        }
+        known.background_consent = now.background_consent;
         self.save(&known)?;
         anyhow::ensure!(
             known.plan_allowed,
@@ -221,25 +238,29 @@ impl SignIn {
     pub async fn sign_out(&self, forget: bool) -> anyhow::Result<bool> {
         let _lock = self.lock().await?;
         let mut a = self.account()?;
-        let revoked = match (&a.refresh_token, &a.client_id) {
-            (Some(t), Some(c)) => {
-                let form = [("token", t.as_str()), ("token_type_hint", "refresh_token"), ("client_id", c)];
-                self.http.post(format!("{}/api/accounts/oauth/revoke", self.auth)).form(&form).send().await.is_ok_and(|r| r.status().is_success())
-            }
-            _ => true,
-        };
+        let revoked = self.revoke(&a).await && !a.revoke_unconfirmed;
         let host_id = std::mem::take(&mut a.host_id);
         let kept = if forget { Account::default() } else { Account { client_id: a.client_id, subject: a.subject, plan_allowed: a.plan_allowed, ..Default::default() } };
-        self.save(&Account { host_id, ..kept })?;
+        self.save(&Account { host_id, revoke_unconfirmed: !revoked, ..kept })?;
         Ok(revoked)
+    }
+
+    /// Whether OpenAI confirmed that the sign-in's access has ended, or there was none.
+    async fn revoke(&self, a: &Account) -> bool {
+        let (Some(t), Some(c)) = (&a.refresh_token, &a.client_id) else { return true };
+        let form = [("token", t.as_str()), ("token_type_hint", "refresh_token"), ("client_id", c)];
+        self.http.post(format!("{}/api/accounts/oauth/revoke", self.auth)).form(&form).send().await.is_ok_and(|r| r.status().is_success())
     }
 
     /// An access token that is good for a few minutes at least, renewed if it has to be or if
     /// it is `refused`, the one the service turned down.
-    async fn access(&self, refused: Option<&str>) -> Result<String, TokenError> {
+    async fn access(&self, refused: Option<&str>) -> Result<Access, TokenError> {
         let signed_out = || TokenError::SignIn(format!("not signed in to ChatGPT: {SIGN_IN_AGAIN}"));
         let local = |e: anyhow::Error| TokenError::SignIn(format!("{e:#}"));
-        let good = |a: &Account| a.access_token.clone().filter(|t| a.expires_at - RENEW_BEFORE_SECS > chrono::Utc::now().timestamp() && Some(t.as_str()) != refused);
+        let good = |a: &Account| {
+            let t = a.access_token.clone().filter(|t| a.expires_at - RENEW_BEFORE_SECS > chrono::Utc::now().timestamp() && Some(t.as_str()) != refused)?;
+            Some(Access { token: t, subject: a.subject.clone() })
+        };
         let usable = |a: &Account| if a.ready() { Ok(()) } else { Err(signed_out()) };
         let a = self.account().map_err(local)?;
         usable(&a)?;
@@ -260,7 +281,8 @@ impl SignIn {
             Ok(t) => {
                 take_tokens(&mut a, &t);
                 self.save(&a).map_err(local)?;
-                a.access_token.filter(|_| a.plan_allowed).ok_or_else(signed_out)
+                let subject = a.subject.clone();
+                a.access_token.filter(|_| a.plan_allowed).map(|token| Access { token, subject }).ok_or_else(signed_out)
             }
             Err(TokenError::SignIn(m)) => {
                 a.access_token = None;
@@ -297,7 +319,7 @@ impl SignIn {
         let token = self.access(None).await.map_err(|e| match e {
             TokenError::SignIn(m) | TokenError::Passing(m) => anyhow::anyhow!(m),
         })?;
-        let r = self.http.get(format!("{}/models", self.api)).bearer_auth(token).send().await?;
+        let r = self.http.get(format!("{}/models", self.api)).bearer_auth(token.token).send().await?;
         anyhow::ensure!(r.status().is_success(), "OpenAI's list of models answered {}", r.status());
         let v: Value = r.json().await?;
         Ok(v["models"].as_array().into_iter().flatten().filter(|m| m["visibility"] == "list").filter_map(|m| m["slug"].as_str().map(String::from)).collect())
@@ -455,7 +477,7 @@ pub struct ChatGpt {
     model: String,
     extra: Option<Value>,
     timeout: Duration,
-    account: SignIn,
+    account: Arc<SignIn>,
     throttle: Throttle,
 }
 
@@ -470,7 +492,7 @@ impl ChatGpt {
             model: cfg.model.clone(),
             extra: cfg.extra.clone(),
             timeout: Duration::from_secs(cfg.subscription.timeout_secs.max(1)),
-            account,
+            account: Arc::new(account),
             throttle: Throttle::new(cfg.subscription.max_calls_per_hour),
         })
     }
@@ -489,13 +511,17 @@ impl ChatGpt {
 
     async fn call(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         let body = self.body(system, user);
-        let mut refused: Option<String> = None;
+        // One deadline for the whole call: renewing the token, the request and its repetition.
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let mut refused: Option<Access> = None;
         loop {
-            let token = self.account.access(refused.as_deref()).await.map_err(|e| match e {
-                TokenError::SignIn(m) => self.throttle.pause(m, PAUSE),
-                TokenError::Passing(m) => self.throttle.back_off(m),
-            })?;
-            let sent = self.account.http.post(format!("{}/responses", self.account.api)).timeout(self.timeout).bearer_auth(&token).json(&body).send().await;
+            let access = self.access(refused.as_ref(), deadline).await?;
+            if refused.as_ref().is_some_and(|r| r.subject != access.subject) {
+                // The text was on its way under one account; another gets it as a call of its own.
+                return Err(self.throttle.back_off("the ChatGPT account was changed during a call".into()));
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let sent = self.account.http.post(format!("{}/responses", self.account.api)).timeout(left).bearer_auth(&access.token).json(&body).send().await;
             let r = match sent {
                 Ok(r) => r,
                 Err(e) if e.is_timeout() => anyhow::bail!("chatgpt gave no answer in {} s", self.timeout.as_secs()),
@@ -504,14 +530,14 @@ impl ChatGpt {
             let status = r.status();
             let request_id = r.headers().get("x-request-id").and_then(|h| h.to_str().ok()).map(plain).unwrap_or_default();
             if status.as_u16() == 401 && refused.is_none() {
-                refused = Some(token);
+                refused = Some(access);
                 continue;
             }
             let text = r.text().await.map_err(|e| {
                 if e.is_timeout() {
                     anyhow::anyhow!("chatgpt gave no answer in {} s", self.timeout.as_secs())
                 } else {
-                    anyhow::anyhow!("chatgpt's answer broke off")
+                    self.throttle.back_off("OpenAI's answer broke off".into())
                 }
             })?;
             if !status.is_success() {
@@ -519,6 +545,20 @@ impl ChatGpt {
                 return Err(self.refusal(Refusal { status: status.as_u16(), code: error_code(&v).unwrap_or_default(), param: param(&v["error"]), request_id }));
             }
             return read_stream(&text).map_err(|r| self.refusal(Refusal { request_id, ..r }));
+        }
+    }
+
+    /// An access token, waited for until `deadline`. A renewal that takes longer goes on by
+    /// itself: its refresh token works once, so the new one must still be saved.
+    async fn access(&self, refused: Option<&Access>, deadline: tokio::time::Instant) -> anyhow::Result<Access> {
+        let (account, refused) = (self.account.clone(), refused.map(|a| a.token.clone()));
+        let renewal = tokio::spawn(async move { account.access(refused.as_deref()).await });
+        match tokio::time::timeout_at(deadline, renewal).await {
+            Ok(Ok(Ok(a))) => Ok(a),
+            Ok(Ok(Err(TokenError::SignIn(m)))) => Err(self.throttle.pause(m, PAUSE)),
+            Ok(Ok(Err(TokenError::Passing(m)))) => Err(self.throttle.back_off(m)),
+            Ok(Err(_)) => anyhow::bail!("renewing the ChatGPT sign-in failed"),
+            Err(_) => Err(self.throttle.back_off("OpenAI's sign-in service is slow to answer".into())),
         }
     }
 
@@ -534,6 +574,7 @@ impl ChatGpt {
             )),
             // Too many requests at once, not a used-up plan.
             (429, _) => self.throttle.back_off(format!("OpenAI asks to slow down ({details})")),
+            (_, "broken_off") => self.throttle.back_off("OpenAI's answer broke off".into()),
             (_, "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" | "server_error") | (500..=599, _) => {
                 self.throttle.back_off("ChatGPT plan use is not available at the moment".into())
             }

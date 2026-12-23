@@ -36,10 +36,12 @@ impl Throttle {
 
     /// Take one call from the hour's allowance.
     pub fn admit(&self, who: &str) -> anyhow::Result<()> {
-        if let Some(retry_after) = self.paused() {
+        // One lock for the check and the reservation, so callers at once can't share the last call.
+        let mut s = self.state.lock().expect("throttle");
+        if let Some(retry_after) = self.wait(&mut s) {
             return Err(ModelUnavailable { reason: format!("{who} is paused"), retry_after }.into());
         }
-        self.state.lock().expect("throttle").calls.push_back(Instant::now());
+        s.calls.push_back(Instant::now());
         Ok(())
     }
 
@@ -66,8 +68,11 @@ impl Throttle {
     }
 
     pub fn paused(&self) -> Option<Duration> {
+        self.wait(&mut self.state.lock().expect("throttle"))
+    }
+
+    fn wait(&self, s: &mut State) -> Option<Duration> {
         let now = Instant::now();
-        let mut s = self.state.lock().expect("throttle");
         let limit = s.paused_until.and_then(|t| t.checked_duration_since(now)).filter(|d| !d.is_zero());
         while s.calls.front().is_some_and(|t| now.duration_since(*t) >= HOUR) {
             s.calls.pop_front();
@@ -90,5 +95,15 @@ mod tests {
         assert!(t.paused().is_some() && t.admit("x").is_err());
         t.succeeded();
         assert_eq!(wait(t.back_off("down".into())), 30);
+    }
+
+    #[test]
+    fn callers_at_once_do_not_exceed_the_cap() {
+        let t = Throttle::new(5);
+        let admitted: usize = std::thread::scope(|s| {
+            let calls: Vec<_> = (0..16).map(|_| s.spawn(|| usize::from(t.admit("x").is_ok()))).collect();
+            calls.into_iter().map(|c| c.join().unwrap()).sum()
+        });
+        assert_eq!(admitted, 5);
     }
 }

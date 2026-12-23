@@ -51,6 +51,9 @@ pub async fn run(cfg_path: Option<&Path>, cmd: EnrichCmd) -> anyhow::Result<()> 
     match cmd {
         EnrichCmd::Use { provider, model, command, yes } => {
             check_provider(&provider)?;
+            if let Some(m) = &model {
+                anyhow::ensure!(!m.trim().is_empty() && !m.starts_with('-'), "{m:?} is not a model name");
+            }
             for line in harness::terms_lines(&provider) {
                 println!("{line}");
             }
@@ -288,9 +291,17 @@ fn use_provider(text: &str, provider: &str, model: Option<&str>, command: &[Stri
             llm.insert("model", toml_edit::value(m));
         }
     }
+    // Another model of the same provider: its program and limits stay as they were set.
+    let mut cli = Table::new();
+    if let Some(old) = enrich.get("llm").filter(|l| l.get("provider").and_then(Item::as_str) == Some(provider)) {
+        for (k, v) in old.get("subscription").and_then(Item::as_table_like).into_iter().flat_map(|t| t.iter()) {
+            cli.insert(k, v.clone());
+        }
+    }
     if !command.is_empty() {
-        let mut cli = Table::new();
         cli.insert("command", toml_edit::value(Value::Array(command.iter().map(String::as_str).collect::<Array>())));
+    }
+    if !cli.is_empty() {
         llm.insert("subscription", Item::Table(cli));
     }
     let comment: String = harness::terms_lines(provider).iter().map(|l| format!("# {l}\n")).collect();
@@ -338,6 +349,11 @@ mod tests {
         let again = use_provider(&out, "claude-code", None, &[]).unwrap();
         assert_eq!((again.matches("Terms of use").count(), again.matches("[enrich.llm]").count()), (1, 1), "{again}");
         assert_eq!(cfg(&again).enrich.llm.model, "haiku");
+        // Another model alone keeps the program and the limits; another provider does not.
+        let limited = out.replace("[enrich.llm.subscription]", "[enrich.llm.subscription]\nmax_calls_per_hour = 7");
+        let model = cfg(&use_provider(&limited, "codex", Some("other"), &[]).unwrap()).enrich.llm;
+        assert_eq!((model.model.as_str(), model.subscription.command.len(), model.subscription.max_calls_per_hour), ("other", 1, 7));
+        assert!(cfg(&again).enrich.llm.subscription.command.is_empty());
         // An inline table, as in the README.
         let inline = use_provider("[enrich]\nenabled = false\nllm = { model = \"x\", api_key_env = \"K\" }\nmax_cost_usd = 2.0\n", "copilot", None, &[]).unwrap();
         assert_eq!((cfg(&inline).enrich.llm.provider.as_str(), cfg(&inline).enrich.max_cost_usd), ("copilot", 2.0));

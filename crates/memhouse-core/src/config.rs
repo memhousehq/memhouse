@@ -713,10 +713,15 @@ fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig,
 }
 
 impl EnrichConfig {
+    /// Whether a model that can be called, the large one included, runs on a subscription.
+    pub fn uses_subscription(&self) -> bool {
+        self.llm.is_subscription() || (self.escalate && self.large_llm.is_subscription())
+    }
+
     /// The workers this process starts. One for a subscription: `workers` is meant
     /// for an API endpoint, and a personal plan is not one to send parallel jobs to.
     pub fn effective_workers(&self) -> usize {
-        if self.llm.is_subscription() {
+        if self.uses_subscription() {
             self.workers.min(1)
         } else {
             self.workers

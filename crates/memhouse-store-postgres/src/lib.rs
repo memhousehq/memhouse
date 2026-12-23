@@ -3486,14 +3486,15 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn enrich_release(&self, id: i64, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
+    async fn enrich_release(&self, id: i64, attempt: i32, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE mh_enrich_job SET error = $2, locked_until = NULL, status = 'pending', attempts = greatest(attempts - 1, 0), \
-               run_after = now() + make_interval(secs => $3) WHERE id = $1 AND status = 'running'",
+               run_after = now() + make_interval(secs => $3) WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
         .bind(reason)
         .bind(delay_secs as f64)
+        .bind(attempt)
         .execute(&self.pool)
         .await?;
         Ok(())
