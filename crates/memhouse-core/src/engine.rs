@@ -388,16 +388,17 @@ impl Engine {
         span: tracing::Span,
         fut: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
-        let (r, outcome) = Self::observed(op, span, fut).await;
+        let start = Instant::now();
+        let r = fut.instrument(span.clone()).await;
+        let outcome = Self::observed(op, &span, start, &r);
         self.meter_op(who.0, who.1.as_deref().unwrap_or("api"), op, outcome);
         r
     }
 
-    /// [`Self::traced`] without the usage meter; returns the outcome's name as well.
-    async fn observed<T>(op: &'static str, span: tracing::Span, fut: impl std::future::Future<Output = anyhow::Result<T>>) -> (anyhow::Result<T>, &'static str) {
-        let start = Instant::now();
-        let r = fut.instrument(span.clone()).await;
-        let outcome = match &r {
+    /// Record how an operation ended on its span and in the metrics (not in the usage meter).
+    /// Returns the outcome's name.
+    fn observed<T>(op: &'static str, span: &tracing::Span, start: Instant, r: &anyhow::Result<T>) -> &'static str {
+        let outcome = match r {
             Ok(_) => "ok",
             Err(e) => {
                 span.record("otel.status_code", "ERROR");
@@ -406,7 +407,7 @@ impl Engine {
         };
         metrics::inc("memhouse_operations_total", &[("op", op), ("outcome", outcome)], 1.0);
         metrics::observe("memhouse_operation_duration_seconds", &[("op", op)], start.elapsed().as_secs_f64());
-        (r, outcome)
+        outcome
     }
 
     fn keep_recent(&self, r: RecallRecord) {
@@ -1993,7 +1994,9 @@ impl Engine {
         let span = Self::write_span("memhouse.forget", &policy, &req.actor, &req.subject);
         // Deletion never asks the budget or the quota (ECON-06).
         let (actor, erases) = (req.actor.clone(), req.all && !req.dry_run);
-        let (r, outcome) = Self::observed("forget", span, self.forget_untraced(req)).await;
+        let start = Instant::now();
+        let r = self.forget_untraced(req).instrument(span.clone()).await;
+        let outcome = Self::observed("forget", &span, start, &r);
         // Nothing is counted for a tenant that was just erased, its erasure included.
         if !(erases && r.is_ok()) {
             self.meter_op(&tenant, actor.as_deref().unwrap_or("api"), "forget", outcome);
