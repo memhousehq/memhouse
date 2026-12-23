@@ -199,8 +199,9 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
     };
     if answered.swap(true, Ordering::SeqCst) {
         // The watchdog is answering, from a thread of its own, and then ends the process: a
-        // return from here would end it before the answer is written.
-        tokio::time::sleep(2 * FLUSH_AT_LEAST).await;
+        // return from here would end it before the answer is written. The wait is not timed
+        // against the watchdog's: its end only means that the watchdog itself was lost.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         return Ok(());
     }
     answer(result, format);
