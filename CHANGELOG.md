@@ -501,3 +501,7 @@ path from 0.x data other than export and import.
   question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
   off by default) a recall that names no `k` returns that many more memories for such a
   question.
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. The `redact` list gains the template's
+  categories and loses none, also when the template changes.
