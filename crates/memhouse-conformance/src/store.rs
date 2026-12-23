@@ -2218,7 +2218,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     // Consolidation (G25; MEM-06): which event has which summary.
     {
         use chrono::{Duration, SubsecRound, Utc};
-        use memhouse_core::consolidation::{KeepOut, ReadEvent, Rollback, AGENT, MARK};
+        use memhouse_core::consolidation::{KeepOut, ReadEvent, Rollback, AGENT, MARK, RECORD};
         use memhouse_core::intake::{AuditEntry, IntakeWrite};
         let cons = format!("{tenant}-cons");
         let t = cons.as_str();
@@ -2258,7 +2258,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 };
                 let summary = |subject: &str, of: &[Uuid]| {
                     let s = event(subject, "A summary.", 0, &|m| {
-                        m.metadata = serde_json::json!({ "derived": true, "source_ids": of, MARK: { "sources": of.len() } });
+                        m.metadata = serde_json::json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": of.len() } });
                         m.provenance.agent = Some(AGENT.into());
                     });
                     IntakeWrite { tenant: cons.clone(), records: vec![s], requires: of.to_vec(), consolidates: read(of), ..Default::default() }
@@ -2467,17 +2467,25 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             (serde_json::json!({ MARK: "weekly" }), Some(AGENT)),
                             (serde_json::json!({ MARK: { "by": "ops" } }), None),
                             (serde_json::json!({ MARK: { "sources": 2 } }), Some(AGENT)),
-                            (serde_json::json!({ MARK: { "sources": 2 }, "source_ids": [Uuid::new_v4()] }), None),
+                            (serde_json::json!({ MARK: { "sources": 2 }, "source_ids": [Uuid::new_v4()] }), Some(AGENT)),
+                            (serde_json::json!({ MARK: { "record": RECORD, "sources": 2 }, "source_ids": [Uuid::new_v4()] }), None),
                         ];
                         for (metadata, agent) in own {
                             let s = "kit:cons-other";
-                            let n = event(s, "An ordinary record.", 200, &|m| {
-                                m.status = MemoryStatus::Expired;
-                                m.metadata = metadata.clone();
-                                m.provenance.agent = agent.map(Into::into);
-                            });
-                            let id = n.memory.id;
-                            store.insert(&[n]).await?;
+                            let with = |status: MemoryStatus| {
+                                event(s, "An ordinary record.", 200, &|m| {
+                                    m.status = status;
+                                    m.metadata = metadata.clone();
+                                    m.provenance.agent = agent.map(Into::into);
+                                })
+                            };
+                            // A committed one is not withdrawn for a source that is not here.
+                            let (n, live) = (with(MemoryStatus::Expired), with(MemoryStatus::Committed));
+                            let (id, live_id) = (n.memory.id, live.memory.id);
+                            store.insert(&[n, live]).await?;
+                            if status(live_id).await? != Some(MemoryStatus::Committed) {
+                                failed.push("an ordinary record was withdrawn");
+                            }
                             if store.consolidation_drop_withdrawn(t, 10).await? != 0 || status(id).await?.is_none() {
                                 failed.push("an ordinary record was swept");
                             }

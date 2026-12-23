@@ -6,7 +6,7 @@ use crate::records::{audit_in, ledger_deleted};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{marks_summary, unmark_audit, unmarked, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED, MARK};
+use memhouse_core::consolidation::{marks_summary, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED};
 use memhouse_core::format::RecordLine;
 use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
@@ -153,23 +153,6 @@ pub(crate) fn sources_unchanged(c: &Connection, w: &IntakeWrite) -> anyhow::Resu
     Ok(there as usize == w.consolidates.len() && w.requires.len() == w.consolidates.len())
 }
 
-/// Part of the upgrade to version 16: a record an older build stored that looks like a summary
-/// is an ordinary one, and stays so (`unmarked`).
-pub(crate) fn unmark_older_records(c: &Connection) -> anyhow::Result<()> {
-    let found = rows(
-        c,
-        &format!("SELECT {COLS} FROM mh_memory m WHERE m.prov_agent = ?1 AND m.kind = 'episodic' AND json_type(m.metadata, '$.{MARK}') IS NOT NULL ORDER BY m.id"),
-        [AGENT],
-        memory_of,
-    )?;
-    for m in found {
-        let Some(metadata) = unmarked(m.kind, &m.provenance, &m.metadata) else { continue };
-        exec(c, "UPDATE mh_memory SET metadata = ?3 WHERE tenant = ?1 AND id = ?2", params![m.tenant, m.id.to_string(), metadata.to_string()])?;
-        audit(c, &m.tenant, &unmark_audit(&m.subject, m.id))?;
-    }
-    Ok(())
-}
-
 fn audit(c: &Connection, tenant: &str, a: &AuditEntry) -> anyhow::Result<()> {
     audit_in(c, &a.actor, &a.action, tenant, a.subject.as_deref(), a.memory_id, &a.detail)
 }
@@ -293,7 +276,7 @@ impl SqliteStore {
             &tx,
             &format!(
                 "SELECT m.id, m.subject, m.status FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') \
-                 AND m.prov_agent = 'consolidate' AND json_type(m.metadata, '$.consolidation.sources') IN ('integer', 'real') AND json_type(m.metadata, '$.source_ids') = 'array' \
+                 AND m.prov_agent = 'consolidate' AND json_extract(m.metadata, '$.consolidation.record') = 'memhouse-summary-v16' AND json_type(m.metadata, '$.source_ids') = 'array' \
                  AND NOT {HELD_SQL} LIMIT ?2"
             ),
             params![tenant, limit as i64],
