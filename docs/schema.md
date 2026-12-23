@@ -403,8 +403,10 @@ content and no query text. None of it is exported in the Memory Format; all of i
   write refused at the storage quota); each is set once, with its audit event in the same
   transaction, and cleared by a change of the tenant's budget.
 - **Budget reservation** `{id, tenant, period_start, amount_micro_usd, purpose, created_at,
-  expires_at}`: the largest cost of a model call in flight. Removed when the call settles;
-  charged in full to its period and removed once `expires_at` has passed.
+  expires_at, lapsed_at}`: the largest cost of a model call in flight. Removed when the call
+  settles. Once `expires_at` has passed it is charged in full to its period and marked with
+  `lapsed_at`: no longer open, but kept for a day, so that a settlement that comes late can
+  replace that charge by the real cost.
 - **`deferred_reason`** on an extraction job (`mh_enrich_job`): why the tenant's budget or
   storage quota put the job back to wait. Set when it is put back, cleared when it is claimed
   again; a pending job that has one is counted as `deferred`, not `pending`.

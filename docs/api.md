@@ -1588,7 +1588,6 @@ Every error is JSON with a stable `code` and a message for people:
 | 409 | `conflict` | an idempotency key reused for a different request; revising a version that is no longer current; a process still on the embedding model the database left (`memhouse reembed`) |
 | 500 | `internal` | database or model failure; the message says which |
 | 503 | `unavailable` | a write could not be queued (the database is down): nothing was stored; retry after `Retry-After` (1.4). Also any request whose credential could not be checked because the store did not answer (1.10): nothing was done, and the key, token or session is as valid as before |
-
 | 507 | `quota_exceeded` | since 1.17: the tenant's [storage quota](economics.md#the-storage-quota) is reached, so a write (`remember`, `ingest`, `revise`, `promote`) stored nothing. Reads and deletions work; delete records, or have the quota raised |
 
 Branch on `code`, never on the message: messages may be reworded in any release, codes only

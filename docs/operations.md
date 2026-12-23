@@ -384,7 +384,7 @@ stateDiagram-v2
 
 ```bash
 curl -s localhost:7077/v1/enrich/status -H "authorization: Bearer $KEY"
-# {"pending":12,"running":8,"done":20341,"failed":0}
+# {"pending":12,"running":8,"done":20341,"failed":0,"deferred":0}
 ```
 
 ```sql
@@ -782,7 +782,7 @@ the usage report then shows `unpriced_calls`, and its cost is not the whole spen
 
 | Metric | Labels | |
 |---|---|---|
-| `memhouse_budget_tenants` | stage: soft, lowered, capped, quota | tenants at or past each stage in the current period, as of this process's last flush. A tenant at the cap is counted in all three spend stages |
+| `memhouse_budget_tenants` | stage: soft, lowered, capped, quota | tenants at or past each stage in the current period, as of this process's last flush: by spent and reserved money, and by what is stored then (`quota`: of the tenants that had a write refused in the period, those still at their quota). A tenant at the cap is counted in all three spend stages |
 | `memhouse_budget_refusals_total` | purpose, tier | model calls not made because a budget refused them |
 | `memhouse_budget_reservations_expired_total` | | reservations never settled and charged in full: a process died between a model call and its settlement |
 | `memhouse_quota_refusals_total` | | writes refused at a storage quota |
@@ -1053,7 +1053,7 @@ Full reference: [languages.md](languages.md).
 | Liveness of a running server | `memhouse health` (or `--url http://host:7077`): asks `/health`, exits non-zero when there is no answer; the container image's health check |
 | Volumes | `GET /v1/stats`: memories, quarantined, superseded, subjects, audit events |
 | Write pipeline backlog | `memhouse_intake_proposals{state}` and `memhouse_intake_lag_seconds` on `/metrics`: alert if the lag stays above a few seconds or `dead` > 0 (see [Write pipeline](#write-pipeline)) |
-| Enrichment backlog | `GET /v1/enrich/status`: alert if `pending` keeps growing or `failed` > 0 |
+| Enrichment backlog | `GET /v1/enrich/status`: alert if `pending` keeps growing or `failed` > 0, and watch `deferred`: sessions a tenant's budget or storage quota keeps waiting. They are in neither of the other two, so a tenant at its cap can have unread sessions with `pending` at 0 ([Usage and budgets](#usage-and-budgets)) |
 | Audit integrity | `memhouse audit --verify`, daily (cron) |
 | Recall latency | `memhouse_recall_stage_duration_seconds` (embed, search, rerank, total) on `/metrics`; also `took_ms`, `embed_ms`, `search_ms` in every response |
 | Everything else | `GET /metrics` (Prometheus) and OTLP traces: see [below](#traces-metrics-and-recall-explanations) |
@@ -1180,7 +1180,7 @@ like the memories themselves.
 | `extension "vector" is not available` | Install pgvector on the database server (`postgresql-17-pgvector`), or use the `pgvector/pgvector` image. |
 | `401 … (send Authorization: Bearer <key or token>)` | The message names the reason: `no credential`, `unknown key`, `revoked key`, `expired key`, `expired token`, `disabled principal`. Use the client's own key (`memhouse key create <principal>`), or the bootstrap key from `memhouse key`. Every refusal is in the audit log as `auth.failed`. |
 | `507 quota_exceeded` on writes | The tenant is at its storage quota: `memhouse budget show --tenant <t>`. Raise it or delete records ([Usage and budgets](#usage-and-budgets)). |
-| Extraction jobs `deferred` | The tenant's model budget for the period is used up. Raise it (`memhouse budget set`), or wait for the next period. |
+| Extraction jobs `deferred` | The tenant's model budget for the period is used up, or the tenant is at its storage quota: `memhouse budget show --tenant <tenant>` shows both, and `mh_enrich_job.deferred_reason` has the reason of each job. Raise the limit (`memhouse budget set`), and the jobs run at once; or wait for the next period (budget), or delete records (quota: the jobs try again every hour). |
 | `403 forbidden` | The credential is valid but may not do this: the message says which rule (permission, tenant, subject, label, user, scope). `GET /v1/whoami` shows what the key may do. |
 | An agent says "MEMHOUSE_MCP_KEY was refused" or "needs the agent's key" | Run `memhouse connect <agent>` again: it creates the agent's principal and a fresh key and writes it into the agent's MCP config. |
 | An agent's memories stay `candidate` | `[access] admission = "review"`: commit them with `POST /v1/review`, or grant the agent direct commits with `memhouse principal add agent:<name> --commit`. |

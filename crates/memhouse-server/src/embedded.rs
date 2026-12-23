@@ -117,6 +117,13 @@ impl Background {
         self.stop.store(true, Ordering::Relaxed);
         // It checks no flag: it sleeps an hour between passes. Cancelled first, so that the
         // grace period is the workers' alone.
+        // A flush of the usage meter that is under way is let finish first (within the grace
+        // period): cancelled while it writes, its counts would be lost.
+        let meter = self.meter.as_ref().map(|e| e.meter.clone());
+        let quiet = match &meter {
+            Some(m) => tokio::time::timeout(self.grace, m.quiet()).await.ok(),
+            None => None,
+        };
         for timer in &self.timers {
             timer.abort();
         }
@@ -129,6 +136,7 @@ impl Background {
             }
             self.timers.pop();
         }
+        drop(quiet);
         // A handle leaves the list only once its task has ended (a handle must not be awaited
         // again after that), so dropping this future loses none.
         let deadline = tokio::time::Instant::now() + self.grace;

@@ -570,7 +570,8 @@ CREATE TABLE IF NOT EXISTS mh_budget_reservation (
   amount_micro_usd INTEGER NOT NULL CHECK (amount_micro_usd >= 0),
   purpose          TEXT NOT NULL,
   created_at       INTEGER NOT NULL,
-  expires_at       INTEGER NOT NULL
+  expires_at       INTEGER NOT NULL,
+  lapsed_at        INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_budget_reservation_period_idx ON mh_budget_reservation (tenant, period_start);
 CREATE INDEX IF NOT EXISTS mh_budget_reservation_expiry_idx ON mh_budget_reservation (expires_at);
