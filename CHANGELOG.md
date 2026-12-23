@@ -492,3 +492,7 @@ path from 0.x data other than export and import.
     re-embedded once: without the prefix, then with it.
   - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
     `reembed_gate` are new.
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. The `redact` list gains the template's
+  categories and loses none, also when the template changes.
