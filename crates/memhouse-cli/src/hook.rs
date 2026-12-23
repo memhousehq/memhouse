@@ -170,7 +170,7 @@ async fn file_hook(cfg_path: &Option<PathBuf>, event: HookEvent, a: &FileArgs, f
 /// line on stderr. Only the installer reports an error as a command does.
 pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()> {
     let began = std::time::Instant::now();
-    let answered = match &cmd {
+    let (answered, dog) = match &cmd {
         HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => watchdog(a.reach.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
         HookCmd::PostCommit { reach, .. } => watchdog(reach.timeout_ms, Format::Text),
         HookCmd::InstallGit { .. } => Default::default(),
@@ -199,9 +199,11 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
     };
     if answered.swap(true, Ordering::SeqCst) {
         // The watchdog is answering, from a thread of its own, and then ends the process: a
-        // return from here would end it before the answer is written. The wait is not timed
-        // against the watchdog's: its end only means that the watchdog itself was lost.
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        // return from here would end it before the answer is written. So this waits for that
+        // thread, with no time of its own: the join returns only if the thread panicked.
+        if let Some(dog) = dog {
+            let _ = dog.join();
+        }
         return Ok(());
     }
     answer(result, format);
@@ -229,10 +231,10 @@ fn answer(result: anyhow::Result<String>, format: Format) {
 /// [`run`] are timers: they fire when the work yields, and a Lite store does not while it waits
 /// for a lock another process holds on its file (up to ten seconds). Ending is safe at any
 /// moment: what a transaction had not committed is rolled back.
-fn watchdog(timeout_ms: u64, format: Format) -> Arc<AtomicBool> {
+fn watchdog(timeout_ms: u64, format: Format) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
     let answered = Arc::new(AtomicBool::new(false));
     let seen = answered.clone();
-    std::thread::spawn(move || {
+    let dog = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(timeout_ms) + 2 * FLUSH_AT_LEAST);
         if !seen.swap(true, Ordering::SeqCst) {
             // Written by a thread of its own: an output that is closed (the write panics) or
@@ -246,7 +248,7 @@ fn watchdog(timeout_ms: u64, format: Format) -> Arc<AtomicBool> {
         }
         std::process::exit(0);
     });
-    answered
+    (answered, Some(dog))
 }
 
 /// The time a hook gives its usage counts when its deadline has passed.
