@@ -147,6 +147,62 @@
         ],
         "type": "object"
       },
+      "AgentUsage": {
+        "description": "The counts of a tenant, or of one of its agents, in a window.",
+        "properties": {
+          "estimates": {
+            "$ref": "#/components/schemas/Estimates"
+          },
+          "model": {
+            "items": {
+              "$ref": "#/components/schemas/ModelSpend"
+            },
+            "type": "array"
+          },
+          "model_cost_usd": {
+            "description": "The sum of `model[].cost_usd`.",
+            "format": "double",
+            "type": "number"
+          },
+          "operations": {
+            "items": {
+              "$ref": "#/components/schemas/OpCount"
+            },
+            "type": "array"
+          },
+          "principal": {
+            "description": "The principal, or the name of the background work (`enrich`).",
+            "type": "string"
+          },
+          "recalls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens_injected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unpriced_calls": {
+            "description": "The sum of `model[].unpriced_calls`: when it is not 0, `model_cost_usd` is not the whole spend.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "principal",
+          "operations",
+          "model",
+          "model_cost_usd",
+          "unpriced_calls",
+          "recalls",
+          "tokens_injected",
+          "estimates"
+        ],
+        "type": "object"
+      },
       "Approver": {
         "description": "Who commits a candidate of a type.",
         "oneOf": [
@@ -211,6 +267,66 @@
           "detail",
           "prev_hash",
           "hash"
+        ],
+        "type": "object"
+      },
+      "BudgetState": {
+        "description": "Budget and quota state of a tenant, now.",
+        "properties": {
+          "capped_since": {
+            "description": "Since when no model is called; absent when the cap is not reached.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deferred_jobs": {
+            "description": "Extraction jobs waiting for the next period or for room under the storage quota.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "deferring_since": {
+            "description": "Since when deferrable work (consolidation) is deferred; absent when it is not.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lowered_since": {
+            "description": "Since when the large model is not used; absent when it is.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "period_end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "period_start": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/QuotaState"
+          },
+          "spend": {
+            "$ref": "#/components/schemas/SpendState"
+          },
+          "stage": {
+            "$ref": "#/components/schemas/Stage"
+          }
+        },
+        "required": [
+          "period_start",
+          "period_end",
+          "spend",
+          "stage",
+          "deferred_jobs",
+          "quota"
         ],
         "type": "object"
       },
@@ -386,6 +502,12 @@
       },
       "EnrichStatus": {
         "properties": {
+          "deferred": {
+            "default": 0,
+            "description": "Jobs put back to wait by the tenant's budget or storage quota (ECON-06, since 1.17):\nnot counted in `pending` while they wait.",
+            "format": "int64",
+            "type": "integer"
+          },
           "done": {
             "format": "int64",
             "type": "integer"
@@ -473,8 +595,94 @@
             "const": "unavailable",
             "description": "A dependency is down for now (the intake queue, the database): retry later (503, with\n`Retry-After`). Nothing was written (PERF-07).",
             "type": "string"
+          },
+          {
+            "const": "quota_exceeded",
+            "description": "The tenant's storage quota is reached: new writes are refused until records are\ndeleted or the quota is raised (507). Reads and deletions work (ECON-06).",
+            "type": "string"
           }
         ]
+      },
+      "EstimateInputs": {
+        "description": "The inputs of the estimates, so a reader can recompute them.",
+        "properties": {
+          "avoided_tokens_cap": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "capped_recalls": {
+            "description": "Recalls whose estimate was cut at `avoided_tokens_cap`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recalls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_tokens": {
+            "description": "Tokens of the material the returned memories stand for.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens_injected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turn_min_age_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recalls",
+          "tokens_injected",
+          "source_tokens",
+          "capped_recalls",
+          "avoided_tokens_cap",
+          "turn_min_age_secs"
+        ],
+        "type": "object"
+      },
+      "Estimates": {
+        "description": "Estimated value (ECON-01). These are estimates from counts, not measurements: the\ncomparison with a no-memory holdout is ECON-02.",
+        "properties": {
+          "estimate": {
+            "description": "Always `true`: the two numbers below are estimates.",
+            "type": "boolean"
+          },
+          "inputs": {
+            "$ref": "#/components/schemas/EstimateInputs"
+          },
+          "method": {
+            "type": "string"
+          },
+          "tokens_avoided": {
+            "description": "Per recall: source tokens minus tokens injected, floored at 0, cut at the cap; summed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "turns_avoided": {
+            "description": "Recalls that returned a committed memory from outside the recall's own session.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "estimate",
+          "tokens_avoided",
+          "turns_avoided",
+          "inputs",
+          "method"
+        ],
+        "type": "object"
       },
       "EvalMetrics": {
         "description": "The quality metrics of a replay, each 0 to 1; `None` when the suite has nothing to measure it\non (no question, no correction, no plan).",
@@ -2119,6 +2327,90 @@
         "required": [
           "role",
           "content"
+        ],
+        "type": "object"
+      },
+      "ModelSpend": {
+        "description": "Model spend of one purpose and tier in a usage report.",
+        "properties": {
+          "calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost_usd": {
+            "description": "The cost of the calls that had one.",
+            "format": "double",
+            "type": "number"
+          },
+          "failed_calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "input_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "output_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "purpose": {
+            "description": "`enrichment`, `classification` or `consolidation`.",
+            "type": "string"
+          },
+          "refused_calls": {
+            "description": "Calls the budget refused: not made.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tier": {
+            "description": "`small` or `large`.",
+            "type": "string"
+          },
+          "unpriced_calls": {
+            "description": "Calls whose cost is not known: it is not in `cost_usd`; the budget\ncharged each at its reservation.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "purpose",
+          "tier",
+          "calls",
+          "input_tokens",
+          "output_tokens",
+          "cost_usd",
+          "unpriced_calls",
+          "failed_calls",
+          "refused_calls"
+        ],
+        "type": "object"
+      },
+      "OpCount": {
+        "properties": {
+          "count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "op": {
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`ok` or an error code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "outcome",
+          "count"
         ],
         "type": "object"
       },
@@ -3987,6 +4279,52 @@
         ],
         "type": "object"
       },
+      "QuotaState": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exceeded": {
+            "description": "New writes are refused now.",
+            "type": "boolean"
+          },
+          "max_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_records": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "records": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "refused_since": {
+            "description": "When a write was first refused in this period.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "records",
+          "bytes",
+          "exceeded"
+        ],
+        "type": "object"
+      },
       "RankFeatures": {
         "description": "What a hit's final score was combined from (HYB-05), each before its policy weight.",
         "properties": {
@@ -5428,6 +5766,114 @@
         ],
         "type": "object"
       },
+      "SpendState": {
+        "description": "The tenant's spend budget in the current period.",
+        "properties": {
+          "calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expired_usd": {
+            "description": "Of `spent_usd`: reservations never settled, charged in full.",
+            "format": "double",
+            "type": "number"
+          },
+          "failed_calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit_source": {
+            "description": "Where the limit comes from: `tenant`, `default` or `unlimited`.",
+            "type": "string"
+          },
+          "limit_usd": {
+            "description": "The cap in USD; absent when the tenant has no limit.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "lower_tier_pct": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused_calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reserved_usd": {
+            "description": "Reserved for calls in flight.",
+            "format": "double",
+            "type": "number"
+          },
+          "soft_pct": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spent_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "unpriced_calls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "used_pct": {
+            "description": "Spent and reserved, as a percentage of the limit.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "limit_source",
+          "spent_usd",
+          "reserved_usd",
+          "expired_usd",
+          "soft_pct",
+          "lower_tier_pct",
+          "calls",
+          "unpriced_calls",
+          "failed_calls",
+          "refused_calls"
+        ],
+        "type": "object"
+      },
+      "Stage": {
+        "description": "Where a tenant's spend stands in its period.",
+        "oneOf": [
+          {
+            "enum": [
+              "normal"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "soft",
+            "description": "At or past the soft threshold: deferrable work waits for the next period.",
+            "type": "string"
+          },
+          {
+            "const": "lowered",
+            "description": "At or past `lower_tier_pct`: the large model is not used.",
+            "type": "string"
+          },
+          {
+            "const": "capped",
+            "description": "At the cap: no model is called for the tenant.",
+            "type": "string"
+          }
+        ]
+      },
       "Statement": {
         "description": "What a statement asserts, as the write gate reads it (QUAL-02). Plans and speculation stay\ncandidates until confirmed or expired (PR-7); a correction supersedes what it corrects.",
         "oneOf": [
@@ -5520,6 +5966,34 @@
           "subjects",
           "audit_events",
           "by_kind"
+        ],
+        "type": "object"
+      },
+      "StorageUsage": {
+        "properties": {
+          "bytes": {
+            "description": "Bytes of the records' content, not the size of the database on disk.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "records": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sampled_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "source": {
+            "description": "`live` (read for this report) or `sample` (the last sample of the window).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "records",
+          "bytes",
+          "sampled_at",
+          "source"
         ],
         "type": "object"
       },
@@ -6248,6 +6722,142 @@
           }
         ]
       },
+      "UsageCoverage": {
+        "description": "What the report covers and what it cannot say.",
+        "properties": {
+          "flush_secs": {
+            "description": "Counts of the last `flush_secs` seconds of each process may not be in the report yet,\nand are lost if that process dies before its next flush.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "description": "Counts are kept per hour: the window is widened to whole hours, but not past now.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "metered_since": {
+            "description": "The first hour the meter has a count for this tenant; absent when it has none.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "flush_secs",
+          "notes"
+        ],
+        "type": "object"
+      },
+      "UsageReport": {
+        "description": "`GET /v1/usage` (ECON-01, ECON-06).",
+        "properties": {
+          "budget": {
+            "$ref": "#/components/schemas/BudgetState"
+          },
+          "by_agent": {
+            "description": "With `group_by=agent`: the same counts per principal.",
+            "items": {
+              "$ref": "#/components/schemas/AgentUsage"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "coverage": {
+            "$ref": "#/components/schemas/UsageCoverage"
+          },
+          "storage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StorageUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/UsageTotals"
+          }
+        },
+        "required": [
+          "tenant",
+          "totals",
+          "budget",
+          "coverage"
+        ],
+        "type": "object"
+      },
+      "UsageTotals": {
+        "description": "The counts of a tenant, or of one of its agents, in a window.",
+        "properties": {
+          "estimates": {
+            "$ref": "#/components/schemas/Estimates"
+          },
+          "model": {
+            "items": {
+              "$ref": "#/components/schemas/ModelSpend"
+            },
+            "type": "array"
+          },
+          "model_cost_usd": {
+            "description": "The sum of `model[].cost_usd`.",
+            "format": "double",
+            "type": "number"
+          },
+          "operations": {
+            "items": {
+              "$ref": "#/components/schemas/OpCount"
+            },
+            "type": "array"
+          },
+          "recalls": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tokens_injected": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unpriced_calls": {
+            "description": "The sum of `model[].unpriced_calls`: when it is not 0, `model_cost_usd` is not the whole spend.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operations",
+          "model",
+          "model_cost_usd",
+          "unpriced_calls",
+          "recalls",
+          "tokens_injected",
+          "estimates"
+        ],
+        "type": "object"
+      },
       "WhoAmI": {
         "description": "Who the API sees (`GET /v1/whoami`).",
         "properties": {
@@ -6346,7 +6956,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.16.0"
+    "version": "1.17.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",
@@ -7817,6 +8427,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Store a conversation as episodic memory",
@@ -8625,6 +9245,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Deprecated: use POST /v1/remember",
@@ -8982,6 +9612,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Deprecated: use POST /v1/revise",
@@ -10162,6 +10802,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Promote memories to another type",
@@ -10687,6 +11337,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Propose a memory",
@@ -11055,6 +11715,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised."
           }
         },
         "summary": "Supersede a memory with a new version",
@@ -12400,6 +13070,125 @@
           "identity"
         ],
         "x-stability": "stable"
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "description": "Preview (1.17). What the tenant used in a window, from the usage meter (ECON-01): memory operations by kind and outcome, model spend by purpose and tier with the calls that reported no cost shown apart, the tokens recall injected, what it stores, and two **estimates** (tokens and turns avoided) with the inputs they are computed from. `budget` is the tenant's model budget and storage quota now (ECON-06): the limits, what is spent and reserved, the stage (`normal`, `soft`, `lowered`, `capped`) and since when work is deferred, the tier lowered or the cap reached. `coverage` says what the report cannot: counts are per hour, and a process's counts of its last flush interval may be missing. Numbers and principal ids only, no content. Needs `ops:read`.",
+        "operationId": "usage",
+        "parameters": [
+          {
+            "description": "Start of the window (RFC 3339), widened to the hour. Default: the start of the current budget period.",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the window (RFC 3339). Default: now.",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`agent`: the same counts per principal as well.",
+            "in": "query",
+            "name": "group_by",
+            "required": false,
+            "schema": {
+              "enum": [
+                "agent"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageReport"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "The tenant's usage meter and budget state",
+        "tags": [
+          "operations"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/whoami": {

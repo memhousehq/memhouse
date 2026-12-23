@@ -63,7 +63,7 @@ async fn migrate_dry_run_then_migrate_then_switch_over() {
         "An estimate, extrapolated:".into(),
         "Audit chain of the source: intact".into(),
         "Target: empty".into(),
-        "queued writes and 1 enrichment jobs are not finished".into(),
+        "queued writes and 2 enrichment jobs are not finished".into(),
         "Left behind".into(),
     ] {
         assert!(stdout.contains(&expected), "the dry run does not say {expected:?}:\n{stdout}");

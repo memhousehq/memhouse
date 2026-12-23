@@ -35,6 +35,81 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Template packages: the keys whose signatures are trusted, and the registry (G24).
     pub templates: TemplatesConfig,
+    /// The cost and value meter (ECON-01).
+    pub usage: UsageConfig,
+    /// Budgets and quotas of tenants: the defaults (ECON-06).
+    pub budgets: BudgetsConfig,
+}
+
+/// The cost and value meter (G25, ECON-01): operations, model spend, recall tokens and the
+/// estimates, per tenant and principal, counted in memory and written to the store on an
+/// interval (`docs/economics.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageConfig {
+    /// Count operations, recall tokens and the estimates. Model spend is always counted,
+    /// and a tenant's budget is enforced either way.
+    pub enabled: bool,
+    /// Seconds between two flushes of a process's counts to the store. A process that dies
+    /// loses at most what it counted since its last flush.
+    pub flush_secs: u64,
+    /// The most distinct counters a process holds between two flushes. Past it (a store that
+    /// refuses flushes) new counters are dropped and counted in `memhouse_usage_dropped_total`.
+    pub max_pending: usize,
+    /// The most tokens one recall is estimated to have avoided.
+    pub avoided_tokens_cap: u64,
+    /// For a recall that names no session: how old a returned memory must be to count as
+    /// one the user would otherwise have had to state again, in seconds.
+    pub turn_min_age_secs: u64,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        UsageConfig { enabled: true, flush_secs: 10, max_pending: 20_000, avoided_tokens_cap: 4000, turn_min_age_secs: 1800 }
+    }
+}
+
+/// Budgets and quotas (G25, ECON-06): what applies to a tenant that has no budget of its own
+/// (`memhouse budget set` gives it one). At a cap the service defers consolidation, then
+/// stops using the large model, then calls no model; it never skips a governance step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetsConfig {
+    /// Model spend a tenant may have per period, in USD; 0 = no limit.
+    pub spend_usd: f64,
+    /// The period: `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC.
+    pub period: crate::economics::PeriodKind,
+    /// The share of the budget, in percent, at which a warning is audited once per period
+    /// and deferrable work (consolidation) waits for the next period.
+    pub soft_pct: u32,
+    /// The share of the budget, in percent, at which the large model is no longer used.
+    /// Read as `soft_pct` when it is lower.
+    pub lower_tier_pct: u32,
+    /// Records a tenant may store; 0 = no limit.
+    pub max_records: u64,
+    /// Bytes of record content a tenant may store; 0 = no limit.
+    pub max_bytes: u64,
+    /// What is reserved for a model call whose price is not configured, in USD, and what
+    /// the budget charges for a call that reports tokens and no cost.
+    pub unpriced_call_usd: f64,
+    /// Seconds after which a reservation that was never settled (its process died) is
+    /// charged in full and removed.
+    pub reservation_timeout_secs: u64,
+}
+
+impl Default for BudgetsConfig {
+    fn default() -> Self {
+        BudgetsConfig {
+            spend_usd: 0.0,
+            period: Default::default(),
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            max_records: 0,
+            max_bytes: 0,
+            unpriced_call_usd: 0.01,
+            reservation_timeout_secs: 900,
+        }
+    }
 }
 
 /// Template packages (G24; TPL-01, TR-TPL-01, PK-06): whose signatures this installation
@@ -521,6 +596,12 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Extra JSON merged into every request body (e.g. `{"reasoning": {"enabled": false}}`).
     pub extra: Option<serde_json::Value>,
+    /// USD per million prompt tokens: the operator's own price for this model. With both
+    /// prices set, a call's cost is known when the provider reports none, and a tenant's
+    /// budget reserves the call's largest cost before it is made (ECON-06).
+    pub input_usd_per_mtok: Option<f64>,
+    /// USD per million completion tokens.
+    pub output_usd_per_mtok: Option<f64>,
     /// How a subscription provider is used; the API providers ignore it.
     #[serde(skip_serializing_if = "SubscriptionConfig::is_default")]
     pub subscription: SubscriptionConfig,
@@ -566,6 +647,8 @@ struct LlmTable {
     max_tokens: u32,
     temperature: f32,
     extra: Option<serde_json::Value>,
+    input_usd_per_mtok: Option<f64>,
+    output_usd_per_mtok: Option<f64>,
     subscription: SubscriptionConfig,
 }
 
@@ -580,6 +663,8 @@ impl Default for LlmTable {
             max_tokens: d.max_tokens,
             temperature: d.temperature,
             extra: d.extra,
+            input_usd_per_mtok: d.input_usd_per_mtok,
+            output_usd_per_mtok: d.output_usd_per_mtok,
             subscription: d.subscription,
         }
     }
@@ -600,6 +685,8 @@ impl From<LlmTable> for LlmConfig {
             max_tokens: t.max_tokens,
             temperature: t.temperature,
             extra: t.extra,
+            input_usd_per_mtok: t.input_usd_per_mtok,
+            output_usd_per_mtok: t.output_usd_per_mtok,
             subscription: t.subscription,
         }
     }
@@ -622,8 +709,59 @@ impl Default for LlmConfig {
             max_tokens: 512,
             temperature: 0.0,
             extra: None,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
             subscription: SubscriptionConfig::default(),
         }
+    }
+}
+
+/// Fields of a request whose cost the reservation cannot know: they name another model than the
+/// one the prices are for, replace the prompt, or make the provider add input of its own to it
+/// (tool definitions with their instructions, search results).
+const UNBOUNDED_FIELDS: [&str; 10] = ["model", "models", "messages", "system", "tools", "functions", "plugins", "web_search_options", "mcp_servers", "container"];
+
+impl LlmConfig {
+    /// ECON-06: with prices, spend never passes a tenant's cap. That needs a largest cost for
+    /// each call, so `extra` may neither take the limit off the answer, nor bring input that is
+    /// not known before the call, nor name a model the prices are not for.
+    pub fn check_priced(&self) -> anyhow::Result<()> {
+        if self.input_usd_per_mtok.is_none() || self.output_usd_per_mtok.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.answer_limit().is_some(),
+            "extra takes the token limit out of the request of a model with prices, so the largest cost of a call is unknown: set max_completion_tokens (or max_tokens) in extra to a number, or remove the prices"
+        );
+        if let Err(field) = self.added_input_bytes() {
+            anyhow::bail!("extra sets {field:?} for a model with prices, so the largest cost of a call is unknown: remove it, or remove the prices");
+        }
+        Ok(())
+    }
+
+    /// Bytes `extra` adds to a request: more than the tokens it can add, since a token is at
+    /// least a byte. An error names a field whose input cannot be bounded that way.
+    pub fn added_input_bytes(&self) -> Result<u32, &'static str> {
+        let Some(extra) = self.extra.as_ref() else { return Ok(0) };
+        match UNBOUNDED_FIELDS.iter().find(|f| extra.get(**f).is_some_and(|v| !v.is_null())) {
+            Some(field) => Err(field),
+            None => Ok(u32::try_from(extra.to_string().len()).unwrap_or(u32::MAX)),
+        }
+    }
+
+    /// The most completion tokens one request may bring back, after `extra` is merged into its
+    /// body: `extra` can replace `max_tokens`, set the newer `max_completion_tokens`, and ask for
+    /// several answers (`n`). None when the request carries no limit.
+    pub fn answer_limit(&self) -> Option<u32> {
+        let extra = |k: &str| self.extra.as_ref().and_then(|e| e.get(k));
+        let first = match extra("max_tokens") {
+            Some(v) => v.as_u64(),
+            None => Some(self.max_tokens as u64),
+        };
+        // With both, which one the provider obeys is its own affair: the larger is the bound.
+        let limit = first.max(extra("max_completion_tokens").and_then(|v| v.as_u64()))?;
+        let answers = extra("n").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        Some(u32::try_from(limit.saturating_mul(answers)).unwrap_or(u32::MAX))
     }
 }
 
@@ -1116,6 +1254,25 @@ impl Config {
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        let b = &self.budgets;
+        anyhow::ensure!(b.spend_usd.is_finite() && b.spend_usd >= 0.0, "budgets.spend_usd is 0 (no limit) or an amount in USD, not {}", b.spend_usd);
+        anyhow::ensure!(b.unpriced_call_usd.is_finite() && b.unpriced_call_usd > 0.0, "budgets.unpriced_call_usd is more than 0: a call without a price is never free");
+        anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
+        anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
+        anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
+        for (table, m) in [
+            ("llm", self.llm.as_ref()),
+            ("intake.llm", Some(&self.intake.llm)),
+            ("intake.large_llm", Some(&self.intake.large_llm)),
+            ("enrich.llm", Some(&self.enrich.llm)),
+            ("enrich.large_llm", Some(&self.enrich.large_llm)),
+        ] {
+            let Some(m) = m else { continue };
+            for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
+                anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
+            }
+            m.check_priced().map_err(|e| anyhow::anyhow!("{table}: {e}"))?;
+        }
         for (name, llm) in [("intake.llm", &self.intake.llm), ("intake.large_llm", &self.intake.large_llm)] {
             anyhow::ensure!(
                 self.intake.classifier == ClassifierKind::Rules || !llm.is_subscription(),
@@ -1383,6 +1540,32 @@ mod tests {
         // Left out altogether: the same defaults.
         let none: Config = toml::from_str("").unwrap();
         assert_eq!(none.enrich.large_llm.base_url, d.base_url);
+        let mut wrong = Config::default();
+        wrong.enrich.llm.output_usd_per_mtok = Some(-1.0);
+        assert!(wrong.check_ranges().unwrap_err().to_string().contains("enrich.llm.output_usd_per_mtok is a price in USD"));
+    }
+
+    #[test]
+    fn a_model_with_prices_has_a_limit_on_its_answers() {
+        let mut cfg = Config::default();
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null }));
+        cfg.check_ranges().unwrap();
+        cfg.enrich.llm.input_usd_per_mtok = Some(1.0);
+        cfg.enrich.llm.output_usd_per_mtok = Some(2.0);
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra takes the token limit out of the request"), "{err}");
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null, "max_completion_tokens": 500 }));
+        cfg.check_ranges().unwrap();
+        // Nor may the request bring input the reservation does not know.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "tools": [{ "type": "web_search" }] }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"tools\""), "{err}");
+        // Nor may it go to another model than the one the prices are for.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "model": "dearer" }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"model\""), "{err}");
+        cfg.enrich.llm.input_usd_per_mtok = None;
+        cfg.check_ranges().unwrap();
     }
 
     /// PROF-12: an empty file starts with authentication, redaction and the injection screen on.

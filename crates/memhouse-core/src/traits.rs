@@ -31,6 +31,12 @@ pub trait Reranker: Send + Sync {
 pub trait ChatModel: Send + Sync {
     fn id(&self) -> String;
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)>;
+    /// What the model charges, when that is known before a call (a configured price): a
+    /// tenant's budget then reserves the call's largest cost (ECON-06). `None`: the cost is
+    /// known only from what the provider reports afterwards, if it reports one.
+    fn pricing(&self) -> Option<crate::economics::Pricing> {
+        None
+    }
     /// How long the model can't be called for (a subscription's usage limit, a command line
     /// that is not signed in). Workers claim no job meanwhile. `None`: it can be called.
     fn paused(&self) -> Option<std::time::Duration> {
@@ -74,6 +80,20 @@ pub trait Classifier: Send + Sync {
     /// cap on large-model calls) counts against it. The write gate calls this one.
     async fn classify_for(&self, _tenant: &str, text: &str, kind: MemoryKind, lang: &crate::lang::Detected) -> anyhow::Result<crate::classify::Classification> {
         self.classify(text, kind, lang).await
+    }
+    /// The same, with every model call made through the tenant's budget (ECON-06): the write
+    /// gate calls this one. A classifier that asks a model overrides it, and reads the
+    /// statement with its rules when the budget refuses the call: the gate is never skipped.
+    /// One without a model needs nothing more than `classify_for`.
+    async fn classify_within(
+        &self,
+        _gate: &crate::economics::ModelGate,
+        who: &crate::economics::Spender<'_>,
+        text: &str,
+        kind: MemoryKind,
+        lang: &crate::lang::Detected,
+    ) -> anyhow::Result<crate::classify::Classification> {
+        self.classify_for(who.tenant, text, kind, lang).await
     }
 }
 
@@ -336,9 +356,12 @@ pub trait Store: Send + Sync {
     async fn enrich_claim_for(&self, _tenant: &str, _subject: &str, _limit: usize, _lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         anyhow::bail!("this store cannot claim enrichment jobs of one subject")
     }
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
-    /// Retry later, or mark failed after `max_attempts`. `attempt` is [`EnrichJob::attempts`] as
-    /// claimed: a worker that outlived its lease must not fail the claim of another.
+    /// Mark a claimed job done. `attempt` is as in `enrich_fail`: a worker that lost its claim
+    /// must not end the wait another has put the job in.
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
+    /// Retry later, or mark failed after `max_attempts`. `attempt` is the claim that failed
+    /// ([`EnrichJob::attempts`]). When the job is no longer running under it (the lease ran out
+    /// and another worker claimed, finished or deferred the job), nothing changes.
     async fn enrich_fail(&self, id: i64, attempt: i32, error: &str, max_attempts: i32) -> anyhow::Result<()>;
     /// Put a claimed job back for `delay_secs` without counting the attempt: the model could
     /// not be called, which says nothing about the job. `attempt` is as in `enrich_fail`. The
@@ -427,6 +450,16 @@ pub trait Store: Send + Sync {
     /// Erase a whole tenant: every subject with the cascade of `delete_subject`. Returns records removed.
     async fn delete_tenant(&self, _tenant: &str, _actor: &str) -> anyhow::Result<u64> {
         anyhow::bail!("this store can't erase a tenant")
+    }
+    /// The same erasure as [`Self::delete_tenant`], with whether it is complete. Under a legal
+    /// hold records stay, and with them the tenant's usage and budget: `complete` is false, and
+    /// the counts a process has not written yet are kept. A store that has holds or a usage
+    /// meter says it from the erasure itself. This default looks afterwards, and what it can't
+    /// read counts as erased, so that no erased usage is written again.
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
+        let deleted = self.delete_tenant(tenant, actor).await?;
+        let left = self.forget_count(tenant, ForgetScope::Tenant, tenant).await.unwrap_or(0);
+        Ok(TenantErasure { deleted, complete: left == 0 })
     }
     /// Keep a recall's record for its explanation (GOV-04).
     async fn recall_put(&self, _r: &RecallRecord) -> anyhow::Result<()> {
@@ -520,6 +553,113 @@ pub trait Store: Send + Sync {
     /// What the profile advisor measures (PROF-11): how much the deployment holds.
     async fn usage(&self, _tenant: &str) -> anyhow::Result<StoreUsage> {
         anyhow::bail!("this store does not report its usage")
+    }
+    /// Add to the meter's counters and replace the storage samples of their hours, in one
+    /// transaction (ECON-01). A counter is added to (`value = value + delta`), so the flushes
+    /// of several processes add up.
+    async fn usage_add(&self, _rows: &[crate::economics::UsageDelta], _storage: &[crate::economics::StorageSample]) -> anyhow::Result<()> {
+        anyhow::bail!("this store keeps no usage meter")
+    }
+    /// The meter's rows of a tenant whose hour starts in `[from, to)`.
+    async fn usage_rows(&self, _tenant: &str, _from: chrono::DateTime<chrono::Utc>, _to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::UsageDelta>> {
+        anyhow::bail!("this store keeps no usage meter")
+    }
+    /// The same, summed over the hours: one row per principal and counter, with `from` as its
+    /// `bucket`. What a report reads, so that a long window does not load every hour of it.
+    async fn usage_sums(&self, tenant: &str, from: chrono::DateTime<chrono::Utc>, to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::UsageDelta>> {
+        Ok(crate::economics::summed(self.usage_rows(tenant, from, to).await?, from))
+    }
+    async fn usage_storage(&self, _tenant: &str, _from: chrono::DateTime<chrono::Utc>, _to: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::StorageSample>> {
+        anyhow::bail!("this store keeps no usage meter")
+    }
+    /// The first hour the meter has a row for the tenant.
+    async fn usage_since(&self, _tenant: &str) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        anyhow::bail!("this store keeps no usage meter")
+    }
+    /// What one tenant stores: its records of every state, and the bytes of their content.
+    async fn tenant_storage(&self, _tenant: &str) -> anyhow::Result<(i64, i64)> {
+        anyhow::bail!("this store does not report a tenant's storage")
+    }
+    /// The tenant's own budget, when it has one. An error is an error: the caller must not
+    /// read it as "no budget".
+    async fn budget_get(&self, _tenant: &str) -> anyhow::Result<Option<crate::economics::TenantBudget>> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    async fn budgets(&self) -> anyhow::Result<Vec<crate::economics::TenantBudget>> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// Change a tenant's budget. In one transaction: the budget as it is now is read, the
+    /// change applied ([`crate::economics::BudgetChange::apply`]), its audit event written,
+    /// the marks of the period the change is made in cleared, and the tenant's deferred
+    /// enrichment jobs made due (each keeps its reason until it is claimed).
+    async fn budget_set(&self, _change: &crate::economics::BudgetChange) -> anyhow::Result<crate::economics::TenantBudget> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// The tenant's period row with its open reservations, read together. None when the tenant
+    /// has made no call in it.
+    async fn budget_period(&self, _tenant: &str, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Option<crate::economics::BudgetPeriod>> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// The period rows of every tenant for the period that starts at `period_start`.
+    async fn budget_periods(&self, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<crate::economics::BudgetPeriod>> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// The sum of the tenant's open reservations of a period, micro-USD.
+    async fn budget_reserved(&self, _tenant: &str, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// Reserve the cost of a model call against the tenant's period (ECON-06). An error, and
+    /// nothing written, when the tenant was erased after the work began (`began`). In one
+    /// transaction, under a lock on the tenant's period row: the tenant's budget, the period's
+    /// spend and its open reservations are read, [`crate::economics::decide`] decides, the
+    /// reservation is written when granted (and `hold` is set), a refusal is counted, and each
+    /// new mark is set with its audit event. Two callers cannot both take the last room.
+    async fn budget_reserve(&self, _req: &crate::economics::ReserveRequest) -> anyhow::Result<crate::economics::ReserveOutcome> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// End a reservation: remove it and add what the call cost to the spend of the period it
+    /// was reserved in (also when that period has ended meanwhile), in one transaction.
+    /// A reservation that had lapsed is settled too: the charge in full is replaced by what the
+    /// call cost, with an audit event ([`crate::economics::late_audit`]). False when the
+    /// reservation is gone: it was settled already, or lapsed longer ago than
+    /// [`crate::economics::LAPSED_KEPT`].
+    async fn budget_settle(&self, _id: Uuid, _how: crate::economics::Settlement) -> anyhow::Result<bool> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// Charge in full the reservations that lapsed before `now`, once each: they are no longer
+    /// open, and are removed after [`crate::economics::LAPSED_KEPT`]. Each tenant's with one audit event ([`crate::economics::expired_audit`]) in the same transaction.
+    /// Returns how many.
+    async fn budget_expire(&self, _now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// Set a mark of the tenant's period if it is not set, with its audit event in the same
+    /// transaction. True when this call set it.
+    async fn budget_mark(
+        &self,
+        _tenant: &str,
+        _period_start: chrono::DateTime<chrono::Utc>,
+        _period_end: chrono::DateTime<chrono::Utc>,
+        _mark: crate::economics::Mark,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this store keeps no budgets")
+    }
+    /// Put a claimed enrichment job back to wait until `until`, with the reason on its row
+    /// (ECON-06). It is not a failed attempt: the attempt the claim counted is taken back.
+    /// `budget_at` is the `updated_at` of the tenant's budget the refusal was decided on (none:
+    /// it had none of its own). When the budget has changed since, the job is due at once: a
+    /// change does not see a job that is still running. In one order with [`Store::budget_set`].
+    /// `attempt` is the claim's own count ([`EnrichJob::attempts`]): a worker that outlived its
+    /// lease changes nothing once another has claimed the job.
+    async fn enrich_defer(
+        &self,
+        _id: i64,
+        _attempt: i32,
+        _until: chrono::DateTime<chrono::Utc>,
+        _reason: &str,
+        _budget_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this store cannot defer an enrichment job")
     }
     async fn signing_key(&self, _kid: &str) -> anyhow::Result<Option<Vec<u8>>> {
         anyhow::bail!("this store can't sign tokens")

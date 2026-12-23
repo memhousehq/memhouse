@@ -9,8 +9,10 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use memhouse_server::hook::{self, Format, HookEvent, HookOpts, Transport};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[derive(Args, Clone)]
 pub struct Reach {
@@ -132,6 +134,8 @@ async fn transport(cfg_path: &Option<PathBuf>, reach: &Reach) -> anyhow::Result<
     let path = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
     anyhow::ensure!(path.exists(), "no configuration at {}: run `memhouse up`, or give --url for a running server", path.display());
     let engine = memhouse_server::build_engine(memhouse_core::Config::load(Some(&path))?, false).await?;
+    // No background worker runs here: what the hook's requests count is written at exit.
+    crate::metered(&engine);
     Ok(Box::new(hook::InProcess { api: memhouse_server::Embedded::request_only(engine), key }))
 }
 
@@ -165,6 +169,12 @@ async fn file_hook(cfg_path: &Option<PathBuf>, event: HookEvent, a: &FileArgs, f
 /// Run a hook command. The three hooks always succeed (fail open): what went wrong is one
 /// line on stderr. Only the installer reports an error as a command does.
 pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()> {
+    let began = std::time::Instant::now();
+    let (answered, dog) = match &cmd {
+        HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => watchdog(a.reach.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
+        HookCmd::PostCommit { reach, .. } => watchdog(reach.timeout_ms, Format::Text),
+        HookCmd::InstallGit { .. } => Default::default(),
+    };
     let (result, format, timeout_ms) = match &cmd {
         HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => {
             let event = if matches!(cmd, HookCmd::FileOpened(_)) { HookEvent::FileOpened } else { HookEvent::FileEdited };
@@ -187,16 +197,62 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
         }
         HookCmd::InstallGit { repo, subject, key_file, agent, print } => return install_git(cfg_path, repo.as_deref(), subject.as_deref(), key_file.as_deref(), agent, *print),
     };
-    let _ = timeout_ms;
-    let (stdout, stderr) = hook::fail_open(result, format);
-    if let Some(e) = stderr {
-        eprintln!("{e}");
+    if answered.swap(true, Ordering::SeqCst) {
+        // The watchdog is answering, from a thread of its own, and then ends the process: a
+        // return from here would end it before the answer is written. So this waits for that
+        // thread, with no time of its own: the join returns only if the thread panicked.
+        if let Some(dog) = dog {
+            let _ = dog.join();
+        }
+        return Ok(());
     }
-    if !stdout.is_empty() {
-        println!("{stdout}");
-    }
+    answer(result, format);
+    // The hook's usage counts, in what is left of its deadline: a store that does not answer
+    // costs the counts, not the agent's time.
+    let left = std::time::Duration::from_millis(timeout_ms).saturating_sub(began.elapsed()).max(FLUSH_AT_LEAST);
+    let _ = tokio::time::timeout(left, crate::flush_usage()).await;
     Ok(())
 }
+
+fn answer(result: anyhow::Result<String>, format: Format) {
+    let (stdout, stderr) = hook::fail_open(result, format);
+    // The answer first: a diagnostic nobody reads (stderr closed or full) must not hold back
+    // the JSON object a harness waits for. Neither is worth a panic when its reader has gone.
+    if !stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{stdout}").and_then(|()| out.flush());
+    }
+    if let Some(e) = stderr {
+        let _ = writeln!(std::io::stderr(), "{e}");
+    }
+}
+
+/// End the process when its time is up, whatever the runtime's threads do. The deadlines in
+/// [`run`] are timers: they fire when the work yields, and a Lite store does not while it waits
+/// for a lock another process holds on its file (up to ten seconds). Ending is safe at any
+/// moment: what a transaction had not committed is rolled back.
+fn watchdog(timeout_ms: u64, format: Format) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+    let answered = Arc::new(AtomicBool::new(false));
+    let seen = answered.clone();
+    let dog = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms) + 2 * FLUSH_AT_LEAST);
+        if !seen.swap(true, Ordering::SeqCst) {
+            // Written by a thread of its own: an output that is closed (the write panics) or
+            // full (it waits) must not keep the process from ending.
+            let (written, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                answer(Err(anyhow::anyhow!("no answer within {timeout_ms} ms")), format);
+                let _ = written.send(());
+            });
+            let _ = wait.recv_timeout(FLUSH_AT_LEAST);
+        }
+        std::process::exit(0);
+    });
+    (answered, Some(dog))
+}
+
+/// The time a hook gives its usage counts when its deadline has passed.
+const FLUSH_AT_LEAST: std::time::Duration = std::time::Duration::from_millis(200);
 
 async fn within(ms: u64, work: impl std::future::Future<Output = anyhow::Result<String>>) -> anyhow::Result<String> {
     match tokio::time::timeout(std::time::Duration::from_millis(ms.max(1)), work).await {
@@ -233,7 +289,6 @@ pub fn write_key_file(cfg_path: &Option<PathBuf>, agent: &str, key: &str) -> any
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         open.mode(0o600);
     }
-    use std::io::Write;
     let mut f = open.open(&file).with_context(|| format!("writing {}", file.display()))?;
     #[cfg(unix)]
     {

@@ -20,6 +20,7 @@ macro_rules! println {
 
 mod backup;
 mod connect;
+mod economics;
 mod enrich;
 mod eval;
 mod governance;
@@ -412,6 +413,28 @@ enum Cmd {
     },
     /// Show counts
     Stats,
+    /// The tenant's usage: operations, model spend, recall tokens, estimates, budget state
+    Usage {
+        /// The tenant (default: the configured one)
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Start of the window (RFC 3339); default: the start of the current budget period
+        #[arg(long)]
+        from: Option<String>,
+        /// End of the window (RFC 3339); default: now
+        #[arg(long)]
+        to: Option<String>,
+        /// Also per principal (agent)
+        #[arg(long)]
+        by_agent: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// A tenant's model budget and storage quotas
+    Budget {
+        #[command(subcommand)]
+        cmd: economics::BudgetCmd,
+    },
     /// Apply retention rules now, and carry out deletions whose legal hold was released
     Retention {
         /// Print the result as JSON
@@ -478,11 +501,38 @@ fn self_launch_with_key(cfg_path: &Option<PathBuf>, subject: &Option<String>, ke
     Ok(l)
 }
 
+/// The usage meters of the engines this command built: what they counted is written to the
+/// store before the process ends (ECON-01). `memhouse serve` flushes its own on a clock.
+static METERED: std::sync::Mutex<Vec<memhouse_core::Engine>> = std::sync::Mutex::new(Vec::new());
+
 async fn engine(cfg: Config) -> anyhow::Result<memhouse_core::Engine> {
-    memhouse_server::build_engine(cfg, true).await.map_err(|e| {
+    let eng = memhouse_server::build_engine(cfg, true).await.map_err(|e| {
         let hint = if format!("{e:#}").contains("cannot connect") { " (is Postgres running? try `memhouse up` or `memhouse doctor`)" } else { "" };
         e.context(format!("starting the memory engine{hint}"))
-    })
+    })?;
+    metered(&eng);
+    Ok(eng)
+}
+
+/// Have this engine's usage counts written when the command ends.
+pub(crate) fn metered(eng: &memhouse_core::Engine) {
+    if let Ok(mut built) = METERED.lock() {
+        built.push(eng.clone());
+    }
+}
+
+/// Write what this command's engines counted. Only when there is something to write: a
+/// command that counted nothing (a read of the audit log, a backup) writes nothing. A flush the
+/// timer of `memhouse mcp` has begun is waited for: the engine's own waits for it to end.
+pub(crate) async fn flush_usage() {
+    let built = METERED.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+    for eng in built {
+        if eng.meter.unwritten() {
+            if let Err(e) = eng.usage_flush().await {
+                eprintln!("warning: {e:#}");
+            }
+        }
+    }
 }
 
 /// Where a server bound to `bind` is reached from its own host: a wildcard address is not one
@@ -524,6 +574,7 @@ async fn main() {
         }
     };
     let result = run(cli).await;
+    flush_usage().await;
     drop(telemetry); // flush spans before exiting
     if let Err(e) = result {
         eprintln!("error: {e:#}");
@@ -653,6 +704,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let key =
                 key.ok_or_else(|| anyhow::anyhow!("`memhouse mcp` needs the agent's key in MEMHOUSE_MCP_KEY; run `memhouse connect <agent>` to write it into the agent's config"))?;
             let eng = memhouse_server::build_engine(cfg, false).await?;
+            // This process runs as long as the agent does: its usage counts are written on a
+            // clock, and once more when it ends (ECON-01).
+            metered(&eng);
+            let _usage = memhouse_server::embedded::spawn_usage_flush(&eng);
             let who =
                 eng.auth.authenticate(&key, None).await.map_err(|f| anyhow::anyhow!("MEMHOUSE_MCP_KEY was refused: {f}; run `memhouse connect <agent>` again for a new key"))?;
             // One pipeline worker: picks up writes another agent's process left behind.
@@ -1055,6 +1110,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Stats => {
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;
             println!("{}", serde_json::to_string_pretty(&eng.store.stats(&eng.cfg.memory.tenant).await?)?);
+        }
+        Cmd::Usage { tenant, from, to, by_agent, json } => {
+            // The arguments are read first: a window that cannot be read opens nothing.
+            let q = economics::usage_query(from, to, by_agent)?;
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            economics::usage(&eng, tenant, q, json).await?;
+        }
+        Cmd::Budget { cmd: economics::BudgetCmd::Show { tenant, json } } => {
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            economics::budget_show(&eng, tenant, json).await?;
+        }
+        Cmd::Budget { cmd: economics::BudgetCmd::Set { tenant, spend_usd, max_records, max_bytes, reason, by } } => {
+            let args = economics::BudgetArgs::read(tenant, spend_usd, max_records, max_bytes, reason, by)?;
+            let eng = engine(Config::load(cfg_path.as_deref())?).await?;
+            economics::budget_set(&eng, args).await?;
         }
         Cmd::Retention { json } => {
             let eng = engine(Config::load(cfg_path.as_deref())?).await?;

@@ -208,7 +208,7 @@ async fn restart(base: &Engine) -> Outcome {
         }
         // Two workers holding the same proposal (a lease that ran out under a slow worker).
         let dup = e.intake.claim(1, 1, None).await?.pop().ok_or_else(|| anyhow::anyhow!("nothing to claim"))?;
-        let (a, b) = tokio::join!(e.process_job(dup.clone()), e.process_job(dup));
+        let (a, b) = tokio::join!(e.process_job(dup.clone(), std::time::Instant::now()), e.process_job(dup, std::time::Instant::now()));
         let both_ok = a.is_ok() && b.is_ok();
         // A stricter policy approved while writes wait in the queue applies to them: an e-mail
         // address it now redacts is redacted, and a kind it no longer allows is rejected
