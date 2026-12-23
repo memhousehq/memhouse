@@ -394,9 +394,12 @@ impl Engine {
         let user = prompt_of(sources, cfg.max_input_chars, cfg.max_summary_chars);
         // The answer is not kept in the model cache: it holds what the sources said, and
         // nothing would remove it with them.
-        let answer = match self.model_gate().call(&Spender { tenant, principal: AGENT, began }, Work::Consolidation, chat, SYSTEM, &user).await? {
-            ModelCall::Refused(refusal) => return Ok(Batch::Stop(refusal.message)),
-            ModelCall::Done { answer, usage } => {
+        let answer = match self.model_gate().call(&Spender { tenant, principal: AGENT, began }, Work::Consolidation, chat, SYSTEM, &user).await {
+            // The account, not the batch (no credit left): every other batch would fail too.
+            Err(e) if e.is::<crate::traits::ModelUnavailable>() => return Ok(Batch::Stop(format!("{e:#}"))),
+            Err(e) => return Err(e),
+            Ok(ModelCall::Refused(refusal)) => return Ok(Batch::Stop(refusal.message)),
+            Ok(ModelCall::Done { answer, usage }) => {
                 *cost += usage.cost_usd.unwrap_or(0.0);
                 answer
             }

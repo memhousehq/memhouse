@@ -1417,14 +1417,23 @@ impl Store for SqliteStore {
     }
 
     async fn enrich_fail(&self, id: i64, attempt: i32, error: &str, max_attempts: i32) -> anyhow::Result<()> {
-        // Retry after 2^attempts seconds. Only a job still running under this claim: a worker
-        // that outlived its lease must not reopen a job another worker has completed since, nor
-        // end that worker's claim or the wait it put the job back to.
+        // Retry after 2^attempts seconds. Only by the worker whose claim it is: one that
+        // outlived its lease must not reopen a job another has claimed, completed or put back since.
         exec(
             &self.conn(),
             "UPDATE mh_enrich_job SET error = ?2, locked_until = NULL, status = CASE WHEN attempts >= ?3 THEN 'failed' ELSE 'pending' END, \
              run_after = ?4 + (1 << min(attempts, 30)) * 1000000 WHERE id = ?1 AND status = 'running' AND attempts = ?5",
             params![id, error, max_attempts, now(), attempt],
+        )?;
+        Ok(())
+    }
+
+    async fn enrich_release(&self, id: i64, attempt: i32, reason: &str, delay_secs: i64) -> anyhow::Result<()> {
+        exec(
+            &self.conn(),
+            "UPDATE mh_enrich_job SET error = ?2, locked_until = NULL, status = 'pending', attempts = max(attempts - 1, 0), \
+             run_after = ?3 WHERE id = ?1 AND status = 'running' AND attempts = ?4",
+            params![id, reason, now() + delay_secs * 1_000_000, attempt],
         )?;
         Ok(())
     }

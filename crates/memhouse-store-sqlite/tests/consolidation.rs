@@ -167,6 +167,14 @@ async fn an_answer_that_is_no_summary_is_not_stored() {
         assert_eq!(e.consolidate(&Default::default()).await.unwrap().failed, 1);
     }
     assert_eq!(down.calls(), 2);
+    // An account with no credit left ends the pass: that is no fault of the batch.
+    let broke = PricedChat::new("stub:broke", 10, 10, (1.0, 1.0), |_| {
+        Err(memhouse_core::traits::ModelUnavailable { reason: "no credit left".into(), retry_after: std::time::Duration::from_secs(900) }.into())
+    });
+    let e = engine_at(&dir.path().join("broke.db"), config(), broke).await;
+    insert(&e, "user:g", &texts, 120).await;
+    let r = e.consolidate(&Default::default()).await.unwrap();
+    assert_eq!((r.failed, r.stopped.as_deref()), (0, Some("no credit left")));
 }
 
 /// Without a model nothing runs; a configuration that is wrong is refused when it is read.
