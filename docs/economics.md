@@ -227,7 +227,8 @@ The largest cost of a call, with a configured price: the prompt at one token per
 is never less than a byte, so this cannot be under) plus the answer at the token limit of the
 request as it is sent: `max_tokens`, or what the model table's `extra` puts in its place
 (`max_tokens`, `max_completion_tokens`, times `n` answers). A request without any limit has no
-largest cost and is reserved like one without a price.
+largest cost, so a model table that has prices and whose `extra` removes the limit is refused
+when the configuration is loaded.
 Without a configured price: `[budgets] unpriced_call_usd` (0.01).
 
 **The bound.** Settled plus reserved spend never exceeds the cap. So:

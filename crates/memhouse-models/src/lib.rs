@@ -477,21 +477,6 @@ pub struct Llm {
     price: Option<(f64, f64)>,
 }
 
-/// The most completion tokens one request may bring back, after `extra` is merged into its body:
-/// `extra` can replace `max_tokens`, set the newer `max_completion_tokens`, and ask for several
-/// answers (`n`). None when the request carries no limit.
-fn answer_limit(cfg: &LlmConfig) -> Option<u32> {
-    let extra = |k: &str| cfg.extra.as_ref().and_then(|e| e.get(k));
-    let first = match extra("max_tokens") {
-        Some(v) => v.as_u64(),
-        None => Some(cfg.max_tokens as u64),
-    };
-    // With both, which one the provider obeys is its own affair: the larger is the bound.
-    let limit = first.max(extra("max_completion_tokens").and_then(|v| v.as_u64()))?;
-    let answers = extra("n").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
-    Some(u32::try_from(limit.saturating_mul(answers)).unwrap_or(u32::MAX))
-}
-
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
         // The operator's own price for the model, when the configuration gives both parts.
@@ -604,7 +589,7 @@ impl ChatModel for Llm {
     /// budget reserves before a call (ECON-06). Without a limit there is no largest cost, and
     /// the call is reserved like one without a price.
     fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
-        let ((input, output), max_output_tokens) = self.price.zip(answer_limit(&self.cfg))?;
+        let ((input, output), max_output_tokens) = self.price.zip(self.cfg.answer_limit())?;
         Some(memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens })
     }
 }
@@ -857,14 +842,15 @@ mod api_tests {
 
     #[test]
     fn a_reservation_uses_the_limit_of_the_request_as_it_is_sent() {
-        let limit = |extra: serde_json::Value| answer_limit(&LlmConfig { max_tokens: 60, extra: Some(extra), ..Default::default() });
-        assert_eq!(answer_limit(&LlmConfig { max_tokens: 60, ..Default::default() }), Some(60));
+        let limit = |extra: serde_json::Value| LlmConfig { max_tokens: 60, extra: Some(extra), ..Default::default() }.answer_limit();
+        assert_eq!(LlmConfig { max_tokens: 60, ..Default::default() }.answer_limit(), Some(60));
         assert_eq!(limit(json!({ "reasoning": { "enabled": false } })), Some(60));
         assert_eq!(limit(json!({ "max_tokens": 3000 })), Some(3000));
         assert_eq!(limit(json!({ "max_completion_tokens": 3000 })), Some(3000));
         assert_eq!(limit(json!({ "max_tokens": null, "max_completion_tokens": 40 })), Some(40));
         assert_eq!(limit(json!({ "max_tokens": 100, "n": 3 })), Some(300));
-        // No limit in the request: no largest cost, so the call is reserved like an unpriced one.
+        // No limit in the request: no largest cost. A configuration with a price refuses to load
+        // (`Config::check_ranges`); a model built past that is reserved like an unpriced one.
         assert_eq!(limit(json!({ "max_tokens": null })), None);
         let cfg = LlmConfig { extra: Some(json!({ "max_tokens": null })), input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..Default::default() };
         assert!(ChatModel::pricing(&Llm::new(&cfg).unwrap()).is_none());
