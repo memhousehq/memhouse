@@ -627,6 +627,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             status: MemoryStatus::Committed,
             created_at: at,
             valid_from: at,
+            provenance: Provenance { agent: Some("agent:notes".into()), ..Default::default() },
             ..crate::queue::memory(TENANT, "user:notes", content)
         };
         let event = |n: i64| {
@@ -638,6 +639,8 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
         let mut m = round("The boiler was serviced twice.", t(6));
         m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "sources": 2 } });
+        m.provenance.agent = Some("consolidate".into());
+        let (summary, first) = (m.id, of[0]);
         let w = IntakeWrite {
             tenant: TENANT.into(),
             records: vec![NewMemory { embedding: Some(vector(24)), ..NewMemory::new(m, hash_of("visits")) }],
@@ -647,7 +650,26 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         };
         anyhow::ensure!(store.apply_intake(&w).await?, "the summary was not written");
         let audit = AuditEntry { actor: "consolidate".into(), action: "consolidation.refuse".into(), subject: Some("user:notes".into()), memory_id: None, detail: json!({}) };
-        store.consolidation_keep_out(TENANT, "user:notes", &[events[2].memory.id], KeepOut::Unusable, &audit).await?;
+        let groups = store.consolidation_groups(TENANT, now, 1, 10).await?;
+        let key = &groups.iter().find(|g| g.key.subject == "user:notes").ok_or_else(|| anyhow::anyhow!("the third event is not due"))?.key;
+        anyhow::ensure!(store.consolidation_keep_out(TENANT, key, &[events[2].memory.id], KeepOut::Unusable, &audit).await?, "the third event was not kept out");
+        // A hold on the summaries' own agent keeps the summary of an event that is deleted. Its
+        // metadata still names the event; the table no longer does.
+        let hold = memhouse_core::governance::LegalHold {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            target_kind: "agent".into(),
+            target: "consolidate".into(),
+            reason: "matter 2026-18".into(),
+            placed_by: "counsel".into(),
+            placed_at: t(5),
+            released_by: None,
+            released_at: None,
+        };
+        store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
+        anyhow::ensure!(store.delete(TENANT, first, "ada").await?, "the event was not deleted");
+        let kept = store.get(TENANT, summary).await?.map(|m| m.status);
+        anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
     }
 
     // What a migration leaves behind.
@@ -657,7 +679,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
 
     Ok(Seeded {
         period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
-        records: rows.len() - 3 + 4,
+        records: rows.len() - 3 + 3,
         deleted,
         erased_subject,
         gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],

@@ -4,9 +4,9 @@
 
 use crate::{row_to_memory, PgStore, COLS, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, MARK};
+use memhouse_core::consolidation::{Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED, MARK};
 use memhouse_core::format::RecordLine;
-use memhouse_core::governance::HELD_SQL;
+use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
 use memhouse_core::types::*;
 use sqlx::{PgConnection, Row};
@@ -20,7 +20,8 @@ use uuid::Uuid;
 /// with the event or with the summary on every path that deletes either (dropping a partition
 /// fires no trigger: `drop_due_partitions` deletes them). An event that is no longer what its
 /// summary was made from withdraws the summary with the change itself, whichever statement
-/// makes it; no record leaves `expired` or `rejected`.
+/// makes it; no record leaves `expired` or `rejected`. So does an event that is deleted: a
+/// summary that a legal hold keeps is then stored, and no longer recalled.
 pub(crate) const SCHEMA_V16_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS mh_consolidation (
   tenant     text NOT NULL,
@@ -36,6 +37,9 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
 CREATE OR REPLACE FUNCTION mh_memory_consolidation_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at)
+   WHERE tenant = OLD.tenant AND status IN ('committed', 'quarantined')
+     AND id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id);
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id;
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND summary_id = OLD.id;
   RETURN OLD;
@@ -57,15 +61,22 @@ CREATE OR REPLACE TRIGGER mh_memory_consolidation_au AFTER UPDATE OF status, lab
     IS DISTINCT FROM (OLD.status, OLD.labels, OLD.valid_to, OLD.expires_at, OLD.stale_since)) EXECUTE FUNCTION mh_memory_consolidation_au();
 "#;
 
+/// What a source of a summary is for as long as the summary stands, over `m`.
+const LIVE: &str = "(m.status = 'committed' AND m.expires_at IS NULL AND m.valid_to IS NULL AND m.stale_since IS NULL)";
 /// An event that may be summarised, over `m` (`$1` is the tenant).
 const ELIGIBLE: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status = 'committed' AND m.expires_at IS NULL AND m.valid_to IS NULL AND m.stale_since IS NULL \
     AND m.metadata -> 'source_ids' IS NULL AND NOT EXISTS (SELECT 1 FROM mh_consolidation k WHERE k.tenant = m.tenant AND k.source_id = m.id)";
 const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, m.labels, m.source, m.prov_user";
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
-/// record. One whose events already have another summary, or are kept out, is withdrawn.
+/// record. One whose events already have another summary, or are kept out, is withdrawn. While
+/// a database is being migrated into this one nothing follows from the record: the source's own
+/// rows are copied after it, and they differ where a hold kept a summary without its event.
 pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Result<()> {
     if r.kind != MemoryKind::Episodic || !r.metadata.get(MARK).is_some_and(|v| v.is_object()) {
+        return Ok(());
+    }
+    if crate::transfer::copying(tx).await? {
         return Ok(());
     }
     let sources: Vec<Uuid> = r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect();
@@ -84,20 +95,77 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
     Ok(())
 }
 
-/// A summary deleted by its id: its events are not summarised again by the next run.
-pub(crate) async fn forgotten(tx: &mut PgConnection, tenant: &str, id: Uuid) -> anyhow::Result<()> {
-    mark(tx, tenant, id, KeepOut::Forgotten, None).await
+/// A summary deleted by its id: its events are not summarised again by the next run. A
+/// deletion that is only re-applied after a restore writes no ledger rows: it brings its own.
+pub(crate) async fn forgotten(tx: &mut PgConnection, tenant: &str, id: Uuid, replay: bool) -> anyhow::Result<()> {
+    mark(tx, tenant, id, KeepOut::Forgotten, None, !replay).await
 }
 
-async fn mark(tx: &mut PgConnection, tenant: &str, id: Uuid, why: KeepOut, by: Option<&str>) -> anyhow::Result<()> {
-    sqlx::query("UPDATE mh_consolidation SET summary_id = NULL, reason = $3, by_whom = $4, at = now() WHERE tenant = $1 AND summary_id = $2")
+async fn mark(tx: &mut PgConnection, tenant: &str, id: Uuid, why: KeepOut, by: Option<&str>, ledger: bool) -> anyhow::Result<()> {
+    let marked: Vec<(Uuid, String)> =
+        sqlx::query_as("UPDATE mh_consolidation SET summary_id = NULL, reason = $3, by_whom = $4, at = now() WHERE tenant = $1 AND summary_id = $2 RETURNING source_id, subject")
+            .bind(tenant)
+            .bind(id)
+            .bind(why.as_str())
+            .bind(by)
+            .fetch_all(&mut *tx)
+            .await?;
+    if ledger {
+        ledger_rows(tx, tenant, &marked, &why.ledger_scope(), by.unwrap_or(AGENT)).await?;
+    }
+    Ok(())
+}
+
+/// One row per event in the deletion ledger: a restore keeps out, or allows, the same events.
+async fn ledger_rows(tx: &mut PgConnection, tenant: &str, events: &[(Uuid, String)], scope: &str, actor: &str) -> anyhow::Result<()> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let (ids, subjects): (Vec<Uuid>, Vec<&str>) = events.iter().map(|(i, s)| (*i, s.as_str())).unzip();
+    sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, s, i, $4, $5 FROM unnest($2::uuid[], $3::text[]) AS t(i, s)")
         .bind(tenant)
-        .bind(id)
-        .bind(why.as_str())
-        .bind(by)
+        .bind(&ids)
+        .bind(&subjects)
+        .bind(scope)
+        .bind(actor)
         .execute(&mut *tx)
         .await?;
     Ok(())
+}
+
+/// Re-apply such a row: the event is kept out for `reason`, or allowed. One that the backup
+/// does not hold needs no mark.
+pub(crate) async fn reapply(tx: &mut PgConnection, e: &LedgerEntry, id: Uuid, reason: Option<&str>) -> anyhow::Result<()> {
+    match reason {
+        Some(reason) => {
+            sqlx::query(
+                "INSERT INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, $3, $4, $5 FROM mh_memory m \
+                 WHERE m.tenant = $1 AND m.id = $2 \
+                 ON CONFLICT (tenant, source_id) DO UPDATE SET summary_id = NULL, reason = excluded.reason, by_whom = excluded.by_whom, at = excluded.at",
+            )
+            .bind(&e.tenant)
+            .bind(id)
+            .bind(reason)
+            .bind(&e.actor)
+            .bind(e.at)
+            .execute(&mut *tx)
+            .await?
+        }
+        None => sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND source_id = $2 AND summary_id IS NULL").bind(&e.tenant).bind(id).execute(&mut *tx).await?,
+    };
+    Ok(())
+}
+
+/// Whether an active hold matches this summary, under the guard a hold is placed under. Asked
+/// before its rows are touched: a hold on one of its sources is found through them.
+async fn held_now(tx: &mut PgConnection, tenant: &str, id: Uuid) -> anyhow::Result<bool> {
+    sqlx::query(crate::governance::HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
+    let held: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {HELD_SQL} FROM mh_memory m WHERE m.tenant = $1 AND m.id = $2")))
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    Ok(held.unwrap_or(false))
 }
 
 async fn sources_of(tx: &mut PgConnection, tenant: &str, id: Uuid) -> anyhow::Result<Vec<Uuid>> {
@@ -206,25 +274,45 @@ impl PgStore {
         Ok(Counts { summaries: summaries as u64, sources: sources as u64, kept_out: kept_out as u64 })
     }
 
-    pub(crate) async fn keep_out(&self, tenant: &str, subject: &str, ids: &[Uuid], why: KeepOut, audit: &AuditEntry) -> anyhow::Result<()> {
+    pub(crate) async fn keep_out(&self, tenant: &str, key: &GroupKey, ids: &[Uuid], why: KeepOut, audit: &AuditEntry) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        // Only events that are still stored: one deleted meanwhile leaves no row behind. The
-        // subject's lock is the one a deletion takes, so none is deleted in between.
-        sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(subject).execute(&mut *tx).await?;
-        sqlx::query(
+        // Only while every one is still due, as it was read: one that was deleted or relabelled
+        // meanwhile is another batch's. The subject's lock is the one a deletion takes, and the
+        // rows are locked, so none changes in between.
+        sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&key.subject).execute(&mut *tx).await?;
+        let kept = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, $4, $5, now() FROM mh_memory m \
-             WHERE m.tenant = $1 AND m.subject = $2 AND m.id = ANY($3) FOR SHARE ON CONFLICT DO NOTHING",
-        )
+             WHERE {ELIGIBLE} AND m.subject = $2 AND m.id = ANY($3) AND m.labels = $6 FOR SHARE OF m ON CONFLICT DO NOTHING"
+        )))
         .bind(tenant)
-        .bind(subject)
+        .bind(&key.subject)
         .bind(ids)
         .bind(why.as_str())
         .bind(&audit.actor)
+        .bind(&key.labels)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+        if kept as usize != ids.len() {
+            return Ok(false);
+        }
         self.audit_in(&mut tx, tenant, audit).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
+    }
+
+    pub(crate) async fn recheck(&self, tenant: &str) -> anyhow::Result<u64> {
+        Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE mh_memory s SET status = CASE s.status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), s.created_at) \
+             WHERE s.tenant = $1 AND s.status IN ('committed', 'quarantined') AND s.id IN ( \
+               SELECT k.summary_id FROM mh_consolidation k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.source_id \
+                 JOIN mh_memory o ON o.tenant = k.tenant AND o.id = k.summary_id \
+                WHERE k.tenant = $1 AND (NOT {LIVE} OR m.labels <> o.labels))"
+        )))
+        .bind(tenant)
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
     }
 
     pub(crate) async fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
@@ -247,15 +335,19 @@ impl PgStore {
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some(status) = status else { continue };
+            // A hold placed since then keeps it.
+            if held_now(&mut tx, tenant, id).await? {
+                continue;
+            }
             let sources = sources_of(&mut tx, tenant, id).await?;
             if status == "rejected" {
-                mark(&mut tx, tenant, id, KeepOut::Refused, None).await?;
+                mark(&mut tx, tenant, id, KeepOut::Refused, None, true).await?;
             } else {
                 sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND summary_id = $2").bind(tenant).bind(id).execute(&mut *tx).await?;
             }
-            // A hold placed since then keeps it: nothing of this is committed.
             let Some(mut deleted) = self.delete_in(&mut tx, tenant, id, true, true).await? else { continue };
-            // Exact rows: a replay after a restore removes these records and marks nothing.
+            // Exact rows: a replay after a restore removes these records and marks nothing. The
+            // events of a rejected one have ledger rows of their own.
             deleted.kept_held = true;
             self.ledger_deleted(&mut tx, tenant, id, &deleted, AGENT).await?;
             let detail = serde_json::json!({ "source_ids": sources, "status": status });
@@ -276,8 +368,10 @@ impl PgStore {
         if sources.is_empty() {
             return Ok(Rollback::NotFound);
         }
-        mark(&mut tx, tenant, id, KeepOut::RolledBack, Some(by)).await?;
-        // Reads the holds under their guard; nothing above is committed when one matches.
+        if held_now(&mut tx, tenant, id).await? {
+            return Ok(Rollback::Held);
+        }
+        mark(&mut tx, tenant, id, KeepOut::RolledBack, Some(by), true).await?;
         let Some(deleted) = self.delete_in(&mut tx, tenant, id, true, true).await? else { return Ok(Rollback::Held) };
         self.ledger_deleted(&mut tx, tenant, id, &deleted, by).await?;
         let mut detail = audit.detail.clone();
@@ -289,13 +383,15 @@ impl PgStore {
 
     pub(crate) async fn allow_again(&self, tenant: &str, subject: Option<&str>, by: &str) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
-        let n = sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND summary_id IS NULL AND ($2::text IS NULL OR subject = $2)")
-            .bind(tenant)
-            .bind(subject)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let allowed: Vec<(Uuid, String)> =
+            sqlx::query_as("DELETE FROM mh_consolidation WHERE tenant = $1 AND summary_id IS NULL AND ($2::text IS NULL OR subject = $2) RETURNING source_id, subject")
+                .bind(tenant)
+                .bind(subject)
+                .fetch_all(&mut *tx)
+                .await?;
+        let n = allowed.len() as u64;
         if n > 0 {
+            ledger_rows(&mut tx, tenant, &allowed, LEDGER_ALLOWED, by).await?;
             let audit = AuditEntry {
                 actor: by.into(),
                 action: "consolidation.allow".into(),

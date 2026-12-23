@@ -1259,7 +1259,7 @@ impl Config {
     /// The environment variables this configuration reads credentials from, whatever their
     /// names: a program started for a subscription must not inherit them.
     pub fn credential_env(&self) -> Vec<String> {
-        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm)];
+        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm), Some(&self.consolidation.llm)];
         let keys = llms.into_iter().flatten().filter_map(|l| l.api_key_env.clone());
         keys.chain(self.embedding.api_key_env.clone()).chain(self.siem.otlp_headers_env.values().cloned()).collect()
     }

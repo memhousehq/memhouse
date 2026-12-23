@@ -9,6 +9,7 @@
 
 use crate::{PgStore, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use memhouse_core::consolidation::ledger_effect;
 use memhouse_core::engine::{content_hash, cut_vector_part};
 use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, JobRun, LedgerEntry, LegalHold, PurgeAge, PurgeOutcome, PurgeSpec, Reapplied, ScopeMatch, HELD_SQL,
@@ -494,7 +495,8 @@ impl PgStore {
         let mut removed: Vec<Uuid> = vec![];
         if found.is_some() {
             if promotions {
-                crate::consolidation::forgotten(tx, tenant, id).await?;
+                // Only a replay of the ledger passes the holds by.
+                crate::consolidation::forgotten(tx, tenant, id, !respect_holds).await?;
             }
             let row =
                 sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
@@ -1002,7 +1004,16 @@ impl PgStore {
                         alt_hashes.push(h);
                     }
                 }
-                // Dropping a table fires no row trigger: what hangs on the rows goes here.
+                // Dropping a table fires no row trigger: what hangs on the rows goes here. First
+                // a summary of one of them, which a hold may keep: it is not recalled any more.
+                sqlx::query(
+                    "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at) \
+                     WHERE tenant = $1 AND status IN ('committed', 'quarantined') AND id IN (SELECT summary_id FROM mh_consolidation WHERE tenant = $1 AND source_id = ANY($2))",
+                )
+                .bind(tenant)
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
                 for child in ["mh_structured", "mh_code_ref", "mh_link"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
@@ -1405,7 +1416,8 @@ impl PgStore {
         let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
         ordered.sort_by_key(|e| e.at);
         // Refused before anything is applied: an unknown kind of deletion left out would be an erasure undone.
-        if let Some(e) = ordered.iter().find(|e| !["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant"].contains(&e.scope.as_str())) {
+        let known_scope = |s: &str| ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant"].contains(&s) || ledger_effect(s).is_some();
+        if let Some(e) = ordered.iter().find(|e| !known_scope(&e.scope)) {
             anyhow::bail!("unknown deletion-ledger scope {:?} (row of {}); nothing was applied", e.scope, e.at.to_rfc3339());
         }
         // One transaction for the whole replay, its ledger rows, its audit events and the end
@@ -1422,6 +1434,12 @@ impl PgStore {
                 continue;
             }
             let removed = match e.scope.as_str() {
+                s if ledger_effect(s).is_some() => {
+                    let reason = ledger_effect(s).flatten();
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
+                    crate::consolidation::reapply(&mut tx, e, id, reason).await?;
+                    0
+                }
                 "record" | "record-reset" => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
                     let removed = self.delete_exact_in(&mut tx, &e.tenant, id, e.scope == "record").await?;
@@ -1463,7 +1481,7 @@ impl PgStore {
                 .bind(&e.actor)
                 .execute(&mut *tx)
                 .await?;
-            if e.scope == "retention" || e.scope.starts_with("record") {
+            if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.clone(), e.scope.clone())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

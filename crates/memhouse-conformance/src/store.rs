@@ -2164,6 +2164,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                         all.extend((0..2).map(|i| event(s, &format!("scoped {i}"), 140, &|m| m.scope.agent = Some("agent:x".into()))));
                         all.extend((0..2).map(|i| event(s, &format!("sourced {i}"), 130, &|m| m.source = "mail".into())));
                         all.extend((0..2).map(|i| event(s, &format!("for a user {i}"), 120, &|m| m.provenance.user = Some("user:lee".into()))));
+                        // Every other part of the scope, and the session, sets an event apart as well.
+                        let apart: [&dyn Fn(&mut Memory); 5] = [
+                            &|m| m.session_id = Some("s-other".into()),
+                            &|m| m.scope.org = Some("org:x".into()),
+                            &|m| m.scope.team = Some("team:x".into()),
+                            &|m| m.scope.user = Some("user:x".into()),
+                            &|m| m.scope.session = Some("s-x".into()),
+                        ];
+                        all.extend(apart.iter().map(|f| event(s, "set apart", 199, *f)));
                         all.push(event(s, "alone", 180, &|m| m.labels = vec!["legal".into()]));
                         let odd: [&dyn Fn(&mut Memory); 7] = [
                             &|m| m.status = MemoryStatus::Quarantined,
@@ -2284,7 +2293,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 );
                 r.outcome(
                     "consolidation_rollback",
-                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too",
+                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too; the events of a refused summary are kept out only if all of them are still as they were read",
                     async {
                         let s = "kit:cons-back";
                         let ev: Vec<NewMemory> = (0..3).map(|i| event(s, &format!("event {i}"), 200, &|_| {})).collect();
@@ -2307,11 +2316,20 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                         let stored = store.apply_intake(&again).await?;
                         store.delete(t, again.records[0].memory.id, "conformance").await?;
                         let forgotten = stored && due().await? == 0 && store.consolidation_counts(t).await?.kept_out == 3;
-                        store.consolidation_keep_out(t, s, &[Uuid::new_v4()], KeepOut::Refused, &entry("consolidation.refuse")).await?;
-                        let unknown = store.consolidation_counts(t).await?.kept_out == 3;
+                        // Refused events are kept out all together, or, when one is not what it was, not at all.
+                        store.consolidation_allow(t, Some(s), "ops").await?;
+                        let key = store.consolidation_groups(t, before, 1, 50).await?.into_iter().find(|g| g.key.subject == s).ok_or_else(|| anyhow::anyhow!("no group is due"))?.key;
+                        let refuse = |ids: Vec<Uuid>| {
+                            let (store, key, entry) = (&store, &key, entry("consolidation.refuse"));
+                            async move { store.consolidation_keep_out(t, key, &ids, KeepOut::Refused, &entry).await }
+                        };
+                        let mut unknown = !refuse(vec![ids[0], Uuid::new_v4()]).await?;
+                        store.set_labels(t, ids[0], &["health".to_string()]).await?;
+                        unknown &= !refuse(ids.clone()).await? && store.consolidation_counts(t).await?.kept_out == 0;
+                        unknown &= refuse(ids[1..].to_vec()).await? && store.consolidation_counts(t).await?.kept_out == 2;
                         store.delete_subject(t, s, "conformance", true).await?;
                         Ok(unless(no_summary && foreign && done && same && audited && out && allowed && forgotten && unknown, || {
-                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for an unknown id {unknown}")
+                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for a batch with an unknown or a relabelled event, and one for each of an unchanged batch {unknown}")
                         }))
                     }
                     .await,

@@ -42,13 +42,13 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "consolidation_rollback_exact",
             "MEM-06 (G25)",
-            "A recall returns the summary ahead of its sources; after a rollback, which is audited with who, why and the sources, the same recall returns what it returned before the summary was written, in the same order; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and a rollback under a legal hold are refused",
+            "A recall returns the summary ahead of its sources; after a rollback, which is audited with who, why and the sources, the same recall returns what it returned before the summary was written, in the same order; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and a rollback under a legal hold, also one on the agent that wrote a source, are refused; and re-applied to a database restored from before the summary was written, the deletion ledger keeps the same events out, until the row that allowed them",
             scratched(engine, "consback", rollback_exact).await,
         ),
         (
             "consolidation_follows_deletion",
             "MEM-06 / GOV-07 / GOV-09 (G25)",
-            "A summary goes with the first of its sources that is forgotten (with a certificate that finds nothing left), purged by retention, or erased by source; a source that is revised, quarantined or relabelled withdraws it at once and the retention pass removes it; under a legal hold on the subject neither the sources nor the summary goes until the hold is released",
+            "A summary goes with the first of its sources that is forgotten (with a certificate that finds nothing left), purged by retention, or erased by source; a source that is revised, quarantined or relabelled withdraws it at once and the retention pass removes it; under a legal hold on the subject neither the sources nor the summary goes until the hold is released, and a summary that alone is held is no longer recalled once a source is deleted",
             scratched(engine, "consgone", follows_deletion).await,
         ),
         (
@@ -262,6 +262,12 @@ async fn rollback_exact(base: &Engine, url: String) -> Outcome {
         problems.push("a rollback was carried out under a legal hold".into());
     }
     e.hold_release(T, hold.id, "counsel").await?;
+    let writer = ev[0].provenance.agent.clone().ok_or_else(|| anyhow::anyhow!("the events name no agent"))?;
+    let hold = e.hold_place(T, "agent", &writer, "matter 9", "counsel").await?;
+    if e.consolidation_rollback(T, m.id, "ops", "wrong").await.err().map(|x| code_of(&x)) != Some(ErrorCode::Conflict) || summaries(&e, s).await?.len() != 1 {
+        problems.push("a rollback was carried out under a legal hold on the agent that wrote the sources".into());
+    }
+    e.hold_release(T, hold.id, "counsel").await?;
     let n = e.consolidation_rollback(T, m.id, "ops", "it misreads the third visit").await?;
     if n != 5 || ids(&recall(&e, s).await?) != before {
         problems.push(format!("after the rollback ({n} sources) the recall is not what it was"));
@@ -281,7 +287,30 @@ async fn rollback_exact(base: &Engine, url: String) -> Outcome {
     if chat.calls() != calls || !summaries(&e, s).await?.is_empty() {
         problems.push("a rolled-back summary was written again".into());
     }
+    // A restore of a backup from before the summary: the events are due in it, and the summary's
+    // own ledger row names a record it does not hold. The rows are given a later time, since
+    // this database has them already and applies none twice.
     let allowed = e.consolidation_allow(T, Some(s), "ops").await?;
+    let ledger = e.store.ledger_export().await?;
+    let again = |scope: &str| -> Vec<memhouse_core::governance::LedgerEntry> {
+        let of = ledger.iter().filter(|l| l.subject.as_deref() == Some(s) && l.scope == scope).cloned();
+        of.map(|mut l| {
+            l.at += chrono::Duration::seconds(1);
+            l
+        })
+        .collect()
+    };
+    let (out, back) = (again("consolidation-rolled_back"), again("consolidation-allowed"));
+    e.store.ledger_apply(&out, "bench", T, serde_json::json!({})).await?;
+    let kept = e.store.consolidation_counts(T).await?.kept_out;
+    pass(&e).await?;
+    if (out.len(), kept, chat.calls()) != (5, 5, calls) {
+        problems.push(format!("a restored ledger with {} rows for the 5 rolled-back events kept {kept} out", out.len()));
+    }
+    e.store.ledger_apply(&back, "bench", T, serde_json::json!({})).await?;
+    if back.len() != 5 || e.store.consolidation_counts(T).await?.kept_out != 0 {
+        problems.push("a restored ledger did not allow again the events that had been".into());
+    }
     pass(&e).await?;
     if allowed != 5 || summaries(&e, s).await?.len() != 1 {
         problems.push(format!("{allowed} events were allowed again, and {} summaries were written", summaries(&e, s).await?.len()));
@@ -359,6 +388,21 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     if e.store.get(T, first[5]).await?.is_some() || !summaries(&e, s).await?.is_empty() {
         problems.push("the deletion a hold kept back was not carried out, or left the summary".into());
     }
+    // A hold on the summary alone keeps it stored, but not recalled, when a source is deleted.
+    let s = "cons:summary";
+    let ev = old_events(&e, &t, s, 4, |_, _| {}).await?;
+    pass(&e).await?;
+    let hold = e.hold_place(T, "agent", "consolidate", "matter 10", "counsel").await?;
+    e.forget_by(ForgetRequest { id: Some(ev[0].id), actor: by.clone(), ..Default::default() }).await?;
+    let kept = summaries(&e, s).await?;
+    if e.store.get(T, ev[0].id).await?.is_some() || kept.len() != 1 || recall(&e, s).await?.iter().any(|h| is_summary(&h.memory)) {
+        problems.push(format!("with a hold on the summary alone, a deleted source stayed, or its summary was not kept ({} are stored), or is still recalled", kept.len()));
+    }
+    e.hold_release(T, hold.id, "counsel").await?;
+    e.retention_run(Default::default()).await?;
+    if !summaries(&e, s).await?.is_empty() {
+        problems.push("the held summary of a deleted source stayed after its hold was released".into());
+    }
     // Retention: a summary is younger than its sources and still goes with the first of them.
     let old = old_events(&e, &t, "cons:retention", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 400 } else { 100 })).await?;
     pass(&e).await?;
@@ -394,7 +438,7 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     let c = e.store.consolidation_counts(T).await?;
     let stored = {
         let mut n = 0;
-        for s in ["cons:forget", "cons:revise", "cons:quarantine", "cons:relabel", "cons:hold", "cons:retention"] {
+        for s in ["cons:forget", "cons:revise", "cons:quarantine", "cons:relabel", "cons:hold", "cons:summary", "cons:retention"] {
             n += summaries(&e, s).await?.len() as u64;
         }
         n

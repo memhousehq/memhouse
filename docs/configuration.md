@@ -743,7 +743,7 @@ Off by default: it sends stored content to a model.
 |---|---|---|
 | `enabled` | `false` | run the scheduled job in `memhouse serve`, and allow `memhouse consolidate run`. Off, nothing is sent to the model |
 | `window` | `""` | the hours the job may start batches in, in UTC: `01:00-05:00`, also over midnight (`22:00-04:00`). Empty: at any time |
-| `interval_secs` | 900 | seconds between two passes while the window is open; at least 1 |
+| `interval_secs` | 900 | seconds between two passes while the window is open; at least 1. A pass that ended at its limit of 25 batches is followed by the next at once |
 | `min_age_days` | 90 | how many days after it was stored an event is summarised |
 | `min_records` | 5 | the fewest events one summary is written for; at least 2 |
 | `batch_records` | 20 | the most events one summary is written for (one model call); not below `min_records` |

@@ -457,7 +457,9 @@ path from 0.x data other than export and import.
     places it ahead of the events it covers.
   - A summary goes with the first of its sources that is deleted or purged, and is withdrawn at
     once when one is revised, quarantined or relabelled. `memhouse consolidate rollback` takes one
-    back; `run`, `status` and `allow` are the other commands.
+    back; `run`, `status` and `allow` are the other commands. A rollback is in the deletion ledger
+    with the events it keeps out, so a restore keeps them out as well (new row scopes that begin
+    with `consolidation-`).
   - Its model calls are metered as `consolidation` and are the first to stop as a tenant's
     budget runs out.
   - **Changed.** `metadata.consolidation` is the server's and is dropped from a caller's write.
