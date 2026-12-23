@@ -165,6 +165,7 @@ row end a pass, and so does the first one that says the account has no credit le
 | `memory.consolidate` | a summary was stored, with its sources |
 | `consolidation.refuse` | an answer was not stored, with the reason; its events are kept out |
 | `consolidation.withdraw` | a summary was removed because a source changed |
+| `consolidation.unmark` | the upgrade to schema version 16 found an older record that looks like a summary, and keeps it an ordinary one ([schema.md](schema.md#consolidation-links)) |
 | `consolidation.rollback` | a summary was rolled back, with who, why and its sources |
 | `consolidation.allow` | events may be summarised again |
 
@@ -180,7 +181,7 @@ row end a pass, and so does the first one that says the account has no credit le
 - A [Memory Format](memory-format.md) export carries summaries and their links. It does not carry
   the marks of events kept out, so an import elsewhere may summarise those. An import leaves records
   that are already there as they are. It writes summaries last, and withdraws one when an event is
-  missing, quarantined, ended or stale there, or has another scope, session, label, source or user:
+  missing, quarantined, ended or stale there, is a record of another kind, or has another scope, session, label, source or user:
   it is stored as `expired`, never recalled, and removed by the next sweep. One that was
   quarantined becomes `rejected` instead, and the sweep then keeps its events out. An event that was
   missing gets no such mark: imported later, it can be summarised without `memhouse consolidate allow`.
