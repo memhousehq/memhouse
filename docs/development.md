@@ -30,7 +30,7 @@ extend it with a new store, model, transport, governance rule, template or data 
 flowchart BT
     core[memhouse-core<br/>engine · types · config · gate · query · enrich · templates · traits]
     pg[memhouse-store-postgres<br/>Store impl · DDL · hybrid SQL · audit chain]
-    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · LLM client]
+    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · chat models, ChatGPT sign-in, agent CLIs]
     server[memhouse-server<br/>axum REST · MCP stdio + HTTP · admin console]
     bench[memhouse-bench<br/>datasets · runner · metrics · governance suite · reports]
     cli[memhouse-cli<br/>the memhouse binary: up · init · connect · doctor · …]
@@ -188,7 +188,7 @@ another repository.
 ### The benchmark guard
 
 ```bash
-memhouse bench guard              # tier 1: free, ~2 min
+memhouse bench guard              # tier 1: free, a few minutes
 memhouse bench guard --tier 2     # adds cached enrichment
 ```
 
@@ -234,20 +234,18 @@ A recall, from the HTTP handler to Postgres and back:
 ```mermaid
 sequenceDiagram
     participant H as server::recall
+    participant C as Caller::recall
     participant E as Engine::recall
     participant Q as query::analyze
     participant M as Embedder
-    participant S as Store::search
+    participant S as Store::search_many
     participant R as Reranker
-    H->>E: RecallRequest (actor from header)
+    H->>C: RecallRequest, principal of the key
+    C->>E: authorized: tenant, scope, denied labels
     E->>Q: query, reference_time
     Q-->>E: QueryPlan {windows, subqueries}
     E->>M: embed(query, Query)
-    par main probe
-        E->>S: SearchQuery {windows: []}
-    and window probe (if windows)
-        E->>S: SearchQuery {windows}
-    end
+    E->>S: all probes in one statement (main, and one per window)
     S-->>E: fused hits per probe
     E->>E: fuse probes (window_weight, window_top)
     opt rerank enabled
@@ -258,9 +256,11 @@ sequenceDiagram
     E-->>H: RecallResult {hits, timings, plan}
 ```
 
-Writes go `server::remember` → `Engine::remember` → `gate::screen` → `Store::find_by_hash` →
-`Engine::embed_passages` (embedding cache) → `Store::nearest` → `Store::insert` →
-`Store::audit`.
+Writes go `server::remember` → `Caller::remember` (authorize) → `Engine::remember` (redact, exact
+duplicate) → `IntakeQueue`, which is when the caller gets its answer; then the pipeline in
+[`intake.rs`](../crates/memhouse-core/src/intake.rs) gates, routes and embeds the proposal, and
+`Store::apply_intake` writes the records, the supersessions and the audit events in one transaction
+([architecture.md](architecture.md#write-path)).
 
 ## Extension points
 
@@ -465,9 +465,9 @@ that file read every built-in package and compile its policy.
 
 ### Feed data from other systems (context providers)
 
-A plugin system for context providers (HubSpot, Salesforce, Zendesk, Shopify) is designed but not
-built yet. Until it ships, the supported pattern is a **sync job** that writes through the public
-API. That way imported records pass the same gate and audit as everything else.
+For HubSpot, Zendesk, Salesforce and Shopify, use the [context providers](providers.md) that ship.
+For another system, [add a provider](#add-a-context-provider), or run a **sync job** of your own
+that writes through the public API. That way imported records pass the same gate and audit as everything else.
 
 ```mermaid
 flowchart LR
@@ -521,9 +521,8 @@ for deal in fetch_changed_deals(since=state["cursor"]):          # your CRM clie
     STATE.write_text(json.dumps(state))
 ```
 
-The planned plugin interface will move this loop into the server: a `ContextProvider` adapter
-with cursor-based `pull`, an id map kept in Postgres, and a scheduler. The rules above are the
-contract it will follow, so sync jobs written now will port across directly.
+A context provider does the same inside the server: cursor-based `pull`, the id map in the store and
+a scheduler, under the same rules. Move a job to a provider when it needs those.
 
 ## Change the API
 
