@@ -634,15 +634,25 @@ async fn write_stage_and_queues() {
     assert_eq!((claimed[0].tenant.as_str(), claimed[0].session_id.as_str(), claimed[0].attempts, claimed[0].round_ids.clone()), (T, "sess", 1, vec![new_fact.id]));
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "the first is still leased");
     assert_eq!(s.enrich_claim_for(&scratch, S, 10, 60).await.unwrap().len(), 1);
+    // A job put back because the model could not be called has used no attempt.
+    // Only by the worker whose claim it is: one from before the lease ran out changes nothing.
+    s.enrich_release(claimed[0].id, claimed[0].attempts - 1, "late", 0).await.unwrap();
+    assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "still leased");
+    s.enrich_release(claimed[0].id, claimed[0].attempts, "the plan's usage limit is reached", 0).await.unwrap();
+    let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
+    assert_eq!((claimed.len(), claimed[0].session_id.as_str(), claimed[0].attempts), (1, "sess", 1));
+    s.enrich_fail(claimed[0].id, claimed[0].attempts - 1, "late", 1).await.unwrap();
+    assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0, "a failure of an earlier claim leaves this one alone");
+    assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "still leased");
     // A failed job waits out its backoff; after the last attempt it is failed for good.
-    s.enrich_fail(claimed[0].id, 1, "model unavailable", 3).await.unwrap();
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "model unavailable", 3).await.unwrap();
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "backing off, and still ahead of the second job");
-    // Its claim has ended: reported again, the failure changes nothing.
-    s.enrich_fail(claimed[0].id, 1, "model unavailable", 1).await.unwrap();
+    // A late failure of the same claim changes nothing.
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "late", 1).await.unwrap();
     assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0);
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    assert_eq!(s.enrich_claim_for(T, S, 10, 60).await.unwrap()[0].attempts, 2);
-    s.enrich_fail(claimed[0].id, 2, "model unavailable", 2).await.unwrap();
+    let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "model unavailable", 1).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.failed, st.pending, st.oldest_pending_secs.is_some()), (1, 1, true));
     let next = s.enrich_claim_for(T, S, 10, 60).await.unwrap();

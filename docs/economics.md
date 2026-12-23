@@ -232,7 +232,8 @@ than the prices are for. So a model table that has prices is refused when its `e
 the limit, names a model (`model`, `models`), or sets a field that replaces the prompt or brings
 input of its own: `messages`, `system`, `tools`, `functions`, `plugins`, `web_search_options`,
 `mcp_servers`, `container`.
-Without a configured price: `[budgets] unpriced_call_usd` (0.01).
+Without a configured price: `[budgets] unpriced_call_usd` (0.01). A call on the user's own
+[subscription](subscriptions.md) costs $0: the plan covers it.
 
 A call that would fit but for what calls in progress have reserved is refused too. Extraction
 is then tried again after a minute, since those calls settle soon and usually below what they

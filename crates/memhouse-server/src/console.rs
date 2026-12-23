@@ -81,7 +81,7 @@ fn origin_parts(origin: &str) -> Option<(&'static str, String)> {
     Some((scheme, a.strip_suffix(default).map(String::from).unwrap_or(a)))
 }
 
-fn loopback(host: &str) -> bool {
+pub(crate) fn loopback(host: &str) -> bool {
     let h = authority(host);
     let name = if let Some(rest) = h.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { h.rsplit_once(':').map_or(h.as_str(), |(n, _)| n) };
     name == "localhost" || name.ends_with(".localhost") || name == "::1" || name.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
