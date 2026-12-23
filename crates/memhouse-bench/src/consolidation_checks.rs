@@ -124,7 +124,7 @@ fn ids(hits: &[Hit]) -> Vec<Uuid> {
 }
 
 /// For the check of row-level security: the job on a tenant of its own, beside another that has
-/// the same old events. Its summaries of four events after a pass, those that still stand for an
+/// the same old events and a summary of them. Its summaries of four events after a pass, those that still stand for an
 /// event quarantined since, and what of the other tenant is not as it was.
 pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: PgOptions) -> anyhow::Result<(usize, usize, usize)> {
     let tenant = |name: &'static str| {
@@ -133,11 +133,14 @@ pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: 
             c.memory.tenant = name.into();
         })
     };
-    let beside = tenant("beside").await?;
+    let beside = tenant("beside").await?.with_consolidation_chat(Some(PricedChat::summariser()));
     let e = tenant("summaries").await?.with_consolidation_chat(Some(PricedChat::summariser()));
     beside.remember(crate::gov2_checks::remember("cons:template", "The template record of the tenant beside.")).await?;
     let t = all_of(&beside, "cons:template").await?.pop().ok_or_else(|| anyhow::anyhow!("the template record was not stored"))?;
-    let theirs = old_events(&beside, &t, "cons:rls", 4, |_, _| {}).await?;
+    old_events(&beside, &t, "cons:rls", 4, |_, _| {}).await?;
+    pass(&beside).await?;
+    let (theirs, links) = (all_of(&beside, "cons:rls").await?, beside.store.consolidation_counts("beside").await?);
+    anyhow::ensure!((theirs.len(), links.summaries, links.sources) == (5, 1, 4), "the tenant beside has {} records and {links:?}", theirs.len());
     e.remember(crate::gov2_checks::remember("cons:template", "The template record of the summaries' tenant.")).await?;
     let t = all_of(&e, "cons:template").await?.pop().ok_or_else(|| anyhow::anyhow!("the template record was not stored"))?;
     let old = old_events(&e, &t, "cons:rls", 4, |_, _| {}).await?;
@@ -146,7 +149,7 @@ pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: 
     e.store.set_status("summaries", old[0].id, MemoryStatus::Quarantined).await?;
     pass(&e).await?;
     let left = summaries(&e, "cons:rls").await?.into_iter().filter(|m| m.metadata["source_ids"].to_string().contains(&old[0].id.to_string())).count();
-    let mut touched = summaries(&beside, "cons:rls").await?.len() + beside.store.consolidation_counts("beside").await?.sources as usize;
+    let mut touched = usize::from(beside.store.consolidation_counts("beside").await? != links) + usize::from(all_of(&beside, "cons:rls").await?.len() != theirs.len());
     for m in &theirs {
         touched += usize::from(serde_json::to_value(beside.store.get("beside", m.id).await?)? != serde_json::to_value(Some(m))?);
     }
@@ -567,7 +570,10 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     parts.store.insert(&[waiting]).await?;
     let before = parts.store.get(T, id).await?.map(|m| m.status);
     let hold = parts.hold_place(T, "agent", "consolidate", "matter 2026-19", "counsel").await?;
-    parts.retention_run(Default::default()).await?;
+    let run = parts.retention_run(Default::default()).await?;
+    if parts.store.episodic_partitions().await?.is_some() && run.partitions_dropped != 1 {
+        problems.push(format!("{} monthly partitions were dropped, not the one of the oldest event", run.partitions_dropped));
+    }
     let after = parts.store.get(T, id).await?.map(|m| m.status);
     let event_gone = parts.store.get(T, of[0].id).await?.is_none();
     parts.hold_release(T, hold.id, "counsel").await?;

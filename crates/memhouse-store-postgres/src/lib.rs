@@ -2011,6 +2011,9 @@ impl Store for PgStore {
         if stored_version.is_some_and(|v| v < 10) {
             self.canonical_code_paths().await?;
         }
+        if stored_version.is_some_and(|v| v < 16) {
+            self.unmark_older_records().await?;
+        }
         sqlx::query("UPDATE mh_meta SET value = $1 WHERE key = 'schema_version' AND value::int < $2")
             .bind(SCHEMA_VERSION.to_string())
             .bind(SCHEMA_VERSION as i32)
@@ -2079,7 +2082,7 @@ impl Store for PgStore {
             // A record forgotten while this attempt ran left the proposal: retry with what is left.
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
         }
-        if w.consolidates && !self.sources_unchanged(&mut tx, w).await? {
+        if !w.consolidates.is_empty() && !self.sources_unchanged(&mut tx, w).await? {
             return Ok(false);
         }
         if !w.records.is_empty() {
@@ -3635,11 +3638,11 @@ impl Store for PgStore {
         &self,
         tenant: &str,
         key: &memhouse_core::consolidation::GroupKey,
-        ids: &[Uuid],
+        events: &[memhouse_core::consolidation::ReadEvent],
         why: memhouse_core::consolidation::KeepOut,
         audit: &memhouse_core::intake::AuditEntry,
     ) -> anyhow::Result<bool> {
-        self.keep_out(tenant, key, ids, why, audit).await
+        self.keep_out(tenant, key, events, why, audit).await
     }
 
     async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {

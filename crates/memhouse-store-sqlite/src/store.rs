@@ -402,7 +402,7 @@ impl Store for SqliteStore {
             let queued = uuids(&queued)?;
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
         }
-        if w.consolidates && !crate::consolidation::sources_unchanged(&tx, w)? {
+        if !w.consolidates.is_empty() && !crate::consolidation::sources_unchanged(&tx, w)? {
             return Ok(false);
         }
         if !w.records.is_empty() {
@@ -1575,11 +1575,11 @@ impl Store for SqliteStore {
         &self,
         tenant: &str,
         key: &memhouse_core::consolidation::GroupKey,
-        ids: &[Uuid],
+        events: &[memhouse_core::consolidation::ReadEvent],
         why: memhouse_core::consolidation::KeepOut,
         audit: &memhouse_core::intake::AuditEntry,
     ) -> anyhow::Result<bool> {
-        self.keep_out(tenant, key, ids, why, audit)
+        self.keep_out(tenant, key, events, why, audit)
     }
 
     async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {

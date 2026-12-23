@@ -645,14 +645,14 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             tenant: TENANT.into(),
             records: vec![NewMemory { embedding: Some(vector(24)), ..NewMemory::new(m, hash_of("visits")) }],
             requires: of,
-            consolidates: true,
+            consolidates: events[..2].iter().map(|e| (&e.memory).into()).collect(),
             ..Default::default()
         };
         anyhow::ensure!(store.apply_intake(&w).await?, "the summary was not written");
         let audit = AuditEntry { actor: "consolidate".into(), action: "consolidation.refuse".into(), subject: Some("user:notes".into()), memory_id: None, detail: json!({}) };
         let groups = store.consolidation_groups(TENANT, now, 1, 10).await?;
         let key = &groups.iter().find(|g| g.key.subject == "user:notes").ok_or_else(|| anyhow::anyhow!("the third event is not due"))?.key;
-        anyhow::ensure!(store.consolidation_keep_out(TENANT, key, &[events[2].memory.id], KeepOut::Unusable, &audit).await?, "the third event was not kept out");
+        anyhow::ensure!(store.consolidation_keep_out(TENANT, key, &[(&events[2].memory).into()], KeepOut::Unusable, &audit).await?, "the third event was not kept out");
         // A hold on the summaries' own agent keeps the summary of an event that is deleted. Its
         // metadata still names the event; the table no longer does.
         let hold = memhouse_core::governance::LegalHold {

@@ -401,3 +401,30 @@ async fn a_record_that_uses_the_key_for_something_else_can_be_revised() {
     e.store.insert(&[n]).await.unwrap();
     e.revise(ReviseRequest { id, content: "The boiler was replaced.".into(), wait: true, ..Default::default() }).await.unwrap();
 }
+
+/// The upgrade to version 16 finds a record of an older build that looks like a summary: it
+/// keeps everything, is no summary, and is not swept.
+#[tokio::test]
+async fn an_older_record_that_looks_like_a_summary_stays_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let e = engine_at(&path, config(), PricedChat::summariser()).await;
+    let ids = insert(&e, "user:a", &["The boiler was serviced.".into(), "The boiler was replaced.".into()], 10).await;
+    drop(e);
+    let own = r#"{"note":"mine","consolidation":{"sources":2},"source_ids":[]}"#;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE mh_memory SET metadata = ?1, prov_agent = 'consolidate', status = iif(id = ?2, 'expired', status)", [own, &ids[1].to_string()]).unwrap();
+    raw.execute("UPDATE mh_meta SET value = '15' WHERE key = 'schema_version'", []).unwrap();
+    drop(raw);
+
+    let e = engine_at(&path, config(), PricedChat::summariser()).await;
+    for id in &ids {
+        let m = e.store.get(T, *id).await.unwrap().unwrap();
+        assert!(!is_summary(&m));
+        assert_eq!(m.metadata, serde_json::json!({ "note": "mine", "consolidation_before_v16": { "sources": 2 }, "source_ids": [] }));
+    }
+    let audited = e.store.audit_log(T, 50).await.unwrap().into_iter().filter(|a| a.action == "consolidation.unmark").count();
+    assert_eq!((audited, e.store.consolidation_drop_withdrawn(T, 10).await.unwrap()), (2, 0));
+    assert!(e.store.audit_verify().await.unwrap().1.is_none());
+    e.revise(ReviseRequest { id: ids[0], content: "The boiler was removed.".into(), wait: true, ..Default::default() }).await.unwrap();
+}

@@ -369,7 +369,7 @@ async fn service_as_bound_role(base: &Engine, url: &str, options: PgOptions) -> 
     let summarised = crate::consolidation_checks::under_row_level_security(base, url, options).await?;
     if summarised != (1, 0, 0) {
         problems.push(format!(
-            "bound by the policies: {} summaries after a consolidation pass, {} of a withdrawn source, {} changes to another tenant's events; expected 1, 0 and 0",
+            "bound by the policies: {} summaries after a consolidation pass, {} of a withdrawn source, {} changes to another tenant's records and links; expected 1, 0 and 0",
             summarised.0, summarised.1, summarised.2
         ));
     }

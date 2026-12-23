@@ -2115,7 +2115,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     // Consolidation (G25; MEM-06): which event has which summary.
     {
         use chrono::{Duration, SubsecRound, Utc};
-        use memhouse_core::consolidation::{KeepOut, Rollback, AGENT, MARK};
+        use memhouse_core::consolidation::{KeepOut, ReadEvent, Rollback, AGENT, MARK};
         use memhouse_core::intake::{AuditEntry, IntakeWrite};
         let cons = format!("{tenant}-cons");
         let t = cons.as_str();
@@ -2133,6 +2133,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         match made {
             Err(e) => r.outcome("consolidation_due", "the consolidation cases could be prepared", Err(e)),
             Ok(template) => {
+                // Every event as it was made, for the writes that name what the model read.
+                let made = std::sync::Mutex::new(std::collections::HashMap::<Uuid, ReadEvent>::new());
+                let read = |ids: &[Uuid]| -> Vec<ReadEvent> {
+                    let made = made.lock().unwrap();
+                    ids.iter().map(|id| made.get(id).cloned().unwrap_or(ReadEvent { id: *id, content: "?".into(), occurred_at: None, created_at: now })).collect()
+                };
                 let event = |subject: &str, text: &str, days: i64, f: &dyn Fn(&mut Memory)| {
                     let mut m = template.clone();
                     m.id = Uuid::new_v4();
@@ -2144,6 +2150,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     m.metadata = serde_json::json!({});
                     f(&mut m);
                     let hash = memhouse_core::engine::content_hash(&format!("{}/{text}", m.id));
+                    made.lock().unwrap().insert(m.id, (&m).into());
                     NewMemory::new(m, hash)
                 };
                 let summary = |subject: &str, of: &[Uuid]| {
@@ -2151,7 +2158,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                         m.metadata = serde_json::json!({ "derived": true, "source_ids": of, MARK: { "sources": of.len() } });
                         m.provenance.agent = Some(AGENT.into());
                     });
-                    IntakeWrite { tenant: cons.clone(), records: vec![s], requires: of.to_vec(), consolidates: true, ..Default::default() }
+                    IntakeWrite { tenant: cons.clone(), records: vec![s], requires: of.to_vec(), consolidates: read(of), ..Default::default() }
                 };
                 let entry =
                     |action: &str| AuditEntry { actor: "kit".into(), action: action.into(), subject: None, memory_id: None, detail: serde_json::json!({ "reason": "kit" }) };
@@ -2236,7 +2243,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 );
                 r.outcome(
                     "consolidation_follows_its_sources",
-                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out; an imported summary is stored withdrawn when one of its events is missing, has another access key or is not what it may stand for; an ordinary record with a key of that name is no summary",
+                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out; an imported summary is stored withdrawn when one of its events is missing, is a record of another kind, has another access key or is not what it may stand for; an ordinary record with a key of that name is no summary",
                     async {
                         let mut failed: Vec<&str> = vec![];
                         for case in ["status", "labels", "session", "delete", "quarantined"] {
@@ -2298,6 +2305,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             ("imported, an event relabelled", MemoryStatus::Expired),
                             ("imported, an event of another scope", MemoryStatus::Expired),
                             ("imported, an event of another user", MemoryStatus::Expired),
+                            ("imported, a record that is no event", MemoryStatus::Expired),
                             ("imported as a candidate, an event missing", MemoryStatus::Expired),
                             ("imported quarantined, an event missing", MemoryStatus::Rejected),
                             ("imported quarantined, an event of another subject", MemoryStatus::Rejected),
@@ -2306,7 +2314,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             let ev: Vec<NewMemory> = (0..2)
                                 .map(|i| {
                                     event(s, &format!("event {i}"), 200, &|m| {
-                                        if i == 0 && case.ends_with("another subject") {
+                                        if i == 0 && case.ends_with("that is no event") {
+                                            m.kind = MemoryKind::Semantic;
+                                        } else if i == 0 && case.ends_with("another subject") {
                                             m.subject = "kit:cons-elsewhere".into();
                                         } else if i == 0 && case.ends_with("scope") {
                                             m.scope.team = Some("team:x".into());
@@ -2320,7 +2330,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             let mut ids: Vec<Uuid> = ev.iter().map(|n| n.memory.id).collect();
                             if case.ends_with("missing") {
                                 ids.push(Uuid::new_v4());
-                            } else if case.ends_with("no event") {
+                            } else if case.ends_with("naming no event") {
                                 ids.clear();
                             } else if case.ends_with("event quarantined") {
                                 store.set_status(t, ids[0], MemoryStatus::Quarantined).await?;
@@ -2376,7 +2386,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 );
                 r.outcome(
                     "consolidation_rollback",
-                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too; the events of a refused summary are kept out only if all of them are still as they were read, each with a row in the deletion ledger",
+                    "a rollback removes the summary, leaves every source as it was, writes its audit event, and keeps the sources out until they are allowed again; a record that is no summary, or another tenant's, is refused; a summary forgotten by its id keeps its sources out too; the events of a refused summary are kept out only if all of them are still as they were read, each with a row in the deletion ledger; neither a summary nor a refusal applies to a record that replaced an event under its id",
                     async {
                         let s = "kit:cons-back";
                         let ev: Vec<NewMemory> = (0..3).map(|i| event(s, &format!("event {i}"), 200, &|_| {})).collect();
@@ -2403,23 +2413,31 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                         store.consolidation_allow(t, Some(s), "ops").await?;
                         let key = store.consolidation_groups(t, before, 1, 50).await?.into_iter().find(|g| g.key.subject == s).ok_or_else(|| anyhow::anyhow!("no group is due"))?.key;
                         let refuse = |ids: Vec<Uuid>| {
-                            let (store, key, entry) = (&store, &key, entry("consolidation.refuse"));
-                            async move { store.consolidation_keep_out(t, key, &ids, KeepOut::Refused, &entry).await }
+                            let (store, key, entry, events) = (&store, &key, entry("consolidation.refuse"), read(&ids));
+                            async move { store.consolidation_keep_out(t, key, &events, KeepOut::Refused, &entry).await }
                         };
                         let mut unknown = !refuse(vec![ids[0], Uuid::new_v4()]).await?;
                         store.set_labels(t, ids[0], &["health".to_string()]).await?;
                         unknown &= !refuse(ids.clone()).await? && store.consolidation_counts(t).await?.kept_out == 0;
                         unknown &= refuse(ids[1..].to_vec()).await? && store.consolidation_counts(t).await?.kept_out == 2;
                         store.consolidation_allow(t, Some(s), "ops").await?;
-                        let mut in_ledger = store.consolidation_keep_out(t, &key, &ids[1..], KeepOut::Unusable, &entry("consolidation.refuse")).await?;
+                        let mut in_ledger = store.consolidation_keep_out(t, &key, &read(&ids[1..]), KeepOut::Unusable, &entry("consolidation.refuse")).await?;
                         let rows = store.ledger_export().await?;
                         for why in [KeepOut::Refused, KeepOut::Unusable] {
                             let of: Vec<Uuid> = rows.iter().filter(|l| l.tenant == t && l.scope == why.ledger_scope()).filter_map(|l| l.memory_id).filter(|id| ids.contains(id)).collect();
                             in_ledger &= of.len() == 2 && ids[1..].iter().all(|id| of.contains(id));
                         }
+                        // An import can bring another record back under the id of an event that was
+                        // deleted while the model read it: nothing that came of the reading is about it.
+                        store.consolidation_allow(t, Some(s), "ops").await?;
+                        store.delete(t, ids[1], "conformance").await?;
+                        let mut other = event(s, "another event", 200, &|_| {});
+                        other.memory.id = ids[1];
+                        store.insert(&[other]).await?;
+                        let replaced = !store.apply_intake(&summary(s, &ids[1..])).await? && !refuse(ids[1..].to_vec()).await? && store.consolidation_counts(t).await? == Default::default();
                         store.delete_subject(t, s, "conformance", true).await?;
-                        Ok(unless(no_summary && foreign && done && same && audited && out && allowed && forgotten && unknown && in_ledger, || {
-                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for a batch with an unknown or a relabelled event, and one for each of an unchanged batch {unknown}; its rows in the deletion ledger {in_ledger}")
+                        Ok(unless(replaced && no_summary && foreign && done && same && audited && out && allowed && forgotten && unknown && in_ledger, || {
+                            format!("refused for no summary {no_summary} and for another tenant {foreign}; done {done}; sources unchanged {same}; audited {audited}; kept out {out}; allowed again {allowed}; forgotten keeps out {forgotten}; no mark for a batch with an unknown or a relabelled event, and one for each of an unchanged batch {unknown}; its rows in the deletion ledger {in_ledger}; nothing said about a record that replaced an event since {replaced}")
                         }))
                     }
                     .await,

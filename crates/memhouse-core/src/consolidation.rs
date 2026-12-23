@@ -66,6 +66,50 @@ pub fn marks_summary(kind: MemoryKind, provenance: &Provenance, metadata: &serde
     kind == MemoryKind::Episodic && provenance.agent.as_deref() == Some(AGENT) && metadata[MARK]["sources"].is_number() && metadata["source_ids"].is_array()
 }
 
+/// Where the upgrade to schema version 16 puts what an older record has under [`MARK`], if the
+/// record looks like a summary: no older build wrote one, so it is somebody's own.
+pub const OLD_MARK: &str = "consolidation_before_v16";
+
+/// The metadata of such an older record as the upgrade leaves it: everything is kept, under a
+/// key the job does not claim. `None` for any other record.
+pub fn unmarked(kind: MemoryKind, provenance: &Provenance, metadata: &serde_json::Value) -> Option<serde_json::Value> {
+    if !marks_summary(kind, provenance, metadata) {
+        return None;
+    }
+    let mut m = metadata.clone();
+    let o = m.as_object_mut()?;
+    let own = o.remove(MARK)?;
+    o.insert(OLD_MARK.into(), own);
+    Some(m)
+}
+
+/// The audit event of [`unmarked`].
+pub fn unmark_audit(subject: &str, id: Uuid) -> AuditEntry {
+    AuditEntry {
+        actor: "system".into(),
+        action: "consolidation.unmark".into(),
+        subject: Some(subject.into()),
+        memory_id: Some(id),
+        detail: json!({ "from": MARK, "to": OLD_MARK }),
+    }
+}
+
+/// An event as the model read it. What came of the reading applies to that version alone: an
+/// import can bring another record back under the id of one deleted since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadEvent {
+    pub id: Uuid,
+    pub content: String,
+    pub occurred_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<&Memory> for ReadEvent {
+    fn from(m: &Memory) -> ReadEvent {
+        ReadEvent { id: m.id, content: m.content.clone(), occurred_at: m.occurred_at, created_at: m.created_at }
+    }
+}
+
 /// What the sources of one summary have in common. Everything access, erasure, retention and
 /// legal holds decide by is part of it, so a summary can carry exactly its sources' values:
 /// it is readable by who could read every one of them, and by nobody else.
@@ -543,7 +587,14 @@ impl Engine {
             detail: json!({ "source_ids": ids, "model": model, "prompt_version": PROMPT_VERSION, "from": from, "to": to }),
         };
         let n = ids.len() as u64;
-        let w = IntakeWrite { tenant: tenant.into(), records: vec![rec], requires: ids, consolidates: true, audit: vec![audit], ..Default::default() };
+        let w = IntakeWrite {
+            tenant: tenant.into(),
+            records: vec![rec],
+            requires: ids,
+            consolidates: sources.iter().map(ReadEvent::from).collect(),
+            audit: vec![audit],
+            ..Default::default()
+        };
         Ok(if self.store.apply_intake(&w).await? { Batch::Stored { sources: n } } else { Batch::Outrun })
     }
 
@@ -558,9 +609,10 @@ impl Engine {
             memory_id: None,
             detail: json!({ "reason": why.as_str(), "source_ids": ids, "model": model }),
         };
+        let events: Vec<ReadEvent> = sources.iter().map(ReadEvent::from).collect();
         // A change to one of them while the model was reading makes it another batch: nothing is
         // known about that one, and none of its events is kept out.
-        Ok(if self.store.consolidation_keep_out(tenant, key, &ids, why, &audit).await? { Batch::Refused } else { Batch::Outrun })
+        Ok(if self.store.consolidation_keep_out(tenant, key, &events, why, &audit).await? { Batch::Refused } else { Batch::Outrun })
     }
 
     /// Wait for a model call with the pass's lease kept: with its retries a call can take longer
