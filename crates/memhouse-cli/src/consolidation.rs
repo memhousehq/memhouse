@@ -46,6 +46,7 @@ pub async fn run(eng: &Engine, cmd: ConsolidateCmd) -> anyhow::Result<()> {
     let tenant = eng.cfg.memory.tenant.clone();
     match cmd {
         ConsolidateCmd::Run { max_batches, json } => {
+            memhouse_models::consolidation_key(&eng.cfg)?;
             let r = eng.consolidate(&ConsolidationLimits { max_batches, ..Default::default() }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);

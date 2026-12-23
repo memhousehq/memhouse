@@ -182,7 +182,8 @@ row end a pass, and so does the first one that says the account has no credit le
   that are already there as they are. It writes summaries last, and withdraws one when an event is
   missing, quarantined, ended or stale there, or has another scope, session, label, source or user:
   it is stored as `expired`, never recalled, and removed by the next sweep. One that was
-  quarantined becomes `rejected` instead, and the sweep then keeps its events out.
+  quarantined becomes `rejected` instead, and the sweep then keeps its events out. An event that was
+  missing gets no such mark: imported later, it can be summarised without `memhouse consolidate allow`.
 - No command removes all summaries and nothing else. `memhouse forget --agent consolidate` removes
   everything that agent wrote **and every record scoped to an agent of that name**, events
   included, and leaves no marks: a job that is still on writes the summaries again. If nothing of

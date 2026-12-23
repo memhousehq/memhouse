@@ -127,7 +127,7 @@ END $$;
 
 /// The tables row-level security covers (TR-DB-03): every table that holds memory content or
 /// what is derived from it, by tenant and subject.
-pub(crate) const RLS_TABLES: [&str; 8] = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job"];
+pub(crate) const RLS_TABLES: [&str; 9] = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job", "mh_consolidation"];
 /// Content-addressed caches: no tenant to key on, so only the service reads them.
 pub(crate) const RLS_SERVICE_TABLES: [&str; 2] = ["mh_embed_cache", "mh_llm_cache"];
 
@@ -332,16 +332,17 @@ impl PgStore {
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&self.pool).await?;
         }
         self.partitioned.store(partitioned, std::sync::atomic::Ordering::Relaxed);
-        if self.rls {
-            self.rls_install().await?;
-        }
         Ok(())
     }
 
     /// Policies on every memory table, enabled and forced (the owner is bound by them too).
     /// Installed once: a start that finds them in place changes nothing, so an ordinary start
-    /// (and every command-line call) takes no lock on the memory tables for them.
-    async fn rls_install(&self) -> anyhow::Result<()> {
+    /// (and every command-line call) takes no lock on the memory tables for them. The last step
+    /// of `migrate`'s schema changes: by then every table it names is there.
+    pub(crate) async fn rls_install(&self) -> anyhow::Result<()> {
+        if !self.rls {
+            return Ok(());
+        }
         let status = self.rls().await?;
         if status["enabled_on_every_memory_table"] == true && self.meta("rls_version").await?.as_deref() == Some(RLS_VERSION) {
             return Ok(());
@@ -1008,7 +1009,7 @@ impl PgStore {
                 // a summary of one of them, which a hold may keep: it is not recalled any more.
                 sqlx::query(
                     "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at) \
-                     WHERE tenant = $1 AND status IN ('committed', 'quarantined') AND id IN (SELECT summary_id FROM mh_consolidation WHERE tenant = $1 AND source_id = ANY($2))",
+                     WHERE tenant = $1 AND status IN ('committed', 'quarantined', 'candidate') AND id IN (SELECT summary_id FROM mh_consolidation WHERE tenant = $1 AND source_id = ANY($2))",
                 )
                 .bind(tenant)
                 .bind(&ids)
