@@ -551,6 +551,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         if let Some(b) = &args.llm_base_url {
             cfg.consolidation.llm.base_url = b.clone();
         }
+        anyhow::ensure!(!cfg.consolidation.llm.base_url.is_empty(), "--consolidate sends the conversations to a model: name its endpoint with --llm-base-url");
     }
     cfg.memory.tenant = "bench".into();
     cfg.memory.recency_weight = 0.0;
