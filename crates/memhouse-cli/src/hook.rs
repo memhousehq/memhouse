@@ -229,7 +229,14 @@ fn watchdog(timeout_ms: u64, format: Format) -> Arc<AtomicBool> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(timeout_ms) + 2 * FLUSH_AT_LEAST);
         if !seen.swap(true, Ordering::SeqCst) {
-            answer(Err(anyhow::anyhow!("no answer within {timeout_ms} ms")), format);
+            // Written by a thread of its own: an output that is closed (the write panics) or
+            // full (it waits) must not keep the process from ending.
+            let (written, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                answer(Err(anyhow::anyhow!("no answer within {timeout_ms} ms")), format);
+                let _ = written.send(());
+            });
+            let _ = wait.recv_timeout(FLUSH_AT_LEAST);
         }
         std::process::exit(0);
     });
