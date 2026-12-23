@@ -414,11 +414,12 @@ roll back to one that compiles. Rolling back to a version that no longer compile
 ## Limits of v1
 
 - One policy per tenant. Layered org, team and agent policies with conflict reports (POL-06)
-  come in G24. A [template package](templates.md) can bring a policy: installing it proposes
+  are not available in this version. A [template package](templates.md) can bring a policy: installing it proposes
   and approves the package's policy as the tenant's next version, under the operator's name
   and through the same compiler and regression gate, and a template rollback activates the
   policy that ran before.
-- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) come in G24.
+- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) are not
+  available in this version.
 - An approver is a name: the authenticated principal over REST, `--approver` on the CLI. The
   engine doesn't require the approver to differ from the proposer. Enforce that through who holds
   `policy:approve`.

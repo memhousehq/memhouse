@@ -136,8 +136,8 @@ main()
 **Building.** From release 2.0.0 the libraries are `memhouse-lite` on PyPI and
 `@memhouse/lite` on npm, built by the release pipeline for Linux (x86_64 and arm64) and macOS
 on Apple silicon ([install guide](install.md#sdks-and-embedded-bindings)). Until that release
-is out they are built from a checkout; so far they have been built and tested on macOS (Apple
-silicon) and in hosted CI on Linux x86_64:
+is out, install the pre-release (`pip install memhouse-lite==2.0.0rc3`,
+`npm install @memhouse/lite@next`) or build them from a checkout:
 
 ```bash
 (cd bindings/python && ./test.sh && uvx maturin build)         # a wheel in target/wheels/ (CPython 3.9+, stable ABI)

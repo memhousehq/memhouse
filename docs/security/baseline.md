@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# Security baseline (AP-10) — design
+# Security baseline (AP-10)
 
 AP-10: *partitioning by subject, an access check on every call, audit, deletion across all
 representations, PII redaction and the write gate apply in Lite exactly as in Scale.*
@@ -69,7 +69,9 @@ obligations below.
 | Gap | Today | Goal |
 |---|---|---|
 | Access by role and attributes only | subject patterns, not relationships | G27 (ReBAC) |
-| Operator paths (CLI, benchmark) bypass the authorizer | they hold the database credentials anyway | G22 (row-level security as a second line) |
-| Explanation retention is a setting, not policy | `explanation_retention_days` | G08 (a policy default) |
-| No second line of defence in the database | direct SQL bypasses everything | G22 (row-level security) |
-| Baseline proven on Postgres only | one store | G15 (kits), G16 (Lite passes the same suite) |
+| Operator paths (CLI, benchmark) bypass the authorizer | they hold the database credentials anyway; row-level security is a second line for the service's own sessions ([operations](../operations.md#row-level-security)) | — |
+
+Closed since this page was written: a limit on how long explanations are kept (G08; one setting for
+the installation, `[telemetry] explanation_retention_days`, not part of a policy), the
+conformance kits (G15), the same governance suite on Lite, less the five checks of things only
+Postgres has (G16), and row-level security as a second line on Postgres, off by default (G22).
