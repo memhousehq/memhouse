@@ -750,7 +750,7 @@ Off by default: it sends stored content to a model.
 | `batch_records` | 20 | the most events one summary is written for (one model call); not below `min_records` |
 | `max_input_chars` | 24000 | the most characters of events sent in one call. When even `min_records` events are longer, each is cut to its share |
 | `max_summary_chars` | 1200 | the length a summary is asked to stay under. An answer more than twice as long is not stored |
-| `llm` | `qwen/qwen3.7-flash` | the model, a table with the keys of [`[enrich.llm]`](#enrich), its own defaults (`max_tokens` 1000) and prices. `base_url` has no default and must be set to enable the job; `api_key_env` has none either, and without it no key is sent. With the job enabled, `memhouse serve` and `memhouse consolidate run` stop if it names a variable that isn't set |
+| `llm` | `qwen/qwen3.7-flash` | the model, a table with the keys of [`[enrich.llm]`](#enrich), its own defaults (`max_tokens` 1000) and prices. It is an API endpoint: the `provider` values that use a personal subscription are refused. `base_url` has no default and must be set to enable the job; `api_key_env` has none either, and without it no key is sent. With the job enabled, `memhouse serve` and `memhouse consolidate run` stop if it names a variable that isn't set |
 
 ## `[siem]`
 

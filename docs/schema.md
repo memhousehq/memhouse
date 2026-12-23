@@ -444,7 +444,11 @@ Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation
   `candidate` become `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
   record, present or future, can forget to.
 
-Version 16 changes no column of a record. The change is expand-only, and as with every version an
+Version 16 changes no column of a record. A record of an older build that happens to look like a
+summary in everything (written by an agent named `consolidate`, with a number at
+`metadata.consolidation.sources` and a `source_ids` list) is an ordinary record: the upgrade moves
+what it has under `metadata.consolidation` to `metadata.consolidation_before_v16`, with the audit
+event `consolidation.unmark`, so that it is never taken for a summary. The change is expand-only, and as with every version an
 older build refuses a database a newer one has opened: stop or drain the older build, start the
 new one, then the rest. To go back, restore the backup taken before the upgrade.
 
@@ -466,7 +470,7 @@ new one, then the rest. To go back, restore the backup taken before the upgrade.
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |
 | Context providers (v13, not exported) | `mh_provider` (settings, cursor, state, schedule and lease), `mh_external_id` (which record holds which fact of which outside object) |
 | Usage meter and budgets (v15, not exported) | `mh_usage` (primary key: tenant, principal, bucket, metric, name, detail; `mh_usage_tenant_bucket_idx`), `mh_usage_storage` (tenant, bucket), `mh_tenant_budget` (tenant), `mh_budget_period` (tenant, period_start), `mh_budget_reservation` (id; indexes on tenant and period, and on `expires_at`); `mh_enrich_job.deferred_reason` (`text`, nullable). Amounts are `bigint` micro-USD. Not under row-level security: they hold no content, and the service reads them across tenants for the stage counts |
-| Consolidation links (v16, not exported) | `mh_consolidation` (primary key: tenant, source_id; an index on `summary_id`); the triggers `mh_memory_consolidation_ad` (after delete) and `mh_memory_consolidation_au` (after update) on `mh_memory`. No foreign key: with monthly partitions the memory table has no key to refer to. Not under row-level security: it holds ids and subject names, no content |
+| Consolidation links (v16, not exported) | `mh_consolidation` (primary key: tenant, source_id; an index on `summary_id`); the triggers `mh_memory_consolidation_ad` (after delete) and `mh_memory_consolidation_au` (after update) on `mh_memory`. No foreign key: with monthly partitions the memory table has no key to refer to |
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |

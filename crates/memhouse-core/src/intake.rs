@@ -228,11 +228,11 @@ pub struct IntakeWrite {
     /// Records that must still be stored when this is written (a promotion's sources): checked
     /// and locked inside the insert's transaction, so an erasure can't be outrun.
     pub requires: Vec<Uuid>,
-    /// The one record is a summary of `requires` (MEM-06): written only if every one of them
-    /// is still as it was read (committed, not expiring, the summary's own labels) and has no
+    /// If not empty, the one record is a summary of these, which are `requires` (MEM-06):
+    /// written only if every one of them is still the version read here (committed, not expiring, the summary's own labels) and has no
     /// summary and no mark that keeps it out. Otherwise nothing is written, and the write
     /// answers false.
-    pub consolidates: bool,
+    pub consolidates: Vec<crate::consolidation::ReadEvent>,
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
@@ -913,7 +913,7 @@ impl Engine {
             tenant: p.tenant.clone(),
             signals: signals_of(&items),
             requires: required_sources(items.iter().map(|i| &i.rec)),
-            consolidates: false,
+            consolidates: vec![],
             records: items.into_iter().map(|i| i.rec).collect(),
             supersede,
             confirm,
