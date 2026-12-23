@@ -2146,10 +2146,11 @@ impl Engine {
                 // No flush of this process is under way from here until its counts are
                 // forgotten: one would write back what the deletion removes.
                 let quiet = self.meter.quiet().await;
-                // Read before anything is deleted: an erasure that cannot read it has not begun.
-                let held = self.store.held_count(tenant, scope, value).await?;
-                let n = self.store.delete_tenant(tenant, actor).await?;
-                if tenant_is_gone(held, self.store.forget_count(tenant, scope, value).await) {
+                let TenantErasure { deleted: n, complete } = self.store.erase_tenant(tenant, actor).await?;
+                // With records left (a legal hold keeps them) the tenant is still there, and so
+                // is its stored usage: what is not written yet belongs with it. The store says
+                // which it was, so a hold placed meanwhile is not missed.
+                if complete {
                     self.meter.forget_tenant(tenant);
                 }
                 drop(quiet);
@@ -2584,14 +2585,6 @@ pub fn vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> &'a st
     }
 }
 
-/// Whether a tenant's erasure removed all of it, and so its stored usage: what is counted and not
-/// written yet goes too. With records left under a legal hold the tenant is still there and its
-/// counts stay. `held` are the records held before the deletion, `left` is what was found after
-/// it. When that could not be read, what was held before decides.
-fn tenant_is_gone(held: u64, left: anyhow::Result<u64>) -> bool {
-    held == 0 || matches!(left, Ok(0))
-}
-
 /// The vector's part of a record when it is not all of its content. Its vector is cached
 /// under the key of this text, not of the content, so a store that erases a record removes
 /// the cached vector of both (every representation goes, TR-WF-01).
@@ -2629,17 +2622,6 @@ mod tests {
 
     fn msg(role: &str, c: &str) -> Message {
         Message { role: role.into(), content: c.into(), timestamp: None, id: None }
-    }
-
-    #[test]
-    fn an_erasure_whose_result_is_unknown_keeps_the_counts_of_a_held_tenant_only() {
-        let unread = || Err(anyhow::anyhow!("connection lost"));
-        assert!(!tenant_is_gone(2, unread()), "a held tenant is still there");
-        assert!(tenant_is_gone(0, unread()), "erased usage would be written again");
-        assert!(!tenant_is_gone(2, Ok(1)));
-        assert!(tenant_is_gone(2, Ok(0)), "the hold was released in between");
-        // Written after the erasure: a new record does not bring the erased counts back.
-        assert!(tenant_is_gone(0, Ok(1)));
     }
 
     #[test]

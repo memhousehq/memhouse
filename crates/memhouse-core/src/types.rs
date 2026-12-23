@@ -1029,6 +1029,15 @@ pub struct ForgetResult {
     pub deletion_id: Option<Uuid>,
 }
 
+/// What erasing a tenant did (`Store::erase_tenant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantErasure {
+    /// Records deleted.
+    pub deleted: u64,
+    /// Nothing of the tenant is left. False while a legal hold keeps records of it.
+    pub complete: bool,
+}
+
 /// One page of a list. Pass `next_cursor` back as `cursor` for the next page; it is absent on the
 /// last page. Cursors are opaque.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
