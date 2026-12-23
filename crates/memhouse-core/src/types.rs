@@ -1370,7 +1370,7 @@ pub struct SearchQuery {
     pub include_stale: bool,
     /// Not a search: this probe returns the subject's terms that `text` names (MEM-03). `text` is
     /// a prepared text ([`crate::terms::haystack`]), and a hit is a `taxonomic` record, never a
-    /// candidate, with a name (a string of the list `metadata.terms`) that occurs in it between
+    /// candidate, with a name (a string of the list `metadata.memhouse_term_names_v16`) that occurs in it between
     /// spaces, exactly. The other filters hold as in any probe; at most `limit`, newest first.
     pub terms: bool,
 }

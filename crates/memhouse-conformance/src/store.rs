@@ -1398,7 +1398,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     tags: vec![],
                     source: "conformance".into(),
                     confidence: 1.0,
-                    metadata: serde_json::json!({ "terms": terms }),
+                    metadata: serde_json::json!({ memhouse_core::terms::KEY: terms }),
                     created_at: now - chrono::Duration::hours(age),
                     expires_at: None,
                     scope: Scope::default(),
@@ -1419,7 +1419,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 row("t5", arr.clone(), 6, &|m| m.kind = MemoryKind::Semantic),
                 row("t6", arr.clone(), 7, &|m| m.subject = "kit:other".into()),
                 row("t7", serde_json::json!("arr"), 8, &|_| {}),
-                row("t8", serde_json::json!([5, null, "", { "arr": 1 }]), 9, &|_| {}),
+                row("t8", serde_json::json!([5, null, "", true, { "arr": 1 }]), 0, &|_| {}),
                 row("t9", serde_json::json!({ "arr": "arr" }), 10, &|_| {}),
             ];
             store.insert(&rows).await?;
@@ -1452,6 +1452,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 (" what is arr now ", &[][..], 10, &["t0", "t2"][..]),
                 (" what is arr now ", &["secret"][..], 10, &["t0"][..]),
                 (" what is arr now ", &[][..], 1, &["t0"][..]),
+                (" is 5 or true or null in arr ", &[][..], 1, &["t0"][..]),
                 (" the annual recurring revenue ", &["secret"][..], 10, &["t0"][..]),
                 (" annual recurring\nrevenue barrel ARR ", &[][..], 10, &[][..]),
                 (" is it 100% größe ", &[][..], 10, &["t1"][..]),
@@ -1460,15 +1461,19 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             ] {
                 let search = SearchQuery { terms: false, text: "t5".into(), ..probe("", &[], 10) };
                 let got = store.search_many(&[search.clone(), probe(text, denied, limit)]).await?;
-                let found: Vec<&str> = got[1].iter().map(|h| h.memory.content.as_str()).collect();
+                let [beside, named] = got.as_slice() else {
+                    wrong.push(format!("two probes for {text:?} were answered with {} lists", got.len()));
+                    continue;
+                };
+                let found: Vec<&str> = named.iter().map(|h| h.memory.content.as_str()).collect();
                 if found != want {
                     wrong.push(format!("{text:?} named {found:?}, not {want:?}"));
                 }
-                if got[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != ["t5"] {
-                    wrong.push(format!("the search beside {text:?} found {} records", got[0].len()));
+                if beside.iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != ["t5"] {
+                    wrong.push(format!("the search beside {text:?} found {} records", beside.len()));
                 }
                 let alone = store.search_many(&[probe(text, denied, limit)]).await?;
-                if alone[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != want {
+                if alone.len() != 1 || alone[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != want {
                     wrong.push(format!("{text:?} alone named other terms"));
                 }
             }

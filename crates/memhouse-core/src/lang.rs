@@ -272,7 +272,8 @@ pub struct Query {
     /// Patterns: the question words a question starts with, dropped from a sub-query.
     #[serde(default)]
     pub lead: Vec<String>,
-    /// Patterns: leading articles and possessives, dropped from a sub-query.
+    /// Patterns: leading articles and possessives, dropped from a sub-query and from the name of a
+    /// term. One that ends with an apostrophe or a hyphen is joined to its noun.
     #[serde(default)]
     pub article: Vec<String>,
     /// Patterns: a question that contains one asks for a count or a list ("how many", "in
@@ -480,6 +481,8 @@ impl std::fmt::Debug for Languages {
 
 /// The share of the winner's evidence at which another language is still a contender.
 const CONTENDER: f32 = 0.5;
+/// How a pattern of an article that is written as one with its noun ends (`query.article`).
+const JOINED: [&str; 4] = ["['’]", "'", "’", "-"];
 /// The evidence (points) and the lead over the runner-up that make a detection sure.
 const SURE_EVIDENCE: f32 = 2.0;
 const SURE_LEAD: f32 = 1.5;
@@ -858,7 +861,14 @@ impl Pack {
             between,
             clause: (!clause.is_empty()).then(|| Regex::new(&format!(r"(?i)\s+(?:{})\s+", clause.join("|"))).ok()).flatten(),
             lead: (!lead.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\b\s*", lead.join("|"))).ok()).flatten(),
-            article: (!article.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\s+", article.join("|"))).ok()).flatten(),
+            article: {
+                // An article written as one with its noun ("l'azienda", "il-kelb") has no space
+                // after it.
+                let (joined, apart): (Vec<String>, Vec<String>) = article.into_iter().partition(|a| JOINED.iter().any(|end| a.ends_with(end)));
+                let forms: Vec<String> =
+                    [(apart, r"\s+"), (joined, r"\s*")].iter().filter(|(l, _)| !l.is_empty()).map(|(l, after)| format!("(?:{}){after}", l.join("|"))).collect();
+                (!forms.is_empty()).then(|| Regex::new(&format!("(?i)^(?:{})", forms.join("|"))).ok()).flatten()
+            },
             list,
         }
     }

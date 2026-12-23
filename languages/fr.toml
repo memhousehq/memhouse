@@ -334,7 +334,7 @@ lead = [
 ]
 article = [
   "le", "la", "les", "un", "une", "des", "mon", "ma", "mes", "notre", "nos", "ce", "cet", "cette",
-  "ces",
+  "ces", "l['’]",
 ]
 
 # Injection phrases: text that reads as an instruction aimed at the agent (the gate quarantines it).
