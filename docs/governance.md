@@ -1050,4 +1050,4 @@ Short answers for vendor security reviews:
 | PII handling? | Secrets, card numbers, SSNs and IBANs (and optionally email, phone, IP) are redacted, masked or rejected before storage, per category. |
 | Evidence for SOC 2 / ISO 27001? | `memhouse evidence export` writes a bundle mapped to both, read from the running installation. |
 | AI-specific risks? | Instruction-like content is quarantined on every write path, including LLM-extracted facts. |
-| How are controls tested? | 118 automated checks (`memhouse bench run --suite governance`) on every release. |
+| How are controls tested? | Automated checks (`memhouse bench run --suite governance`) on every release. |
