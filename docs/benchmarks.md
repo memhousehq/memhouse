@@ -409,7 +409,8 @@ The results above give the answer model one recall. An agent that has MemHouse a
 recall again, and memory systems that report higher scores, such as
 [Chronos](https://arxiv.org/abs/2603.16862), let the model search in a loop. `--answer-steps N`
 measures that use: the model starts from the same answer context and may call the MCP server's own
-`recall` tool in up to N turns before it answers. Results with and without it are different
+`recall` tool in up to N turns before it answers. Some models hardly use it: `--search-first`
+makes the first turn a search, for every question alike. Results with and without it are different
 measurements and are reported apart.
 
 Rules for these runs, fixed on 23 December 2026 before the first of them:

@@ -379,14 +379,14 @@ async fn a_tool_call_and_its_answer_go_through_the_plan() {
     f.reply(200, answered("Two ferns."));
     let tools = json!([{ "type": "function", "function": { "name": "recall", "description": "d", "parameters": { "type": "object" } } }]);
     let mut messages = vec![json!({ "role": "system", "content": "rules" }), json!({ "role": "user", "content": "how many ferns?" })];
-    let first = chat.converse(&messages, &tools, true).await.unwrap();
+    let first = chat.converse(&messages, &tools, crate::ToolCalls::Must).await.unwrap();
     assert_eq!(first.message["tool_calls"][0]["function"]["arguments"], "{\"query\":\"fern\"}");
     messages.push(first.message);
     messages.push(json!({ "role": "tool", "tool_call_id": "c1", "content": "two" }));
-    let last = chat.converse(&messages, &tools, false).await.unwrap();
+    let last = chat.converse(&messages, &tools, crate::ToolCalls::No).await.unwrap();
     assert_eq!(last.message, json!({ "role": "assistant", "content": "Two ferns." }));
     let sent: Vec<Value> = f.requests().iter().map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()).collect();
-    assert_eq!((&sent[0]["instructions"], &sent[0]["store"], &sent[0]["tool_choice"]), (&json!("rules"), &json!(false), &json!("auto")));
+    assert_eq!((&sent[0]["instructions"], &sent[0]["store"], &sent[0]["tool_choice"]), (&json!("rules"), &json!(false), &json!("required")));
     assert_eq!(sent[0]["tools"][0]["name"], "recall");
     assert_eq!(sent[1]["tool_choice"], "none");
     assert_eq!(

@@ -264,6 +264,9 @@ pub struct RunArgs {
     /// answers, as an agent does (0 = one recall, one answer). Needs --answer-prompt 3
     #[arg(long, default_value_t = 0)]
     pub answer_steps: usize,
+    /// With --answer-steps: the answer model has to search at least once, whatever the question
+    #[arg(long)]
+    pub search_first: bool,
     /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
@@ -578,6 +581,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     std::fs::create_dir_all(&out_dir)?;
 
     anyhow::ensure!(args.answer_steps == 0 || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--answer-steps needs --qa with --answer-prompt 3, and calls the model");
+    anyhow::ensure!(!args.search_first || args.answer_steps > 0, "--search-first needs --answer-steps");
     let qa = if args.qa {
         let base =
             args.llm_base_url.clone().unwrap_or_else(|| if args.llm_provider == "anthropic" { "https://api.anthropic.com/v1".into() } else { "https://api.openai.com/v1".into() });
@@ -616,6 +620,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_facts: if args.enrich { args.answer_facts } else { 0 },
             prompt_version: args.answer_prompt,
             answer_steps: args.answer_steps,
+            search_first: args.search_first,
             max_cost_usd: args.max_cost_usd,
             spent_micro_usd: Default::default(),
             dry_run: match args.qa_dry_run {
@@ -660,6 +665,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_k: qa.as_ref().map(|q| q.answer_k),
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
+            search_first: args.search_first,
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),
         },

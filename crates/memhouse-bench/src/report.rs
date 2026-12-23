@@ -34,6 +34,9 @@ pub struct RunConfig {
     /// Turns in which the answer model could search again; absent when it answered from one recall.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub answer_steps: Option<usize>,
+    /// The answer model had to search at least once.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub search_first: bool,
     #[serde(default)]
     pub enrich_model: Option<String>,
     pub host: String,
@@ -96,7 +99,7 @@ pub fn markdown(s: &Summary) -> String {
             c.answer_k.unwrap_or(0),
             c.enrich_model.as_ref().map(|e| format!(" + facts from `{e}`")).unwrap_or_default(),
             c.answer_prompt.unwrap_or(1),
-            c.answer_steps.map(|n| format!(", up to {n} turns of further searches")).unwrap_or_default()
+            c.answer_steps.map(|n| format!(", up to {n} turns of further searches{}", if c.search_first { ", at least one" } else { "" })).unwrap_or_default()
         );
         let _ = writeln!(o, "| Judge model | `{}` |", c.judge_model.clone().unwrap_or_default());
     }

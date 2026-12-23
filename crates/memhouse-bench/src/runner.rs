@@ -94,6 +94,8 @@ pub struct QaSetup {
     /// Turns in which the answer model may search again before it answers (0: one recall, one
     /// answer).
     pub answer_steps: usize,
+    /// The answer model has to search in its first turn.
+    pub search_first: bool,
     /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
     pub max_cost_usd: Option<f64>,
     /// Spend so far in micro-dollars, shared by all workers.
@@ -440,7 +442,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                             hits.iter().filter(|h| is_fact(h)).take(setup.answer_facts).chain(hits.iter().filter(|h| !is_fact(h)).take(setup.answer_k)).map(|h| h.memory.id);
                         let search = crate::agent::Search { engine, subject: &subject, reference_time: q.date, rerank: spec.rerank };
                         let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
-                        let (a, why) = crate::agent::ask(&setup.answer, &sys, &user, given, setup.answer_steps, &search, &how, |u| setup.charge(u)).await?;
+                        let (a, why) = crate::agent::ask(&setup.answer, &sys, &user, given, setup.answer_steps, setup.search_first, &search, &how, |u| setup.charge(u)).await?;
                         if why.is_some() && degraded.is_none() {
                             spec.degraded.fetch_add(1, Ordering::Relaxed);
                             degraded = why;

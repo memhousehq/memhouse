@@ -6,7 +6,7 @@
 use memhouse_core::config::LlmConfig;
 use memhouse_core::traits::{ChatModel, ModelUnavailable};
 use memhouse_models::chatgpt::ChatGpt;
-use memhouse_models::{Completion, Llm, Turn};
+use memhouse_models::{Completion, Llm, ToolCalls, Turn};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,12 +46,12 @@ impl Reader {
         }
     }
 
-    pub async fn converse(&self, messages: &[Value], tools: &Value, may_call: bool) -> anyhow::Result<Turn> {
+    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: ToolCalls) -> anyhow::Result<Turn> {
         match self {
-            Reader::Api(l) => l.converse(messages, tools, may_call).await,
+            Reader::Api(l) => l.converse(messages, tools, calls).await,
             Reader::Plan { chat, turn } => {
                 let _one = turn.lock().await;
-                patient(|| chat.converse(messages, tools, may_call)).await
+                patient(|| chat.converse(messages, tools, calls)).await
             }
         }
     }

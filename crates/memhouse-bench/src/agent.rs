@@ -9,7 +9,7 @@ use crate::reader::Reader;
 use memhouse_core::pack::{self, Rendering};
 use memhouse_core::types::*;
 use memhouse_core::Engine;
-use memhouse_models::LlmUsage;
+use memhouse_models::{LlmUsage, ToolCalls};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -59,7 +59,8 @@ fn add(sum: &mut LlmUsage, u: &LlmUsage) {
     };
     sum.cost_reported = u.cost_reported;
     sum.ms += u.ms;
-    sum.attempts += u.attempts;
+    // A further turn is not a retry: only failed attempts add to the first.
+    sum.attempts = sum.attempts.max(1) + u.attempts.saturating_sub(1);
 }
 
 /// The arguments of one tool call as a recall. A date may come without a time, as over MCP.
@@ -108,7 +109,8 @@ async fn search(s: &Search<'_>, args: &Value, shown: &mut HashSet<Uuid>, how: &R
     Ok((text, r.degraded))
 }
 
-/// Ask with up to `steps` turns of searching. `charge` is called after every model call and may
+/// Ask with up to `steps` turns of searching; with `search_first` the first turn has to search,
+/// whatever the question. `charge` is called after every model call and may
 /// stop the run. Returns the answer and, if a search was degraded, why.
 #[allow(clippy::too_many_arguments)]
 pub async fn ask(
@@ -117,6 +119,7 @@ pub async fn ask(
     user: &str,
     given: impl IntoIterator<Item = Uuid>,
     steps: usize,
+    search_first: bool,
     s: &Search<'_>,
     how: &Rendering<'_>,
     mut charge: impl FnMut(&LlmUsage) -> anyhow::Result<()>,
@@ -127,7 +130,12 @@ pub async fn ask(
     let mut asked = Asked { text: String::new(), usage: LlmUsage::default(), searches: vec![] };
     let mut degraded = None;
     for turn in 0..=steps {
-        let t = llm.converse(&messages, &tools, turn < steps).await?;
+        let calls = match turn {
+            t if t == steps => ToolCalls::No,
+            0 if search_first => ToolCalls::Must,
+            _ => ToolCalls::May,
+        };
+        let t = llm.converse(&messages, &tools, calls).await?;
         charge(&t.usage)?;
         add(&mut asked.usage, &t.usage);
         let calls = t.message["tool_calls"].as_array().cloned().unwrap_or_default();

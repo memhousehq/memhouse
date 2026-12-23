@@ -522,7 +522,7 @@ impl ChatGpt {
     /// [`crate::Llm::converse`]: messages, tools and the answer are those of chat completions,
     /// written here as the Responses API's items. For MemHouse's own benchmark, which its owner
     /// starts by hand; the consent and the limits are those of every other call.
-    pub async fn converse(&self, messages: &[Value], tools: &Value, may_call: bool) -> anyhow::Result<crate::Turn> {
+    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: crate::ToolCalls) -> anyhow::Result<crate::Turn> {
         self.throttle.admit("chatgpt")?;
         let start = Instant::now();
         let mut body = self.body("", "");
@@ -538,7 +538,7 @@ impl ChatGpt {
                 json!({ "type": "function", "name": f["name"], "description": f["description"], "parameters": f["parameters"], "strict": false })
             })
             .collect();
-        body["tool_choice"] = if may_call { "auto" } else { "none" }.into();
+        body["tool_choice"] = calls.as_str().into();
         let a = self.call(body).await?;
         self.throttle.succeeded();
         let mut message = json!({ "role": "assistant", "content": a.text });

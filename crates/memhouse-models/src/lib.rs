@@ -470,6 +470,25 @@ pub struct Completion {
     pub usage: LlmUsage,
 }
 
+/// Whether the model may call a tool in a turn, or has to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCalls {
+    No,
+    May,
+    Must,
+}
+
+impl ToolCalls {
+    /// The `tool_choice` of both OpenAI APIs.
+    fn as_str(self) -> &'static str {
+        match self {
+            ToolCalls::No => "none",
+            ToolCalls::May => "auto",
+            ToolCalls::Must => "required",
+        }
+    }
+}
+
 /// One turn of a conversation with tools: the assistant's message as the provider sent it (it goes
 /// back unchanged in the next request), and what it cost.
 pub struct Turn {
@@ -542,9 +561,9 @@ impl Llm {
     }
 
     /// One turn of a conversation in which the model may call `tools` (OpenAI-compatible
-    /// endpoints only). With `may_call` false the tools stay declared, so the messages that used
+    /// endpoints only). With [`ToolCalls::No`] the tools stay declared, so the messages that used
     /// them are still valid, but the model has to answer. Retried like `complete_with_usage`.
-    pub async fn converse(&self, messages: &[serde_json::Value], tools: &serde_json::Value, may_call: bool) -> anyhow::Result<Turn> {
+    pub async fn converse(&self, messages: &[serde_json::Value], tools: &serde_json::Value, calls: ToolCalls) -> anyhow::Result<Turn> {
         anyhow::ensure!(self.cfg.provider != "anthropic", "tool calls need an OpenAI-compatible endpoint");
         let start = std::time::Instant::now();
         let mut attempt = 0;
@@ -552,7 +571,7 @@ impl Llm {
             attempt += 1;
             let body = json!({
                 "model": self.cfg.model, "max_tokens": self.cfg.max_tokens, "temperature": self.cfg.temperature,
-                "messages": messages, "tools": tools, "tool_choice": if may_call { "auto" } else { "none" },
+                "messages": messages, "tools": tools, "tool_choice": calls.as_str(),
             });
             match self.send(body).await {
                 Ok((v, mut usage)) => {
