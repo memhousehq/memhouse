@@ -157,7 +157,12 @@ fn agreed(provider: &str, yes: bool) -> anyhow::Result<bool> {
 async fn connect_chatgpt(model: Option<&str>) -> anyhow::Result<()> {
     let account = SignIn::new()?;
     account.consent().await?;
-    if !account.account()?.ready() {
+    let known = account.account()?;
+    if !known.ready() {
+        if known.revoke_unconfirmed {
+            // The new sign-in replaces this note, and says nothing about the access it is about.
+            println!("\n✗ OpenAI did not confirm that MemHouse's earlier access was revoked. If you change accounts, disconnect MemHouse in the earlier one: ChatGPT, Settings > Security and login");
+        }
         println!("\nContinue with ChatGPT in your browser, on this machine:");
         account
             .sign_in(

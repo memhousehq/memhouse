@@ -129,9 +129,11 @@ answer. The session text is untrusted and the program is an agent, so MemHouse:
 - turns off its tools, hooks, plugins and MCP servers, and leaves out your instruction files;
 - runs it in an empty directory under `$MEMHOUSE_HOME/cli/`;
 - never puts session text in the arguments, where other users of the machine could read it;
-- removes the provider's API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ...)
-  and MemHouse's own settings from its environment. With a key present, the program would bill
-  the key instead of using your plan;
+- removes the providers' API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ...),
+  every key that `config.toml` names (`api_key_env`, `siem.otlp_headers_env`) and MemHouse's own
+  settings from its environment. With a key present, the program would bill the key instead of
+  using your plan. The program does get the rest of the environment, and with it the token of a
+  connected CRM or help desk (`memhouse provider`): use an API key on a server that has one;
 - never reads, copies or stores the program's sign-in;
 - keeps what the program printed out of the logs.
 
@@ -144,7 +146,8 @@ answer. The session text is untrusted and the program is an agent, so MemHouse:
   that came through a proxy (a public `Host`, or a forwarding header). A proxy or tunnel set up to
   hide both can't be told apart from you: don't put one in front of it. For the same reason, don't
   share its Postgres database with a MemHouse server that others use: servers on one database share
-  the enrichment queue, so yours would process their sessions on your plan.
+  the enrichment queue, so yours would process their sessions on your plan. Sessions already waiting
+  there count too: before you switch a server that others have used, let its queue empty.
 - Every extraction counts against the same plan limits as your own work.
 - The redacted text of your sessions goes to the provider under your plan's data settings. On
   personal plans these can allow training on it: check them.

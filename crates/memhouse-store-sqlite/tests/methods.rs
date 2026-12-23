@@ -640,15 +640,18 @@ async fn write_stage_and_queues() {
     s.enrich_release(claimed[0].id, claimed[0].attempts, "the plan's usage limit is reached", 0).await.unwrap();
     let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
     assert_eq!((claimed.len(), claimed[0].session_id.as_str(), claimed[0].attempts), (1, "sess", 1));
+    s.enrich_fail(claimed[0].id, claimed[0].attempts - 1, "late", 1).await.unwrap();
+    assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0, "a failure of an earlier claim leaves this one alone");
+    assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "still leased");
     // A failed job waits out its backoff; after the last attempt it is failed for good.
-    s.enrich_fail(claimed[0].id, "model unavailable", 3).await.unwrap();
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "model unavailable", 3).await.unwrap();
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "backing off, and still ahead of the second job");
     // A late failure of the same claim changes nothing.
-    s.enrich_fail(claimed[0].id, "late", 1).await.unwrap();
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "late", 1).await.unwrap();
     assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0);
     tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
     let claimed = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
-    s.enrich_fail(claimed[0].id, "model unavailable", 1).await.unwrap();
+    s.enrich_fail(claimed[0].id, claimed[0].attempts, "model unavailable", 1).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.failed, st.pending, st.oldest_pending_secs.is_some()), (1, 1, true));
     let next = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
@@ -1035,7 +1038,7 @@ async fn a_late_failure_does_not_reopen_a_finished_job() {
     let job = s.enrich_enqueue(T, S, "sess", &[]).await.unwrap();
     assert_eq!(s.enrich_claim_for(T, S, 1, 60).await.unwrap().len(), 1);
     s.enrich_finish(job, None, &EnrichOutcome::default()).await.unwrap();
-    s.enrich_fail(job, "the first worker's call timed out", 3).await.unwrap();
+    s.enrich_fail(job, 1, "the first worker's call timed out", 3).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.done, st.pending, st.failed), (1, 0, 0));
 }

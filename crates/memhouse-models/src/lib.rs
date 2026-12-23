@@ -637,12 +637,12 @@ pub fn build_classifier(cfg: &Config) -> anyhow::Result<Option<Arc<dyn memhouse_
     })
 }
 
-fn enrich_model(cfg: &LlmConfig, key: &str, price: Option<(f64, f64)>) -> anyhow::Result<Arc<dyn ChatModel>> {
+fn enrich_model(all: &Config, cfg: &LlmConfig, key: &str, price: Option<(f64, f64)>) -> anyhow::Result<Arc<dyn ChatModel>> {
     if cfg.provider == memhouse_core::harness::CHATGPT {
         return Ok(Arc::new(chatgpt::ChatGpt::new(cfg).with_context(|| format!("[{key}]"))?));
     }
     if cfg.is_subscription() {
-        return Ok(Arc::new(cli::CliChat::new(cfg).with_context(|| format!("[{key}]"))?));
+        return Ok(Arc::new(cli::CliChat::new(cfg).with_context(|| format!("[{key}]"))?.hiding(all.credential_env())));
     }
     Ok(Arc::new(Llm::new(cfg)?.with_price(price)))
 }
@@ -651,7 +651,7 @@ pub fn enrich_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Op
     if !cfg.enrich.enabled {
         return Ok(None);
     }
-    Ok(Some(enrich_model(&cfg.enrich.llm, "enrich.llm", price)?))
+    Ok(Some(enrich_model(cfg, &cfg.enrich.llm, "enrich.llm", price)?))
 }
 
 /// The large model of the last extraction tier, when `enrich.escalate` is on.
@@ -659,7 +659,7 @@ pub fn enrich_large_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Res
     if !cfg.enrich.enabled || !cfg.enrich.escalate {
         return Ok(None);
     }
-    Ok(Some(enrich_model(&cfg.enrich.large_llm, "enrich.large_llm", price)?))
+    Ok(Some(enrich_model(cfg, &cfg.enrich.large_llm, "enrich.large_llm", price)?))
 }
 
 #[cfg(all(test, feature = "local"))]

@@ -195,3 +195,45 @@ async fn a_job_outlives_the_models_usage_limit() {
     let st = store.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.pending, st.failed, st.done), (0, 0, 1));
 }
+
+/// A model whose plan is used up for an hour.
+struct UsedUp;
+
+#[async_trait::async_trait]
+impl ChatModel for UsedUp {
+    fn id(&self) -> String {
+        "test:used-up".into()
+    }
+    async fn chat(&self, _system: &str, _user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        Err(memhouse_core::traits::ModelUnavailable { reason: "the plan's usage limit is reached".into(), retry_after: std::time::Duration::from_secs(3600) }.into())
+    }
+    fn paused(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(3600))
+    }
+}
+
+/// An ingested replay ends at once when its model is out for longer than it would wait, but a
+/// session that needs no model call is scored all the same.
+#[tokio::test]
+async fn a_replay_fails_on_a_paused_model_only_if_it_needs_the_model() {
+    use memhouse_core::eval::{EvalTrigger, ReplayMode, Suite};
+    let store = SqliteStore::in_memory("").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(8));
+    store.migrate(8, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.memory.tenant = T.into();
+    cfg.embedding.dim = 8;
+    cfg.enrich.enabled = true;
+    let e = Engine::new(Arc::new(store), embedder, None, cfg).with_chat(Some(Arc::new(UsedUp)));
+    let replay = |say: &str| {
+        let suite: Suite = serde_json::from_value(serde_json::json!({
+            "name": "paused", "conversations": [{ "id": "c1", "sessions": [{ "turns": [{ "say": say, "expect": "commit", "key": "f1" }] }] }]
+        }))
+        .unwrap();
+        let e = e.clone();
+        async move { tokio::time::timeout(std::time::Duration::from_secs(30), e.eval_replay_as(T, &suite, None, EvalTrigger::Manual, ReplayMode::Ingest)).await.expect("no long wait") }
+    };
+    replay("I moved to Lisbon.").await.unwrap();
+    let err = replay("We adopted a kitten called Marzipan last weekend, and it sleeps all day.").await.unwrap_err();
+    assert!(format!("{err:#}").contains("the model can't be called"), "{err:#}");
+}

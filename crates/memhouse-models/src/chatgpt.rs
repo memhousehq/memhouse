@@ -58,7 +58,7 @@ pub struct Account {
     /// When the user agreed to background use, at MemHouse's prompt.
     pub background_consent: Option<String>,
     /// A sign-out that OpenAI did not confirm; said again until the next sign-in.
-    revoke_unconfirmed: bool,
+    pub revoke_unconfirmed: bool,
 }
 
 impl Account {

@@ -55,6 +55,8 @@ pub struct CliChat {
     timeout: Duration,
     /// Its settings and working directory.
     dir: PathBuf,
+    /// Variables the program does not get, besides [`HIDDEN_ENV`].
+    hidden: Vec<String>,
     throttle: Throttle,
 }
 
@@ -97,8 +99,16 @@ impl CliChat {
             argv,
             timeout: Duration::from_secs(cfg.subscription.timeout_secs.max(1)),
             dir,
+            hidden: vec![],
             throttle: Throttle::new(cfg.subscription.max_calls_per_hour),
         })
+    }
+
+    /// Leave these variables out of the program's environment too: the credentials that the
+    /// configuration names for other services.
+    pub fn hiding(mut self, names: Vec<String>) -> CliChat {
+        self.hidden = names;
+        self
     }
 
     /// The program that is run, as a path if it is found.
@@ -225,7 +235,7 @@ impl CliChat {
         cmd.args(self.argv[1..].iter().map(|a| a.replace("{model}", &self.model))).args(args);
         cmd.current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(|k| k.starts_with("MEMHOUSE_") || HIDDEN_ENV.contains(&k)) {
+            if k.to_str().is_some_and(|k| k.starts_with("MEMHOUSE_") || HIDDEN_ENV.contains(&k) || self.hidden.iter().any(|h| h == k)) {
                 cmd.env_remove(k);
             }
         }
@@ -532,10 +542,11 @@ mod tests {
         // Set for the whole test binary; no other test here reads them.
         std::env::set_var("ANTHROPIC_API_KEY", "sk-would-be-billed");
         std::env::set_var("MEMHOUSE_TEST_SECRET", "mh_secret");
+        std::env::set_var("ACME_EMBEDDING_CREDENTIAL", "acme-secret");
         let f = Fake::new("env", "claude-code", CLAUDE);
-        f.chat().chat("s", "u").await.unwrap();
+        f.chat().hiding(vec!["ACME_EMBEDDING_CREDENTIAL".into()]).chat("s", "u").await.unwrap();
         let env = f.saw("env");
-        assert!(env.contains("PATH=") && !env.contains("sk-would-be-billed") && !env.contains("mh_secret"), "{env}");
+        assert!(env.contains("PATH=") && !env.contains("sk-would-be-billed") && !env.contains("mh_secret") && !env.contains("acme-secret"), "{env}");
     }
 
     #[tokio::test]

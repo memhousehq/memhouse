@@ -444,7 +444,7 @@ impl Engine {
                 span.record("otel.status_code", "ERROR");
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "error")], 1.0);
                 tracing::warn!("enrichment job {} failed (attempt {}): {e:#}", job.id, job.attempts);
-                self.store.enrich_fail(job.id, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
+                self.store.enrich_fail(job.id, job.attempts, &format!("{e:#}"), self.cfg.enrich.max_attempts).await?;
             }
         }
         Ok(true)
