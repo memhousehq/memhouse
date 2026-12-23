@@ -436,7 +436,7 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
                     rep.policies += 1;
                 }
                 Line::Record(r) => {
-                    if r.metadata.get(crate::consolidation::MARK).is_some_and(|v| v.is_object()) {
+                    if crate::consolidation::marks_summary(r.kind, &r.provenance, &r.metadata) {
                         summaries.push(*r);
                         continue;
                     }

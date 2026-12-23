@@ -269,6 +269,7 @@ impl Embedded {
     /// background workers of `memhouse serve`. Call it on a multi-threaded tokio runtime that
     /// lives as long as the value; the workers run on it.
     pub async fn open(cfg: Config) -> anyhow::Result<Embedded> {
+        memhouse_models::consolidation_key(&cfg)?;
         Ok(Embedded::from_engine(build_engine(cfg, false).await?))
     }
 
