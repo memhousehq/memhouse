@@ -490,5 +490,7 @@ path from 0.x data other than export and import.
     before that of re-embedded ones, so the two did not compare as they should. The default
     model has no passage prefix and is not affected. A database that uses one should be
     re-embedded once: without the prefix, then with it.
+  - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
+    model's baselines. A plain guard always runs the default model.
   - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
     `reembed_gate` are new.
