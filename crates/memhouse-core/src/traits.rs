@@ -676,12 +676,6 @@ pub trait Store: Send + Sync {
     ) -> anyhow::Result<bool> {
         anyhow::bail!("this store has no consolidation")
     }
-    /// Withdraw the summaries one of whose stored sources is not what a summary may be made
-    /// from, or has other labels than it: for after an import, which skips the records that are
-    /// already there and so brings no change to them. Returns how many were withdrawn.
-    async fn consolidation_recheck(&self, _tenant: &str) -> anyhow::Result<u64> {
-        Ok(0)
-    }
     /// Remove up to `limit` withdrawn summaries that no legal hold matches, each with its
     /// ledger rows and audit event. The events of an expired one are due again; those of a
     /// rejected one are kept out. Returns how many went.

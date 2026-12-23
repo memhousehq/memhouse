@@ -21,16 +21,18 @@ const ELIGIBLE: &str = "m.tenant = ?1 AND m.kind = 'episodic' AND m.status = 'co
     AND json_extract(m.metadata, '$.source_ids') IS NULL AND NOT EXISTS (SELECT 1 FROM mh_consolidation k WHERE k.tenant = m.tenant AND k.source_id = m.id)";
 const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, m.labels, m.source, m.prov_user";
 
-/// The source ids a summary names; none for any other record.
+/// The source ids a summary names (an empty list if it names none); `None` for any other record.
 pub(crate) fn summary_sources(r: &RecordLine) -> Option<Vec<Uuid>> {
     r.metadata.get(MARK).filter(|v| v.is_object())?;
-    Some(r.metadata.get("source_ids")?.as_array()?.iter().filter_map(|v| v.as_str()?.parse().ok()).collect())
+    Some(r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect())
 }
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
-/// record. One whose events already have another summary, or are kept out, is withdrawn. While
-/// a database is being migrated into this one nothing follows from the record: the source's own
-/// rows are copied after it, and they differ where a hold kept a summary without its event.
+/// record. One is withdrawn in the same transaction, so it is never recalled, when any of its
+/// events has another summary, is kept out, is not there, or is no longer what a summary with
+/// its labels may stand for. While a database is being migrated into this one nothing follows
+/// from the record: the source's own rows are copied after it, and they differ where a hold
+/// kept a summary without its event.
 pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     let Some(sources) = summary_sources(r).filter(|_| r.kind == MemoryKind::Episodic) else { return Ok(()) };
     if crate::transfer::copying(c)? {
@@ -40,12 +42,27 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     for s in &sources {
         linked += exec(
             c,
-            "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, summary_id, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            // An event that is not there gets no row: nothing would ever remove it.
+            "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, ?3, ?4, ?5 FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?2",
             params![r.tenant, s.to_string(), r.subject, r.id.to_string(), us(r.created_at)],
         )? as usize;
     }
-    if linked < sources.len() {
-        exec(c, "UPDATE mh_memory SET status = 'expired' WHERE id = ?1 AND status = 'committed'", [r.id.to_string()])?;
+    let sound: i64 = first(
+        c,
+        &format!(
+            "SELECT count(*) FROM mh_memory m JOIN mh_memory o ON o.id = ?2 WHERE m.tenant = ?1 AND m.id IN (SELECT value FROM json_each(?3)) \
+             AND m.subject = o.subject AND m.labels = o.labels AND {LIVE}"
+        ),
+        params![r.tenant, r.id.to_string(), ids_json(&sources)],
+        |r| Ok(r.get(0)?),
+    )?
+    .unwrap_or(0);
+    if sources.is_empty() || linked < sources.len() || (sound as usize) < sources.len() {
+        exec(
+            c,
+            "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END WHERE id = ?1 AND status IN ('committed', 'quarantined')",
+            [r.id.to_string()],
+        )?;
     }
     Ok(())
 }
@@ -220,33 +237,24 @@ impl SqliteStore {
         if kept as usize != ids.len() {
             return Ok(false);
         }
+        // A backup from before this holds no mark: the ledger brings it back (TR-WF-03).
+        let events: Vec<(Uuid, String)> = ids.iter().map(|id| (*id, key.subject.clone())).collect();
+        ledger_rows(&tx, tenant, &events, &why.ledger_scope(), &entry.actor)?;
         audit(&tx, tenant, entry)?;
         tx.commit()?;
         Ok(true)
     }
 
-    pub(crate) fn recheck(&self, tenant: &str) -> anyhow::Result<u64> {
-        Ok(exec(
-            &self.conn(),
-            &format!(
-                "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(?2, created_at) \
-                 WHERE tenant = ?1 AND status IN ('committed', 'quarantined') AND id IN ( \
-                   SELECT k.summary_id FROM mh_consolidation k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.source_id \
-                     JOIN mh_memory o ON o.tenant = k.tenant AND o.id = k.summary_id \
-                    WHERE k.tenant = ?1 AND (NOT {LIVE} OR m.labels <> o.labels))"
-            ),
-            params![tenant, now()],
-        )? as u64)
-    }
-
+    /// Found by the summary's own mark: one that a hold kept has no links left once its events
+    /// are gone.
     pub(crate) fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let gone = rows(
             &tx,
             &format!(
-                "SELECT DISTINCT m.id, m.subject, m.status FROM mh_consolidation k JOIN mh_memory m ON m.id = k.summary_id \
-                 WHERE k.tenant = ?1 AND m.tenant = ?1 AND m.status IN ('expired', 'rejected') AND NOT {HELD_SQL} LIMIT ?2"
+                "SELECT m.id, m.subject, m.status FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') \
+                 AND json_extract(m.metadata, '$.consolidation') IS NOT NULL AND NOT {HELD_SQL} LIMIT ?2"
             ),
             params![tenant, limit as i64],
             |r| Ok((uuid_of(&r.get::<_, String>(0)?)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
