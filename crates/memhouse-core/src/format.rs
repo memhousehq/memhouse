@@ -408,6 +408,7 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
     let mut rep = ImportReport { version, ..Default::default() };
     let mut pending: Vec<RecordLine> = vec![];
     let mut links: Vec<Link> = vec![];
+    let mut summarised: std::collections::BTreeSet<String> = Default::default();
     if version == 1 {
         let mut memories = vec![];
         for (n, l) in lines {
@@ -433,6 +434,9 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
                     rep.policies += 1;
                 }
                 Line::Record(r) => {
+                    if r.metadata.get(crate::consolidation::MARK).is_some_and(|v| v.is_object()) {
+                        summarised.insert(r.tenant.clone());
+                    }
                     pending.push(*r);
                     if pending.len() == 256 {
                         insert_records(engine, &pending, &mut rep).await?;
@@ -447,6 +451,11 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
             engine.store.link_put(l).await?;
             rep.links += 1;
         }
+    }
+    // Every source that comes with the file is there now, on whichever page it was; one that was
+    // there before the import was left as it is, whatever the file says of it.
+    for tenant in &summarised {
+        engine.store.consolidation_recheck(tenant).await?;
     }
     engine.store.audit(actor, "memory.import", &engine.cfg.memory.tenant, None, None, serde_json::to_value(&rep)?).await?;
     Ok(rep)

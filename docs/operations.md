@@ -544,6 +544,11 @@ a reset that leaves the caches. What is still *queued* is another matter: a repl
 `record` row also takes the record's own queued copy out of its proposal and removes queued
 promotions of it, so those proposals do not survive a restore.
 
+Rows whose scope begins with `consolidation-` delete nothing. They say, one row per event, that the
+event was kept out of [consolidation](consolidation.md#rollback) because its summary was
+`rolled_back`, `forgotten` or `refused`, or that it was `allowed` again, and a replay sets the same
+mark.
+
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
 holds as they were when the backup was taken, so reconcile them with your hold history before
@@ -829,16 +834,18 @@ A budget is the tenant's row in `mh_tenant_budget`; it is in your backups, moves
 Off by default. [consolidation.md](consolidation.md) says what it does; to start it:
 
 1. Set `enabled = true`, and the model and its price under `[consolidation.llm]`. Before you
-   restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote (`memhouse list -s <subject>`; a summary's
-   metadata has `consolidation`).
+   restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote. A summary is a
+   record whose `metadata.consolidation` is set; `memhouse list` does not print metadata, so read
+   them with `GET /v1/subjects/<subject>/memories`.
 2. If you want it only at night, set a `window` in UTC. Restart the server: it starts the schedule.
 3. Watch `memhouse_consolidation_lag_seconds`: with a window it rises during the day and should be
    back near 0 when the window closes. If it is not, the window is too short for the intake, or the
    tenant's budget stopped the job (`memhouse budget show`).
 
 A summary that is wrong: `memhouse consolidate rollback <id> --reason "…" --by <you>`. A bad model or
-prompt: turn the job off, then `memhouse forget --agent consolidate` removes every summary (events
-under a legal hold keep theirs); the events are as they were.
+prompt: turn the job off and roll back the summaries it wrote. `memhouse forget --agent consolidate`
+removes them all at once, but also every record **scoped** to an agent named `consolidate`, events
+included: use it only if you have no such agent. Events under a legal hold keep their summary.
 
 ## Moving between profiles
 

@@ -711,6 +711,10 @@ impl Engine {
         // not kept. Nor is one a revision inherits: its text is the writer's, not the rounds'.
         if let Some(o) = metadata.as_object_mut() {
             o.remove("source_tokens");
+            // The mark of a summary is the consolidation job's to set (MEM-06). Dropped here and
+            // not only at the gate: a proposal that is still queued is read with its metadata,
+            // and one that is set aside never reaches the gate.
+            o.remove(crate::consolidation::MARK);
         }
         // Structured records with the same text but other attributes are different records, and
         // so are commitments in the same words about another object or due at another time.
@@ -1672,8 +1676,6 @@ impl Engine {
                 hits.splice(0..0, first);
             }
         }
-        // MEM-06: a summary recalled together with its sources stands just ahead of them.
-        crate::pack::summaries_first(&mut hits);
         // What the recall itself leaves out, for the explanation: near-duplicates, then below
         // k, then over the budget.
         let mut cut: Vec<ExcludedRecord> = vec![];
@@ -1719,6 +1721,9 @@ impl Engine {
                 detail: format!("rank {} of {} candidates; k = {k}", k + i + 1, candidates),
             }));
         }
+        // MEM-06: a summary recalled together with its sources stands just ahead of them. Only
+        // now, among the hits that are returned: one below k never takes an event's place.
+        crate::pack::summaries_first(&mut hits);
         cut.extend(overridden);
         // A procedure the exact probe returned after all is not also listed as left out.
         off_task.retain(|x| !hits.iter().any(|h| h.memory.id == x.id));
