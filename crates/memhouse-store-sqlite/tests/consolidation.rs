@@ -354,6 +354,27 @@ async fn a_queued_write_does_not_pass_for_a_summary() {
         .unwrap();
     let queued = e.intake.pending(T, r.id).await.unwrap().expect("still queued");
     assert_eq!((queued.metadata["note"].as_str(), queued.metadata.get("consolidation")), (Some("kept"), None));
+
+    // A value of the caller's own under the same key is not touched, queued or stored.
+    let own = serde_json::json!({ "consolidation": { "record": "ledger 7", "sources": 1 } });
+    for wait in [false, true] {
+        let r = e
+            .remember(RememberRequest {
+                subject: Some("user:own".into()),
+                content: format!("The accounts were merged, note {wait}."),
+                kind: Some(MemoryKind::Episodic),
+                metadata: Some(own.clone()),
+                wait,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let kept = match e.intake.pending(T, r.id).await.unwrap() {
+            Some(m) => m.metadata,
+            None => e.store.get(T, r.id).await.unwrap().unwrap().metadata,
+        };
+        assert_eq!(kept["consolidation"], own["consolidation"]);
+    }
 }
 
 /// Reversed by the reranker, a summary ranks just below its events: with room for one hit, the

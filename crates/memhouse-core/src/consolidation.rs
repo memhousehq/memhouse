@@ -38,7 +38,7 @@ pub const AGENT: &str = "consolidate";
 /// The metadata key that marks a summary.
 pub const MARK: &str = "consolidation";
 /// What a summary has under `consolidation.record`. No build before schema version 16 wrote it,
-/// and no caller's write can: the key [`MARK`] is taken out of what a caller sends.
+/// and no caller's write can: [`drop_mark`] takes it out of what a caller sends.
 pub const RECORD: &str = "memhouse-summary-v16";
 /// Groups read at a time.
 const GROUPS: usize = 200;
@@ -68,6 +68,14 @@ pub fn is_summary(m: &Memory) -> bool {
 /// The stores ask the same in SQL.
 pub fn marks_summary(kind: MemoryKind, provenance: &Provenance, metadata: &serde_json::Value) -> bool {
     kind == MemoryKind::Episodic && provenance.agent.as_deref() == Some(AGENT) && metadata[MARK]["record"] == RECORD && metadata["source_ids"].is_array()
+}
+
+/// Takes the job's mark out of what a caller sends (MEM-06). A caller's own value under the same
+/// key is kept.
+pub fn drop_mark(metadata: &mut serde_json::Map<String, serde_json::Value>) {
+    if metadata.get(MARK).is_some_and(|v| v["record"] == RECORD) {
+        metadata.remove(MARK);
+    }
 }
 
 /// An event as the model read it. What came of the reading applies to that version alone: an
