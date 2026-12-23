@@ -855,8 +855,12 @@ impl Meter {
         let waiting: Vec<(Uuid, Settlement)> = self.unsettled.lock().expect("unsettled").iter().map(|(id, how)| (*id, *how)).collect();
         for (id, how) in waiting {
             match store.budget_settle(id, how).await {
-                Ok(_) => {
+                Ok(done) => {
                     self.unsettled.lock().expect("unsettled").remove(&id);
+                    // Nothing is left to settle against, so another try would find the same.
+                    if !done {
+                        reservation_gone(how);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("budget: {} call(s) are still not settled ({e:#})", self.unsettled.lock().expect("unsettled").len());
@@ -948,6 +952,13 @@ impl Meter {
             None => false,
         }
     }
+}
+
+/// Say that a call's cost could not be charged in the place of its reservation.
+fn reservation_gone(how: Settlement) {
+    tracing::warn!(
+        "budget: a call's reservation was gone when it was settled ({how:?}): an earlier try had settled it after all, its tenant was erased, or it had lapsed more than a day ago and stays charged at what was reserved"
+    );
 }
 
 /// The counters a flush has taken, until it has written them or put them back. A flush that is
@@ -1140,7 +1151,7 @@ impl ModelGate {
     async fn settle(&self, id: Uuid, how: Settlement) {
         match self.store.budget_settle(id, how).await {
             Ok(true) => {}
-            Ok(false) => tracing::warn!("budget: a call's reservation was gone when it was settled (its tenant was erased, or it had lapsed more than a day ago)"),
+            Ok(false) => reservation_gone(how),
             Err(e) => {
                 tracing::warn!("budget: a call was not settled ({e:#}); it is tried again with the next flush of the usage meter");
                 self.meter.unsettled.lock().expect("unsettled").insert(id, how);
