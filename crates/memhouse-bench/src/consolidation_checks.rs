@@ -478,10 +478,17 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     if e.store.get(T, ev[0].id).await?.is_some() || kept.len() != 1 || recall(&e, s).await?.iter().any(|h| is_summary(&h.memory)) {
         problems.push(format!("with a hold on the summary alone, a deleted source stayed, or its summary was not kept ({} are stored), or is still recalled", kept.len()));
     }
+    // Also when no source is left, and with it no link to the summary.
+    for x in &ev[1..] {
+        e.forget_by(ForgetRequest { id: Some(x.id), actor: by.clone(), ..Default::default() }).await?;
+    }
+    if all_of(&e, s).await?.len() != 1 {
+        problems.push("with a hold on the summary alone, not only the summary was kept".into());
+    }
     e.hold_release(T, hold.id, "counsel").await?;
     e.retention_run(Default::default()).await?;
     if !summaries(&e, s).await?.is_empty() {
-        problems.push("the held summary of a deleted source stayed after its hold was released".into());
+        problems.push("the held summary of deleted sources stayed after its hold was released".into());
     }
     // Retention: a summary is younger than its sources and still goes with the first of them.
     let old = old_events(&e, &t, "cons:retention", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 400 } else { 100 })).await?;

@@ -274,7 +274,10 @@ async fn erasure_and_audit(engine: &Engine) -> Outcome {
         }
         let ledger = store.migration_dump("deletion_ledger", None, 100).await?;
         let scopes: Vec<&str> = ledger.iter().filter_map(|r| r["scope"].as_str()).collect();
-        if scopes != ["memory", "subject", "record"] || ledger[0]["memory_id"] != seeded.deleted.to_string() || ledger[1]["subject"] != seeded.erased_subject.as_str() {
+        if scopes != ["memory", "subject", "consolidation-unusable", "record"]
+            || ledger[0]["memory_id"] != seeded.deleted.to_string()
+            || ledger[1]["subject"] != seeded.erased_subject.as_str()
+        {
             problems.push(format!("the deletion ledger did not move as it was: {ledger:?}"));
         }
         // The erased text, anywhere a record's text is kept.
