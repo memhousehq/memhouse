@@ -23,6 +23,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 12, what: "legal holds, deletion requests and job runs", run: add_governance },
     Step { to: 13, what: "context providers and the external-id map", run: add_providers },
     Step { to: 14, what: "template installs", run: add_template_installs },
+    Step { to: 15, what: "the usage meter and tenant budgets", run: add_economics },
 ];
 
 /// The oldest version the steps start from.
@@ -94,6 +95,16 @@ fn add_providers(_c: &Connection) -> anyhow::Result<()> {
 /// Version 14 (G24): template installs. A new table that starts empty: `schema::DDL`, run
 /// after the steps, creates it.
 fn add_template_installs(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Version 15 (G25; ECON-01, ECON-06): why an enrichment job waits, absent on every job
+/// written before. The meter and budget tables are new and start empty: `schema::DDL`, run
+/// after the steps, creates them.
+fn add_economics(c: &Connection) -> anyhow::Result<()> {
+    if !has_column(c, "mh_enrich_job", "deferred_reason")? {
+        exec(c, "ALTER TABLE mh_enrich_job ADD COLUMN deferred_reason TEXT", [])?;
+    }
     Ok(())
 }
 

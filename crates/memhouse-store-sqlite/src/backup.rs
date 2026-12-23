@@ -292,7 +292,7 @@ impl SqliteStore {
                 }
                 "subject" => self.erase_subject(&tx, &e.tenant, &need(e.subject.as_deref(), "subject")?, true)?,
                 "subject-reset" => self.erase_subject(&tx, &e.tenant, &need(e.subject.as_deref(), "subject")?, false)?,
-                "tenant" => self.erase_tenant(&tx, &e.tenant, None)?.0,
+                "tenant" => self.erase_tenant_in(&tx, &e.tenant, None)?.0,
                 // Refused, not skipped: an unknown kind of deletion left out would be an erasure undone.
                 other => anyhow::bail!("unknown deletion-ledger scope {other:?} (row of {}); nothing was applied", e.at.to_rfc3339()),
             };

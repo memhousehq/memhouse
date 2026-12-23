@@ -12,6 +12,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 use uuid::Uuid;
 
+mod economics;
 mod governance;
 mod provider;
 mod template;
@@ -1985,6 +1986,8 @@ impl Store for PgStore {
         sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
         // v14 (G24): template installs.
         sqlx::raw_sql(template::SCHEMA_V14_DDL).execute(&self.pool).await?;
+        // v15 (G25): the usage meter and tenant budgets.
+        sqlx::raw_sql(economics::SCHEMA_V15_DDL).execute(&self.pool).await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -3323,6 +3326,10 @@ impl Store for PgStore {
     }
 
     async fn delete_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<u64> {
+        Ok(self.erase_tenant(tenant, actor).await?.deleted)
+    }
+
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
         let mut total = 0;
         // Under a legal hold the tenant's held records stay, and with them its queue, links and
         // the rest: the erasure is finished when the hold is released (GOV-09).
@@ -3354,7 +3361,7 @@ impl Store for PgStore {
         // Whatever was read before the loop: a hold placed while it ran keeps its records, and
         // with them the tenant's queue, links and the rest.
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         // What is left without a record: links, remembered responses, queued jobs and writes.
         let mut tx = self.pool.begin().await?;
@@ -3365,12 +3372,12 @@ impl Store for PgStore {
         // there (one written since the count above). The next pass finishes it.
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&mut *tx).await?;
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         self.erase_tenant_rest(&mut tx, tenant).await?;
         sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (clock_timestamp(), $1, 'tenant', $2)").bind(tenant).bind(actor).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(total)
+        Ok(TenantErasure { deleted: total, complete: true })
     }
 
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>> {
@@ -3394,7 +3401,7 @@ impl Store for PgStore {
 
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
-            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, \
+            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
@@ -3427,7 +3434,7 @@ impl Store for PgStore {
 
     async fn enrich_claim_for(&self, tenant: &str, subject: &str, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
-            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, \
+            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
@@ -3457,16 +3464,18 @@ impl Store for PgStore {
             .collect()
     }
 
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
         // The lag is measured in the database so it is not skewed by the worker's clock.
         sqlx::query(
             // The keys recorded when the answers were cached stand (there may be more than this one).
             "UPDATE mh_enrich_job SET status = 'done', finished_at = now(), locked_until = NULL, cache_key = coalesce(cache_key, $2), \
-             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) WHERE id = $1",
+             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) \
+             WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
         .bind(cache_key)
         .bind(serde_json::to_value(outcome)?)
+        .bind(attempt)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3504,13 +3513,17 @@ impl Store for PgStore {
     }
 
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus> {
-        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, count(*) FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) GROUP BY status")
-            .bind(tenant)
-            .bind(subject)
-            .fetch_all(&self.pool)
-            .await?;
+        // A job the budget or the quota put back waits under a name of its own (ECON-06).
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT CASE WHEN status = 'pending' AND deferred_reason IS NOT NULL THEN 'deferred' ELSE status END, count(*) FROM mh_enrich_job \
+             WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) GROUP BY 1",
+        )
+        .bind(tenant)
+        .bind(subject)
+        .fetch_all(&self.pool)
+        .await?;
         let oldest: Option<f64> = sqlx::query_scalar(
-            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running')",
+            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
         )
         .bind(tenant)
         .bind(subject)
@@ -3520,12 +3533,88 @@ impl Store for PgStore {
         for (s, n) in rows {
             match s.as_str() {
                 "pending" => st.pending = n,
+                "deferred" => st.deferred = n,
                 "running" => st.running = n,
                 "done" => st.done = n,
                 _ => st.failed += n,
             }
         }
         Ok(st)
+    }
+
+    async fn enrich_defer(&self, id: i64, attempt: i32, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        self.enrich_put_back(id, attempt, until, reason, budget_at).await
+    }
+
+    async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {
+        self.usage_add_rows(rows, storage).await
+    }
+
+    async fn usage_rows(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_read(tenant, from, to).await
+    }
+
+    async fn usage_sums(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_sum_read(tenant, from, to).await
+    }
+
+    async fn usage_storage(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::StorageSample>> {
+        self.usage_storage_read(tenant, from, to).await
+    }
+
+    async fn usage_since(&self, tenant: &str) -> anyhow::Result<Option<DateTime<Utc>>> {
+        self.usage_first(tenant).await
+    }
+
+    async fn tenant_storage(&self, tenant: &str) -> anyhow::Result<(i64, i64)> {
+        self.storage_of(tenant).await
+    }
+
+    async fn budget_get(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::economics::TenantBudget>> {
+        self.budget_one(tenant).await
+    }
+
+    async fn budgets(&self) -> anyhow::Result<Vec<memhouse_core::economics::TenantBudget>> {
+        self.budget_all().await
+    }
+
+    async fn budget_set(&self, change: &memhouse_core::economics::BudgetChange) -> anyhow::Result<memhouse_core::economics::TenantBudget> {
+        self.budget_change(change).await
+    }
+
+    async fn budget_period(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<Option<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_one(tenant, period_start).await
+    }
+
+    async fn budget_periods(&self, period_start: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_all(period_start).await
+    }
+
+    async fn budget_reserved(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<i64> {
+        self.budget_reserved_sum(tenant, period_start).await
+    }
+
+    async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {
+        self.budget_take(req).await
+    }
+
+    async fn budget_settle(&self, id: Uuid, how: memhouse_core::economics::Settlement) -> anyhow::Result<bool> {
+        self.budget_end(id, how).await
+    }
+
+    async fn budget_expire(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
+        self.budget_lapse(now).await
+    }
+
+    async fn budget_mark(
+        &self,
+        tenant: &str,
+        period_start: DateTime<Utc>,
+        period_end: DateTime<Utc>,
+        mark: memhouse_core::economics::Mark,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        self.budget_mark_once(tenant, period_start, period_end, mark, audit).await
     }
 
     async fn enrich_outcomes(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<EnrichOutcome>> {

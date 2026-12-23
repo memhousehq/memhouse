@@ -485,17 +485,22 @@ pub struct Llm {
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
         anyhow::ensure!(!cfg.is_subscription(), "provider {:?} is a personal subscription: only [enrich.llm] and [enrich.large_llm] can use one", cfg.provider);
+        // Again here: a configuration built in code was not read from a file and checked there.
+        cfg.check_priced()?;
+        // The operator's own price for the model, when the configuration gives both parts.
+        let price = cfg.input_usd_per_mtok.zip(cfg.output_usd_per_mtok);
         Ok(Llm {
             cfg: cfg.clone(),
             key: api_key(&cfg.api_key_env),
             http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?,
-            price: None,
+            price,
             throttle: Arc::new(throttle::Throttle::new(0)),
         })
     }
 
+    /// A price from a table (the benchmark's): used where the configuration gives none.
     pub fn with_price(mut self, price: Option<(f64, f64)>) -> Llm {
-        self.price = price;
+        self.price = self.price.or(price);
         self
     }
 
@@ -600,6 +605,14 @@ impl ChatModel for Llm {
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         let c = self.complete_with_usage(system, user).await?;
         Ok((c.text, c.usage))
+    }
+    /// The configured price and the token limit of the request as it is sent: what a tenant's
+    /// budget reserves before a call (ECON-06). Without a limit there is no largest cost, and
+    /// the call is reserved like one without a price.
+    fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
+        let ((input, output), max_output_tokens) = self.price.zip(self.cfg.answer_limit())?;
+        let added_input_bytes = self.cfg.added_input_bytes().ok()?;
+        Some(memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens, added_input_bytes })
     }
     fn paused(&self) -> Option<std::time::Duration> {
         self.throttle.paused()
@@ -891,6 +904,30 @@ mod api_tests {
         assert!(llm.chat("s", "u").await.unwrap_err().is::<memhouse_core::traits::ModelUnavailable>());
         assert!(llm.paused().is_some());
         assert_eq!(seen.lock().unwrap().len(), 2, "it is not retried");
+    }
+
+    #[test]
+    fn a_reservation_uses_the_limit_of_the_request_as_it_is_sent() {
+        let limit = |extra: serde_json::Value| LlmConfig { max_tokens: 60, extra: Some(extra), ..Default::default() }.answer_limit();
+        assert_eq!(LlmConfig { max_tokens: 60, ..Default::default() }.answer_limit(), Some(60));
+        assert_eq!(limit(json!({ "reasoning": { "enabled": false } })), Some(60));
+        assert_eq!(limit(json!({ "max_tokens": 3000 })), Some(3000));
+        assert_eq!(limit(json!({ "max_completion_tokens": 3000 })), Some(3000));
+        assert_eq!(limit(json!({ "max_tokens": null, "max_completion_tokens": 40 })), Some(40));
+        assert_eq!(limit(json!({ "max_tokens": 100, "n": 3 })), Some(300));
+        // No limit in the request: no largest cost. With prices of the operator's own that is
+        // refused; with one from a table the call is reserved like an unpriced one.
+        assert_eq!(limit(json!({ "max_tokens": null })), None);
+        let cfg = LlmConfig { extra: Some(json!({ "max_tokens": null })), ..Default::default() };
+        assert!(ChatModel::pricing(&Llm::new(&cfg).unwrap().with_price(Some((1.0, 2.0)))).is_none());
+        let cfg = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..cfg };
+        assert!(Llm::new(&cfg).err().unwrap().to_string().contains("token limit"));
+        // What `extra` adds to the request is part of its input; a prompt it replaces is unknown.
+        let priced = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..Default::default() };
+        let with = |extra: serde_json::Value| ChatModel::pricing(&Llm::new(&LlmConfig { extra: Some(extra), ..priced.clone() }).unwrap());
+        let schema = json!({ "response_format": { "type": "json_schema", "json_schema": { "name": "facts", "schema": { "type": "object" } } } });
+        assert_eq!(with(schema.clone()).unwrap().added_input_bytes as usize, schema.to_string().len());
+        assert!(Llm::new(&LlmConfig { extra: Some(json!({ "messages": [] })), ..priced }).is_err());
     }
 
     #[test]

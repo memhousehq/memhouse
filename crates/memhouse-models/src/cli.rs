@@ -21,6 +21,7 @@ use crate::throttle::{Throttle, PAUSE};
 use anyhow::Context;
 use async_trait::async_trait;
 use memhouse_core::config::LlmConfig;
+use memhouse_core::economics::Pricing;
 use memhouse_core::harness::{self, Harness};
 use memhouse_core::types::LlmUsage;
 use memhouse_core::ChatModel;
@@ -304,11 +305,18 @@ impl ChatModel for CliChat {
             prompt_tokens: a.prompt_tokens,
             completion_tokens: a.completion_tokens,
             cost_usd: Some(0.0),
-            cost_reported: false,
+            // Known, whether or not the program counts its tokens: a budget must not charge the
+            // call as one of unknown cost.
+            cost_reported: true,
             ms: start.elapsed().as_secs_f64() * 1000.0,
             attempts: 1,
         };
         Ok((a.text, usage))
+    }
+
+    /// Nothing: the plan covers the call, so a tenant's budget reserves next to nothing for it.
+    fn pricing(&self) -> Option<Pricing> {
+        Some(Pricing::COVERED)
     }
 
     fn paused(&self) -> Option<Duration> {

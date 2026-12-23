@@ -147,27 +147,79 @@ impl ChatClassifier {
     }
 }
 
+/// The tenant's budget a model read is made within (ECON-06), and whether the model is the
+/// large one of the tiers.
+type Within<'a> = (&'a crate::economics::ModelGate, &'a crate::economics::Spender<'a>, bool);
+
+/// What came of asking a model to read a statement.
+enum Read {
+    Answer(Classification),
+    /// The model failed or answered something unusable.
+    Unusable,
+    /// The tenant's budget refused the call: the model was not asked.
+    Refused(String),
+}
+
+impl ChatClassifier {
+    /// Ask the model: within the tenant's budget when the write gate asks (`within`), directly
+    /// for a caller that has no tenant (a test of the classifier alone).
+    async fn read(&self, within: Option<Within<'_>>, text: &str, lang: &Detected) -> Read {
+        let head = if lang.multilingual { CLASSIFY_PROMPT.replace("Statement: ", &format!("{CLASSIFY_ANY_LANGUAGE}Statement: ")) } else { CLASSIFY_PROMPT.to_string() };
+        let prompt = format!("{head}{}", text.chars().take(2000).collect::<String>());
+        let asked = match within {
+            Some((gate, who, large)) => match gate.call(who, crate::economics::Work::Classification { large }, &self.chat, CLASSIFY_SYSTEM, &prompt).await {
+                Ok(crate::economics::ModelCall::Done { answer, .. }) => Ok(answer),
+                Ok(crate::economics::ModelCall::Refused(r)) => return Read::Refused(r.kind.as_str().to_string()),
+                Err(e) => Err(e),
+            },
+            None => self.chat.chat(CLASSIFY_SYSTEM, &prompt).await.map(|(answer, _)| answer),
+        };
+        match asked {
+            Ok(answer) => match Self::parse(&answer) {
+                Some((statement, confidence)) => Read::Answer(Classification { statement, confidence, reason: self.id() }),
+                None => {
+                    tracing::warn!("classifier {} gave an unusable answer; using the rules", self.id());
+                    Read::Unusable
+                }
+            },
+            Err(e) => {
+                tracing::warn!("classifier {} failed ({e:#}); using the rules", self.id());
+                Read::Unusable
+            }
+        }
+    }
+
+    async fn classify_by(&self, within: Option<Within<'_>>, text: &str, kind: MemoryKind, lang: &Detected) -> Classification {
+        match self.read(within, text, lang).await {
+            Read::Answer(c) => c,
+            Read::Unusable => lang.classify_text(text, kind),
+            // The gate runs without the model: the rules read every statement the budget keeps
+            // from it, and the record says so.
+            Read::Refused(why) => {
+                let rules = lang.classify_text(text, kind);
+                Classification { reason: format!("{} (model not asked: budget {why})", rules.reason), ..rules }
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Classifier for ChatClassifier {
     fn id(&self) -> String {
         format!("llm:{}", self.chat.id())
     }
     async fn classify(&self, text: &str, kind: MemoryKind, lang: &Detected) -> anyhow::Result<Classification> {
-        let head = if lang.multilingual { CLASSIFY_PROMPT.replace("Statement: ", &format!("{CLASSIFY_ANY_LANGUAGE}Statement: ")) } else { CLASSIFY_PROMPT.to_string() };
-        let prompt = format!("{head}{}", text.chars().take(2000).collect::<String>());
-        match self.chat.chat(CLASSIFY_SYSTEM, &prompt).await {
-            Ok((answer, _)) => match Self::parse(&answer) {
-                Some((statement, confidence)) => Ok(Classification { statement, confidence, reason: self.id() }),
-                None => {
-                    tracing::warn!("classifier {} gave an unusable answer; using the rules", self.id());
-                    Ok(lang.classify_text(text, kind))
-                }
-            },
-            Err(e) => {
-                tracing::warn!("classifier {} failed ({e:#}); using the rules", self.id());
-                Ok(lang.classify_text(text, kind))
-            }
-        }
+        Ok(self.classify_by(None, text, kind, lang).await)
+    }
+    async fn classify_within(
+        &self,
+        gate: &crate::economics::ModelGate,
+        who: &crate::economics::Spender<'_>,
+        text: &str,
+        kind: MemoryKind,
+        lang: &Detected,
+    ) -> anyhow::Result<Classification> {
+        Ok(self.classify_by(Some((gate, who, false)), text, kind, lang).await)
     }
 }
 
@@ -249,24 +301,36 @@ impl TieredClassifier {
         }
     }
 
-    async fn ask(chat: &Arc<dyn ChatModel>, text: &str, kind: MemoryKind, lang: &Detected) -> Option<Classification> {
+    /// A model's own reading; none when it failed, answered something unusable, or the
+    /// tenant's budget refused the call (the tier below then stays in charge).
+    async fn ask(
+        within: Option<(&crate::economics::ModelGate, &crate::economics::Spender<'_>)>,
+        large: bool,
+        chat: &Arc<dyn ChatModel>,
+        text: &str,
+        lang: &Detected,
+    ) -> Option<Classification> {
         let c = ChatClassifier { chat: chat.clone() };
-        let id = c.id();
-        // The model classifier answers with the rules when it fails: that is no answer here.
-        c.classify(text, kind, lang).await.ok().filter(|c| c.reason == id)
+        match c.read(within.map(|(g, w)| (g, w, large)), text, lang).await {
+            Read::Answer(c) => Some(c),
+            Read::Unusable => None,
+            Read::Refused(_) => {
+                if large {
+                    crate::metrics::inc("memhouse_gate_tier_capped_total", &[], 1.0);
+                }
+                None
+            }
+        }
     }
-}
 
-#[async_trait]
-impl Classifier for TieredClassifier {
-    fn id(&self) -> String {
-        let name = |m: &Option<Arc<dyn ChatModel>>| m.as_ref().map(|m| m.id()).unwrap_or_else(|| "none".into());
-        format!("tiered:rules-v1>{}>{}", name(&self.small), name(&self.large))
-    }
-    async fn classify(&self, text: &str, kind: MemoryKind, lang: &Detected) -> anyhow::Result<Classification> {
-        self.classify_for("", text, kind, lang).await
-    }
-    async fn classify_for(&self, tenant: &str, text: &str, kind: MemoryKind, lang: &Detected) -> anyhow::Result<Classification> {
+    async fn tiered(
+        &self,
+        within: Option<(&crate::economics::ModelGate, &crate::economics::Spender<'_>)>,
+        tenant: &str,
+        text: &str,
+        kind: MemoryKind,
+        lang: &Detected,
+    ) -> anyhow::Result<Classification> {
         let tier = |t: &str| crate::metrics::inc("memhouse_gate_tier_total", &[("tier", t)], 1.0);
         self.count(tenant, |u| u.writes += 1);
         let rules = lang.classify_text(text, kind);
@@ -274,7 +338,7 @@ impl Classifier for TieredClassifier {
             tier("rules");
             return Ok(rules);
         };
-        let Some(first) = Self::ask(small, text, kind, lang).await else {
+        let Some(first) = Self::ask(within, false, small, text, lang).await else {
             tier("rules");
             return Ok(rules);
         };
@@ -288,7 +352,7 @@ impl Classifier for TieredClassifier {
             crate::metrics::inc("memhouse_gate_tier_capped_total", &[], 1.0);
             return Ok(Classification { reason: format!("{} (large model capped)", first.reason), ..first });
         }
-        match Self::ask(large, text, kind, lang).await {
+        match Self::ask(within, true, large, text, lang).await {
             // No tier releases a hold of the tier below it: what the small model read as a
             // plan or a guess stays held, whatever the large model reads. Nor does it turn a
             // guess into a plan, which a later event could confirm.
@@ -305,6 +369,30 @@ impl Classifier for TieredClassifier {
                 Ok(first)
             }
         }
+    }
+}
+
+#[async_trait]
+impl Classifier for TieredClassifier {
+    fn id(&self) -> String {
+        let name = |m: &Option<Arc<dyn ChatModel>>| m.as_ref().map(|m| m.id()).unwrap_or_else(|| "none".into());
+        format!("tiered:rules-v1>{}>{}", name(&self.small), name(&self.large))
+    }
+    async fn classify(&self, text: &str, kind: MemoryKind, lang: &Detected) -> anyhow::Result<Classification> {
+        self.classify_for("", text, kind, lang).await
+    }
+    async fn classify_for(&self, tenant: &str, text: &str, kind: MemoryKind, lang: &Detected) -> anyhow::Result<Classification> {
+        self.tiered(None, tenant, text, kind, lang).await
+    }
+    async fn classify_within(
+        &self,
+        gate: &crate::economics::ModelGate,
+        who: &crate::economics::Spender<'_>,
+        text: &str,
+        kind: MemoryKind,
+        lang: &Detected,
+    ) -> anyhow::Result<Classification> {
+        self.tiered(Some((gate, who)), who.tenant, text, kind, lang).await
     }
 }
 

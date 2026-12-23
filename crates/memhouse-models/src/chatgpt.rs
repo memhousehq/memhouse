@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use memhouse_core::config::LlmConfig;
+use memhouse_core::economics::Pricing;
 use memhouse_core::harness::CHATGPT_USAGE;
 use memhouse_core::types::LlmUsage;
 use memhouse_core::ChatModel;
@@ -629,7 +630,7 @@ fn read_stream(text: &str) -> Result<(String, LlmUsage), Refusal> {
                     return Err(Refusal { code: "empty_answer".into(), ..Refusal::default() });
                 }
                 let n = |k: &str| r["usage"][k].as_u64().unwrap_or(0);
-                let usage = LlmUsage { prompt_tokens: n("input_tokens"), completion_tokens: n("output_tokens"), cost_usd: Some(0.0), cost_reported: false, ms: 0.0, attempts: 1 };
+                let usage = LlmUsage { prompt_tokens: n("input_tokens"), completion_tokens: n("output_tokens"), cost_usd: Some(0.0), cost_reported: true, ms: 0.0, attempts: 1 };
                 return Ok((answer, usage));
             }
             Some("response.failed") => return Err(failed(&v["response"]["error"])),
@@ -656,6 +657,11 @@ impl ChatModel for ChatGpt {
         self.throttle.succeeded();
         usage.ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok((text, usage))
+    }
+
+    /// Nothing: the plan covers the call, so a tenant's budget reserves next to nothing for it.
+    fn pricing(&self) -> Option<Pricing> {
+        Some(Pricing::COVERED)
     }
 
     fn paused(&self) -> Option<Duration> {

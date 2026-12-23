@@ -476,11 +476,11 @@ impl SqliteStore {
         Ok(n)
     }
 
-    /// Everything of a tenant (see `Store::delete_tenant`), without the tenant's ledger row.
+    /// Everything of a tenant (see `Store::erase_tenant`), without the tenant's ledger row.
     /// With `ledger_actor` each subject gets its own ledger row, as an erasure writes them,
     /// and what a legal hold keeps stays (GOV-09): the tenant's queue, links and the rest then
     /// stay with it. Returns the records removed and whether the tenant is erased completely.
-    pub(crate) fn erase_tenant(&self, c: &Connection, tenant: &str, ledger_actor: Option<&str>) -> anyhow::Result<(u64, bool)> {
+    pub(crate) fn erase_tenant_in(&self, c: &Connection, tenant: &str, ledger_actor: Option<&str>) -> anyhow::Result<(u64, bool)> {
         let held = ledger_actor.is_some()
             && first(c, "SELECT count(*) FROM mh_legal_hold WHERE tenant = ?1 AND released_at IS NULL", [tenant], |r| Ok(r.get::<_, i64>(0)?))?.unwrap_or(0) > 0;
         if !held {
@@ -512,6 +512,12 @@ impl SqliteStore {
             "mh_external_id",
             "mh_provider",
             "mh_template_install",
+            // The usage meter and the budget (G25): numbers of the tenant, no content.
+            "mh_usage",
+            "mh_usage_storage",
+            "mh_budget_reservation",
+            "mh_budget_period",
+            "mh_tenant_budget",
         ] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }

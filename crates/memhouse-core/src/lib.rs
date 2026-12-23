@@ -7,6 +7,7 @@ pub mod caller;
 pub mod classify;
 pub mod commitment;
 pub mod config;
+pub mod economics;
 pub mod engine;
 pub mod enrich;
 pub mod error;

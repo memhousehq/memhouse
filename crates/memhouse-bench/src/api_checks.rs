@@ -679,6 +679,15 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
         let r = api.call("GET", path, path, None, &[]).await?;
         expect(r.status == 200, format!("GET {path}: {}", r.status));
     }
+    // The usage meter and the budget state (1.17): the report as documented, for the whole
+    // window and per agent, and a grouping that does not exist refused.
+    for query in ["", "?group_by=agent", "?from=2026-01-01T00:00:00Z&to=2026-01-02T00:00:00Z"] {
+        let r = api.call("GET", "/v1/usage", &format!("/v1/usage{query}"), None, &[]).await?;
+        let ok = r.status == 200 && r.body["totals"]["estimates"]["estimate"] == true && r.body["budget"]["stage"].is_string() && r.body["coverage"]["notes"].is_array();
+        expect(ok && r.body["by_agent"].is_array() == (query == "?group_by=agent"), format!("GET /v1/usage{query}: {} {}", r.status, r.body));
+    }
+    let r = api.call("GET", "/v1/usage", "/v1/usage?group_by=subject", None, &[]).await?;
+    expect(r.status == 400 && r.body["code"] == "invalid_request", format!("GET /v1/usage with an unknown grouping: {} {}", r.status, r.body));
     for path in ["/health", "/v1/openapi.json"] {
         let r = api.call("GET", path, path, None, &[("authorization", "")]).await?;
         expect(r.status == 200, format!("GET {path} without a key: {}", r.status));
