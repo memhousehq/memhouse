@@ -4,7 +4,7 @@
 
 use crate::{row_to_memory, PgStore, COLS, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{marks_summary, unmark_audit, unmarked, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED, MARK};
+use memhouse_core::consolidation::{marks_summary, Backlog, Counts, DueGroup, GroupKey, KeepOut, ReadEvent, Rollback, AGENT, LEDGER_ALLOWED};
 use memhouse_core::format::RecordLine;
 use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
 );
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND prov_agent = 'consolidate'
-  AND jsonb_typeof(metadata -> 'consolidation' -> 'sources') = 'number' AND jsonb_typeof(metadata -> 'source_ids') = 'array';
+  AND metadata -> 'consolidation' ->> 'record' = 'memhouse-summary-v16' AND jsonb_typeof(metadata -> 'source_ids') = 'array';
 CREATE OR REPLACE FUNCTION mh_memory_consolidation_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at)
@@ -258,27 +258,6 @@ impl PgStore {
         Ok(there as usize == w.consolidates.len() && w.requires.len() == w.consolidates.len())
     }
 
-    /// Part of the upgrade to version 16: a record an older build stored that looks like a
-    /// summary is an ordinary one, and stays so (`unmarked`).
-    pub(crate) async fn unmark_older_records(&self) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {COLS} FROM mh_memory m WHERE m.prov_agent = $1 AND m.kind = 'episodic' AND m.metadata ? $2 ORDER BY m.id FOR UPDATE"
-        )))
-        .bind(AGENT)
-        .bind(MARK)
-        .fetch_all(&mut *tx)
-        .await?;
-        for m in rows.iter().map(row_to_memory) {
-            let m = m?;
-            let Some(metadata) = unmarked(m.kind, &m.provenance, &m.metadata) else { continue };
-            sqlx::query("UPDATE mh_memory SET metadata = $3 WHERE tenant = $1 AND id = $2").bind(&m.tenant).bind(m.id).bind(metadata).execute(&mut *tx).await?;
-            self.audit_in(&mut tx, &m.tenant, &unmark_audit(&m.subject, m.id)).await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     pub(crate) async fn due_groups(&self, tenant: &str, before: DateTime<Utc>, min: usize, limit: usize) -> anyhow::Result<Vec<DueGroup>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {GROUP}, count(*) AS n, min(m.created_at) AS oldest FROM mh_memory m WHERE {ELIGIBLE} AND m.created_at < $2 \
@@ -400,7 +379,7 @@ impl PgStore {
     /// that a hold kept has no links left once its events are gone.
     pub(crate) async fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
         const WITHDRAWN: &str = "m.tenant = $1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') AND m.prov_agent = 'consolidate' \
-            AND jsonb_typeof(m.metadata -> 'consolidation' -> 'sources') = 'number' AND jsonb_typeof(m.metadata -> 'source_ids') = 'array'";
+            AND m.metadata -> 'consolidation' ->> 'record' = 'memhouse-summary-v16' AND jsonb_typeof(m.metadata -> 'source_ids') = 'array'";
         let found: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT m.id, m.subject FROM mh_memory m WHERE {WITHDRAWN} AND NOT {HELD_SQL} LIMIT $2")))
             .bind(tenant)
             .bind(limit as i64)

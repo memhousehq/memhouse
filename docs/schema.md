@@ -444,11 +444,10 @@ Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation
   `candidate` become `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
   record, present or future, can forget to.
 
-Version 16 changes no column of a record. A record of an older build that happens to look like a
-summary in everything (written by an agent named `consolidate`, with a number at
-`metadata.consolidation.sources` and a `source_ids` list) is an ordinary record: the upgrade moves
-what it has under `metadata.consolidation` to `metadata.consolidation_before_v16`, with the audit
-event `consolidation.unmark`, so that it is never taken for a summary. The change is expand-only, and as with every version an
+Version 16 adds no column to a record and rewrites none. What tells a summary from an ordinary
+record is `metadata.consolidation.record`, with the value `memhouse-summary-v16`, which no older
+build wrote: an older record that uses the key `consolidation` for something of its own, already in
+the database or in an archive imported later, stays an ordinary record. The change is expand-only, and as with every version an
 older build refuses a database a newer one has opened: stop or drain the older build, start the
 new one, then the rest. To go back, restore the backup taken before the upgrade.
 
