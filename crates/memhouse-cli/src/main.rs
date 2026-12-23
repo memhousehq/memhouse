@@ -641,7 +641,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             if let Some(t) = template {
                 let t = templates::find(&t).ok_or_else(|| anyhow::anyhow!("unknown template '{t}'"))?;
-                templates::apply(&mut cfg, t);
+                for kept in templates::apply(&mut cfg, t) {
+                    eprintln!("Kept from {}: {kept}", path_or_default.display());
+                }
             }
             let path = cfg.save(Some(&path_or_default))?;
             eprintln!("Loading the embedding model ({}) and preparing the schema ...", cfg.embedding.model);

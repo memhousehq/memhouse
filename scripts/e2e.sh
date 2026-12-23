@@ -144,6 +144,12 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null
   "$BIN" recall "How many loading docks?" -s lite:e2e | grep "$KEPT" >/dev/null
   "$BIN" doctor | grep "audit chain intact" >/dev/null
+  # `up --template` run again keeps a default subject the operator edited.
+  "$BIN" up --template coding >/dev/null 2>&1
+  grep '^default_subject = "repo:default"' "$LITE_HOME/config.toml" >/dev/null
+  sed -i.bak 's/^default_subject = .*/default_subject = "repo:shop"/' "$LITE_HOME/config.toml"
+  "$BIN" up --template coding 2>&1 | grep 'Kept from .*repo:shop' >/dev/null
+  grep '^default_subject = "repo:shop"' "$LITE_HOME/config.toml" >/dev/null
 )
 
 step "Lite profile: governance gates"

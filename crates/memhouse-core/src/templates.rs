@@ -77,12 +77,45 @@ pub fn find(name: &str) -> Option<&'static Template> {
     TEMPLATES.iter().find(|t| t.name.eq_ignore_ascii_case(name))
 }
 
-/// Apply a template's defaults to a configuration.
-pub fn apply(cfg: &mut Config, t: &Template) {
-    cfg.memory.template = Some(t.name.to_string());
-    cfg.memory.default_subject = t.default_subject.to_string();
-    cfg.memory.recency_weight = t.recency_weight;
-    cfg.governance.redact = t.redact.iter().map(|s| s.to_string()).collect();
+/// Apply a template's defaults to a configuration, and return the settings that were kept.
+///
+/// The configuration may be one its operator has edited (`memhouse up` run again). A setting
+/// that is not what the configuration's template wrote (the default, when it has none) is
+/// taken as edited and kept: a default subject put back to the template's sends every call
+/// without a subject to the wrong one. Redaction only widens: who added a category cannot be
+/// told from the list, so none is removed, also when the template changes.
+pub fn apply(cfg: &mut Config, t: &Template) -> Vec<String> {
+    let before = cfg.memory.template.as_deref().and_then(find);
+    let defaults = Config::default().memory;
+    let mut kept = Vec::new();
+
+    let subject = &cfg.memory.default_subject;
+    if *subject == before.map_or(defaults.default_subject, |b| b.default_subject.clone()) {
+        cfg.memory.default_subject = t.default_subject.clone();
+    } else if *subject != t.default_subject {
+        kept.push(format!("default_subject = \"{subject}\" (the template's is \"{}\")", t.default_subject));
+    }
+
+    let recency = cfg.memory.recency_weight;
+    if recency == before.map_or(defaults.recency_weight, |b| b.recency_weight) {
+        cfg.memory.recency_weight = t.recency_weight;
+    } else if recency != t.recency_weight {
+        kept.push(format!("recency_weight = {recency} (the template's is {})", t.recency_weight));
+    }
+
+    let redact = &mut cfg.governance.redact;
+    let more: Vec<&str> = redact.iter().filter(|c| !t.redact.contains(c)).map(String::as_str).collect();
+    if !more.is_empty() {
+        kept.push(format!("redact has {} besides the template's categories", more.join(", ")));
+    }
+    for c in &t.redact {
+        if !redact.contains(c) {
+            redact.push(c.clone());
+        }
+    }
+
+    cfg.memory.template = Some(t.name.clone());
+    kept
 }
 
 /// The MCP instructions of the configuration's template (`[memory] template`), or of the
@@ -223,6 +256,48 @@ mod tests {
         // No template set: the personal one, which suggests no tags.
         let g = guidance(&Config::default());
         assert!(g.contains("Template: Personal assistant .") && !g.contains("Suggested tags"), "{g}");
+    }
+
+    #[test]
+    fn applying_a_template_again_keeps_what_the_operator_edited() {
+        let coding = find("coding").unwrap();
+        let mut cfg = Config::default();
+        assert!(apply(&mut cfg, coding).is_empty());
+        cfg.memory.default_subject = "repo:memhouse".into();
+        cfg.memory.recency_weight = 0.2;
+        cfg.governance.redact = vec!["secret".into(), "email".into()];
+        let kept = apply(&mut cfg, coding);
+        assert_eq!((cfg.memory.default_subject.as_str(), cfg.memory.recency_weight), ("repo:memhouse", 0.2));
+        // Redaction only widens: the operator's category stays, the template's come back.
+        assert_eq!(cfg.governance.redact, ["secret", "email", "card", "ssn", "iban"]);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].contains("repo:memhouse") && kept[0].contains("repo:default"), "{kept:?}");
+
+        // Another template: the edited subject is still the operator's.
+        apply(&mut cfg, find("support").unwrap());
+        assert_eq!((cfg.memory.template.as_deref(), cfg.memory.default_subject.as_str()), (Some("support"), "repo:memhouse"));
+        assert_eq!(cfg.governance.redact, ["secret", "email", "card", "ssn", "iban", "phone"]);
+    }
+
+    #[test]
+    fn a_setting_edited_to_the_global_default_is_kept_too() {
+        let support = find("support").unwrap();
+        let mut cfg = Config::default();
+        apply(&mut cfg, support);
+        cfg.memory.recency_weight = 0.0;
+        let kept = apply(&mut cfg, support);
+        assert_eq!(cfg.memory.recency_weight, 0.0);
+        assert!(kept.len() == 1 && kept[0].starts_with("recency_weight = 0 "), "{kept:?}");
+    }
+
+    #[test]
+    fn changing_the_template_takes_its_defaults_and_never_narrows_redaction() {
+        let mut cfg = Config::default();
+        assert!(apply(&mut cfg, find("support").unwrap()).is_empty());
+        let kept = apply(&mut cfg, find("coding").unwrap());
+        assert_eq!((cfg.memory.template.as_deref(), cfg.memory.default_subject.as_str(), cfg.memory.recency_weight), (Some("coding"), "repo:default", 0.0));
+        assert_eq!(cfg.governance.redact, ["secret", "card", "ssn", "iban", "email", "phone"]);
+        assert!(kept.len() == 1 && kept[0].contains("email, phone"), "{kept:?}");
     }
 
     #[test]
