@@ -492,8 +492,8 @@ path from 0.x data other than export and import.
     re-embedded once: without the prefix, then with it.
   - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
     model's baselines. A plain guard always runs the default model.
+  - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
+    `reembed_gate` are new.
 - Language packs have a new optional list, `query.list`: what makes a question ask for a count or
   a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
   question more excerpts.
-  - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
-    `reembed_gate` are new.
