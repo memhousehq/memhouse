@@ -185,6 +185,22 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
     (out, user_chars)
 }
 
+/// What was said in the rounds, as far as [`render`] shows it, without the marks it adds around
+/// it (round numbers, speakers, resolved dates): the text a term is looked for in.
+fn said(rounds: &[Memory], assistant_chars: usize) -> String {
+    let mut out = String::new();
+    for r in rounds {
+        let (text, _) = render(std::slice::from_ref(r), assistant_chars, |_, _| vec![]);
+        for (i, line) in text.lines().skip(1).enumerate() {
+            // A speaker opens the round's text or, for a reply, its own line.
+            let speaker = line.split_once(": ").filter(|(who, _)| if i == 0 { !who.is_empty() && who.split_whitespace().count() <= 3 } else { *who == "assistant" });
+            out.push_str(speaker.map_or(line, |(_, t)| t));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Parse the model's answer: the JSON object in the text. A truncated answer (the model hit its
 /// token limit) still yields every complete fact object before the cut.
 fn parse(text: &str) -> anyhow::Result<Vec<ExtractedFact>> {
@@ -373,7 +389,8 @@ fn kind_of(k: Option<&str>) -> MemoryKind {
     }
 }
 
-/// The rounds a derived fact names as its sources (`metadata.source_ids`).
+/// The records a derived fact names as its sources (`metadata.source_ids`): the rounds it was read
+/// from, and the terms a definition of which it may repeat.
 fn source_ids(m: &Memory) -> Vec<Uuid> {
     m.metadata["source_ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect()
 }
@@ -415,6 +432,12 @@ impl crate::intake::Job for EnrichWorker {
         }
         self.engine.enrich_once(&self.spend).await
     }
+}
+
+/// The terms whose definitions an extraction was given, and the conversation as it was shown.
+struct Offered<'a> {
+    terms: Vec<Uuid>,
+    shown: &'a str,
 }
 
 /// One try of a claimed job.
@@ -526,7 +549,9 @@ impl Engine {
         let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
-        let glossary = crate::terms::glossary(&self.terms_for_extraction(job, &text).await?);
+        let terms = self.terms_for_extraction(job, &said(&rounds, cfg.assistant_chars)).await?;
+        let glossary = crate::terms::glossary(&terms.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>());
+        let offered = Offered { terms: terms.into_iter().map(|(id, _)| id).collect(), shown: &text };
         let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
@@ -540,7 +565,10 @@ impl Engine {
             }
             return Err(e);
         }
-        let (key, answer) = self.extract(chat, &prompt, attempt, &mut outcome, false).await?;
+        // An answer that may repeat a definition is not cached: the cache would keep it after the
+        // term is deleted.
+        let cache = offered.terms.is_empty();
+        let (key, answer) = self.extract(chat, &prompt, attempt, &mut outcome, false, cache).await?;
         let (facts, complete) = parse_answer(&answer)?;
         let mut facts = with_confidence(facts, &rounds);
         let confidence = session_confidence(&facts.iter().map(|(_, c)| *c).collect::<Vec<_>>(), complete, user_chars);
@@ -554,7 +582,7 @@ impl Engine {
         if let Some(large) = self.chat_large.as_ref().filter(|_| cfg.escalate && confidence < cfg.escalate_below) {
             if spend.take_large(&job.tenant, &session, cfg.large_max_share) {
                 let mut again = EnrichOutcome { model: large.id(), ..Default::default() };
-                match self.extract(large, &prompt, attempt, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
+                match self.extract(large, &prompt, attempt, &mut again, true, cache).await.and_then(|(_, a)| parse_answer(&a)) {
                     Ok((better, _)) => {
                         facts = with_confidence(better, &rounds);
                         extractor = large.id();
@@ -584,14 +612,14 @@ impl Engine {
             }
         }
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
-        outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor).await?;
-        Ok((Some(key), outcome))
+        outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor, &offered).await?;
+        Ok((cache.then_some(key), outcome))
     }
 
     /// The approved terms a session names (MEM-03), of its subject and of the organisation's
-    /// subjects. A fact is read by whoever may read the subject, and could repeat what a
+    /// subjects, each with its definition. A fact is read by whoever may read the subject, and could repeat what a
     /// definition says: only terms that carry no label and no scope are offered.
-    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<crate::types::Hit>> {
+    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<(Uuid, String)>> {
         let haystack = crate::terms::haystack(text);
         if haystack.is_empty() {
             return Ok(vec![]);
@@ -599,17 +627,32 @@ impl Engine {
         let policy = self.policy_for(&job.tenant).await?;
         let orgs = policy.policy.recall.org_subjects.iter().filter(|o| **o != job.subject);
         let subjects: Vec<(bool, &String)> = std::iter::once((false, &job.subject)).chain(orgs.map(|o| (true, o))).collect();
-        let probes: Vec<_> = subjects.iter().map(|(_, s)| crate::terms::probe_of(&job.tenant, s, &haystack)).collect();
-        let mut lists = self.store.search_many(&probes).await?;
-        for l in lists.iter_mut() {
-            l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
+        let mut limit = crate::terms::EXTRACT_READ;
+        let lists = loop {
+            let probes: Vec<_> = subjects.iter().map(|(_, s)| crate::terms::probe_of(&job.tenant, s, &haystack, limit)).collect();
+            let mut lists = self.store.search_many(&probes).await?;
+            let mut short = false;
+            for l in lists.iter_mut() {
+                let full = l.len() >= limit;
+                l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
+                short |= full && l.len() < crate::terms::EXTRACT_READ;
+            }
+            if !short {
+                break lists;
+            }
+            limit *= 4;
+        };
+        let mut out = vec![];
+        for h in crate::terms::best(subjects.iter().map(|(org, _)| *org).zip(lists).collect(), &haystack, crate::terms::EXTRACT_MAX) {
+            let (structured, _) = self.store.representations(&job.tenant, h.memory.id).await?;
+            out.push((h.memory.id, crate::terms::definition(&h.memory.content, structured.as_ref())));
         }
-        Ok(crate::terms::best(subjects.iter().map(|(org, _)| *org).zip(lists).collect(), &haystack, crate::terms::EXTRACT_MAX))
+        Ok(out)
     }
 
     /// One extraction by `chat`: from the cache when this prompt was answered before, else a
     /// model call within `max_cost_usd`. Returns the cache key and the answer; tokens, cost and
-    /// the call are added to `outcome`.
+    /// the call are added to `outcome`. Without `cache` the answer is neither looked up nor kept.
     async fn extract(
         &self,
         chat: &Arc<dyn crate::traits::ChatModel>,
@@ -617,6 +660,7 @@ impl Engine {
         attempt: &Attempt<'_>,
         outcome: &mut EnrichOutcome,
         large: bool,
+        cache: bool,
     ) -> anyhow::Result<(String, String)> {
         let Attempt { job, spend, began } = *attempt;
         let cfg = &self.cfg.enrich;
@@ -625,7 +669,7 @@ impl Engine {
         // An erasure removes a job with its rounds, and the cached answers the job names. A job
         // that is gone has no rounds left to read: its answer is neither kept nor used.
         const GONE: &str = "the session's rounds were deleted while it was being read: nothing extracted from them is kept";
-        if let Some(a) = self.store.llm_cache_get(&key).await? {
+        if let Some(a) = if cache { self.store.llm_cache_get(&key).await? } else { None } {
             // The answer an earlier job left is this job's too from here on.
             anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
             outcome.cached = true;
@@ -679,7 +723,7 @@ impl Engine {
         outcome.calls += 1;
         // Cache only answers that parse, so a malformed one is retried next time.
         parse(&a)?;
-        anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
+        anyhow::ensure!(!cache || self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
         Ok((key, a))
     }
 
@@ -693,6 +737,7 @@ impl Engine {
         session_time: Option<DateTime<Utc>>,
         facts: Vec<(ExtractedFact, f32)>,
         model: &str,
+        offered: &Offered<'_>,
     ) -> anyhow::Result<usize> {
         let job = attempt.job;
         use crate::intake::{Entry, IntakeWrite, Item};
@@ -700,6 +745,7 @@ impl Engine {
         let policy = self.policy_for(&job.tenant).await?;
         let mut items: Vec<Item> = vec![];
         let mut seen = std::collections::HashSet::new();
+        let shown = if offered.terms.is_empty() { String::new() } else { crate::terms::haystack(offered.shown) };
         for (f, confidence) in facts {
             // Facts go through the same stages as any write, under the tenant's policy now.
             let kind = kind_of(f.kind.as_deref());
@@ -747,6 +793,15 @@ impl Engine {
                 "source_tokens": src.iter().map(|r| crate::engine::approx_tokens(&r.content)).sum::<usize>(),
                 "observed_at": said,
             });
+            // What a definition may have added goes with the term: it is a source like the
+            // rounds, so a deletion, a purge or a restore that removes it removes the fact, and
+            // the fact is not written when it went during the model call.
+            let said_more = |s: &str| crate::terms::beyond(s, &shown, self.languages.values());
+            if !offered.terms.is_empty() && (said_more(&content) || f.date.as_deref().is_some_and(said_more)) {
+                let terms: Vec<String> = offered.terms.iter().map(|t| t.to_string()).collect();
+                metadata["source_ids"].as_array_mut().expect("a list").extend(terms.iter().map(|t| serde_json::json!(t)));
+                metadata["term_ids"] = serde_json::json!(terms);
+            }
             if let Some((_, given)) = &event {
                 metadata[if plan { "planned_for" } else { "event_date" }] = serde_json::json!(given);
             }
@@ -918,6 +973,9 @@ mod tests {
             "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
         );
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+        // What a term is looked for in has neither the marks nor the speakers.
+        let talk = [round("user: My round trip.\nassistant: Dates: none."), round("Red Desk: hello")];
+        assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\nhello\n");
         // A message stored on its own under a speaker's name is user text, in full.
         let named = round("Caroline: I went to the pride parade last week, it was wonderful.");
         assert_eq!(render(std::slice::from_ref(&named), 10, resolve).0, format!("[round 1]\n{}\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", named.content));

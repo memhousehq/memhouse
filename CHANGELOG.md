@@ -469,13 +469,17 @@ path from 0.x data other than export and import.
 - The organisation's terms are used (`docs/memory-types.md`, "Taxonomic memory").
   - A recall whose question names an approved `taxonomic` record returns its definition ahead of
     the ranked memories, marked `"exact": true`: matched by name as whole words, without a model,
-    in the recalled subject and in the policy's org partition.
+    in the recalled subject and in the policy's org partition. At most 3 terms, and none when `k`
+    is 1.
   - Fact extraction is given the approved terms a conversation names, except those with a label
-    or a scope. A conversation that names none is extracted as before.
+    or a scope. A conversation that names none is extracted as before. A fact that says something
+    the conversation does not names the terms among its `source_ids` (and in `term_ids`), so it is
+    deleted with them; an answer that was given a definition is not cached.
   - A term's names are worked out when it is written, from `term` and `aliases` of a structured
     record or from a definition ("ARR means ..."), in every built-in language, and kept in
-    `metadata.terms`. **Terms approved before this version have none: revise them once.**
-  - Language packs have a new optional list, `relations.defines`.
+    `metadata.memhouse_term_names_v16`. **Terms written before this version have none: revise them once.**
+  - Language packs have a new optional list, `relations.defines`, and an article in `query.article`
+    may be one that is joined to its noun (`l'`, `il-`).
   - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
     `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
     (`terms_a_text_names` in the conformance kit).

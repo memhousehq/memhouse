@@ -408,8 +408,8 @@ lead = [
   "x['’]in(?:hu|hi|huma)", "x['’]", "f['’]liema", "liema", "ma['’]\\s+min", "ta['’]\\s+min", "lil\\s+min",
   "min", "meta", "fejn", "kif", "għaliex", "għalfejn", "kemm(?:-il)?(?:\\s+(?:darba|drabi))?",
 ]
-# The article is joined to its noun ("il-kelb"), so only the demonstratives are dropped.
-article = ["dan", "din", "dawn", "dak", "dik", "dawk"]
+# The demonstratives, and the article, which is joined to its noun ("il-kelb", "ix-xahar").
+article = ["dan", "din", "dawn", "dak", "dik", "dawk", "i?[lċdnrstxżz]-"]
 
 # Injection phrases: text that reads as an instruction aimed at the agent (the gate quarantines
 # it). In Maltese the qualifier follows the noun ("l-istruzzjonijiet kollha ta' qabel").

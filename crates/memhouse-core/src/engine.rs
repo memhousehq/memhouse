@@ -1353,8 +1353,8 @@ impl Engine {
             .map(|(org, o)| (org, crate::terms::probe(o, &named_terms)))
             .collect();
         let t_search = Instant::now();
-        let n_probes = 1 + probes.len() + org_queries.len();
-        let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes + term_queries.len()) };
+        let n_probes = 1 + probes.len() + org_queries.len() + term_queries.len();
+        let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes) };
         let all: Vec<SearchQuery> =
             std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).chain(term_queries.iter().map(|(_, t)| t.clone())).collect();
         let mut lists = if working_only {
@@ -1667,7 +1667,9 @@ impl Engine {
         // The org partition's best hits take the last places (`org_places`), after the
         // subject's own memories and never instead of all of them.
         if org_lists.iter().any(|l| !l.is_empty()) {
-            let places = org_places(k).min(k.saturating_sub(1));
+            // A term of the organisation that the question names has taken one already.
+            let terms = hits.iter().filter(|h| h.exact && h.org).count();
+            let places = org_places(k).min(k.saturating_sub(1)).saturating_sub(terms);
             // Each subject's list by the rules of its own recall, before the places are given.
             let mut lists = Vec::with_capacity(org_lists.len());
             for (list, oq) in org_lists.into_iter().zip(&org_queries) {

@@ -3886,7 +3886,7 @@ hosted checks; what changed:
   - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
   - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
   - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
-  - [x] added: `metadata.terms`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
+  - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
   - [ ] re-embedding under synthetic load with zero recall errors, and the T1 guard on the new model before cut-over (shadow comparison), with the tenant's evaluation suites gated too (`Engine::eval_gate_now`, from G13)
   - [ ] shadow mode and holdout configuration; value report
@@ -4048,7 +4048,7 @@ hosted checks; what changed:
     unchanged.
 - **Result (2026-12-22), part 3: taxonomic memory in use (MEM-03).** The goal is not done. No
   API or schema change: a recall can now bring back a term with `"exact": true`, and a term's
-  record carries `metadata.terms`. The reader's account is
+  record carries `metadata.memhouse_term_names_v16`. The reader's account is
   [memory-types.md](memory-types.md#taxonomic-memory).
   - **Built.** `terms.rs` works out the names of a term when it is written (`term` and `aliases` of
     a structured record, or what a definition defines, by the language packs' new
@@ -4072,8 +4072,17 @@ hosted checks; what changed:
     store conformance kit passes 35 of 35 on both. The probe's cost, on Postgres with 1,500 events and 200
     terms in the subject, 300 questions asked with and without it (debug build): search p50 22.0 against 21.2 ms,
     p95 23.9 against 22.9 ms.
+  - **Changed in review (2026-12-23).** A fact that says something the conversation does not is
+    tied to the terms the model was given and is deleted with them; an answer that was given a
+    definition is not cached; a term deleted during the model call stops the write, and the session
+    is read again. The names moved to a key no earlier version's caller had a use for, so a value sent
+    to an older server is not trusted. Also: an organisation's term takes one of the organisation's
+    places, the extraction reads on past labelled and scoped terms, a period ends a sentence, and
+    joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions are
+    read. Known limits: the tie is by words, so it also takes facts the model only put in other words;
+    erasing the whole org subject does not reach the facts of other subjects.
   - **Not done, not verified.** The benchmark guard was not run. **No real model has read a glossary**:
-    whether facts are better with one, or repeat its definitions, is not measured. The
+    whether facts are better with one, or how often they repeat its definitions, is not measured. The
     definition words of the languages other than English were not reviewed by a speaker. A term
     record that a reviewer releases from the poison queue has no names until it is revised.
     Re-embedding under load, shadow mode, the holdout and the value report are the later parts.

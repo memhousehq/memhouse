@@ -88,7 +88,7 @@
       "properties": {
         "article": {
           "default": [],
-          "description": "Patterns: leading articles and possessives, dropped from a sub-query.",
+          "description": "Patterns: leading articles and possessives, dropped from a sub-query and from the name of a\nterm. One that ends with an apostrophe or a hyphen is joined to its noun.",
           "items": {
             "type": "string"
           },
