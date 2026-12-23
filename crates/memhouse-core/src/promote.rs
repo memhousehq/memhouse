@@ -28,12 +28,7 @@ impl Engine {
         let policy = crate::engine::retryable(self.policy_for(&tenant).await)?;
         let span = Self::write_span("memhouse.promote", &policy, &req.actor, &None);
         let actor = req.actor.clone();
-        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
-        let write = async {
-            self.quota_check(&tenant, actor.as_deref().unwrap_or("api"), 1, 0).await?;
-            self.promote_untraced(req, entry, &policy).await
-        };
-        crate::engine::retryable(self.traced("promote", (&tenant, &actor), span, write).await)
+        crate::engine::retryable(self.traced("promote", (&tenant, &actor), span, self.promote_untraced(req, entry, &policy)).await)
     }
 
     /// The source records of a promotion, in the order named: all there, of one subject,
@@ -94,6 +89,8 @@ impl Engine {
         if let Some(done) = self.replay::<RememberResult>(&tenant, &req.request_key, &req).await? {
             return Ok(done);
         }
+        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
+        self.quota_check(&tenant, &actor, 1, 0).await?;
         let kind = req.kind;
         let sources = self.promotion_sources(&tenant, &req.sources, kind).await?;
         let subject = sources[0].subject.clone();

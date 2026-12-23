@@ -385,6 +385,8 @@ fn source_ids(m: &Memory) -> Vec<Uuid> {
 pub struct Deferred {
     pub until: DateTime<Utc>,
     pub reason: String,
+    /// `updated_at` of the tenant's budget that refused: one changed since makes the job due.
+    pub budget_at: Option<DateTime<Utc>>,
 }
 
 /// Enrichment as a job of the [`crate::intake::JobRunner`]: one session per run.
@@ -452,7 +454,7 @@ impl Engine {
                     self.store.enrich_fail(job.id, &d.reason, 0).await?;
                 } else {
                     tracing::info!("enrichment job {} deferred until {}: {}", job.id, d.until, d.reason);
-                    self.store.enrich_defer(job.id, d.until, &d.reason).await?;
+                    self.store.enrich_defer(job.id, d.until, &d.reason, d.budget_at).await?;
                 }
             }
             Err(e) => {
@@ -507,9 +509,11 @@ impl Engine {
         outcome.tier = "small".into();
         // A tenant at its storage quota has no room for facts: the job waits an hour without
         // a model call, not paid for and then thrown away (ECON-06).
+        // The budget is read first, so a change made while the quota is checked is noticed.
+        let budget_at = self.store.budget_get(&job.tenant).await?.map(|b| b.updated_at);
         if let Err(e) = self.quota_check(&job.tenant, "enrich", 0, 0).await {
             if crate::error::coded(&e) == Some(crate::error::ErrorCode::QuotaExceeded) {
-                return Err(Deferred { until: Utc::now() + chrono::Duration::hours(1), reason: format!("{e:#}") }.into());
+                return Err(Deferred { until: Utc::now() + chrono::Duration::hours(1), reason: format!("{e:#}"), budget_at }.into());
             }
             return Err(e);
         }
@@ -632,7 +636,9 @@ impl Engine {
             // The large model is optional: its refusal leaves the small model's facts.
             crate::economics::ModelCall::Refused(r) if large => return Err(r.into()),
             // At the cap the session waits for the next period; its rounds stay searchable.
-            crate::economics::ModelCall::Refused(r) if r.kind == crate::economics::RefusalKind::Cap => return Err(Deferred { until: r.until, reason: r.message }.into()),
+            crate::economics::ModelCall::Refused(r) if r.kind == crate::economics::RefusalKind::Cap => {
+                return Err(Deferred { until: r.until, reason: r.message, budget_at: r.budget_at }.into())
+            }
             // The budget could not be read: no call, and the job is tried again like any failure.
             crate::economics::ModelCall::Refused(r) => return Err(r.into()),
         };

@@ -1457,12 +1457,8 @@ impl Store for SqliteStore {
         Ok(st)
     }
 
-    async fn enrich_defer(&self, id: i64, until: chrono::DateTime<chrono::Utc>, reason: &str) -> anyhow::Result<()> {
-        self.enrich_put_back(id, until, reason)
-    }
-
-    async fn enrich_resume(&self, tenant: &str) -> anyhow::Result<u64> {
-        self.enrich_due(tenant)
+    async fn enrich_defer(&self, id: i64, until: chrono::DateTime<chrono::Utc>, reason: &str, budget_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()> {
+        self.enrich_put_back(id, until, reason, budget_at)
     }
 
     async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {
@@ -1516,6 +1512,10 @@ impl Store for SqliteStore {
 
     async fn budget_reserved(&self, tenant: &str, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
         self.budget_reserved_sum(tenant, period_start)
+    }
+
+    async fn budget_reserved_all(&self, period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<(String, i64)>> {
+        self.budget_reserved_sums(period_start)
     }
 
     async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {
