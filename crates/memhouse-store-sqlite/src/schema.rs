@@ -591,6 +591,8 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
   CHECK ((summary_id IS NULL) = (reason IS NOT NULL))
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
+-- Withdrawn summaries, for the sweep that removes them.
+CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND json_extract(metadata, '$.consolidation') IS NOT NULL;
 -- The rows go with the event or with the summary, on every path that deletes either. An event
 -- that goes withdraws its summary: one that a legal hold keeps is stored, not recalled.
 CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_ad AFTER DELETE ON mh_memory WHEN OLD.kind = 'episodic' BEGIN

@@ -550,8 +550,8 @@ promotions of it, so those proposals do not survive a restore.
 
 Rows whose scope begins with `consolidation-` delete nothing. They say, one row per event, that the
 event was kept out of [consolidation](consolidation.md#rollback) because its summary was
-`rolled_back`, `forgotten` or `refused`, or that it was `allowed` again, and a replay sets the same
-mark.
+`rolled_back`, `forgotten` or `refused`, because the model's answer was `unusable`, or that it was
+`allowed` again, and a replay sets the same mark.
 
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
