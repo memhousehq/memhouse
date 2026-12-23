@@ -665,12 +665,13 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store has no consolidation")
     }
     /// Leave these events of a group out of later runs, all or none: false, writing nothing (no
-    /// audit event either), when one of them is no longer due or no longer has the group's labels.
+    /// audit event either), when one of them is no longer due, no longer has the group's labels,
+    /// or is not the version that was read.
     async fn consolidation_keep_out(
         &self,
         _tenant: &str,
         _key: &crate::consolidation::GroupKey,
-        _ids: &[Uuid],
+        _events: &[crate::consolidation::ReadEvent],
         _why: crate::consolidation::KeepOut,
         _audit: &crate::intake::AuditEntry,
     ) -> anyhow::Result<bool> {
