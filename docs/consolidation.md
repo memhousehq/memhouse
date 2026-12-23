@@ -37,6 +37,8 @@ enabled = true
 window = "01:00-05:00"               # UTC; empty: at any time
 
 [consolidation.llm]
+base_url = "https://openrouter.ai/api/v1"   # where the events are sent: no default
+api_key_env = "OPENROUTER_API_KEY"          # the variable with its key: none is sent if left out
 model = "qwen/qwen3.7-flash"
 input_usd_per_mtok = 0.05            # your price, so that a budget can reserve it
 output_usd_per_mtok = 0.20
@@ -177,9 +179,10 @@ row end a pass, and so does the first one that says the account has no credit le
   watch `memhouse_consolidation_batches_total{outcome="failed"}`.
 - A [Memory Format](memory-format.md) export carries summaries and their links. It does not carry
   the marks of events kept out, so an import elsewhere may summarise those. An import leaves records
-  that are already there as they are. It writes summaries last, and one with an event that is
-  missing, quarantined, ended, stale or labelled otherwise there is stored as `expired`, never
-  recalled, and removed by the next sweep.
+  that are already there as they are. It writes summaries last, and withdraws one when an event is
+  missing, quarantined, ended or stale there, or has another scope, session, label, source or user:
+  it is stored as `expired`, never recalled, and removed by the next sweep. One that was
+  quarantined becomes `rejected` instead, and the sweep then keeps its events out.
 - No command removes all summaries and nothing else. `memhouse forget --agent consolidate` removes
   everything that agent wrote **and every record scoped to an agent of that name**, events
   included, and leaves no marks: a job that is still on writes the summaries again. If nothing of

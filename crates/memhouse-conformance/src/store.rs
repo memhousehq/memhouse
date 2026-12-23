@@ -2336,7 +2336,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 );
                 r.outcome(
                     "consolidation_follows_its_sources",
-                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out; an imported summary is stored withdrawn when one of its events is missing or is not what it may stand for",
+                    "a change of a source's status, labels or expiry withdraws its summary with it, and a sweep removes the summary with an audit event and makes the other sources due again; a source that is deleted takes the summary along; a quarantined summary is withdrawn for good and its sources are kept out; an imported summary is stored withdrawn when one of its events is missing, has another access key or is not what it may stand for; an ordinary record with a key of that name is no summary",
                     async {
                         let mut failed: Vec<&str> = vec![];
                         for case in ["status", "labels", "session", "delete", "quarantined"] {
@@ -2396,10 +2396,23 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             ("imported, naming no event", MemoryStatus::Expired),
                             ("imported, an event quarantined", MemoryStatus::Expired),
                             ("imported, an event relabelled", MemoryStatus::Expired),
+                            ("imported, an event of another scope", MemoryStatus::Expired),
+                            ("imported, an event of another user", MemoryStatus::Expired),
+                            ("imported as a candidate, an event missing", MemoryStatus::Expired),
                             ("imported quarantined, an event missing", MemoryStatus::Rejected),
                         ] {
                             let s = "kit:cons-import";
-                            let ev: Vec<NewMemory> = (0..2).map(|i| event(s, &format!("event {i}"), 200, &|_| {})).collect();
+                            let ev: Vec<NewMemory> = (0..2)
+                                .map(|i| {
+                                    event(s, &format!("event {i}"), 200, &|m| {
+                                        if i == 0 && case.ends_with("scope") {
+                                            m.scope.team = Some("team:x".into());
+                                        } else if i == 0 && case.ends_with("user") {
+                                            m.provenance.user = Some("user:lee".into());
+                                        }
+                                    })
+                                })
+                                .collect();
                             store.insert(&ev).await?;
                             let mut ids: Vec<Uuid> = ev.iter().map(|n| n.memory.id).collect();
                             if case.ends_with("missing") {
@@ -2414,11 +2427,26 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             let mut n = summary(s, &ids).records.remove(0);
                             if case.starts_with("imported quarantined") {
                                 n.memory.status = MemoryStatus::Quarantined;
+                            } else if case.starts_with("imported as a candidate") {
+                                n.memory.status = MemoryStatus::Candidate;
                             }
                             let id = n.memory.id;
                             store.insert(&[n]).await?;
                             if status(id).await? != Some(expect) || store.consolidation_drop_withdrawn(t, 10).await? != u64::from(expect != MemoryStatus::Committed) {
                                 failed.push(case);
+                            }
+                            store.delete_subject(t, s, "conformance", true).await?;
+                        }
+                        for mark in [serde_json::json!(false), serde_json::json!("weekly")] {
+                            let s = "kit:cons-other";
+                            let n = event(s, "An ordinary record.", 200, &|m| {
+                                m.status = MemoryStatus::Expired;
+                                m.metadata = serde_json::json!({ MARK: mark });
+                            });
+                            let id = n.memory.id;
+                            store.insert(&[n]).await?;
+                            if store.consolidation_drop_withdrawn(t, 10).await? != 0 || status(id).await?.is_none() {
+                                failed.push("an ordinary record was swept");
                             }
                             store.delete_subject(t, s, "conformance", true).await?;
                         }
