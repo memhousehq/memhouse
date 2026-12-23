@@ -665,9 +665,10 @@ impl Caller {
     }
 
     pub async fn review(&self, req: ReviewRequest) -> anyhow::Result<ReviewResult> {
+        let began = std::time::Instant::now();
         let r = self.review_as_asked(req).await;
         // A reviewer's decision is an operation of theirs in the usage meter (ECON-01).
-        self.engine.meter_op(self.tenant(), self.who.id(), "review", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
+        self.engine.meter_op(began, self.tenant(), self.who.id(), "review", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
         r
     }
 

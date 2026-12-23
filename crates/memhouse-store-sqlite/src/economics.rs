@@ -342,14 +342,14 @@ impl SqliteStore {
         Ok(set)
     }
 
-    pub(crate) fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+    pub(crate) fn enrich_put_back(&self, id: i64, attempt: i32, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
         // A budget changed since the refusal: the job is tried again now, under the new one.
         exec(
             &self.conn(),
             "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = max(attempts - 1, 0), deferred_reason = ?3, \
                run_after = CASE WHEN (SELECT b.updated_at FROM mh_tenant_budget b WHERE b.tenant = mh_enrich_job.tenant) IS NOT ?4 THEN ?5 ELSE ?2 END \
-             WHERE id = ?1 AND status = 'running'",
-            params![id, us(until), reason, budget_at.map(us), now()],
+             WHERE id = ?1 AND status = 'running' AND attempts = ?6",
+            params![id, us(until), reason, budget_at.map(us), now(), attempt],
         )?;
         Ok(())
     }
