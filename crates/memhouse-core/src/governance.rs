@@ -48,7 +48,8 @@ impl LegalHold {
     }
 
     /// Whether the hold, if active, keeps this record: the rule of [`HELD_SQL`], on a record
-    /// already read.
+    /// already read. One part needs the store: a consolidation summary is also held by the hold
+    /// on the agent of one of its sources, which the summary itself does not name.
     pub fn holds(&self, m: &Memory) -> bool {
         let is = |v: &Option<String>| v.as_deref() == Some(self.target.as_str());
         self.active()
@@ -69,12 +70,16 @@ impl LegalHold {
 
 /// The SQL condition, over the memory table under the alias `m`, of "an active legal hold
 /// matches this row". The same text in both stores (TR-CORE-04): a user hold matches what a
-/// `forget` by user matches, and so on for agent and source.
+/// `forget` by user matches, and so on for agent and source. A consolidation summary (MEM-06)
+/// shares every one of these values with its sources but the writing agent, so a hold on the
+/// agent of one of its sources holds it too.
 pub const HELD_SQL: &str = "EXISTS (SELECT 1 FROM mh_legal_hold h WHERE h.tenant = m.tenant AND h.released_at IS NULL AND ( \
        h.target_kind = 'tenant' \
     OR (h.target_kind = 'subject' AND h.target = m.subject) \
     OR (h.target_kind = 'user' AND (h.target = m.prov_user OR h.target = m.scope_user)) \
-    OR (h.target_kind = 'agent' AND (h.target = m.prov_agent OR h.target = m.scope_agent)) \
+    OR (h.target_kind = 'agent' AND (h.target = m.prov_agent OR h.target = m.scope_agent \
+         OR EXISTS (SELECT 1 FROM mh_consolidation hk JOIN mh_memory hs ON hs.tenant = hk.tenant AND hs.id = hk.source_id \
+                    WHERE hk.tenant = m.tenant AND hk.summary_id = m.id AND hs.prov_agent = h.target))) \
     OR (h.target_kind = 'source' AND h.target = m.source) \
     OR (h.target_kind = 'org' AND h.target = m.scope_org) \
     OR (h.target_kind = 'team' AND h.target = m.scope_team) \
@@ -228,7 +233,8 @@ pub struct LedgerEntry {
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_id: Option<Uuid>,
-    /// `memory`, `retention`, `subject`, `subject-reset` or `tenant`.
+    /// `memory`, `retention`, `record`, `record-reset`, `subject`, `subject-reset`, `tenant`, or
+    /// one of [`crate::consolidation::LEDGER_SCOPES`].
     pub scope: String,
     pub actor: String,
 }

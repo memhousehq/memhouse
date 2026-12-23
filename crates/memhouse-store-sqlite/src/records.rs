@@ -365,7 +365,8 @@ impl SqliteStore {
             Some((_, _, _, true, _)) if respect_holds => return Ok(None),
             Some((s, content, alt_hash, _, metadata)) => {
                 if promotions {
-                    crate::consolidation::forgotten(c, tenant, id)?;
+                    // Only a replay of the ledger passes the holds by.
+                    crate::consolidation::forgotten(c, tenant, id, !respect_holds)?;
                 }
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).

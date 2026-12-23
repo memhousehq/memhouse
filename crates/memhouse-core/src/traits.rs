@@ -664,16 +664,23 @@ pub trait Store: Send + Sync {
     async fn consolidation_counts(&self, _tenant: &str) -> anyhow::Result<crate::consolidation::Counts> {
         anyhow::bail!("this store has no consolidation")
     }
-    /// Leave these events out of later runs; those that have a summary by now are skipped.
+    /// Leave these events of a group out of later runs, all or none: false, writing nothing (no
+    /// audit event either), when one of them is no longer due or no longer has the group's labels.
     async fn consolidation_keep_out(
         &self,
         _tenant: &str,
-        _subject: &str,
+        _key: &crate::consolidation::GroupKey,
         _ids: &[Uuid],
         _why: crate::consolidation::KeepOut,
         _audit: &crate::intake::AuditEntry,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         anyhow::bail!("this store has no consolidation")
+    }
+    /// Withdraw the summaries one of whose stored sources is not what a summary may be made
+    /// from, or has other labels than it: for after an import, which skips the records that are
+    /// already there and so brings no change to them. Returns how many were withdrawn.
+    async fn consolidation_recheck(&self, _tenant: &str) -> anyhow::Result<u64> {
+        Ok(0)
     }
     /// Remove up to `limit` withdrawn summaries that no legal hold matches, each with its
     /// ledger rows and audit event. The events of an expired one are due again; those of a

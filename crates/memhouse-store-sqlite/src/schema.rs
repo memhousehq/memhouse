@@ -591,8 +591,11 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
   CHECK ((summary_id IS NULL) = (reason IS NOT NULL))
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
--- The rows go with the event or with the summary, on every path that deletes either.
+-- The rows go with the event or with the summary, on every path that deletes either. An event
+-- that goes withdraws its summary: one that a legal hold keeps is stored, not recalled.
 CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_ad AFTER DELETE ON mh_memory WHEN OLD.kind = 'episodic' BEGIN
+  UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(OLD.updated_at, created_at)
+   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id) AND status IN ('committed', 'quarantined');
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id;
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND summary_id = OLD.id;
 END;
