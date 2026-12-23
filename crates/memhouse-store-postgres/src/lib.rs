@@ -3510,15 +3510,17 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn enrich_fail(&self, id: i64, error: &str, max_attempts: i32) -> anyhow::Result<()> {
+    async fn enrich_fail(&self, id: i64, attempt: i32, error: &str, max_attempts: i32) -> anyhow::Result<()> {
+        // Only a job still running under this claim (see the trait).
         sqlx::query(
             "UPDATE mh_enrich_job SET error = $2, locked_until = NULL, \
                status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END, \
-               run_after = now() + make_interval(secs => 2 ^ attempts) WHERE id = $1",
+               run_after = now() + make_interval(secs => 2 ^ attempts) WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
         .bind(error)
         .bind(max_attempts)
+        .bind(attempt)
         .execute(&self.pool)
         .await?;
         Ok(())

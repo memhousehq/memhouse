@@ -286,11 +286,33 @@ fn a_hook_ends_at_its_deadline_when_its_work_blocks() {
     assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
     let started = std::time::Instant::now();
     let edited = json!({ "hook_event_name": "PostToolUse", "cwd": dir.path(), "tool_name": "Read", "tool_input": { "file_path": dir.path().join("a.rs") } });
-    git(dir.path(), &["init", "-q"]);
+    // What marks a repository, without needing git.
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
     std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
     let out = hook(dir.path(), &["hook", "file-opened", "--url", "http://127.0.0.1:9", "--key-file", &pipe.display().to_string(), "--timeout-ms", "300"], Some(&edited));
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "the hook took {:?}", started.elapsed());
     let (stdout, stderr) = text(&out);
     assert_eq!((out.status.code(), stdout.as_str()), (Some(0), ""), "{stderr}");
     assert!(stderr.contains("no answer within 300 ms"), "{stderr}");
+
+    // Nobody reads its output any more: it ends all the same.
+    let started = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_memhouse"))
+        .args(["hook", "file-opened", "--url", "http://127.0.0.1:9", "--key-file", &pipe.display().to_string(), "--timeout-ms", "300"])
+        .env("MEMHOUSE_HOME", dir.path())
+        .env_remove("MEMHOUSE_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    child.stdin.take().unwrap().write_all(edited.to_string().as_bytes()).unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            child.kill().unwrap();
+            panic!("the hook did not end with its stderr closed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

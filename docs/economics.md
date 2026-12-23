@@ -224,13 +224,14 @@ the cap is enforced against does not go through the meter:
    transaction. A call that failed is settled at nothing.
 
 The largest cost of a call, with a configured price: the prompt and the model table's `extra` at
-one token per byte (a token is never less than a byte, so this cannot be under) plus the answer at the token limit of the
-request as it is sent: `max_tokens`, or what the model table's `extra` puts in its place
+one token per byte (a token is never less than a byte, so this cannot be under) plus the answer
+at the token limit of the request as it is sent: `max_tokens`, or what `extra` puts in its place
 (`max_tokens`, `max_completion_tokens`, times `n` answers). A request without any limit has no
-largest cost, nor has one with input that is not known before the call. So a model table that
-has prices is refused when its `extra` removes the limit, or sets a field that replaces the
-prompt or brings input of its own: `messages`, `system`, `tools`, `functions`, `plugins`,
-`web_search_options`, `mcp_servers`, `container`.
+largest cost, nor has one with input that is not known before the call, or one to another model
+than the prices are for. So a model table that has prices is refused when its `extra` removes
+the limit, names a model (`model`, `models`), or sets a field that replaces the prompt or brings
+input of its own: `messages`, `system`, `tools`, `functions`, `plugins`, `web_search_options`,
+`mcp_servers`, `container`.
 Without a configured price: `[budgets] unpriced_call_usd` (0.01).
 
 A call that would fit but for what calls in progress have reserved is refused too. Extraction
