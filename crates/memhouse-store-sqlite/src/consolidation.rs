@@ -6,14 +6,16 @@ use crate::records::{audit_in, ledger_deleted};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, MARK};
+use memhouse_core::consolidation::{Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED, MARK};
 use memhouse_core::format::RecordLine;
-use memhouse_core::governance::HELD_SQL;
+use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
 use memhouse_core::types::*;
 use rusqlite::{params, Connection, TransactionBehavior};
 use uuid::Uuid;
 
+/// What a source of a summary is for as long as the summary stands, over `m`.
+const LIVE: &str = "(m.status = 'committed' AND m.expires_at IS NULL AND m.valid_to IS NULL AND m.stale_since IS NULL)";
 /// An event that may be summarised, over `m` (`?1` is the tenant).
 const ELIGIBLE: &str = "m.tenant = ?1 AND m.kind = 'episodic' AND m.status = 'committed' AND m.expires_at IS NULL AND m.valid_to IS NULL AND m.stale_since IS NULL \
     AND json_extract(m.metadata, '$.source_ids') IS NULL AND NOT EXISTS (SELECT 1 FROM mh_consolidation k WHERE k.tenant = m.tenant AND k.source_id = m.id)";
@@ -26,9 +28,14 @@ pub(crate) fn summary_sources(r: &RecordLine) -> Option<Vec<Uuid>> {
 }
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
-/// record. One whose events already have another summary, or are kept out, is withdrawn.
+/// record. One whose events already have another summary, or are kept out, is withdrawn. While
+/// a database is being migrated into this one nothing follows from the record: the source's own
+/// rows are copied after it, and they differ where a hold kept a summary without its event.
 pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     let Some(sources) = summary_sources(r).filter(|_| r.kind == MemoryKind::Episodic) else { return Ok(()) };
+    if crate::transfer::copying(c)? {
+        return Ok(());
+    }
     let mut linked = 0;
     for s in &sources {
         linked += exec(
@@ -43,18 +50,56 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A summary deleted by its id: its events are not summarised again by the next run.
-pub(crate) fn forgotten(c: &Connection, tenant: &str, id: Uuid) -> anyhow::Result<()> {
-    mark(c, tenant, id, KeepOut::Forgotten, None)
+/// A summary deleted by its id: its events are not summarised again by the next run. A
+/// deletion that is only re-applied after a restore writes no ledger rows: it brings its own.
+pub(crate) fn forgotten(c: &Connection, tenant: &str, id: Uuid, replay: bool) -> anyhow::Result<()> {
+    mark(c, tenant, id, KeepOut::Forgotten, None, !replay)
 }
 
-fn mark(c: &Connection, tenant: &str, id: Uuid, why: KeepOut, by: Option<&str>) -> anyhow::Result<()> {
+/// One row per event in the deletion ledger: a restore keeps out, or allows, the same events.
+fn ledger_rows(c: &Connection, tenant: &str, events: &[(Uuid, String)], scope: &str, actor: &str) -> anyhow::Result<()> {
+    let at = now();
+    for (id, subject) in events {
+        exec(
+            c,
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![at, tenant, subject, id.to_string(), scope, actor],
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-apply such a row: the event is kept out for `reason`, or allowed. One that the backup
+/// does not hold needs no mark.
+pub(crate) fn reapply(c: &Connection, e: &LedgerEntry, id: Uuid, reason: Option<&str>) -> anyhow::Result<()> {
+    match reason {
+        Some(reason) => exec(
+            c,
+            "INSERT INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, ?3, ?4, ?5 FROM mh_memory m \
+             WHERE m.tenant = ?1 AND m.id = ?2 \
+             ON CONFLICT (tenant, source_id) DO UPDATE SET summary_id = NULL, reason = excluded.reason, by_whom = excluded.by_whom, at = excluded.at",
+            params![e.tenant, id.to_string(), reason, e.actor, us(e.at)],
+        )?,
+        None => exec(c, "DELETE FROM mh_consolidation WHERE tenant = ?1 AND source_id = ?2 AND summary_id IS NULL", params![e.tenant, id.to_string()])?,
+    };
+    Ok(())
+}
+
+fn mark(c: &Connection, tenant: &str, id: Uuid, why: KeepOut, by: Option<&str>, ledger: bool) -> anyhow::Result<()> {
+    if ledger {
+        let marked = events_of(c, "SELECT source_id, subject FROM mh_consolidation WHERE tenant = ?1 AND summary_id = ?2", params![tenant, id.to_string()])?;
+        ledger_rows(c, tenant, &marked, &why.ledger_scope(), by.unwrap_or(AGENT))?;
+    }
     exec(
         c,
         "UPDATE mh_consolidation SET summary_id = NULL, reason = ?3, by_whom = ?4, at = ?5 WHERE tenant = ?1 AND summary_id = ?2",
         params![tenant, id.to_string(), why.as_str(), by, now()],
     )?;
     Ok(())
+}
+
+fn events_of(c: &Connection, sql: &str, p: impl rusqlite::Params) -> anyhow::Result<Vec<(Uuid, String)>> {
+    rows(c, sql, p, |r| Ok((uuid_of(&r.get::<_, String>(0)?)?, r.get(1)?)))
 }
 
 /// Whether every source of this summary is still an event it may be made from, with its labels.
@@ -159,19 +204,39 @@ impl SqliteStore {
         .unwrap_or_default())
     }
 
-    pub(crate) fn keep_out(&self, tenant: &str, subject: &str, ids: &[Uuid], why: KeepOut, entry: &AuditEntry) -> anyhow::Result<()> {
+    pub(crate) fn keep_out(&self, tenant: &str, key: &GroupKey, ids: &[Uuid], why: KeepOut, entry: &AuditEntry) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Only events that are still stored: one deleted meanwhile leaves no row behind.
-        exec(
+        // Only while every one is still due, as it was read: one that was deleted or relabelled
+        // meanwhile is another batch's.
+        let kept = exec(
             &tx,
-            "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) \
-             SELECT m.tenant, m.id, m.subject, ?4, ?5, ?6 FROM mh_memory m WHERE m.tenant = ?1 AND m.subject = ?2 AND m.id IN (SELECT value FROM json_each(?3))",
-            params![tenant, subject, ids_json(ids), why.as_str(), entry.actor, now()],
+            &format!(
+                "INSERT OR IGNORE INTO mh_consolidation (tenant, source_id, subject, reason, by_whom, at) SELECT m.tenant, m.id, m.subject, ?4, ?5, ?6 FROM mh_memory m \
+                 WHERE {ELIGIBLE} AND m.subject = ?2 AND m.id IN (SELECT value FROM json_each(?3)) AND m.labels = ?7"
+            ),
+            params![tenant, key.subject, ids_json(ids), why.as_str(), entry.actor, now(), json(&key.labels)?],
         )?;
+        if kept as usize != ids.len() {
+            return Ok(false);
+        }
         audit(&tx, tenant, entry)?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
+    }
+
+    pub(crate) fn recheck(&self, tenant: &str) -> anyhow::Result<u64> {
+        Ok(exec(
+            &self.conn(),
+            &format!(
+                "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(?2, created_at) \
+                 WHERE tenant = ?1 AND status IN ('committed', 'quarantined') AND id IN ( \
+                   SELECT k.summary_id FROM mh_consolidation k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.source_id \
+                     JOIN mh_memory o ON o.tenant = k.tenant AND o.id = k.summary_id \
+                    WHERE k.tenant = ?1 AND (NOT {LIVE} OR m.labels <> o.labels))"
+            ),
+            params![tenant, now()],
+        )? as u64)
     }
 
     pub(crate) fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
@@ -189,12 +254,13 @@ impl SqliteStore {
         for (id, subject, status) in &gone {
             let sources = sources_of(&tx, tenant, *id)?;
             if status == "rejected" {
-                mark(&tx, tenant, *id, KeepOut::Refused, None)?;
+                mark(&tx, tenant, *id, KeepOut::Refused, None, true)?;
             } else {
                 exec(&tx, "DELETE FROM mh_consolidation WHERE tenant = ?1 AND summary_id = ?2", params![tenant, id.to_string()])?;
             }
             if let Some((_, ids, _)) = self.delete_with(&tx, tenant, *id, true, true)? {
                 // Exact rows: a replay after a restore removes these records and marks nothing.
+                // The events of a rejected one have ledger rows of their own.
                 ledger_deleted(&tx, tenant, *id, subject, &ids, true, AGENT)?;
             }
             let detail = serde_json::json!({ "source_ids": sources, "status": status });
@@ -215,7 +281,7 @@ impl SqliteStore {
         if held {
             return Ok(Rollback::Held);
         }
-        mark(&tx, tenant, id, KeepOut::RolledBack, Some(by))?;
+        mark(&tx, tenant, id, KeepOut::RolledBack, Some(by), true)?;
         if let Some((_, gone, kept_held)) = self.delete_with(&tx, tenant, id, true, true)? {
             ledger_deleted(&tx, tenant, id, &subject, &gone, kept_held, by)?;
         }
@@ -229,8 +295,11 @@ impl SqliteStore {
     pub(crate) fn allow_again(&self, tenant: &str, subject: Option<&str>, by: &str) -> anyhow::Result<u64> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let n = exec(&tx, "DELETE FROM mh_consolidation WHERE tenant = ?1 AND summary_id IS NULL AND (?2 IS NULL OR subject = ?2)", params![tenant, subject])?;
+        let kept = "FROM mh_consolidation WHERE tenant = ?1 AND summary_id IS NULL AND (?2 IS NULL OR subject = ?2)";
+        let allowed = events_of(&tx, &format!("SELECT source_id, subject {kept}"), params![tenant, subject])?;
+        let n = exec(&tx, &format!("DELETE {kept}"), params![tenant, subject])?;
         if n > 0 {
+            ledger_rows(&tx, tenant, &allowed, LEDGER_ALLOWED, by)?;
             audit_in(&tx, by, "consolidation.allow", tenant, subject, None, &serde_json::json!({ "records": n }))?;
         }
         tx.commit()?;

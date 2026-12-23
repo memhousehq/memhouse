@@ -1574,12 +1574,16 @@ impl Store for SqliteStore {
     async fn consolidation_keep_out(
         &self,
         tenant: &str,
-        subject: &str,
+        key: &memhouse_core::consolidation::GroupKey,
         ids: &[Uuid],
         why: memhouse_core::consolidation::KeepOut,
         audit: &memhouse_core::intake::AuditEntry,
-    ) -> anyhow::Result<()> {
-        self.keep_out(tenant, subject, ids, why, audit)
+    ) -> anyhow::Result<bool> {
+        self.keep_out(tenant, key, ids, why, audit)
+    }
+
+    async fn consolidation_recheck(&self, tenant: &str) -> anyhow::Result<u64> {
+        self.recheck(tenant)
     }
 
     async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {

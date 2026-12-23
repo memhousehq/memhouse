@@ -15,6 +15,11 @@ use uuid::Uuid;
 /// The key under which a migration's marker is kept in `mh_meta`.
 const MARKER: &str = "migration";
 
+/// Whether another database is being migrated into this one at the moment.
+pub(crate) fn copying(c: &rusqlite::Connection) -> anyhow::Result<bool> {
+    Ok(meta(c, MARKER)?.map(|m| serde_json::from_str::<serde_json::Value>(&m)).transpose()?.is_some_and(|m| m["state"] == "copying"))
+}
+
 /// Held while a file is the source of a migration: the write lock, so nothing else writes to
 /// the file meanwhile (another process's write waits, then fails). Nothing is written through it.
 pub struct SourceLock {
