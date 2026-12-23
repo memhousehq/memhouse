@@ -262,8 +262,9 @@ memhouse init --database-url postgres://… --embedding openai --model text-embe
 ```
 
 **Local or remote?** The local model needs no network and no account, but it is the biggest
-part of MemHouse's memory: about 160 MB per model session at load, 380–610 MB at peak while
-embedding (the store itself stays near 16 MB in the Lite spike, ADR 0002). On a small machine,
+part of MemHouse's memory: a command that loads it peaked at about 850 MB with one model session
+and 1.6 GB with four ([measured on Lite](lite.md#footprint-and-performance)); without a local
+model the Lite process stays near 53 MB. On a small machine,
 point `[embedding]` at an API (or an Ollama on another host) and MemHouse loads no model at all.
 Each text is then sent to that endpoint, so choose one your data is allowed to go to.
 
@@ -554,7 +555,7 @@ reverse.
 |---|---|---|
 | `redact` | `secret, card, ssn, iban` | also available: `email`, `phone`, `ip` |
 | `quarantine_injection` | true | instruction-like content is stored as `quarantined` and never recalled |
-| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels can only be set through `memhouse import` today; the write API doesn't take them yet. |
+| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels are set on a write (`labels` of `remember`, `revise` and `ingest`) or later with [`POST /v1/labels`](api.md). |
 | `audit_reads` | false | write a `memory.recall` audit event for every recall |
 | `episodic_retention_days` | 0 | purge conversation rounds older than this many days, with the facts and caches derived from them (0 = keep). The built-in default is to keep: an upgrade never starts deleting stored conversations by itself ([the decision](governance.md#retention)). Retention per type and per scope is set in a [policy](policy.md#retention-per-type-and-scope). |
 | `max_content_chars` | 20000 | longer `remember` content is rejected; longer ingest rounds are truncated |
@@ -714,10 +715,10 @@ docker run --rm -p 7077:7077 \
   -e MEMHOUSE_BIND=0.0.0.0:7077 \
   -e MEMHOUSE_API_KEY=$(openssl rand -hex 24) \
   -e MEMHOUSE_ENRICH=1 -e OPENAI_API_KEY=$OPENROUTER_KEY \
-  memhouse:latest serve
+  ghcr.io/memhousehq/memhouse:2.0.0-rc.3 serve
 ```
 
-(There is no published image yet; [operations.md](operations.md#container-image) shows a Dockerfile.)
+(2.0.0-rc.3 is a pre-release; [install.md](install.md#container-image) has the image's tags and how to verify it.)
 
 ## Templates
 

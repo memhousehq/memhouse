@@ -52,8 +52,12 @@ flowchart LR
   run air-gapped.
 - Text is redacted **before** it is embedded, stored or sent anywhere. Stored rows, vectors,
   caches and enrichment prompts never see the raw secret.
-- The only optional outbound flow is enrichment, which sends a session's (already redacted) text
-  to the LLM endpoint you configure. That can be a self-hosted model.
+- Everything else that leaves is off until you configure it: enrichment (a session's already
+  redacted text goes to the LLM endpoint you choose, which can be self-hosted, or to
+  [your own subscription](subscriptions.md)), a remote embedding endpoint (redacted text and
+  queries), [context providers](providers.md) (which read from your CRM or help desk), and the
+  export of audit events to your SIEM and of traces to your collector (identifiers and timings,
+  never content).
 
 ## Controls at a glance
 
@@ -1008,9 +1012,9 @@ Short answers for vendor security reviews:
 
 | Question | Answer |
 |---|---|
-| Where is data stored? | In your Postgres database only. |
+| Where is data stored? | In your own database only: Postgres, or one SQLite file on the Lite profile. |
 | Does the vendor have access? | No. It is self-hosted open source with no telemetry. |
-| Is data sent to third parties? | No by default. Only optional enrichment calls the LLM endpoint you configure. |
+| Is data sent to third parties? | No by default. Only what you turn on: enrichment and remote embeddings call the endpoint you configure, context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
 | Encryption at rest? | Through your Postgres or disk encryption. |
 | Encryption in transit? | TLS at your reverse proxy and to the database. |
 | Authentication? | Bearer API keys, compared in constant time; there is no anonymous access. |
@@ -1021,4 +1025,4 @@ Short answers for vendor security reviews:
 | PII handling? | Secrets, card numbers, SSNs and IBANs (and optionally email, phone, IP) are redacted, masked or rejected before storage, per category. |
 | Evidence for SOC 2 / ISO 27001? | `memhouse evidence export` writes a bundle mapped to both, read from the running installation. |
 | AI-specific risks? | Instruction-like content is quarantined on every write path, including LLM-extracted facts. |
-| How are controls tested? | 100 automated checks (`memhouse bench run --suite governance`) on every release. |
+| How are controls tested? | 114 automated checks (`memhouse bench run --suite governance`) on every release. |

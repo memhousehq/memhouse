@@ -4,9 +4,9 @@
 | Field | Value |
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
-| Date | 13 November 2026 |
+| Date | 13 November 2026; progress as of 23 December 2026 |
 | Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
-| Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
+| Product version | 2.0.0, not released yet; the pre-release 2.0.0-rc.3 is published (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
 starts with a `/goal` line that can be pasted as is. Goals run in order: each one assumes the
@@ -54,7 +54,8 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   by policy version and the profile advisor; session login with a cookie script cannot read,
   a CSRF token, a Content-Security-Policy without inline script or style, and a CORS origin
   allow-list that is empty by default;
-- packaging and a release pipeline (G21, built, not yet run on GitHub and nothing published):
+- packaging and a release pipeline (G21; run on GitHub for three release candidates, the last
+  published on 30 November 2026 as the pre-release 2.0.0-rc.3):
   a non-root distroless container image, a Helm chart for a customer's own Postgres,
   `install.sh`, a Homebrew formula template, crates.io metadata, one product version in
   lockstep (`cargo xtask version`), a release workflow from a signed tag with Sigstore
@@ -88,7 +89,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
-  schema v5 and Memory Format v2 with conformance vectors (G04);
+  schema v2 and Memory Format v2 with conformance vectors (G04);
 - principals with per-principal keys and short-lived agent tokens, an authorizer on every call,
   propose-only agents and labels enforced inside the recall statement (G06);
 - OpenTelemetry traces, Prometheus metrics and a stored explanation for every recall (G07);
@@ -125,10 +126,13 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   seeded generator of synthetic timelines, storage and retrieval F1 with the stale-fact and
   contamination rates, a tenant's own suites, and a regression gate that refuses a policy that
   degrades them (G13, API 1.7, schema v8);
+- enrichment on the user's own subscription (done early from G33): Sign in with ChatGPT, a Claude
+  API key paid from a plan's credits, or, as a grey area, an agent's command line; on a local
+  server only ([subscriptions.md](subscriptions.md));
 - docs: API, configuration, operations, governance, policy, development, architecture, benchmarks.
 
-Published results: LongMemEval_S QA **86.0** (GPT-4o), LoCoMo QA **83.7** (GPT-4o-mini), recall
-p50 about 30 ms on a laptop.
+Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o), LoCoMo QA **83.9**
+(GPT-4o-mini), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
 
 **What diverged from plan v1:** v1 built *Lite first* (an embedded store). The code went Postgres
 first. Plan v2 keeps that: the Lite store comes after the logical schema, API and conformance kit
@@ -136,10 +140,10 @@ are frozen (goals G04–G15), so it is written once against the final contracts 
 reworked.
 
 **What is missing from the code is the unbuilt part of each goal not ticked in the
-[goal tracker](#goal-tracker)** (G14 onwards, and G12's latency check; G25's re-embedding was done early). Some of those
-goals start from features that already work and are listed above. The largest gaps are relationship-based
-access (ACC), SDKs, the Lite store, release
-engineering, and all of Scale.
+[goal tracker](#goal-tracker)**: G12's latency check, G14's paid runs, the 2.0.0 release itself
+(G21), the rest of G24, G25 onwards. Some of those goals start from features that already work and
+are listed above. The largest gaps are relationship-based access and the access-policy decision
+register (ACC, G27 and G28), enterprise security (G29), and all of Scale (G31 to G33).
 
 ---
 
@@ -2499,7 +2503,7 @@ one failure of the hosted checks; what changed:
 
 #### G21 — Packaging and release v1 (developer launch)
 
-- [ ] **Done** (built 27 November 2026; waiting for the maintainer's one-time setup and a release dry run on GitHub from a signed tag)
+- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release, the Homebrew tap, a Helm install on a clean cluster)
 
 > `/goal Make MemHouse releasable: multi-arch non-root container images, a Helm chart, install script, Homebrew tap and crates.io, lockstep versioning with a changelog, a release pipeline from a signed tag that signs artefacts keylessly with checksums, SBOM and provenance and publishes through OIDC trusted publishing (no stored registry tokens), the homebrew-tap and website repositories, a docs site, and a scripted quickstart test that reaches first recall in under 10 minutes on a clean container. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -2507,14 +2511,14 @@ one failure of the hosted checks; what changed:
   **SC-01**, **TR-OPS-03**, **PROF-05**, **DEP-08** (stateless service verified). Repository hygiene
   (licence, SPDX, DCO, secret scanning) is G02; hosted CI is G09.
 - **Deliverables:**
-  - [ ] release workflow with a `release` environment (required reviewer), OIDC publishing to crates.io, PyPI, npm and the container registry; Sigstore signing — the workflow is written (`.github/workflows/release.yml`) and linted, and its scripts are tested locally; it has not run on GitHub. What remains is the maintainer's: a tag signing key in `.github/release-signers`, the `release` environment with its reviewer, the trusted publishers on crates.io, PyPI and npm, then a dry run ([release.md § One-time setup](release.md#one-time-setup))
+  - [x] release workflow with a `release` environment (required reviewer), OIDC publishing to crates.io, PyPI, npm and the container registry; Sigstore signing — the workflow is written (`.github/workflows/release.yml`) and linted, and its scripts are tested locally; ~~it has not run on GitHub. What remains is the maintainer's: a tag signing key in `.github/release-signers`, the `release` environment with its reviewer, the trusted publishers on crates.io, PyPI and npm, then a dry run ([release.md § One-time setup](release.md#one-time-setup))~~ The setup is done and it ran on GitHub for three release candidates; rc.3 (30 November 2026) signed and published to crates.io, PyPI, npm and the container registry ([release.md](release.md))
   - [ ] `Dockerfile`, `deploy/helm/memhouse`, `install.sh`, Homebrew formula — split into the four boxes below; open until the last two are closed
     - [x] `Dockerfile`: built for `linux/arm64` and checked with `scripts/container-test.sh` (non-root, no shell, read-only root filesystem, Lite, two replicas on one Postgres)
     - [x] `install.sh`: checksum and signature verified before anything is installed; tested against a made-up release (`scripts/install-test.sh`)
     - [ ] `deploy/helm/memhouse`: written, linted, rendered and held to its schema (`scripts/helm-check.sh`); **not yet installed on a cluster**, which is DEP-05's test. Remains: an install on a clean cluster from [install.md](install.md#kubernetes-helm) alone, by the maintainer or a session with a cluster
     - [ ] Homebrew formula: the template and its generator (`packaging/homebrew`, `scripts/release/homebrew.sh`); the tap repository, `brew audit` and `brew test` on the first real formula are the maintainer's
   - [x] docs site built from `docs/` (`cargo xtask site`, built in hosted CI's `packaging checks` job and by the release; publishing it, on GitHub Pages or on the website, is in the one-time setup)
-  - [ ] package names reserved on the registries the release publishes to (crates.io `memhouse*`, PyPI, npm); trademark question revisited before the announcement (moved from G09) — the maintainer's, with the exact steps per registry in [release.md](release.md#one-time-setup). Nothing was reserved, registered or published by this session
+  - [ ] package names reserved on the registries the release publishes to (crates.io `memhouse*`, PyPI, npm); trademark question revisited before the announcement (moved from G09) — the maintainer's, with the exact steps per registry in [release.md](release.md#one-time-setup). Nothing was reserved, registered or published by this session. The packages of 2.0.0-rc.3 are published under these names (30 November 2026); no outcome of the trademark question is recorded here
   - [x] added: one product version in lockstep, `cargo xtask version` (check, `--set`, `--tag`, `--notes`), a step of `cargo xtask ci`
   - [x] added: crates.io packaging of the eight crates (metadata, the files a crate embeds reachable from inside it); `cargo package` builds each from its packed form
   - [x] added: the quickstart test (`scripts/quickstart-test.sh`, PROF-05) and the README's quickstart it runs
@@ -2524,6 +2528,11 @@ one failure of the hosted checks; what changed:
   - [x] added: the guides [install.md](install.md), [release.md](release.md) and [security/supply-chain.md](security/supply-chain.md)
 - **Done when:** a release dry run from a signed tag produces every artefact with SBOM and signatures; the quickstart test passes.
 - **Guard:** T3, plus T4 with the user's approval. **Depends on:** G20. **Milestone:** developer launch.
+
+**Progress (2026-11-30, noted 2026-12-23):** the workflow has run on GitHub from three signed tags.
+rc.1 failed while assembling, before anything was published; rc.2 published in part; rc.3
+published everything a pre-release publishes, with checksums, signatures, provenance and SBOMs.
+Statements below that it has not run describe 27 November.
 
 **Progress (2026-11-27):** the in-repository part is built. The goal is **not done**: its
 "Done when" asks for a release dry run from a signed tag with signatures, and signatures come

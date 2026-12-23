@@ -299,7 +299,10 @@ Published results with the same answer model (vendor-reported unless noted):
 | Supermemory | 81.6 |
 | Hindsight (GPT-OSS-20B answer, -120B judge) | 83.6 |
 | Mastra Observational Memory (Redis reproduced) | 84.2 |
+| Emergence, internal system (not released) | 86.0 |
+| Redis, its own system | 86.5 |
 | **MemHouse** | **88.6** |
+| Chronos Low (GPT-4o answers, Gemini 3 Flash writes its prompts) | 92.6 |
 
 | LoCoMo, GPT-4o-mini | Accuracy |
 |---|---|
@@ -310,13 +313,18 @@ Published results with the same answer model (vendor-reported unless noted):
 | MemOS | 75.8 |
 | Hindsight (GPT-OSS-20B / -120B) | 83.2 |
 | **MemHouse** | **83.9** |
-| EverMemOS (GPT-4.1-mini) | 92.3 |
+| EverMemOS | 86.8 |
+| EverMemOS (GPT-4.1-mini) | 93.1 |
 
-On LongMemEval_S MemHouse scores above every published GPT-4o result we know of; Mastra's
-84.2 is below our 95% interval of 85.8–91.2. On LoCoMo it is ahead of every published
-GPT-4o-mini result; Hindsight's 83.2 used other models, and EverMemOS reports 92.3 with the
-stronger GPT-4.1-mini. All vendor numbers are self-reported except where a re-run is noted,
-and were collected on 1 November.
+MemHouse has neither the highest LongMemEval_S result with GPT-4o nor the highest LoCoMo result
+with GPT-4o-mini. On LongMemEval_S, [Chronos](https://arxiv.org/abs/2603.16862) reports 92.6,
+above our 95% interval of 85.8–91.2;
+[Redis](https://redis.io/agent-memory-benchmark-report/) and Emergence are inside it, so no lead is
+claimed over them; Mastra's 84.2 is below it. On LoCoMo,
+[EverMemOS](https://arxiv.org/abs/2601.02163) reports 86.8 with the same answer model and 93.1 with
+the stronger GPT-4.1-mini, and Hindsight's 83.2 used other models. All vendor numbers are
+self-reported except where a re-run is noted; they were collected on 1 November, and Redis,
+Emergence's internal system, EverMemOS and Chronos were added or corrected on 23 December 2026.
 
 By question type:
 

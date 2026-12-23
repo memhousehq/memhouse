@@ -64,8 +64,8 @@ passes that principal's key or token in `headers` and is held to its permissions
 
 ## Build from source
 
-There are no published wheels yet: building them for the platform matrix is part of the release
-work. From a checkout, with a Rust toolchain and [uv](https://docs.astral.sh/uv/):
+Wheels of the pre-release are on PyPI for Linux (x86_64 and arm64) and macOS on Apple silicon:
+`pip install memhouse-lite==2.0.0rc3`. To build one yourself, from a checkout, with a Rust toolchain and [uv](https://docs.astral.sh/uv/):
 
 ```bash
 cd bindings/python
