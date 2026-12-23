@@ -42,6 +42,8 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[siem]`](#siem): export of audit events to a SIEM
 - [`[providers]`](#providers): scheduling and limits of context-provider syncs
 - [`[templates]`](#templates-template-packages): trusted signing keys and the registry of template packages
+- [`[usage]`](#usage): the usage meter
+- [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -176,6 +178,23 @@ reconcile_interval_secs = 3600
 [templates]
 trusted_keys = []                    # public keys whose signature a template package is installed on
 registry_dir = ""                    # empty: `templates` under the MemHouse home
+
+[usage]
+enabled = true                       # count operations, recall tokens and the estimates
+flush_secs = 10                      # a process writes its counts this often
+max_pending = 20000
+avoided_tokens_cap = 4000            # the most tokens one recall is estimated to have avoided
+turn_min_age_secs = 1800
+
+[budgets]
+spend_usd = 0.0                      # model spend per tenant and period; 0 = no limit
+period = "month"                     # month, week or day (UTC)
+soft_pct = 80                        # warn, and defer consolidation
+lower_tier_pct = 90                  # stop using the large model
+max_records = 0                      # 0 = no limit
+max_bytes = 0                        # 0 = no limit
+unpriced_call_usd = 0.01             # reserved for a call whose price is not configured
+reservation_timeout_secs = 900
 ```
 
 ---
@@ -468,7 +487,7 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `assistant_chars` | 300 | assistant text shown to the extractor; user text is sent in full |
 | `min_user_chars` | 40 | sessions with less user text are skipped without a call |
 | `max_attempts` | 4 | retries with backoff 2^attempt seconds, then `failed` |
-| `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit) |
+| `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit). A limit of the process, kept in memory; a tenant's durable budget is [`[budgets]`](#budgets) |
 | `escalate` | false | extract a session again with `[enrich.large_llm]` when its extraction confidence is below `escalate_below` |
 | `large_llm` | `openai/gpt-4o-mini` through OpenRouter, 3000 tokens | an `LlmConfig` table: the larger model of the last extraction tier |
 | `escalate_below` | 0.6 | extraction confidence below which a session goes to the large model |
@@ -502,6 +521,12 @@ job's outcome records its tier, confidence, rounds and calls.
 | `max_tokens` | 3000 | long sessions produce many facts; truncated output is salvaged |
 | `temperature` | 0 | |
 | `extra` | `{reasoning = {enabled = false}}` | JSON merged into every request body |
+| `input_usd_per_mtok` | none | your price for the model, in USD per million prompt tokens. With both prices set, a call's cost is known when the provider reports none (the [usage meter](economics.md#what-is-counted) then counts it as priced), and a tenant's [budget](economics.md#how-spend-is-counted-reserve-then-settle) reserves the call's largest cost before it is made. A model with both prices needs a token limit in its requests: an `extra` that removes `max_tokens` without setting `max_completion_tokens`, or that names another model (`model`, `models`), replaces the prompt or adds input of its own (`messages`, `system`, `tools`, ...), is refused |
+| `output_usd_per_mtok` | none | USD per million completion tokens |
+
+Both price keys are accepted on every model table (`[enrich.llm]`, `[enrich.large_llm]`,
+`[intake.llm]`, `[intake.large_llm]`, `[llm]`). They are your own numbers: what the provider
+charges you for the model. A cost the provider reports with an answer is used in preference.
 
 With `anthropic`, `temperature` is not sent, because current Claude models refuse it; for an older
 one, set it in `extra`. `memhouse enrich use claude` writes this table for Claude Haiku.
@@ -660,6 +685,41 @@ the file named to `memhouse template sign --key`, and from nowhere else.
 |---|---|---|
 | `trusted_keys` | `[]` | public keys, each written `ed25519:<64 hex characters>` as `memhouse template keygen` prints it. A package signed by one of them installs without `--allow-unsigned`. Empty: only the built-in templates are trusted. A key that cannot be read is an error when the configuration is loaded; the error names the entry by its place (`templates.trusted_keys[0]`) and never repeats its value |
 | `registry_dir` | `""` | the directory of the local registry (`<registry_dir>/<name>/<version>/`). Empty: `templates` under the MemHouse home. `memhouse template publish` writes into it; `memhouse template install` and the `/v1/templates` routes of `memhouse serve` read from it |
+
+## `[usage]`
+
+The [usage meter](economics.md#the-usage-meter) (ECON-01): what each tenant and principal did,
+what its model calls cost and what recall injected, counted in memory and written to the
+database on an interval. Read with `GET /v1/usage` and `memhouse usage`.
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `true` | count operations, recall tokens and the estimates. Model spend is counted either way, and a tenant's budget is enforced either way |
+| `flush_secs` | 10 | seconds between two writes of a process's counts; at least 1. A process that is killed loses at most what it counted since its last write. Also how long a process trusts what it last read of a tenant's storage and quotas |
+| `max_pending` | 20000 | the most distinct counters a process holds between two writes; at least 100. Past it (a database that refuses the writes) new counters are dropped and counted in `memhouse_usage_dropped_total` |
+| `avoided_tokens_cap` | 4000 | the most tokens one recall is [estimated](economics.md#the-estimates) to have avoided |
+| `turn_min_age_secs` | 1800 | for a recall that names no session: how old a returned memory must be to count as a turn avoided |
+
+## `[budgets]`
+
+What applies to a tenant that has no [budget](economics.md#budgets-and-quotas) of its own
+(ECON-06). `memhouse budget set` gives a tenant its own limits at run time; the thresholds and
+the period are the deployment's.
+
+| Key | Default | Notes |
+|---|---|---|
+| `spend_usd` | 0 | model spend a tenant may have per period, in USD; 0 = no limit |
+| `period` | `month` | `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC |
+| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation) waits for the next period |
+| `lower_tier_pct` | 90 | the share at which the large model is no longer used; read as `soft_pct` when it is lower |
+| `max_records` | 0 | records a tenant may store, in every state; 0 = no limit. At it, new writes are refused with `507 quota_exceeded` |
+| `max_bytes` | 0 | bytes of record content a tenant may store; 0 = no limit |
+| `unpriced_call_usd` | 0.01 | what is reserved for a model call whose price is not configured, and what the budget charges for a call that reports no cost, or no usage at all; more than 0 |
+| `reservation_timeout_secs` | 900 | seconds after which a reservation that was never settled (its process died) is charged in full; at least 60, and longer than a model call can take |
+
+At a cap the service defers consolidation, then stops using the large model, then calls no
+model; it never skips a governance step
+([what is never affected](economics.md#what-is-never-affected)).
 
 ## `[siem]`
 

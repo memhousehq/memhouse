@@ -46,6 +46,7 @@ Supporting tables:
 - `mh_policy_spec`, `mh_policy_activation`, `mh_template_install`, `mh_eval_suite`, `mh_eval_run`: a tenant's policy versions, installed template, evaluation suites and their runs.
 - `mh_enrich_job`, `mh_llm_cache`, `mh_recall`: the enrichment queue and cache, and the stored explanation of each recall.
 - `mh_provider`, `mh_external_id`: configured context providers, and which record holds which outside fact (schema v13).
+- `mh_usage`, `mh_usage_storage`, `mh_tenant_budget`, `mh_budget_period`, `mh_budget_reservation`: the usage meter and tenant budgets ([economics.md](economics.md), schema v15).
 
 [schema.md](schema.md#postgres-mapping) lists every table.
 

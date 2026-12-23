@@ -316,8 +316,9 @@ impl Job for IntakeWorker {
             self.engine.intake.prune(self.engine.cfg.intake.keep_done_secs).await?;
         }
         let e = &self.engine;
+        let began = Instant::now();
         let Some(job) = e.intake.claim(1, e.cfg.intake.lease_secs, None).await?.pop() else { return Ok(false) };
-        e.process_job(job).await?;
+        e.process_job(job, began).await?;
         Ok(true)
     }
 }
@@ -626,13 +627,14 @@ impl Engine {
             if !self.intake.unfinished(id).await? {
                 return Ok(true);
             }
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((tenant, subject))).await?.pop() {
                 Some(job) => {
                     let own = job.proposal.id == id;
                     // The job runs on its own task, so a slow model can't hold the answer past
                     // the deadline: the answer is then the candidate and the job finishes here.
                     let e = self.clone();
-                    let run = tokio::spawn(async move { e.process_job(job).await });
+                    let run = tokio::spawn(async move { e.process_job(job, began).await });
                     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await {
                         // This write's own attempt failed: answer now (still a candidate); the
                         // retries run in the background.
@@ -657,9 +659,10 @@ impl Engine {
         let tenant = self.tenant(&tenant);
         let deadline = Instant::now() + timeout;
         loop {
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((&tenant, subject))).await?.pop() {
                 Some(job) => {
-                    self.process_job(job).await?;
+                    self.process_job(job, began).await?;
                 }
                 // Nothing to claim: done once no proposal of this subject is unfinished (another
                 // process may be running its head).
@@ -679,12 +682,14 @@ impl Engine {
     /// Stages 4 to 7 for one claimed proposal, then its completion; a failure is retried after a
     /// backoff, and after `intake.max_attempts` the proposal is set aside as poison and its records
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
+    /// `began` is from before the claim: what the work counts and spends is dated by it, so an
+    /// erasure of the tenant at any time since is noticed.
     /// Returns whether the pipeline succeeded.
-    pub async fn process_job(&self, job: IntakeJob) -> anyhow::Result<bool> {
+    pub async fn process_job(&self, job: IntakeJob, began: Instant) -> anyhow::Result<bool> {
         let p = &job.proposal;
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
-        match self.run_pipeline(p).instrument(span.clone()).await {
+        match self.run_pipeline(p, began).instrument(span.clone()).await {
             Ok(outcome) => {
                 self.intake.finish(p.id, &outcome).await?;
                 metrics::inc("memhouse_intake_total", &[("outcome", "ok")], 1.0);
@@ -802,7 +807,7 @@ impl Engine {
     }
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
-    pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
@@ -856,7 +861,7 @@ impl Engine {
                 it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
-        self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
+        self.gate_stage(&policy, p.entry, &mut items, began).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
@@ -975,7 +980,8 @@ impl Engine {
     /// the record takes. Working memory is committed as written and episodic memory when its
     /// source is verified: both are a record of what was noted or said, screened for injection
     /// but not judged. The other types go through the statement classifier (QUAL-02).
-    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item]) -> anyhow::Result<()> {
+    /// `began` is when the write or the extraction job began, for the usage meter.
+    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant) -> anyhow::Result<()> {
         use crate::policy::TypeGate;
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
@@ -1003,7 +1009,10 @@ impl Engine {
             m.language = Some(lang.pack.code().to_string());
             let reasons = self.languages.injection(&m.content);
             if type_gate.judges_statements() {
-                let mut c = self.classifier.classify_for(&m.tenant, &m.content, m.kind, &lang).await?;
+                // A model the classifier asks is asked within the tenant's budget (ECON-06);
+                // when the budget refuses, the rules read the statement: the gate is not skipped.
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began };
+                let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
                     c = Classification { statement: h, confidence: c.confidence, reason: format!("extractor: {}", h.as_str()) };

@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 114 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 118 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -86,6 +86,13 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   tenant on both profiles, through the policy versioning and the regression gate, each step
   audited; the five built-in templates as packages compiled into the binary
   ([templates.md](templates.md));
+- the usage meter and tenant budgets (G25 part 1, API 1.17, schema v15): operations, model
+  spend, recall tokens and storage per tenant and agent, with two estimates of what memory
+  saved (`GET /v1/usage`, `memhouse usage`); a model budget and storage quotas per tenant
+  (`memhouse budget set`), under which consolidation is deferred, then the large model is not
+  used, then no model is called, and no governance step is skipped. Tested with stand-in
+  models of a known price only: the estimates are not measured against a holdout, and no
+  real provider's cost reporting was exercised ([economics.md](economics.md));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -141,7 +148,7 @@ reworked.
 
 **What is missing from the code is the unbuilt part of each goal not ticked in the
 [goal tracker](#goal-tracker)**: G12's latency check, G14's paid runs, the 2.0.0 release itself
-(G21), the rest of G24, G25 onwards. Some of those goals start from features that already work and
+(G21), the rest of G24 and G25, and G26 onwards. Some of those goals start from features that already work and
 are listed above. The largest gaps are relationship-based access and the access-policy decision
 register (ACC, G27 and G28), enterprise security (G29), and all of Scale (G31 to G33).
 
@@ -204,7 +211,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 114 / 114 (21 December 2026, G24 part 3) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 118 / 118 (23 December 2026, G25 part 1) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -443,7 +450,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [x] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (28 November 2026; added that day, ahead of G23)
 - [x] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers) (28 November 2026)
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
-- [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
+- [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early; usage meter and budgets built 23 December 2026)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
 - [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
 
@@ -3862,7 +3869,11 @@ hosted checks; what changed:
   **PERF-12**, **INT-08**, **TR-MS-04**, **QUAL-06** (shadow mode, needed to measure ECON-02
   safely).
 - **Deliverables:**
-  - [ ] meter tables and `GET /v1/usage`; budget enforcement tests
+  - [x] meter tables and `GET /v1/usage`; budget enforcement tests (19 December 2026, part 1; ECON-01, ECON-06)
+  - [x] added: per-tenant budgets and quotas set at run time (`mh_tenant_budget`, `memhouse budget set | show`, audited as `budget.set`), with `[budgets]` defaults; the stages `soft`, `lowered` and `capped`, each audited once per period (19 December 2026)
+  - [x] added: every chat-model call through one gate (`ModelGate`: reserve the call's largest cost in the store, call, settle, meter), for extraction and the write gate's model classifier; `Engine::budget_allows`, the seam consolidation will ask (19 December 2026)
+  - [x] added: the storage quota (records and content bytes): writes refused with `507 quota_exceeded`, audited once per period; the error code `quota_exceeded`; `deferred` in the enrichment status (19 December 2026)
+  - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
   - [ ] consolidation job with a provenance-preserving summary and rollback
   - [ ] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
@@ -3870,6 +3881,111 @@ hosted checks; what changed:
   - [ ] shadow mode and holdout configuration; value report
 - **Done when:** a re-embedding under synthetic load has zero recall errors and passes the guard before cut-over.
 - **Guard:** T2. **Depends on:** G24.
+- **Result (2026-12-19), part 1: the usage meter and tenant budgets (ECON-01, ECON-06).**
+  The goal is not done: this is the first of its parts. API 1.17.0 (additive), schema v15
+  (expand-only). The reader's account is [economics.md](economics.md).
+  - **Built: the meter (ECON-01).** `mh_usage` holds one counter per tenant, principal, hour
+    and metric; `mh_usage_storage` a storage sample per tenant and hour. Counted: memory
+    operations by kind and outcome (`remember`, `recall`, `revise`, `forget`, `ingest`,
+    `promote`, `review`, and `enrich` per extraction job), model calls with tokens and cost
+    in micro-USD by purpose (`enrichment`, `classification`) and tier, calls
+    without a cost as `unpriced` (never as zero), failed and refused calls, the tokens every
+    recall returned (also with recall explanations off; no query or content is kept), and
+    the tenant's records and content bytes. A process counts in memory (`Meter`) and adds to
+    the store every `[usage] flush_secs` and at shutdown (`memhouse serve`, the embedded
+    library, `memhouse mcp`, and every `memhouse` command at exit): a killed process loses at
+    most one interval; a failed flush keeps its counts; at `max_pending` counters new ones
+    are dropped and counted. Read with `GET /v1/usage` (preview, `ops:read`, the caller's
+    tenant, a window and `group_by=agent`) and `memhouse usage`.
+  - **Built: the estimates.** Tokens avoided per recall = tokens of the rounds the returned
+    extracted facts cite (written on a fact at extraction as `metadata.source_tokens`; the
+    largest of a session's facts) minus tokens injected, floored at 0 and cut at
+    `avoided_tokens_cap` (4,000); turns avoided = recalls that returned a committed memory of
+    another session, or older than `turn_min_age_secs` when the recall names no session.
+    Both are labelled estimates in the report, with their inputs and the formula.
+  - **Built: budgets and quotas (ECON-06).** A tenant's limits are a row of
+    `mh_tenant_budget` (each limit `default`, `unlimited` or `capped`), changed by the
+    operator's command `memhouse budget set` with who and why, audited as `budget.set` in the
+    same transaction; `[budgets]` gives the defaults. **Decision: a table, not the policy
+    spec**, so that nothing a tenant's administrators can propose raises what the operator
+    allows; like legal holds it has no REST route that changes it. Every chat-model call
+    (extraction, the write gate's model classifier) goes through
+    `ModelGate`: the call's largest cost is reserved against `mh_budget_period` in one store
+    transaction under a lock on the tenant's row (the budget, the spend and the open
+    reservations are read inside it), the model is called, the reservation is settled.
+    Stages: at `soft_pct` (80) deferrable work is refused (`Engine::budget_allows`, the seam
+    for consolidation; no other deferrable model-spending work exists today); at
+    `lower_tier_pct` (90) the large model is not used and the job's record says why; at the
+    cap no model is called: extraction jobs wait for the next period
+    (`mh_enrich_job.deferred_reason`, `deferred` in the enrichment status), the model
+    classifier is replaced by its rules. Each stage is audited once per period. Storage quotas (records,
+    content bytes) refuse `remember`, `ingest`, `revise` and `promote` with
+    `507 quota_exceeded`, audited once per period; reads, deletions and erasure work.
+  - **Bounds, as built.** Settled plus reserved spend never exceeds the cap. With configured
+    prices (`input_usd_per_mtok`, `output_usd_per_mtok` on a model table) a reservation is
+    the call's largest cost, so spend does not pass the cap and usually stops less than one
+    reservation below it; with a cost only the provider reports, a call can pass the cap by
+    what it costs beyond `unpriced_call_usd`. A reservation never settled is charged in full
+    after `reservation_timeout_secs` (900) by the next flush, with an audit event. A store
+    error on the reservation means no model call; it blocks no write and no governance
+    step. A quota that cannot be read refuses the write as retryable. The quota is read at
+    most once per `flush_secs` per process: one admitted request, derived facts and other
+    processes' writes of one interval can pass it.
+  - **Governance at the cap, decided per step.** The injection screen, redaction, labels,
+    type gates, access checks, the audit log, retention, deletion and legal holds call no
+    model and do not consult the budget. The statement classifier is the one step that can
+    use a model: its spend is metered and capped, and it falls back to the rules. What is
+    lost at the cap is a model's extra caution, not the gate.
+  - **Verified** (22 December 2026, on this version of the change; stand-in models of a known
+    size and price; nothing was paid). Governance **118 of 118 on Postgres** (a
+    throwaway pgvector container) and **113 of 113 applicable checks on a throwaway SQLite
+    file** (5 not applicable, as before); `min_checks` is 118. The tier 1 benchmark guard on the same container: every
+    quality metric equal to its baseline; its timings were reported and not gated, on a busy
+    machine (search p50 23.5 ms on LongMemEval and 18.5 ms on LoCoMo, over their limits of 14.7
+    and 14.0; 15.1 ms on LongMemEval when repeated with less load). A later full
+    `cargo xtask ci` on the same day, with timings gated, passed: search p50 12.7 ms on
+    LongMemEval. **Upgrade:** a Postgres database that a build of the previous version filled at
+    schema 14 opened at 15 with every existing table unchanged but for the version, the
+    exported records identical and the audit chain intact; the previous build refuses it
+    afterwards. New checks:
+    `usage_meter_accurate` (17 operations by two agents, 3 model calls and 4 recalls on two
+    engines over one database, across a flush, read after a restart: every count exact, the
+    cost exact to the micro-dollar, against the requirement's 5%), `budget_spend_stops_at_cap`
+    (14 sessions against a budget for 10 calls: $0.0100 paid of a $0.0100 cap, the order of
+    the stages, another tenant unaffected, the audited raise), `budget_never_skips_governance`
+    (on a budget of $0: quarantine, redaction, the rules' hold of a plan, a denied label,
+    audit, deletion, legal hold, retention; no model call), `quota_refuses_writes_only`. The
+    store kit has six new cases (additive upsert, reservations asked at once, lapse and a
+    call that straddles a period, the audited budget change, tenant isolation and erasure,
+    a deferred job) and passes on SQLite (29 of 29 applicable in the governance suite).
+    Tests: core 157 (period boundaries, the decision on a reservation, the
+    estimate formulas, the meter's bound); store-sqlite 91, with `tests/economics.rs`
+    (eight tests: the known workload, the cap, fail-closed on a store error, the quota,
+    governance on an exhausted budget, unpriced calls and a lost reservation, two writers
+    on one file, a caller's source size kept out of the estimate); server 49 with
+    `tests/usage.rs`; cli 25 with `tests/economics.rs`;
+    conformance 24; bench 29; providers 117. Also `cargo clippy --workspace --all-targets
+    -- -D warnings`, `cargo xtask links`, `spdx`, `sdk --check` and `version`.
+  - **Differs from the plan.** Storage is measured by a new per-tenant store
+    function (records and content bytes); the existing usage function counts every tenant
+    together. A quota on operations per period was not built: it needs a store write per
+    operation. Budgets are per tenant; an agent has no budget of its own.
+  - **Not done, not verified.** The estimates are estimates: nothing compares them with a
+    no-memory holdout (ECON-02, a later part), and facts extracted before this change carry
+    no source size, so they count as avoiding nothing. `source_tokens` in a
+    caller's metadata is dropped on `remember` and `revise`; an imported file is an
+    operator's and keeps what it says. The upgrade was exercised on a small database (12
+    records), not on a large one. No real model or provider was called:
+    cost reporting by a provider, a provider's retries inside one call and real token counts
+    against the byte-based reservation were not exercised. Two processes were stood in for
+    by two engines on one database (and two connections on one SQLite file), not by two
+    running servers; the flush interval and the loss bound are stated from the code, not
+    measured under a kill. Guard tier 2 was not run, and the SDKs' own tests were not run. A
+    model classifier used outside an
+    engine (called directly, not through the write gate) is not metered. Embedding and
+    reranking are not metered. Consolidation, taxonomic memory in use, re-embedding under
+    load, shadow mode, the holdout and the value report are the later parts; the goal's
+    **Done** box, the tracker and the progress count are unchanged.
 
 #### G26 — Quality iteration II
 

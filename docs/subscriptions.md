@@ -169,7 +169,10 @@ processing pauses for 15 minutes and then tries again. When the service is down 
 waits 30 seconds, then longer each time. Waiting sessions stay queued and use up none of their
 attempts. Recall keeps working on the raw conversation meanwhile.
 
-`max_cost_usd` does not apply: the plan covers the calls, so they count as $0.
+`max_cost_usd` does not apply: the plan covers the calls, so they count as $0, also in the
+[usage report and against a budget](economics.md). A tenant's budget still has a say: each call
+reserves the smallest amount there is ($0.000001) while it runs, so a tenant whose cap is $0 or
+used up makes no call on a plan either, and a call whose process dies is charged that amount.
 
 ## Any other command line
 

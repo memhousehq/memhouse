@@ -21,6 +21,7 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 - [Monthly partitions for episodic memory](#monthly-partitions-for-episodic-memory)
 - [SIEM export](#siem-export)
 - [Context providers](#context-providers)
+- [Usage and budgets](#usage-and-budgets)
 - [Moving between profiles](#moving-between-profiles)
 - [Upgrades](#upgrades)
 - [Changing the embedding model](#changing-the-embedding-model)
@@ -389,7 +390,7 @@ stateDiagram-v2
 
 ```bash
 curl -s localhost:7077/v1/enrich/status -H "authorization: Bearer $KEY"
-# {"pending":12,"running":8,"done":20341,"failed":0}
+# {"pending":12,"running":8,"done":20341,"failed":0,"deferred":0}
 ```
 
 ```sql
@@ -764,6 +765,68 @@ Shopify. What to know when you run them:
 | `denied` counts above 0 | the provider's principal may not use the subjects its objects map to: someone narrowed its subjects; `memhouse principal list` |
 | `not committed` counts above 0 | the write gate quarantined or held what it pulled: see the console's Review page |
 
+## Usage and budgets
+
+What each tenant uses is counted by the [usage meter](economics.md#the-usage-meter), and what
+it may spend on models and store is limited by its [budget](economics.md#budgets-and-quotas).
+Both are on by default and cost nothing until you set a limit: with `[budgets]` at its
+defaults no tenant has one.
+
+```bash
+memhouse usage --by-agent                       # this period, per principal
+memhouse budget show --tenant acme              # limits, spend, stage, what is deferred
+memhouse budget set --tenant acme --spend-usd 25 --max-records 2000000 --reason "contract 2027-014" --by ops:lee
+```
+
+**Set prices.** A budget is exact when the service knows what a call can cost before it makes
+it. Give each chat model you use its price (`input_usd_per_mtok`, `output_usd_per_mtok` in its
+[model table](configuration.md#enrich)). Without one, a call is reserved at
+`[budgets] unpriced_call_usd` and, if the provider reports no cost either, charged at that:
+the usage report then shows `unpriced_calls`, and its cost is not the whole spend.
+
+**Watch.** Prometheus has no per-tenant series (a label per tenant would grow without bound):
+
+| Metric | Labels | |
+|---|---|---|
+| `memhouse_budget_tenants` | stage: soft, lowered, capped, quota | tenants at or past each stage in the current period, as of this process's last flush: by spent and reserved money, and by what is stored then (`quota`: of the tenants that had a write refused in the period, those still at their quota). A tenant at the cap is counted in all three spend stages |
+| `memhouse_budget_refusals_total` | purpose, tier | model calls not made because a budget refused them |
+| `memhouse_budget_reservations_expired_total` | | reservations never settled and charged in full: a process died between a model call and its settlement |
+| `memhouse_quota_refusals_total` | | writes refused at a storage quota |
+| `memhouse_usage_flush_total` | outcome: ok, error | flushes of the meter; errors mean the database refused them and the counts are held for the next |
+| `memhouse_usage_dropped_total` | | counts dropped because a process's meter was full while its flushes failed |
+
+Alert on `memhouse_budget_tenants{stage="capped"} > 0` and on any increase of
+`memhouse_usage_dropped_total` or `memhouse_budget_reservations_expired_total`. Which tenant it
+is, the audit log says: `budget.soft_threshold`, `budget.work_deferred`, `budget.tier_lowered`,
+`budget.cap_reached` and `budget.quota_reached` are each written once per tenant and period
+(and reach your SIEM with the rest).
+
+**When a tenant reaches its model cap.**
+
+1. Look: `memhouse budget show --tenant <t>`, or `GET /v1/usage` with a key of the tenant
+   that has `ops:read`. `stage: capped`, `capped_since`, and `deferred_jobs` say how much
+   extraction waits. `totals.model` in the usage report says what the money went on (purpose
+   and tier), `by_agent` who asked.
+2. Nothing is broken and nothing is unsafe. The tenant's writes, recalls and deletions work;
+   the write gate, redaction, the audit log, retention and legal holds run as before
+   ([what is never affected](economics.md#what-is-never-affected)). What has stopped: fact
+   extraction from new sessions (their rounds are stored and recalled) and the model classifier
+   of the write gate (the rules read statements).
+3. Decide. To let the tenant continue, raise its budget:
+   `memhouse budget set --tenant <t> --spend-usd <more> --reason "<why>" --by <you>`. The
+   change is audited, takes effect at once in the process that made it and within
+   `[usage] flush_secs` in the others, and makes the waiting extraction jobs due. To hold the
+   line, do nothing: the jobs run when the next period starts.
+4. If spend was not what you expected, look at `unpriced_calls` (set prices) and at
+   `expired_usd` (a process is dying mid-call: check its logs).
+
+**When a tenant reaches its storage quota** its writes answer `507 quota_exceeded`; reads and
+deletions work. Raise the quota (`--max-records`, `--max-bytes`), or have the tenant delete:
+room is there as soon as records are gone. Retention frees room too.
+
+A budget is the tenant's row in `mh_tenant_budget`; it is in your backups, moves with
+`memhouse migrate`, and is erased with the tenant.
+
 ## Moving between profiles
 
 `memhouse migrate` moves a whole installation from one database to another: Lite to Standard,
@@ -904,6 +967,8 @@ laptop, verification included ([benchmarks.md](benchmarks.md#migration-at-size))
    A database upgraded to version 9 is refused by an older binary.
 
 Rolling restarts work: old and new processes can share the database while the changes are additive.
+A budget or a storage quota binds only processes of a version that has them (schema 15 and later):
+set the first limits after the last old process has stopped.
 Changing the embedding model is different: see [Changing the embedding model](#changing-the-embedding-model).
 
 ## Changing the embedding model
@@ -980,7 +1045,7 @@ Full reference: [languages.md](languages.md).
 | Liveness of a running server | `memhouse health` (or `--url http://host:7077`): asks `/health`, exits non-zero when there is no answer; the container image's health check |
 | Volumes | `GET /v1/stats`: memories, quarantined, superseded, subjects, audit events |
 | Write pipeline backlog | `memhouse_intake_proposals{state}` and `memhouse_intake_lag_seconds` on `/metrics`: alert if the lag stays above a few seconds or `dead` > 0 (see [Write pipeline](#write-pipeline)) |
-| Enrichment backlog | `GET /v1/enrich/status`: alert if `pending` keeps growing or `failed` > 0 |
+| Enrichment backlog | `GET /v1/enrich/status`: alert if `pending` keeps growing or `failed` > 0, and watch `deferred`: sessions a tenant's budget or storage quota keeps waiting. They are in neither of the other two, so a tenant at its cap can have unread sessions with `pending` at 0 ([Usage and budgets](#usage-and-budgets)) |
 | Audit integrity | `memhouse audit --verify`, daily (cron) |
 | Recall latency | `memhouse_recall_stage_duration_seconds` (embed, search, rerank, total) on `/metrics`; also `took_ms`, `embed_ms`, `search_ms` in every response |
 | Everything else | `GET /metrics` (Prometheus) and OTLP traces: see [below](#traces-metrics-and-recall-explanations) |
@@ -1048,10 +1113,11 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_recall_degraded_total` | | recalls answered empty and flagged after a failure or timeout (PERF-07) |
 | `memhouse_rerank_skipped_total` | reason: deadline, failed | recalls that asked for reranking and returned the fused results without it (`[rerank] timeout_ms` passed, or the reranker failed) |
 | `memhouse_refused_total` | kind: auth, access; reason | 401s by reason, 403s by rule |
-| `memhouse_enrich_jobs`, `memhouse_enrich_queue_lag_seconds` | state | queue depth and the age of the oldest pending job |
+| `memhouse_enrich_jobs`, `memhouse_enrich_queue_lag_seconds` | state: pending, running, done, failed, deferred | queue depth and the age of the oldest pending job; `deferred` are jobs a tenant's budget or storage quota put back to wait |
 | `memhouse_enrich_cost_usd_total`, `memhouse_enrich_tokens_total` | type | LLM spend |
 | `memhouse_enrich_tier_total` | tier: rules, small, large | sessions by the tier that produced their facts |
 | `memhouse_enrich_tier_capped_total` | | escalations held back by the tenant's share |
+| `memhouse_budget_tenants`, `memhouse_budget_refusals_total`, `memhouse_budget_reservations_expired_total`, `memhouse_quota_refusals_total`, `memhouse_usage_flush_total`, `memhouse_usage_dropped_total` | stage; purpose, tier; outcome | budgets and the usage meter, without a tenant label: [Usage and budgets](#usage-and-budgets) |
 | `memhouse_build_info` | version, api_version | |
 
 ```yaml
@@ -1104,6 +1170,8 @@ like the memories themselves.
 | `pgvector … is too old` | `ALTER EXTENSION vector UPDATE;` (0.5 at least, 0.8 recommended); on a managed service, upgrade the extension from its console. |
 | `extension "vector" is not available` | Install pgvector on the database server (`postgresql-17-pgvector`), or use the `pgvector/pgvector` image. |
 | `401 … (send Authorization: Bearer <key or token>)` | The message names the reason: `no credential`, `unknown key`, `revoked key`, `expired key`, `expired token`, `disabled principal`. Use the client's own key (`memhouse key create <principal>`), or the bootstrap key from `memhouse key`. Every refusal is in the audit log as `auth.failed`. |
+| `507 quota_exceeded` on writes | The tenant is at its storage quota: `memhouse budget show --tenant <t>`. Raise it or delete records ([Usage and budgets](#usage-and-budgets)). |
+| Extraction jobs `deferred` | The tenant's model budget for the period is used up, or the tenant is at its storage quota: `memhouse budget show --tenant <tenant>` shows both, and `mh_enrich_job.deferred_reason` has the reason of each job. Raise the limit (`memhouse budget set`), and the jobs run at once; or wait for the next period (budget), or delete records (quota: the jobs try again every hour). |
 | `403 forbidden` | The credential is valid but may not do this: the message says which rule (permission, tenant, subject, label, user, scope). `GET /v1/whoami` shows what the key may do. |
 | An agent says "MEMHOUSE_MCP_KEY was refused" or "needs the agent's key" | Run `memhouse connect <agent>` again: it creates the agent's principal and a fresh key and writes it into the agent's MCP config. |
 | An agent's memories stay `candidate` | `[access] admission = "review"`: commit them with `POST /v1/review`, or grant the agent direct commits with `memhouse principal add agent:<name> --commit`. |

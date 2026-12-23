@@ -23,7 +23,7 @@ That's the whole setup. There are no API keys to obtain and no cloud account. Em
 |---|---|
 | **Easy** | One binary. `memhouse up` starts a managed Postgres in Docker, writes `~/.memhouse/config.toml`, downloads a small local embedding model and migrates the schema (about 15 seconds on a laptop). `memhouse connect <agent>` writes the agent's MCP config and verifies a real recall through it. |
 | **Governed** | Every write passes a deterministic write gate: secrets, card numbers, SSNs and IBANs are redacted before storage. Prompt-injection attempts are quarantined, never recalled. Writes, updates and deletions go into a hash-chained, tamper-evident audit log. Deletion removes the record, its cached embedding and every recall path, and is recorded in a deletion ledger. |
-| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 114 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
+| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 118 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
 | **Connected** | [Context providers](docs/providers.md) keep memory in step with HubSpot, Zendesk, Salesforce and Shopify: a change there supersedes the old fact, a deletion there erases the subject here, and everything they pull is written as the provider's own principal through the same write gate. [Importers](docs/importers.md) bring memory over from Mem0 and Zep exports and chat logs and report what could not be mapped. The connectors are tested against mock accounts, not yet against real ones. |
 | **Multilingual** | The rules that read statements, questions and injection attempts are data: one [language pack](docs/languages.md) per language. Packs for the 24 official EU languages are built in (English is reviewed; the others are drafts with test sets), several can be enabled at once, and you can add your own. |
 | **Yours** | Plain Postgres (16+) with pgvector. Point it at your own database with `memhouse init --database-url ...`. Export everything as JSONL at any time. |
@@ -144,6 +144,7 @@ API v1 ([reference](docs/api.md), OpenAPI 3.1 at `/v1/openapi.json`, [stability 
 | GET | `/v1/memories/{id}` | one memory and its state |
 | GET | `/v1/subjects/{subject}/memories` | list, keyset-paged |
 | GET | `/v1/subjects`, `/v1/stats`, `/v1/audit` | browse and operate (preview) |
+| GET | `/v1/usage` | what the tenant and its agents used, what their model calls cost, and where its budget and storage quota stand (preview; [usage and budgets](docs/economics.md)) |
 | POST | `/v1/promote` | promote memories to another type (a working note to a fact), linked to its sources and audited |
 | POST | `/v1/code/touched`, `/v1/code/changed`, `/v1/code/revalidate` | memories linked to files: file-touched recall, staleness when a file changes, revalidation ([coding template](docs/coding.md)) |
 | GET | `/v1/subjects/{subject}/preferences` | the preferences that apply to the caller: user over team over org |
@@ -202,7 +203,7 @@ The validation tool is part of the binary. It drives the real engine through its
 
 ```bash
 memhouse bench list
-memhouse bench run --suite governance                       # 114 deterministic safety checks
+memhouse bench run --suite governance                       # 118 deterministic safety checks
 memhouse bench download longmemeval-s                       # also: longmemeval-m, longmemeval-oracle, locomo
 memhouse bench run --dataset longmemeval-s                  # retrieval quality + latency, all 500 questions
 memhouse bench run --dataset longmemeval-s --stride 10      # 50-question stratified sample
@@ -295,7 +296,7 @@ memhouse down                    # stop the container; data stays in the Docker 
 
 - **Start:** [Install](docs/install.md) · [The Lite profile](docs/lite.md) · [The coding template](docs/coding.md) · [Admin console](docs/console.md)
 - **Use:** [API](docs/api.md) · [SDKs and framework adapters](docs/sdk.md) · [Memory types and scopes](docs/memory-types.md) · [Languages](docs/languages.md) · [Context providers](docs/providers.md) · [Importers](docs/importers.md) · [Template packages](docs/templates.md) · [Evaluation](docs/evaluation.md)
-- **Run:** [Configuration](docs/configuration.md) · [Operations](docs/operations.md) · [Enrichment on your own subscription](docs/subscriptions.md) · [Policies](docs/policy.md) · [Governance and compliance](docs/governance.md) · [Threat model](docs/threat-model.md) · [Verify a release](docs/security/supply-chain.md)
+- **Run:** [Configuration](docs/configuration.md) · [Operations](docs/operations.md) · [Enrichment on your own subscription](docs/subscriptions.md) · [Usage and budgets](docs/economics.md) · [Policies](docs/policy.md) · [Governance and compliance](docs/governance.md) · [Threat model](docs/threat-model.md) · [Verify a release](docs/security/supply-chain.md)
 - **Understand and extend:** [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Memory Format](docs/memory-format.md) · [Development](docs/development.md) · [Conformance kits](docs/conformance.md)
 
 The plan of record is [`docs/roadmap.md`](docs/roadmap.md).

@@ -156,7 +156,10 @@ CREATE TABLE IF NOT EXISTS mh_enrich_job (
   finished_at  INTEGER,
   cache_key    TEXT,
   outcome      TEXT,
-  error        TEXT
+  error        TEXT,
+  -- Why the job waits (the tenant's budget or storage quota, ECON-06, schema v15): set when
+  -- it is put back, cleared when it is claimed again.
+  deferred_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS mh_enrich_job_queue_idx ON mh_enrich_job (status, run_after) WHERE status IN ('pending', 'running');
 CREATE INDEX IF NOT EXISTS mh_enrich_job_subject_idx ON mh_enrich_job (tenant, subject);
@@ -497,4 +500,79 @@ CREATE TABLE IF NOT EXISTS mh_template_install (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS mh_template_install_active_idx ON mh_template_install (tenant) WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS mh_template_install_tenant_idx ON mh_template_install (tenant, installed_at DESC);
+
+-- Schema 16 (G25; ECON-01, ECON-06). The usage meter and tenant budgets: numbers only, no
+-- memory content and no query text.
+-- The meter: one row per tenant, principal, hour and counter; a flush adds to `value`. `name`
+-- and `detail` say what is counted (an operation and its outcome, a model call's purpose and
+-- tier), empty for a counter with no further dimension.
+CREATE TABLE IF NOT EXISTS mh_usage (
+  tenant    TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  bucket    INTEGER NOT NULL,
+  metric    TEXT NOT NULL,
+  name      TEXT NOT NULL DEFAULT '',
+  detail    TEXT NOT NULL DEFAULT '',
+  value     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant, principal, bucket, metric, name, detail)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_usage_tenant_bucket_idx ON mh_usage (tenant, bucket);
+-- What a tenant stored when the meter was flushed: one row per hour, the latest sample.
+CREATE TABLE IF NOT EXISTS mh_usage_storage (
+  tenant     TEXT NOT NULL,
+  bucket     INTEGER NOT NULL,
+  records    INTEGER NOT NULL,
+  bytes      INTEGER NOT NULL,
+  sampled_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, bucket)
+) WITHOUT ROWID;
+-- A tenant's own limits. A limit is `default` (the deployment's), `unlimited` or `capped`
+-- with its cap; the checks keep a cap and its mode together.
+CREATE TABLE IF NOT EXISTS mh_tenant_budget (
+  tenant              TEXT PRIMARY KEY,
+  spend_mode          TEXT NOT NULL CHECK (spend_mode IN ('default', 'unlimited', 'capped')),
+  spend_cap_micro_usd INTEGER CHECK (spend_cap_micro_usd >= 0),
+  records_mode        TEXT NOT NULL CHECK (records_mode IN ('default', 'unlimited', 'capped')),
+  records_cap         INTEGER CHECK (records_cap >= 0),
+  bytes_mode          TEXT NOT NULL CHECK (bytes_mode IN ('default', 'unlimited', 'capped')),
+  bytes_cap           INTEGER CHECK (bytes_cap >= 0),
+  updated_at          INTEGER NOT NULL,
+  updated_by          TEXT NOT NULL,
+  reason              TEXT NOT NULL,
+  CHECK ((spend_mode = 'capped') = (spend_cap_micro_usd IS NOT NULL)),
+  CHECK ((records_mode = 'capped') = (records_cap IS NOT NULL)),
+  CHECK ((bytes_mode = 'capped') = (bytes_cap IS NOT NULL))
+) WITHOUT ROWID;
+-- The tenant's model spend in one period: the counter the cap is enforced against, and when
+-- each stage was first reached in it.
+CREATE TABLE IF NOT EXISTS mh_budget_period (
+  tenant            TEXT NOT NULL,
+  period_start      INTEGER NOT NULL,
+  period_end        INTEGER NOT NULL,
+  spent_micro_usd   INTEGER NOT NULL DEFAULT 0,
+  expired_micro_usd INTEGER NOT NULL DEFAULT 0,
+  calls             INTEGER NOT NULL DEFAULT 0,
+  unpriced_calls    INTEGER NOT NULL DEFAULT 0,
+  failed_calls      INTEGER NOT NULL DEFAULT 0,
+  refused_calls     INTEGER NOT NULL DEFAULT 0,
+  soft_at           INTEGER,
+  deferred_at       INTEGER,
+  lowered_at        INTEGER,
+  capped_at         INTEGER,
+  quota_at          INTEGER,
+  PRIMARY KEY (tenant, period_start)
+) WITHOUT ROWID;
+-- The largest cost of a model call in flight.
+CREATE TABLE IF NOT EXISTS mh_budget_reservation (
+  id               TEXT PRIMARY KEY,
+  tenant           TEXT NOT NULL,
+  period_start     INTEGER NOT NULL,
+  amount_micro_usd INTEGER NOT NULL CHECK (amount_micro_usd >= 0),
+  purpose          TEXT NOT NULL,
+  created_at       INTEGER NOT NULL,
+  expires_at       INTEGER NOT NULL,
+  lapsed_at        INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_budget_reservation_period_idx ON mh_budget_reservation (tenant, period_start);
+CREATE INDEX IF NOT EXISTS mh_budget_reservation_expiry_idx ON mh_budget_reservation (expires_at);
 "#;
