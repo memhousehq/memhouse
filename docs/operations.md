@@ -1033,7 +1033,9 @@ What happens:
    `memhouse bench guard --next-model` from a checkout of the repository with the same
    configuration and a benchmark database ([development.md](development.md#the-benchmark-guard)).
    It runs the free tier with the model of `[embedding.next]`; a model behind an API is paid for
-   its embeddings. Its baselines belong to the default model.
+   its embeddings. Its baselines belong to the default model, and so do the similarity thresholds
+   of the configuration: the [two other models tried](benchmarks.md#two-other-embedding-models)
+   did not pass without changes.
 2. New vectors are written into staging columns next to the current ones, in batches
    (`--batch`, default 256). Recall and writes keep using the old model meanwhile.
 3. Records written during the run by processes still on the old model are picked up by another
