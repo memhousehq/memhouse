@@ -628,6 +628,30 @@ storage F1 and retrieval F1 may fall by 2.0 points, the stale-free share and the
 plans not committed by 1.0, and the replay may take at most 1.8 s a conversation
 (`eval/conversation_ms`, a budget: 30 minutes for 500 conversations are 3.6 s).
 
+### Two other embedding models
+
+23 December 2026, the same laptop, Postgres in Docker: `memhouse bench guard --next-model`, tier 1,
+one run each, against the baselines of the default model. **Neither passes**, so neither can
+replace the default with the settings as they are. Retrieval F1 on the starter suites, in percent:
+
+| Model | personal | coding | support | sales | success | Governance |
+|---|---|---|---|---|---|---|
+| `bge-small-en-v1.5-onnx-Q` (default) | 97.5 | 97.6 | 94.2 | 92.9 | 93.5 | all pass |
+| `bge-base-en-v1.5` | 98.2 | 97.2 | 93.0 | 93.9 | 93.8 | 126 of 126 |
+| `multilingual-e5-small` | 94.1 | 96.4 | 87.5 | 91.1 | 90.2 | 122 of 126 |
+
+- `bge-base-en-v1.5` finds about as much, but returns more replaced facts in two suites
+  (stale-free share: support 75.0 against 78.5, success 74.0 against 76.0; the limit is 1.0 point).
+- `multilingual-e5-small` fails four governance checks: invariants, statement gate, corrections and
+  current value. A correction retired a separate fact, and a new value was refused as if it were
+  known. A likely cause, not tested: the similarity thresholds
+  ([configuration](configuration.md#memory)) were chosen for the default model, and this one may
+  rate unrelated texts as more alike.
+- **LongMemEval_S has no score for either model, and LoCoMo none for `bge-base-en-v1.5`:** 42 and 41
+  of 50 recalls, and 162 of 1,540, passed the 450 ms deadline. The laptop was busy, and the runs
+  used the default `max_length` 512 and `batch_size` 1. `multilingual-e5-small` is within the limits
+  on LoCoMo (round recall@10 58.8 against 59.2).
+
 ```bash
 memhouse bench run --template sales --embedding-model bge-small-en-v1.5-onnx-Q
 memhouse bench run --template sales --suite bench/samples/sales-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q
