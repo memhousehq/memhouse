@@ -123,6 +123,26 @@ fn ids(hits: &[Hit]) -> Vec<Uuid> {
     hits.iter().map(|h| h.memory.id).collect()
 }
 
+/// Summaries of four old events, in a tenant of its own, after a pass and after one of the
+/// events was quarantined: for the check of row-level security.
+pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: PgOptions) -> anyhow::Result<(usize, usize)> {
+    let e = engine_on(base, url, options, |c| {
+        consolidating(c);
+        c.memory.tenant = "summaries".into();
+    })
+    .await?
+    .with_consolidation_chat(Some(PricedChat::summariser()));
+    e.remember(crate::gov2_checks::remember("cons:template", "The template record of the summaries' tenant.")).await?;
+    let t = all_of(&e, "cons:template").await?.pop().ok_or_else(|| anyhow::anyhow!("the template record was not stored"))?;
+    let old = old_events(&e, &t, "cons:rls", 4, |_, _| {}).await?;
+    pass(&e).await?;
+    let made = summaries(&e, "cons:rls").await?.len();
+    e.store.set_status("summaries", old[0].id, MemoryStatus::Quarantined).await?;
+    pass(&e).await?;
+    let left = summaries(&e, "cons:rls").await?.into_iter().filter(|m| m.metadata["source_ids"].to_string().contains(&old[0].id.to_string())).count();
+    Ok((made, left))
+}
+
 async fn keeps_access(base: &Engine, url: String) -> Outcome {
     let mut problems = vec![];
     // The model adds a card number to every summary, and an instruction to those of one subject.
@@ -514,11 +534,20 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     .with_consolidation_chat(Some(PricedChat::summariser()));
     old_events(&parts, &t, "cons:months", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 800 } else { 100 + i as i64 })).await?;
     let changed = old_events(&parts, &t, "cons:months2", 4, |_, _| {}).await?;
+    old_events(&parts, &t, "cons:months3", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 800 } else { 100 + i as i64 })).await?;
     pass(&parts).await?;
     let had = (summaries(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months2").await?.len());
     parts.store.set_status(T, changed[0].id, MemoryStatus::Quarantined).await?;
+    // One that waits for a review goes with its event too.
+    for m in summaries(&parts, "cons:months3").await? {
+        parts.store.set_status(T, m.id, MemoryStatus::Candidate).await?;
+    }
     parts.retention_run(Default::default()).await?;
     let left = (all_of(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months2").await?.len());
+    let waiting = summaries(&parts, "cons:months3").await?.len();
+    if waiting != 0 {
+        problems.push("a candidate summary stayed after the month of one of its sources was dropped".into());
+    }
     if had != (1, 1) || left != (3, 0, 0) {
         problems.push(format!("with monthly partitions: {had:?} summaries before (expected 1 and 1); after a month was dropped and a source quarantined (records, summaries): {left:?}, expected (3, 0, 0)"));
     }

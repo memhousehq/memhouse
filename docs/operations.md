@@ -595,7 +595,7 @@ deleted after the backup) do not exist there either.
 subject filters (TR-DB-03). At the next start the service enables and forces a policy on every
 table that holds memory content or what is derived from it (`mh_memory` and its partitions,
 `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`,
-`mh_enrich_job`; the two content-addressed caches are readable by the service alone):
+`mh_enrich_job`, `mh_consolidation`; the two content-addressed caches are readable by the service alone):
 
 - a row is visible to a session whose settings name its tenant (`memhouse.tenant`) and, if the
   session names one, its subject (`memhouse.subject`);
