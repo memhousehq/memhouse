@@ -1932,6 +1932,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             purpose: "enrichment".into(),
             class,
             now,
+            began: Utc::now(),
             expires_at: expires,
             default_cap_micro_usd: 1000,
             soft_pct: 80,
@@ -1961,7 +1962,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 }
                 let reserved = store.budget_reserved(&econ, start).await?;
                 anyhow::ensure!(granted.len() == 3, "{} of 8 reservations of 300 were granted under a cap of 1000, not 3 ({reserved} reserved)", granted.len());
-                anyhow::ensure!(store.budget_reserved_all(start).await?.contains(&(econ.clone(), reserved)), "the sums of every tenant do not hold this one's {reserved}");
+                anyhow::ensure!(store.budget_periods(start).await?.iter().any(|p| p.tenant == econ && p.reserved_micro_usd == reserved), "the sums of every tenant do not hold this one's {reserved}");
                 let period = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("no period row was written"))?;
                 let fits = reserved == 900 && period.refused_calls == 5 && period.spent_micro_usd == 0;
                 // The cap was reached once: one mark, one audit event, however many refusals.
@@ -2111,6 +2112,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     && store.budget_get(&econ).await?.is_none()
                     && store.budget_period(&econ, start).await?.is_none()
                     && store.budget_reserved(&econ, start).await? == 0;
+                // Work that began before the erasure reserves nothing, and leaves no row behind.
+                let late = store.budget_reserve(&ReserveRequest { began: now - Duration::minutes(1), ..reserve(&econ, 100, WorkClass::Required, later) }).await;
+                let erased = erased && late.is_err() && store.budget_period(&econ, start).await?.is_none();
                 let other_kept = !store.usage_rows(&other, bucket, hour).await?.is_empty() && store.budget_reserved(&other, start).await? == 1000;
                 Ok(unless(counted && marked && said && erased && other_kept, || {
                     format!("storage counted per tenant: {counted} ({before:?} then {after:?}); marked once: {marked}; the erasure says whether it is complete: {said} (under a hold {partial:?}, then {done:?}); erased with the tenant: {erased}; another tenant's rows left: {other_kept}")
@@ -2120,7 +2124,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "deferred_enrichment_job_waits",
-            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail it",
+            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail or finish it",
             async {
                 let (waits, due) = ("kit:econ-job-waits", "kit:econ-job-due");
                 let mut ids = vec![];
@@ -2141,7 +2145,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let again = store.enrich_claim_for(t, due, 1, 60).await?;
                 let st = store.enrich_status(t, Some(due)).await?;
                 let resumed = again.len() == 1 && again[0].id == ids[1] && again[0].attempts == 1 && (st.deferred, st.running) == (0, 1);
-                store.enrich_finish(ids[1], None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+                store.enrich_finish(ids[1], again[0].attempts, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
                 // A worker that outlived its lease: another has claimed the job since.
                 let lost = "kit:econ-job-lost";
                 let id = store.enrich_enqueue(t, lost, "s-econ", &[first.id]).await?;
@@ -2150,10 +2154,11 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 anyhow::ensure!(stale.len() == 1 && current.len() == 1, "a job whose lease has passed was not claimed again: {stale:?}, {current:?}");
                 store.enrich_defer(id, stale[0].attempts, now - Duration::hours(1), "x", None).await?;
                 store.enrich_fail(id, stale[0].attempts, "x", 0).await?;
+                store.enrich_finish(id, stale[0].attempts, None, &EnrichOutcome::default()).await?;
                 let st = store.enrich_status(t, Some(lost)).await?;
                 let fenced = (st.running, st.deferred) == (1, 0) && store.enrich_claim_for(t, lost, 1, 60).await?.is_empty();
-                store.enrich_finish(id, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
-                anyhow::ensure!(fenced, "a worker whose lease had passed put back a job that another holds: {st:?}");
+                store.enrich_finish(id, current[0].attempts, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+                anyhow::ensure!(fenced, "a worker whose lease had passed put back or ended a job that another holds: {st:?}");
                 Ok(unless(waiting && unchanged && resumed, || format!("counted as deferred and not claimed: {waiting}; a job that is not claimed is not put back again: {unchanged}; claimed again when due: {resumed} ({again:?}, {st:?})")))
             }
             .await,

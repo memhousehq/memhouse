@@ -2570,7 +2570,7 @@ TypeGate = Literal["none", "source", "full", "explicit", "confirmation", "approv
 
 # _UsageCoverageRequired["flush_secs"]: Counts of the last `flush_secs` seconds of each process may not be in the report yet,
 # and are lost if that process dies before its next flush.
-# _UsageCoverageRequired["from"]: Counts are kept per hour: the window is widened to whole hours.
+# _UsageCoverageRequired["from"]: Counts are kept per hour: the window is widened to whole hours, but not past now.
 _UsageCoverageRequired = TypedDict("_UsageCoverageRequired", {"flush_secs": int, "from": str, "notes": List[str], "to": str})
 
 

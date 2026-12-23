@@ -541,7 +541,14 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.enrich_enqueue(TENANT, "user:ada", "s-1", &[superseded, successor]).await?;
     let jobs = store.enrich_claim_for(TENANT, "repo:app", 1, 60).await?;
     anyhow::ensure!(jobs.len() == 1, "the enrichment job was not claimed");
-    store.enrich_finish(jobs[0].id, Some("cache-key-1"), &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() }).await?;
+    store
+        .enrich_finish(
+            jobs[0].id,
+            jobs[0].attempts,
+            Some("cache-key-1"),
+            &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() },
+        )
+        .await?;
 
     // Economics (G25, schema v15): a tenant's budget, set and then changed; its period with a
     // settled call, a lapsed reservation and one still open; meter rows and a storage sample;
@@ -570,6 +577,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             purpose: "enrichment".into(),
             class: WorkClass::Required,
             now: t(8),
+            began: t(8),
             expires_at: expires,
             default_cap_micro_usd: 0,
             soft_pct: 80,
