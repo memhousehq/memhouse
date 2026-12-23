@@ -110,9 +110,9 @@ fn build_tools() -> Value {
         {
             "name": "recall",
             "title": "Recall memories",
-            "description": "Search long-term memory for anything relevant to a question or task. Call this before answering questions that may depend on earlier conversations, the user's preferences, or project knowledge. Returns the most relevant memories with ids, dates, kinds and provenance. Pass scope.session to recall inside a session: its working notes come first.",
-            "inputSchema": input_schema::<RecallRequest>(&["query", "subject", "k", "kinds", "tags", "scope", "as_of", "token_budget", "render_format", "include_candidates", "exact", "include_stale", "paths"], &["query"],
-                json!({"k": {"minimum": 1, "maximum": 50, "description": "Number of memories to return (default 10)."}, "as_of": {"description": format!("Recall what was true at this time. {DATE_HINT}")}})),
+            "description": "Search long-term memory for anything relevant to a question or task. Call this before answering questions that may depend on earlier conversations, the user's preferences, or project knowledge. Returns the most relevant memories with ids, dates, kinds and provenance. For a question about several things, or one the first recall does not answer completely, recall again for each part in other words; set mode to keyword to find a name or an exact phrase, and occurred_from and occurred_to to look inside a period. Pass scope.session to recall inside a session: its working notes come first.",
+            "inputSchema": input_schema::<RecallRequest>(&["query", "subject", "k", "kinds", "tags", "scope", "as_of", "occurred_from", "occurred_to", "mode", "token_budget", "render_format", "include_candidates", "exact", "include_stale", "paths"], &["query"],
+                json!({"k": {"minimum": 1, "maximum": 50, "description": "Number of memories to return (default 10)."}, "as_of": {"description": format!("Recall what was true at this time. {DATE_HINT}")}, "occurred_from": {"description": format!("Only memories of things that happened at or after this time. {DATE_HINT}")}, "occurred_to": {"description": format!("Only memories of things that happened before this time. {DATE_HINT}")}})),
             "outputSchema": inline_schema::<RecallResult>(),
             "annotations": {"readOnlyHint": true}
         },

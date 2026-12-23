@@ -3,6 +3,7 @@
 //! benchmarks (LongMemEval, LoCoMo) and the governance/safety gates against a real engine, and
 //! writes reproducible reports.
 
+mod agent;
 mod api_checks;
 pub mod baselines;
 mod code_checks;
@@ -27,6 +28,7 @@ mod pack_checks;
 mod policy_checks;
 mod provider_checks;
 mod quality_checks;
+mod reader;
 pub mod report;
 pub mod runner;
 mod schema_checks;
@@ -202,7 +204,9 @@ pub struct RunArgs {
     /// Also generate answers and judge them with an LLM (needs an OpenAI-compatible or Anthropic endpoint)
     #[arg(long)]
     pub qa: bool,
-    /// openai (OpenAI-compatible: OpenAI, Ollama, vLLM, LM Studio, OpenRouter) or anthropic
+    /// openai (OpenAI-compatible: OpenAI, Ollama, vLLM, LM Studio, OpenRouter), anthropic, or
+    /// chatgpt: your own ChatGPT plan, signed in with `memhouse enrich use chatgpt`. A run on a
+    /// plan has other models than the published results: compare it only with runs like it
     #[arg(long, default_value = "openai")]
     pub llm_provider: String,
     #[arg(long)]
@@ -215,6 +219,10 @@ pub struct RunArgs {
     /// Environment variable holding the LLM API key
     #[arg(long, default_value = "OPENAI_API_KEY")]
     pub llm_key_env: String,
+    /// With --llm-provider chatgpt: calls an hour for each model, so a run leaves you some of
+    /// your plan's limits (0 = no cap)
+    #[arg(long, default_value_t = 300)]
+    pub plan_calls_per_hour: usize,
     /// Answer-model price in USD per million tokens, "prompt,completion" (used when the provider
     /// reports no cost; OpenRouter reports it)
     #[arg(long)]
@@ -252,6 +260,10 @@ pub struct RunArgs {
     /// `context` block of a recall with the recommended answer instructions, as callers get them)
     #[arg(long, default_value_t = 2)]
     pub answer_prompt: u8,
+    /// Turns in which the answer model may search again with the MCP `recall` tool before it
+    /// answers, as an agent does (0 = one recall, one answer). Needs --answer-prompt 3
+    #[arg(long, default_value_t = 0)]
+    pub answer_steps: usize,
     /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
@@ -565,6 +577,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     ));
     std::fs::create_dir_all(&out_dir)?;
 
+    anyhow::ensure!(args.answer_steps == 0 || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--answer-steps needs --qa with --answer-prompt 3, and calls the model");
     let qa = if args.qa {
         let base =
             args.llm_base_url.clone().unwrap_or_else(|| if args.llm_provider == "anthropic" { "https://api.anthropic.com/v1".into() } else { "https://api.openai.com/v1".into() });
@@ -580,13 +593,29 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             output_usd_per_mtok: None,
             subscription: Default::default(),
         };
+        let (answer, judge) = if args.llm_provider == memhouse_core::harness::CHATGPT {
+            let plan = |model: &str| {
+                let mut c = mk(model, 0);
+                c.subscription.max_calls_per_hour = args.plan_calls_per_hour;
+                c.subscription.timeout_secs = 280;
+                reader::Reader::plan(&c)
+            };
+            let answer = plan(&args.answer_model)?;
+            // The same model is the same allowance and the same one call at a time.
+            let judge = if args.judge_model == args.answer_model { answer.clone() } else { plan(&args.judge_model)? };
+            (answer, judge)
+        } else {
+            let api =
+                |model: &str, tokens, flag: Option<&str>| anyhow::Ok(reader::Reader::Api(Box::new(memhouse_models::Llm::new(&mk(model, tokens))?.with_price(price(flag, model)?))));
+            (api(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }, args.answer_price.as_deref())?, api(&args.judge_model, 10, args.judge_price.as_deref())?)
+        };
         Some(runner::QaSetup {
-            answer: memhouse_models::Llm::new(&mk(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }))?
-                .with_price(price(args.answer_price.as_deref(), &args.answer_model)?),
-            judge: memhouse_models::Llm::new(&mk(&args.judge_model, 10))?.with_price(price(args.judge_price.as_deref(), &args.judge_model)?),
+            answer,
+            judge,
             answer_k: args.answer_k,
             answer_facts: if args.enrich { args.answer_facts } else { 0 },
             prompt_version: args.answer_prompt,
+            answer_steps: args.answer_steps,
             max_cost_usd: args.max_cost_usd,
             spent_micro_usd: Default::default(),
             dry_run: match args.qa_dry_run {
@@ -630,6 +659,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             judge_model: qa.as_ref().map(|q| q.judge.id()),
             answer_k: qa.as_ref().map(|q| q.answer_k),
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
+            answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),
         },
@@ -801,7 +831,7 @@ fn price(flag: Option<&str>, model: &str) -> anyhow::Result<Option<(f64, f64)>> 
     let name = model.rsplit('/').next().unwrap_or(model);
     Ok(match name {
         "gpt-4o-mini" => Some((0.15, 0.60)),
-        "gpt-4o" => Some((2.50, 10.00)),
+        "gpt-4o" | "gpt-4o-2024-08-06" => Some((2.50, 10.00)),
         "gpt-4.1" => Some((2.00, 8.00)),
         "gpt-4.1-mini" => Some((0.40, 1.60)),
         "gpt-4.1-nano" => Some((0.10, 0.40)),

@@ -362,3 +362,39 @@ fn an_id_token_is_checked_against_the_published_keys() {
         assert!(check_claims(&good, iss, client, nonce, now).is_err());
     }
 }
+
+#[tokio::test]
+async fn a_tool_call_and_its_answer_go_through_the_plan() {
+    let f = Fake::new().await;
+    f.signed_in(3600);
+    let chat = f.chat();
+    f.reply(
+        200,
+        stream(&[
+            json!({ "type": "response.output_item.done", "item": { "type": "reasoning", "summary": [] } }),
+            json!({ "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c1", "name": "recall", "arguments": "{\"query\":\"fern\"}" } }),
+            json!({ "type": "response.completed", "response": { "usage": { "input_tokens": 5, "output_tokens": 3 } } }),
+        ]),
+    );
+    f.reply(200, answered("Two ferns."));
+    let tools = json!([{ "type": "function", "function": { "name": "recall", "description": "d", "parameters": { "type": "object" } } }]);
+    let mut messages = vec![json!({ "role": "system", "content": "rules" }), json!({ "role": "user", "content": "how many ferns?" })];
+    let first = chat.converse(&messages, &tools, true).await.unwrap();
+    assert_eq!(first.message["tool_calls"][0]["function"]["arguments"], "{\"query\":\"fern\"}");
+    messages.push(first.message);
+    messages.push(json!({ "role": "tool", "tool_call_id": "c1", "content": "two" }));
+    let last = chat.converse(&messages, &tools, false).await.unwrap();
+    assert_eq!(last.message, json!({ "role": "assistant", "content": "Two ferns." }));
+    let sent: Vec<Value> = f.requests().iter().map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()).collect();
+    assert_eq!((&sent[0]["instructions"], &sent[0]["store"], &sent[0]["tool_choice"]), (&json!("rules"), &json!(false), &json!("auto")));
+    assert_eq!(sent[0]["tools"][0]["name"], "recall");
+    assert_eq!(sent[1]["tool_choice"], "none");
+    assert_eq!(
+        sent[1]["input"],
+        json!([
+            { "role": "user", "content": "how many ferns?" },
+            { "type": "function_call", "call_id": "c1", "name": "recall", "arguments": "{\"query\":\"fern\"}" },
+            { "type": "function_call_output", "call_id": "c1", "output": "two" },
+        ])
+    );
+}

@@ -5,9 +5,10 @@
 
 use crate::datasets::{self, Item, Question, Selection};
 use crate::metrics::{self, eval_ranking, unique_in_order, Estimate, Latency};
+use crate::reader::Reader;
 use memhouse_core::types::*;
 use memhouse_core::Engine;
-use memhouse_models::{Llm, LlmUsage};
+use memhouse_models::LlmUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +28,9 @@ pub struct QaResult {
     pub answer_usage: LlmUsage,
     #[serde(default)]
     pub judge_usage: LlmUsage,
+    /// `--answer-steps`: the searches the answer model made before it answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,14 +83,17 @@ pub struct ItemEnrich {
 
 #[derive(Clone)]
 pub struct QaSetup {
-    pub answer: Llm,
-    pub judge: Llm,
+    pub answer: Reader,
+    pub judge: Reader,
     pub answer_k: usize,
     /// Derived facts given to the answer model, besides the `answer_k` rounds.
     pub answer_facts: usize,
     /// Answer prompt: 1 = short direct answer, 2 = per-question-type guidance and an "Answer:" line,
     /// 3 = the product's answer context and recommended answer instructions.
     pub prompt_version: u8,
+    /// Turns in which the answer model may search again before it answers (0: one recall, one
+    /// answer).
+    pub answer_steps: usize,
     /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
     pub max_cost_usd: Option<f64>,
     /// Spend so far in micro-dollars, shared by all workers.
@@ -174,7 +181,7 @@ fn is_fact(h: &Hit) -> bool {
 
 const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memory of your past conversations with the user. Answer using the retrieved memories: facts extracted from the conversations and conversation excerpts, all dated.
 - Read every memory before answering; the answer is often in a conversation excerpt rather than in the facts.
-- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Harajuku is not Shinjuku, a train is not a bus, a baseball is not a football, a Senior Software Engineer is not a Software Engineer Manager), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories.
+- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Lyon is not Marseille, a ferry is not a canoe, an oboe is not a trumpet, a head nurse is not a surveyor), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories.
 - When something changed over time, the most recent statement is current.
 - For time questions (when, how long ago, how many days, weeks or months between, which came first), find the date of each event in the memories and compute from those dates and today's date.
 - For counting or listing questions (how many, which ones, in total), list each candidate with its date and source, keep only those that match every condition in the question (type, time period, status), merge duplicates (a fact and an excerpt often describe the same thing), then give the total.
@@ -423,12 +430,27 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     writeln!(out.lock().unwrap(), "{line}")?;
                     None
                 } else {
-                    let a = setup.answer.complete_with_usage(&sys, &user).await?;
-                    setup.charge(&a.usage)?;
-                    let j = setup.judge.complete_with_usage("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
+                    let a = if setup.answer_steps == 0 {
+                        let a = setup.answer.complete(&sys, &user).await?;
+                        setup.charge(&a.usage)?;
+                        crate::agent::Asked { text: a.text, usage: a.usage, searches: vec![] }
+                    } else {
+                        // What the model was already given, so a search returns only what is new.
+                        let given =
+                            hits.iter().filter(|h| is_fact(h)).take(setup.answer_facts).chain(hits.iter().filter(|h| !is_fact(h)).take(setup.answer_k)).map(|h| h.memory.id);
+                        let search = crate::agent::Search { engine, subject: &subject, reference_time: q.date, rerank: spec.rerank };
+                        let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
+                        let (a, why) = crate::agent::ask(&setup.answer, &sys, &user, given, setup.answer_steps, &search, &how, |u| setup.charge(u)).await?;
+                        if why.is_some() && degraded.is_none() {
+                            spec.degraded.fetch_add(1, Ordering::Relaxed);
+                            degraded = why;
+                        }
+                        a
+                    };
+                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
                     setup.charge(&j.usage)?;
                     let correct = parse_judgement(&spec.dataset, &j.text);
-                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage })
+                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
                 }
             }
         };

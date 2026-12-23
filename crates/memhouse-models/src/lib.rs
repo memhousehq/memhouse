@@ -470,6 +470,13 @@ pub struct Completion {
     pub usage: LlmUsage,
 }
 
+/// One turn of a conversation with tools: the assistant's message as the provider sent it (it goes
+/// back unchanged in the next request), and what it cost.
+pub struct Turn {
+    pub message: serde_json::Value,
+    pub usage: LlmUsage,
+}
+
 /// Minimal chat client (OpenAI-compatible chat completions or Anthropic messages).
 #[derive(Clone)]
 pub struct Llm {
@@ -534,28 +541,63 @@ impl Llm {
         }
     }
 
+    /// One turn of a conversation in which the model may call `tools` (OpenAI-compatible
+    /// endpoints only). With `may_call` false the tools stay declared, so the messages that used
+    /// them are still valid, but the model has to answer. Retried like `complete_with_usage`.
+    pub async fn converse(&self, messages: &[serde_json::Value], tools: &serde_json::Value, may_call: bool) -> anyhow::Result<Turn> {
+        anyhow::ensure!(self.cfg.provider != "anthropic", "tool calls need an OpenAI-compatible endpoint");
+        let start = std::time::Instant::now();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let body = json!({
+                "model": self.cfg.model, "max_tokens": self.cfg.max_tokens, "temperature": self.cfg.temperature,
+                "messages": messages, "tools": tools, "tool_choice": if may_call { "auto" } else { "none" },
+            });
+            match self.send(body).await {
+                Ok((v, mut usage)) => {
+                    let message = v["choices"][0]["message"].clone();
+                    anyhow::ensure!(message.is_object(), "the endpoint returned no message");
+                    usage.ms = start.elapsed().as_secs_f64() * 1000.0;
+                    usage.attempts = attempt;
+                    return Ok(Turn { message, usage });
+                }
+                Err(e) if attempt < 5 && !e.is::<memhouse_core::traits::ModelUnavailable>() => {
+                    tracing::warn!("llm call failed (attempt {attempt}): {e:#}");
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * 2u64.pow(attempt))).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     async fn complete_once(&self, system: &str, user: &str) -> anyhow::Result<Completion> {
-        let base = self.cfg.base_url.trim_end_matches('/');
-        let (url, body) = if self.cfg.provider == "anthropic" {
-            (
-                format!("{base}/messages"),
-                json!({
-                    // No `temperature`: current Claude models refuse every value but their default.
-                    // An older one can still be given it in `extra`.
-                    "model": self.cfg.model, "max_tokens": self.cfg.max_tokens,
-                    "system": system, "messages": [{"role": "user", "content": user}]
-                }),
-            )
+        let body = if self.cfg.provider == "anthropic" {
+            json!({
+                // No `temperature`: current Claude models refuse every value but their default.
+                // An older one can still be given it in `extra`.
+                "model": self.cfg.model, "max_tokens": self.cfg.max_tokens,
+                "system": system, "messages": [{"role": "user", "content": user}]
+            })
         } else {
-            (
-                format!("{base}/chat/completions"),
-                json!({
-                    "model": self.cfg.model, "max_tokens": self.cfg.max_tokens, "temperature": self.cfg.temperature,
-                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
-                }),
-            )
+            json!({
+                "model": self.cfg.model, "max_tokens": self.cfg.max_tokens, "temperature": self.cfg.temperature,
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]
+            })
         };
-        let mut body = body;
+        let (v, usage) = self.send(body).await?;
+        let text = if self.cfg.provider == "anthropic" {
+            v["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default()
+        } else {
+            v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string()
+        };
+        Ok(Completion { text, usage })
+    }
+
+    /// One request: the provider's answer as JSON, and what it used.
+    async fn send(&self, mut body: serde_json::Value) -> anyhow::Result<(serde_json::Value, LlmUsage)> {
+        let base = self.cfg.base_url.trim_end_matches('/');
+        let url = if self.cfg.provider == "anthropic" { format!("{base}/messages") } else { format!("{base}/chat/completions") };
         if let (Some(extra), Some(obj)) = (self.cfg.extra.as_ref().and_then(|e| e.as_object()), body.as_object_mut()) {
             for (k, v) in extra {
                 obj.insert(k.clone(), v.clone());
@@ -580,17 +622,13 @@ impl Llm {
             return Err(provider_error(&url, status, &body));
         }
         let v: serde_json::Value = resp.json().await?;
-        let text = if self.cfg.provider == "anthropic" {
-            v["content"].as_array().map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("")).unwrap_or_default()
-        } else {
-            v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string()
-        };
         let u = &v["usage"];
         let tok = |a: &str, b: &str| u[a].as_u64().or_else(|| u[b].as_u64()).unwrap_or(0);
         let (prompt_tokens, completion_tokens) = (tok("prompt_tokens", "input_tokens"), tok("completion_tokens", "output_tokens"));
         let reported = u["cost"].as_f64();
         let cost_usd = reported.or_else(|| self.price.map(|(pi, po)| (prompt_tokens as f64 * pi + completion_tokens as f64 * po) / 1e6));
-        Ok(Completion { text, usage: LlmUsage { prompt_tokens, completion_tokens, cost_usd, cost_reported: reported.is_some(), ms: 0.0, attempts: 1 } })
+        let usage = LlmUsage { prompt_tokens, completion_tokens, cost_usd, cost_reported: reported.is_some(), ms: 0.0, attempts: 1 };
+        Ok((v, usage))
     }
 }
 

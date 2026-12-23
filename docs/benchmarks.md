@@ -403,6 +403,37 @@ memhouse bench run --dataset locomo --qa --enrich --llm-base-url https://openrou
   --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.3 --max-cost-usd 2
 ```
 
+### Answering with further searches (`--answer-steps`)
+
+The results above give the answer model one recall. An agent that has MemHouse as a tool can
+recall again, and memory systems that report higher scores, such as
+[Chronos](https://arxiv.org/abs/2603.16862), let the model search in a loop. `--answer-steps N`
+measures that use: the model starts from the same answer context and may call the MCP server's own
+`recall` tool in up to N turns before it answers. Results with and without it are different
+measurements and are reported apart.
+
+Rules for these runs, fixed on 23 December 2026 before the first of them:
+
+- **Same information.** The model gets the question, its date and the memories: never the question
+  type, whether the question can be answered, or the labelled evidence.
+- **Same text as the product.** The tool's description, the answer instructions and the search
+  instructions are the ones the product ships. They hold no example taken from a benchmark
+  question.
+- **Tune on one half, report the other.** Changes are chosen on the even questions
+  (`--stride 2 --offset 0`) and confirmed once on the odd ones (`--offset 1`). Earlier work on
+  this page read wrong answers from the whole dataset, so the odd half is not unseen by
+  MemHouse's design, only by the changes made from here on.
+- **Same model or no comparison.** A score is set beside a published one only if the answer model
+  is the same. The judge is GPT-4o with LongMemEval's rules by question type; MemHouse's judge
+  prompt words these rules itself. A run with another judge says so.
+- **Everything is counted.** All questions, abstention included; the number of model calls and
+  tokens is reported with the score.
+
+A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-6-luna
+--judge-model gpt-6-luna`, after `memhouse enrich use chatgpt`. It shares the plan's limits with
+your own work; `--plan-calls-per-hour` holds it back. Such a run compares MemHouse with itself,
+not with results published for GPT-4o.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed

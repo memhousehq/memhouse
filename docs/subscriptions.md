@@ -58,7 +58,7 @@ MemHouse does:
 |---|---|
 | "Obtain express consent before background use" | asks first, records the answer with the sign-in, and sends nothing without it |
 | tokens only through OpenAI's flow, stored "local and under the user's control" | one file, `$MEMHOUSE_HOME/chatgpt/account.json`, that only your user can read. It holds the tokens, OpenAI's opaque identifier of the account and the date of your consent; no name or email address |
-| only for you, never pooled or shared, no "general-purpose API access for other tools" | only enrichment uses it, and the server refuses to start when other machines can reach it |
+| only for you, never pooled or shared, no "general-purpose API access for other tools" | only enrichment uses it, and a [benchmark run](benchmarks.md#answering-with-further-searches---answer-steps) you start by hand with `--llm-provider chatgpt`; the server refuses to start when other machines can reach it |
 | usable "without paying you" | part of the free core |
 
 - **See and limit it:** <https://chatgpt.com/settings/usage> shows what MemHouse used and lets you
@@ -200,5 +200,5 @@ use its own flags for that, because it reads untrusted text. Check its plan's te
   home directory, which `memhouse forget` does not reach. Claude Code and Codex are started without
   one. What the provider keeps is up to its own settings.
 - **`chatgpt` needs a browser on the machine that runs MemHouse** for the first sign-in.
-- Only enrichment can use a subscription. The write gate's model tiers and embeddings can't: they
+- Only enrichment, and a benchmark run you start by hand, can use a subscription. The write gate's model tiers and embeddings can't: they
   run on every write or recall. Their defaults (rules, a local embedder) are free and need no key.
