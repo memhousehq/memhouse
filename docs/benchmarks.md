@@ -513,6 +513,21 @@ policy, 20 conversations, 335 turns:
 It is a tier 1 run of the [benchmark guard](roadmap.md#3-the-benchmark-guard) beside
 `personal-starter`.
 
+**With consolidation, budgets and templates in place** (G26, 23 December 2026, 2.0.0-rc.3, same
+model, x86-64, nothing paid). The suites above were replayed under the default policy on Postgres
+and on SQLite. Every F1, the share of stale facts and the contamination are those of the tables
+above, but for one: the retrieval F1 of `success-starter` is 92.3 on Postgres, as before, and 91.7
+on SQLite, where 237 instead of 240 of its 280 questions have the current fact as the first hit.
+The suites the template packages ship, replayed under each template's own policy
+(`memhouse bench run --template <name>`), give the same on both databases (F1 with 95% bootstrap
+intervals over conversations):
+
+| Template suite | Conversations | Questions | Storage | Retrieval (top 5) | Stale facts returned | Contamination |
+|---|---|---|---|---|---|---|
+| `support` | 23 | 282 | 91.4 / 100.0 / **95.5** [93.3–97.5] | 89.4 / 99.6 / **94.2** [90.7–97.2] | 21.5 [12.2–33.1] | 0.0 (0 of 175) |
+| `sales` | 22 | 291 | 89.9 / 98.6 / **94.0** [91.6–96.4] | 87.3 / 99.3 / **92.9** [90.2–95.7] | 28.3 [15.8–41.8] | 0.0 (0 of 180) |
+| `success` | 22 | 293 | 90.1 / 100.0 / **94.8** [93.2–96.2] | 87.4 / 100.0 / **93.3** [91.1–95.5] | 24.0 [17.0–32.5] | 0.0 (0 of 164) |
+
 Before the correction rule was changed (13 November 2026, the same suites):
 
 | Suite | Storage F1 | Retrieval F1 | Stale facts returned |

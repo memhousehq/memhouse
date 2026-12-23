@@ -4134,7 +4134,7 @@ hosted checks; what changed:
 - **Scope:** benchmark parity (a project goal); QUAL-11 reporting on public and private suites.
 - **Deliverables:**
   - [ ] each change measured on a sample (T2), then confirmed on the full set
-  - [ ] storage and retrieval F1 reported on the synthetic and template suites
+  - [x] storage and retrieval F1 reported on the synthetic and template suites ([results](benchmarks.md#synthetic-timeline-suites), 23 December 2026)
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
   - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
@@ -4152,6 +4152,12 @@ hosted checks; what changed:
   excerpts instead of 10 the share of the labelled evidence held rises from 80.8% to 90.4% on
   LongMemEval_S and from 55.2% to 64.3% on LoCoMo. Still open for this deliverable: session facts
   as evidence, and the multi-session answer accuracy, which needs a paid run.
+  Storage and retrieval F1 were measured on the five synthetic starters, the 500-conversation
+  reference and the three template suites, on Postgres and SQLite. They equal the numbers from
+  before consolidation and the templates, except two small differences: the `success` starter on
+  SQLite (retrieval F1 91.7, on Postgres 92.3), and the success template's suite (93.3 on both,
+  against 93.5 in its guard baseline, which was set on another machine; its cause was not looked
+  into). Contamination is 0 everywhere.
 
 #### G39 — Erasure that survives holds, restores and migration
 
