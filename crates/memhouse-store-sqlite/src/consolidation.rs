@@ -6,7 +6,7 @@ use crate::records::{audit_in, ledger_deleted};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
-use memhouse_core::consolidation::{Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED, MARK};
+use memhouse_core::consolidation::{marks_summary, Backlog, Counts, DueGroup, GroupKey, KeepOut, Rollback, AGENT, LEDGER_ALLOWED};
 use memhouse_core::format::RecordLine;
 use memhouse_core::governance::{LedgerEntry, HELD_SQL};
 use memhouse_core::intake::{AuditEntry, IntakeWrite};
@@ -25,10 +25,10 @@ const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope
 /// read it, or which erasure or hold matches it ([`GROUP`], by which the job makes batches).
 const SAME_KEY: &str = "(m.subject = o.subject AND m.labels = o.labels AND m.session_id IS o.session_id AND m.scope_org IS o.scope_org AND m.scope_team IS o.scope_team AND m.scope_agent IS o.scope_agent AND m.scope_user IS o.scope_user AND m.scope_session IS o.scope_session AND m.source IS o.source AND m.prov_user IS o.prov_user)";
 
-/// The source ids a summary names (an empty list if it names none); `None` for any other record.
+/// The source ids a summary names; `None` for any other record.
 pub(crate) fn summary_sources(r: &RecordLine) -> Option<Vec<Uuid>> {
-    r.metadata.get(MARK).filter(|v| v.is_object())?;
-    Some(r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect())
+    marks_summary(r.kind, &r.provenance, &r.metadata)
+        .then(|| r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect())
 }
 
 /// The rows of a summary that was just inserted, also by an import: they follow from the
@@ -38,7 +38,7 @@ pub(crate) fn summary_sources(r: &RecordLine) -> Option<Vec<Uuid>> {
 /// from the record: the source's own rows are copied after it, and they differ where a hold
 /// kept a summary without its event.
 pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
-    let Some(sources) = summary_sources(r).filter(|_| r.kind == MemoryKind::Episodic) else { return Ok(()) };
+    let Some(sources) = summary_sources(r) else { return Ok(()) };
     if crate::transfer::copying(c)? {
         return Ok(());
     }
@@ -249,7 +249,7 @@ impl SqliteStore {
         Ok(true)
     }
 
-    /// Found by the summary's own mark: one that a hold kept has no links left once its events
+    /// Found by the summary's own mark (`marks_summary`, in the words of its partial index): one that a hold kept has no links left once its events
     /// are gone.
     pub(crate) fn drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
         let mut c = self.conn();
@@ -258,7 +258,8 @@ impl SqliteStore {
             &tx,
             &format!(
                 "SELECT m.id, m.subject, m.status FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') \
-                 AND json_type(m.metadata, '$.consolidation') = 'object' AND NOT {HELD_SQL} LIMIT ?2"
+                 AND m.prov_agent = 'consolidate' AND json_type(m.metadata, '$.consolidation.sources') IN ('integer', 'real') AND json_type(m.metadata, '$.source_ids') = 'array' \
+                 AND NOT {HELD_SQL} LIMIT ?2"
             ),
             params![tenant, limit as i64],
             |r| Ok((uuid_of(&r.get::<_, String>(0)?)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),

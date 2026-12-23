@@ -385,3 +385,19 @@ async fn a_summary_below_k_takes_no_events_place() {
     assert_eq!(recall(1).await.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[3]]);
     assert!(is_summary(&recall(7).await[0]), "among the hits returned it still stands ahead of its events");
 }
+
+/// A record from before the mark was reserved, with metadata of its own under the same key, is
+/// an ordinary record: it can be revised.
+#[tokio::test]
+async fn a_record_that_uses_the_key_for_something_else_can_be_revised() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_at(&dir.path().join("m.db"), config(), PricedChat::summariser()).await;
+    let id = insert(&e, "user:a", &["The boiler was serviced.".into()], 10).await[0];
+    let mut m = e.store.get(T, id).await.unwrap().unwrap();
+    m.id = Uuid::now_v7();
+    m.metadata = serde_json::json!({ "consolidation": { "by": "the finance team" } });
+    let n = NewMemory { embedding: Some(vec![0.1; 64]), ..NewMemory::new(m, "own-key".into()) };
+    let id = n.memory.id;
+    e.store.insert(&[n]).await.unwrap();
+    e.revise(ReviseRequest { id, content: "The boiler was replaced.".into(), wait: true, ..Default::default() }).await.unwrap();
+}

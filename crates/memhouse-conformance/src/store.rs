@@ -2218,7 +2218,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     // Consolidation (G25; MEM-06): which event has which summary.
     {
         use chrono::{Duration, SubsecRound, Utc};
-        use memhouse_core::consolidation::{KeepOut, Rollback, MARK};
+        use memhouse_core::consolidation::{KeepOut, Rollback, AGENT, MARK};
         use memhouse_core::intake::{AuditEntry, IntakeWrite};
         let cons = format!("{tenant}-cons");
         let t = cons.as_str();
@@ -2250,7 +2250,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     NewMemory::new(m, hash)
                 };
                 let summary = |subject: &str, of: &[Uuid]| {
-                    let s = event(subject, "A summary.", 0, &|m| m.metadata = serde_json::json!({ "derived": true, "source_ids": of, MARK: { "sources": of.len() } }));
+                    let s = event(subject, "A summary.", 0, &|m| {
+                        m.metadata = serde_json::json!({ "derived": true, "source_ids": of, MARK: { "sources": of.len() } });
+                        m.provenance.agent = Some(AGENT.into());
+                    });
                     IntakeWrite { tenant: cons.clone(), records: vec![s], requires: of.to_vec(), consolidates: true, ..Default::default() }
                 };
                 let entry =
@@ -2437,11 +2440,21 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                             }
                             store.delete_subject(t, s, "conformance", true).await?;
                         }
-                        for mark in [serde_json::json!(false), serde_json::json!("weekly")] {
+                        // Records whose own metadata uses the key, from before it was reserved, also
+                        // by an agent of that name.
+                        let own = [
+                            (serde_json::json!({ MARK: false }), None),
+                            (serde_json::json!({ MARK: "weekly" }), Some(AGENT)),
+                            (serde_json::json!({ MARK: { "by": "ops" } }), None),
+                            (serde_json::json!({ MARK: { "sources": 2 } }), Some(AGENT)),
+                            (serde_json::json!({ MARK: { "sources": 2 }, "source_ids": [Uuid::new_v4()] }), None),
+                        ];
+                        for (metadata, agent) in own {
                             let s = "kit:cons-other";
                             let n = event(s, "An ordinary record.", 200, &|m| {
                                 m.status = MemoryStatus::Expired;
-                                m.metadata = serde_json::json!({ MARK: mark });
+                                m.metadata = metadata.clone();
+                                m.provenance.agent = agent.map(Into::into);
                             });
                             let id = n.memory.id;
                             store.insert(&[n]).await?;
