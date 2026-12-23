@@ -88,16 +88,20 @@ pub(crate) async fn link(tx: &mut PgConnection, r: &RecordLine) -> anyhow::Resul
         return Ok(());
     }
     let sources: Vec<Uuid> = r.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect();
-    // An event that is not there gets no row: nothing would ever remove it.
-    let linked = sqlx::query("INSERT INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, $3, $4, $5 FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2) ON CONFLICT DO NOTHING")
-        .bind(&r.tenant)
-        .bind(&sources)
-        .bind(&r.subject)
-        .bind(r.id)
-        .bind(r.created_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    // An event that is not there gets no row: nothing would ever remove it. Nor does one with
+    // another access key: what becomes of this summary is not to say anything about it.
+    let linked = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO mh_consolidation (tenant, source_id, subject, summary_id, at) SELECT m.tenant, m.id, $3, $4, $5 \
+         FROM mh_memory m JOIN mh_memory o ON o.tenant = m.tenant AND o.id = $4 WHERE m.tenant = $1 AND m.id = ANY($2) AND {SAME_KEY} ON CONFLICT DO NOTHING"
+    )))
+    .bind(&r.tenant)
+    .bind(&sources)
+    .bind(&r.subject)
+    .bind(r.id)
+    .bind(r.created_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     // Locked until the transaction ends: a change to an event waits for the links, then
     // withdraws the summary through them.
     let sound: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
