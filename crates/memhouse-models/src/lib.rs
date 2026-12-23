@@ -673,6 +673,10 @@ pub fn consolidation_chat(cfg: &Config) -> anyhow::Result<Option<Arc<dyn ChatMod
     if !cfg.consolidation.enabled {
         return Ok(None);
     }
+    anyhow::ensure!(
+        !cfg.consolidation.llm.base_url.trim().is_empty(),
+        "[consolidation] is enabled, and [consolidation.llm] does not say where the events are sent: set base_url, and api_key_env if the endpoint needs a key"
+    );
     Ok(Some(Arc::new(Llm::new(&cfg.consolidation.llm)?)))
 }
 

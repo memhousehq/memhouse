@@ -592,12 +592,12 @@ CREATE TABLE IF NOT EXISTS mh_consolidation (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
 -- Withdrawn summaries, for the sweep that removes them.
-CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND json_extract(metadata, '$.consolidation') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND json_type(metadata, '$.consolidation') = 'object';
 -- The rows go with the event or with the summary, on every path that deletes either. An event
 -- that goes withdraws its summary: one that a legal hold keeps is stored, not recalled.
 CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_ad AFTER DELETE ON mh_memory WHEN OLD.kind = 'episodic' BEGIN
   UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(OLD.updated_at, created_at)
-   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id) AND status IN ('committed', 'quarantined');
+   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id) AND status IN ('committed', 'quarantined', 'candidate');
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id;
   DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND summary_id = OLD.id;
 END;
@@ -607,6 +607,6 @@ CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_au AFTER UPDATE OF status, 
 WHEN NEW.kind = 'episodic' AND (NEW.status IS NOT OLD.status OR NEW.labels IS NOT OLD.labels OR NEW.valid_to IS NOT OLD.valid_to
   OR NEW.expires_at IS NOT OLD.expires_at OR NEW.stale_since IS NOT OLD.stale_since) BEGIN
   UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(NEW.updated_at, created_at)
-   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = NEW.tenant AND source_id = NEW.id) AND status IN ('committed', 'quarantined');
+   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = NEW.tenant AND source_id = NEW.id) AND status IN ('committed', 'quarantined', 'candidate');
 END;
 "#;

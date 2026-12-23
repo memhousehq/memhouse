@@ -440,8 +440,8 @@ Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation
   metadata, for the sweep that removes them.
 - **Two triggers on the memory table**, for episodic records only. When a record is deleted, its
   rows go. When a source's `status`, `labels`, `valid_to`, `expires_at` or `stale_since` changes,
-  the summary that covers it stops being recalled in the same transaction (`committed` becomes
-  `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
+  the summary that covers it stops being recalled in the same transaction (`committed` and
+  `candidate` become `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
   record, present or future, can forget to.
 
 Version 16 changes no column of a record. The change is expand-only, and as with every version an
