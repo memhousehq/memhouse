@@ -2,7 +2,7 @@
 # Conformance kits
 
 MemHouse's engine talks to the outside through a few interfaces: a store, an intake queue, an
-embedder, a reranker, a chat model and an authorizer. An **adapter** is an implementation of one
+embedder, a reranker, a chat model, a context provider and an authorizer. An **adapter** is an implementation of one
 of them. A **conformance kit** is a reusable test suite for one adapter type: an adapter that
 passes its kit can replace the default one without a change to the engine (requirements
 TR-CORE-02 and DEP-02). The **profile suite** checks the other direction: that every way into a

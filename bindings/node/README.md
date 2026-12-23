@@ -67,8 +67,8 @@ passes that principal's key or token in `headers` and is held to its permissions
 
 ## Build from source
 
-There is no published package yet: building the addon for the platform matrix is part of the
-release work. From a checkout, with a Rust toolchain, pnpm and a Node.js release the build tool
+The pre-release is on npm for Linux (x86_64 and arm64) and macOS on Apple silicon:
+`npm install @memhouse/lite@next`. To build the addon yourself, from a checkout, with a Rust toolchain, pnpm and a Node.js release the build tool
 (`@napi-rs/cli` 3) supports: 20.17 or later of the 20 line, 22.13 or later of the 22 line, or 24
 and later. The built addon itself runs on Node.js 18 and later:
 
