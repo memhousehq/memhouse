@@ -30,8 +30,16 @@ MemHouse has two SDKs, with the same shape in both languages:
 ## Install
 
 From release 2.0.0 the packages are `memhouse` on PyPI and `@memhouse/sdk` on npm
-([install guide](install.md#sdks-and-embedded-bindings)). Until that release is out, install
-them from a checkout of this repository:
+([install guide](install.md#sdks-and-embedded-bindings)). Until that release is out, the
+pre-release 2.0.0-rc.3 is there to try:
+
+```bash
+pip install memhouse==2.0.0rc3
+npm install @memhouse/sdk@next
+```
+
+The Pydantic AI and LlamaIndex adapters are newer than that pre-release. For them, install from a
+checkout of this repository:
 
 ```bash
 uv add ./sdk/python                 # or: pip install ./sdk/python

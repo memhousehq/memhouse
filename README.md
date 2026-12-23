@@ -203,7 +203,7 @@ The validation tool is part of the binary. It drives the real engine through its
 
 ```bash
 memhouse bench list
-memhouse bench run --suite governance                       # 100 deterministic safety checks
+memhouse bench run --suite governance                       # 118 deterministic safety checks
 memhouse bench download longmemeval-s                       # also: longmemeval-m, longmemeval-oracle, locomo
 memhouse bench run --dataset longmemeval-s                  # retrieval quality + latency, all 500 questions
 memhouse bench run --dataset longmemeval-s --stride 10      # 50-question stratified sample
@@ -231,10 +231,12 @@ On the harder 500-session LongMemEval_M split (470 of its 500 questions scored) 
 
 End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 
-| Benchmark | Answer model | MemHouse | Published (same answer model) | Enrichment cost |
+| Benchmark | Answer model | MemHouse | Published (same answer model unless noted) | Enrichment cost |
 |---|---|---|---|---|
-| LongMemEval_S, 500 q | GPT-4o | **88.6** | Mastra 84.2, Supermemory 81.6, Emergence 81.3, Zep 71.2 | about $1.90 for 23,838 sessions |
-| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+| LongMemEval_S, 500 q | GPT-4o | **88.6** (to be measured again, see below) | Chronos 92.6, Redis 86.5, Emergence 86.0 (internal system), Mastra 84.2, Supermemory 81.6, Emergence 81.3 (public code), Zep 71.2 | about $1.90 for 23,838 sessions |
+| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | EverMemOS 86.8, Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+
+The LongMemEval_S score will be measured again: the answer instructions of that run quoted details of four of its 500 questions as examples ([details](docs/benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)). Retrieval results use no answer instructions and are unaffected.
 
 Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00008 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
 
@@ -284,17 +286,20 @@ memhouse down                    # stop the container; data stays in the Docker 
 |---|---|
 | `memhouse-core` | Engine: types, config, write gate, ranking, templates and template packages, adapter traits |
 | `memhouse-store-postgres` | Postgres adapter: schema, single-statement hybrid recall, audit chain, deletion ledger |
-| `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat client for the benchmark |
+| `memhouse-store-sqlite` | The Lite profile's store: one SQLite file, FTS5 and an exact vector scan, backup and restore ([Lite](docs/lite.md)) |
+| `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat models for enrichment and the benchmark (OpenAI-compatible, Anthropic, [your own subscription](docs/subscriptions.md)) |
 | `memhouse-providers` | [Context providers](docs/providers.md): the sync engine and connectors for HubSpot, Zendesk, Salesforce and Shopify; [importers](docs/importers.md) for Mem0 and Zep exports and chat logs |
 | `memhouse-server` | REST API, MCP (stdio + HTTP), the [admin console](docs/console.md) |
+| `memhouse-conformance` | [Conformance kits](docs/conformance.md) for every adapter type, and the profile suite |
 | `memhouse-bench` | Datasets, runner, metrics, governance suite, reports |
 | `memhouse-cli` | The `memhouse` binary |
 
 ## Documentation
 
-[API](docs/api.md) · [Configuration](docs/configuration.md) · [Operations](docs/operations.md) ·
-[Governance and compliance](docs/governance.md) · [Policies](docs/policy.md) · [Languages](docs/languages.md) · [The coding template](docs/coding.md) · [The Lite profile](docs/lite.md) · [SDKs](docs/sdk.md) · [Conformance kits](docs/conformance.md) · [Development](docs/development.md) ·
-[Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
+- **Start:** [Install](docs/install.md) · [The Lite profile](docs/lite.md) · [The coding template](docs/coding.md) · [Admin console](docs/console.md)
+- **Use:** [API](docs/api.md) · [SDKs and framework adapters](docs/sdk.md) · [Memory types and scopes](docs/memory-types.md) · [Languages](docs/languages.md) · [Context providers](docs/providers.md) · [Importers](docs/importers.md) · [Template packages](docs/templates.md) · [Evaluation](docs/evaluation.md)
+- **Run:** [Configuration](docs/configuration.md) · [Operations](docs/operations.md) · [Enrichment on your own subscription](docs/subscriptions.md) · [Usage and budgets](docs/economics.md) · [Policies](docs/policy.md) · [Governance and compliance](docs/governance.md) · [Threat model](docs/threat-model.md) · [Verify a release](docs/security/supply-chain.md)
+- **Understand and extend:** [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Memory Format](docs/memory-format.md) · [Development](docs/development.md) · [Conformance kits](docs/conformance.md)
 
 The plan of record is [`docs/roadmap.md`](docs/roadmap.md).
 

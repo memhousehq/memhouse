@@ -2,7 +2,7 @@
 # Logical schema v2
 
 This is the data model every MemHouse store holds, independent of how a store lays it out
-(TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
+(TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
 Schema version **15** (`mh_meta.schema_version`). Version 1 to 14 databases upgrade in place on
@@ -226,8 +226,12 @@ The specs a compiled policy comes from, their approval and their activations are
 
 `{tenant, key, subject, operation, request_hash, response, created_at}`. A write with a key that
 was seen before returns the stored response if the request is the same, and fails if it differs
-(CORE-06). Erasing the subject removes its keys. Exactly-once under concurrent repeats of the same
-key arrives with the intake queue (G10).
+(CORE-06). Erasing the subject removes its keys. The key is recorded once the write is queued, so of
+two repeats sent at the same moment both can be queued; the second is then checked for
+duplicates like any other write, so repeats sent at the same moment are not guaranteed to have one
+effect. One case where it shows: two of the same inferred preference count as two signals, which
+is enough to commit it at the default `[intake] preference_signals = 2`. Send a repeat after the
+first request has ended.
 
 ## Session
 
@@ -437,6 +441,7 @@ restore the backup taken before the upgrade.
 | Legal holds, deletion requests, job runs (v12, not exported) | `mh_legal_hold`, `mh_deletion_request`, `mh_job_run` (a partial unique index keeps one unfinished run per tenant and job) |
 | Monthly partitions (v12, optional) | with `[database] episodic_partitions`: `mh_memory` partitioned by list on `epart`; `mh_memory_rest` (the table as it was: rows without a month) and `mh_memory_e<YYYYMM>` per month of episodic memory, each with its own primary key on `id`. The foreign keys of `mh_structured`, `mh_code_ref` and `mh_link` are replaced by the trigger `mh_memory_children`, which deletes them with their record |
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |
+| Context providers (v13, not exported) | `mh_provider` (settings, cursor, state, schedule and lease), `mh_external_id` (which record holds which fact of which outside object) |
 | Usage meter and budgets (v15, not exported) | `mh_usage` (primary key: tenant, principal, bucket, metric, name, detail; `mh_usage_tenant_bucket_idx`), `mh_usage_storage` (tenant, bucket), `mh_tenant_budget` (tenant), `mh_budget_period` (tenant, period_start), `mh_budget_reservation` (id; indexes on tenant and period, and on `expires_at`); `mh_enrich_job.deferred_reason` (`text`, nullable). Amounts are `bigint` micro-USD. Not under row-level security: they hold no content, and the service reads them across tenants for the stage counts |
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
