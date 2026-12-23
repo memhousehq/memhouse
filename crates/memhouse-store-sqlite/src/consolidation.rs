@@ -21,6 +21,10 @@ const ELIGIBLE: &str = "m.tenant = ?1 AND m.kind = 'episodic' AND m.status = 'co
     AND json_extract(m.metadata, '$.source_ids') IS NULL AND NOT EXISTS (SELECT 1 FROM mh_consolidation k WHERE k.tenant = m.tenant AND k.source_id = m.id)";
 const GROUP: &str = "m.subject, m.session_id, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, m.labels, m.source, m.prov_user";
 
+/// That an event `m` has the access key of its summary `o`: everything that decides who may
+/// read it, or which erasure or hold matches it ([`GROUP`], by which the job makes batches).
+const SAME_KEY: &str = "(m.subject = o.subject AND m.labels = o.labels AND m.session_id IS o.session_id AND m.scope_org IS o.scope_org AND m.scope_team IS o.scope_team AND m.scope_agent IS o.scope_agent AND m.scope_user IS o.scope_user AND m.scope_session IS o.scope_session AND m.source IS o.source AND m.prov_user IS o.prov_user)";
+
 /// The source ids a summary names (an empty list if it names none); `None` for any other record.
 pub(crate) fn summary_sources(r: &RecordLine) -> Option<Vec<Uuid>> {
     r.metadata.get(MARK).filter(|v| v.is_object())?;
@@ -51,7 +55,7 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
         c,
         &format!(
             "SELECT count(*) FROM mh_memory m JOIN mh_memory o ON o.id = ?2 WHERE m.tenant = ?1 AND m.id IN (SELECT value FROM json_each(?3)) \
-             AND m.subject = o.subject AND m.labels = o.labels AND {LIVE}"
+             AND {SAME_KEY} AND {LIVE}"
         ),
         params![r.tenant, r.id.to_string(), ids_json(&sources)],
         |r| Ok(r.get(0)?),
@@ -60,7 +64,7 @@ pub(crate) fn link(c: &Connection, r: &RecordLine) -> anyhow::Result<()> {
     if sources.is_empty() || linked < sources.len() || (sound as usize) < sources.len() {
         exec(
             c,
-            "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END WHERE id = ?1 AND status IN ('committed', 'quarantined')",
+            "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END WHERE id = ?1 AND status IN ('committed', 'quarantined', 'candidate')",
             [r.id.to_string()],
         )?;
     }
@@ -254,7 +258,7 @@ impl SqliteStore {
             &tx,
             &format!(
                 "SELECT m.id, m.subject, m.status FROM mh_memory m WHERE m.tenant = ?1 AND m.kind = 'episodic' AND m.status IN ('expired', 'rejected') \
-                 AND json_extract(m.metadata, '$.consolidation') IS NOT NULL AND NOT {HELD_SQL} LIMIT ?2"
+                 AND json_type(m.metadata, '$.consolidation') = 'object' AND NOT {HELD_SQL} LIMIT ?2"
             ),
             params![tenant, limit as i64],
             |r| Ok((uuid_of(&r.get::<_, String>(0)?)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
