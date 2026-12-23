@@ -243,6 +243,11 @@ pub struct BudgetPeriod {
     /// Of it: reservations never settled (a process died between the call and its
     /// settlement), charged in full when they lapsed.
     pub expired_micro_usd: i64,
+    /// The period's open reservations, micro-USD, read in one statement with what is spent: a
+    /// settlement moves an amount from here to there, and two reads would miss it or count it
+    /// twice. Not a column: 0 in a row the store reads for its own decisions.
+    #[serde(default)]
+    pub reserved_micro_usd: i64,
     pub calls: i64,
     pub unpriced_calls: i64,
     pub failed_calls: i64,
@@ -262,6 +267,7 @@ impl BudgetPeriod {
             period_end: end,
             spent_micro_usd: 0,
             expired_micro_usd: 0,
+            reserved_micro_usd: 0,
             calls: 0,
             unpriced_calls: 0,
             failed_calls: 0,
@@ -374,6 +380,8 @@ pub struct ReserveRequest {
     pub purpose: String,
     pub class: WorkClass,
     pub now: DateTime<Utc>,
+    /// When the work the call belongs to began ([`Spender::began`]).
+    pub began: DateTime<Utc>,
     /// When an unsettled reservation is charged in full and removed.
     pub expires_at: DateTime<Utc>,
     /// `[budgets] spend_usd` in micro-USD (0: none), for a tenant whose spend limit is `default`.
@@ -782,6 +790,9 @@ pub struct Meter {
     /// of `pending`.
     erased: Mutex<Erased>,
     quota: Mutex<HashMap<String, QuotaSeen>>,
+    /// How often an entry of `quota` was taken out because it no longer holds. Changed under
+    /// its lock, so that a read that began before a change does not put the old limits back.
+    quota_dropped: AtomicU64,
     /// Marks this process has already written this period, so a refused write does not ask
     /// the store again.
     /// The third part is the budget's `updated_at`: a changed budget is a new occasion, also
@@ -802,6 +813,7 @@ impl Default for Meter {
             dropped: AtomicU64::new(0),
             erased: Default::default(),
             quota: Default::default(),
+            quota_dropped: AtomicU64::new(0),
             marked: Default::default(),
             sampled: Default::default(),
             flushing: tokio::sync::Mutex::new(()),
@@ -884,9 +896,34 @@ impl Meter {
             erased.prune(std::time::Duration::from_secs(86_400));
             erased.at.insert(tenant.to_string(), std::time::Instant::now());
         }
-        self.quota.lock().expect("quota").remove(tenant);
+        self.drop_quota(tenant);
         self.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
         self.sampled.lock().expect("sampled").remove(tenant);
+    }
+
+    /// What this process has read of the tenant's quota no longer holds.
+    fn drop_quota(&self, tenant: &str) {
+        let mut quota = self.quota.lock().expect("quota");
+        quota.remove(tenant);
+        self.quota_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Keep what a read of the store that began at `drops` found, with the write admitted on
+    /// it. False when an entry was dropped since: the read may be older than the change.
+    fn keep_quota(&self, tenant: &str, drops: u64, q: QuotaSeen, records: u64, bytes: u64) -> bool {
+        let mut quota = self.quota.lock().expect("quota");
+        if self.quota_dropped.load(Ordering::Relaxed) != drops {
+            return false;
+        }
+        // Another write may have read the store since this one began, and others may have
+        // been admitted on what it read: that count stands, and this write adds to it.
+        let seen = quota.entry(tenant.to_string()).or_insert_with(|| q.clone());
+        if seen.at < q.at {
+            *seen = q;
+        }
+        seen.records = seen.records.saturating_add(records);
+        seen.bytes = seen.bytes.saturating_add(bytes);
+        true
     }
 
     fn take(&self) -> Vec<UsageDelta> {
@@ -1103,7 +1140,6 @@ const METRICS: [&str; 14] = [
 /// when a write of it was refused in the period.
 async fn stage_counts(store: &Arc<dyn Store>, cfg: &BudgetsConfig, start: DateTime<Utc>) -> anyhow::Result<(u64, u64, u64, u64)> {
     let budgets: HashMap<String, TenantBudget> = store.budgets().await?.into_iter().map(|b| (b.tenant.clone(), b)).collect();
-    let reserved: HashMap<String, i64> = store.budget_reserved_all(start).await?.into_iter().collect();
     let (mut soft, mut lowered, mut capped, mut quota) = (0, 0, 0, 0);
     for p in store.budget_periods(start).await? {
         let own = budgets.get(&p.tenant);
@@ -1115,13 +1151,24 @@ async fn stage_counts(store: &Arc<dyn Store>, cfg: &BudgetsConfig, start: DateTi
         }
         let limit = own.map(|b| b.spend).unwrap_or_default();
         let Some(cap) = limit.effective(micro_usd(cfg.spend_usd) as u64).map(|c| c as i64) else { continue };
-        let used = p.spent_micro_usd.saturating_add(reserved.get(&p.tenant).copied().unwrap_or(0));
+        let used = p.spent_micro_usd.saturating_add(p.reserved_micro_usd);
         let stage = Stage::of(used, cap, cfg.soft_pct, cfg.lower_tier_pct);
         soft += (stage >= Stage::Soft) as u64;
         lowered += (stage >= Stage::Lowered) as u64;
         capped += (stage >= Stage::Capped) as u64;
     }
     Ok((soft, lowered, capped, quota))
+}
+
+/// The end of what a window that ends at `to` counts: its last hour is counted whole, as far as
+/// it has passed.
+fn covered_to(to: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let hour = bucket_of(to);
+    if hour == to {
+        to
+    } else {
+        (hour + Duration::hours(1)).min(now).max(to)
+    }
 }
 
 fn over_quota(max_records: Option<u64>, max_bytes: Option<u64>, records: i64, bytes: i64) -> bool {
@@ -1201,7 +1248,8 @@ pub struct ModelGate {
 }
 
 impl ModelGate {
-    fn request(&self, tenant: &str, work: Work, amount: i64, hold: bool) -> ReserveRequest {
+    /// `began` is when the work of a call began; without it the budget is only asked.
+    fn request(&self, tenant: &str, work: Work, amount: i64, began: Option<std::time::Instant>) -> ReserveRequest {
         let b = &self.cfg.budgets;
         let now = Utc::now();
         let (period_start, period_end) = b.period.bounds(now);
@@ -1214,11 +1262,12 @@ impl ModelGate {
             purpose: work.purpose().into(),
             class: work.class(),
             now,
+            began: began.and_then(|t| Duration::from_std(t.elapsed()).ok()).map_or(now, |ago| now - ago),
             expires_at: now + Duration::seconds(b.reservation_timeout_secs.max(1) as i64),
             default_cap_micro_usd: micro_usd(b.spend_usd) as u64,
             soft_pct: b.soft_pct,
             lower_tier_pct: b.lower_tier_pct,
-            hold,
+            hold: began.is_some(),
         }
     }
 
@@ -1270,7 +1319,7 @@ impl ModelGate {
     /// refusal.
     pub async fn allows(&self, tenant: &str, work: Work, estimated_cost_usd: f64) -> Result<(), Refusal> {
         let tenant = owner_of(tenant);
-        let req = self.request(tenant, work, micro_usd(estimated_cost_usd), false);
+        let req = self.request(tenant, work, micro_usd(estimated_cost_usd), None);
         match self.store.budget_reserve(&req).await {
             Ok(o) if o.granted => Ok(()),
             Ok(o) => Err(self.refusal(o.refusal.unwrap_or(RefusalKind::Cap), &req, Some(&o), work)),
@@ -1292,7 +1341,7 @@ impl ModelGate {
     pub async fn call(&self, who: &Spender<'_>, work: Work, chat: &Arc<dyn ChatModel>, system: &str, user: &str) -> anyhow::Result<ModelCall> {
         let who = Spender { tenant: owner_of(who.tenant), ..*who };
         let amount = reservation_for(chat.pricing(), system, user, self.cfg.budgets.unpriced_call_usd);
-        let req = self.request(who.tenant, work, amount, true);
+        let req = self.request(who.tenant, work, amount, Some(who.began));
         let out = match self.store.budget_reserve(&req).await {
             Ok(o) => o,
             Err(e) => {
@@ -1488,7 +1537,7 @@ pub struct BudgetState {
 /// What the report covers and what it cannot say.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UsageCoverage {
-    /// Counts are kept per hour: the window is widened to whole hours.
+    /// Counts are kept per hour: the window is widened to whole hours, but not past now.
     pub from: DateTime<Utc>,
     pub to: DateTime<Utc>,
     /// The first hour the meter has a count for this tenant; absent when it has none.
@@ -1670,7 +1719,7 @@ impl crate::Engine {
         };
         let b = self.store.budget_set(&change).await?;
         // This process sees the change at once; another sees it within `usage.flush_secs`.
-        self.meter.quota.lock().expect("quota").remove(tenant);
+        self.meter.drop_quota(tenant);
         self.meter.marked.lock().expect("marked").retain(|(t, _, _)| t != tenant);
         Ok(b)
     }
@@ -1697,6 +1746,15 @@ impl crate::Engine {
         if self.meter.admit(tenant, fresh, records, bytes) {
             return Ok(());
         }
+        // Read again when a limit is changed or the tenant erased meanwhile.
+        while !self.quota_read(tenant, principal, records, bytes).await? {}
+        Ok(())
+    }
+
+    /// Decide a write on what the store holds now, and keep what was read for the next ones.
+    /// False when that was overtaken by a change, and decided nothing.
+    async fn quota_read(&self, tenant: &str, principal: &str, records: u64, bytes: u64) -> anyhow::Result<bool> {
+        let drops = self.meter.quota_dropped.load(Ordering::Relaxed);
         // Taken before the read: what is read is at least as new as this says.
         let began = std::time::Instant::now();
         let read = async {
@@ -1729,18 +1787,7 @@ impl crate::Engine {
             }
             return Err(quota_refused(what, used, max));
         }
-        {
-            let mut quota = self.meter.quota.lock().expect("quota");
-            // Another write may have read the store since this one began, and others may have
-            // been admitted on what it read: that count stands, and this write adds to it.
-            let seen = quota.entry(tenant.to_string()).or_insert_with(|| q.clone());
-            if seen.at < q.at {
-                *seen = q;
-            }
-            seen.records = seen.records.saturating_add(records);
-            seen.bytes = seen.bytes.saturating_add(bytes);
-        }
-        Ok(())
+        Ok(self.meter.keep_quota(tenant, drops, q, records, bytes))
     }
 
     /// The tenant's budget and quota state now.
@@ -1750,7 +1797,7 @@ impl crate::Engine {
         let (start, end) = b.period.bounds(now);
         let budget = self.store.budget_get(tenant).await?;
         let period = self.store.budget_period(tenant, start).await?.unwrap_or_else(|| BudgetPeriod::empty(tenant, start, end));
-        let reserved = self.store.budget_reserved(tenant, start).await?;
+        let reserved = period.reserved_micro_usd;
         let limit = budget.as_ref().map(|x| x.spend).unwrap_or_default();
         let cap = limit.effective(micro_usd(b.spend_usd) as u64).map(|c| i64::try_from(c).unwrap_or(i64::MAX));
         let used = period.spent_micro_usd.saturating_add(reserved);
@@ -1844,7 +1891,7 @@ impl crate::Engine {
             by_agent: agents,
             storage,
             budget: self.budget_state(tenant).await?,
-            coverage: UsageCoverage { from, to, metered_since: self.store.usage_since(tenant).await?, flush_secs: self.cfg.usage.flush_secs, notes },
+            coverage: UsageCoverage { from, to: covered_to(to, now), metered_since: self.store.usage_since(tenant).await?, flush_secs: self.cfg.usage.flush_secs, notes },
         })
     }
 }
@@ -1914,6 +1961,35 @@ mod tests {
         assert_eq!(reservation_for(None, "s", "u", 0.0), 1);
     }
 
+    /// The last hour of a window is counted whole, and the report says so; never past now.
+    #[test]
+    fn the_coverage_ends_where_the_counts_do() {
+        let now = at("2026-12-14T12:20:00Z");
+        for (to, covered) in [
+            ("2026-12-14T10:30:00Z", "2026-12-14T11:00:00Z"),
+            ("2026-12-14T10:00:00Z", "2026-12-14T10:00:00Z"),
+            ("2026-12-14T12:10:00Z", "2026-12-14T12:20:00Z"),
+            ("2026-12-14T12:20:00Z", "2026-12-14T12:20:00Z"),
+            ("2026-12-15T09:10:00Z", "2026-12-15T09:10:00Z"),
+        ] {
+            assert_eq!(covered_to(at(to), now), at(covered), "{to}");
+        }
+    }
+
+    /// A read of the quota that a change overtook is not kept: the old limits do not come back.
+    #[test]
+    fn a_quota_read_before_a_change_is_not_kept() {
+        let m = Meter::default();
+        let read = || QuotaSeen { at: std::time::Instant::now(), max_records: Some(100), max_bytes: None, records: 50, bytes: 0, budget_at: 0 };
+        let drops = m.quota_dropped.load(Ordering::Relaxed);
+        let old = read();
+        m.drop_quota("t");
+        assert!(!m.keep_quota("t", drops, old, 1, 0));
+        assert!(m.quota.lock().unwrap().is_empty());
+        assert!(m.keep_quota("t", drops + 1, read(), 1, 0));
+        assert_eq!(m.quota.lock().unwrap()["t"].records, 51);
+    }
+
     fn req(amount: i64, class: WorkClass) -> ReserveRequest {
         ReserveRequest {
             id: Uuid::new_v4(),
@@ -1924,6 +2000,7 @@ mod tests {
             purpose: "enrichment".into(),
             class,
             now: at("2026-12-14T00:00:00Z"),
+            began: at("2026-12-14T00:00:00Z"),
             expires_at: at("2026-12-14T00:15:00Z"),
             default_cap_micro_usd: 1000,
             soft_pct: 80,
@@ -2179,6 +2256,7 @@ mod tests {
                 purpose: "enrichment".into(),
                 class,
                 now,
+                began: now,
                 expires_at: now,
                 default_cap_micro_usd: 1000,
                 soft_pct: 80,

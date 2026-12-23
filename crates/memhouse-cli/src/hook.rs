@@ -9,7 +9,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use memhouse_server::hook::{self, Format, HookEvent, HookOpts, Transport};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -198,7 +198,9 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
         HookCmd::InstallGit { repo, subject, key_file, agent, print } => return install_git(cfg_path, repo.as_deref(), subject.as_deref(), key_file.as_deref(), agent, *print),
     };
     if answered.swap(true, Ordering::SeqCst) {
-        // The watchdog has answered, and is ending the process.
+        // The watchdog is answering, from a thread of its own, and then ends the process: a
+        // return from here would end it before the answer is written.
+        tokio::time::sleep(2 * FLUSH_AT_LEAST).await;
         return Ok(());
     }
     answer(result, format);
@@ -211,11 +213,14 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
 
 fn answer(result: anyhow::Result<String>, format: Format) {
     let (stdout, stderr) = hook::fail_open(result, format);
-    if let Some(e) = stderr {
-        eprintln!("{e}");
-    }
+    // The answer first: a diagnostic nobody reads (stderr closed or full) must not hold back
+    // the JSON object a harness waits for. Neither is worth a panic when its reader has gone.
     if !stdout.is_empty() {
-        println!("{stdout}");
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{stdout}").and_then(|()| out.flush());
+    }
+    if let Some(e) = stderr {
+        let _ = writeln!(std::io::stderr(), "{e}");
     }
 }
 
@@ -281,7 +286,6 @@ pub fn write_key_file(cfg_path: &Option<PathBuf>, agent: &str, key: &str) -> any
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         open.mode(0o600);
     }
-    use std::io::Write;
     let mut f = open.open(&file).with_context(|| format!("writing {}", file.display()))?;
     #[cfg(unix)]
     {
