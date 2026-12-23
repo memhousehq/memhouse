@@ -575,6 +575,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             max_tokens,
             temperature: 0.0,
             extra: None,
+            subscription: Default::default(),
         };
         Some(runner::QaSetup {
             answer: memhouse_models::Llm::new(&mk(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }))?

@@ -31,7 +31,28 @@ pub trait Reranker: Send + Sync {
 pub trait ChatModel: Send + Sync {
     fn id(&self) -> String;
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)>;
+    /// How long the model can't be called for (a subscription's usage limit, a command line
+    /// that is not signed in). Workers claim no job meanwhile. `None`: it can be called.
+    fn paused(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
+
+/// A [`ChatModel`]'s error when the call failed for a reason that has nothing to do with the
+/// job: the job is put back as it was, without using up one of its attempts.
+#[derive(Debug)]
+pub struct ModelUnavailable {
+    pub reason: String,
+    pub retry_after: std::time::Duration,
+}
+
+impl std::fmt::Display for ModelUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for ModelUnavailable {}
 
 /// Finds and redacts personal data and secrets before anything is stored (TR-MS-01, GOV-05).
 /// The deterministic rules of [`crate::gate`] are the implementation today; a model-based
@@ -316,8 +337,15 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store cannot claim enrichment jobs of one subject")
     }
     async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
-    /// Retry later, or mark failed after `max_attempts`.
-    async fn enrich_fail(&self, id: i64, error: &str, max_attempts: i32) -> anyhow::Result<()>;
+    /// Retry later, or mark failed after `max_attempts`. `attempt` is [`EnrichJob::attempts`] as
+    /// claimed: a worker that outlived its lease must not fail the claim of another.
+    async fn enrich_fail(&self, id: i64, attempt: i32, error: &str, max_attempts: i32) -> anyhow::Result<()>;
+    /// Put a claimed job back for `delay_secs` without counting the attempt: the model could
+    /// not be called, which says nothing about the job. `attempt` is as in `enrich_fail`. The
+    /// default counts the attempt and never gives up.
+    async fn enrich_release(&self, id: i64, attempt: i32, reason: &str, _delay_secs: i64) -> anyhow::Result<()> {
+        self.enrich_fail(id, attempt, reason, i32::MAX).await
+    }
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus>;
     /// Outcomes of finished jobs (for cost and lag reports).
     async fn enrich_outcomes(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<EnrichOutcome>>;

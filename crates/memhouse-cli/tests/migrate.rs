@@ -236,7 +236,7 @@ async fn a_queue_change_without_an_audit_event_after_a_migration_refuses_the_swi
         store.migrate(DIM, EMBEDDER).await.unwrap();
         let events = store.audit_verify().await.unwrap();
         let job = store.enrich_claim_for("acme", "user:ada", 1, 0).await.unwrap().remove(0);
-        store.enrich_fail(job.id, "the model is down", 1).await.unwrap();
+        store.enrich_fail(job.id, job.attempts, "the model is down", 1).await.unwrap();
         assert_eq!(store.audit_verify().await.unwrap(), events);
         assert_eq!(store.enrich_status("acme", None).await.unwrap().pending, 0);
     }
