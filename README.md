@@ -203,7 +203,7 @@ The validation tool is part of the binary. It drives the real engine through its
 
 ```bash
 memhouse bench list
-memhouse bench run --suite governance                       # 118 deterministic safety checks
+memhouse bench run --suite governance                       # deterministic safety checks
 memhouse bench download longmemeval-s                       # also: longmemeval-m, longmemeval-oracle, locomo
 memhouse bench run --dataset longmemeval-s                  # retrieval quality + latency, all 500 questions
 memhouse bench run --dataset longmemeval-s --stride 10      # 50-question stratified sample
