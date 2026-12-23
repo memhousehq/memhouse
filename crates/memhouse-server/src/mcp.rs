@@ -644,10 +644,13 @@ mod tests {
 
     #[test]
     fn tool_arguments_are_read_as_requests() {
-        let r: RecallRequest = request("recall", &json!({"query": "q", "as_of": "2026-10-14", "tenant": "other", "mode": "keyword"})).unwrap();
+        let r: RecallRequest =
+            request("recall", &json!({"query": "q", "as_of": "2026-10-14", "occurred_from": "2026-10-01", "mode": "keyword", "tenant": "other", "rerank": false})).unwrap();
         assert_eq!(r.as_of.unwrap().to_rfc3339(), "2026-10-14T00:00:00+00:00");
+        assert_eq!(r.occurred_from.unwrap().to_rfc3339(), "2026-10-01T00:00:00+00:00");
+        assert_eq!(r.mode, Some(RetrievalMode::Keyword));
         // Fields the tool doesn't offer are not read, whatever the model sends.
-        assert!(r.tenant.is_none() && r.mode.is_none());
+        assert!(r.tenant.is_none() && r.rerank.is_none());
         let e = request::<RecallRequest>("recall", &json!({"k": 3})).unwrap_err();
         assert_eq!(error::code_of(&e), error::ErrorCode::InvalidRequest);
         let f: ForgetRequest = request("forget", &json!({"all": true, "confirm": "default", "user": "ana"})).unwrap();
