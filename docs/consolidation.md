@@ -177,8 +177,9 @@ row end a pass, and so does the first one that says the account has no credit le
   watch `memhouse_consolidation_batches_total{outcome="failed"}`.
 - A [Memory Format](memory-format.md) export carries summaries and their links. It does not carry
   the marks of events kept out, so an import elsewhere may summarise those. An import leaves records
-  that are already there as they are, and withdraws an imported summary when one of its events is
-  quarantined, ended, stale or labelled otherwise there.
+  that are already there as they are. It writes summaries last, and one with an event that is
+  missing, quarantined, ended, stale or labelled otherwise there is stored as `expired`, never
+  recalled, and removed by the next sweep.
 - No command removes all summaries and nothing else. `memhouse forget --agent consolidate` removes
   everything that agent wrote **and every record scoped to an agent of that name**, events
   included, and leaves no marks: a job that is still on writes the summaries again. If nothing of
