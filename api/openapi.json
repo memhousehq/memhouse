@@ -6732,7 +6732,7 @@
             "type": "integer"
           },
           "from": {
-            "description": "Counts are kept per hour: the window is widened to whole hours.",
+            "description": "Counts are kept per hour: the window is widened to whole hours, but not past now.",
             "format": "date-time",
             "type": "string"
           },

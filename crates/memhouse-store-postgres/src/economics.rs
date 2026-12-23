@@ -117,6 +117,7 @@ fn period_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<BudgetPeriod> {
         period_end: r.try_get("period_end")?,
         spent_micro_usd: r.try_get("spent_micro_usd")?,
         expired_micro_usd: r.try_get("expired_micro_usd")?,
+        reserved_micro_usd: 0,
         calls: r.try_get("calls")?,
         unpriced_calls: r.try_get("unpriced_calls")?,
         failed_calls: r.try_get("failed_calls")?,
@@ -127,6 +128,21 @@ fn period_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<BudgetPeriod> {
         capped_at: r.try_get("capped_at")?,
         quota_at: r.try_get("quota_at")?,
     })
+}
+
+/// A period row with the sum of its open reservations, read in one statement.
+macro_rules! period_with_reserved {
+    ($where:literal) => {
+        concat!(
+            "SELECT p.*, (SELECT coalesce(sum(r.amount_micro_usd), 0)::bigint FROM mh_budget_reservation r \
+             WHERE r.tenant = p.tenant AND r.period_start = p.period_start AND r.lapsed_at IS NULL) AS reserved_micro_usd FROM mh_budget_period p ",
+            $where
+        )
+    };
+}
+
+fn period_with_reserved(r: &sqlx::postgres::PgRow) -> anyhow::Result<BudgetPeriod> {
+    Ok(BudgetPeriod { reserved_micro_usd: r.try_get("reserved_micro_usd")?, ..period_of(r)? })
 }
 
 fn cap_of(l: Limit) -> anyhow::Result<Option<i64>> {
@@ -321,18 +337,18 @@ impl PgStore {
     }
 
     pub(crate) async fn budget_period_one(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<Option<BudgetPeriod>> {
-        sqlx::query("SELECT * FROM mh_budget_period WHERE tenant = $1 AND period_start = $2")
+        sqlx::query(period_with_reserved!("WHERE p.tenant = $1 AND p.period_start = $2"))
             .bind(tenant)
             .bind(start)
             .fetch_optional(&self.pool)
             .await?
             .as_ref()
-            .map(period_of)
+            .map(period_with_reserved)
             .transpose()
     }
 
     pub(crate) async fn budget_period_all(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<BudgetPeriod>> {
-        sqlx::query("SELECT * FROM mh_budget_period WHERE period_start = $1 ORDER BY tenant").bind(start).fetch_all(&self.pool).await?.iter().map(period_of).collect()
+        sqlx::query(period_with_reserved!("WHERE p.period_start = $1 ORDER BY p.tenant")).bind(start).fetch_all(&self.pool).await?.iter().map(period_with_reserved).collect()
     }
 
     pub(crate) async fn budget_reserved_sum(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<i64> {
@@ -343,17 +359,18 @@ impl PgStore {
             .await?)
     }
 
-    pub(crate) async fn budget_reserved_sums(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
-        Ok(sqlx::query_as("SELECT tenant, sum(amount_micro_usd)::bigint FROM mh_budget_reservation WHERE period_start = $1 AND lapsed_at IS NULL GROUP BY tenant ORDER BY tenant")
-            .bind(start)
-            .fetch_all(&self.pool)
-            .await?)
-    }
-
     pub(crate) async fn budget_take(&self, req: &ReserveRequest) -> anyhow::Result<ReserveOutcome> {
         anyhow::ensure!(req.amount_micro_usd >= 0, "a reservation is not negative");
         let mut tx = self.pool.begin().await?;
         sqlx::query(crate::governance::TENANT_ERASE_SHARED).bind(&req.tenant).execute(&mut *tx).await?;
+        // An erasure since the work began: a reservation would bring the tenant's rows back.
+        // Read after the lock, so an erasure this waited for is seen.
+        let erased: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_ledger WHERE tenant = $1 AND scope = 'tenant' AND at >= $2)")
+            .bind(&req.tenant)
+            .bind(req.began)
+            .fetch_one(&mut *tx)
+            .await?;
+        anyhow::ensure!(!erased, "the tenant was erased after this work began");
         // The row lock is what makes the decision and the reservation one step: a second
         // caller waits here and then reads the first one's reservation.
         let period = Self::period_locked(&mut tx, &req.tenant, req.period_start, req.period_end).await?;

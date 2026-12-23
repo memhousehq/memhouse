@@ -3471,16 +3471,18 @@ impl Store for PgStore {
             .collect()
     }
 
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
         // The lag is measured in the database so it is not skewed by the worker's clock.
         sqlx::query(
             // The keys recorded when the answers were cached stand (there may be more than this one).
             "UPDATE mh_enrich_job SET status = 'done', finished_at = now(), locked_until = NULL, cache_key = coalesce(cache_key, $2), \
-             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) WHERE id = $1",
+             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) \
+             WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
         .bind(cache_key)
         .bind(serde_json::to_value(outcome)?)
+        .bind(attempt)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3597,10 +3599,6 @@ impl Store for PgStore {
 
     async fn budget_reserved(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<i64> {
         self.budget_reserved_sum(tenant, period_start).await
-    }
-
-    async fn budget_reserved_all(&self, period_start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
-        self.budget_reserved_sums(period_start).await
     }
 
     async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {

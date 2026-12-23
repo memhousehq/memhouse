@@ -275,8 +275,14 @@ version; what the old ones did before that is not charged to the budget.
 **A call that straddles the end of a period** is spend of the period it was reserved in.
 
 **If the budget cannot be read or the reservation cannot be written** (a database error), the
-model is not called: the cap fails closed. Nothing else waits on it: a write, a recall, a
-deletion and every governance step run as they do without a budget.
+model is not called: the cap fails closed. Nothing else waits on a reservation: a write, a
+recall, a deletion and every governance step run as they do without a budget. The storage quota
+is a limit of its own: a process that cannot read it (it asks at most once per
+`[usage] flush_secs`, also when no quota is set) refuses new writes with a retryable `503` until
+it can.
+
+**Work that began before its tenant was erased** makes no model call afterwards, in any process:
+its reservation is refused, so no budget row of the tenant comes back.
 
 ### The storage quota
 
@@ -328,7 +334,7 @@ widened to whole hours.
 | `budget.deferring_since`, `lowered_since`, `capped_since` | since when deferrable work waits, the large model is not used, no model is called; absent when it is not so now |
 | `budget.deferred_jobs` | extraction jobs waiting for the next period or for room under the quota |
 | `budget.quota` | `max_records`, `max_bytes` (absent: no limit), `records`, `bytes`, `exceeded`, `refused_since` |
-| `coverage` | the window as read, `metered_since` (the first hour the meter has anything for the tenant), `flush_secs`, and `notes`: what the report cannot say |
+| `coverage` | the window as read (widened to whole hours, but not past now), `metered_since` (the first hour the meter has anything for the tenant), `flush_secs`, and `notes`: what the report cannot say |
 
 `totals.model_cost_usd` (from the meter) and `budget.spend.spent_usd` (from the budget's own
 counter) measure the same calls two ways and normally agree for the current period. They

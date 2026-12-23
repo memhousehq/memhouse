@@ -333,7 +333,8 @@ async fn deletion_cascades() {
     let job = s.enrich_enqueue(T, S, "sess", &[idr]).await.unwrap();
     s.llm_cache_put("extraction-1", "llm", "{}").await.unwrap();
     s.llm_cache_put("extraction-2", "llm", "{}").await.unwrap();
-    s.enrich_finish(job, Some("extraction-1"), &EnrichOutcome::default()).await.unwrap();
+    assert_eq!(s.enrich_claim_for(T, S, 1, 60).await.unwrap()[0].id, job);
+    s.enrich_finish(job, 1, Some("extraction-1"), &EnrichOutcome::default()).await.unwrap();
     s.link_put(&Link {
         tenant: T.into(),
         subject: S.into(),
@@ -657,7 +658,7 @@ async fn write_stage_and_queues() {
     assert_eq!((st.failed, st.pending, st.oldest_pending_secs.is_some()), (1, 1, true));
     let next = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
     assert_eq!(next[0].session_id, "second");
-    s.enrich_finish(next[0].id, None, &EnrichOutcome { facts: 2, model: "m".into(), ..Default::default() }).await.unwrap();
+    s.enrich_finish(next[0].id, next[0].attempts, None, &EnrichOutcome { facts: 2, model: "m".into(), ..Default::default() }).await.unwrap();
     let outcomes = s.enrich_outcomes(T, S).await.unwrap();
     assert_eq!((outcomes.len(), outcomes[0].facts), (1, 2));
     assert!(outcomes[0].lag_ms >= 0.0);
@@ -1038,7 +1039,7 @@ async fn a_late_failure_does_not_reopen_a_finished_job() {
     let (_dir, s) = store().await;
     let job = s.enrich_enqueue(T, S, "sess", &[]).await.unwrap();
     assert_eq!(s.enrich_claim_for(T, S, 1, 60).await.unwrap().len(), 1);
-    s.enrich_finish(job, None, &EnrichOutcome::default()).await.unwrap();
+    s.enrich_finish(job, 1, None, &EnrichOutcome::default()).await.unwrap();
     s.enrich_fail(job, 1, "the first worker's call timed out", 3).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.done, st.pending, st.failed), (1, 0, 0));
