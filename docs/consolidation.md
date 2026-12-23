@@ -11,7 +11,8 @@ Three things to know before you turn it on:
 - **The events stay.** Consolidation deletes and changes none of them. A summary is an extra
   record that names its sources; [retention](governance.md) is still what removes old events.
 - **A summary never outlives a source.** When one of its events is deleted, purged, revised or
-  relabelled, the summary goes too, and a new one is written for the events that remain.
+  relabelled, the summary goes too, and a new one is written once enough events remain for one
+  (`min_records`).
 - **A summary can be taken back.** `memhouse consolidate rollback` removes it, and recall
   returns what it returned before.
 
@@ -51,6 +52,10 @@ memhouse consolidate rollback <id> --reason "misreads the March visit" --by ops:
 memhouse consolidate allow --subject customer:acme   # may be summarised again
 ```
 
+After an upgrade from a version without consolidation, turn it on once every process that writes to
+the database runs the new one: an older process that is still up does not know what a summary is,
+and would let a caller revise one.
+
 `run` needs `enabled = true` too, but no running job: set it, run a few batches and read what they
 wrote before you restart `memhouse serve`, which is when the schedule starts.
 
@@ -88,7 +93,9 @@ What the model writes is treated like any other write: it is redacted, and read 
 screen. An answer that the screen or the write gate does not commit is **not stored**. Nor is one
 that is empty, longer than its sources or than twice `max_summary_chars`, or that says too little
 that can be found in its sources. The events of a refused answer are kept out, so that the same
-batch is not paid for every night; `allow` lets them in again.
+batch is not paid for every night; `allow` lets them in again. If one of the events changed while
+the model was reading, none is kept out: a later pass reads them as they are then. A redaction
+detector that fails is a failed batch, not a refused answer.
 
 A caller cannot make a record pass for a summary: `metadata.consolidation` is dropped from every
 write but the job's. A summary cannot be revised (`409 conflict`): revise the event that is wrong,
@@ -108,9 +115,13 @@ was written does not know it. No model is called when recalling.
 is deleted, with an entry in the deletion ledger, its sources are marked `rolled_back`, and the
 audit event `consolidation.rollback` records who, why and which sources. The sources were never
 changed, so recall is what it was. They are not summarised again until `memhouse consolidate allow`.
+Both the marks and what `allow` lifts are in the deletion ledger, a row per event, so a
+[restore](operations.md#backup-and-restore) of an older backup does not have the same events
+summarised again.
 
 Forgetting a summary by its id does the same, with the mark `forgotten`. Under a
-[legal hold](governance.md#legal-hold) a rollback is refused and changes nothing.
+[legal hold](governance.md#legal-hold) on the summary, or on the agent that wrote one of its
+sources, a rollback is refused and changes nothing.
 
 ## When a source changes
 
@@ -119,12 +130,14 @@ Forgetting a summary by its id does the same, with the mark `forgotten`. Under a
 | deleted, erased with its subject, user or origin, or purged by retention | deleted with it, in the same operation; the deletion certificate covers it |
 | revised, quarantined, expired, relabelled or flagged stale | not recalled from that moment (the store withdraws it in the transaction of the change); removed by the next consolidation or retention pass, with the audit event `consolidation.withdraw` |
 | under a legal hold | kept, like the source; what a hold kept back is carried out when it is released |
+| deleted while a hold keeps the summary alone (one on the agent `consolidate`) | stored until the hold is released, and not recalled any more |
 
-The other events of a withdrawn summary are due again and get a new one.
+The other events of a withdrawn summary are due again, and get a new one once their group has
+`min_records` of them: the events that remain, with others that have become due since.
 
 Retention counts from an event's own age. A summary is younger than its sources and **still goes
 with the first of them to be purged**: with `episodic_retention_days = 365` a year-old event takes
-the summary along, and the rest is summarised anew.
+the summary along, and the rest is summarised anew when it is enough for one.
 
 ## Once per event
 
@@ -163,6 +176,11 @@ row end a pass, and so does the first one that says the account has no credit le
   every pass, oldest first. Three such batches in a row stop a pass before it reaches the rest:
   watch `memhouse_consolidation_batches_total{outcome="failed"}`.
 - A [Memory Format](memory-format.md) export carries summaries and their links. It does not carry
-  the marks of events kept out, so an import elsewhere may summarise those.
-- `memhouse forget --agent consolidate` removes every summary and leaves no marks: a job that is
-  still on writes them again. Turn it off first.
+  the marks of events kept out, so an import elsewhere may summarise those. An import leaves records
+  that are already there as they are, and withdraws an imported summary when one of its events is
+  quarantined, ended, stale or labelled otherwise there.
+- No command removes all summaries and nothing else. `memhouse forget --agent consolidate` removes
+  everything that agent wrote **and every record scoped to an agent of that name**, events
+  included, and leaves no marks: a job that is still on writes the summaries again. If nothing of
+  yours uses the name `consolidate` as an agent, turn the job off first and use it; otherwise roll
+  the summaries back one by one.

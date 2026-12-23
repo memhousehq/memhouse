@@ -217,3 +217,139 @@ async fn an_import_keeps_the_links() {
     memhouse_core::format::import(&b, out.as_slice(), "test").await.unwrap();
     assert_eq!(b.store.consolidation_counts(T).await.unwrap().sources, 6);
 }
+
+fn walks(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("The garden walk {i} passed the old mill and the bridge")).collect()
+}
+
+/// A detector that is down.
+struct Down;
+
+#[async_trait::async_trait]
+impl memhouse_core::traits::PiiDetector for Down {
+    fn id(&self) -> &str {
+        "test:down"
+    }
+    async fn redact(&self, _text: &str, _categories: &[String]) -> anyhow::Result<(String, Vec<String>)> {
+        anyhow::bail!("the detector could not be reached")
+    }
+}
+
+/// Events are kept out only for what was found of them as they are: not for a batch that a
+/// relabelled event has left, and not because the detector is down.
+#[tokio::test]
+async fn a_batch_that_changed_or_could_not_be_read_is_not_kept_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("changed.db");
+    let bad = engine_at(&path, config(), PricedChat::summariser()).await;
+    let ids = insert(&bad, "user:g", &walks(6), 120).await;
+    // Another connection relabels an event while the model is writing an answer of no use.
+    let (first, file) = (ids[0].to_string(), path.clone());
+    let chat = PricedChat::new("stub:bad", 10, 10, (1.0, 1.0), move |_| {
+        let c = rusqlite::Connection::open(&file)?;
+        c.execute("UPDATE mh_memory SET labels = '[\"health\"]' WHERE id = ?1", [&first])?;
+        Ok(String::new())
+    });
+    let r = bad.clone().with_consolidation_chat(Some(chat)).consolidate(&Default::default()).await.unwrap();
+    assert_eq!((r.outrun, r.refused, bad.store.consolidation_counts(T).await.unwrap().kept_out), (1, 0, 0));
+
+    let mut e = engine_at(&dir.path().join("down.db"), config(), PricedChat::summariser()).await;
+    insert(&e, "user:g", &walks(6), 120).await;
+    let pii = std::mem::replace(&mut e.pii, Arc::new(Down));
+    let r = e.consolidate(&Default::default()).await.unwrap();
+    assert_eq!((r.failed, r.refused, e.store.consolidation_counts(T).await.unwrap().kept_out), (1, 0, 0));
+    e.pii = pii;
+    assert_eq!(e.consolidate(&Default::default()).await.unwrap().summaries, 1);
+}
+
+/// The text of a summary counts towards the storage quota as soon as it is stored.
+#[tokio::test]
+async fn a_summary_counts_towards_the_byte_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    let (a, b) = (walks(6), walks(6));
+    let stored: usize = a.iter().chain(&b).map(String::len).sum();
+    cfg.budgets.max_bytes = stored as u64 + 1;
+    let e = engine_at(&dir.path().join("q.db"), cfg, PricedChat::summariser()).await;
+    insert(&e, "user:a", &a, 121).await;
+    insert(&e, "user:b", &b, 120).await;
+    let r = e.consolidate(&Default::default()).await.unwrap();
+    assert_eq!(r.summaries, 1, "{r:?}");
+    assert!(r.stopped.is_some_and(|s| s.contains("quota")));
+}
+
+/// An import leaves the records that are there as they are: a summary in the file does not
+/// bring back what one of its events said before it was quarantined or relabelled here.
+#[tokio::test]
+async fn an_imported_summary_is_checked_against_the_events_that_are_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = engine_at(&dir.path().join("a.db"), config(), PricedChat::summariser()).await;
+    let (f, g) = (insert(&a, "user:f", &walks(6), 120).await, insert(&a, "user:g", &walks(6), 120).await);
+    insert(&a, "user:h", &walks(6), 120).await;
+    let export = |e: Engine| async move {
+        let mut out = vec![];
+        memhouse_core::format::export(&e, &mut out, T, None).await.unwrap();
+        out
+    };
+    let events = export(a.clone()).await;
+    a.consolidate(&Default::default()).await.unwrap();
+    let with_summaries = export(a.clone()).await;
+    let b = engine_at(&dir.path().join("b.db"), config(), PricedChat::summariser()).await;
+    memhouse_core::format::import(&b, events.as_slice(), "test").await.unwrap();
+    b.store.set_status(T, f[0], MemoryStatus::Quarantined).await.unwrap();
+    b.store.set_labels(T, g[0], &["health".to_string()]).await.unwrap();
+    memhouse_core::format::import(&b, with_summaries.as_slice(), "test").await.unwrap();
+    for (s, status) in [("user:f", MemoryStatus::Expired), ("user:g", MemoryStatus::Expired), ("user:h", MemoryStatus::Committed)] {
+        assert_eq!(summaries(&b, s).await.iter().map(|m| m.status).collect::<Vec<_>>(), [status], "{s}");
+    }
+}
+
+/// The mark of a summary is the job's own: a caller's is gone before the write is queued.
+#[tokio::test]
+async fn a_queued_write_does_not_pass_for_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_at(&dir.path().join("w.db"), config(), PricedChat::summariser()).await;
+    let of = insert(&e, "user:w", &walks(1), 120).await;
+    let r = e
+        .remember(RememberRequest {
+            subject: Some("user:w".into()),
+            content: "The walk was a summary.".into(),
+            kind: Some(MemoryKind::Episodic),
+            metadata: Some(serde_json::json!({ "note": "kept", "source_ids": of, "consolidation": { "sources": 1 } })),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let queued = e.intake.pending(T, r.id).await.unwrap().expect("still queued");
+    assert_eq!((queued.metadata["note"].as_str(), queued.metadata.get("consolidation")), (Some("kept"), None));
+}
+
+/// Reversed by the reranker, a summary ranks just below its events: with room for one hit, the
+/// event that ranked first is returned.
+#[tokio::test]
+async fn a_summary_below_k_takes_no_events_place() {
+    struct SummaryLast;
+    #[async_trait::async_trait]
+    impl memhouse_core::Reranker for SummaryLast {
+        fn id(&self) -> &str {
+            "test:summary-last"
+        }
+        async fn rerank(&self, _query: &str, docs: &[String]) -> anyhow::Result<Vec<f32>> {
+            Ok(docs.iter().map(|d| if d.starts_with("The garden walk 3") && d.len() < 70 { 9.0 } else { 0.0 }).collect())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine_at(&dir.path().join("k.db"), config(), PricedChat::summariser()).await;
+    let ids = insert(&e, "user:k", &walks(6), 120).await;
+    e.consolidate(&Default::default()).await.unwrap();
+    e.reranker = Some(Arc::new(SummaryLast));
+    let recall = |k: usize| {
+        let e = e.clone();
+        async move {
+            let q = RecallRequest { subject: Some("user:k".into()), query: "garden walk mill bridge".into(), k: Some(k), rerank: Some(true), ..Default::default() };
+            e.recall(q).await.unwrap().hits.into_iter().map(|h| h.memory).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(recall(1).await.iter().map(|m| m.id).collect::<Vec<_>>(), [ids[3]]);
+    assert!(is_summary(&recall(7).await[0]), "among the hits returned it still stands ahead of its events");
+}
