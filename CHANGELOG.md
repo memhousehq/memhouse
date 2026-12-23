@@ -421,3 +421,7 @@ path from 0.x data other than export and import.
     write and erased by a later replay or retention pass.
   - The governance suite has 114 checks (109 apply on Lite): `template_ships_starter_suite`
     is new.
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. An edited `redact` list gains the template's
+  categories and loses none.
