@@ -187,15 +187,9 @@ async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
     }
     let bypass = status["service_role_bypasses"] == true;
 
-    // The consolidation job works, and its table is behind the policies too (MEM-06).
-    let summarised = crate::consolidation_checks::under_row_level_security(base, url, options).await?;
-    if summarised != (1, 0) {
-        problems.push(format!("with the policies on, {} summaries after a pass and {} after a source was withdrawn; expected 1 and 0", summarised.0, summarised.1));
-    }
-
     // A direct connection: not the service's pool, so nothing has set its session settings.
     let mut c = sqlx::PgConnection::connect(url).await?;
-    // One row of that table for every event of the subjects above, as the owner writes it.
+    // One row of the consolidation table for every event of the subjects above, as the owner writes it.
     sqlx::raw_sql(
         "BEGIN; SELECT set_config('memhouse.scope', 'service', true); \
          INSERT INTO mh_consolidation (tenant, source_id, subject, reason, at) SELECT tenant, id, subject, 'forgotten', now() FROM mh_memory WHERE subject LIKE 'rls:%'; COMMIT;",
@@ -371,6 +365,14 @@ async fn service_as_bound_role(base: &Engine, url: &str, options: PgOptions) -> 
     let mut c = sqlx::PgConnection::connect(url).await?;
     let unset: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory").fetch_one(&mut c).await?;
     let _ = c.close().await;
+    // The consolidation job, whose table is behind the policies too (MEM-06).
+    let summarised = crate::consolidation_checks::under_row_level_security(base, url, options).await?;
+    if summarised != (1, 0, 0) {
+        problems.push(format!(
+            "bound by the policies: {} summaries after a consolidation pass, {} of a withdrawn source, {} changes to another tenant's events; expected 1, 0 and 0",
+            summarised.0, summarised.1, summarised.2
+        ));
+    }
     let subject = "rls:bound";
     let mut ids = vec![];
     for i in 0..3 {

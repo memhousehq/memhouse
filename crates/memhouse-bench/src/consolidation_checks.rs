@@ -123,15 +123,21 @@ fn ids(hits: &[Hit]) -> Vec<Uuid> {
     hits.iter().map(|h| h.memory.id).collect()
 }
 
-/// Summaries of four old events, in a tenant of its own, after a pass and after one of the
-/// events was quarantined: for the check of row-level security.
-pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: PgOptions) -> anyhow::Result<(usize, usize)> {
-    let e = engine_on(base, url, options, |c| {
-        consolidating(c);
-        c.memory.tenant = "summaries".into();
-    })
-    .await?
-    .with_consolidation_chat(Some(PricedChat::summariser()));
+/// For the check of row-level security: the job on a tenant of its own, beside another that has
+/// the same old events. Its summaries of four events after a pass, those that still stand for an
+/// event quarantined since, and what of the other tenant is not as it was.
+pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: PgOptions) -> anyhow::Result<(usize, usize, usize)> {
+    let tenant = |name: &'static str| {
+        engine_on(base, url, options, move |c| {
+            consolidating(c);
+            c.memory.tenant = name.into();
+        })
+    };
+    let beside = tenant("beside").await?;
+    let e = tenant("summaries").await?.with_consolidation_chat(Some(PricedChat::summariser()));
+    beside.remember(crate::gov2_checks::remember("cons:template", "The template record of the tenant beside.")).await?;
+    let t = all_of(&beside, "cons:template").await?.pop().ok_or_else(|| anyhow::anyhow!("the template record was not stored"))?;
+    let theirs = old_events(&beside, &t, "cons:rls", 4, |_, _| {}).await?;
     e.remember(crate::gov2_checks::remember("cons:template", "The template record of the summaries' tenant.")).await?;
     let t = all_of(&e, "cons:template").await?.pop().ok_or_else(|| anyhow::anyhow!("the template record was not stored"))?;
     let old = old_events(&e, &t, "cons:rls", 4, |_, _| {}).await?;
@@ -140,7 +146,11 @@ pub(crate) async fn under_row_level_security(base: &Engine, url: &str, options: 
     e.store.set_status("summaries", old[0].id, MemoryStatus::Quarantined).await?;
     pass(&e).await?;
     let left = summaries(&e, "cons:rls").await?.into_iter().filter(|m| m.metadata["source_ids"].to_string().contains(&old[0].id.to_string())).count();
-    Ok((made, left))
+    let mut touched = summaries(&beside, "cons:rls").await?.len() + beside.store.consolidation_counts("beside").await?.sources as usize;
+    for m in &theirs {
+        touched += usize::from(serde_json::to_value(beside.store.get("beside", m.id).await?)? != serde_json::to_value(Some(m))?);
+    }
+    Ok((made, left, touched))
 }
 
 async fn keeps_access(base: &Engine, url: String) -> Outcome {
@@ -534,22 +544,36 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     .with_consolidation_chat(Some(PricedChat::summariser()));
     old_events(&parts, &t, "cons:months", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 800 } else { 100 + i as i64 })).await?;
     let changed = old_events(&parts, &t, "cons:months2", 4, |_, _| {}).await?;
-    old_events(&parts, &t, "cons:months3", 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 800 } else { 100 + i as i64 })).await?;
     pass(&parts).await?;
     let had = (summaries(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months2").await?.len());
     parts.store.set_status(T, changed[0].id, MemoryStatus::Quarantined).await?;
-    // One that waits for a review goes with its event too.
-    for m in summaries(&parts, "cons:months3").await? {
-        parts.store.set_status(T, m.id, MemoryStatus::Candidate).await?;
-    }
     parts.retention_run(Default::default()).await?;
     let left = (all_of(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months").await?.len(), summaries(&parts, "cons:months2").await?.len());
-    let waiting = summaries(&parts, "cons:months3").await?.len();
-    if waiting != 0 {
-        problems.push("a candidate summary stayed after the month of one of its sources was dropped".into());
-    }
     if had != (1, 1) || left != (3, 0, 0) {
         problems.push(format!("with monthly partitions: {had:?} summaries before (expected 1 and 1); after a month was dropped and a source quarantined (records, summaries): {left:?}, expected (3, 0, 0)"));
+    }
+    // An imported summary that waits for a review, kept by a hold when the month of one of its
+    // events is dropped: it no longer waits.
+    let s = "cons:months3";
+    let of = old_events(&parts, &t, s, 4, |i, m| m.created_at = chrono::Utc::now() - chrono::Duration::days(if i == 0 { 800 } else { 100 + i as i64 })).await?;
+    let waiting = record(&t, s, MemoryKind::Episodic, "The boiler was visited four times.".into(), 1, |m| {
+        m.status = MemoryStatus::Candidate;
+        m.provenance.agent = Some("consolidate".into());
+        m.metadata = serde_json::json!({ "derived": true, "source_ids": of.iter().map(|m| m.id).collect::<Vec<_>>(), "consolidation": { "sources": 4 } });
+        // Its events' access key.
+        (m.session_id, m.source, m.provenance.user) = (of[0].session_id.clone(), of[0].source.clone(), of[0].provenance.user.clone());
+    });
+    let id = waiting.memory.id;
+    parts.store.insert(&[waiting]).await?;
+    let before = parts.store.get(T, id).await?.map(|m| m.status);
+    let hold = parts.hold_place(T, "agent", "consolidate", "matter 2026-19", "counsel").await?;
+    parts.retention_run(Default::default()).await?;
+    let after = parts.store.get(T, id).await?.map(|m| m.status);
+    let event_gone = parts.store.get(T, of[0].id).await?.is_none();
+    parts.hold_release(T, hold.id, "counsel").await?;
+    parts.retention_run(Default::default()).await?;
+    if before != Some(MemoryStatus::Candidate) || !event_gone || after != Some(MemoryStatus::Expired) || parts.store.get(T, id).await?.is_some() {
+        problems.push(format!("a candidate summary under a hold, the month of one of its events dropped ({event_gone}): {before:?} before, {after:?} after; expected Candidate, then Expired, and gone once the hold was released"));
     }
     let c = e.store.consolidation_counts(T).await?;
     let stored = {
