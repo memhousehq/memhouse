@@ -421,7 +421,7 @@ impl crate::intake::Job for EnrichWorker {
 struct Attempt<'a> {
     job: &'a EnrichJob,
     spend: &'a Spend,
-    /// When the job was claimed. What the job is counted under starts here, not at each model
+    /// Just before the job was claimed. What the job is counted under starts here, not at each model
     /// call, so a tenant's erasure in between is noticed.
     began: std::time::Instant,
 }
@@ -436,19 +436,21 @@ impl Engine {
     /// Claim and process one job. Returns false when the queue is empty.
     pub async fn enrich_once(&self, spend: &Spend) -> anyhow::Result<bool> {
         let this = self.now();
+        let began = std::time::Instant::now();
         let Some(job) = this.store.enrich_claim(1, 300).await?.pop() else { return Ok(false) };
-        this.enrich_claimed(job, spend).await
+        this.enrich_claimed(job, spend, began).await
     }
 
     /// Claim and process one job of this subject only (a replay, a test: nothing of another
     /// subject or tenant is touched). Returns false when the subject has none to claim.
     pub async fn enrich_once_for(&self, tenant: &str, subject: &str, spend: &Spend) -> anyhow::Result<bool> {
+        let began = std::time::Instant::now();
         let Some(job) = self.store.enrich_claim_for(tenant, subject, 1, 300).await?.pop() else { return Ok(false) };
-        self.enrich_claimed(job, spend).await
+        self.enrich_claimed(job, spend, began).await
     }
 
-    async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend) -> anyhow::Result<bool> {
-        let began = std::time::Instant::now();
+    /// `began` is from before the claim: an erasure between the claim and here is noticed too.
+    async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend, began: std::time::Instant) -> anyhow::Result<bool> {
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
         let attempt = Attempt { job: &job, spend, began };
         let mut done = Box::pin(self.enrich_job(&attempt)).instrument(span.clone()).await;
@@ -464,7 +466,7 @@ impl Engine {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
                 self.meter_op(began, &job.tenant, "enrich", "enrich", "ok");
-                self.store.enrich_finish(job.id, key.as_deref(), &outcome).await?
+                self.store.enrich_finish(job.id, job.attempts, key.as_deref(), &outcome).await?
             }
             // The budget or the quota said "not now" (ECON-06): the job waits, with the reason
             // on its row, and is not a failed attempt. A replay's job has no next period to

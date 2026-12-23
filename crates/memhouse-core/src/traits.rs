@@ -360,7 +360,9 @@ pub trait Store: Send + Sync {
     async fn enrich_claim_for(&self, _tenant: &str, _subject: &str, _limit: usize, _lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         anyhow::bail!("this store cannot claim enrichment jobs of one subject")
     }
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
+    /// Mark a claimed job done. `attempt` is as in `enrich_fail`: a worker that lost its claim
+    /// must not end the wait another has put the job in.
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
     /// Retry later, or mark failed after `max_attempts`. `attempt` is the claim that failed
     /// ([`EnrichJob::attempts`]). When the job is no longer running under it (the lease ran out
     /// and another worker claimed, finished or deferred the job), nothing changes.
@@ -597,6 +599,8 @@ pub trait Store: Send + Sync {
     async fn budget_set(&self, _change: &crate::economics::BudgetChange) -> anyhow::Result<crate::economics::TenantBudget> {
         anyhow::bail!("this store keeps no budgets")
     }
+    /// The tenant's period row with its open reservations, read together. None when the tenant
+    /// has made no call in it.
     async fn budget_period(&self, _tenant: &str, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Option<crate::economics::BudgetPeriod>> {
         anyhow::bail!("this store keeps no budgets")
     }
@@ -608,11 +612,8 @@ pub trait Store: Send + Sync {
     async fn budget_reserved(&self, _tenant: &str, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
         anyhow::bail!("this store keeps no budgets")
     }
-    /// The open reservations of a period, summed per tenant that has any, micro-USD.
-    async fn budget_reserved_all(&self, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<(String, i64)>> {
-        anyhow::bail!("this store keeps no budgets")
-    }
-    /// Reserve the cost of a model call against the tenant's period (ECON-06). In one
+    /// Reserve the cost of a model call against the tenant's period (ECON-06). An error, and
+    /// nothing written, when the tenant was erased after the work began (`began`). In one
     /// transaction, under a lock on the tenant's period row: the tenant's budget, the period's
     /// spend and its open reservations are read, [`crate::economics::decide`] decides, the
     /// reservation is written when granted (and `hold` is set), a refusal is counted, and each
