@@ -85,7 +85,8 @@ async fn everything_moves_to_another_file_by_record_hash() {
                 .len(),
             0
         );
-        assert_eq!(target.ledger().unwrap().iter().map(|e| e.scope.as_str()).collect::<Vec<_>>(), ["memory", "subject"]);
+        // (`record`: the event whose summary a hold kept.)
+        assert_eq!(target.ledger().unwrap().iter().map(|e| e.scope.as_str()).collect::<Vec<_>>(), ["memory", "subject", "record"]);
         let all = serde_json::to_string(&target.export_records(TENANT, None, None, 1000).await.unwrap()).unwrap();
         let raw = rusqlite::Connection::open(&b).unwrap();
         for word in &seeded.gone_words {
