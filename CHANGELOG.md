@@ -479,3 +479,7 @@ path from 0.x data other than export and import.
   - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
     `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
     (`terms_a_text_names` in the conformance kit).
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. The `redact` list gains the template's
+  categories and loses none, also when the template changes.
