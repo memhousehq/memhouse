@@ -71,5 +71,7 @@ conversations:
           - {q: "Mit fejeztem be ezen a héten?", covers: ["2026-06-29"]}
           - {q: "Hol jártam a múlt hétvégén?", covers: ["2026-06-27"]}
           - {q: "Mi történt június 3-án?", covers: ["2026-06-03"]}
-          - {q: "Mi az A-1001 számú rendelés állapota?", ids: ["a-1001"]}
+          - {q: "Mi az A-1001 számú rendelés állapota?", ids: ["a-1001"], list: false}
           - {q: "Mi történt a #4521 jeggyel és az INV2024-77 számlával?", ids: ["4521", "inv2024-77"]}
+          - {q: "Hány koncerten voltam idén?", list: true}
+          - {q: "Melyek azok az éttermek, amelyeket kipróbáltam?", list: true}

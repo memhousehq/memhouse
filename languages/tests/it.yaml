@@ -71,5 +71,7 @@ conversations:
           - {q: "Cosa ho finito questa settimana?", covers: ["2026-06-29"]}
           - {q: "Dove sono andato lo scorso fine settimana?", covers: ["2026-06-27"]}
           - {q: "Cos'è successo il 3 giugno?", covers: ["2026-06-03"]}
-          - {q: "Qual è lo stato dell'ordine A-1001?", ids: ["a-1001"]}
+          - {q: "Qual è lo stato dell'ordine A-1001?", ids: ["a-1001"], list: false}
           - {q: "Cos'è successo al ticket #4521 e alla fattura INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Quanti concerti ho visto quest'anno?", list: true}
+          - {q: "Quali ristoranti ho provato?", list: true}

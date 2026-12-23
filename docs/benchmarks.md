@@ -416,6 +416,18 @@ memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url h
 
 No such run has been made with a real model yet.
 
+**Which extra excerpts help a count or a list?** A question such as "how many weddings did I
+attend" goes wrong when one instance is missing from the context. With `--evidence` a run
+compares, for the questions the [language pack](languages.md#the-pack-format) reads as a
+count or a list, the ways to add excerpts to the `--answer-k` best-ranked ones: the next in rank
+order, those of the sessions already found, those of other sessions, and the rounds beside the
+excerpts. The report gives the share of the labelled evidence messages each holds within the
+same extra tokens. No model but the embedder is called:
+
+```bash
+memhouse bench run --dataset longmemeval-s --types multi-session --evidence
+```
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed

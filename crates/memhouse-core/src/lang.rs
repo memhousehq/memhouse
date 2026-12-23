@@ -275,6 +275,10 @@ pub struct Query {
     /// Patterns: leading articles and possessives, dropped from a sub-query.
     #[serde(default)]
     pub article: Vec<String>,
+    /// Patterns: a question that contains one asks for a count or a list ("how many", "in
+    /// total", "list all").
+    #[serde(default)]
+    pub list: Vec<String>,
 }
 
 /// The injection phrases (QUAL-02): text that reads as an instruction aimed at the agent.
@@ -402,6 +406,7 @@ pub(crate) struct QueryRules {
     pub clause: Option<Regex>,
     pub lead: Option<Regex>,
     pub article: Option<Regex>,
+    pub list: Option<Regex>,
 }
 
 /// A pack compiled to patterns.
@@ -846,6 +851,7 @@ impl Pack {
         let clause = c.patterns("query.clause", &q.clause);
         let lead = c.patterns("query.lead", &q.lead);
         let article = c.patterns("query.article", &q.article);
+        let list = c.word_group("query.list", &q.list);
         QueryRules {
             or,
             or_not: q.or_not.clone(),
@@ -853,6 +859,7 @@ impl Pack {
             clause: (!clause.is_empty()).then(|| Regex::new(&format!(r"(?i)\s+(?:{})\s+", clause.join("|"))).ok()).flatten(),
             lead: (!lead.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\b\s*", lead.join("|"))).ok()).flatten(),
             article: (!article.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\s+", article.join("|"))).ok()).flatten(),
+            list,
         }
     }
 

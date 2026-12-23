@@ -352,6 +352,10 @@ year = ["anos?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "quant[oa]s", "no total", "ao todo", "tod[oa]s\\s+(?:os|as)", "quais", "enumer[ae]",
+]
 or = ["ou"]
 or_not = ["ou não"]
 between = ["entre\\s+(.+?)\\s+e\\s+(.+?)"]

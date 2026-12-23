@@ -355,6 +355,10 @@ year = ["let(?:o|a|u|om|oma|i|ih)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "koliko(?:krat)?", "skupno", "vs[ei]\\s+(?:moj[ei]|naš[ei])", "vseh", "katerih", "naštej",
+]
 or = ["ali"]
 or_not = ["ali ne", "ali pa ne"]
 between = ["med\\s+(.+?)\\s+in\\s+(.+?)"]

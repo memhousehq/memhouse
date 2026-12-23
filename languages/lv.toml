@@ -354,6 +354,11 @@ year = ["gad(?:s|a|u|i|iem|ā|os)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "cik\\s+(?:daudz\\p{L}*|reižu|reizes|\\p{L}+u)", "pavisam", "vis(?:i|as|us|os|ās)",
+  "kur(?:i|us|os|ās|iem|ām)", "uzskaiti",
+]
 or = ["vai"]
 or_not = ["vai ne", "vai nē"]
 between = ["starp\\s+(.+?)\\s+un\\s+(.+?)"]

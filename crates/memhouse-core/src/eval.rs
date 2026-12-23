@@ -144,7 +144,7 @@ pub struct SuiteQuestion {
     pub q: String,
     /// The key whose current value answers it: the record of the newest `commit` turn with this
     /// key is the relevant one, and the records of the turns it replaced are stale. Empty for a
-    /// question that only tests how it is read (`covers`, `ids`); a replay does not ask it.
+    /// question that only tests how it is read (`covers`, `ids`, `list`); a replay does not ask it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub key: String,
     /// Days the question's time phrases must cover, read at the session's time ("two weeks
@@ -155,6 +155,10 @@ pub struct SuiteQuestion {
     /// pack's test set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<String>,
+    /// Whether the answer is a count or a list ("how many", "which ones"). Used by a language
+    /// pack's test set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<bool>,
     /// A file-touched question (format 2): instead of a recall, the agent opens this file, and
     /// the key's current record must be among the memories linked to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,8 +300,8 @@ impl Suite {
                 if let Some(q) = session.ask.iter().find(|q| (q.touch.is_some() || q.stale) && q.key.is_empty()) {
                     return bad(format!("conversation {}, session {}: the question '{}' has `touch` or `stale`, so it needs a key", c.id, s + 1, q.q));
                 }
-                if let Some(q) = session.ask.iter().find(|q| q.key.is_empty() && q.covers.is_empty() && q.ids.is_empty()) {
-                    return bad(format!("conversation {}, session {}: the question '{}' has no key, and tests nothing else (covers, ids)", c.id, s + 1, q.q));
+                if let Some(q) = session.ask.iter().find(|q| q.key.is_empty() && q.covers.is_empty() && q.ids.is_empty() && q.list.is_none()) {
+                    return bad(format!("conversation {}, session {}: the question '{}' has no key, and tests nothing else (covers, ids, list)", c.id, s + 1, q.q));
                 }
                 if let Some(q) = session.ask.iter().find(|q| !q.covers.is_empty() && session.at.is_none()) {
                     return bad(format!("conversation {}, session {}: the question '{}' has `covers`, so its session needs a time (`at`)", c.id, s + 1, q.q));

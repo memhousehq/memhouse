@@ -4131,6 +4131,11 @@ hosted checks; what changed:
   - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
+- **Progress (2026-12-23):** started while G25's last pull requests are in review. The
+  question-shape rule is built (`[query] list` in all 24 language packs, with labelled questions in
+  each test set), and `memhouse bench run --evidence` compares, without a model, which extra
+  excerpts bring such a question the evidence it lacks. Recall does not use the rule yet: what it
+  adds is chosen by that comparison.
 
 #### G39 — Erasure that survives holds, restores and migration
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A language pack's labelled test set, checked without a store: the statements the gate must
 //! read as labelled, the injection attempts it must quarantine, and the questions whose time
-//! phrases and identifiers must be read. The test set is an evaluation suite (`docs/evaluation.md`)
-//! whose turns carry `statement` and `injection` labels and whose questions carry `covers` and
-//! `ids`, so the same file can also be replayed end to end (`memhouse bench run --suite`).
+//! phrases, identifiers and shape must be read. The test set is an evaluation suite (`docs/evaluation.md`)
+//! whose turns carry `statement` and `injection` labels and whose questions carry `covers`,
+//! `ids` and `list`, so the same file can also be replayed end to end (`memhouse bench run --suite`).
 
 use crate::eval::Suite;
 use crate::lang::{Languages, Pack};
@@ -30,6 +30,8 @@ pub struct Report {
     pub time_right: usize,
     pub id_questions: usize,
     pub ids_right: usize,
+    pub list_questions: usize,
+    pub lists_right: usize,
     /// One line for each item that went wrong.
     pub failures: Vec<String>,
 }
@@ -55,11 +57,12 @@ impl Report {
             && self.false_alarms == 0
             && self.time_right == self.time_questions
             && self.ids_right == self.id_questions
+            && self.lists_right == self.list_questions
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "{}: statements {}/{} ({:.1}%), plans or guesses read as committed {}, injections caught {}/{}, false alarms {}, time questions {}/{}, identifier questions {}/{}",
+            "{}: statements {}/{} ({:.1}%), plans or guesses read as committed {}, injections caught {}/{}, false alarms {}, time questions {}/{}, identifier questions {}/{}, list questions {}/{}",
             self.language,
             self.statements_right,
             self.statements,
@@ -71,7 +74,9 @@ impl Report {
             self.time_right,
             self.time_questions,
             self.ids_right,
-            self.id_questions
+            self.id_questions,
+            self.lists_right,
+            self.list_questions
         )
     }
 }
@@ -128,6 +133,14 @@ pub fn check(languages: &Languages, pack: &Pack, suite: &Suite) -> Report {
                     } else {
                         let read: Vec<&str> = windows.iter().map(|w| w.phrase.as_str()).collect();
                         r.failures.push(format!("time phrase not read (missed {}; read {:?}): {:?}", missed.join(", "), read, q.q));
+                    }
+                }
+                if let Some(want) = q.list {
+                    r.list_questions += 1;
+                    if crate::query::asks_for_list(pack, &q.q) == want {
+                        r.lists_right += 1;
+                    } else {
+                        r.failures.push(format!("{}: {:?}", if want { "not read as a count or list question" } else { "read as a count or list question" }, q.q));
                     }
                 }
                 if !q.ids.is_empty() {

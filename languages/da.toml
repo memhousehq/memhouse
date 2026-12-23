@@ -400,6 +400,10 @@ year = ["år", "året", "årene"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "hvor mange", "i alt", "alle (?:de|mine|vores)", "samtlige", "hvilke",
+]
 or = ["eller"]
 or_not = ["eller ej", "eller ikke"]
 between = ["mellem\\s+(.+?)\\s+og\\s+(.+?)"]

@@ -13,6 +13,7 @@ pub mod datasets;
 mod economics_checks;
 mod embedded_checks;
 mod eval_checks;
+mod evidence;
 mod footprint;
 mod gov2_checks;
 mod gov2_ops_checks;
@@ -269,6 +270,11 @@ pub struct RunArgs {
     /// Derived facts given to the answer model, besides --answer-k rounds
     #[arg(long, default_value_t = 50)]
     pub answer_facts: usize,
+    /// For the questions that ask for a count or a list, compare the ways to add excerpts to the
+    /// --answer-k best-ranked ones: the share of the labelled evidence messages each brings
+    /// within the same extra tokens (free; no model is called)
+    #[arg(long)]
+    pub evidence: bool,
     /// Memories given to the answer model
     #[arg(long, default_value_t = 10)]
     pub answer_k: usize,
@@ -785,6 +791,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             qa,
             enrich: args.enrich,
             consolidate: args.consolidate.then_some(spending),
+            evidence: args.evidence.then_some(args.answer_k),
             allow_degraded: args.allow_degraded,
             degraded: Default::default(),
         };

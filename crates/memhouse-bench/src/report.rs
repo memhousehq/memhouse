@@ -159,6 +159,22 @@ pub fn markdown(s: &Summary) -> String {
                 let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
             }
         }
+        if let Some(base) = a.retrieval.get("evidence/share/base") {
+            let _ = writeln!(o, "## Evidence for count and list questions\n");
+            let _ = writeln!(
+                o,
+                "{} questions. The labelled evidence messages that the best-ranked excerpts hold, and what each way of adding excerpts within the same extra tokens makes of it.\n",
+                base.n
+            );
+            let _ = writeln!(o, "| | evidence held | all of it held |\n|---|---|---|");
+            for (k, share) in a.retrieval.iter() {
+                if let Some(way) = k.strip_prefix("evidence/share/") {
+                    let all = a.retrieval.get(&format!("evidence/all/{way}")).map(pct).unwrap_or_else(|| "–".into());
+                    let _ = writeln!(o, "| {way} | {} | {all} |", pct(share));
+                }
+            }
+            let _ = writeln!(o);
+        }
         if let Some(c) = &a.consolidation {
             let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
             let _ = writeln!(

@@ -118,6 +118,14 @@
           },
           "type": "array"
         },
+        "list": {
+          "default": [],
+          "description": "Patterns: a question that contains one asks for a count or a list (\"how many\", \"in\ntotal\", \"list all\").",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "or": {
           "default": [],
           "description": "Words between alternatives (\"the A or the B\").",
@@ -500,6 +508,7 @@
         "between": [],
         "clause": [],
         "lead": [],
+        "list": [],
         "or": [],
         "or_not": []
       }

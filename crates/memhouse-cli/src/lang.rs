@@ -16,7 +16,7 @@ pub enum LangCmd {
     Check {
         file: PathBuf,
         /// A labelled test set for the pack (a suite file with `statement`, `injection`,
-        /// `covers` and `ids` labels); exits with status 1 unless the pack passes it
+        /// `covers`, `ids` and `list` labels); exits with status 1 unless the pack passes it
         #[arg(long)]
         tests: Option<PathBuf>,
         /// Print every item the pack got wrong

@@ -346,6 +346,10 @@ year = ["jahr(?:e|en|es)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "wie\\s*viele?", "wie oft", "insgesamt", "alle (?:meine|unsere|die)[nr]?", "sämtliche[nr]?",
+]
 or = ["oder"]
 or_not = ["oder nicht"]
 between = ["zwischen\\s+(.+?)\\s+und\\s+(.+?)"]
