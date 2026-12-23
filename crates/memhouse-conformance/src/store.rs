@@ -2120,7 +2120,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "deferred_enrichment_job_waits",
-            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can't put the job back",
+            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail it",
             async {
                 let (waits, due) = ("kit:econ-job-waits", "kit:econ-job-due");
                 let mut ids = vec![];
@@ -2149,6 +2149,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let current = store.enrich_claim_for(t, lost, 1, 60).await?;
                 anyhow::ensure!(stale.len() == 1 && current.len() == 1, "a job whose lease has passed was not claimed again: {stale:?}, {current:?}");
                 store.enrich_defer(id, stale[0].attempts, now - Duration::hours(1), "x", None).await?;
+                store.enrich_fail(id, stale[0].attempts, "x", 0).await?;
                 let st = store.enrich_status(t, Some(lost)).await?;
                 let fenced = (st.running, st.deferred) == (1, 0) && store.enrich_claim_for(t, lost, 1, 60).await?.is_empty();
                 store.enrich_finish(id, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;

@@ -680,7 +680,7 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
             Ok(("{}".into(), LlmUsage { prompt_tokens: 10, completion_tokens: 10, cost_usd: Some(0.8), cost_reported: true, ..Default::default() }))
         }
     }
-    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich" };
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
     let chat: Arc<dyn ChatModel> = Arc::new(Dear);
     e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
     let s = e.budget_state(T).await.unwrap().spend;
@@ -755,6 +755,36 @@ async fn a_deletion_is_counted_once_and_a_held_erasure_keeps_the_counts() {
     let r = e.usage_report(T, &UsageQuery { group_by: Some("agent".into()), ..Default::default() }).await.unwrap();
     assert!(r.by_agent.iter().flatten().any(|p| p.principal == "agent:c"), "the counts of a tenant that is still there were dropped: {r:?}");
     assert_eq!(forgets(r), 2);
+}
+
+/// A model call made after the tenant's erasure, by work that began before it, leaves no count:
+/// a flush would bring rows of the erased tenant back.
+#[tokio::test]
+async fn a_call_of_work_from_before_an_erasure_is_not_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = false;
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
+    struct Plain;
+    #[async_trait::async_trait]
+    impl ChatModel for Plain {
+        fn id(&self) -> String {
+            "test:plain".into()
+        }
+        async fn chat(&self, _: &str, _: &str) -> anyhow::Result<(String, LlmUsage)> {
+            Ok(("{}".into(), LlmUsage { prompt_tokens: 10, completion_tokens: 10, ..Default::default() }))
+        }
+    }
+    let chat: Arc<dyn ChatModel> = Arc::new(Plain);
+    let spender = || memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let before = spender();
+    e.forget_by(ForgetRequest { all: true, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() }).await.unwrap();
+    e.usage_flush().await.unwrap();
+    let counted = e.meter.pending();
+    e.model_gate().call(&before, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    assert_eq!(e.meter.pending(), counted);
+    e.model_gate().call(&spender(), Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    assert!(e.meter.pending() > counted);
 }
 
 /// A promotion adds the bytes of the record it writes to what the byte quota counts.

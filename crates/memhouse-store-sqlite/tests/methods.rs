@@ -636,9 +636,14 @@ async fn write_stage_and_queues() {
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "the first is still leased");
     assert_eq!(s.enrich_claim_for(&scratch, S, 10, 60).await.unwrap().len(), 1);
     // A failed job waits out its backoff; after the last attempt it is failed for good.
-    s.enrich_fail(claimed[0].id, "model unavailable", 3).await.unwrap();
+    s.enrich_fail(claimed[0].id, 1, "model unavailable", 3).await.unwrap();
     assert!(s.enrich_claim_for(T, S, 10, 60).await.unwrap().is_empty(), "backing off, and still ahead of the second job");
-    s.enrich_fail(claimed[0].id, "model unavailable", 1).await.unwrap();
+    // Its claim has ended: reported again, the failure changes nothing.
+    s.enrich_fail(claimed[0].id, 1, "model unavailable", 1).await.unwrap();
+    assert_eq!(s.enrich_status(T, Some(S)).await.unwrap().failed, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert_eq!(s.enrich_claim_for(T, S, 10, 60).await.unwrap()[0].attempts, 2);
+    s.enrich_fail(claimed[0].id, 2, "model unavailable", 2).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.failed, st.pending, st.oldest_pending_secs.is_some()), (1, 1, true));
     let next = s.enrich_claim_for(T, S, 10, 60).await.unwrap();
@@ -1025,7 +1030,7 @@ async fn a_late_failure_does_not_reopen_a_finished_job() {
     let job = s.enrich_enqueue(T, S, "sess", &[]).await.unwrap();
     assert_eq!(s.enrich_claim_for(T, S, 1, 60).await.unwrap().len(), 1);
     s.enrich_finish(job, None, &EnrichOutcome::default()).await.unwrap();
-    s.enrich_fail(job, "the first worker's call timed out", 3).await.unwrap();
+    s.enrich_fail(job, 1, "the first worker's call timed out", 3).await.unwrap();
     let st = s.enrich_status(T, Some(S)).await.unwrap();
     assert_eq!((st.done, st.pending, st.failed), (1, 0, 0));
 }

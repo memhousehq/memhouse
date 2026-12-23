@@ -822,6 +822,7 @@ impl Engine {
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
     pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
+        let began = std::time::Instant::now();
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
@@ -875,7 +876,7 @@ impl Engine {
                 it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
-        self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
+        self.gate_stage(&policy, p.entry, &mut items, began).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
@@ -995,7 +996,8 @@ impl Engine {
     /// the record takes. Working memory is committed as written and episodic memory when its
     /// source is verified: both are a record of what was noted or said, screened for injection
     /// but not judged. The other types go through the statement classifier (QUAL-02).
-    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item]) -> anyhow::Result<()> {
+    /// `began` is when the write or the extraction job began, for the usage meter.
+    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant) -> anyhow::Result<()> {
         use crate::policy::TypeGate;
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
@@ -1029,7 +1031,7 @@ impl Engine {
             if type_gate.judges_statements() {
                 // A model the classifier asks is asked within the tenant's budget (ECON-06);
                 // when the budget refuses, the rules read the statement: the gate is not skipped.
-                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api") };
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began };
                 let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
