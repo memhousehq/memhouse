@@ -239,7 +239,7 @@ async fn keeps_access(base: &Engine, url: String) -> Outcome {
     // Nobody but the job marks a record as a summary.
     let forged = e
         .remember(RememberRequest {
-            metadata: Some(serde_json::json!({ "consolidation": { "sources": 1 }, "source_ids": [before[0].id] })),
+            metadata: Some(serde_json::json!({ "consolidation": { "record": memhouse_core::consolidation::RECORD, "sources": 1 }, "source_ids": [before[0].id] })),
             kind: Some(MemoryKind::Episodic),
             ..crate::gov2_checks::remember(a, "The boiler was never visited.")
         })
@@ -562,7 +562,7 @@ async fn follows_deletion(base: &Engine, url: String) -> Outcome {
     let waiting = record(&t, s, MemoryKind::Episodic, "The boiler was visited four times.".into(), 1, |m| {
         m.status = MemoryStatus::Candidate;
         m.provenance.agent = Some("consolidate".into());
-        m.metadata = serde_json::json!({ "derived": true, "source_ids": of.iter().map(|m| m.id).collect::<Vec<_>>(), "consolidation": { "sources": 4 } });
+        m.metadata = serde_json::json!({ "derived": true, "source_ids": of.iter().map(|m| m.id).collect::<Vec<_>>(), "consolidation": { "record": memhouse_core::consolidation::RECORD, "sources": 4 } });
         // Its events' access key.
         (m.session_id, m.source, m.provenance.user) = (of[0].session_id.clone(), of[0].source.clone(), of[0].provenance.user.clone());
     });

@@ -621,7 +621,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
 
     // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
     {
-        use memhouse_core::consolidation::{KeepOut, MARK};
+        use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
         let round = |content: &str, at: DateTime<Utc>| Memory {
             kind: MemoryKind::Episodic,
             status: MemoryStatus::Committed,
@@ -638,7 +638,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.insert(&events).await?;
         let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
         let mut m = round("The boiler was serviced twice.", t(6));
-        m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "sources": 2 } });
+        m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": 2 } });
         m.provenance.agent = Some("consolidate".into());
         let (summary, first) = (m.id, of[0]);
         let w = IntakeWrite {

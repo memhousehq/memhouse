@@ -37,6 +37,9 @@ pub const PROMPT_VERSION: &str = "consolidate-1";
 pub const AGENT: &str = "consolidate";
 /// The metadata key that marks a summary.
 pub const MARK: &str = "consolidation";
+/// What a summary has under `consolidation.record`. No build before schema version 16 wrote it,
+/// and no caller's write can: the key [`MARK`] is taken out of what a caller sends.
+pub const RECORD: &str = "memhouse-summary-v16";
 /// Groups read at a time.
 const GROUPS: usize = 200;
 /// A pass stops after this many model failures in a row: the model is down, not one batch.
@@ -59,39 +62,12 @@ pub fn is_summary(m: &Memory) -> bool {
     marks_summary(m.kind, &m.provenance, &m.metadata)
 }
 
-/// The same of a record's parts. All that the job writes is asked for, not the mark alone: a
-/// record from before the mark was reserved may use that key of its metadata for something of
-/// its own, and is an ordinary record. The stores ask the same in SQL.
+/// The same of a record's parts. The job's own words ([`RECORD`]) are asked for, not the key
+/// alone: a record from before the key was reserved, in the database, in an archive or from an
+/// older build that still runs, may use it for something of its own, and is an ordinary record.
+/// The stores ask the same in SQL.
 pub fn marks_summary(kind: MemoryKind, provenance: &Provenance, metadata: &serde_json::Value) -> bool {
-    kind == MemoryKind::Episodic && provenance.agent.as_deref() == Some(AGENT) && metadata[MARK]["sources"].is_number() && metadata["source_ids"].is_array()
-}
-
-/// Where the upgrade to schema version 16 puts what an older record has under [`MARK`], if the
-/// record looks like a summary: no older build wrote one, so it is somebody's own.
-pub const OLD_MARK: &str = "consolidation_before_v16";
-
-/// The metadata of such an older record as the upgrade leaves it: everything is kept, under a
-/// key the job does not claim. `None` for any other record.
-pub fn unmarked(kind: MemoryKind, provenance: &Provenance, metadata: &serde_json::Value) -> Option<serde_json::Value> {
-    if !marks_summary(kind, provenance, metadata) {
-        return None;
-    }
-    let mut m = metadata.clone();
-    let o = m.as_object_mut()?;
-    let own = o.remove(MARK)?;
-    o.insert(OLD_MARK.into(), own);
-    Some(m)
-}
-
-/// The audit event of [`unmarked`].
-pub fn unmark_audit(subject: &str, id: Uuid) -> AuditEntry {
-    AuditEntry {
-        actor: "system".into(),
-        action: "consolidation.unmark".into(),
-        subject: Some(subject.into()),
-        memory_id: Some(id),
-        detail: json!({ "from": MARK, "to": OLD_MARK }),
-    }
+    kind == MemoryKind::Episodic && provenance.agent.as_deref() == Some(AGENT) && metadata[MARK]["record"] == RECORD && metadata["source_ids"].is_array()
 }
 
 /// An event as the model read it. What came of the reading applies to that version alone: an
@@ -520,7 +496,7 @@ impl Engine {
             // The day it speaks up to, which the answer context shows beside it.
             "observed_at": to,
             "source_tokens": sources.iter().map(|m| approx_tokens(&m.content)).sum::<usize>(),
-            MARK: { "sources": ids.len(), "from": from, "to": to },
+            MARK: { "record": RECORD, "sources": ids.len(), "from": from, "to": to },
         });
         if !redactions.is_empty() {
             metadata["redactions"] = json!(redactions);
