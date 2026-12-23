@@ -250,7 +250,7 @@ people = [
   "bunic", "bunicul", "iubit", "iubită", "iubita", "câine", "caine", "câinele", "cainele", "pisică",
   "pisica", "animal",
 ]
-defines = ["înseamnă", "se referă la", "este", "sunt"]
+defines = ["[îi]nseamn[ăa]", "se refer[ăa] la", "este", "sunt"]
 
 [values]
 stop = [

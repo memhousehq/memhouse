@@ -1031,10 +1031,11 @@ FROM mh_memory m
 WHERE m.tenant = $1 AND m.subject = $2 AND m.kind = 'taxonomic' AND m.status IN ('committed', 'superseded')
 {filters}
     AND EXISTS (
-      SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.metadata -> 'terms') = 'array' THEN m.metadata -> 'terms' ELSE '[]' END) n
-      WHERE strpos($17, ' ' || n || ' ') > 0)
+      SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.metadata -> '{key}') = 'array' THEN m.metadata -> '{key}' ELSE '[]' END) n
+      WHERE jsonb_typeof(n) = 'string' AND strpos($17, ' ' || (n #>> '{{}}') || ' ') > 0)
 ORDER BY m.created_at DESC, m.id LIMIT $15
-"#
+"#,
+        key = memhouse_core::terms::KEY
     )
 }
 
