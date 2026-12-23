@@ -1158,6 +1158,9 @@ pub struct Spender<'a> {
     pub tenant: &'a str,
     /// The principal that asked, or the background work's name.
     pub principal: &'a str,
+    /// When the work the call belongs to began, which may be well before the call. The call of
+    /// work from before the tenant's erasure is not counted ([`Meter::add`]).
+    pub began: std::time::Instant,
 }
 
 /// A refused call.
@@ -1232,8 +1235,8 @@ impl ModelGate {
         Refusal { kind, message, until: soon.unwrap_or(req.period_end), budget_at: out.and_then(|o| o.budget_at) }
     }
 
-    fn refused(&self, began: std::time::Instant, who: &Spender<'_>, work: Work) {
-        self.meter.add(self.cfg.usage.max_pending, began, (who.tenant, who.principal), metric::MODEL_REFUSED, (work.purpose(), work.tier()), 1);
+    fn refused(&self, who: &Spender<'_>, work: Work) {
+        self.meter.add(self.cfg.usage.max_pending, who.began, (who.tenant, who.principal), metric::MODEL_REFUSED, (work.purpose(), work.tier()), 1);
         crate::metrics::inc("memhouse_budget_refusals_total", &[("purpose", work.purpose()), ("tier", work.tier())], 1.0);
     }
 
@@ -1282,8 +1285,7 @@ impl ModelGate {
     /// with a cost only the provider reports it is that cost less `unpriced_call_usd`, per
     /// call in flight.
     pub async fn call(&self, who: &Spender<'_>, work: Work, chat: &Arc<dyn ChatModel>, system: &str, user: &str) -> anyhow::Result<ModelCall> {
-        let began = std::time::Instant::now();
-        let who = Spender { tenant: owner_of(who.tenant), principal: who.principal };
+        let who = Spender { tenant: owner_of(who.tenant), ..*who };
         let amount = reservation_for(chat.pricing(), system, user, self.cfg.budgets.unpriced_call_usd);
         let req = self.request(who.tenant, work, amount, true);
         let out = match self.store.budget_reserve(&req).await {
@@ -1291,16 +1293,16 @@ impl ModelGate {
             Err(e) => {
                 // Fail closed: a budget that cannot be read is not "no budget".
                 tracing::warn!("budget: the reservation could not be written ({e:#}); no model call for {}", work.purpose());
-                self.refused(began, &who, work);
+                self.refused(&who, work);
                 return Ok(ModelCall::Refused(self.refusal(RefusalKind::Unavailable, &req, None, work)));
             }
         };
         if !out.granted {
-            self.refused(began, &who, work);
+            self.refused(&who, work);
             return Ok(ModelCall::Refused(self.refusal(out.refusal.unwrap_or(RefusalKind::Cap), &req, Some(&out), work)));
         }
         let max = self.cfg.usage.max_pending;
-        let count = |m: &'static str, v: i64| self.meter.add(max, began, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
+        let count = |m: &'static str, v: i64| self.meter.add(max, who.began, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
         let (answer, usage) = match chat.chat(system, user).await {
             Ok(r) => r,
             Err(e) => {

@@ -381,6 +381,7 @@ impl Engine {
     }
 
     async fn consolidate_batch(&self, tenant: &str, chat: &Arc<dyn ChatModel>, key: &GroupKey, sources: &[Memory], cost: &mut f64) -> anyhow::Result<Batch> {
+        let began = std::time::Instant::now();
         let cfg = &self.cfg.consolidation;
         let policy = self.policy_for(tenant).await?;
         if !policy.allows(MemoryKind::Episodic) {
@@ -393,7 +394,7 @@ impl Engine {
         let user = prompt_of(sources, cfg.max_input_chars, cfg.max_summary_chars);
         // The answer is not kept in the model cache: it holds what the sources said, and
         // nothing would remove it with them.
-        let answer = match self.model_gate().call(&Spender { tenant, principal: AGENT }, Work::Consolidation, chat, SYSTEM, &user).await? {
+        let answer = match self.model_gate().call(&Spender { tenant, principal: AGENT, began }, Work::Consolidation, chat, SYSTEM, &user).await? {
             ModelCall::Refused(refusal) => return Ok(Batch::Stop(refusal.message)),
             ModelCall::Done { answer, usage } => {
                 *cost += usage.cost_usd.unwrap_or(0.0);
@@ -467,7 +468,7 @@ impl Engine {
         };
         let mut items = vec![Item::new(NewMemory::new(memory, hash), None, redactions)];
         items[0].derived = true;
-        self.gate_stage(&policy, Entry::Commit, &mut items).await?;
+        self.gate_stage(&policy, Entry::Commit, &mut items, began).await?;
         // Only what the gate admits is stored: a quarantined or held summary would wait for a
         // reviewer in place of events that are themselves still there to be read.
         if items[0].rec.memory.status != MemoryStatus::Committed {
