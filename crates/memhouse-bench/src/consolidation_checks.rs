@@ -42,7 +42,7 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "consolidation_rollback_exact",
             "MEM-06 (G25)",
-            "A recall returns the summary ahead of its sources; after a rollback, which is audited with who, why and the sources, the same recall returns what it returned before the summary was written, in the same order; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and a rollback under a legal hold, also one on the agent that wrote a source, are refused; and re-applied to a database restored from before the summary was written, the deletion ledger keeps the same events out, until the row that allowed them",
+            "A recall returns the summary ahead of its sources; after a rollback, which is audited with who, why and the sources, the same recall returns what it returned before the summary was written, in the same order; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and a rollback under a legal hold, also one on the agent that wrote a source, are refused; and re-applied to a database restored from before the summary was written, the deletion ledger keeps the same events out, until the row that allowed them; so it does re-applied to a copy that still holds the summary, when a held record derived from it made the rollback's ledger rows exact, and when a rejected summary was swept",
             scratched(engine, "consback", rollback_exact).await,
         ),
         (
@@ -315,10 +315,90 @@ async fn rollback_exact(base: &Engine, url: String) -> Outcome {
     if allowed != 5 || summaries(&e, s).await?.len() != 1 {
         problems.push(format!("{allowed} events were allowed again, and {} summaries were written", summaries(&e, s).await?.len()));
     }
+    problems.extend(replayed_over_a_summary(&e, &t, &chat).await?);
     if e.store.audit_verify().await?.1.is_some() {
         problems.push("the audit chain does not verify".into());
     }
     verdict(problems, "recall identical".into(), "the summary stands ahead of its sources, and its rollback leaves the recall, the sources and the audit log as they should be")
+}
+
+/// A restore of a backup taken while the summary was there, for the two deletions whose ledger
+/// rows are exact (scope `record`): a rollback where a hold keeps a record derived from the
+/// summary, and the sweep of a rejected one. The events stay kept out until they are allowed.
+async fn replayed_over_a_summary(e: &Engine, t: &Memory, chat: &PricedChat) -> anyhow::Result<Vec<String>> {
+    let mut problems = vec![];
+    for (case, reason) in [("held", "consolidation-rolled_back"), ("rejected", "consolidation-refused")] {
+        let s = format!("cons:replay-{case}");
+        let ev = old_events(e, t, &s, 4, |_, _| {}).await?;
+        pass(e).await?;
+        let made = summaries(e, &s).await?;
+        let [m] = made.as_slice() else { anyhow::bail!("{} summaries of 4 events of {s}", made.len()) };
+        let mut hold = None;
+        if case == "held" {
+            let derived = record(t, &s, MemoryKind::Semantic, "The boiler was visited four times".into(), 1, |d| {
+                d.provenance.agent = Some("keeper".into());
+                d.metadata = serde_json::json!({ "source_ids": [m.id] });
+            });
+            let id = derived.memory.id;
+            e.store.insert(&[derived]).await?;
+            hold = Some(e.hold_place(T, "agent", "keeper", "matter 11", "counsel").await?);
+            e.consolidation_rollback(T, m.id, "ops", "it misreads the visits").await?;
+            if e.store.get(T, id).await?.is_none() {
+                problems.push(format!("{case}: the held record went with the summary"));
+            }
+        } else {
+            // A reviewer rejects a record that was quarantined.
+            for status in [MemoryStatus::Quarantined, MemoryStatus::Rejected] {
+                anyhow::ensure!(e.store.set_status(T, m.id, status).await?, "the summary could not become {status:?}");
+            }
+            e.retention_run(Default::default()).await?;
+        }
+        let rows: Vec<memhouse_core::governance::LedgerEntry> = e.store.ledger_export().await?.into_iter().filter(|l| l.subject.as_deref() == Some(s.as_str())).collect();
+        let exact = rows.iter().any(|l| l.scope == "record" && l.memory_id == Some(m.id));
+        let marks = rows.iter().filter(|l| l.scope == reason).count();
+        if !exact || marks != 4 || !summaries(e, &s).await?.is_empty() {
+            problems.push(format!("{case}: the summary stayed, or its ledger rows are not one exact row and 4 marks: {rows:?}"));
+        }
+        if e.store.get(T, m.id).await?.is_some() {
+            problems.push(format!("{case}: the summary was not deleted: {rows:?}"));
+            continue;
+        }
+        // The backup's state: the summary is there, with its links, and no event is kept out.
+        e.consolidation_allow(T, Some(&s), "ops").await?;
+        e.store.insert(&[NewMemory::new(m.clone(), memhouse_core::engine::content_hash(&m.content))]).await?;
+        let linked = (summaries(e, &s).await?.len(), e.store.consolidation_counts(T).await?.kept_out);
+        // Later than the rows this database has already, which are applied once.
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|mut l| {
+                l.at += chrono::Duration::seconds(1);
+                l
+            })
+            .collect();
+        e.store.ledger_apply(&rows, "bench", T, serde_json::json!({})).await?;
+        let calls = chat.calls();
+        pass(e).await?;
+        let after = (summaries(e, &s).await?.len(), e.store.consolidation_counts(T).await?.kept_out, chat.calls() - calls);
+        if linked != (1, 0) || after != (0, 4, 0) {
+            problems.push(format!(
+                "{case}: (summaries, events kept out) before the replay {linked:?}, expected (1, 0); after it, with the calls of a further pass, {after:?}, expected (0, 4, 0)"
+            ));
+        }
+        for x in &ev {
+            if !unchanged(e, x).await? {
+                problems.push(format!("{case}: a source is not as it was"));
+            }
+        }
+        if let Some(h) = hold {
+            e.hold_release(T, h.id, "counsel").await?;
+        }
+        e.consolidation_allow(T, Some(&s), "ops").await?;
+        pass(e).await?;
+        if summaries(e, &s).await?.len() != 1 {
+            problems.push(format!("{case}: allowed again, the events have no summary"));
+        }
+    }
+    Ok(problems)
 }
 
 async fn follows_deletion(base: &Engine, url: String) -> Outcome {
