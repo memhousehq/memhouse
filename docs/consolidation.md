@@ -99,8 +99,9 @@ batch is not paid for every night; `allow` lets them in again. If one of the eve
 the model was reading, none is kept out: a later pass reads them as they are then. A redaction
 detector that fails is a failed batch, not a refused answer.
 
-A caller cannot make a record pass for a summary: `metadata.consolidation` is dropped from every
-write but the job's. A summary cannot be revised (`409 conflict`): revise the event that is wrong,
+A caller cannot make a record pass for a summary: `metadata.consolidation` with the job's `record`
+value is dropped from every write but the job's. A value of the caller's own under that key is
+kept. A summary cannot be revised (`409 conflict`): revise the event that is wrong,
 and the summary follows.
 
 ## Recall
