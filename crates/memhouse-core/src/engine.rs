@@ -714,7 +714,7 @@ impl Engine {
             // The mark of a summary is the consolidation job's to set (MEM-06). Dropped here and
             // not only at the gate: a proposal that is still queued is read with its metadata,
             // and one that is set aside never reaches the gate.
-            o.remove(crate::consolidation::MARK);
+            crate::consolidation::drop_mark(o);
         }
         // Structured records with the same text but other attributes are different records, and
         // so are commitments in the same words about another object or due at another time.
