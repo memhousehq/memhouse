@@ -692,6 +692,16 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
     let s = e.budget_state(T).await.unwrap().spend;
     assert_eq!((s.spent_usd, s.reserved_usd, s.calls), (0.8, 0.0, 1));
     assert!(!e.meter.unwritten());
+
+    // The reservation is gone before the next try (another process removed it): there is
+    // nothing to settle against, so the try is the last one and charges nothing.
+    raw.execute_batch("CREATE TRIGGER away BEFORE DELETE ON mh_budget_reservation BEGIN SELECT RAISE(ABORT, 'away'); END").unwrap();
+    e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    assert!(e.meter.unwritten());
+    raw.execute_batch("DROP TRIGGER away; DELETE FROM mh_budget_reservation").unwrap();
+    e.usage_flush().await.unwrap();
+    assert!(!e.meter.unwritten(), "a settlement without a reservation is tried for ever");
+    assert_eq!(e.budget_state(T).await.unwrap().spend.spent_usd, 0.8);
 }
 
 /// A repeated request gets the answer it got, also when the write it repeats filled the quota;

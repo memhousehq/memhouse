@@ -679,6 +679,23 @@ impl Default for LlmConfig {
     }
 }
 
+impl LlmConfig {
+    /// The most completion tokens one request may bring back, after `extra` is merged into its
+    /// body: `extra` can replace `max_tokens`, set the newer `max_completion_tokens`, and ask for
+    /// several answers (`n`). None when the request carries no limit.
+    pub fn answer_limit(&self) -> Option<u32> {
+        let extra = |k: &str| self.extra.as_ref().and_then(|e| e.get(k));
+        let first = match extra("max_tokens") {
+            Some(v) => v.as_u64(),
+            None => Some(self.max_tokens as u64),
+        };
+        // With both, which one the provider obeys is its own affair: the larger is the bound.
+        let limit = first.max(extra("max_completion_tokens").and_then(|v| v.as_u64()))?;
+        let answers = extra("n").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        Some(u32::try_from(limit.saturating_mul(answers)).unwrap_or(u32::MAX))
+    }
+}
+
 /// Background fact extraction. Ingest stores rounds at once and queues a job per session;
 /// workers call a small LLM, and the facts it returns go through the write gate like any
 /// other memory. Recall never waits for it.
@@ -1169,6 +1186,12 @@ impl Config {
             for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
                 anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
             }
+            // ECON-06: with prices, spend never passes a tenant's cap. An answer of any length
+            // has no largest cost to reserve, so that promise needs a limit in the request.
+            anyhow::ensure!(
+                m.input_usd_per_mtok.is_none() || m.output_usd_per_mtok.is_none() || m.answer_limit().is_some(),
+                "{table}.extra takes the token limit out of the request, and {table} has prices: the largest cost of a call is then unknown. Set max_completion_tokens (or max_tokens) in {table}.extra to a number, or remove the prices"
+            );
         }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
@@ -1425,6 +1448,22 @@ mod tests {
         // Left out altogether: the same defaults.
         let none: Config = toml::from_str("").unwrap();
         assert_eq!(none.enrich.large_llm.base_url, d.base_url);
+        let mut wrong = Config::default();
+        wrong.enrich.llm.output_usd_per_mtok = Some(-1.0);
+        assert!(wrong.check_ranges().unwrap_err().to_string().contains("enrich.llm.output_usd_per_mtok is a price in USD"));
+    }
+
+    #[test]
+    fn a_model_with_prices_has_a_limit_on_its_answers() {
+        let mut cfg = Config::default();
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null }));
+        cfg.check_ranges().unwrap();
+        cfg.enrich.llm.input_usd_per_mtok = Some(1.0);
+        cfg.enrich.llm.output_usd_per_mtok = Some(2.0);
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm.extra takes the token limit out of the request"), "{err}");
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null, "max_completion_tokens": 500 }));
+        cfg.check_ranges().unwrap();
     }
 
     /// PROF-12: an empty file starts with authentication, redaction and the injection screen on.
