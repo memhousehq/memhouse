@@ -397,6 +397,13 @@ impl Engine {
         span: tracing::Span,
         fut: impl std::future::Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
+        let (r, outcome) = Self::observed(op, span, fut).await;
+        self.meter_op(who.0, who.1.as_deref().unwrap_or("api"), op, outcome);
+        r
+    }
+
+    /// [`Self::traced`] without the usage meter; returns the outcome's name as well.
+    async fn observed<T>(op: &'static str, span: tracing::Span, fut: impl std::future::Future<Output = anyhow::Result<T>>) -> (anyhow::Result<T>, &'static str) {
         let start = Instant::now();
         let r = fut.instrument(span.clone()).await;
         let outcome = match &r {
@@ -408,8 +415,7 @@ impl Engine {
         };
         metrics::inc("memhouse_operations_total", &[("op", op), ("outcome", outcome)], 1.0);
         metrics::observe("memhouse_operation_duration_seconds", &[("op", op)], start.elapsed().as_secs_f64());
-        self.meter_op(who.0, who.1.as_deref().unwrap_or("api"), op, outcome);
-        r
+        (r, outcome)
     }
 
     fn keep_recent(&self, r: RecallRecord) {
@@ -597,13 +603,7 @@ impl Engine {
         let policy = retryable(self.policy_for(&tenant).await)?;
         let span = Self::write_span("memhouse.remember", &policy, &req.actor, &req.subject);
         let actor = req.actor.clone();
-        // The storage quota is asked first (ECON-06): a write it refuses stores nothing, so
-        // there is nothing for the gate to judge.
-        let write = async {
-            self.quota_check(&tenant, actor.as_deref().unwrap_or("api"), 1, req.content.len() as u64).await?;
-            self.remember_untraced(req, entry, refs, &policy).await
-        };
-        retryable(self.traced("remember", (&tenant, &actor), span, write).await)
+        retryable(self.traced("remember", (&tenant, &actor), span, self.remember_untraced(req, entry, refs, &policy)).await)
     }
 
     async fn remember_untraced(&self, req: RememberRequest, entry: Entry, refs: Refs, policy: &CompiledPolicy) -> anyhow::Result<RememberResult> {
@@ -613,6 +613,9 @@ impl Engine {
         if let Some(done) = self.replay::<RememberResult>(&tenant, &req.request_key, &req).await? {
             return Ok(done);
         }
+        // The storage quota is asked before the gate (ECON-06): a write it refuses stores
+        // nothing, so there is nothing to judge. A repeated request has its answer by now.
+        self.quota_check(&tenant, &actor, 1, req.content.len() as u64).await?;
         let result = self.remember_once(&req, &tenant, &subject, &actor, (entry, Op::Remember, refs), policy).await?;
         self.accepted_key(&tenant, &subject, "remember", &req.request_key, &req, &result).await;
         Ok(result)
@@ -851,12 +854,7 @@ impl Engine {
         let policy = retryable(self.policy_for(&tenant).await)?;
         let span = Self::write_span("memhouse.ingest", &policy, &req.actor, &req.subject);
         let actor = req.actor.clone();
-        let write = async {
-            let bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
-            self.quota_check(&tenant, actor.as_deref().unwrap_or("api"), req.messages.len() as u64, bytes as u64).await?;
-            self.ingest_untraced(req, entry, &policy).await
-        };
-        retryable(self.traced("ingest", (&tenant, &actor), span, write).await)
+        retryable(self.traced("ingest", (&tenant, &actor), span, self.ingest_untraced(req, entry, &policy)).await)
     }
 
     async fn ingest_untraced(&self, req: IngestRequest, entry: Entry, policy: &CompiledPolicy) -> anyhow::Result<IngestResult> {
@@ -866,6 +864,8 @@ impl Engine {
         if let Some(done) = self.replay::<IngestResult>(&tenant, &req.request_key, &req).await? {
             return Ok(done);
         }
+        let bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
+        self.quota_check(&tenant, &actor, req.messages.len() as u64, bytes as u64).await?;
         let result = self.ingest_once(&req, &tenant, &subject, &actor, entry, policy).await?;
         self.accepted_key(&tenant, &subject, "ingest", &req.request_key, &req, &result).await;
         Ok(result)
@@ -1873,12 +1873,7 @@ impl Engine {
         let policy = retryable(self.policy_for(&tenant).await)?;
         let span = Self::write_span("memhouse.revise", &policy, &req.actor, &None);
         let actor = req.actor.clone();
-        // A revision is a new version beside the old one: it takes room like any write.
-        let write = async {
-            self.quota_check(&tenant, actor.as_deref().unwrap_or("api"), 1, req.content.len() as u64).await?;
-            self.revise_untraced(req, entry, &policy).await
-        };
-        retryable(self.traced("revise", (&tenant, &actor), span, write).await)
+        retryable(self.traced("revise", (&tenant, &actor), span, self.revise_untraced(req, entry, &policy)).await)
     }
 
     async fn revise_untraced(&self, req: ReviseRequest, entry: Entry, policy: &CompiledPolicy) -> anyhow::Result<RememberResult> {
@@ -1887,6 +1882,8 @@ impl Engine {
         if let Some(done) = self.replay::<RememberResult>(&tenant, &req.request_key, &req).await? {
             return Ok(done);
         }
+        // A revision is a new version beside the old one: it takes room like any write.
+        self.quota_check(&tenant, &actor, 1, req.content.len() as u64).await?;
         // A version still in the intake queue is settled first, so it is revised as stored.
         self.settle_record(&tenant, req.id).await?;
         let old = self.store.get(&tenant, req.id).await?.ok_or_else(|| error::not_found(format!("memory {} not found", req.id)))?;
@@ -2052,11 +2049,11 @@ impl Engine {
         let policy = self.policy_for(&tenant).await?;
         let span = Self::write_span("memhouse.forget", &policy, &req.actor, &req.subject);
         // Deletion never asks the budget or the quota (ECON-06).
-        let (actor, all) = (req.actor.clone(), req.all);
-        let r = self.traced("forget", (&tenant, &actor), span, self.forget_untraced(req)).await;
-        if all && r.is_ok() {
-            // An erased tenant's counts, the erasure's own included, are not written after it.
-            self.meter.forget_tenant(&tenant);
+        let (actor, erases) = (req.actor.clone(), req.all && !req.dry_run);
+        let (r, outcome) = Self::observed("forget", span, self.forget_untraced(req)).await;
+        // Nothing is counted for a tenant that was just erased, its erasure included.
+        if !(erases && r.is_ok()) {
+            self.meter_op(&tenant, actor.as_deref().unwrap_or("api"), "forget", outcome);
         }
         r
     }
@@ -2201,8 +2198,12 @@ impl Engine {
                 n
             }
             ForgetScope::Tenant => {
+                // No flush of this process is under way from here until its counts are
+                // forgotten: one would write back what the deletion removes.
+                let quiet = self.meter.quiet().await;
                 let n = self.store.delete_tenant(tenant, actor).await?;
                 self.meter.forget_tenant(tenant);
+                drop(quiet);
                 self.forget_recent(|r| r.tenant != tenant);
                 self.working.clear();
                 self.grants.clear();

@@ -35,6 +35,8 @@ pub struct Seeded {
     /// A record of each state, to look up on the other side.
     pub superseded: Uuid,
     pub successor: Uuid,
+    /// The start of the budget period the spend was seeded in.
+    pub period_start: DateTime<Utc>,
 }
 
 /// A vector that survives half precision exactly: every component is a small multiple of 1/64.
@@ -605,7 +607,8 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.enrich_enqueue(TENANT, "user:waits", "s-3", &[successor]).await?;
         let waiting = store.enrich_claim_for(TENANT, "user:waits", 1, 60).await?;
         anyhow::ensure!(waiting.len() == 1, "the third enrichment job was not claimed");
-        store.enrich_defer(waiting[0].id, end.trunc_subsecs(6), "the tenant's model budget for the period is used up").await?;
+        let budget_at = store.budget_get(TENANT).await?.map(|b| b.updated_at);
+        store.enrich_defer(waiting[0].id, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
     }
 
     // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
@@ -644,7 +647,15 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.llm_cache_put("cache-key-1", "small", "[]").await?;
     store.request_put(TENANT, "req-77", "user:ada", "remember", &hash_of("request"), &json!({ "id": successor })).await?;
 
-    Ok(Seeded { records: rows.len() - 3 + 4, deleted, erased_subject, gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()], superseded, successor })
+    Ok(Seeded {
+        period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
+        records: rows.len() - 3 + 4,
+        deleted,
+        erased_subject,
+        gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],
+        superseded,
+        successor,
+    })
 }
 
 /// Everything two stores must agree on after a migration.

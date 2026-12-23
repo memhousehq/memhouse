@@ -1157,6 +1157,19 @@ impl Config {
             k.max_input_chars >= 1000 && (100..=20_000).contains(&k.max_summary_chars),
             "consolidation.max_input_chars is at least 1000 and consolidation.max_summary_chars between 100 and 20000"
         );
+        for (table, m) in [
+            ("llm", self.llm.as_ref()),
+            ("intake.llm", Some(&self.intake.llm)),
+            ("intake.large_llm", Some(&self.intake.large_llm)),
+            ("enrich.llm", Some(&self.enrich.llm)),
+            ("enrich.large_llm", Some(&self.enrich.large_llm)),
+            ("consolidation.llm", Some(&self.consolidation.llm)),
+        ] {
+            let Some(m) = m else { continue };
+            for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
+                anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
+            }
+        }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");

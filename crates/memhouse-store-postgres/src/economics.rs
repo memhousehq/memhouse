@@ -5,7 +5,7 @@
 use crate::PgStore;
 use chrono::{DateTime, Utc};
 use memhouse_core::economics::{
-    decide, expired_audit, BudgetChange, BudgetPeriod, Limit, Mark, ReserveOutcome, ReserveRequest, Settlement, StorageSample, TenantBudget, UsageDelta,
+    decide, expired_audit, late_audit, BudgetChange, BudgetPeriod, Limit, Mark, ReserveOutcome, ReserveRequest, Settlement, StorageSample, TenantBudget, UsageDelta,
 };
 use memhouse_core::intake::AuditEntry;
 use sqlx::Row;
@@ -22,7 +22,8 @@ use uuid::Uuid;
 ///   `unlimited` or `capped` with its cap; the checks keep a cap and its mode together.
 /// - `mh_budget_period`: the tenant's model spend in one period, the counter the cap is
 ///   enforced against, and when each stage was first reached in it.
-/// - `mh_budget_reservation`: the largest cost of a model call in flight.
+/// - `mh_budget_reservation`: the largest cost of a model call in flight. One that lapsed keeps
+///   its row for a day (`lapsed_at`), so that a late settlement can put the charge right.
 /// - `mh_enrich_job.deferred_reason`: why a job waits (the budget, the storage quota); set
 ///   when it is put back, cleared when it is claimed again.
 pub(crate) const SCHEMA_V15_DDL: &str = r#"
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS mh_budget_reservation (
   amount_micro_usd bigint NOT NULL CHECK (amount_micro_usd >= 0),
   purpose          text NOT NULL,
   created_at       timestamptz NOT NULL,
-  expires_at       timestamptz NOT NULL
+  expires_at       timestamptz NOT NULL,
+  lapsed_at        timestamptz
 );
 CREATE INDEX IF NOT EXISTS mh_budget_reservation_period_idx ON mh_budget_reservation (tenant, period_start);
 CREATE INDEX IF NOT EXISTS mh_budget_reservation_expiry_idx ON mh_budget_reservation (expires_at);
@@ -307,6 +309,12 @@ impl PgStore {
             .bind(change.period_start)
             .execute(&mut *tx)
             .await?;
+        // The jobs the old limits put back are due now, under the new ones: with the change or
+        // not at all.
+        sqlx::query("UPDATE mh_enrich_job SET run_after = now() WHERE tenant = $1 AND status = 'pending' AND deferred_reason IS NOT NULL AND run_after > now()")
+            .bind(&change.tenant)
+            .execute(&mut *tx)
+            .await?;
         self.audit_in(&mut tx, &change.tenant, &audit).await?;
         tx.commit().await?;
         Ok(new)
@@ -328,10 +336,17 @@ impl PgStore {
     }
 
     pub(crate) async fn budget_reserved_sum(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<i64> {
-        Ok(sqlx::query_scalar("SELECT coalesce(sum(amount_micro_usd), 0)::bigint FROM mh_budget_reservation WHERE tenant = $1 AND period_start = $2")
+        Ok(sqlx::query_scalar("SELECT coalesce(sum(amount_micro_usd), 0)::bigint FROM mh_budget_reservation WHERE tenant = $1 AND period_start = $2 AND lapsed_at IS NULL")
             .bind(tenant)
             .bind(start)
             .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub(crate) async fn budget_reserved_sums(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
+        Ok(sqlx::query_as("SELECT tenant, sum(amount_micro_usd)::bigint FROM mh_budget_reservation WHERE period_start = $1 AND lapsed_at IS NULL GROUP BY tenant ORDER BY tenant")
+            .bind(start)
+            .fetch_all(&self.pool)
             .await?)
     }
 
@@ -343,11 +358,12 @@ impl PgStore {
         // caller waits here and then reads the first one's reservation.
         let period = Self::period_locked(&mut tx, &req.tenant, req.period_start, req.period_end).await?;
         let budget = sqlx::query("SELECT * FROM mh_tenant_budget WHERE tenant = $1").bind(&req.tenant).fetch_optional(&mut *tx).await?.as_ref().map(budget_of).transpose()?;
-        let reserved: i64 = sqlx::query_scalar("SELECT coalesce(sum(amount_micro_usd), 0)::bigint FROM mh_budget_reservation WHERE tenant = $1 AND period_start = $2")
-            .bind(&req.tenant)
-            .bind(req.period_start)
-            .fetch_one(&mut *tx)
-            .await?;
+        let reserved: i64 =
+            sqlx::query_scalar("SELECT coalesce(sum(amount_micro_usd), 0)::bigint FROM mh_budget_reservation WHERE tenant = $1 AND period_start = $2 AND lapsed_at IS NULL")
+                .bind(&req.tenant)
+                .bind(req.period_start)
+                .fetch_one(&mut *tx)
+                .await?;
         let d = decide(req, budget.as_ref(), &period, reserved);
         let held = d.granted && req.hold;
         if held {
@@ -383,23 +399,30 @@ impl PgStore {
             spent_micro_usd: period.spent_micro_usd,
             reserved_micro_usd: reserved + if held { req.amount_micro_usd } else { 0 },
             marked,
+            budget_at: budget.map(|b| b.updated_at),
         })
     }
 
     pub(crate) async fn budget_end(&self, id: Uuid, how: Settlement) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
-        let Some((tenant, start)): Option<(String, DateTime<Utc>)> =
-            sqlx::query_as("DELETE FROM mh_budget_reservation WHERE id = $1 RETURNING tenant, period_start").bind(id).fetch_optional(&mut *tx).await?
+        let Some((tenant, start, amount, lapsed)): Option<(String, DateTime<Utc>, i64, bool)> =
+            sqlx::query_as("DELETE FROM mh_budget_reservation WHERE id = $1 RETURNING tenant, period_start, amount_micro_usd, lapsed_at IS NOT NULL")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
         else {
             return Ok(false);
         };
+        // It had lapsed and was charged in full: that charge is taken back for the real one.
+        let undone = if lapsed { amount } else { 0 };
         // The period it was reserved in, also when that period has ended since.
         let (micro, calls, unpriced, failed) = match how {
             Settlement::Spent { micro_usd, priced } => (micro_usd.max(0), 1i64, (!priced) as i64, 0i64),
             Settlement::Failed => (0, 0, 0, 1),
         };
         let n = sqlx::query(
-            "UPDATE mh_budget_period SET spent_micro_usd = spent_micro_usd + $3, calls = calls + $4, unpriced_calls = unpriced_calls + $5, failed_calls = failed_calls + $6 \
+            "UPDATE mh_budget_period SET spent_micro_usd = spent_micro_usd - $7 + $3, expired_micro_usd = expired_micro_usd - $7, calls = calls + $4, \
+             unpriced_calls = unpriced_calls + $5, failed_calls = failed_calls + $6 \
              WHERE tenant = $1 AND period_start = $2",
         )
         .bind(&tenant)
@@ -408,10 +431,14 @@ impl PgStore {
         .bind(calls)
         .bind(unpriced)
         .bind(failed)
+        .bind(undone)
         .execute(&mut *tx)
         .await?
         .rows_affected();
         anyhow::ensure!(n == 1, "a reservation's period row is missing: the spend was not counted");
+        if lapsed {
+            self.audit_in(&mut tx, &tenant, &late_audit(start, amount, micro)).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -419,13 +446,16 @@ impl PgStore {
     pub(crate) async fn budget_lapse(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         let gone: Vec<(String, DateTime<Utc>, i64, i64)> = sqlx::query_as(
-            "WITH gone AS (DELETE FROM mh_budget_reservation WHERE expires_at <= $1 RETURNING tenant, period_start, amount_micro_usd) \
+            // One that is being settled at this moment is left to its settlement.
+            "WITH due AS (SELECT id FROM mh_budget_reservation WHERE expires_at <= $1 AND lapsed_at IS NULL ORDER BY id FOR UPDATE SKIP LOCKED), \
+             gone AS (UPDATE mh_budget_reservation r SET lapsed_at = $1 FROM due WHERE r.id = due.id RETURNING r.tenant, r.period_start, r.amount_micro_usd) \
              SELECT tenant, period_start, count(*), sum(amount_micro_usd)::bigint FROM gone GROUP BY 1, 2 ORDER BY 1, 2",
         )
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
         let mut total = 0u64;
+        let mut events = vec![];
         for (tenant, start, n, micro) in gone {
             // Charged in full: the call may have been made, and the budget is never under
             // what was spent.
@@ -439,8 +469,17 @@ impl PgStore {
             .await?
             .rows_affected();
             anyhow::ensure!(rows == 1, "a lapsed reservation's period row is missing: nothing was changed");
-            self.audit_in(&mut tx, &tenant, &expired_audit(start, n as u64, micro)).await?;
+            events.push((tenant, expired_audit(start, n as u64, micro)));
             total += n as u64;
+        }
+        sqlx::query("DELETE FROM mh_budget_reservation WHERE id IN (SELECT id FROM mh_budget_reservation WHERE lapsed_at <= $1 FOR UPDATE SKIP LOCKED)")
+            .bind(now - memhouse_core::economics::LAPSED_KEPT)
+            .execute(&mut *tx)
+            .await?;
+        // After every period row: an audit event takes the log's lock until the commit, and a
+        // reservation takes its period first and that lock second.
+        for (tenant, audit) in &events {
+            self.audit_in(&mut tx, tenant, audit).await?;
         }
         tx.commit().await?;
         Ok(total)
@@ -458,23 +497,25 @@ impl PgStore {
         Ok(set)
     }
 
-    pub(crate) async fn enrich_due(&self, tenant: &str) -> anyhow::Result<u64> {
-        Ok(sqlx::query("UPDATE mh_enrich_job SET run_after = now() WHERE tenant = $1 AND status = 'pending' AND deferred_reason IS NOT NULL AND run_after > now()")
-            .bind(tenant)
-            .execute(&self.pool)
-            .await?
-            .rows_affected())
-    }
-
-    pub(crate) async fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str) -> anyhow::Result<()> {
+    pub(crate) async fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let Some(tenant): Option<String> = sqlx::query_scalar("SELECT tenant FROM mh_enrich_job WHERE id = $1").bind(id).fetch_optional(&mut *tx).await? else { return Ok(()) };
+        // The lock a budget change holds: this is wholly before one, which then makes the job
+        // due, or wholly after it, and reads what it wrote.
+        sqlx::query(BUDGET_LOCK).bind(&tenant).execute(&mut *tx).await?;
         sqlx::query(
-            "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = greatest(attempts - 1, 0), run_after = $2, deferred_reason = $3 WHERE id = $1 AND status = 'running'",
+            "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = greatest(attempts - 1, 0), deferred_reason = $3, \
+               run_after = CASE WHEN (SELECT updated_at FROM mh_tenant_budget WHERE tenant = $4) IS DISTINCT FROM $5 THEN now() ELSE $2 END \
+             WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(until)
         .bind(reason)
-        .execute(&self.pool)
+        .bind(&tenant)
+        .bind(budget_at)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

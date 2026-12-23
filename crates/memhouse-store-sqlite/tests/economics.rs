@@ -657,3 +657,67 @@ fn two_writers_cannot_both_take_the_last_room() {
     let period = rt.block_on(first.budget_period(T, start)).unwrap().unwrap();
     assert_eq!(period.refused_calls, 66);
 }
+
+/// A settlement the store does not take keeps the call's real cost: the next flush settles it,
+/// not the reservation's timeout with its estimate.
+#[tokio::test]
+async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memhouse.db");
+    // The provider is the only one that knows the price: 0.01 is reserved, 0.8 is charged.
+    let mut cfg = capped(5.0, 80, 90);
+    cfg.budgets.unpriced_call_usd = 0.01;
+    let (e, _) = engine_at(&path, cfg).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TRIGGER away BEFORE DELETE ON mh_budget_reservation BEGIN SELECT RAISE(ABORT, 'away'); END").unwrap();
+    struct Dear;
+    #[async_trait::async_trait]
+    impl ChatModel for Dear {
+        fn id(&self) -> String {
+            "test:dear".into()
+        }
+        async fn chat(&self, _: &str, _: &str) -> anyhow::Result<(String, LlmUsage)> {
+            Ok(("{}".into(), LlmUsage { prompt_tokens: 10, completion_tokens: 10, cost_usd: Some(0.8), cost_reported: true, ..Default::default() }))
+        }
+    }
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich" };
+    let chat: Arc<dyn ChatModel> = Arc::new(Dear);
+    e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
+    let s = e.budget_state(T).await.unwrap().spend;
+    assert_eq!((s.spent_usd, s.reserved_usd), (0.0, 0.01));
+    e.usage_flush().await.unwrap();
+    assert!(e.meter.unwritten(), "the settlement was given up");
+    raw.execute_batch("DROP TRIGGER away").unwrap();
+    e.usage_flush().await.unwrap();
+    let s = e.budget_state(T).await.unwrap().spend;
+    assert_eq!((s.spent_usd, s.reserved_usd, s.calls), (0.8, 0.0, 1));
+    assert!(!e.meter.unwritten());
+}
+
+/// A repeated request gets the answer it got, also when the write it repeats filled the quota;
+/// a preview of a tenant's erasure clears no count; and a window that ends before it starts is
+/// refused, also within one hour.
+#[tokio::test]
+async fn a_repeated_request_is_answered_at_the_quota_and_a_preview_forgets_no_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = false;
+    cfg.budgets.max_records = 1;
+    let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
+    let keyed = RememberRequest { request_key: Some("k-1".into()), ..remember("user:q", "Dana is a nurse at the city hospital.", "agent:a") };
+    let first = e.remember(keyed.clone()).await.unwrap();
+    assert_eq!(e.remember(keyed).await.unwrap().id, first.id);
+    let other = RememberRequest { request_key: Some("k-2".into()), ..remember("user:q", "The office is on the third floor.", "agent:a") };
+    assert_eq!(coded(&e.remember(other).await.unwrap_err()), Some(ErrorCode::QuotaExceeded));
+
+    let counted = e.meter.pending();
+    let all = |dry_run: bool| ForgetRequest { all: true, dry_run, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() };
+    e.forget_by(all(true)).await.unwrap();
+    assert!(e.meter.pending() > counted, "the preview cleared the tenant's counts");
+    e.forget_by(all(false)).await.unwrap();
+    assert_eq!(e.meter.pending(), 0, "an erased tenant's counts are still to be written");
+
+    let at = |s: &str| Some(s.parse().unwrap());
+    let backwards = UsageQuery { from: at("2026-12-14T10:45:00Z"), to: at("2026-12-14T10:30:00Z"), ..Default::default() };
+    assert_eq!(coded(&e.usage_report(T, &backwards).await.unwrap_err()), Some(ErrorCode::InvalidRequest));
+}

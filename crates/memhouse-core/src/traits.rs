@@ -553,7 +553,8 @@ pub trait Store: Send + Sync {
     }
     /// Change a tenant's budget. In one transaction: the budget as it is now is read, the
     /// change applied ([`crate::economics::BudgetChange::apply`]), its audit event written,
-    /// and the marks of the period the change is made in cleared.
+    /// the marks of the period the change is made in cleared, and the tenant's deferred
+    /// enrichment jobs made due (each keeps its reason until it is claimed).
     async fn budget_set(&self, _change: &crate::economics::BudgetChange) -> anyhow::Result<crate::economics::TenantBudget> {
         anyhow::bail!("this store keeps no budgets")
     }
@@ -568,6 +569,10 @@ pub trait Store: Send + Sync {
     async fn budget_reserved(&self, _tenant: &str, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<i64> {
         anyhow::bail!("this store keeps no budgets")
     }
+    /// The open reservations of a period, summed per tenant that has any, micro-USD.
+    async fn budget_reserved_all(&self, _period_start: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Vec<(String, i64)>> {
+        anyhow::bail!("this store keeps no budgets")
+    }
     /// Reserve the cost of a model call against the tenant's period (ECON-06). In one
     /// transaction, under a lock on the tenant's period row: the tenant's budget, the period's
     /// spend and its open reservations are read, [`crate::economics::decide`] decides, the
@@ -578,12 +583,15 @@ pub trait Store: Send + Sync {
     }
     /// End a reservation: remove it and add what the call cost to the spend of the period it
     /// was reserved in (also when that period has ended meanwhile), in one transaction.
-    /// False when the reservation is gone: it had lapsed and was charged in full.
+    /// A reservation that had lapsed is settled too: the charge in full is replaced by what the
+    /// call cost, with an audit event ([`crate::economics::late_audit`]). False when the
+    /// reservation is gone: it was settled already, or lapsed longer ago than
+    /// [`crate::economics::LAPSED_KEPT`].
     async fn budget_settle(&self, _id: Uuid, _how: crate::economics::Settlement) -> anyhow::Result<bool> {
         anyhow::bail!("this store keeps no budgets")
     }
-    /// Charge in full and remove the reservations that lapsed before `now`, each tenant's
-    /// with one audit event ([`crate::economics::expired_audit`]) in the same transaction.
+    /// Charge in full the reservations that lapsed before `now`, once each: they are no longer
+    /// open, and are removed after [`crate::economics::LAPSED_KEPT`]. Each tenant's with one audit event ([`crate::economics::expired_audit`]) in the same transaction.
     /// Returns how many.
     async fn budget_expire(&self, _now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
         anyhow::bail!("this store keeps no budgets")
@@ -656,12 +664,10 @@ pub trait Store: Send + Sync {
     }
     /// Put a claimed enrichment job back to wait until `until`, with the reason on its row
     /// (ECON-06). It is not a failed attempt: the attempt the claim counted is taken back.
-    async fn enrich_defer(&self, _id: i64, _until: chrono::DateTime<chrono::Utc>, _reason: &str) -> anyhow::Result<()> {
-        anyhow::bail!("this store cannot defer an enrichment job")
-    }
-    /// Make the tenant's deferred enrichment jobs due now (a budget or quota was raised).
-    /// Each keeps its reason until it is claimed. Returns how many.
-    async fn enrich_resume(&self, _tenant: &str) -> anyhow::Result<u64> {
+    /// `budget_at` is the `updated_at` of the tenant's budget the refusal was decided on (none:
+    /// it had none of its own). When the budget has changed since, the job is due at once: a
+    /// change does not see a job that is still running. In one order with [`Store::budget_set`].
+    async fn enrich_defer(&self, _id: i64, _until: chrono::DateTime<chrono::Utc>, _reason: &str, _budget_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()> {
         anyhow::bail!("this store cannot defer an enrichment job")
     }
     async fn signing_key(&self, _kid: &str) -> anyhow::Result<Option<Vec<u8>>> {

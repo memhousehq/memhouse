@@ -193,8 +193,8 @@ impl ChatClassifier {
         match self.read(within, text, lang).await {
             Read::Answer(c) => c,
             Read::Unusable => lang.classify_text(text, kind),
-            // The rules are the floor of the gate: they read every statement the budget
-            // keeps from the model, and the record says so.
+            // The gate runs without the model: the rules read every statement the budget keeps
+            // from it, and the record says so.
             Read::Refused(why) => {
                 let rules = lang.classify_text(text, kind);
                 Classification { reason: format!("{} (model not asked: budget {why})", rules.reason), ..rules }

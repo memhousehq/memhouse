@@ -9,7 +9,7 @@ use crate::util::*;
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
 use memhouse_core::economics::{
-    decide, expired_audit, BudgetChange, BudgetPeriod, Limit, Mark, ReserveOutcome, ReserveRequest, Settlement, StorageSample, TenantBudget, UsageDelta,
+    decide, expired_audit, late_audit, BudgetChange, BudgetPeriod, Limit, Mark, ReserveOutcome, ReserveRequest, Settlement, StorageSample, TenantBudget, UsageDelta,
 };
 use memhouse_core::intake::AuditEntry;
 use rusqlite::{params, Connection, Row, TransactionBehavior};
@@ -173,6 +173,13 @@ impl SqliteStore {
             "UPDATE mh_budget_period SET soft_at = NULL, deferred_at = NULL, lowered_at = NULL, capped_at = NULL, quota_at = NULL WHERE tenant = ?1 AND period_start = ?2",
             params![change.tenant, us(change.period_start)],
         )?;
+        // The jobs the old limits put back are due now, under the new ones: with the change or
+        // not at all.
+        exec(
+            &tx,
+            "UPDATE mh_enrich_job SET run_after = ?2 WHERE tenant = ?1 AND status = 'pending' AND deferred_reason IS NOT NULL AND run_after > ?2",
+            params![change.tenant, now()],
+        )?;
         audit(&tx, &change.tenant, &a)?;
         tx.commit()?;
         Ok(new)
@@ -187,10 +194,22 @@ impl SqliteStore {
     }
 
     pub(crate) fn budget_reserved_sum(&self, tenant: &str, start: DateTime<Utc>) -> anyhow::Result<i64> {
-        Ok(first(&self.read(), "SELECT coalesce(sum(amount_micro_usd), 0) FROM mh_budget_reservation WHERE tenant = ?1 AND period_start = ?2", params![tenant, us(start)], |r| {
-            Ok(r.get(0)?)
-        })?
+        Ok(first(
+            &self.read(),
+            "SELECT coalesce(sum(amount_micro_usd), 0) FROM mh_budget_reservation WHERE tenant = ?1 AND period_start = ?2 AND lapsed_at IS NULL",
+            params![tenant, us(start)],
+            |r| Ok(r.get(0)?),
+        )?
         .unwrap_or(0))
+    }
+
+    pub(crate) fn budget_reserved_sums(&self, start: DateTime<Utc>) -> anyhow::Result<Vec<(String, i64)>> {
+        rows(
+            &self.read(),
+            "SELECT tenant, sum(amount_micro_usd) FROM mh_budget_reservation WHERE period_start = ?1 AND lapsed_at IS NULL GROUP BY tenant ORDER BY tenant",
+            [us(start)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     pub(crate) fn budget_take(&self, req: &ReserveRequest) -> anyhow::Result<ReserveOutcome> {
@@ -203,7 +222,7 @@ impl SqliteStore {
         let budget = first(&tx, "SELECT * FROM mh_tenant_budget WHERE tenant = ?1", [req.tenant.as_str()], budget_of)?;
         let reserved: i64 = first(
             &tx,
-            "SELECT coalesce(sum(amount_micro_usd), 0) FROM mh_budget_reservation WHERE tenant = ?1 AND period_start = ?2",
+            "SELECT coalesce(sum(amount_micro_usd), 0) FROM mh_budget_reservation WHERE tenant = ?1 AND period_start = ?2 AND lapsed_at IS NULL",
             params![req.tenant, us(req.period_start)],
             |r| Ok(r.get(0)?),
         )?
@@ -234,17 +253,22 @@ impl SqliteStore {
             spent_micro_usd: period.spent_micro_usd,
             reserved_micro_usd: reserved + if held { req.amount_micro_usd } else { 0 },
             marked,
+            budget_at: budget.map(|b| b.updated_at),
         })
     }
 
     pub(crate) fn budget_end(&self, id: Uuid, how: Settlement) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some((tenant, start)): Option<(String, i64)> =
-            first(&tx, "SELECT tenant, period_start FROM mh_budget_reservation WHERE id = ?1", [id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+        let Some((tenant, start, amount, lapsed)): Option<(String, i64, i64, bool)> =
+            first(&tx, "SELECT tenant, period_start, amount_micro_usd, lapsed_at IS NOT NULL FROM mh_budget_reservation WHERE id = ?1", [id.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
         else {
             return Ok(false);
         };
+        // It had lapsed and was charged in full: that charge is taken back for the real one.
+        let undone = if lapsed { amount } else { 0 };
         exec(&tx, "DELETE FROM mh_budget_reservation WHERE id = ?1", [id.to_string()])?;
         // The period it was reserved in, also when that period has ended since.
         let (micro, calls, unpriced, failed) = match how {
@@ -253,26 +277,33 @@ impl SqliteStore {
         };
         let n = exec(
             &tx,
-            "UPDATE mh_budget_period SET spent_micro_usd = spent_micro_usd + ?3, calls = calls + ?4, unpriced_calls = unpriced_calls + ?5, failed_calls = failed_calls + ?6 \
+            "UPDATE mh_budget_period SET spent_micro_usd = spent_micro_usd - ?7 + ?3, expired_micro_usd = expired_micro_usd - ?7, calls = calls + ?4, \
+             unpriced_calls = unpriced_calls + ?5, failed_calls = failed_calls + ?6 \
              WHERE tenant = ?1 AND period_start = ?2",
-            params![tenant, start, micro, calls, unpriced, failed],
+            params![tenant, start, micro, calls, unpriced, failed, undone],
         )?;
         anyhow::ensure!(n == 1, "a reservation's period row is missing: the spend was not counted");
+        if lapsed {
+            audit(&tx, &tenant, &late_audit(at(start), amount, micro))?;
+        }
         tx.commit()?;
         Ok(true)
     }
 
     pub(crate) fn budget_lapse(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
         // Asked on every flush of every process: the file's write lock is taken only when a
-        // reservation has lapsed. What is charged is read again under that lock.
-        if first(&self.read(), "SELECT 1 FROM mh_budget_reservation WHERE expires_at <= ?1 LIMIT 1", [us(now)], |_| Ok(()))?.is_none() {
+        // reservation has lapsed, or one that did is old enough to go. What is charged is read
+        // again under that lock.
+        let old = us(now - memhouse_core::economics::LAPSED_KEPT);
+        let due = "SELECT 1 FROM mh_budget_reservation WHERE expires_at <= ?1 AND (lapsed_at IS NULL OR lapsed_at <= ?2) LIMIT 1";
+        if first(&self.read(), due, [us(now), old], |_| Ok(()))?.is_none() {
             return Ok(0);
         }
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let gone: Vec<(String, i64, i64, i64)> = rows(
             &tx,
-            "SELECT tenant, period_start, count(*), sum(amount_micro_usd) FROM mh_budget_reservation WHERE expires_at <= ?1 GROUP BY 1, 2 ORDER BY 1, 2",
+            "SELECT tenant, period_start, count(*), sum(amount_micro_usd) FROM mh_budget_reservation WHERE expires_at <= ?1 AND lapsed_at IS NULL GROUP BY 1, 2 ORDER BY 1, 2",
             [us(now)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
@@ -286,10 +317,15 @@ impl SqliteStore {
                 params![tenant, start, micro],
             )?;
             anyhow::ensure!(changed == 1, "a lapsed reservation's period row is missing: nothing was changed");
-            exec(&tx, "DELETE FROM mh_budget_reservation WHERE tenant = ?1 AND period_start = ?2 AND expires_at <= ?3", params![tenant, start, us(now)])?;
+            exec(
+                &tx,
+                "UPDATE mh_budget_reservation SET lapsed_at = ?3 WHERE tenant = ?1 AND period_start = ?2 AND expires_at <= ?3 AND lapsed_at IS NULL",
+                params![tenant, start, us(now)],
+            )?;
             audit(&tx, &tenant, &expired_audit(at(start), n as u64, micro))?;
             total += n as u64;
         }
+        exec(&tx, "DELETE FROM mh_budget_reservation WHERE lapsed_at <= ?1", [old])?;
         tx.commit()?;
         Ok(total)
     }
@@ -306,20 +342,14 @@ impl SqliteStore {
         Ok(set)
     }
 
-    pub(crate) fn enrich_due(&self, tenant: &str) -> anyhow::Result<u64> {
-        let now = now();
+    pub(crate) fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        // A budget changed since the refusal: the job is tried again now, under the new one.
         exec(
             &self.conn(),
-            "UPDATE mh_enrich_job SET run_after = ?2 WHERE tenant = ?1 AND status = 'pending' AND deferred_reason IS NOT NULL AND run_after > ?2",
-            params![tenant, now],
-        )
-    }
-
-    pub(crate) fn enrich_put_back(&self, id: i64, until: DateTime<Utc>, reason: &str) -> anyhow::Result<()> {
-        exec(
-            &self.conn(),
-            "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = max(attempts - 1, 0), run_after = ?2, deferred_reason = ?3 WHERE id = ?1 AND status = 'running'",
-            params![id, us(until), reason],
+            "UPDATE mh_enrich_job SET status = 'pending', locked_until = NULL, attempts = max(attempts - 1, 0), deferred_reason = ?3, \
+               run_after = CASE WHEN (SELECT b.updated_at FROM mh_tenant_budget b WHERE b.tenant = mh_enrich_job.tenant) IS NOT ?4 THEN ?5 ELSE ?2 END \
+             WHERE id = ?1 AND status = 'running'",
+            params![id, us(until), reason, budget_at.map(us), now()],
         )?;
         Ok(())
     }
