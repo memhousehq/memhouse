@@ -173,8 +173,9 @@ At the cap:
   its row (`mh_enrich_job.deferred_reason`); `enrich/status` and `GET /v1/usage` count it as
   `deferred`. Its rounds are stored and recalled meanwhile, as they are before any extraction.
   A session whose answer is in the extraction cache, or that is too short for a model, is
-  completed as ever: neither costs anything. When the budget is raised, the waiting jobs are
-  made due at once.
+  completed as ever: neither costs anything. A budget change makes the waiting
+  jobs due in the same transaction, and a job that was running meanwhile is due as soon as it is
+  put back.
 - **The write gate's model classifier** (`intake.classifier = "llm"` or `"tiered"`) is not
   asked. The rules read the statement instead, and the record's `reason` says so. See below.
 - **Recall, writes, deletion and everything else** do not call a chat model and are not
@@ -194,7 +195,7 @@ and its *chat models*. It is not consulted by, and cannot stop:
 | The injection screen and quarantine | rules of the language packs; no model |
 | Redaction of personal data and secrets | deterministic detectors; no model |
 | Labels, denied labels, type gates, access checks | decided from the policy and the principal; no model |
-| The statement gate (plans and guesses are held) | **the rules are its floor**. A model classifier can only add to them: a statement the rules hold stays held whatever a model reads. When the budget keeps the model from being asked, the rules read the statement, as they do when the model is down. So the gate runs on every write; what is lost at the cap is the model's extra reading, never the gate |
+| The statement gate (plans and guesses are held) | **the rules are its fallback**. When the budget keeps a model classifier from being asked, the rules read the statement, as they do when the model is down. So the gate runs on every write; what is lost at the cap is the model's reading, never the gate. (A model that does answer is taken at its word, also where the rules would have held the statement) |
 | The audit log | written with each change, in its transaction |
 | Retention, deletion requests and their certificates, legal holds | database work; no model |
 
@@ -223,7 +224,10 @@ the cap is enforced against does not go through the meter:
    transaction. A call that failed is settled at nothing.
 
 The largest cost of a call, with a configured price: the prompt at one token per byte (a token
-is never less than a byte, so this cannot be under) plus the answer at its `max_tokens`.
+is never less than a byte, so this cannot be under) plus the answer at the token limit of the
+request as it is sent: `max_tokens`, or what the model table's `extra` puts in its place
+(`max_tokens`, `max_completion_tokens`, times `n` answers). A request without any limit has no
+largest cost and is reserved like one without a price.
 Without a configured price: `[budgets] unpriced_call_usd` (0.01).
 
 **The bound.** Settled plus reserved spend never exceeds the cap. So:
@@ -244,9 +248,15 @@ Without a configured price: `[budgets] unpriced_call_usd` (0.01).
 
 **A process that dies between a call and its settlement** leaves a reservation. It keeps
 counting against the cap, and after `[budgets] reservation_timeout_secs` (900) the next flush
-of any process **charges it in full** and removes it, with an audit event
+of any process **charges it in full**, with an audit event
 (`budget.reservation_expired`); `GET /v1/usage` shows the amount as `expired_usd`. Charged, not
 released: the call may have been made, and the budget must never be under what was spent.
+
+**A settlement the database does not take** is kept in the process with what the call really
+cost, and tried again with each flush; the reservation stands until then. A settlement that
+comes after the reservation lapsed (a call slower than the timeout) replaces the charge in full
+by the real cost, with an audit event (`budget.reservation_settled_late`), for a day after the
+lapse. What a process still held when it died stays charged at the reservation.
 
 **A call that straddles the end of a period** is spend of the period it was reserved in.
 
@@ -259,7 +269,8 @@ deletion and every governance step run as they do without a budget.
 At `max_records` or `max_bytes`, **new writes are refused** with `507 quota_exceeded`:
 `remember`, `ingest`, `revise` (a revision is a new version beside the old one) and `promote`.
 The first refusal of a period is audited (`budget.quota_reached`, with the counts); every
-refusal is counted in the meter and in `memhouse_quota_refusals_total`.
+refusal is counted in the meter and in `memhouse_quota_refusals_total`. A request repeated with
+its `Idempotency-Key` gets the answer it got before, also when that write filled the quota.
 
 Recall, `forget`, erasure and every governance step work at the quota. A deletion frees room at
 once, and so does a raised quota.

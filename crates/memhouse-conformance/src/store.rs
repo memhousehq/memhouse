@@ -1853,8 +1853,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     }
                 }
                 let reserved = store.budget_reserved(&econ, start).await?;
+                anyhow::ensure!(granted.len() == 3, "{} of 8 reservations of 300 were granted under a cap of 1000, not 3 ({reserved} reserved)", granted.len());
+                anyhow::ensure!(store.budget_reserved_all(start).await?.contains(&(econ.clone(), reserved)), "the sums of every tenant do not hold this one's {reserved}");
                 let period = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("no period row was written"))?;
-                let fits = granted.len() == 3 && reserved == 900 && period.refused_calls == 5 && period.spent_micro_usd == 0;
+                let fits = reserved == 900 && period.refused_calls == 5 && period.spent_micro_usd == 0;
                 // The cap was reached once: one mark, one audit event, however many refusals.
                 let marked =
                     period.capped_at.is_some() && period.soft_at.is_some() && events(econ.clone(), "budget.cap_reached").await? == 1 && events(econ.clone(), "budget.soft_threshold").await? == 1;
@@ -1895,22 +1897,30 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "budget_reservation_lapses_and_keeps_its_period",
-            "a reservation that is never settled is charged in full when it lapses, with one audit event, and settling it afterwards changes nothing; a reservation settled after its period ended is charged to the period it was made in",
+            "a reservation that is never settled is charged in full when it lapses, with one audit event; settled late, that charge is replaced by what the call cost, with an audit event, once; its row is gone after a day; a reservation settled after its period ended is charged to the period it was made in",
             async {
                 let lapse = format!("{econ}-lapse");
                 let (gone, kept) = (reserve(&lapse, 200, WorkClass::Required, now - Duration::seconds(1)), reserve(&lapse, 300, WorkClass::Required, later));
                 anyhow::ensure!(store.budget_reserve(&gone).await?.granted && store.budget_reserve(&kept).await?.granted, "the reservations were refused");
                 let charged = store.budget_expire(now).await?;
                 let p = store.budget_period(&lapse, start).await?.ok_or_else(|| anyhow::anyhow!("no period row"))?;
-                let late = store.budget_settle(gone.id, Settlement::Spent { micro_usd: 5, priced: true }).await?;
+                let once = store.budget_expire(now).await? == 0 && store.budget_reserved(&lapse, start).await? == 300;
+                // It cost more than was reserved, and only the settlement knows it.
+                let late = store.budget_settle(gone.id, Settlement::Spent { micro_usd: 450, priced: true }).await?;
+                let twice = store.budget_settle(gone.id, Settlement::Spent { micro_usd: 450, priced: true }).await?;
                 let after = store.budget_period(&lapse, start).await?.ok_or_else(|| anyhow::anyhow!("no period row"))?;
                 let lapsed = charged >= 1
                     && (p.spent_micro_usd, p.expired_micro_usd) == (200, 200)
-                    && store.budget_reserved(&lapse, start).await? == 300
-                    && !late
-                    && after == p
+                    && once
+                    && (late, twice) == (true, false)
+                    && (after.spent_micro_usd, after.expired_micro_usd, after.calls) == (450, 0, p.calls + 1)
                     && events(lapse.clone(), "budget.reservation_expired").await? == 1
-                    && store.budget_expire(now).await? == 0;
+                    && events(lapse.clone(), "budget.reservation_settled_late").await? == 1;
+                let old = reserve(&lapse, 10, WorkClass::Required, now - LAPSED_KEPT * 2);
+                anyhow::ensure!(store.budget_reserve(&old).await?.granted, "the third reservation was refused");
+                store.budget_expire(now - LAPSED_KEPT * 2).await?;
+                store.budget_expire(now).await?;
+                let removed = !store.budget_settle(old.id, Settlement::Failed).await?;
                 // The call straddles the end of its period: settled when the next has begun,
                 // it is spend of the period it was reserved in, and the new period starts at 0.
                 let mut early = reserve(&lapse, 100, WorkClass::Required, later + Duration::days(40));
@@ -1919,8 +1929,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 store.budget_settle(early.id, Settlement::Spent { micro_usd: 70, priced: true }).await?;
                 let old = store.budget_period(&lapse, early.period_start).await?.map(|p| p.spent_micro_usd);
                 let new = store.budget_period(&lapse, start).await?.map(|p| p.spent_micro_usd);
-                let straddled = old == Some(70) && new == Some(200);
-                Ok(unless(lapsed && straddled, || format!("lapsed and charged once: {lapsed} ({charged} charged, period {p:?}); the earlier period charged: {straddled} ({old:?}, {new:?})")))
+                let straddled = old == Some(70) && new == Some(460);
+                Ok(unless(lapsed && removed && straddled, || format!("lapsed, charged once and put right by a late settlement: {lapsed} ({charged} charged, period {p:?}, then {after:?}); removed after a day: {removed}; the earlier period charged: {straddled} ({old:?}, {new:?})")))
             }
             .await,
         );
@@ -2005,14 +2015,14 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     let id = store.enrich_enqueue(t, subject, "s-econ", &[first.id]).await?;
                     let claimed = store.enrich_claim_for(t, subject, 1, 60).await?;
                     anyhow::ensure!(claimed.len() == 1 && claimed[0].id == id && claimed[0].attempts == 1, "the job was not claimed: {claimed:?}");
-                    store.enrich_defer(id, until, "the tenant's model budget for the period is used up").await?;
+                    store.enrich_defer(id, until, "the tenant's model budget for the period is used up", None).await?;
                     ids.push(id);
                 }
                 let st = store.enrich_status(t, Some(waits)).await?;
                 let waiting = (st.deferred, st.pending, st.running, st.failed) == (1, 0, 0, 0) && store.enrich_claim_for(t, waits, 1, 60).await?.is_empty();
                 // Putting back a job that is not claimed changes nothing: it stays deferred
                 // until its own time.
-                store.enrich_defer(ids[0], now - Duration::hours(1), "x").await?;
+                store.enrich_defer(ids[0], now - Duration::hours(1), "x", None).await?;
                 let unchanged = store.enrich_claim_for(t, waits, 1, 60).await?.is_empty() && store.enrich_status(t, Some(waits)).await?.deferred == 1;
                 // Due: claimed again, as its first attempt, and no longer counted as deferred.
                 let again = store.enrich_claim_for(t, due, 1, 60).await?;
@@ -2023,7 +2033,47 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             .await,
         );
-        for tenant in [&other, &format!("{econ}-lapse"), &format!("{econ}-free")] {
+        r.outcome(
+            "budget_change_wakes_deferred_jobs",
+            "a budget change makes the tenant's deferred extraction jobs due in its own transaction; a job that was running during the change, and is put back for a refusal under the old budget, is due at once; one refused under the budget in force waits",
+            async {
+                let wake = format!("{econ}-wake");
+                let claim = |subject: &'static str| {
+                    let (store, wake) = (store.clone(), wake.clone());
+                    async move {
+                        store.enrich_enqueue(&wake, subject, "s-econ", &[first.id]).await?;
+                        store.enrich_claim_for(&wake, subject, 1, 60).await?.pop().map(|j| j.id).ok_or_else(|| anyhow::anyhow!("the job of {subject} was not claimed"))
+                    }
+                };
+                let due = |subject: &'static str| {
+                    let (store, wake) = (store.clone(), wake.clone());
+                    async move { anyhow::Ok(store.enrich_claim_for(&wake, subject, 1, 60).await?.len() == 1) }
+                };
+                let until = now + Duration::hours(2);
+                store.enrich_defer(claim("kit:wake-waits").await?, until, "cap", None).await?;
+                let running = claim("kit:wake-runs").await?;
+                let change = BudgetChange {
+                    tenant: wake.clone(),
+                    spend: Some(Limit::Capped(5000)),
+                    records: None,
+                    bytes: None,
+                    by: "ops-1".into(),
+                    reason: "kit raise".into(),
+                    at: now,
+                    period_start: start,
+                };
+                store.budget_set(&change).await?;
+                let woken = due("kit:wake-waits").await?;
+                store.enrich_defer(running, until, "cap", None).await?;
+                let noticed = due("kit:wake-runs").await?;
+                let in_force = store.budget_get(&wake).await?.map(|b| b.updated_at);
+                store.enrich_defer(claim("kit:wake-later").await?, until, "cap", in_force).await?;
+                let waits = !due("kit:wake-later").await?;
+                Ok(unless(woken && noticed && waits, || format!("a waiting job made due: {woken}; a running one put back as due: {noticed}; one refused under the budget in force waits: {waits}")))
+            }
+            .await,
+        );
+        for tenant in [&other, &format!("{econ}-lapse"), &format!("{econ}-free"), &format!("{econ}-wake")] {
             let _ = e
                 .forget_by(ForgetRequest {
                     tenant: Some(tenant.to_string()),

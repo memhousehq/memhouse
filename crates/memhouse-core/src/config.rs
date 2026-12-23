@@ -1080,6 +1080,18 @@ impl Config {
         anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
         anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
         anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
+        for (table, m) in [
+            ("llm", self.llm.as_ref()),
+            ("intake.llm", Some(&self.intake.llm)),
+            ("intake.large_llm", Some(&self.intake.large_llm)),
+            ("enrich.llm", Some(&self.enrich.llm)),
+            ("enrich.large_llm", Some(&self.enrich.large_llm)),
+        ] {
+            let Some(m) = m else { continue };
+            for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
+                anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
+            }
+        }
         let p = &self.providers;
         anyhow::ensure!(p.interval_secs >= 10, "providers.interval_secs is at least 10");
         anyhow::ensure!((1..=1000).contains(&p.page_size), "providers.page_size is between 1 and 1000");

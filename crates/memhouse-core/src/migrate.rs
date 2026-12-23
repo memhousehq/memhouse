@@ -353,7 +353,16 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "budget_reservation",
-        cols: &[("id", Uuid), ("tenant", Text), ("period_start", Time), ("amount_micro_usd", Int), ("purpose", Text), ("created_at", Time), ("expires_at", Time)],
+        cols: &[
+            ("id", Uuid),
+            ("tenant", Text),
+            ("period_start", Time),
+            ("amount_micro_usd", Int),
+            ("purpose", Text),
+            ("created_at", Time),
+            ("expires_at", Time),
+            ("lapsed_at", Time),
+        ],
         key: &["id"],
         serial: false,
     },

@@ -103,7 +103,7 @@ async fn everything_moves_to_another_file_by_record_hash() {
         let jobs = target.enrich_status(TENANT, None).await.unwrap();
         assert_eq!((jobs.pending, jobs.deferred), (1, 1));
         // So do the tenant's budget, its spend of the period and the reservation in flight.
-        let (start, _) = memhouse_core::economics::PeriodKind::Month.bounds(chrono::Utc::now());
+        let start = seeded.period_start;
         let budget = target.budget_get(TENANT).await.unwrap().unwrap();
         assert_eq!((budget.spend, budget.records), (memhouse_core::economics::Limit::Capped(5_000_000), memhouse_core::economics::Limit::Capped(1_000_000)));
         let period = target.budget_period(TENANT, start).await.unwrap().unwrap();

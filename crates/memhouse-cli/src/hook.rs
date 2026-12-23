@@ -167,6 +167,7 @@ async fn file_hook(cfg_path: &Option<PathBuf>, event: HookEvent, a: &FileArgs, f
 /// Run a hook command. The three hooks always succeed (fail open): what went wrong is one
 /// line on stderr. Only the installer reports an error as a command does.
 pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()> {
+    let began = std::time::Instant::now();
     let (result, format, timeout_ms) = match &cmd {
         HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => {
             let event = if matches!(cmd, HookCmd::FileOpened(_)) { HookEvent::FileOpened } else { HookEvent::FileEdited };
@@ -189,7 +190,6 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
         }
         HookCmd::InstallGit { repo, subject, key_file, agent, print } => return install_git(cfg_path, repo.as_deref(), subject.as_deref(), key_file.as_deref(), agent, *print),
     };
-    let _ = timeout_ms;
     let (stdout, stderr) = hook::fail_open(result, format);
     if let Some(e) = stderr {
         eprintln!("{e}");
@@ -197,8 +197,15 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
     if !stdout.is_empty() {
         println!("{stdout}");
     }
+    // The hook's usage counts, in what is left of its deadline: a store that does not answer
+    // costs the counts, not the agent's time.
+    let left = std::time::Duration::from_millis(timeout_ms).saturating_sub(began.elapsed()).max(FLUSH_AT_LEAST);
+    let _ = tokio::time::timeout(left, crate::flush_usage()).await;
     Ok(())
 }
+
+/// The time a hook gives its usage counts when its deadline has passed.
+const FLUSH_AT_LEAST: std::time::Duration = std::time::Duration::from_millis(200);
 
 async fn within(ms: u64, work: impl std::future::Future<Output = anyhow::Result<String>>) -> anyhow::Result<String> {
     match tokio::time::timeout(std::time::Duration::from_millis(ms.max(1)), work).await {

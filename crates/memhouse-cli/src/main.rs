@@ -516,11 +516,12 @@ pub(crate) fn metered(eng: &memhouse_core::Engine) {
 }
 
 /// Write what this command's engines counted. Only when there is something to write: a
-/// command that counted nothing (a read of the audit log, a backup) writes nothing.
-async fn flush_usage() {
+/// command that counted nothing (a read of the audit log, a backup) writes nothing. A flush the
+/// timer of `memhouse mcp` has begun is waited for: the engine's own waits for it to end.
+pub(crate) async fn flush_usage() {
     let built = METERED.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
     for eng in built {
-        if eng.meter.pending() > 0 {
+        if eng.meter.unwritten() {
             if let Err(e) = eng.usage_flush().await {
                 eprintln!("warning: {e:#}");
             }
