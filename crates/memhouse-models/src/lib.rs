@@ -680,6 +680,16 @@ pub fn consolidation_chat(cfg: &Config) -> anyhow::Result<Option<Arc<dyn ChatMod
     Ok(Some(Arc::new(Llm::new(&cfg.consolidation.llm)?)))
 }
 
+/// That the key named for the summaries' model is there. Asked where the job starts, not in
+/// [`consolidation_chat`]: that runs for every command, and most of them never call the model.
+pub fn consolidation_key(cfg: &Config) -> anyhow::Result<()> {
+    let (on, env) = (cfg.consolidation.enabled, &cfg.consolidation.llm.api_key_env);
+    if let Some(name) = env.as_deref().filter(|_| on && api_key(env).is_none()) {
+        anyhow::bail!("[consolidation.llm] api_key_env names {name}, which is not set: set it, or remove api_key_env if the endpoint needs no key");
+    }
+    Ok(())
+}
+
 /// The large model of the last extraction tier, when `enrich.escalate` is on.
 pub fn enrich_large_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
     if !cfg.enrich.enabled || !cfg.enrich.escalate {
@@ -787,6 +797,18 @@ fn provider_error(what: &str, status: reqwest::StatusCode, body: &str) -> anyhow
 mod api_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_key_named_for_the_summaries_model_must_be_set() {
+        let mut c = Config::default();
+        c.consolidation.llm.api_key_env = Some("MEMHOUSE_TEST_NEVER_SET".into());
+        consolidation_key(&c).expect("the job is off");
+        c.consolidation.enabled = true;
+        let e = consolidation_key(&c).unwrap_err().to_string();
+        assert!(e.contains("MEMHOUSE_TEST_NEVER_SET"), "{e}");
+        c.consolidation.llm.api_key_env = None;
+        consolidation_key(&c).expect("an endpoint without a key");
+    }
 
     /// A local HTTP endpoint that answers each request with the next scripted (status, body)
     /// and records the requests it saw.

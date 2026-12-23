@@ -56,7 +56,14 @@ Answer with the text of the summary alone.";
 
 /// Whether a record is a summary written by consolidation.
 pub fn is_summary(m: &Memory) -> bool {
-    m.metadata.get(MARK).is_some_and(|v| v.is_object())
+    marks_summary(m.kind, &m.provenance, &m.metadata)
+}
+
+/// The same of a record's parts. All that the job writes is asked for, not the mark alone: a
+/// record from before the mark was reserved may use that key of its metadata for something of
+/// its own, and is an ordinary record. The stores ask the same in SQL.
+pub fn marks_summary(kind: MemoryKind, provenance: &Provenance, metadata: &serde_json::Value) -> bool {
+    kind == MemoryKind::Episodic && provenance.agent.as_deref() == Some(AGENT) && metadata[MARK]["sources"].is_number() && metadata["source_ids"].is_array()
 }
 
 /// What the sources of one summary have in common. Everything access, erasure, retention and

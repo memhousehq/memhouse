@@ -2006,7 +2006,7 @@ impl Store for PgStore {
         sqlx::raw_sql(SCHEMA_V10_DDL).execute(&self.pool).await?;
         sqlx::raw_sql(SCHEMA_V11_DDL).execute(&self.pool).await?;
         // v12 (G22): legal holds, deletion requests and job runs; then, where the configuration
-        // asks for them, monthly episodic partitions and row-level security.
+        // asks for them, monthly episodic partitions.
         self.migrate_v12().await?;
         // v13 (G23): context providers and the external-id map.
         sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
@@ -2016,6 +2016,8 @@ impl Store for PgStore {
         sqlx::raw_sql(economics::SCHEMA_V15_DDL).execute(&self.pool).await?;
         // v16 (G25): which event has which summary.
         sqlx::raw_sql(consolidation::SCHEMA_V16_DDL).execute(&self.pool).await?;
+        // Row-level security, where the configuration asks for it (G22).
+        self.rls_install().await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),

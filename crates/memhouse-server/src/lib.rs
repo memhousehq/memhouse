@@ -466,6 +466,7 @@ pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     // write nothing under MEMHOUSE_HOME for it.
     governance::check_before_serving(&engine).await?;
     check_subscription_is_local(&engine.cfg)?;
+    memhouse_models::consolidation_key(&engine.cfg)?;
     let bind = engine.cfg.server.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| anyhow::anyhow!("cannot listen on {bind}: {e}"))?;
     tracing::info!("MemHouse listening on http://{bind}");
