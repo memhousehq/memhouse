@@ -725,7 +725,7 @@ model; it never skips a governance step
 
 `memhouse serve` sends every audit event to a SIEM within seconds of its being written
 (GOV-15): as CEF over syslog, as OTLP logs, or both. Events hold identifiers, counts and hashes,
-never memory content. See [operations.md](operations.md#siem-export) for the formats and what
+and any reason a person typed, such as a reviewer's for a rejection; MemHouse puts no memory content in them. See [operations.md](operations.md#siem-export) for the formats and what
 happens when a receiver is down.
 
 | Key | Default | Notes |

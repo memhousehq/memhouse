@@ -71,6 +71,7 @@ obligations below.
 | Access by role and attributes only | subject patterns, not relationships | G27 (ReBAC) |
 | Operator paths (CLI, benchmark) bypass the authorizer | they hold the database credentials anyway; row-level security is a second line for the service's own sessions ([operations](../operations.md#row-level-security)) | — |
 
-Closed since this page was written: a policy default for how long explanations are kept (G08), the
+Closed since this page was written: a limit on how long explanations are kept (G08; one setting for
+the installation, `[telemetry] explanation_retention_days`, not part of a policy), the
 conformance kits (G15), the same governance suite on Lite, less the five checks of things only
 Postgres has (G16), and row-level security as a second line on Postgres, off by default (G22).

@@ -50,14 +50,20 @@ flowchart LR
 - With the default configuration **no data leaves your network.** Embeddings are computed locally
   and nothing calls home. The model files are downloaded once from Hugging Face; after that it can
   run air-gapped.
-- Text is redacted **before** it is embedded, stored or sent anywhere. Stored rows, vectors,
-  caches and enrichment prompts never see the raw secret.
+- What is written is redacted **before** it is embedded, stored or sent anywhere. Stored
+  memories, their vectors, caches and enrichment prompts never see the raw secret. A recall's
+  query is not a write and is not redacted: with a remote embedding endpoint it goes there as the
+  caller sent it.
 - Everything else that leaves is off until you configure it: enrichment (a session's already
   redacted text goes to the LLM endpoint you choose, which can be self-hosted, or to
-  [your own subscription](subscriptions.md)), a remote embedding endpoint (redacted text and
-  queries), [context providers](providers.md) (which read from your CRM or help desk), and the
-  export of audit events to your SIEM and of traces to your collector (identifiers and timings,
-  never content).
+  [your own subscription](subscriptions.md)), a model as the write gate's classifier
+  (`[intake] classifier = "llm"` or `"tiered"`: the redacted text of a statement goes to
+  `[intake.llm]`, and with `tiered` also to `[intake.large_llm]`, whether or not enrichment is
+  on), a remote embedding endpoint (redacted memories, and queries as they are),
+  [context providers](providers.md) (which read from your CRM or help desk), the export of traces
+  to your collector (identifiers and timings, never content), and the export of audit events to
+  your SIEM (identifiers, counts and hashes, and any reason a person typed, such as a
+  reviewer's for a rejection).
 
 ## Controls at a glance
 
@@ -602,7 +608,9 @@ OTLP logs, or both, within seconds of its being written (GOV-15: 99.9% within 60
 Sending every event is not the SIEM holding every event: syslog has no acknowledgement, so an
 event a receiver loses after it accepted the bytes is not sent again, and an event an OTLP
 collector refuses for good is skipped (named or counted in the export's status).
-The events are what the audit log holds: identifiers, counts and hashes, never memory content.
+The events are what the audit log holds: identifiers, counts and hashes. MemHouse puts no memory
+content in them, but a reason a person types, such as a reviewer's for a rejection, is kept and
+exported as typed, so it should not quote the memory.
 A receiver that is detectably down delays its events; what counts as delivered differs by protocol (only OTLP is acknowledged by the receiver). Setup, formats and limits:
 [operations.md](operations.md#siem-export). The `siem_export` check runs both receivers,
 measures the delay of every event, and takes one receiver down.
@@ -1020,7 +1028,7 @@ Short answers for vendor security reviews:
 |---|---|
 | Where is data stored? | In your own database only: Postgres, or one SQLite file on the Lite profile. |
 | Does the vendor have access? | No. It is self-hosted open source with no telemetry. |
-| Is data sent to third parties? | No by default. Only what you turn on: enrichment and remote embeddings call the endpoint you configure, context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
+| Is data sent to third parties? | No by default. Only what you turn on: enrichment, a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
 | Encryption at rest? | Through your Postgres or disk encryption. |
 | Encryption in transit? | TLS at your reverse proxy and to the database. |
 | Authentication? | Bearer API keys, compared in constant time; there is no anonymous access. |

@@ -228,7 +228,10 @@ The specs a compiled policy comes from, their approval and their activations are
 was seen before returns the stored response if the request is the same, and fails if it differs
 (CORE-06). Erasing the subject removes its keys. The key is recorded once the write is queued, so of
 two repeats sent at the same moment both can be queued; the second is then checked for
-duplicates like any other write.
+duplicates like any other write, so repeats sent at the same moment are not guaranteed to have one
+effect. One case where it shows: two of the same inferred preference count as two signals, which
+is enough to commit it at the default `[intake] preference_signals = 2`. Send a repeat after the
+first request has ended.
 
 ## Session
 

@@ -170,7 +170,7 @@ services:
     environment: { POSTGRES_USER: memhouse, POSTGRES_PASSWORD: change-me, POSTGRES_DB: memhouse }
     volumes: [pgdata:/var/lib/postgresql/data]
   memhouse:
-    image: ghcr.io/memhousehq/memhouse:2.0.0     # or `build: .` from a checkout
+    image: ghcr.io/memhousehq/memhouse:2.0.0-rc.3     # or `build: .` from a checkout
     depends_on: [db]
     ports: ["127.0.0.1:7077:7077"]
     read_only: true
@@ -678,7 +678,8 @@ otlp_headers_env = { authorization = "SIEM_TOKEN" }
 ```
 
 - An event carries what the audit log holds: the action, the actor, the tenant, the subject and
-  record identifiers, the detail and the two hashes of the chain. Never memory content.
+  record identifiers, the detail and the two hashes of the chain. MemHouse puts no memory content in it; a
+  reason a person types, such as a reviewer's for a rejection, is in the detail as typed.
 - The exporter keeps a cursor per receiver in the database and moves it when a send
   succeeded on this side. What that means differs by protocol:
   - **OTLP**: the collector answered the request with a 2xx status. This is the only one of

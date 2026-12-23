@@ -133,9 +133,9 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   seeded generator of synthetic timelines, storage and retrieval F1 with the stale-fact and
   contamination rates, a tenant's own suites, and a regression gate that refuses a policy that
   degrades them (G13, API 1.7, schema v8);
-- enrichment on the user's own subscription (done early from G33): Sign in with ChatGPT, a Claude
-  API key paid from a plan's credits, or, as a grey area, an agent's command line; on a local
-  server only ([subscriptions.md](subscriptions.md));
+- enrichment on the user's own subscription (done early from G33): Sign in with ChatGPT or,
+  as a grey area, an agent's command line, both on a local server only; or a Claude API key paid
+  from a plan's credits, which has no such limit ([subscriptions.md](subscriptions.md));
 - docs: API, configuration, operations, governance, policy, development, architecture, benchmarks.
 
 Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o), LoCoMo QA **83.9**
