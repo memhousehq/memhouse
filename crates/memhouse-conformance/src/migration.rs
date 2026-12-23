@@ -608,7 +608,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         let waiting = store.enrich_claim_for(TENANT, "user:waits", 1, 60).await?;
         anyhow::ensure!(waiting.len() == 1, "the third enrichment job was not claimed");
         let budget_at = store.budget_get(TENANT).await?.map(|b| b.updated_at);
-        store.enrich_defer(waiting[0].id, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
+        store.enrich_defer(waiting[0].id, waiting[0].attempts, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
     }
 
     // What a migration leaves behind.

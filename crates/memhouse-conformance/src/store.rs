@@ -2007,7 +2007,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "deferred_enrichment_job_waits",
-            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due",
+            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can't put the job back",
             async {
                 let (waits, due) = ("kit:econ-job-waits", "kit:econ-job-due");
                 let mut ids = vec![];
@@ -2015,20 +2015,31 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     let id = store.enrich_enqueue(t, subject, "s-econ", &[first.id]).await?;
                     let claimed = store.enrich_claim_for(t, subject, 1, 60).await?;
                     anyhow::ensure!(claimed.len() == 1 && claimed[0].id == id && claimed[0].attempts == 1, "the job was not claimed: {claimed:?}");
-                    store.enrich_defer(id, until, "the tenant's model budget for the period is used up", None).await?;
+                    store.enrich_defer(id, 1, until, "the tenant's model budget for the period is used up", None).await?;
                     ids.push(id);
                 }
                 let st = store.enrich_status(t, Some(waits)).await?;
                 let waiting = (st.deferred, st.pending, st.running, st.failed) == (1, 0, 0, 0) && store.enrich_claim_for(t, waits, 1, 60).await?.is_empty();
                 // Putting back a job that is not claimed changes nothing: it stays deferred
                 // until its own time.
-                store.enrich_defer(ids[0], now - Duration::hours(1), "x", None).await?;
+                store.enrich_defer(ids[0], 0, now - Duration::hours(1), "x", None).await?;
                 let unchanged = store.enrich_claim_for(t, waits, 1, 60).await?.is_empty() && store.enrich_status(t, Some(waits)).await?.deferred == 1;
                 // Due: claimed again, as its first attempt, and no longer counted as deferred.
                 let again = store.enrich_claim_for(t, due, 1, 60).await?;
                 let st = store.enrich_status(t, Some(due)).await?;
                 let resumed = again.len() == 1 && again[0].id == ids[1] && again[0].attempts == 1 && (st.deferred, st.running) == (0, 1);
                 store.enrich_finish(ids[1], None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+                // A worker that outlived its lease: another has claimed the job since.
+                let lost = "kit:econ-job-lost";
+                let id = store.enrich_enqueue(t, lost, "s-econ", &[first.id]).await?;
+                let stale = store.enrich_claim_for(t, lost, 1, -1).await?;
+                let current = store.enrich_claim_for(t, lost, 1, 60).await?;
+                anyhow::ensure!(stale.len() == 1 && current.len() == 1, "a job whose lease has passed was not claimed again: {stale:?}, {current:?}");
+                store.enrich_defer(id, stale[0].attempts, now - Duration::hours(1), "x", None).await?;
+                let st = store.enrich_status(t, Some(lost)).await?;
+                let fenced = (st.running, st.deferred) == (1, 0) && store.enrich_claim_for(t, lost, 1, 60).await?.is_empty();
+                store.enrich_finish(id, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+                anyhow::ensure!(fenced, "a worker whose lease had passed put back a job that another holds: {st:?}");
                 Ok(unless(waiting && unchanged && resumed, || format!("counted as deferred and not claimed: {waiting}; a job that is not claimed is not put back again: {unchanged}; claimed again when due: {resumed} ({again:?}, {st:?})")))
             }
             .await,
@@ -2050,7 +2061,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     async move { anyhow::Ok(store.enrich_claim_for(&wake, subject, 1, 60).await?.len() == 1) }
                 };
                 let until = now + Duration::hours(2);
-                store.enrich_defer(claim("kit:wake-waits").await?, until, "cap", None).await?;
+                store.enrich_defer(claim("kit:wake-waits").await?, 1, until, "cap", None).await?;
                 let running = claim("kit:wake-runs").await?;
                 let change = BudgetChange {
                     tenant: wake.clone(),
@@ -2064,10 +2075,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 };
                 store.budget_set(&change).await?;
                 let woken = due("kit:wake-waits").await?;
-                store.enrich_defer(running, until, "cap", None).await?;
+                store.enrich_defer(running, 1, until, "cap", None).await?;
                 let noticed = due("kit:wake-runs").await?;
                 let in_force = store.budget_get(&wake).await?.map(|b| b.updated_at);
-                store.enrich_defer(claim("kit:wake-later").await?, until, "cap", in_force).await?;
+                store.enrich_defer(claim("kit:wake-later").await?, 1, until, "cap", in_force).await?;
                 let waits = !due("kit:wake-later").await?;
                 Ok(unless(woken && noticed && waits, || format!("a waiting job made due: {woken}; a running one put back as due: {noticed}; one refused under the budget in force waits: {waits}")))
             }

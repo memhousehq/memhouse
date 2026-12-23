@@ -147,6 +147,11 @@ impl ChatModel for PricedChat {
     /// The price, with the answer's size as its token limit: a reservation is then at least
     /// the call's cost.
     fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
-        self.priced.then_some(memhouse_core::economics::Pricing { input_usd_per_mtok: self.price.0, output_usd_per_mtok: self.price.1, max_output_tokens: self.completion_tokens })
+        self.priced.then_some(memhouse_core::economics::Pricing {
+            input_usd_per_mtok: self.price.0,
+            output_usd_per_mtok: self.price.1,
+            added_input_bytes: 0,
+            max_output_tokens: self.completion_tokens,
+        })
     }
 }

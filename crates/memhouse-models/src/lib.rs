@@ -479,6 +479,8 @@ pub struct Llm {
 
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
+        // Again here: a configuration built in code was not read from a file and checked there.
+        cfg.check_priced()?;
         // The operator's own price for the model, when the configuration gives both parts.
         let price = cfg.input_usd_per_mtok.zip(cfg.output_usd_per_mtok);
         Ok(Llm { cfg: cfg.clone(), key: api_key(&cfg.api_key_env), http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?, price })
@@ -590,7 +592,8 @@ impl ChatModel for Llm {
     /// the call is reserved like one without a price.
     fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
         let ((input, output), max_output_tokens) = self.price.zip(self.cfg.answer_limit())?;
-        Some(memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens })
+        let added_input_bytes = self.cfg.added_input_bytes().ok()?;
+        Some(memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens, added_input_bytes })
     }
 }
 
@@ -849,11 +852,19 @@ mod api_tests {
         assert_eq!(limit(json!({ "max_completion_tokens": 3000 })), Some(3000));
         assert_eq!(limit(json!({ "max_tokens": null, "max_completion_tokens": 40 })), Some(40));
         assert_eq!(limit(json!({ "max_tokens": 100, "n": 3 })), Some(300));
-        // No limit in the request: no largest cost. A configuration with a price refuses to load
-        // (`Config::check_ranges`); a model built past that is reserved like an unpriced one.
+        // No limit in the request: no largest cost. With prices of the operator's own that is
+        // refused; with one from a table the call is reserved like an unpriced one.
         assert_eq!(limit(json!({ "max_tokens": null })), None);
-        let cfg = LlmConfig { extra: Some(json!({ "max_tokens": null })), input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..Default::default() };
-        assert!(ChatModel::pricing(&Llm::new(&cfg).unwrap()).is_none());
+        let cfg = LlmConfig { extra: Some(json!({ "max_tokens": null })), ..Default::default() };
+        assert!(ChatModel::pricing(&Llm::new(&cfg).unwrap().with_price(Some((1.0, 2.0)))).is_none());
+        let cfg = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..cfg };
+        assert!(Llm::new(&cfg).err().unwrap().to_string().contains("token limit"));
+        // What `extra` adds to the request is part of its input; a prompt it replaces is unknown.
+        let priced = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..Default::default() };
+        let with = |extra: serde_json::Value| ChatModel::pricing(&Llm::new(&LlmConfig { extra: Some(extra), ..priced.clone() }).unwrap());
+        let schema = json!({ "response_format": { "type": "json_schema", "json_schema": { "name": "facts", "schema": { "type": "object" } } } });
+        assert_eq!(with(schema.clone()).unwrap().added_input_bytes as usize, schema.to_string().len());
+        assert!(Llm::new(&LlmConfig { extra: Some(json!({ "messages": [] })), ..priced }).is_err());
     }
 
     #[test]

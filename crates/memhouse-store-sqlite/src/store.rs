@@ -1467,8 +1467,15 @@ impl Store for SqliteStore {
         Ok(st)
     }
 
-    async fn enrich_defer(&self, id: i64, until: chrono::DateTime<chrono::Utc>, reason: &str, budget_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<()> {
-        self.enrich_put_back(id, until, reason, budget_at)
+    async fn enrich_defer(
+        &self,
+        id: i64,
+        attempt: i32,
+        until: chrono::DateTime<chrono::Utc>,
+        reason: &str,
+        budget_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<()> {
+        self.enrich_put_back(id, attempt, until, reason, budget_at)
     }
 
     async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {

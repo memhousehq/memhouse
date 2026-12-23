@@ -520,7 +520,7 @@ job's outcome records its tier, confidence, rounds and calls.
 | `max_tokens` | 3000 | long sessions produce many facts; truncated output is salvaged |
 | `temperature` | 0 | |
 | `extra` | `{reasoning = {enabled = false}}` | JSON merged into every request body |
-| `input_usd_per_mtok` | none | your price for the model, in USD per million prompt tokens. With both prices set, a call's cost is known when the provider reports none (the [usage meter](economics.md#what-is-counted) then counts it as priced), and a tenant's [budget](economics.md#how-spend-is-counted-reserve-then-settle) reserves the call's largest cost before it is made. A model with both prices needs a token limit in its requests: an `extra` that removes `max_tokens` without setting `max_completion_tokens` is refused |
+| `input_usd_per_mtok` | none | your price for the model, in USD per million prompt tokens. With both prices set, a call's cost is known when the provider reports none (the [usage meter](economics.md#what-is-counted) then counts it as priced), and a tenant's [budget](economics.md#how-spend-is-counted-reserve-then-settle) reserves the call's largest cost before it is made. A model with both prices needs a token limit in its requests: an `extra` that removes `max_tokens` without setting `max_completion_tokens`, or that replaces the prompt or adds input of its own (`messages`, `system`, `tools`, ...), is refused |
 | `output_usd_per_mtok` | none | USD per million completion tokens |
 
 Both price keys are accepted on every model table (`[enrich.llm]`, `[enrich.large_llm]`,
