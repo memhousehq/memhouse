@@ -1127,7 +1127,8 @@ pub struct RecallRequest {
     pub subject: Option<String>,
     /// What you need to know, in natural language.
     pub query: String,
-    /// Number of memories to return (default `memory.default_k`, at most 200).
+    /// Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`
+    /// more for a question that asks for a count or a list, where the policy sets it.
     #[serde(default)]
     pub k: Option<usize>,
     /// Only these kinds.

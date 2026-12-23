@@ -498,4 +498,6 @@ path from 0.x data other than export and import.
     `reembed_gate` are new.
 - Language packs have a new optional list, `query.list`: what makes a question ask for a count or
   a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
-  question more excerpts.
+  question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
+  off by default) a recall that names no `k` returns that many more memories for such a
+  question.

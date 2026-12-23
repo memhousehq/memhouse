@@ -4144,8 +4144,14 @@ hosted checks; what changed:
 - **Progress (2026-12-23):** started while G25's last pull requests are in review. The
   question-shape rule is built (`[query] list` in all 24 language packs, with labelled questions in
   each test set), and `memhouse bench run --evidence` compares, without a model, which extra
-  excerpts bring such a question the evidence it lacks. Recall does not use the rule yet: what it
-  adds is chosen by that comparison.
+  excerpts bring such a question the evidence it lacks. The comparison was run on LongMemEval_S
+  (multi-session) and LoCoMo ([results](benchmarks.md#counts-and-lists)): more of the best-ranked
+  excerpts do about as well as the next from the sessions already found, and better than
+  neighbouring rounds on LongMemEval_S, so recall takes the simplest, a larger `k` for such a
+  question (`[memory] list_extra`, `ranking.list_extra` in a policy; off by default). With 15
+  excerpts instead of 10 the share of the labelled evidence held rises from 80.8% to 90.4% on
+  LongMemEval_S and from 55.2% to 64.3% on LoCoMo. Still open for this deliverable: session facts
+  as evidence, and the multi-session answer accuracy, which needs a paid run.
 
 #### G39 — Erasure that survives holds, restores and migration
 
