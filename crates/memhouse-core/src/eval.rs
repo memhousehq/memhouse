@@ -1161,6 +1161,13 @@ impl Engine {
             );
             // This subject's jobs only: a replay never extracts for another subject or tenant.
             if !self.enrich_once_for(tenant, subject, spend).await? {
+                // A model that can't be called for longer than the wait is told now, not at its
+                // end. Only once nothing can be claimed: a session with little to extract needs
+                // no model, and one that needs it was put back.
+                let left = std::time::Duration::from_secs(600).saturating_sub(start.elapsed());
+                if let Some(pause) = self.chat.as_ref().and_then(|c| c.paused()).filter(|p| *p > left) {
+                    anyhow::bail!("evaluation: the model can't be called for {} s; conversation {conversation} is not scored", pause.as_secs());
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }

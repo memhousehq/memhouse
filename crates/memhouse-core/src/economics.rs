@@ -587,6 +587,11 @@ pub struct Pricing {
     pub added_input_bytes: u32,
 }
 
+impl Pricing {
+    /// A call that costs nothing by itself: a subscription covers it.
+    pub const COVERED: Pricing = Pricing { input_usd_per_mtok: 0.0, output_usd_per_mtok: 0.0, max_output_tokens: 0, added_input_bytes: 0 };
+}
+
 /// The largest cost of one call, micro-USD: what is reserved for it.
 ///
 /// With a price, the prompt is counted at one token per byte (a token is at least a byte, so

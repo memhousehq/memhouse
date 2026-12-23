@@ -141,7 +141,7 @@ One model call per batch, through the same gate as every other call: reserved, m
 (`consolidation` in the [usage report](economics.md#what-is-counted)) and within the tenant's
 [budget](economics.md#what-happens-as-spend-nears-the-cap). It is the first work to stop: from
 `soft_pct` (80%) of the budget no batch is started until the next period. Three failed calls in a
-row end a pass.
+row end a pass, and so does the first one that says the account has no credit left.
 
 ## Audit events
 
