@@ -2080,7 +2080,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "quota_mark_and_storage_are_per_tenant",
-            "a tenant's storage is its own records and their content bytes; a mark is set once with its audit event; erasing the tenant removes its meter rows, storage samples, budget, period rows and reservations, and leaves another tenant's",
+            "a tenant's storage is its own records and their content bytes; a mark is set once with its audit event; an erasure that a legal hold keeps from completing says so and leaves the meter rows, and one that completes says so and removes them with the storage samples, budget, period rows and reservations, and leaves another tenant's",
             async {
                 let cfg2 = {
                     let mut c = cfg.clone();
@@ -2097,8 +2097,14 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let first = store.budget_mark(&econ, start, end, Mark::Quota, &audit).await?;
                 let second = store.budget_mark(&econ, start, end, Mark::Quota, &audit).await?;
                 let marked = first && !second && events(econ.clone(), "budget.quota_reached").await? == 1 && store.budget_period(&econ, start).await?.is_some_and(|p| p.quota_at.is_some());
-                e2.forget_by(ForgetRequest { tenant: Some(econ.clone()), all: true, confirm: Some(econ.clone()), actor: Some("conformance".into()), ..Default::default() }).await?;
                 let hour = bucket + Duration::hours(1);
+                let metered = store.usage_rows(&econ, bucket, hour).await?.len();
+                let hold = e2.hold_place(&econ, "subject", "kit:econ", "conformance", "conformance").await?;
+                let partial = store.erase_tenant(&econ, "conformance").await?;
+                let held = metered > 0 && (partial.deleted, partial.complete) == (0, false) && store.usage_rows(&econ, bucket, hour).await?.len() == metered;
+                e2.hold_release(&econ, hold.id, "conformance").await?;
+                let done = store.erase_tenant(&econ, "conformance").await?;
+                let said = held && (done.deleted, done.complete) == (1, true);
                 let erased = store.usage_rows(&econ, bucket, hour).await?.is_empty()
                     && store.usage_storage(&econ, bucket, hour).await?.is_empty()
                     && store.usage_since(&econ).await?.is_none()
@@ -2106,8 +2112,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     && store.budget_period(&econ, start).await?.is_none()
                     && store.budget_reserved(&econ, start).await? == 0;
                 let other_kept = !store.usage_rows(&other, bucket, hour).await?.is_empty() && store.budget_reserved(&other, start).await? == 1000;
-                Ok(unless(counted && marked && erased && other_kept, || {
-                    format!("storage counted per tenant: {counted} ({before:?} then {after:?}); marked once: {marked}; erased with the tenant: {erased}; another tenant's rows left: {other_kept}")
+                Ok(unless(counted && marked && said && erased && other_kept, || {
+                    format!("storage counted per tenant: {counted} ({before:?} then {after:?}); marked once: {marked}; the erasure says whether it is complete: {said} (under a hold {partial:?}, then {done:?}); erased with the tenant: {erased}; another tenant's rows left: {other_kept}")
                 }))
             }
             .await,

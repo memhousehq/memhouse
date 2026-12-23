@@ -3357,6 +3357,10 @@ impl Store for PgStore {
     }
 
     async fn delete_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<u64> {
+        Ok(self.erase_tenant(tenant, actor).await?.deleted)
+    }
+
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
         let mut total = 0;
         // Under a legal hold the tenant's held records stay, and with them its queue, links and
         // the rest: the erasure is finished when the hold is released (GOV-09).
@@ -3388,7 +3392,7 @@ impl Store for PgStore {
         // Whatever was read before the loop: a hold placed while it ran keeps its records, and
         // with them the tenant's queue, links and the rest.
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         // What is left without a record: links, remembered responses, queued jobs and writes.
         let mut tx = self.pool.begin().await?;
@@ -3399,12 +3403,12 @@ impl Store for PgStore {
         // there (one written since the count above). The next pass finishes it.
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&mut *tx).await?;
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         self.erase_tenant_rest(&mut tx, tenant).await?;
         sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (clock_timestamp(), $1, 'tenant', $2)").bind(tenant).bind(actor).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(total)
+        Ok(TenantErasure { deleted: total, complete: true })
     }
 
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>> {

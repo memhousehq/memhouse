@@ -420,6 +420,16 @@ pub trait Store: Send + Sync {
     async fn delete_tenant(&self, _tenant: &str, _actor: &str) -> anyhow::Result<u64> {
         anyhow::bail!("this store can't erase a tenant")
     }
+    /// The same erasure as [`Self::delete_tenant`], with whether it is complete. Under a legal
+    /// hold records stay, and with them the tenant's usage and budget: `complete` is false, and
+    /// the counts a process has not written yet are kept. A store that has holds or a usage
+    /// meter says it from the erasure itself. This default looks afterwards, and what it can't
+    /// read counts as erased, so that no erased usage is written again.
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
+        let deleted = self.delete_tenant(tenant, actor).await?;
+        let left = self.forget_count(tenant, ForgetScope::Tenant, tenant).await.unwrap_or(0);
+        Ok(TenantErasure { deleted, complete: left == 0 })
+    }
     /// Keep a recall's record for its explanation (GOV-04).
     async fn recall_put(&self, _r: &RecallRecord) -> anyhow::Result<()> {
         Ok(())

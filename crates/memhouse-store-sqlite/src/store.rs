@@ -1880,15 +1880,19 @@ impl Store for SqliteStore {
     }
 
     async fn delete_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<u64> {
+        Ok(Store::erase_tenant(self, tenant, actor).await?.deleted)
+    }
+
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (total, complete) = self.erase_tenant(&tx, tenant, Some(actor))?;
+        let (deleted, complete) = self.erase_tenant_in(&tx, tenant, Some(actor))?;
         // Under a legal hold the tenant's own ledger row waits for the erasure to complete (GOV-09).
         if complete {
             exec(&tx, "INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (?1, ?2, 'tenant', ?3)", params![now(), tenant, actor])?;
         }
         tx.commit()?;
-        Ok(total)
+        Ok(TenantErasure { deleted, complete })
     }
 
     #[tracing::instrument(name = "db.recall_put", skip_all, fields(db.system = "sqlite", db.operation = "INSERT"))]
