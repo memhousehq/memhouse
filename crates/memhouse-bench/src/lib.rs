@@ -168,6 +168,10 @@ pub struct RunArgs {
     /// Only these question types (comma separated)
     #[arg(long)]
     pub types: Option<String>,
+    /// Only the questions with these ids (LongMemEval, comma separated), to look into them: a
+    /// share of right answers among chosen questions says nothing about the dataset
+    #[arg(long)]
+    pub questions: Option<String>,
     /// hybrid, dense or keyword
     #[arg(long, default_value = "hybrid")]
     pub mode: String,
@@ -654,11 +658,12 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             }),
             concurrency: args.concurrency,
             selection: format!(
-                "limit={} stride={} offset={} types={}",
+                "limit={} stride={} offset={} types={}{}",
                 args.limit.map(|l| l.to_string()).unwrap_or_else(|| "all".into()),
                 args.stride,
                 args.offset,
-                args.types.clone().unwrap_or_else(|| "all".into())
+                args.types.clone().unwrap_or_else(|| "all".into()),
+                args.questions.as_ref().map(|q| format!(" chosen questions={q}")).unwrap_or_default()
             ),
             answer_model: qa.as_ref().map(|q| q.answer.id()),
             judge_model: qa.as_ref().map(|q| q.judge.id()),
@@ -771,6 +776,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
 
     if let Some(ds) = &args.dataset {
         datasets::info(ds)?;
+        anyhow::ensure!(args.questions.is_none() || ds.starts_with("longmemeval"), "--questions needs a LongMemEval dataset");
         let spec = runner::RunSpec {
             dataset: ds.clone(),
             selection: datasets::Selection {
@@ -779,6 +785,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
                 offset: args.offset,
                 types: args.types.as_ref().map(|t| t.split(',').map(|s| s.trim().to_string()).collect()),
                 abstention_only: args.abstention_only,
+                questions: args.questions.as_ref().map(|q| q.split(',').map(|s| s.trim().to_string()).collect()),
             },
             mode,
             rerank: args.rerank,

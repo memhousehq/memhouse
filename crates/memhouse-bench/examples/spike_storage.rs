@@ -153,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Questions of the kept run.
     let path = datasets::path_for("longmemeval-s")?;
-    let sel = datasets::Selection { limit: None, stride: 10, offset: 0, types: None, abstention_only: false };
+    let sel = datasets::Selection { limit: None, stride: 10, offset: 0, types: None, abstention_only: false, questions: None };
     let mut items = vec![];
     datasets::stream("longmemeval-s", &path, &sel, |it| {
         items.push(it);

@@ -454,6 +454,9 @@ that extracts them was not available).
 - **Tried and not kept: telling the model to answer when the parts of an answer are there**
   (commit 1a2c1b1). 209 again; 15 wrong refusals against 18 and 14 in the two runs without it, so
   nothing beyond chance, for 130 more tokens in every prompt.
+- **A stronger model** (`gpt-6.3-astra`, 25 questions only): 21 right, against 22 and 20 for
+  `gpt-6-luna` on the same ones. Too few to tell. `--questions <ids>` runs chosen questions, to
+  look into errors that every run makes; its result is never a score.
 - **The judge.** `gpt-6-luna` as judge marked 4 to 6 refusals per run as right because their
   explanation held the answer.
 
