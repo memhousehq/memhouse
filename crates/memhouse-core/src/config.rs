@@ -617,14 +617,15 @@ impl Default for LlmConfig {
     }
 }
 
-/// Fields of a request that replace the prompt, or make the provider add input of its own to it
+/// Fields of a request whose cost the reservation cannot know: they name another model than the
+/// one the prices are for, replace the prompt, or make the provider add input of its own to it
 /// (tool definitions with their instructions, search results).
-const INPUT_FIELDS: [&str; 8] = ["messages", "system", "tools", "functions", "plugins", "web_search_options", "mcp_servers", "container"];
+const UNBOUNDED_FIELDS: [&str; 10] = ["model", "models", "messages", "system", "tools", "functions", "plugins", "web_search_options", "mcp_servers", "container"];
 
 impl LlmConfig {
     /// ECON-06: with prices, spend never passes a tenant's cap. That needs a largest cost for
-    /// each call, so `extra` may neither take the limit off the answer nor bring input that is
-    /// not known before the call.
+    /// each call, so `extra` may neither take the limit off the answer, nor bring input that is
+    /// not known before the call, nor name a model the prices are not for.
     pub fn check_priced(&self) -> anyhow::Result<()> {
         if self.input_usd_per_mtok.is_none() || self.output_usd_per_mtok.is_none() {
             return Ok(());
@@ -643,7 +644,7 @@ impl LlmConfig {
     /// least a byte. An error names a field whose input cannot be bounded that way.
     pub fn added_input_bytes(&self) -> Result<u32, &'static str> {
         let Some(extra) = self.extra.as_ref() else { return Ok(0) };
-        match INPUT_FIELDS.iter().find(|f| extra.get(**f).is_some_and(|v| !v.is_null())) {
+        match UNBOUNDED_FIELDS.iter().find(|f| extra.get(**f).is_some_and(|v| !v.is_null())) {
             Some(field) => Err(field),
             None => Ok(u32::try_from(extra.to_string().len()).unwrap_or(u32::MAX)),
         }
@@ -1390,6 +1391,10 @@ mod tests {
         cfg.enrich.llm.extra = Some(serde_json::json!({ "tools": [{ "type": "web_search" }] }));
         let err = cfg.check_ranges().unwrap_err().to_string();
         assert!(err.contains("enrich.llm: extra sets \"tools\""), "{err}");
+        // Nor may it go to another model than the one the prices are for.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "model": "dearer" }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"model\""), "{err}");
         cfg.enrich.llm.input_usd_per_mtok = None;
         cfg.check_ranges().unwrap();
     }

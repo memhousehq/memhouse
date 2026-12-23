@@ -336,8 +336,10 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store cannot claim enrichment jobs of one subject")
     }
     async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()>;
-    /// Retry later, or mark failed after `max_attempts`.
-    async fn enrich_fail(&self, id: i64, error: &str, max_attempts: i32) -> anyhow::Result<()>;
+    /// Retry later, or mark failed after `max_attempts`. `attempt` is the claim that failed
+    /// ([`EnrichJob::attempts`]). When the job is no longer running under it (the lease ran out
+    /// and another worker claimed, finished or deferred the job), nothing changes.
+    async fn enrich_fail(&self, id: i64, attempt: i32, error: &str, max_attempts: i32) -> anyhow::Result<()>;
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus>;
     /// Outcomes of finished jobs (for cost and lag reports).
     async fn enrich_outcomes(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<EnrichOutcome>>;
