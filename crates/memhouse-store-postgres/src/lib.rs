@@ -855,9 +855,11 @@ fn got<T>(lock: Result<T, sqlx::Error>) -> anyhow::Result<bool> {
     }
 }
 
-/// How long to wait between two attempts at that lock: a little over a minute in all.
+/// How long to wait between two attempts at that lock: a little over a minute in all. Shortly at
+/// first: under steady writes it is mostly a writer that had read the table and now waits for
+/// this very transaction, and each moment more brings records without a vector of the next model.
 fn lock_waits() -> impl Iterator<Item = std::time::Duration> {
-    std::iter::repeat_n(200, 25).chain(std::iter::repeat_n(1000, 60)).map(std::time::Duration::from_millis)
+    std::iter::repeat_n(25, 8).chain(std::iter::repeat_n(200, 25)).chain(std::iter::repeat_n(1000, 60)).map(std::time::Duration::from_millis)
 }
 
 fn kept_busy() -> anyhow::Error {
