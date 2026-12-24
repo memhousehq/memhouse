@@ -507,8 +507,9 @@ impl Engine {
     }
 
     /// The same for texts taken from what an erasure may remove meanwhile: asked right before
-    /// each call of the model, which may be a remote one. Nothing is sent once it is gone. (An
-    /// erasure that ends while the call is under way is met by the insert, which checks again.)
+    /// each request to the model, which may be a remote one. No request begins once it is gone.
+    /// (An erasure that ends while one is under way is met by the insert, which checks again.
+    /// It is not made to wait: a slow provider must not hold back an erasure.)
     pub(crate) async fn embed_passages_of(&self, texts: &[String], origin: &Origin<'_>) -> anyhow::Result<Vec<Vec<f32>>> {
         let model = self.embedder.id().to_string();
         let prefix = self.cfg.embedding.passage_prefix.clone().unwrap_or_default();
@@ -530,8 +531,7 @@ impl Engine {
             let batch = self.cfg.embedding.batch_size.max(1) * 4;
             for chunk in missing_idx.chunks(batch) {
                 let to_embed: Vec<String> = chunk.iter().map(|&i| inputs[i].clone()).collect();
-                anyhow::ensure!(self.still_there(origin).await?, "what the text was taken from was deleted meanwhile: it is not embedded");
-                let vecs = self.embedder.embed(&to_embed, EmbedKind::Passage).await?;
+                let vecs = self.embedder.embed_while(&to_embed, EmbedKind::Passage, &StillThere { engine: self, origin }).await?;
                 let items: Vec<(String, Vec<f32>)> = chunk.iter().zip(vecs).map(|(&i, v)| (hashes[i].clone(), v)).collect();
                 self.store.embed_cache_put(&model, &items).await?;
                 fresh.extend(items);
@@ -2569,6 +2569,19 @@ type ReadAudit = (String, String, serde_json::Value);
 struct Asked {
     t0: Instant,
     at: chrono::DateTime<Utc>,
+}
+
+struct StillThere<'a> {
+    engine: &'a Engine,
+    origin: &'a Origin<'a>,
+}
+
+#[async_trait::async_trait]
+impl crate::traits::MaySend for StillThere<'_> {
+    async fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.engine.still_there(self.origin).await?, "what the text was taken from was deleted meanwhile: it is not embedded");
+        Ok(())
+    }
 }
 
 /// What a text to embed was taken from.
