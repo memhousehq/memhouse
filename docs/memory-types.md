@@ -71,7 +71,8 @@ model:
   ranked memories, with `"exact": true`: at most 3, and at most a quarter of `k` (one when `k`
   is below 8, none when it is 1). Terms of the recalled subject and of the policy's
   [org partition](policy.md#the-org-partition) count; the longest name comes first, and the
-  subject's own before the organisation's. Of the organisation's terms only the ones in use are
+  subject's own before the organisation's. Session notes and open commitments still come before
+  it. Of the organisation's terms only the ones in use are
   returned, also with `as_of`. The reader's labels, scopes, grants, tags and `as_of`
   apply as to any memory. Terms are looked for as part of question analysis, so not with
   `"analyze": false`, and not when the request asks for attributes with `exact`.

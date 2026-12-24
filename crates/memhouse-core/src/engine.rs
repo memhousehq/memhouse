@@ -111,6 +111,21 @@ fn org_places_left(all: usize, k: usize, term: &[bool]) -> usize {
     (0..=all).rev().find(|p| term.iter().take(k - p).filter(|t| **t).count() + p <= all).unwrap_or(0)
 }
 
+/// The organisation's terms that notes and promises ahead of them push out of the first `stay`
+/// hits, at most `places`: taken out of `hits`, to have the org partition's places before its
+/// other hits do. The question named them.
+fn terms_pushed_out(hits: &mut Vec<Hit>, stay: usize, places: usize) -> Vec<Hit> {
+    let mut out = vec![];
+    for h in hits.split_off(stay.min(hits.len())) {
+        if h.exact && h.org && out.len() < places {
+            out.push(h);
+        } else {
+            hits.push(h);
+        }
+    }
+    out
+}
+
 fn off_task_record(id: Uuid) -> ExcludedRecord {
     ExcludedRecord {
         id,
@@ -1700,11 +1715,12 @@ impl Engine {
         }
         // The org partition's best hits take the last places (`org_places`), after the
         // subject's own memories and never instead of all of them.
-        if org_lists.iter().any(|l| !l.is_empty()) {
+        if org_lists.iter().any(|l| !l.is_empty()) || hits.iter().any(|h| h.exact && h.org) {
             // A term of the organisation that the question names has taken one already.
             let terms: Vec<bool> = hits.iter().map(|h| h.exact && h.org).collect();
             let places = org_places_left(org_places(k).min(k.saturating_sub(1)), k, &terms);
-            let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
+            let pushed = terms_pushed_out(&mut hits, k - places, places);
+            let have: std::collections::HashSet<Uuid> = hits.iter().chain(&pushed).map(|h| h.memory.id).collect();
             // Each subject's list by the rules of its own recall, before the places are given.
             let mut lists = Vec::with_capacity(org_lists.len());
             for (list, oq) in org_lists.into_iter().zip(&org_queries) {
@@ -1713,8 +1729,10 @@ impl Engine {
                 list.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
                 lists.push((list, 1.0));
             }
-            let mut org = fuse(lists, rank.rrf_k, places);
-            crate::pack::score(&mut org, rank, req.as_of.unwrap_or(present), present);
+            let mut ranked = fuse(lists, rank.rrf_k, places - pushed.len());
+            crate::pack::score(&mut ranked, rank, req.as_of.unwrap_or(present), present);
+            let mut org = pushed;
+            org.extend(ranked);
             let at = hits.len().min(k - org.len().min(k));
             let floor = hits[..at].last().map(|h| h.score).unwrap_or(1.0);
             for (i, h) in org.iter_mut().enumerate() {

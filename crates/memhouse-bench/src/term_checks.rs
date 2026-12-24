@@ -271,6 +271,24 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
         problems.push(format!("a recall of 2 returned {:?}", two.hits.iter().map(|h| (h.org, &h.memory.content)).collect::<Vec<_>>()));
     }
 
+    // A note of the session comes first, and does not push the named term out for a memory the
+    // question did not name.
+    let session = Scope { session: Some("acme-1".into()), ..Default::default() };
+    let note = RememberRequest {
+        subject: Some(subject.into()),
+        kind: Some(MemoryKind::Working),
+        content: "Acme is on the phone now.".into(),
+        scope: Some(session.clone()),
+        wait: true,
+        ..Default::default()
+    };
+    root.remember(note).await?;
+    let noted =
+        readers[0].0.recall(RecallRequest { subject: Some(subject.into()), query: "When is Heron paid?".into(), k: Some(2), scope: Some(session), ..Default::default() }).await?;
+    if noted.hits.len() != 2 || !noted.hits[0].working || noted.hits[1].memory.id != shared || !noted.hits[1].exact {
+        problems.push(format!("a recall of 2 with a session note returned {:?}", noted.hits.iter().map(|h| (h.org, h.exact, &h.memory.content)).collect::<Vec<_>>()));
+    }
+
     // With two places for the organisation, its term leaves the other to its best other memory.
     let eight = readers[1].0.recall(RecallRequest { subject: Some(subject.into()), query: "When is Heron paid?".into(), k: Some(8), ..Default::default() }).await?;
     if eight.hits.iter().filter(|h| h.org).count() != 2 {
