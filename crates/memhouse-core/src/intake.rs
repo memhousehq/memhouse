@@ -24,7 +24,7 @@
 //! extracts go through stages 4 to 7 like any write.
 
 use crate::classify::{self, Classification};
-use crate::engine::{content_hash, Engine, Origin};
+use crate::engine::{content_hash, Engine, Origin, StillThere};
 use crate::error;
 use crate::metrics;
 use crate::policy::CompiledPolicy;
@@ -353,6 +353,9 @@ impl IntakeQueue for NoQueue {
     }
     async fn pending(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Memory>> {
         Ok(None)
+    }
+    async fn holds(&self, _p: &Proposal) -> anyhow::Result<bool> {
+        Ok(false)
     }
     async fn pending_proposal(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(None)
@@ -705,7 +708,7 @@ impl Engine {
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
         // Boxed: the pipeline is a large future, and this one would hold two of them.
-        let mut r = Box::pin(this.run_pipeline(p, began, &Origin::Given)).instrument(span.clone()).await;
+        let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
         // Also when the claim has run out meanwhile and another worker has taken it over: both
         // judge the same proposal under the same policy, and the first to write it decides
         // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
@@ -714,7 +717,7 @@ impl Engine {
             if let Some(next) = this.successor().await {
                 // A record that was forgotten meanwhile is not sent to the next model. What is
                 // left of the proposal is tried again as after any failure.
-                r = Box::pin(next.run_pipeline(p, began, &Origin::Queued(p))).instrument(span.clone()).await;
+                r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
             }
         }
         match r {
@@ -836,7 +839,9 @@ impl Engine {
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
     /// `origin` is what is asked for again before the texts are embedded.
-    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant, origin: &Origin<'_>) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
+        // What was forgotten since the claim is not sent to a model, by either attempt.
+        let origin = &Origin::Queued(p);
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
@@ -890,7 +895,7 @@ impl Engine {
                 it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
-        self.gate_stage(&policy, p.entry, &mut items, began).instrument(tracing::info_span!("intake.gate")).await?;
+        self.gate_stage(&policy, p.entry, &mut items, began, origin).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
         self.embed_stage(&mut items, origin).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
@@ -1012,8 +1017,9 @@ impl Engine {
     /// source is verified: both are a record of what was noted or said, screened for injection
     /// but not judged. The other types go through the statement classifier (QUAL-02).
     /// `began` is when the write or the extraction job began, for the usage meter.
-    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant) -> anyhow::Result<()> {
+    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant, origin: &Origin<'_>) -> anyhow::Result<()> {
         use crate::policy::TypeGate;
+        let may = StillThere { engine: self, origin };
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
             if m.status == MemoryStatus::Rejected {
@@ -1046,7 +1052,7 @@ impl Engine {
             if type_gate.judges_statements() {
                 // A model the classifier asks is asked within the tenant's budget (ECON-06);
                 // when the budget refuses, the rules read the statement: the gate is not skipped.
-                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began };
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began, may: &may };
                 let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {

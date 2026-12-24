@@ -20,10 +20,10 @@
 //!   as deferrable work, the first to stop (ECON-06).
 
 use crate::economics::{ModelCall, Spender, Work};
-use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine};
+use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine, Origin};
 use crate::error;
 use crate::intake::{AuditEntry, Entry, IntakeWrite, Item};
-use crate::traits::{ChatModel, EmbedKind};
+use crate::traits::{Always, ChatModel, EmbedKind};
 use crate::types::*;
 use chrono::{DateTime, Duration, NaiveTime, Utc};
 use serde::Serialize;
@@ -389,7 +389,7 @@ impl Engine {
                         break 'pass;
                     }
                     r.batches += 1;
-                    let outcome = self.consolidate_batch(&Spender { tenant, principal: AGENT, began }, chat, &g.key, &sources, &mut r.cost_usd, lease).await;
+                    let outcome = self.consolidate_batch(&Spender { tenant, principal: AGENT, began, may: &Always }, chat, &g.key, &sources, &mut r.cost_usd, lease).await;
                     let label = match &outcome {
                         Ok(Batch::Stored { .. }) => "stored",
                         Ok(Batch::Outrun) => "outrun",
@@ -549,7 +549,7 @@ impl Engine {
         };
         let mut items = vec![Item::new(NewMemory::new(memory, hash), None, redactions)];
         items[0].derived = true;
-        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began).await?;
+        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began, &Origin::Given).await?;
         // Only what the gate admits is stored: a quarantined or held summary would wait for a
         // reviewer in place of events that are themselves still there to be read.
         if items[0].rec.memory.status != MemoryStatus::Committed {

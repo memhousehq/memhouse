@@ -874,9 +874,11 @@ async fn policies_identities_grants_and_evaluations() {
     s.delete_subject(T, erased, "t", true).await.unwrap();
     s.recall_put(&late).await.unwrap();
     assert!(s.recall_get(T, late.recall_id).await.unwrap().is_none(), "an explanation written after the erasure of its subject");
+    assert!(s.recall_erased(&late).await.unwrap());
     let after = RecallRecord { subject: erased.into(), ..recall(Some("cleo"), Utc::now() + Duration::seconds(30)) };
     let other = RecallRecord { subject: "user:kept".into(), ..recall(Some("cleo"), Utc::now()) };
     s.recall_put(&after).await.unwrap();
+    assert!(!s.recall_erased(&after).await.unwrap() && !s.recall_erased(&other).await.unwrap());
     s.recall_put(&other).await.unwrap();
     assert!(s.recall_get(T, after.recall_id).await.unwrap().is_some() && s.recall_get(T, other.recall_id).await.unwrap().is_some());
     // A dotted key and a value that JSON escapes are found in the audit log as they were written.

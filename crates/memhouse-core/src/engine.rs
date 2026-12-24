@@ -456,10 +456,18 @@ impl Engine {
         }
     }
 
-    /// A recall's record: from memory if it was recent, else from the store.
+    /// A recall's record: from memory if it was recent, else from the store. The one in memory
+    /// is given only if the store holds no erasure of it: this process sees its own at once
+    /// ([`Recent`]), not another one's (GOV-07).
     pub async fn recall_record(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         let recent = self.recent.lock().ok().and_then(|q| q.records.iter().find(|r| r.recall_id == id && r.tenant == tenant).cloned());
         match recent {
+            Some(r) if self.store.recall_erased(&r).await? => {
+                if let Ok(mut q) = self.recent.lock() {
+                    q.records.retain(|k| k.recall_id != id);
+                }
+                Ok(None)
+            }
             Some(r) => Ok(Some(r)),
             None => self.store.recall_get(tenant, id).await,
         }
@@ -549,14 +557,7 @@ impl Engine {
                 let there = self.store.get_many(tenant, &ids).await?;
                 Ok(ids.iter().all(|id| there.iter().any(|m| m.id == *id && m.status == MemoryStatus::Committed)))
             }
-            Origin::Queued(p) => {
-                for r in &p.records {
-                    if self.intake.pending(&p.tenant, r.memory.id).await?.is_none() {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
+            Origin::Queued(p) => self.intake.holds(p).await,
         }
     }
 
@@ -2571,20 +2572,20 @@ struct Asked {
     at: chrono::DateTime<Utc>,
 }
 
-struct StillThere<'a> {
-    engine: &'a Engine,
-    origin: &'a Origin<'a>,
+pub(crate) struct StillThere<'a> {
+    pub engine: &'a Engine,
+    pub origin: &'a Origin<'a>,
 }
 
 #[async_trait::async_trait]
 impl crate::traits::MaySend for StillThere<'_> {
     async fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.engine.still_there(self.origin).await?, "what the text was taken from was deleted meanwhile: it is not embedded");
+        anyhow::ensure!(self.engine.still_there(self.origin).await?, "what the text was taken from was deleted meanwhile: it is not sent to a model");
         Ok(())
     }
 }
 
-/// What a text to embed was taken from.
+/// What a text for a model was taken from.
 pub(crate) enum Origin<'a> {
     /// The caller has it: no erasure removes it.
     Given,

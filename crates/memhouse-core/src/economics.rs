@@ -1204,8 +1204,8 @@ impl Stage {
     }
 }
 
-/// Who a model call is for.
-#[derive(Debug, Clone, Copy)]
+/// Who a model call is for, and whether it may still be made.
+#[derive(Clone, Copy)]
 pub struct Spender<'a> {
     pub tenant: &'a str,
     /// The principal that asked, or the background work's name.
@@ -1213,6 +1213,8 @@ pub struct Spender<'a> {
     /// When the work the call belongs to began, which may be well before the call. The call of
     /// work from before the tenant's erasure is not counted ([`Meter::add`]).
     pub began: std::time::Instant,
+    /// Asked before each request: what the text was taken from may be erased by then.
+    pub may: &'a dyn crate::traits::MaySend,
 }
 
 /// A refused call.
@@ -1331,7 +1333,8 @@ impl ModelGate {
     }
 
     /// Ask `chat`, within the tenant's budget. `Ok(Refused)` when the budget does not allow
-    /// the call or could not be read (no call was made); `Err` when the model failed.
+    /// the call or could not be read (no call was made); `Err` when the model failed, or when
+    /// the text may not be sent any more.
     ///
     /// The overshoot bound: settled and reserved spend never exceed the cap, so the tenant's
     /// spend exceeds it by at most what calls in flight cost beyond their own reservations.
@@ -1357,7 +1360,7 @@ impl ModelGate {
         }
         let max = self.cfg.usage.max_pending;
         let count = |m: &'static str, v: i64| self.meter.add(max, who.began, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
-        let (answer, usage) = match chat.chat(system, user).await {
+        let (answer, usage) = match chat.chat_while(system, user, who.may).await {
             Ok(r) => r,
             Err(e) => {
                 count(metric::MODEL_FAILED, 1);

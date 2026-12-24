@@ -343,7 +343,9 @@ impl OpenAiEmbedder {
             batch: cfg.batch_size.max(1),
             request_dimensions: cfg.request_dimensions,
             max_retries: cfg.max_retries,
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(cfg.timeout_secs.max(1))).build()?,
+            // Not redirected: the texts go to the configured address or nowhere, and a request
+            // sent on by the client would be one that `may` was not asked about.
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(cfg.timeout_secs.max(1))).redirect(reqwest::redirect::Policy::none()).build()?,
         })
     }
 
@@ -497,7 +499,7 @@ impl Llm {
         Ok(Llm {
             cfg: cfg.clone(),
             key: api_key(&cfg.api_key_env),
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?,
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).redirect(reqwest::redirect::Policy::none()).build()?,
             price,
             throttle: Arc::new(throttle::Throttle::new(0)),
         })
@@ -520,9 +522,14 @@ impl Llm {
     /// Like `complete`, plus token counts, cost and wall time. Tokens and cost cover every
     /// attempt that returned a response.
     pub async fn complete_with_usage(&self, system: &str, user: &str) -> anyhow::Result<Completion> {
+        self.complete_while(system, user, &memhouse_core::traits::Always).await
+    }
+
+    async fn complete_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<Completion> {
         let start = std::time::Instant::now();
         let mut attempt = 0;
         loop {
+            may.check().await?;
             attempt += 1;
             match self.complete_once(system, user).await {
                 Ok(mut c) => {
@@ -608,7 +615,10 @@ impl ChatModel for Llm {
         format!("{}@{host}", Llm::id(self))
     }
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
-        let c = self.complete_with_usage(system, user).await?;
+        self.chat_while(system, user, &memhouse_core::traits::Always).await
+    }
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        let c = self.complete_while(system, user, may).await?;
         Ok((c.text, c.usage))
     }
     /// The configured price and the token limit of the request as it is sent: what a tenant's
@@ -840,7 +850,11 @@ mod api_tests {
                         }
                     }
                 }
-                let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                // A redirect leads back here, so that following it would be seen.
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nlocation: /v1/moved\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });
@@ -908,6 +922,28 @@ mod api_tests {
             let err = e.embed_while(&texts(batches), EmbedKind::Passage, &Erased(1.into())).await.unwrap_err();
             assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
         }
+        // The same for a chat model that is asked again after a failure.
+        let (url, seen) = scripted(vec![(503, "{}".into()), ok()]).await;
+        let c = LlmConfig { provider: "anthropic".into(), base_url: url, model: "claude-haiku-5-5".into(), ..Default::default() };
+        let err = Llm::new(&c).unwrap().chat_while("s", "u", &Erased(1.into())).await.unwrap_err();
+        assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
+    }
+
+    /// The texts are not sent on to where a redirect points.
+    #[tokio::test]
+    async fn follows_no_redirect() {
+        let ok = json!({"data": [{"index": 0, "embedding": [0.5, 0.5]}]}).to_string();
+        let (url, seen) = scripted(vec![(307, "{}".into()), (200, ok)]).await;
+        let err = OpenAiEmbedder::new(&cfg(&url, 2)).unwrap().embed(&texts(1), EmbedKind::Passage).await.unwrap_err();
+        assert!(format!("{err:#}").contains("307"), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let ok = json!({"content": [{"type": "text", "text": "{}"}]}).to_string();
+        let (url, seen) = scripted(vec![(307, "{}".into()), (200, ok)]).await;
+        let c = LlmConfig { provider: "anthropic".into(), base_url: url, model: "claude-haiku-5-5".into(), ..Default::default() };
+        // Tried again, as after any failure, and only at the configured address.
+        Llm::new(&c).unwrap().chat("s", "u").await.unwrap();
+        assert!(seen.lock().unwrap().iter().all(|r| r.starts_with("POST /v1/messages")));
     }
 
     #[tokio::test]
