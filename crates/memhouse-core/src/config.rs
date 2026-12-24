@@ -41,6 +41,10 @@ pub struct Config {
     pub budgets: BudgetsConfig,
     /// Summaries of old episodic memory, written by a scheduled job (MEM-06).
     pub consolidation: ConsolidationConfig,
+    /// Variables that hold credentials of the configuration this one was made from
+    /// ([`Config::next_embedding`]) and that it no longer names itself. Not a setting.
+    #[serde(skip)]
+    pub other_credential_env: Vec<String>,
 }
 
 /// Consolidation of old episodic memory (G25; MEM-06, ECON-05): a scheduled job summarises
@@ -579,6 +583,22 @@ pub struct EmbeddingConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<Box<EmbeddingConfig>>,
 }
+
+impl EmbeddingConfig {
+    /// Where the text to embed is sent, as scheme, host and port: the provider's own address
+    /// unless `base_url` says another. None for a local model, which sends nothing.
+    pub fn sends_text_to(&self) -> Option<String> {
+        if self.provider == "local" {
+            return None;
+        }
+        let url = self.base_url.as_deref().unwrap_or(OPENAI_BASE_URL);
+        // Without the rest of the URL, which may hold a credential.
+        Some(url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "the configured base_url".into()))
+    }
+}
+
+/// Where an API embedder without a `base_url` sends its requests.
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 impl Default for EmbeddingConfig {
     fn default() -> Self {
@@ -1272,7 +1292,7 @@ impl Config {
         let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm), Some(&self.consolidation.llm)];
         let keys = llms.into_iter().flatten().filter_map(|l| l.api_key_env.clone());
         let embedding = [Some(&self.embedding), self.embedding.next.as_deref()].into_iter().flatten().filter_map(|e| e.api_key_env.clone());
-        keys.chain(embedding).chain(self.siem.otlp_headers_env.values().cloned()).collect()
+        keys.chain(embedding).chain(self.siem.otlp_headers_env.values().cloned()).chain(self.other_credential_env.iter().cloned()).collect()
     }
 
     /// Load from `path` (or the default location). A missing file yields defaults.
@@ -1397,16 +1417,18 @@ impl Config {
         Ok(())
     }
 
-    /// The security baseline configuration can't lower (TR-CORE-05, AP-10): `secret` is always
-    /// redacted, the injection screen is always on, tokens are short-lived.
     /// This configuration after its change of embedding model: `[embedding.next]` as `[embedding]`.
     pub fn next_embedding(&self) -> Option<Config> {
         let next = self.embedding.next.as_deref()?;
         let mut c = self.clone();
+        // The old model's key is still in the environment, and still a credential.
+        c.other_credential_env = self.credential_env();
         c.embedding = EmbeddingConfig { next: None, ..next.clone() };
         Some(c)
     }
 
+    /// The security baseline configuration can't lower (TR-CORE-05, AP-10): `secret` is always
+    /// redacted, the injection screen is always on, tokens are short-lived.
     pub fn check_floor(&self) -> anyhow::Result<()> {
         if self.embedding.next.as_ref().is_some_and(|n| n.next.is_some()) {
             anyhow::bail!("embedding.next.next: a database changes to one model at a time");
@@ -1543,7 +1565,6 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// A subscription gets its own cheap model, never the API default's name.
     /// Every key of the configuration is hidden from a program started for a subscription, the
     /// next embedding model's too.
     #[test]
@@ -1551,8 +1572,20 @@ mod tests {
         let cfg: Config = toml::from_str("[embedding]\napi_key_env = \"NOW_KEY\"\n\n[embedding.next]\napi_key_env = \"NEXT_KEY\"\n").unwrap();
         let hidden = cfg.credential_env();
         assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+        // Also once the next model is the only one: the old one's key is still in the environment.
+        let hidden = cfg.next_embedding().unwrap().credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
     }
 
+    #[test]
+    fn an_embedding_model_says_where_text_goes() {
+        let to = |t: &str| toml::from_str::<EmbeddingConfig>(t).unwrap().sends_text_to();
+        assert_eq!(to("model = \"bge-small-en-v1.5\""), None);
+        assert_eq!(to("provider = \"openai\"").as_deref(), Some("https://api.openai.com"));
+        assert_eq!(to("provider = \"ollama\"\nbase_url = \"http://me:secret@gpu.internal:11434/v1?key=x\"").as_deref(), Some("http://gpu.internal:11434"));
+    }
+
+    /// A subscription gets its own cheap model, never the API default's name.
     #[test]
     fn a_subscription_defaults_to_its_own_cheap_model() {
         let cfg = |t: &str| toml::from_str::<Config>(t).unwrap();

@@ -277,10 +277,15 @@ impl Embedder for Blind {
     }
 }
 
+/// The controlled suite under a name that says whose it is.
+fn named(tenant: &str, n: usize) -> memhouse_core::eval::Suite {
+    memhouse_core::eval::Suite { name: format!("{tenant}-suite"), ..controlled(n) }
+}
+
 async fn gate(base: &Engine, url: String) -> Outcome {
     let live = stub_engine(base, &url, "stub:e", 256, "", true).await?;
     for tenant in ["default", "other"] {
-        live.eval_suite_put(tenant, &controlled(6), "bench").await?;
+        live.eval_suite_put(tenant, &named(tenant, 6), "bench").await?;
     }
     remember(&live, words("gate", 0), true).await?;
     // Without the size on disk: vacuuming changes that at a time of its own.
@@ -320,7 +325,10 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     same.audit(&live, "bench", false).await?;
     for (tenant, other) in [("default", "other"), ("other", "default")] {
         let told: Vec<_> = live.store.audit_log(tenant, 100).await?.into_iter().filter(|a| a.action == "embedding.gate").collect();
-        if told.len() != 1 || told[0].detail.to_string().contains(&format!("\"{other}\"")) || told[0].detail["findings"].as_array().is_none_or(|f| f.is_empty()) {
+        let own: Vec<_> = same.findings().filter(|(t, _)| *t == tenant).map(|(_, f)| serde_json::json!(f)).collect();
+        let suite = format!("{tenant}-suite");
+        let as_judged = |d: &serde_json::Value| d["findings"] == serde_json::json!(own) && !own.is_empty() && own.iter().all(|f| f["suite"] == suite);
+        if told.len() != 1 || told[0].detail.to_string().contains(&format!("{other}-suite")) || !as_judged(&told[0].detail) || told[0].detail["to"]["embedder"] != "stub:f" {
             problems.push(format!("tenant {tenant} was told of the gate {} times: {:?}", told.len(), told.iter().map(|a| &a.detail).collect::<Vec<_>>()));
         }
     }
@@ -331,7 +339,7 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     let mut gate = again().await?;
     for change in ["a changed suite", "the first suite of a tenant", "a rolled back policy"] {
         match change {
-            "a changed suite" => drop(live.eval_suite_put("other", &controlled(4), "bench").await?),
+            "a changed suite" => drop(live.eval_suite_put("other", &named("other", 4), "bench").await?),
             "the first suite of a tenant" => drop(live.eval_suite_put("third", &controlled(4), "bench").await?),
             _ => live.store.policy_activate("other", None, "{}", "rollback", "bench").await?,
         }

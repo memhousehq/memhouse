@@ -1018,8 +1018,8 @@ dim = 768
 # 1. Restart `memhouse serve`, workers and MCP clients with that configuration, one after the
 #    other. They load both models and go on with the current one.
 # 2. On one machine, with the same configuration:
-memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API), and the quality gate
-memhouse reembed              # asks first; --yes to skip the question
+memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API); embeds and sends nothing
+memhouse reembed              # the quality gate, then asks; --yes to skip the questions
 # 3. Every process has taken over with the new model. When it suits you, move [embedding.next]
 #    to [embedding] in the configuration; until then a restarted process says so in its log.
 ```
@@ -1030,7 +1030,10 @@ What happens:
    with both models, on empty stores in memory, and compared by the limits of `[eval]`. If a suite
    does worse, nothing is changed and the command fails; `--force` goes on anyway. Each tenant's
    audit log gets an `embedding.gate` event with its own suites and scores, and no other
-   tenant's. The replays use the configured reranker and no language model.
+   tenant's. The replays use the configured reranker and no language model. If either model is a
+   remote API, the suites' conversations and questions are sent to it: the command names the
+   address and asks before it replays them. `--dry-run` only counts the suites and names the
+   address.
    Tenants without suites are not compared: before a change that matters, also run
    `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
    ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.

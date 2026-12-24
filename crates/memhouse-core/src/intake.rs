@@ -703,6 +703,10 @@ impl Engine {
         let start = Instant::now();
         // Boxed: the pipeline is a large future, and this one would hold two of them.
         let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
+        // Also when the claim has run out meanwhile and another worker has taken it over: both
+        // judge the same proposal under the same policy, and the first to write it decides
+        // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
+        // there: a proposal whose models take longer than the lease would never be written.
         if r.is_err() {
             if let Some(next) = this.successor().await {
                 r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
