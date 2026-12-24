@@ -163,8 +163,8 @@ pub fn markdown(s: &Summary) -> String {
             let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
             let _ = writeln!(
                 o,
-                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}. The same questions, asked before and after:\n",
-                c.summaries, c.sources, c.refused, c.failed, c.cost_usd
+                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
+                c.summaries, c.sources, c.refused, c.failed, c.cost_usd, c.unsummarised
             );
             if let Some(refusal) = a.incomplete() {
                 let _ = writeln!(o, "**{refusal}.**\n");

@@ -438,7 +438,11 @@ memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url h
 The summaries are ranked with the rounds and take a place among the `--answer-k` that the answer
 model is given; the report says for how many questions it was given one. `--max-cost-usd` needs
 the price of the summary model (`--consolidate-price`, in the command its list price of December
-2026). Each conversation is summarised in a tenant of its own, under the default policy and budget.
+2026). Each conversation is summarised in a tenant of its own, under the default policy and budget: a
+policy or budget of the benchmark tenant refuses the run at its start, and one set while it runs
+does not reach it (stop the run instead). Rounds that are too few for a summary, or whose summary
+was refused, stay without one as in the product, and the report counts them. A run that ends with
+an error removes the conversations it was at, unless `--keep` is given.
 
 **Whether answers get better or worse is not measured yet.** The one paid run (LoCoMo, 24 December
 2026, all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the
@@ -460,7 +464,8 @@ in the ranking and counts there as a miss, also when it holds the answer.
 The run was made with a build of 22 December. The summariser's prompt is the same since; how
 summaries are marked, stored and withdrawn was changed in review. Other datasets and models were
 not tried, and the summarised rounds stay searchable, so nothing is said about finding what only a
-summary still holds.
+summary still holds. This run has no directory in `bench-results/`: its report sets the two rounds
+of answers side by side as a result, which they are not. The run that replaces it will have one.
 
 ## Synthetic timeline suites
 
@@ -733,7 +738,7 @@ memhouse bench run --suite governance
 memhouse bench report bench-results/*                                                   # comparison table
 ```
 
-Run directories for every number on this page are in `bench-results/` (summary and report;
+Unless a result says otherwise, its run directory is in `bench-results/` (summary and report;
 per-question `items.jsonl` files are written locally but not committed).
 
 ## Datasets and models: where they come from and their licences
