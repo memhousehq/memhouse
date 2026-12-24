@@ -6,12 +6,14 @@
 use crate::datasets::{self, Item, Question, Selection};
 use crate::metrics::{self, eval_ranking, unique_in_order, Estimate, Latency};
 use crate::reader::Reader;
+use futures::FutureExt;
+use memhouse_core::consolidation::is_summary;
 use memhouse_core::types::*;
 use memhouse_core::Engine;
 use memhouse_models::LlmUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -53,6 +55,13 @@ pub struct QuestionResult {
     /// not what retrieval finds when it finishes.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub degraded: Option<String>,
+    /// Summaries of older rounds among what the answer model was given (`--consolidate`).
+    #[serde(skip_serializing_if = "is_zero", default)]
+    pub summaries_shown: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +73,25 @@ pub struct ItemResult {
     pub questions: Vec<QuestionResult>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub enrich: Option<ItemEnrich>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub consolidated: Option<ItemConsolidated>,
+}
+
+/// The same questions once the item's rounds have summaries (`--consolidate`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemConsolidated {
+    pub summaries: u64,
+    /// Rounds the summaries stand for.
+    pub sources: u64,
+    /// Summaries that were not admitted or not usable, and model calls that failed (tried
+    /// again: an item with rounds left unsummarised by a failure is not asked a second time).
+    pub refused: u64,
+    pub failed: u64,
+    /// What is known of their cost: `unpriced` calls reported neither a cost nor their tokens.
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub unpriced: u64,
+    pub questions: Vec<QuestionResult>,
 }
 
 /// Background enrichment of one benchmark item (all of its sessions).
@@ -98,24 +126,61 @@ pub struct QaSetup {
     pub search_first: bool,
     /// Answer instructions on trial, instead of the ones the product ships.
     pub instructions: Option<String>,
-    /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
-    pub max_cost_usd: Option<f64>,
-    /// Spend so far in micro-dollars, shared by all workers.
-    pub spent_micro_usd: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub spending: Spending,
     /// `--qa-dry-run`: the prompts are written here and no model is called.
     pub dry_run: Option<Arc<Mutex<std::fs::File>>>,
 }
 
-impl QaSetup {
-    fn charge(&self, u: &LlmUsage) -> anyhow::Result<()> {
-        let add = (u.cost_usd.unwrap_or(0.0) * 1e6).round() as u64;
-        let total = self.spent_micro_usd.fetch_add(add, Ordering::Relaxed) + add;
+/// What a run has spent on answers, judgements and summaries, shared by all workers.
+#[derive(Clone)]
+pub struct Spending {
+    /// Stop the run once this much has been spent (USD); answers and judgements without a known
+    /// price count as 0, and a summary model without one is refused before the run.
+    max_cost_usd: Option<f64>,
+    micro_usd: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Spending {
+    pub fn new(max_cost_usd: Option<f64>) -> Spending {
+        Spending { max_cost_usd, micro_usd: Default::default() }
+    }
+
+    fn charge(&self, cost_usd: Option<f64>) -> anyhow::Result<()> {
+        let add = (cost_usd.unwrap_or(0.0) * 1e6).round() as u64;
+        let total = self.micro_usd.fetch_add(add, Ordering::Relaxed) + add;
         if let Some(max) = self.max_cost_usd {
             if total as f64 / 1e6 > max {
-                anyhow::bail!("QA spend ${:.4} passed --max-cost-usd {max}; stopping", total as f64 / 1e6);
+                anyhow::bail!("the run's spend ${:.4} passed --max-cost-usd {max}; stopping", total as f64 / 1e6);
             }
         }
         Ok(())
+    }
+}
+
+/// Set by the first item that fails: the others end at their next step, so that each of them
+/// can still remove its conversation.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.is_set(), "the run stopped at another item");
+        Ok(())
+    }
+
+    /// Ends once it is set.
+    async fn wait(&self) {
+        while !self.is_set() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -131,10 +196,14 @@ pub struct RunSpec {
     pub qa: Option<QaSetup>,
     /// Wait for background enrichment of each item before asking its questions.
     pub enrich: bool,
+    /// Summarise each item's rounds after its questions, and ask them again.
+    pub consolidate: Option<Spending>,
     /// Score a degraded recall as a miss (`--allow-degraded`) instead of leaving it unscored.
     pub allow_degraded: bool,
     /// Degraded recalls so far, shared by all workers.
     pub degraded: Arc<AtomicUsize>,
+    /// Shared by all workers.
+    pub stop: Stop,
 }
 
 fn round_relevant(refs: &[String], evidence: &HashSet<String>) -> bool {
@@ -179,8 +248,16 @@ pub fn score(q: &Question, hits: &[Hit]) -> BTreeMap<String, f64> {
     m
 }
 
+/// A fact that enrichment extracted. A summary is derived too, but it stands for rounds: the
+/// answer model is given it among them, in the place its rank earns.
 fn is_fact(h: &Hit) -> bool {
-    h.memory.metadata["derived"].as_bool().unwrap_or(false)
+    h.memory.metadata["derived"].as_bool().unwrap_or(false) && !is_summary(&h.memory)
+}
+
+/// What the answer model is given of the ranked `hits`: the first `k` rounds and summaries, and
+/// the first `n_facts` facts.
+fn given(hits: &[Hit], k: usize, n_facts: usize) -> (Vec<&Hit>, Vec<&Hit>) {
+    (hits.iter().filter(|h| !is_fact(h)).take(k).collect(), hits.iter().filter(|h| is_fact(h)).take(n_facts).collect())
 }
 
 const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memory of your past conversations with the user. Answer using the retrieved memories: facts extracted from the conversations and conversation excerpts, all dated.
@@ -213,9 +290,10 @@ fn answer_prompt(
     how: &memhouse_core::pack::Rendering,
     trial: Option<&str>,
 ) -> (String, String) {
-    let mut ctx: Vec<&Hit> = hits.iter().filter(|h| !is_fact(h)).take(k).collect();
+    let (mut ctx, mut facts) = given(hits, k, n_facts);
+    // In rank order, as a recall returns them.
+    let ranked: Vec<Hit> = facts.iter().chain(&ctx).map(|h| (*h).clone()).collect();
     ctx.sort_by_key(|h| h.memory.occurred_at);
-    let mut facts: Vec<&Hit> = hits.iter().filter(|h| is_fact(h)).take(n_facts).collect();
     facts.sort_by_key(|h| h.memory.occurred_at);
     let mut lines = vec![];
     if !facts.is_empty() {
@@ -238,9 +316,7 @@ fn answer_prompt(
     if version >= 3 {
         // What a caller of the product gets (G38): the `context` block of a recall and the
         // recommended answer instructions, with nothing of the benchmark's own in between.
-        let mut shown: Vec<Hit> = hits.iter().filter(|h| is_fact(h)).take(n_facts).cloned().collect();
-        shown.extend(hits.iter().filter(|h| !is_fact(h)).take(k).cloned());
-        let block = memhouse_core::pack::render_context("the user", &shown, how);
+        let block = memhouse_core::pack::render_context("the user", &ranked, how);
         let times: Vec<String> =
             plan.map(|p| p.windows.iter().filter(|w| !w.meaning.is_empty()).map(|w| format!("\"{}\" = {}", w.phrase, w.meaning)).collect()).unwrap_or_default();
         let times = if times.is_empty() { String::new() } else { format!("Time references in the question: {}\n", times.join("; ")) };
@@ -307,15 +383,99 @@ fn parse_judgement(dataset: &str, s: &str) -> bool {
     }
 }
 
+/// Model calls of one consolidation pass here: the spend is known and checked between two
+/// passes, so a run goes past its limit by no more than one summary per worker.
+const SUMMARIES_PER_PASS: usize = 1;
+
+/// Passes in a row that may end with a failed model call before the item is given up.
+const FAILED_PASSES: usize = 3;
+
+/// Summarise everything the item stored, in passes small enough to stop at the spend limit.
+/// Rounds that a failed call left without a summary are tried again, and if that keeps failing
+/// the run stops here: asking again with half of the summaries would be paid for and compare
+/// nothing.
+async fn consolidate_item(engine: &Engine, spending: &Spending, stop: &Stop) -> anyhow::Result<ItemConsolidated> {
+    let mut out = ItemConsolidated { summaries: 0, sources: 0, refused: 0, failed: 0, cost_usd: 0.0, unpriced: 0, questions: vec![] };
+    let mut failed_passes = 0;
+    loop {
+        stop.check()?;
+        let limits = memhouse_core::consolidation::ConsolidationLimits { max_batches: Some(SUMMARIES_PER_PASS), ..Default::default() };
+        let r = engine.consolidate(&limits).await?;
+        anyhow::ensure!(!r.busy, "another consolidation pass runs on this tenant");
+        out.summaries += r.summaries;
+        out.sources += r.sources;
+        out.refused += r.refused;
+        out.failed += r.failed;
+        out.cost_usd += r.cost_usd;
+        out.unpriced += r.unpriced;
+        spending.charge(Some(r.cost_usd))?;
+        // With a price too: it is no cost when the provider counts no tokens.
+        anyhow::ensure!(
+            r.unpriced == 0 || spending.max_cost_usd.is_none(),
+            "the provider reported neither a cost nor the tokens of a summary, so --max-cost-usd can't be held; stopping"
+        );
+        if let Some(why) = r.stopped {
+            anyhow::bail!("consolidation stopped: {why}");
+        }
+        // The next pass takes up what a failure left, before or among the other groups.
+        if r.failed + r.outrun > 0 {
+            failed_passes += 1;
+            anyhow::ensure!(failed_passes < FAILED_PASSES, "a batch of rounds still has no summary after {FAILED_PASSES} tries; stopping before the questions are asked again");
+        } else if r.more {
+            failed_passes = 0;
+        } else {
+            return Ok(out);
+        }
+    }
+}
+
+/// One conversation: stored, asked and, unless `--keep`, removed again, also when it fails: a run
+/// that stops at its spend limit leaves nothing of the conversations it was at.
 async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result<ItemResult> {
+    // A consolidation pass is a tenant's: an item that is summarised has one of its own, so
+    // that the passes of items that run at the same time do not touch each other's rounds.
+    let mut own = engine.clone();
+    let engine = if spec.consolidate.is_some() {
+        let mut cfg = (*engine.cfg).clone();
+        cfg.memory.tenant = format!("{}:{}:{}", engine.cfg.memory.tenant, spec.run_id, item.conv_id);
+        own.cfg = Arc::new(cfg);
+        &own
+    } else {
+        engine
+    };
+    // Named in every request: an engine whose next embedding model has taken over answers with
+    // the configuration that model came with, which knows the run's tenant and not the item's.
+    let tenant = Some(engine.cfg.memory.tenant.clone());
     let subject = format!("bench:{}:{}", spec.run_id, item.conv_id);
+    // A panic too ends the item with an error, after its conversation is removed.
+    let result = std::panic::AssertUnwindSafe(replay(engine, spec, item, &subject)).catch_unwind().await.unwrap_or_else(|p| {
+        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+        Err(anyhow::anyhow!("panicked: {}", why.unwrap_or_default()))
+    });
+    if !spec.keep {
+        let of = engine.cfg.memory.tenant.clone();
+        if let Err(why) = engine.reset_subject(tenant, &subject, Some("bench".into())).await {
+            // What stopped the item is the error to return, but what is left is named.
+            eprintln!("could not remove the conversation {subject} of tenant {of}: {why:#}");
+            if result.is_ok() {
+                return Err(why);
+            }
+        }
+    }
+    result
+}
+
+async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> anyhow::Result<ItemResult> {
+    let tenant = Some(engine.cfg.memory.tenant.clone());
     let t0 = Instant::now();
     let mut rounds = 0;
     for s in &item.sessions {
+        spec.stop.check()?;
         let messages = s.turns.iter().map(|t| Message { role: t.role.clone(), content: t.content.clone(), timestamp: s.date, id: Some(t.ref_id.clone()) }).collect();
         let r = engine
             .ingest(IngestRequest {
-                subject: Some(subject.clone()),
+                tenant: tenant.clone(),
+                subject: Some(subject.to_string()),
                 session_id: Some(s.id.clone()),
                 session_time: s.date,
                 messages,
@@ -331,14 +491,15 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     let enrich = if spec.enrich {
-        let tenant = engine.cfg.memory.tenant.clone();
-        let st = engine.store.enrich_status(&tenant, Some(&subject)).await?;
+        let of = &engine.cfg.memory.tenant;
+        let st = engine.store.enrich_status(of, Some(subject)).await?;
         let pending = st.pending + st.running;
         let mut during = None;
         if let (true, Some(q)) = (pending > 0, item.questions.first()) {
             let r = engine
                 .recall(RecallRequest {
-                    subject: Some(subject.clone()),
+                    tenant: tenant.clone(),
+                    subject: Some(subject.to_string()),
                     query: q.question.clone(),
                     k: Some(FETCH_K),
                     reference_time: q.date,
@@ -349,8 +510,11 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
             during = Some(r.took_ms);
         }
         let t1 = Instant::now();
-        let st = engine.enrich_wait(None, &subject, std::time::Duration::from_secs(3600)).await?;
-        let jobs = engine.store.enrich_outcomes(&tenant, &subject).await?;
+        let st = tokio::select! {
+            st = engine.enrich_wait(tenant.clone(), subject, std::time::Duration::from_secs(3600)) => st?,
+            _ = spec.stop.wait() => anyhow::bail!("the run stopped at another item"),
+        };
+        let jobs = engine.store.enrich_outcomes(of, subject).await?;
         let facts = jobs.iter().map(|j| j.facts).sum();
         Some(ItemEnrich {
             jobs,
@@ -364,15 +528,33 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
         None
     };
 
+    let questions = ask(engine, spec, &item, subject).await?;
+    let consolidated = match &spec.consolidate {
+        None => None,
+        Some(spending) => {
+            let mut c = consolidate_item(engine, spending, &spec.stop).await?;
+            c.questions = ask(engine, spec, &item, subject).await?;
+            Some(c)
+        }
+    };
+    Ok(ItemResult { conv_id: item.conv_id, sessions: item.sessions.len(), rounds, ingest_ms, questions, enrich, consolidated })
+}
+
+/// Recall for every question of an item, score it and, in a QA run, have it answered and judged.
+async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> anyhow::Result<Vec<QuestionResult>> {
     let mut out = vec![];
+    // Named for the reason `run_item` gives.
+    let tenant = Some(engine.cfg.memory.tenant.clone());
     // Answer prompt 3 is the product's answer context, which marks earlier statements by the
     // hits' vectors: its recalls ask for the context format, so the vectors come with the
     // hits whatever `memory.recall_dedup` says. A retrieval-only run asks as before.
     let context = spec.qa.as_ref().filter(|s| s.prompt_version >= 3).map(|_| RenderFormat::Context);
     for q in &item.questions {
+        spec.stop.check()?;
         let r = engine
             .recall(RecallRequest {
-                subject: Some(subject.clone()),
+                tenant: tenant.clone(),
+                subject: Some(subject.to_string()),
                 query: q.question.clone(),
                 k: Some(FETCH_K),
                 // The question date is "now" for the question, not a filter: the reference
@@ -395,6 +577,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
         // once one is seen the run will be refused: no more is spent on answers for it.
         let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
         let metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
+        let mut summaries_shown = 0;
         let qa = match &spec.qa {
             None => None,
             Some(_) if refused => None,
@@ -405,7 +588,8 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 if setup.answer_facts > 0 {
                     let f = engine
                         .recall(RecallRequest {
-                            subject: Some(subject.clone()),
+                            tenant: tenant.clone(),
+                            subject: Some(subject.to_string()),
                             query: q.question.clone(),
                             k: Some(setup.answer_facts),
                             kinds: Some(vec![MemoryKind::Semantic, MemoryKind::Preference, MemoryKind::Commitment]),
@@ -441,6 +625,9 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
                     setup.instructions.as_deref(),
                 );
+                if !refused {
+                    summaries_shown = given(&hits, setup.answer_k, 0).0.iter().filter(|h| is_summary(&h.memory)).count();
+                }
                 if refused {
                     None
                 } else if let Some(out) = &setup.dry_run {
@@ -451,15 +638,17 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 } else {
                     let a = if setup.answer_steps == 0 {
                         let a = setup.answer.complete(&sys, &user).await?;
-                        setup.charge(&a.usage)?;
+                        setup.spending.charge(a.usage.cost_usd)?;
                         crate::agent::Asked { text: a.text, usage: a.usage, searches: vec![] }
                     } else {
                         // What the model was already given, so a search returns only what is new.
-                        let given =
-                            hits.iter().filter(|h| is_fact(h)).take(setup.answer_facts).chain(hits.iter().filter(|h| !is_fact(h)).take(setup.answer_k)).map(|h| h.memory.id);
+                        let (rounds, facts) = given(&hits, setup.answer_k, setup.answer_facts);
+                        let shown = facts.into_iter().chain(rounds).map(|h| h.memory.id);
                         let search = crate::agent::Search { engine, subject: &subject, reference_time: q.date, rerank: spec.rerank };
                         let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
-                        let (a, why) = crate::agent::ask(&setup.answer, &sys, &user, given, setup.answer_steps, setup.search_first, &search, &how, |u| setup.charge(u)).await?;
+                        let (a, why) =
+                            crate::agent::ask(&setup.answer, &sys, &user, shown, setup.answer_steps, setup.search_first, &search, &how, |u| setup.spending.charge(u.cost_usd))
+                                .await?;
                         if why.is_some() && degraded.is_none() {
                             spec.degraded.fetch_add(1, Ordering::Relaxed);
                             degraded = why;
@@ -467,7 +656,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                         a
                     };
                     let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
-                    setup.charge(&j.usage)?;
+                    setup.spending.charge(j.usage.cost_usd)?;
                     let correct = parse_judgement(&spec.dataset, &j.text);
                     Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
                 }
@@ -484,16 +673,14 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
             top_sessions: unique_in_order(r.hits.iter().filter_map(|h| h.memory.session_id.clone())).into_iter().take(10).collect(),
             qa,
             degraded,
+            summaries_shown,
         });
     }
-    if !spec.keep {
-        engine.reset_subject(None, &subject, Some("bench".into())).await?;
-    }
-    Ok(ItemResult { conv_id: item.conv_id, sessions: item.sessions.len(), rounds, ingest_ms, questions: out, enrich })
+    Ok(out)
 }
 
 /// Stream the dataset through `concurrency` workers. Progress goes to stderr; results to `sink`.
-pub async fn run(engine: Engine, spec: RunSpec, mut sink: impl FnMut(&ItemResult) -> anyhow::Result<()>) -> anyhow::Result<Vec<ItemResult>> {
+pub async fn run(engine: Engine, spec: RunSpec, sink: impl FnMut(&ItemResult) -> anyhow::Result<()>) -> anyhow::Result<Vec<ItemResult>> {
     let path = datasets::path_for(&spec.dataset)?;
     if !path.exists() {
         anyhow::bail!("{} is not downloaded; run `memhouse bench download {}`", spec.dataset, spec.dataset);
@@ -503,6 +690,19 @@ pub async fn run(engine: Engine, spec: RunSpec, mut sink: impl FnMut(&ItemResult
     let sel = spec.selection.clone();
     let loader = tokio::task::spawn_blocking(move || datasets::stream(&ds, &path, &sel, |it| tx.blocking_send(it).map_err(|_| anyhow::anyhow!("runner stopped"))));
 
+    let results = run_items(engine, spec, rx, sink).await?;
+    loader.await??;
+    Ok(results)
+}
+
+/// The items of `rx`, until it closes or one of them fails. Every item that was started has ended
+/// when this returns, and unless `--keep` removed its conversation: the process may exit next.
+async fn run_items(
+    engine: Engine,
+    spec: RunSpec,
+    rx: tokio::sync::mpsc::Receiver<Item>,
+    mut sink: impl FnMut(&ItemResult) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<ItemResult>> {
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel::<anyhow::Result<ItemResult>>();
     let mut workers = vec![];
@@ -515,6 +715,9 @@ pub async fn run(engine: Engine, spec: RunSpec, mut sink: impl FnMut(&ItemResult
             loop {
                 let item = { rx.lock().await.recv().await };
                 let Some(item) = item else { break };
+                if spec.stop.is_set() {
+                    break;
+                }
                 let id = item.conv_id.clone();
                 let r = run_item(&engine, &spec, item).await.map_err(|e| e.context(format!("item {id}")));
                 let failed = r.is_err();
@@ -524,14 +727,22 @@ pub async fn run(engine: Engine, spec: RunSpec, mut sink: impl FnMut(&ItemResult
             }
         }));
     }
-    drop(rtx);
+    drop((rx, rtx));
 
     let started = Instant::now();
     let done = AtomicUsize::new(0);
     let agg: Mutex<BTreeMap<String, (f64, usize)>> = Mutex::new(BTreeMap::new());
     let mut results = vec![];
+    let mut first_error = None;
     while let Some(r) = rrx.recv().await {
-        let r = r?;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                spec.stop.set();
+                first_error.get_or_insert(e);
+                continue;
+            }
+        };
         let n = done.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut a = agg.lock().unwrap();
@@ -559,14 +770,22 @@ pub async fn run(engine: Engine, spec: RunSpec, mut sink: impl FnMut(&ItemResult
                 started.elapsed().as_secs_f64()
             );
         }
-        sink(&r)?;
+        if let Err(e) = sink(&r) {
+            spec.stop.set();
+            first_error.get_or_insert(e);
+        }
         results.push(r);
     }
     for w in workers {
-        let _ = w.await;
+        // Its item is missing from the results.
+        if let Err(e) = w.await {
+            first_error.get_or_insert_with(|| anyhow::anyhow!("a worker of the run ended early: {e}"));
+        }
     }
-    loader.await??;
-    Ok(results)
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(results),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -604,6 +823,74 @@ pub struct Aggregate {
     /// QA runs only: what the LLM calls cost and how long they took.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub llm: Option<LlmTally>,
+    /// `--consolidate` runs only: the same questions asked again with summaries.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub consolidation: Option<ConsolidationTally>,
+}
+
+/// What summaries of the stored rounds change, question by question.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidationTally {
+    pub summaries: u64,
+    pub sources: u64,
+    /// Rounds without a summary when the questions were asked again: too few were left for one,
+    /// or theirs was refused, as in the product.
+    #[serde(default)]
+    pub unsummarised: u64,
+    pub refused: u64,
+    pub failed: u64,
+    /// The summaries alone; the second round of answers is in `after`.
+    pub cost_usd: f64,
+    /// Summary calls whose cost is not known, and so not in `cost_usd`.
+    #[serde(default)]
+    pub unpriced: u64,
+    /// Questions whose answer model was given at least one summary. The others are asked again
+    /// too: a summary can change which rounds are found.
+    #[serde(default)]
+    pub shown: usize,
+    /// Questions answered right only without, and only with, summaries.
+    pub lost: usize,
+    pub gained: usize,
+    /// QA accuracy with summaries minus without, over the same questions.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub qa_change: Option<Estimate>,
+    pub after: Box<Aggregate>,
+}
+
+fn consolidation_tally(results: &[ItemResult], wall_secs: f64, concurrency: usize, allow_degraded: bool) -> Option<ConsolidationTally> {
+    let items: Vec<(&ItemResult, &ItemConsolidated)> = results.iter().filter_map(|r| r.consolidated.as_ref().map(|c| (r, c))).collect();
+    if items.is_empty() {
+        return None;
+    }
+    // Only what the second round measured: ingest and extraction were paid for once.
+    let again: Vec<ItemResult> =
+        items.iter().map(|(r, c)| ItemResult { questions: c.questions.clone(), ingest_ms: 0.0, enrich: None, consolidated: None, ..(*r).clone() }).collect();
+    let after = aggregate(&again, wall_secs, concurrency, allow_degraded);
+    // Neither round is compared when a recall of one of them did not finish: what is left of
+    // the pairs is no sample of the questions.
+    let incomplete = !allow_degraded && items.iter().flat_map(|(r, c)| r.questions.iter().chain(&c.questions)).any(|q| q.degraded.is_some());
+    let pairs: Vec<(bool, bool)> = items
+        .iter()
+        .filter(|_| !incomplete)
+        .flat_map(|(r, c)| r.questions.iter().zip(&c.questions))
+        .filter_map(|(a, b)| Some((a.qa.as_ref()?.correct, b.qa.as_ref()?.correct)))
+        .collect();
+    let change: Vec<f64> = pairs.iter().map(|(a, b)| *b as i32 as f64 - *a as i32 as f64).collect();
+    let sum = |f: fn(&ItemConsolidated) -> u64| items.iter().map(|(_, c)| f(c)).sum();
+    Some(ConsolidationTally {
+        summaries: sum(|c| c.summaries),
+        sources: sum(|c| c.sources),
+        unsummarised: items.iter().map(|(r, c)| (r.rounds as u64).saturating_sub(c.sources)).sum(),
+        refused: sum(|c| c.refused),
+        failed: sum(|c| c.failed),
+        cost_usd: items.iter().map(|(_, c)| c.cost_usd).sum(),
+        unpriced: sum(|c| c.unpriced),
+        shown: items.iter().flat_map(|(_, c)| &c.questions).filter(|q| q.summaries_shown > 0).count(),
+        lost: pairs.iter().filter(|(a, b)| *a && !*b).count(),
+        gained: pairs.iter().filter(|(a, b)| !*a && *b).count(),
+        qa_change: (!change.is_empty()).then(|| metrics::bootstrap(&change, 2000)),
+        after: Box::new(after),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +969,14 @@ fn role_tally<'a>(us: impl Iterator<Item = &'a LlmUsage>) -> RoleTally {
     }
 }
 
+impl LlmTally {
+    /// Calls that count as nothing in the total, because neither the provider nor the price
+    /// table says what they cost.
+    pub fn unpriced(&self) -> usize {
+        self.answer.cost_unknown_calls + self.judge.cost_unknown_calls
+    }
+}
+
 impl Aggregate {
     /// Why the run holds no quality values, if it does not: a recall that ran out of time
     /// returns nothing, and scoring that as a miss would let a slow machine lower a quality
@@ -696,6 +991,12 @@ impl Aggregate {
                 self.degraded_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
             )
         })
+    }
+
+    /// Why the run did not measure what it was asked to: it was refused, or its second round
+    /// (`--consolidate`) was, which leaves the first one's values and no comparison.
+    pub fn incomplete(&self) -> Option<String> {
+        self.refused().or_else(|| self.consolidation.as_ref()?.after.refused().map(|why| format!("asked again with summaries: {why}")))
     }
 }
 
@@ -786,6 +1087,7 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, all
         rounds_per_second: if ingest_ms > 0.0 { rounds as f64 / (ingest_ms / 1000.0 / concurrency.max(1) as f64) } else { 0.0 },
         llm,
         enrich,
+        consolidation: consolidation_tally(results, wall_secs, concurrency, allow_degraded),
     }
 }
 
@@ -805,11 +1107,12 @@ mod tests {
             top_sessions: vec![],
             qa: None,
             degraded: degraded.map(String::from),
+            summaries_shown: 0,
         }
     }
 
     fn item(questions: Vec<QuestionResult>) -> ItemResult {
-        ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None }
+        ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None, consolidated: None }
     }
 
     #[test]
@@ -846,6 +1149,262 @@ mod tests {
         let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, Some("late"), true)])], 1.0, 1, true);
         assert_eq!((a.degraded_recalls, a.degraded_scored, a.scored, a.refused()), (1, true, 2, None));
         assert_eq!(a.retrieval["session/recall_all@5"].mean, 0.5);
+    }
+
+    /// `--consolidate`: the two rounds of answers are compared question by question, and what
+    /// was paid for once is not counted twice.
+    #[test]
+    fn questions_asked_again_with_summaries_are_compared_in_pairs() {
+        let llm = |cost| LlmUsage { cost_usd: Some(cost), ..Default::default() };
+        let answered = |id: &str, correct| QuestionResult {
+            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25), searches: vec![] }),
+            ..question(id, 1.0, None, true)
+        };
+        let mut it = item(vec![answered("a", true), answered("b", true), answered("c", false), answered("d", true)]);
+        let again = vec![answered("a", true), answered("b", false), answered("c", true), answered("d", false)];
+        it.consolidated = Some(ItemConsolidated { summaries: 2, sources: 30, refused: 1, failed: 0, cost_usd: 0.1, unpriced: 0, questions: again });
+        let a = aggregate(&[it], 1.0, 1, false);
+        let c = a.consolidation.expect("compared");
+        assert_eq!((c.lost, c.gained, c.summaries, c.sources, c.unsummarised), (2, 1, 2, 30, 0));
+        assert_eq!((a.qa_accuracy.unwrap().mean, c.after.qa_accuracy.as_ref().unwrap().mean, c.qa_change.unwrap().mean), (0.75, 0.5, -0.25));
+        assert_eq!((a.llm.unwrap().total_cost_usd, c.after.llm.as_ref().unwrap().total_cost_usd), (3.0, 3.0));
+        assert!(c.after.consolidation.is_none());
+        assert!(aggregate(&[item(vec![question("a", 1.0, None, true)])], 1.0, 1, false).consolidation.is_none());
+    }
+
+    /// A second round that was refused leaves no comparison and fails the command, and the first
+    /// round keeps its values.
+    #[test]
+    fn a_degraded_recall_of_the_second_round_leaves_no_comparison() {
+        let answered = |id: &str, degraded: Option<&str>| QuestionResult {
+            qa: degraded.is_none().then(|| QaResult {
+                searches: vec![],
+                answer: String::new(),
+                judgement: String::new(),
+                correct: id == "a",
+                answer_usage: Default::default(),
+                judge_usage: Default::default(),
+            }),
+            ..question(id, 1.0, degraded, degraded.is_none())
+        };
+        let run = |first: Option<&str>, second: Option<&str>, allow: bool| {
+            let mut it = item(vec![answered("a", None), answered("b", first)]);
+            let again = vec![answered("a", None), answered("b", second)];
+            it.consolidated = Some(ItemConsolidated { summaries: 1, sources: 5, refused: 0, failed: 0, cost_usd: 0.0, unpriced: 0, questions: again });
+            aggregate(&[it], 1.0, 1, allow)
+        };
+        assert!(run(None, None, false).incomplete().is_none());
+        for (first, second) in [(None, Some("late")), (Some("late"), None)] {
+            let a = run(first, second, false);
+            assert!(a.incomplete().is_some_and(|why| why.contains("1 of 2 recalls were degraded")), "{first:?} {second:?}");
+            assert_eq!(a.qa_accuracy.is_some(), first.is_none());
+            let c = a.consolidation.unwrap();
+            assert!((c.lost, c.gained) == (0, 0) && c.qa_change.is_none(), "{first:?} {second:?}");
+        }
+        assert!(run(None, Some("late"), true).consolidation.unwrap().qa_change.is_some());
+    }
+
+    /// An item of `n` rounds about one thing, and a question on it.
+    fn conversation(n: usize) -> Item {
+        let date = chrono::DateTime::parse_from_rfc3339("2023-05-08T13:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let turns = (0..n)
+            .flat_map(|i| {
+                [("user", format!("On visit {i} the boiler inspector looked at valve number {i} and wrote a long note about it.")), ("assistant", format!("Noted for visit {i}."))]
+                    .map(|(role, content)| datasets::Turn { role: role.into(), content, ref_id: format!("D1:{i}:{role}"), evidence: false })
+            })
+            .collect();
+        Item {
+            conv_id: "conv".into(),
+            sessions: vec![datasets::Session { id: "s1".into(), date: Some(date), turns }],
+            questions: vec![Question {
+                id: "q".into(),
+                qtype: "single-hop".into(),
+                question: "What did the boiler inspector write a note about?".into(),
+                answer: "valves".into(),
+                date: None,
+                evidence_sessions: vec!["s1".into()],
+                evidence_turns: vec![],
+                abstention: false,
+            }],
+            per_message: false,
+        }
+    }
+
+    async fn engine(chat: Arc<dyn memhouse_core::ChatModel>) -> Engine {
+        let mut cfg = memhouse_core::config::Config::default();
+        cfg.memory.tenant = "bench".into();
+        cfg.embedding.dim = 64;
+        cfg.governance.audit_reads = false;
+        cfg.consolidation.enabled = true;
+        cfg.consolidation.min_age_days = 0;
+        let embedder = Arc::new(memhouse_conformance::fakes::HashEmbedder::new(64));
+        let store = Arc::new(memhouse_store_sqlite::SqliteStore::in_memory("").unwrap());
+        memhouse_core::Store::migrate(&*store, 64, &embedder.id).await.unwrap();
+        Engine::new(store, embedder, None, cfg).with_consolidation_chat(Some(chat))
+    }
+
+    /// A `--consolidate` run over [`conversation`].
+    fn paired(qa: Option<QaSetup>, max_cost_usd: Option<f64>) -> RunSpec {
+        RunSpec {
+            dataset: "locomo".into(),
+            selection: Selection { limit: None, stride: 1, offset: 0, types: None, abstention_only: false, questions: None },
+            mode: RetrievalMode::Hybrid,
+            rerank: false,
+            concurrency: 1,
+            keep: false,
+            run_id: "r".into(),
+            qa,
+            enrich: false,
+            consolidate: Some(Spending::new(max_cost_usd)),
+            allow_degraded: false,
+            degraded: Default::default(),
+            stop: Default::default(),
+        }
+    }
+
+    /// `--consolidate`: what the answer model is given the second time holds the summaries, also
+    /// where facts come from a recall of their own. (They were once dropped with the facts, and
+    /// the run compared answers that no summary had reached.)
+    #[tokio::test]
+    async fn the_answer_model_is_given_the_summaries() {
+        for (answer_facts, prompt_version) in [(0, 1), (30, 2), (30, 3)] {
+            let e = engine(memhouse_conformance::fakes::PricedChat::summariser()).await;
+            let prompts = std::env::temp_dir().join(format!("memhouse-prompts-{}.jsonl", uuid::Uuid::new_v4()));
+            let llm = memhouse_models::Llm::new(&memhouse_core::config::LlmConfig { api_key_env: None, ..Default::default() }).unwrap();
+            let qa = QaSetup {
+                answer_steps: 0,
+                search_first: false,
+                instructions: None,
+                answer: Reader::Api(Box::new(llm.clone())),
+                judge: Reader::Api(Box::new(llm)),
+                answer_k: 10,
+                answer_facts,
+                prompt_version,
+                spending: Spending::new(None),
+                dry_run: Some(Arc::new(Mutex::new(std::fs::File::create(&prompts).unwrap()))),
+            };
+            let spec = paired(Some(qa), None);
+            let r = run_item(&e, &spec, conversation(6)).await.unwrap();
+            let c = r.consolidated.unwrap();
+            assert_eq!((c.summaries, c.sources), (1, 6));
+            assert_eq!((r.questions[0].summaries_shown, c.questions[0].summaries_shown), (0, 1));
+            let asked: Vec<serde_json::Value> = std::fs::read_to_string(&prompts).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            let _ = std::fs::remove_file(&prompts);
+            // The summariser joins the first words of the rounds with "; ".
+            let held: Vec<bool> = asked.iter().map(|p| p["user"].as_str().unwrap().contains("; user: On visit")).collect();
+            assert_eq!(held, [false, true], "prompt {prompt_version}: {asked:#?}");
+        }
+    }
+
+    /// A failed model call is tried again, and rounds that keep failing stop the run before its
+    /// questions are paid for a second time.
+    #[tokio::test]
+    async fn rounds_a_failure_left_without_a_summary_stop_the_run() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failing = |times: usize| {
+            let calls = calls.clone();
+            calls.store(0, Ordering::SeqCst);
+            memhouse_conformance::fakes::PricedChat::new("stub:failing", 10, 10, (0.5, 1.5), move |user| {
+                anyhow::ensure!(calls.fetch_add(1, Ordering::SeqCst) >= times, "no answer");
+                memhouse_conformance::fakes::digest(user)
+            })
+        };
+        for (times, ok) in [(1, true), (100, false)] {
+            let e = engine(failing(times)).await;
+            let messages = conversation(6).sessions[0].turns.iter().map(|t| Message { role: t.role.clone(), content: t.content.clone(), timestamp: None, id: None }).collect();
+            e.ingest(IngestRequest { subject: Some("s".into()), session_id: Some("s1".into()), messages, wait: true, ..Default::default() }).await.unwrap();
+            match consolidate_item(&e, &Spending::new(None), &Stop::default()).await {
+                Ok(c) => assert!(ok && (c.summaries, c.failed) == (1, 1), "{c:?}"),
+                Err(err) => assert!(!ok && err.to_string().contains("still has no summary"), "{err:#}"),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), if ok { 2 } else { FAILED_PASSES });
+        }
+    }
+
+    /// A provider that counts no tokens gives no cost, whatever the price: a run with a limit stops
+    /// there, one without goes on, and neither leaves the conversation behind.
+    #[tokio::test]
+    async fn a_summary_nobody_counted_stops_a_run_with_a_limit() {
+        for (limit, ok) in [(Some(1.0), false), (None, true)] {
+            let e = engine(memhouse_conformance::fakes::PricedChat::new("stub:uncounted", 0, 0, (0.5, 1.5), memhouse_conformance::fakes::digest)).await;
+            match run_item(&e, &paired(None, limit), conversation(6)).await {
+                Ok(r) => {
+                    assert!(ok);
+                    let c = r.consolidated.as_ref().unwrap();
+                    assert_eq!((c.summaries, c.unpriced, c.cost_usd), (1, 1, 0.0));
+                    assert_eq!(aggregate(&[r], 1.0, 1, false).consolidation.unwrap().unpriced, 1);
+                }
+                Err(err) => assert!(!ok && err.to_string().contains("neither a cost nor the tokens"), "{err:#}"),
+            }
+            assert!(e.list(Some("bench:r:conv".into()), Some("bench:r:conv".into()), None, 100, 0, true).await.unwrap().is_empty());
+        }
+    }
+
+    /// The limit is held after every summary, not after a pass over many of them.
+    #[tokio::test]
+    async fn no_summary_is_asked_for_once_the_limit_is_passed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let chat = memhouse_conformance::fakes::PricedChat::new("stub:counted", 1_000_000, 0, (0.5, 0.0), move |user| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            memhouse_conformance::fakes::digest(user)
+        });
+        let mut it = conversation(6);
+        for s in 2..=4 {
+            it.sessions.push(datasets::Session { id: format!("s{s}"), ..conversation(6).sessions.remove(0) });
+        }
+        let err = run_item(&engine(chat).await, &paired(None, Some(0.7)), it).await.unwrap_err();
+        assert!(err.to_string().contains("--max-cost-usd 0.7"), "{err:#}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_item_that_panics_fails_the_run_and_is_removed() {
+        let e = engine(memhouse_conformance::fakes::PricedChat::new("stub:panics", 1, 1, (0.5, 1.5), |_| panic!("no such thing"))).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(conversation(6)).await.unwrap();
+        drop(tx);
+        let err = run_items(e.clone(), paired(None, None), rx, |_| Ok(())).await.unwrap_err();
+        assert!(format!("{err:#}").contains("item conv: panicked: no such thing"), "{err:#}");
+        assert!(e.list(Some("bench:r:conv".into()), Some("bench:r:conv".into()), None, 100, 0, true).await.unwrap().is_empty());
+    }
+
+    /// The process exits after a run that failed: every item that was started has removed its
+    /// conversation by then, and no other one is started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_that_fails_leaves_no_conversation_of_any_item() {
+        let e = engine(memhouse_conformance::fakes::PricedChat::summariser()).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(40);
+        for i in 0..40 {
+            // The first one ends while the longer ones are still being stored.
+            let mut it = Item { conv_id: format!("c{i}"), ..conversation(6) };
+            for s in 2..if i == 0 { 2 } else { 20 } {
+                it.sessions.push(datasets::Session { id: format!("s{s}"), ..conversation(6).sessions.remove(0) });
+            }
+            tx.send(it).await.unwrap();
+        }
+        drop(tx);
+        let spec = RunSpec { concurrency: 4, consolidate: None, ..paired(None, None) };
+        let mut ended = 0;
+        let err = run_items(e.clone(), spec, rx, |_| {
+            ended += 1;
+            anyhow::bail!("disk full")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert!(ended < 40, "{ended}");
+        for i in 0..40 {
+            assert!(e.list(Some("bench".into()), Some(format!("bench:r:c{i}")), None, 100, 0, true).await.unwrap().is_empty(), "c{i} is left");
+        }
+    }
+
+    #[test]
+    fn a_run_stops_once_it_has_spent_its_limit() {
+        let s = Spending::new(Some(0.02));
+        assert!(s.charge(Some(0.015)).is_ok() && s.charge(None).is_ok());
+        assert!(s.clone().charge(Some(0.01)).unwrap_err().to_string().contains("--max-cost-usd 0.02"));
+        assert!(Spending::new(None).charge(Some(100.0)).is_ok());
     }
 
     #[test]
