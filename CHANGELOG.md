@@ -484,10 +484,11 @@ path from 0.x data other than export and import.
     (`terms_a_text_names` in the conformance kit).
 - `memhouse bench run --consolidate` asks a dataset's questions a second time once its rounds
   have summaries, and reports both side by side ([docs/benchmarks.md](docs/benchmarks.md)).
-- The embedding model can be changed without a restart and without a failed recall
+- The embedding model can be changed without a restart and without refusing recalls
   ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
   - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
-    when `memhouse reembed` has switched the database.
+    when `memhouse reembed` has switched the database. A recall that is running at that moment is
+    done again with the new model in the time its `recall_timeout_ms` has left.
   - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
     a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
     With a remote model it names the address the suites are sent to and asks first; `--dry-run`

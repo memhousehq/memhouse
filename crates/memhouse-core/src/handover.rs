@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Changing the embedding model without a failed recall (INT-08, TR-MS-04).
+//! Changing the embedding model of a running process (INT-08, TR-MS-04).
 //!
 //! A database holds the vectors of one model at a time, and `memhouse reembed` switches it from
 //! one to the next in a single transaction. A process that has only the old model must then
@@ -10,7 +10,8 @@
 //! The switch can fall between any two steps of a request. What makes that safe is where the
 //! database is asked which model it holds: *after* a recall has read. If it is still the old
 //! one, the vectors that were compared were the old ones too, since the switch goes one way; if
-//! not, the answer is thrown away and the next model gives another. A write judged with old
+//! not, the answer is thrown away and the next model gives another, in what the recall's budget has
+//! left: with too little it is degraded, like any recall that overruns (PERF-07). A write judged with old
 //! vectors is refused by the database itself, as a whole (also when it was judged a duplicate:
 //! what is rejected is stored too), and is judged again with the next model.
 

@@ -148,6 +148,13 @@ pub fn content_hash(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
+/// The state key under which a store marks when it last removed the explanations of a user's
+/// recalls (`Store::recalls_delete`), in microseconds since 1970. The user is not readable in it:
+/// the mark outlives the user's data.
+pub fn recalls_erased_key(tenant: &str, user: &str) -> String {
+    format!("recalls.erased.{tenant}.{}", content_hash(user))
+}
+
 /// Hash of a request without its key and caller, for idempotency checks.
 fn request_hash(request: &impl serde::Serialize) -> String {
     let mut v = serde_json::to_value(request).unwrap_or_default();

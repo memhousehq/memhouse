@@ -254,7 +254,7 @@ database, which embeds everything with the new model.
 | `sha256` | none | Local models: a table of file name to the expected SHA-256 at that revision (`"onnx/model.onnx" = "…"`). A file with a hash is checked when it is downloaded and when a process first loads it, and refused on a mismatch; a file without one is used with a warning. |
 | `cache_dir` | `$MEMHOUSE_HOME/models` | Where model files are downloaded. |
 | `query_prefix`, `passage_prefix` | BGE query instruction / none | Some models need prefixes (`nomic`: `search_query: ` and `search_document: `). |
-| `next` | none | A table with the same keys: the model to change to. `memhouse reembed` embeds every memory with it, and a process that has it takes over with it by itself, without a restart and without a failed recall, when the database is switched ([operations](operations.md#changing-the-embedding-model)). It must be another model, not only another dimension or prefix. The process holds both models in memory until the table is moved to `[embedding]`. |
+| `next` | none | A table with the same keys: the model to change to. `memhouse reembed` embeds every memory with it, and a process that has it takes over with it by itself, without a restart, when the database is switched; a recall the switch falls into is done again within its `recall_timeout_ms` ([operations](operations.md#changing-the-embedding-model)). It must be another model, not only another dimension or prefix. The process holds both models in memory until the table is moved to `[embedding]`. |
 
 Example: Ollama embeddings.
 

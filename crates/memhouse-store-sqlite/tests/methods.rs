@@ -870,12 +870,12 @@ async fn policies_identities_grants_and_evaluations() {
     // erasure, is not stored (the write is scheduled and may arrive late); one of a recall made
     // well after it is. Another subject's is not affected.
     let erased = "user:erased";
-    let late = RecallRecord { subject: erased.into(), ..recall(Some("ada"), Utc::now()) };
+    let late = RecallRecord { subject: erased.into(), ..recall(Some("cleo"), Utc::now()) };
     s.delete_subject(T, erased, "t", true).await.unwrap();
     s.recall_put(&late).await.unwrap();
     assert!(s.recall_get(T, late.recall_id).await.unwrap().is_none(), "an explanation written after the erasure of its subject");
-    let after = RecallRecord { subject: erased.into(), ..recall(Some("ada"), Utc::now() + Duration::seconds(30)) };
-    let other = RecallRecord { subject: "user:kept".into(), ..recall(Some("ada"), Utc::now()) };
+    let after = RecallRecord { subject: erased.into(), ..recall(Some("cleo"), Utc::now() + Duration::seconds(30)) };
+    let other = RecallRecord { subject: "user:kept".into(), ..recall(Some("cleo"), Utc::now()) };
     s.recall_put(&after).await.unwrap();
     s.recall_put(&other).await.unwrap();
     assert!(s.recall_get(T, after.recall_id).await.unwrap().is_some() && s.recall_get(T, other.recall_id).await.unwrap().is_some());
