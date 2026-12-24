@@ -75,6 +75,7 @@ pub async fn run(cfg_path: Option<&Path>, cmd: EnrichCmd) -> anyhow::Result<()> 
             if provider == harness::CLAUDE_API {
                 println!("Set {CLAUDE_KEY} for `memhouse serve` to a key from https://platform.claude.com (MemHouse does not store it).");
             }
+            println!("What is processed is what is sent to `ingest`. A coding agent's conversations are sent with `memhouse connect claude-code --local --conversations` (or codex), run in the repository.");
             println!("Next: `memhouse enrich test`, then restart `memhouse serve`. The terms above are in the configuration file too.");
         }
         EnrichCmd::Test => {

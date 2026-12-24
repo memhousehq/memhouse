@@ -316,9 +316,16 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     ))
 }
 
+/// A hexadecimal token with letters for its digits. The gate reads numbers in a fact as the
+/// values it states, and a run whose token ended in "30" gave the old commute the new one's
+/// value: nothing was retired, and the check failed for its fixture.
+fn wordlike(hex: &str) -> String {
+    hex.chars().map(|c| c.to_digit(10).map_or(c, |d| char::from(b'g' + d as u8))).collect()
+}
+
 async fn current_value(base: &Engine, subject: &str) -> Outcome {
     let mut problems = vec![];
-    let token = memhouse_core::engine::content_hash(subject)[..10].to_string();
+    let token = wordlike(&memhouse_core::engine::content_hash(subject)[..10]);
     let f = |text: String| serde_json::json!([{ "text": text, "kind": "fact", "date": null, "rounds": [1] }]);
     let old_value = format!("The user's commute to the Ülemiste office takes 45 minutes (note {token}).");
     let new_value = format!("The user's commute to the Ülemiste office takes 30 minutes (note {token}).");
@@ -599,5 +606,17 @@ mod tests {
         assert_eq!(latest_day("2023-07-14/2023-07-18"), d("2023-07-18"));
         assert_eq!(latest_day("2023-07-18/2023-07-14"), None);
         assert_eq!(latest_day("soon"), None);
+    }
+
+    #[test]
+    fn a_run_token_never_states_a_value() {
+        let languages = memhouse_core::lang::Languages::english();
+        let retires = |token: &str| {
+            let fact = |minutes: u32| format!("The user's commute to the Ülemiste office takes {minutes} minutes (note {token}).");
+            languages.values().value_update(&fact(45), &fact(30), 0.6)
+        };
+        // The token of a run that failed.
+        assert!(!retires("33825eba30"));
+        assert!(retires(&wordlike("33825eba30")));
     }
 }
