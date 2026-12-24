@@ -254,18 +254,21 @@ async fn tenant_of(eng: &Engine, principal: &str) -> anyhow::Result<String> {
 
 /// The key `memhouse connect` gives an agent: its own principal `agent:<name>` (created if
 /// missing), propose-only, with a fresh key; earlier keys made by connect for it are revoked.
-pub async fn agent_key(eng: &Engine, agent: &str) -> anyhow::Result<String> {
+/// A connection of one repository (`place`) has a key of its own: connecting another repository,
+/// or the agent for the whole machine, leaves it valid.
+pub async fn agent_key(eng: &Engine, agent: &str, place: Option<&std::path::Path>) -> anyhow::Result<String> {
     let id = format!("agent:{agent}");
+    let made_by = place.map(|p| format!("memhouse connect --local {}", p.display())).unwrap_or_else(|| "memhouse connect".into());
     if eng.store.principal_get(&id).await?.is_none() {
         let p = Principal::new(&id, &eng.cfg.memory.tenant, PrincipalKind::Agent, "memhouse connect");
         eng.store.principal_put(&p).await?;
         eng.store.audit("cli", "principal.put", &p.tenant, None, None, json!({ "principal": id, "kind": "agent" })).await?;
     }
     for k in eng.store.api_keys(Some(&id)).await? {
-        if k.created_by == "memhouse connect" && k.revoked_at.is_none() {
+        if k.created_by == made_by && k.revoked_at.is_none() {
             eng.store.api_key_end(&k.id, None).await?;
         }
     }
     let scopes = vec![perm::READ.to_string(), perm::WRITE.to_string(), perm::FORGET.to_string()];
-    Ok(create_key(eng, &id, Some(scopes), None, "memhouse connect").await?.1)
+    Ok(create_key(eng, &id, Some(scopes), None, &made_by).await?.1)
 }

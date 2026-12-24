@@ -9,7 +9,7 @@ has changed since.
 ## Contents
 
 - [What it does](#what-it-does)
-- [Set it up](#set-it-up)
+- [Set it up](#set-it-up): [one repository, for you alone](#one-repository-for-you-alone), [conversations](#conversations)
 - [Memories linked to files](#memories-linked-to-files)
 - [Staleness](#staleness)
 - [Revalidation](#revalidation)
@@ -64,6 +64,64 @@ shows what would be written.
 
 The MCP `instructions` of the coding template tell the agent the rest: link memories to files,
 call `file_memories` and `revalidate`, mark corrections.
+
+### One repository, for you alone
+
+```bash
+cd your-repository
+memhouse connect claude-code --local --hooks     # or: codex, cursor, vscode, gemini
+```
+
+Without `--local`, `connect` writes your own configuration (every project gets MemHouse), and
+with `--project` the project's, which a team may commit. `--local` connects the repository you
+are in, and nobody else sees it:
+
+- Claude Code keeps the server in its `local` scope, and the hooks go to
+  `.claude/settings.local.json`. The other agents get their project file (`.codex/config.toml`,
+  `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`), readable by you alone when
+  the command creates it.
+- Those files hold a key or this machine's paths, so they are named in the repository's
+  `.git/info/exclude`, which is never committed. If git tracks the file already, the command
+  stops and writes nothing to it.
+- The subject is `repo:<name>` unless `--subject` names another.
+- Each repository's connection has a key of its own. Connecting another repository, or the agent
+  for every project, does not end it; running the command again in the same repository replaces it.
+
+Codex reads a project's configuration only in a folder you have told it to trust.
+
+### Conversations
+
+Background extraction ([enrichment](operations.md#enrichment-workers)) works on conversations
+sent to `ingest`. An agent does not send them by itself. To have a repository's conversations
+sent after every turn:
+
+```bash
+cd your-repository
+memhouse connect claude-code --local --conversations     # or: codex
+```
+
+This adds two hooks to `.claude/settings.local.json` (Codex: `.codex/hooks.json`, which runs
+after you have reviewed it with `/hooks` in Codex):
+
+| Event | Hook | What it does |
+|---|---|---|
+| `UserPromptSubmit` | `memhouse hook prompt-sent` | keeps the text you typed in a file only you can read, until the turn ends |
+| `Stop` | `memhouse hook turn-ended` | sends that text and the agent's last answer to `POST /v1/ingest` as one round, then deletes the file |
+
+**What is sent** is those two texts, up to 20,000 characters each: not the transcript, no tool
+calls, no tool output, no files. The server redacts and screens them as any other write, but a
+prompt can hold what you pasted into it. When enrichment is on, the redacted text goes to the
+provider you chose. It is off unless you ask for it, it needs `--local` so that it covers one
+repository and not every project on the machine, and removing the two hooks from the file turns
+it off.
+
+The file is in `turns/` beside the hook's key (`$MEMHOUSE_HOME/hook-keys/turns/`) and holds the text before
+redaction. When MemHouse does not answer, the turn stays there and goes with the next one, up to
+40 messages; a session that never delivers is deleted after 7 days, the next time a prompt is sent. A
+turn you interrupt has no `Stop`: its prompt goes with the next turn.
+
+The hook queues the round. A running `memhouse serve` (or a connected agent's MCP server) stores
+it, and `memhouse serve` runs the extraction.
 
 ## Memories linked to files
 
@@ -155,10 +213,12 @@ new hash.
 ```text
 memhouse hook file-opened  [--format claude-code|gemini|text|json] [--subject S] [--path FILE]…
 memhouse hook file-edited  (the same options)
+memhouse hook prompt-sent  [--format claude-code|codex] [--subject S]
+memhouse hook turn-ended   (the same options)
 memhouse hook post-commit  [--repo DIR] [--from REV] [--to REV] [--subject S]
 memhouse hook install-git  [--repo DIR] [--agent NAME | --key-file FILE] [--print]
 
-Reaching MemHouse (all three hooks):
+Reaching MemHouse (all hooks):
   --url URL        a running server (or MEMHOUSE_URL); without it the installation named by
                    --config is opened in this process
   --key-file FILE  the agent's API key (or MEMHOUSE_HOOK_KEY); a hook never uses another key

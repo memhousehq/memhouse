@@ -139,6 +139,23 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   "$BIN" audit --limit 5 | grep memory.stale >/dev/null
   echo "mh_not_a_key" > "$LITE_HOME/wrong.key"
   test -z "$(echo "$READ" | "$BIN" hook file-opened --key-file "$LITE_HOME/wrong.key" 2>/dev/null)"
+  # One repository connected for its user alone: git sees no new file, a second repository's
+  # connection leaves the first one's key valid, and a turn reaches the repository's memory.
+  for NAME in kiosk depot; do
+    mkdir -p "$LITE_HOME/$NAME"
+    git -C "$LITE_HOME/$NAME" init -q
+    (cd "$LITE_HOME/$NAME" && "$BIN" connect codex --local --conversations) | grep "Verified the MCP server" >/dev/null
+    test -z "$(git -C "$LITE_HOME/$NAME" status --porcelain)"
+  done
+  grep 'repo:kiosk' "$LITE_HOME/kiosk/.codex/config.toml" >/dev/null
+  grep "^MEMHOUSE_HOME = \"$LITE_HOME\"" "$LITE_HOME/kiosk/.codex/config.toml" >/dev/null
+  test "$(find "$LITE_HOME/hook-keys" -name 'codex-at-*.key' | wc -l)" -eq 2
+  KIOSK_KEY=$(sed -n 's/.*--key-file \([^ ]*\) .*/\1/p' "$LITE_HOME/kiosk/.codex/hooks.json" | head -1)
+  SENT='{"session_id":"e2e","cwd":"'"$LITE_HOME"'/kiosk","hook_event_name":"UserPromptSubmit","prompt":"The kiosk opens at seven."}'
+  ENDED='{"session_id":"e2e","cwd":"'"$LITE_HOME"'/kiosk","hook_event_name":"Stop","last_assistant_message":"Noted: seven."}'
+  test "$(echo "$SENT" | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY")" = '{}'
+  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
+  test -z "$(ls -A "$LITE_HOME/hook-keys/turns")"
   # A migration to another file: verified, the configuration switched, the data and chain there.
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --dry-run | grep "Needs attention: nothing" >/dev/null
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null

@@ -26,6 +26,92 @@ pub const AGENTS: &[Agent] = &[
     Agent { name: "http", title: "Any MCP client over HTTP (OpenAI Agents SDK, LangGraph, n8n...)" },
 ];
 
+/// Where a connection is written, and so which sessions of the agent have it.
+pub enum Place {
+    /// The user's own configuration: every project.
+    User,
+    /// The project's configuration in the current directory, which a team may commit.
+    Project,
+    /// The repository at this root, for this user alone: files git is told to leave out.
+    Local(PathBuf),
+}
+
+impl Place {
+    /// `file` in the project's directory, or `user` in the user's.
+    fn file(&self, file: &str, user: PathBuf) -> PathBuf {
+        match self {
+            Place::User => user,
+            Place::Project => PathBuf::from(file),
+            Place::Local(root) => root.join(file),
+        }
+    }
+    /// The root of the one repository this connection is for.
+    pub fn local(&self) -> Option<&Path> {
+        match self {
+            Place::Local(root) => Some(root),
+            _ => None,
+        }
+    }
+}
+
+/// The file in the repository that a `--local` connection of this agent writes; `None` when it
+/// writes none there (Claude Code keeps its own list per project). An error for an agent that
+/// has no configuration per project: its connection would be for the whole machine.
+pub fn local_file(agent: &str) -> anyhow::Result<Option<&'static str>> {
+    Ok(Some(match agent {
+        "claude-code" => return Ok(None),
+        "codex" => ".codex/config.toml",
+        "cursor" => ".cursor/mcp.json",
+        "vscode" => ".vscode/mcp.json",
+        "gemini" => ".gemini/settings.json",
+        other => anyhow::bail!("{other} has no configuration for one repository; --local works with claude-code, codex, cursor, vscode and gemini"),
+    }))
+}
+
+/// Keep a file that holds this machine's paths or a key out of the repository's commits: it is
+/// named, with its backup, in the repository's own exclude file (`.git/info/exclude`), which is never
+/// committed. A file git tracks already is refused, before anything is written to it.
+pub fn keep_out_of_git(root: &Path, file: &str) -> anyhow::Result<()> {
+    let git = |args: &[&str]| crate::hook::git_at(root).args(args).output().context("--local needs git, to keep the agent's key out of the repository");
+    anyhow::ensure!(
+        !git(&["ls-files", "--error-unmatch", "--", file])?.status.success(),
+        "{file} is committed in this repository, and a key must not be: connect without --local, or stop tracking it (git rm --cached {file})"
+    );
+    let backup = format!("{file}.memhouse.bak");
+    // `check-ignore` answers 0 only for a path that is ignored; asked one at a time.
+    if git(&["check-ignore", "-q", "--", file])?.status.success() && git(&["check-ignore", "-q", "--", &backup])?.status.success() {
+        return Ok(());
+    }
+    let asked = git(&["rev-parse", "--git-path", "info/exclude"])?;
+    anyhow::ensure!(asked.status.success(), "git does not know the repository at {}: {}", root.display(), String::from_utf8_lossy(&asked.stderr).trim());
+    let exclude = root.join(String::from_utf8_lossy(&asked.stdout).trim());
+    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("# memhouse connect --local\n/{file}\n/{backup}\n"));
+    if let Some(dir) = exclude.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&exclude, text).with_context(|| format!("writing {}", exclude.display()))?;
+    // A `!` rule of the repository's .gitignore wins over the exclude file.
+    anyhow::ensure!(git(&["check-ignore", "-q", "--", file])?.status.success(), "git still does not ignore {file} (see `git check-ignore -v {file}`); nothing was connected");
+    Ok(())
+}
+
+/// Write a configuration that holds a key: a new file is the user's alone, an existing one
+/// keeps its permissions.
+fn write_config(file: &Path, text: &str) -> anyhow::Result<()> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    open.open(file).and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("writing {}", file.display()))
+}
+
 pub struct Launch {
     pub command: String,
     pub args: Vec<String>,
@@ -105,7 +191,7 @@ fn merge_json(file: &Path, path_keys: &[&str], entry: Value) -> anyhow::Result<b
         let bak = file.with_extension(format!("{}.memhouse.bak", file.extension().and_then(|e| e.to_str()).unwrap_or("json")));
         std::fs::copy(file, &bak)?;
     }
-    std::fs::write(file, serde_json::to_string_pretty(&root)? + "\n")?;
+    write_config(file, &(serde_json::to_string_pretty(&root)? + "\n"))?;
     Ok(true)
 }
 
@@ -113,33 +199,55 @@ fn toml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap()
 }
 
-fn write_codex(launch: &Launch) -> anyhow::Result<PathBuf> {
-    let file = home().join(".codex/config.toml");
-    let existing = std::fs::read_to_string(&file).unwrap_or_default();
-    let mut doc: toml::Table = if existing.trim().is_empty() { toml::Table::new() } else { existing.parse().context("parsing ~/.codex/config.toml")? };
-    let servers = doc.entry("mcp_servers").or_insert_with(|| toml::Value::Table(Default::default()));
+/// Codex's entry for the MCP server, as it goes under `[mcp_servers.memhouse]`.
+fn codex_entry(launch: &Launch) -> toml::Table {
     let mut entry = toml::Table::new();
     entry.insert("command".into(), toml::Value::String(launch.command.clone()));
     entry.insert("args".into(), toml::Value::Array(launch.args.iter().cloned().map(toml::Value::String).collect()));
     if !launch.env.is_empty() {
         entry.insert("env".into(), toml::Value::Table(launch.env.iter().map(|(k, v)| (k.clone(), toml::Value::String(v.clone()))).collect()));
     }
-    servers.as_table_mut().context("mcp_servers is not a table")?.insert("memhouse".into(), toml::Value::Table(entry));
+    entry
+}
+
+/// What `--print` shows for Codex: the same entry the command writes, environment included.
+fn codex_snippet(launch: &Launch) -> anyhow::Result<String> {
+    let servers = toml::Table::from_iter([("memhouse".to_string(), toml::Value::Table(codex_entry(launch)))]);
+    Ok(toml::to_string_pretty(&toml::Table::from_iter([("mcp_servers".to_string(), toml::Value::Table(servers))]))?)
+}
+
+/// What is printed for Goose; its stdio extensions take their environment as `envs`.
+fn goose_snippet(launch: &Launch) -> String {
+    let args = launch.args.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(", ");
+    let mut s = format!("extensions:\n  memhouse:\n    type: stdio\n    enabled: true\n    cmd: {}\n    args: [{args}]\n    timeout: 300", toml_str(&launch.command));
+    if !launch.env.is_empty() {
+        s.push_str("\n    envs:");
+        for (k, v) in &launch.env {
+            s.push_str(&format!("\n      {k}: {}", toml_str(v)));
+        }
+    }
+    s
+}
+
+fn write_codex(file: &Path, launch: &Launch) -> anyhow::Result<()> {
+    let existing = std::fs::read_to_string(file).unwrap_or_default();
+    let mut doc: toml::Table = if existing.trim().is_empty() { toml::Table::new() } else { existing.parse().with_context(|| format!("parsing {}", file.display()))? };
+    let servers = doc.entry("mcp_servers").or_insert_with(|| toml::Value::Table(Default::default()));
+    servers.as_table_mut().context("mcp_servers is not a table")?.insert("memhouse".into(), toml::Value::Table(codex_entry(launch)));
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
     if file.exists() {
-        std::fs::copy(&file, file.with_extension("toml.memhouse.bak"))?;
+        std::fs::copy(file, file.with_extension("toml.memhouse.bak"))?;
     }
-    std::fs::write(&file, toml::to_string_pretty(&doc)?)?;
-    Ok(file)
+    write_config(file, &toml::to_string_pretty(&doc)?)
 }
 
 pub struct ConnectOpts {
     pub agent: String,
     pub launch: Launch,
     pub print_only: bool,
-    pub project: bool,
+    pub place: Place,
     pub http_url: String,
     pub api_key: Option<String>,
 }
@@ -152,7 +260,19 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
     };
     match o.agent.as_str() {
         "claude-code" => {
-            let scope = if o.project { "project" } else { "user" };
+            let scope = match o.place {
+                Place::User => "user",
+                Place::Project => "project",
+                Place::Local(_) => "local",
+            };
+            // Claude Code keeps a local server under the project it is run in.
+            let claude = || {
+                let mut c = Command::new("claude");
+                if let Some(root) = o.place.local() {
+                    c.current_dir(root);
+                }
+                c
+            };
             let mut args = vec!["mcp".to_string(), "add".into(), "--scope".into(), scope.into()];
             for (k, v) in &l.env {
                 args.push("-e".into());
@@ -167,13 +287,13 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
                     eprintln!("`claude` CLI not found on PATH; run this once it is installed:");
                 }
                 println!("claude {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
-                if o.project {
+                if matches!(o.place, Place::Project) {
                     print("or add to .mcp.json", json!({"mcpServers": {"memhouse": l.std_entry()}}))?;
                 }
                 return Ok(());
             }
-            let _ = Command::new("claude").args(["mcp", "remove", "--scope", scope, "memhouse"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-            let st = Command::new("claude").args(&args).status().context("running `claude mcp add`")?;
+            let _ = claude().args(["mcp", "remove", "--scope", scope, "memhouse"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            let st = claude().args(&args).status().context("running `claude mcp add`")?;
             if !st.success() {
                 anyhow::bail!("`claude mcp add` failed");
             }
@@ -189,7 +309,7 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
         }
         "cursor" => {
-            let f = if o.project { PathBuf::from(".cursor/mcp.json") } else { home().join(".cursor/mcp.json") };
+            let f = o.place.file(".cursor/mcp.json", home().join(".cursor/mcp.json"));
             if o.print_only {
                 return print(&f.display().to_string(), json!({"mcpServers": {"memhouse": l.std_entry()}}));
             }
@@ -207,7 +327,7 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
         }
         "vscode" => {
-            let f = PathBuf::from(".vscode/mcp.json");
+            let f = o.place.file(".vscode/mcp.json", PathBuf::from(".vscode/mcp.json"));
             let mut e = l.std_entry();
             e["type"] = json!("stdio");
             if o.print_only {
@@ -218,7 +338,7 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
         }
         "gemini" => {
-            let f = if o.project { PathBuf::from(".gemini/settings.json") } else { home().join(".gemini/settings.json") };
+            let f = o.place.file(".gemini/settings.json", home().join(".gemini/settings.json"));
             if o.print_only {
                 return print(&f.display().to_string(), json!({"mcpServers": {"memhouse": l.std_entry()}}));
             }
@@ -227,26 +347,22 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
         }
         "codex" => {
+            let f = o.place.file(".codex/config.toml", home().join(".codex/config.toml"));
             if o.print_only {
-                println!(
-                    "~/.codex/config.toml:\n[mcp_servers.memhouse]\ncommand = {}\nargs = [{}]",
-                    toml_str(&l.command),
-                    l.args.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(", ")
-                );
+                println!("{}:\n{}", f.display(), codex_snippet(l)?);
                 return Ok(());
             }
-            let f = write_codex(l)?;
+            write_codex(&f, l)?;
             println!("✓ Codex: wrote {}", f.display());
+            if !matches!(o.place, Place::User) {
+                println!("  Codex reads it once you trust this folder in Codex");
+            }
         }
         "zed" => {
             print("Add to ~/.config/zed/settings.json", json!({"context_servers": {"memhouse": {"command": l.command, "args": l.args, "env": l.env_json()}}}))?;
         }
         "goose" => {
-            println!(
-                "Add to ~/.config/goose/config.yaml:\nextensions:\n  memhouse:\n    type: stdio\n    enabled: true\n    cmd: {}\n    args: [{}]\n    timeout: 300",
-                l.command,
-                l.args.iter().map(|a| toml_str(a)).collect::<Vec<_>>().join(", ")
-            );
+            println!("Add to ~/.config/goose/config.yaml:\n{}", goose_snippet(l));
         }
         "http" => {
             let key = o.api_key.clone().unwrap_or_else(|| "<api key from `memhouse key`>".into());
@@ -329,4 +445,62 @@ pub fn verify(launch: &Launch) -> anyhow::Result<String> {
         anyhow::bail!("MCP handshake incomplete (tools: {tools}, recall: {recall_ok})");
     }
     Ok(format!("{tools} tools, recall OK"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch() -> Launch {
+        Launch {
+            command: "/opt/my tools/memhouse".into(),
+            args: vec!["mcp".into(), "--subject".into(), "repo:shop".into()],
+            env: vec![("MEMHOUSE_CONFIG".into(), "/home/ada/.memhouse/config.toml".into()), ("MEMHOUSE_MCP_KEY".into(), "mh_example".into())],
+        }
+    }
+
+    /// Without its environment the server has neither a configuration nor a key.
+    #[test]
+    fn a_printed_snippet_is_what_the_command_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".codex/config.toml");
+        write_codex(&file, &launch()).unwrap();
+        let written: toml::Table = std::fs::read_to_string(&file).unwrap().parse().unwrap();
+        let printed: toml::Table = codex_snippet(&launch()).unwrap().parse().unwrap();
+        assert_eq!(written, printed);
+        assert_eq!(printed["mcp_servers"]["memhouse"]["env"]["MEMHOUSE_MCP_KEY"].as_str(), Some("mh_example"));
+        let goose = goose_snippet(&launch());
+        assert!(goose.contains("\n    envs:\n") && goose.contains("\n      MEMHOUSE_MCP_KEY: \"mh_example\"") && goose.contains("cmd: \"/opt/my tools/memhouse\""), "{goose}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_local_file_is_kept_out_of_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| crate::hook::git_at(root).args(args).output();
+        if !git(&["init", "-q"]).is_ok_and(|o| o.status.success()) {
+            return; // no git on this machine
+        }
+        let file = local_file("codex").unwrap().unwrap();
+        for _ in 0..2 {
+            keep_out_of_git(root, file).unwrap();
+        }
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.matches("/.codex/config.toml\n").count(), 1, "{exclude}");
+        write_codex(&root.join(file), &launch()).unwrap();
+        write_codex(&root.join(file), &launch()).unwrap();
+        assert!(root.join(".codex/config.toml.memhouse.bak").exists());
+        assert_eq!(String::from_utf8_lossy(&git(&["status", "--porcelain"]).unwrap().stdout), "");
+        // A file the repository already tracks is never given a key.
+        std::fs::create_dir_all(root.join(".cursor")).unwrap();
+        std::fs::write(root.join(".cursor/mcp.json"), "{}").unwrap();
+        assert!(git(&["add", ".cursor/mcp.json"]).unwrap().status.success());
+        assert!(keep_out_of_git(root, ".cursor/mcp.json").unwrap_err().to_string().contains("is committed"));
+        assert!(local_file("claude-code").unwrap().is_none() && local_file("windsurf").is_err());
+    }
 }

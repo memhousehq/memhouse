@@ -1346,6 +1346,26 @@ async fn hooks_in(e: &Engine, repo: &std::path::Path, s: &mut Suite) -> anyhow::
     let refusals = e.store.audit_log(TENANT, 200).await?.iter().filter(|ev| ev.action == "auth.failed").count();
     s.case("the refused credential was refused by the server, and audited there", refusals >= 1, || format!("{refusals} auth.failed events"));
     let nothing = hook::run_touched(&Unreachable, HookEvent::FileOpened, Some(&json!({ "tool_name": "Bash", "tool_input": { "command": "ls" } })), &opts, Format::ClaudeCode).await;
+    // The conversation hooks: what reaches the API is the two texts of the turn and no other
+    // field of the hook's input, under the credential's own access.
+    let turns = repo.join("turns");
+    let sent = json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "UserPromptSubmit", "prompt": words("hookprompt", 1) });
+    let ended =
+        json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "Stop", "last_assistant_message": words("hookanswer", 1) });
+    memhouse_server::turns::prompt_sent(&turns, &sent)?;
+    let refused = memhouse_server::turns::turn_ended(&api(&reader_key), &turns, &ended, subj, "claude-code").await;
+    s.case("a conversation is not stored for a credential that may not write", refused.is_err(), || format!("{refused:?}"));
+    memhouse_server::turns::prompt_sent(&turns, &sent)?;
+    memhouse_server::turns::turn_ended(&api(&agent_key), &turns, &ended, subj, "claude-code").await?;
+    e.settle_subject(None, subj, std::time::Duration::from_secs(10)).await?;
+    let stored: Vec<Memory> = e.list(None, Some(subj.into()), None, 50, 0, true).await?.into_iter().filter(|m| m.session_id.as_deref() == Some("conv")).collect();
+    let all = serde_json::to_string(&stored)?;
+    s.case(
+        "a conversation hook sends what was typed and answered, and nothing else",
+        all.contains(&words("hookprompt", 1)) && all.contains(&words("hookanswer", 1)) && !all.contains(&words("hooktranscript", 1)),
+        || format!("{} rounds: {all}", stored.len()),
+    );
+
     s.case("a tool call about no file asks nothing", nothing.as_ref().is_ok_and(|o| o.is_empty()), || format!("{nothing:?}"));
     Ok(())
 }

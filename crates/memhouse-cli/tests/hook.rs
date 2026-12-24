@@ -318,3 +318,43 @@ fn a_hook_ends_at_its_deadline_when_its_work_blocks() {
     let (stdout, _) = text(&child.wait_with_output().unwrap());
     assert_eq!(stdout, "{}");
 }
+
+/// The conversation hooks as Claude Code and Codex run them: the prompt and the answer reach
+/// `ingest` as one round of the repository's subject, once, and what the harness prints is
+/// what each expects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_of_two_harnesses_is_ingested() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let repo = home.join("widgets");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let (engine, url) = serve(&home).await;
+    let key_file = home.join("agent.key");
+    std::fs::write(&key_file, format!("{KEY}\n")).unwrap();
+    let key_file = key_file.display().to_string();
+    let turns = home.join("turns");
+    for (format, nothing) in [("claude-code", ""), ("codex", "{}")] {
+        let sent = json!({"session_id": format, "cwd": repo, "hook_event_name": "UserPromptSubmit", "prompt": format!("In {format}, always use pnpm here.")});
+        let ended = json!({"session_id": format, "cwd": repo, "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "Understood, pnpm."});
+        let run = |which: &str, url: &str, input: &Value| text(&hook(&home, &["hook", which, "--format", format, "--key-file", &key_file, "--url", url], Some(input)));
+        assert_eq!(run("prompt-sent", &url, &sent), (nothing.into(), String::new()));
+        // MemHouse is not running: the turn goes on, and what was said waits.
+        let (out, err) = run("turn-ended", "http://127.0.0.1:9", &ended);
+        assert!(out == nothing && err.contains("does not block") && std::fs::read_dir(&turns).unwrap().count() == 1, "{out} {err}");
+        assert_eq!(run("prompt-sent", &url, &json!({"session_id": format, "cwd": repo, "prompt": "Thanks!"})), (nothing.into(), String::new()));
+        assert_eq!(run("turn-ended", &url, &json!({"session_id": format, "cwd": repo, "last_assistant_message": "Any time."})), (nothing.into(), String::new()));
+        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 0);
+    }
+    engine.settle_subject(None, "repo:widgets", std::time::Duration::from_secs(10)).await.unwrap();
+    let rounds = engine.list(None, Some("repo:widgets".into()), None, 50, 0, false).await.unwrap();
+    let said: Vec<&str> = rounds.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(said.len(), 4, "{said:?}");
+    assert!(said.iter().any(|c| c.contains("In codex, always use pnpm here.") && c.contains("Understood, pnpm.")), "{said:?}");
+    // Outside a repository nobody said whose memory it is: nothing is kept.
+    let lone = home.join("notes");
+    std::fs::create_dir_all(&lone).unwrap();
+    if memhouse_server::hook::find_repo(&lone).is_none() {
+        let out = hook(&home, &["hook", "prompt-sent", "--key-file", &key_file], Some(&json!({"session_id": "x", "cwd": lone, "prompt": "private"})));
+        assert!(out.status.success() && std::fs::read_dir(&turns).unwrap().count() == 0);
+    }
+}
