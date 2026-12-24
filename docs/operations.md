@@ -1051,7 +1051,8 @@ What happens:
    table for itself: while a long reader (a backup, an export) holds it, the command lets go
    within 150 ms, so that recalls do not queue behind it, and tries again for over a minute. A
    dimension change is fine (384 → 1536, say). The same transaction checks that the suites and
-   active policies are still those the gate compared: if one changed since, the switch is refused
+   active policies are still those the gate compared, and that the database still holds the model
+   the new one was compared with: if one changed since, the switch is refused
    and `memhouse reembed` has to be run again, which repeats the gate and embeds nothing twice
    (`--force` skips this check too). It also writes the `embedding.reembed` audit event, which
    carries the id of the gate it was made under (`gate.id`, the `gate` of the tenants' events).
@@ -1063,8 +1064,8 @@ What happens:
    with results of the wrong model. If your recalls usually need more than half of the budget,
    raise `recall_timeout_ms` before the switch. A write that was being judged with old vectors is
    refused by the database and judged again too, unless it was erased meanwhile: what is gone
-   when a model is about to be called, the new embedder or the model of the write gate, is not
-   sent to it. While `[embedding.next]` is set and the switch has not come, a recall
+   when a model is about to be called (an embedder, the write gate's, extraction's or
+   consolidation's) is not sent to it. While `[embedding.next]` is set and the switch has not come, a recall
    therefore costs one more small read, inside its budget: if that read fails or comes too late,
    the recall is `degraded` too, since nothing says which model its results are from.
    `memhouse_embedding_handover_total` counts the takeovers.

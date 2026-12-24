@@ -753,6 +753,16 @@ impl PgStore {
         if let Some(old) = old {
             sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
         }
+        // Whoever else switches the database needs the lock above, so this stands until the end.
+        if let Some(from) = &terms.from {
+            let held: std::collections::HashMap<String, String> =
+                sqlx::query_as("SELECT key, value FROM mh_meta WHERE key IN ('embedder', 'embedding_dim', 'passage_prefix')").fetch_all(&mut *tx).await?.into_iter().collect();
+            let value = |k: &str| held.get(k).cloned().unwrap_or_default();
+            let held = EmbeddingIdentity { embedder: value("embedder"), dim: value("embedding_dim").parse()?, passage_prefix: value("passage_prefix") };
+            if held != *from {
+                return Err(memhouse_core::reembed::baseline_changed(from, Some(&held)));
+            }
+        }
         // What the switch waits for from here on it gives up after a moment, and starts over: the
         // others may wait for the memory table, which this transaction holds.
         sqlx::query(GIVE_UP_SOON).execute(&mut *tx).await?;

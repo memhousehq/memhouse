@@ -20,10 +20,10 @@
 //!   as deferrable work, the first to stop (ECON-06).
 
 use crate::economics::{ModelCall, Spender, Work};
-use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine, Origin};
+use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine, Origin, StillThere};
 use crate::error;
 use crate::intake::{AuditEntry, Entry, IntakeWrite, Item};
-use crate::traits::{Always, ChatModel, EmbedKind};
+use crate::traits::{ChatModel, EmbedKind, Withdrawn};
 use crate::types::*;
 use chrono::{DateTime, Duration, NaiveTime, Utc};
 use serde::Serialize;
@@ -389,7 +389,13 @@ impl Engine {
                         break 'pass;
                     }
                     r.batches += 1;
-                    let outcome = self.consolidate_batch(&Spender { tenant, principal: AGENT, began, may: &Always }, chat, &g.key, &sources, &mut r.cost_usd, lease).await;
+                    // Asked before each request: an erasure may take any of the events meanwhile.
+                    let origin = Origin::Rounds(tenant, &sources);
+                    let spender = Spender { tenant, principal: AGENT, began, may: &StillThere { engine: self, origin: &origin } };
+                    let outcome = match self.consolidate_batch(&spender, chat, &g.key, &sources, &mut r.cost_usd, lease).await {
+                        Err(e) if e.is::<Withdrawn>() => Ok(Batch::Outrun),
+                        o => o,
+                    };
                     let label = match &outcome {
                         Ok(Batch::Stored { .. }) => "stored",
                         Ok(Batch::Outrun) => "outrun",
@@ -549,7 +555,7 @@ impl Engine {
         };
         let mut items = vec![Item::new(NewMemory::new(memory, hash), None, redactions)];
         items[0].derived = true;
-        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began, &Origin::Given).await?;
+        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began, &Origin::Rounds(tenant, sources)).await?;
         // Only what the gate admits is stored: a quarantined or held summary would wait for a
         // reviewer in place of events that are themselves still there to be read.
         if items[0].rec.memory.status != MemoryStatus::Committed {
@@ -560,7 +566,7 @@ impl Engine {
         // a summary that is outrun below is never a record.
         let prefix = self.cfg.embedding.passage_prefix.as_deref().unwrap_or_default();
         let text = format!("{prefix}{}", crate::engine::vector_text(&items[0].rec.memory));
-        let mut v = self.embedder.embed(&[text], EmbedKind::Passage).await?;
+        let mut v = self.embedder.embed_while(&[text], EmbedKind::Passage, spender.may).await?;
         anyhow::ensure!(v.len() == 1, "the embedder returned {} vectors for one text", v.len());
         items[0].rec.embedding = v.pop();
         let rec = items.pop().expect("one item").rec;

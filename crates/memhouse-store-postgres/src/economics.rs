@@ -436,6 +436,7 @@ impl PgStore {
         let (micro, calls, unpriced, failed) = match how {
             Settlement::Spent { micro_usd, priced } => (micro_usd.max(0), 1i64, (!priced) as i64, 0i64),
             Settlement::Failed => (0, 0, 0, 1),
+            Settlement::Unsent => (0, 0, 0, 0),
         };
         let n = sqlx::query(
             "UPDATE mh_budget_period SET spent_micro_usd = spent_micro_usd - $7 + $3, expired_micro_usd = expired_micro_usd - $7, calls = calls + $4, \

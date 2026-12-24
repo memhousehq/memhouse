@@ -509,6 +509,8 @@ pub enum Settlement {
     /// The call failed before an answer: nothing is charged (what a provider bills for a
     /// request it did not answer is not known to the service; `docs/economics.md`).
     Failed,
+    /// No request was made: nothing is charged and nothing counted.
+    Unsent,
 }
 
 /// The audit event of reservations that lapsed unsettled and were charged in full
@@ -1360,6 +1362,12 @@ impl ModelGate {
         }
         let max = self.cfg.usage.max_pending;
         let count = |m: &'static str, v: i64| self.meter.add(max, who.began, (who.tenant, who.principal), m, (work.purpose(), work.tier()), v);
+        // After the reservation, so that nothing is waited for between this and the request.
+        if let Err(e) = who.may.check().await {
+            count(metric::MODEL_REFUSED, 1);
+            self.settle(req.id, Settlement::Unsent).await;
+            return Err(e);
+        }
         let (answer, usage) = match chat.chat_while(system, user, who.may).await {
             Ok(r) => r,
             Err(e) => {
