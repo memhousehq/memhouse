@@ -1271,7 +1271,8 @@ impl Config {
     pub fn credential_env(&self) -> Vec<String> {
         let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm), Some(&self.consolidation.llm)];
         let keys = llms.into_iter().flatten().filter_map(|l| l.api_key_env.clone());
-        keys.chain(self.embedding.api_key_env.clone()).chain(self.siem.otlp_headers_env.values().cloned()).collect()
+        let embedding = [Some(&self.embedding), self.embedding.next.as_deref()].into_iter().flatten().filter_map(|e| e.api_key_env.clone());
+        keys.chain(embedding).chain(self.siem.otlp_headers_env.values().cloned()).collect()
     }
 
     /// Load from `path` (or the default location). A missing file yields defaults.
@@ -1543,6 +1544,15 @@ mod tests {
     use super::*;
 
     /// A subscription gets its own cheap model, never the API default's name.
+    /// Every key of the configuration is hidden from a program started for a subscription, the
+    /// next embedding model's too.
+    #[test]
+    fn credentials_are_named_wherever_they_are_configured() {
+        let cfg: Config = toml::from_str("[embedding]\napi_key_env = \"NOW_KEY\"\n\n[embedding.next]\napi_key_env = \"NEXT_KEY\"\n").unwrap();
+        let hidden = cfg.credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+    }
+
     #[test]
     fn a_subscription_defaults_to_its_own_cheap_model() {
         let cfg = |t: &str| toml::from_str::<Config>(t).unwrap();

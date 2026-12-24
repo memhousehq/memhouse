@@ -1060,26 +1060,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 anyhow::bail!("an unfinished re-embedding to {u} exists; finish it with that configuration, or run `memhouse reembed --abort`");
             }
             // The quality gate (TR-MS-04): before anything is embedded, so a refusal costs nothing.
-            if next.is_none() {
+            let trial = if next.is_none() {
                 println!("gate:    not run: the evaluation suites are compared when the new model is in [embedding.next] and the old one in [embedding]");
+                None
             } else {
                 let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, true)).await?;
-                println!("gate:    {} evaluation suite(s) of {} tenant(s) replayed with both models", trial.suites, trial.tenants);
-                for (tenant, f) in &trial.findings {
+                println!("gate:    {} evaluation suite(s) of {} tenant(s) replayed with both models", trial.suites(), trial.tenants.len());
+                for (tenant, f) in trial.findings() {
                     println!("  {} {tenant}/{} {}: {:.1} -> {:.1} (limit {:.1})", if f.passed { "✓" } else { "✗" }, f.suite, f.metric, f.before, f.after, f.limit);
                 }
-                let passed = trial.passed();
-                if !dry_run && trial.suites > 0 {
-                    let detail = serde_json::json!({ "to": to, "passed": passed, "forced": !passed && force, "trial": trial });
-                    eng.store.audit("cli", "embedding.gate", &eng.cfg.memory.tenant, None, None, detail).await?;
-                }
-                if !dry_run {
-                    trial.allow(force).map_err(|e| e.context("the re-embedding was refused (choose another model, or pass --force to change anyway)"))?;
-                }
-            }
+                Some(trial)
+            };
             if dry_run {
                 return Ok(());
             }
+            let gate = match &trial {
+                None => None,
+                Some(trial) => {
+                    trial.audit(&eng, "cli", force).await?;
+                    Some(trial.allow(force).map_err(|e| e.context("the re-embedding was refused (choose another model, or pass --force to change anyway)"))?)
+                }
+            };
             if !yes {
                 eprint!("Re-embed {} memories? The old vectors are replaced at the end. [y/N] ", est.records);
                 std::io::stderr().flush()?;
@@ -1090,7 +1091,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             let started = std::time::Instant::now();
-            let outcome = reembed::run(&eng, "cli", batch, |done, total| {
+            let outcome = reembed::run(&eng, "cli", batch, gate, |done, total| {
                 let rate = done as f64 / started.elapsed().as_secs_f64().max(0.001);
                 eprint!("\r  {done}/{total} records ({rate:.0}/s)   ");
             })

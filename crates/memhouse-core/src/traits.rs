@@ -795,8 +795,9 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store can't re-embed in place")
     }
     /// Switch to the target atomically if nothing is pending (writers are blocked meanwhile, readers
-    /// are not). Returns the number still pending when it couldn't switch.
-    async fn reembed_cutover(&self, _target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
+    /// are not). Returns the number still pending when it couldn't switch. The conditions of
+    /// `terms` are checked and its audit event is written in the switch's own transaction.
+    async fn reembed_cutover(&self, _target: &EmbeddingIdentity, _terms: &crate::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
         anyhow::bail!("this store can't re-embed in place")
     }
     /// Drop the target's vectors and forget the target; the current vectors are untouched.
