@@ -486,7 +486,8 @@ path from 0.x data other than export and import.
   ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
   - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
     when `memhouse reembed` has switched the database. A recall that is running at that moment is
-    done again with the new model in the time its `recall_timeout_ms` has left.
+    done again with the new model in the time its `recall_timeout_ms` has left; without enough of
+    it the recall answers empty, flagged `degraded`.
   - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
     a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
     With a remote model it names the address the suites are sent to and asks first; `--dry-run`
