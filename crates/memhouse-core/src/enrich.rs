@@ -436,7 +436,7 @@ impl crate::intake::Job for EnrichWorker {
 
 /// The terms whose definitions an extraction was given, and the conversation as it was shown.
 struct Offered<'a> {
-    terms: Vec<Uuid>,
+    terms: Vec<crate::terms::Given>,
     shown: &'a str,
 }
 
@@ -550,8 +550,8 @@ impl Engine {
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
         let terms = self.terms_for_extraction(job, &said(&rounds, cfg.assistant_chars)).await?;
-        let glossary = crate::terms::glossary(&terms.iter().map(|(_, d)| d.clone()).collect::<Vec<_>>());
-        let offered = Offered { terms: terms.into_iter().map(|(id, _)| id).collect(), shown: &text };
+        let glossary = crate::terms::glossary(&terms.iter().map(|t| t.definition.clone()).collect::<Vec<_>>());
+        let offered = Offered { terms, shown: &text };
         let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
@@ -619,7 +619,7 @@ impl Engine {
     /// The approved terms a session names (MEM-03), of its subject and of the organisation's
     /// subjects, each with its definition. A fact is read by whoever may read the subject, and could repeat what a
     /// definition says: only terms that carry no label and no scope are offered.
-    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<(Uuid, String)>> {
+    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<crate::terms::Given>> {
         let haystack = crate::terms::haystack(text);
         if haystack.is_empty() {
             return Ok(vec![]);
@@ -645,7 +645,7 @@ impl Engine {
         let mut out = vec![];
         for h in crate::terms::best(subjects.iter().map(|(org, _)| *org).zip(lists).collect(), &haystack, crate::terms::EXTRACT_MAX) {
             let (structured, _) = self.store.representations(&job.tenant, h.memory.id).await?;
-            out.push((h.memory.id, crate::terms::definition(&h.memory.content, structured.as_ref())));
+            out.push(crate::terms::Given::new(&h.memory, structured.as_ref()));
         }
         Ok(out)
     }
@@ -745,7 +745,7 @@ impl Engine {
         let policy = self.policy_for(&job.tenant).await?;
         let mut items: Vec<Item> = vec![];
         let mut seen = std::collections::HashSet::new();
-        let shown = if offered.terms.is_empty() { Default::default() } else { crate::terms::Shown::new(offered.shown) };
+        let shown = if offered.terms.is_empty() { Default::default() } else { crate::terms::Shown::new(offered.shown, &offered.terms) };
         for (f, confidence) in facts {
             // Facts go through the same stages as any write, under the tenant's policy now.
             let kind = kind_of(f.kind.as_deref());
@@ -798,7 +798,7 @@ impl Engine {
             // the fact is not written when it went during the model call.
             let said_more = |s: &str| crate::terms::beyond(s, &shown, self.languages.values());
             if !offered.terms.is_empty() && (said_more(&content) || f.date.as_deref().is_some_and(said_more)) {
-                let terms: Vec<String> = offered.terms.iter().map(|t| t.to_string()).collect();
+                let terms: Vec<String> = offered.terms.iter().map(|t| t.id.to_string()).collect();
                 metadata["source_ids"].as_array_mut().expect("a list").extend(terms.iter().map(|t| serde_json::json!(t)));
                 metadata["term_ids"] = serde_json::json!(terms);
             }

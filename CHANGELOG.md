@@ -473,7 +473,7 @@ path from 0.x data other than export and import.
     is 1.
   - Fact extraction is given the approved terms a conversation names, except those with a label
     or a scope. A conversation that names none is extracted as before. A fact that does not
-    stand in the conversation word for word names the terms among its `source_ids` (and in `term_ids`), so it is
+    stand in the conversation word for word, or has a word of a definition, names the terms among its `source_ids` (and in `term_ids`), so it is
     deleted with them; an answer that was given a definition is not cached.
   - A term's names are worked out when it is written, from `term` and `aliases` of a structured
     record or from a definition ("ARR means ..."), in every built-in language, and kept in
