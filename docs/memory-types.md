@@ -82,11 +82,12 @@ model:
   that not every reader of every subject may know.** A session that names no term is extracted
   with the prompt it always had.
 
-**Deleting a term** deletes what extraction may have taken from its definition. A fact with a word
-or a date that the conversation does not have is tied to every term the model was given: they are
-listed in its `source_ids`, with the rounds, and in `term_ids`. This errs on the side of
-deletion, so a fact the model merely put in other words goes too; the conversation stays, and so
-does a fact in the conversation's own words. The model's answer is not cached when it was given a
+**Deleting a term** deletes what extraction may have taken from its definition. A fact that does more
+than shorten one clause of the conversation (function words and resolved dates aside) is tied to
+every term the model was given: they are listed in its `source_ids`, with the rounds, and in
+`term_ids`. This errs on the side of deletion, so a fact the model merely put in other words, or
+put together from two sentences, goes too; the conversation stays, and so does a fact in the words
+of one of its clauses. The model's answer is not cached when it was given a
 definition, and a term deleted while the model reads it makes the session be read again without
 it. Erasing the whole subject that holds the organisation's terms does not reach facts of other
 subjects: delete its terms one by one first. Revising a term leaves the facts as they are.
