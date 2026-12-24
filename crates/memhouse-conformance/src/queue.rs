@@ -287,6 +287,8 @@ pub async fn run_intake_queue_kit(q: Arc<dyn IntakeQueue>) -> Report {
             q.enqueue(&p2).await?;
             // What a worker asks before it sends a claimed proposal to a model.
             let whole = (q.holds(&p1).await?, q.holds(&p2).await?);
+            // Also of one that a worker has claimed.
+            anyhow::ensure!(q.claim(1, 60, Some((t, c))).await?.len() == 1 && q.holds(&p1).await?, "the first proposal is not claimed whole");
             q.discard(t, ForgetScope::Record, &p1.records[1].memory.id.to_string()).await?;
             let cut = (q.holds(&p1).await?, q.holds(&p2).await?);
             let n = q.discard(t, ForgetScope::Subject, c).await?;
