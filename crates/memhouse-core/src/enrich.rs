@@ -552,7 +552,11 @@ impl Engine {
         let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
-        let terms = self.terms_for_extraction(job, &said(&rounds, cfg.assistant_chars)).await?;
+        // They help a fact keep a name; the session is extracted without them when they cannot be read.
+        let terms = self.terms_for_extraction(job, &said(&rounds, cfg.assistant_chars)).await.unwrap_or_else(|e| {
+            tracing::warn!("enrichment job {} is extracted without the organisation's terms: {e:#}", job.id);
+            vec![]
+        });
         let glossary = crate::terms::glossary(&terms);
         let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
