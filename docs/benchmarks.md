@@ -438,12 +438,15 @@ memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url h
 The summaries are ranked with the rounds and take a place among the `--answer-k` that the answer
 model is given; the report says for how many questions it was given one. `--max-cost-usd` needs
 the price of the summary model (`--consolidate-price`, in the command its list price of December
-2026). Each conversation is summarised in a tenant of its own, under the default policy and budget: a
-policy or budget of the benchmark tenant refuses the run at its start, and one set while it runs
-does not reach it (stop the run instead). Rounds that are too few for a summary, or whose summary
+2026). Each conversation is summarised in a tenant of its own, under the default policy, budget and
+storage quota, which therefore hold for one conversation and not for the run: a policy or budget of
+the benchmark tenant refuses the run at its start, and one set while it runs does not reach it
+(stop the run instead). Rounds that are too few for a summary, or whose summary
 was refused, stay without one as in the product, and the report counts them. The limit is checked
-after every answer, judgement and summary, so each worker can go past it by the call it was at. A
-run that ends with an error first lets the other conversations stop at their next step and removes
+after every answer, judgement and summary, so each worker can go past it by the call it was at. An
+answer or judgement counts as nothing when its provider reports no cost and its model has no known
+price: `--answer-price` and `--judge-price` set one, for a provider that reports tokens. A run that
+ends with an error first lets the other conversations stop at their next step and removes
 all of them, unless `--keep` is given; it names any that the store failed to remove.
 
 **What summaries do to answers is not measured yet.** The one paid run (LoCoMo, 24 December 2026,
