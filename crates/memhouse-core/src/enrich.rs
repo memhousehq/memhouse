@@ -616,11 +616,23 @@ impl Engine {
             // The switch fell between the facts' vectors and their insert: they are stored with
             // the next model's. What was extracted stands, and so do its calls and their cost.
             Err(e) => match (self.successor().await, again) {
-                (Some(next), Some(facts)) => next.store_facts(attempt, &rounds, session_time, facts, &extractor).await?,
+                // The next model may be a remote one: nothing read from rounds that are gone by
+                // now (an erasure, which may be why the insert failed) is sent to it. The insert
+                // checks them again.
+                (Some(next), Some(facts)) if next.all_committed(&job.tenant, &rounds).await.unwrap_or(false) => {
+                    next.store_facts(attempt, &rounds, session_time, facts, &extractor).await?
+                }
                 _ => return Err(e),
             },
         };
         Ok((Some(key), outcome))
+    }
+
+    /// Whether every one of these records is still stored and committed.
+    async fn all_committed(&self, tenant: &str, records: &[Memory]) -> anyhow::Result<bool> {
+        let ids: Vec<Uuid> = records.iter().map(|r| r.id).collect();
+        let there = self.store.get_many(tenant, &ids).await?;
+        Ok(ids.iter().all(|id| there.iter().any(|m| m.id == *id && m.status == MemoryStatus::Committed)))
     }
 
     /// The names of the approved terms a session names (MEM-03), of its subject and of the
