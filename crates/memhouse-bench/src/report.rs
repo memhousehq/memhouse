@@ -166,7 +166,7 @@ pub fn markdown(s: &Summary) -> String {
                 "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}. The same questions, asked before and after:\n",
                 c.summaries, c.sources, c.refused, c.failed, c.cost_usd
             );
-            if let Some(refusal) = a.refused().or_else(|| c.after.refused()) {
+            if let Some(refusal) = a.incomplete() {
                 let _ = writeln!(o, "**{refusal}.**\n");
             } else {
                 let _ = writeln!(o, "| | without | with |\n|---|---|---|");
@@ -180,11 +180,12 @@ pub fn markdown(s: &Summary) -> String {
                 if let Some(d) = &c.qa_change {
                     let _ = writeln!(
                         o,
-                        "Change: **{:+.1}** points [{:+.1} to {:+.1}] over {} questions; {} right only without summaries, {} only with them. Two identical runs differ by themselves (docs/benchmarks.md).\n",
+                        "The answer model was given a summary for {} of {} questions. Change: **{:+.1}** points [{:+.1} to {:+.1}]; {} right only without summaries, {} only with them. Two identical runs differ by themselves (docs/benchmarks.md).\n",
+                        c.shown,
+                        d.n,
                         d.mean * 100.0,
                         d.lo * 100.0,
                         d.hi * 100.0,
-                        d.n,
                         c.lost,
                         c.gained
                     );

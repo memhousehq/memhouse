@@ -381,6 +381,7 @@ mod tests {
             top_sessions: vec![],
             qa: None,
             degraded: d.then(|| "retrieval took longer than memory.recall_timeout_ms".to_string()),
+            summaries_shown: 0,
         };
         let questions = (0..4).map(|i| question(i < degraded)).collect();
         let item = crate::runner::ItemResult { conv_id: "c".into(), sessions: 1, rounds: 1, ingest_ms: 1.0, questions, enrich: None, consolidated: None };

@@ -431,30 +431,36 @@ for twice, and the summaries count against `--max-cost-usd` too. For LoCoMo that
 
 ```bash
 memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url https://openrouter.ai/api/v1 \
-  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.2 --max-cost-usd 2.8
+  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.2 \
+  --consolidate-price 0.03,0.13 --max-cost-usd 2.8
 ```
 
-Result (LoCoMo, 24 December 2026, all 1,540 questions, the command above; the summaries by
-`qwen/qwen3.7-flash`, the default):
+The summaries are ranked with the rounds and take a place among the `--answer-k` that the answer
+model is given; the report says for how many questions it was given one. `--max-cost-usd` needs
+the price of the summary model (`--consolidate-price`, in the command its list price of December
+2026). Each conversation is summarised in a tenant of its own, under the default policy and budget.
+
+**Whether answers get better or worse is not measured yet.** The one paid run (LoCoMo, 24 December
+2026, all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the
+summaries together with the extracted facts before the answer model was called. Its two rounds of
+answers, 83.1 [81.3–84.9] and 83.1 [81.3–85.0], were both given without any summary, so they are
+no comparison. What it does show is retrieval, where the summaries were ranked as in the product:
 
 | | without summaries | with summaries |
 |---|---|---|
-| Answer accuracy | 83.1 [81.3–84.9] | 83.1 [81.3–85.0] |
 | session/recall_all@5 | 79.9 [77.9–82.0] | 80.9 [78.8–82.7] |
 | session/recall_all@10 | 87.3 [85.7–88.9] | 88.9 [87.3–90.4] |
 | session/ndcg@10 | 79.1 [77.6–80.5] | 80.3 [78.8–81.6] |
 
-Summaries did not change how many questions are answered right: +0.0 points [−1.2 to +1.2], 39
-questions right only without them and 39 only with them. 317 summaries stand for 5,573 rounds;
-22 more were not usable and not stored, and no call failed. The summaries cost $0.02, the whole
-run $1.47. A single round is found less often with summaries (round/recall_all@10 63.3 instead of
-65.5), because a summary takes a place in the ranking and counts there as a miss, also when it
-holds the answer.
+317 summaries by `qwen/qwen3.7-flash`, the default, stand for 5,573 rounds; 22 more were not
+usable and not stored, and no call failed. The summaries cost $0.02. A single round is found less
+often with summaries (round/recall_all@10 63.3 instead of 65.5), because a summary takes a place
+in the ranking and counts there as a miss, also when it holds the answer.
 
 The run was made with a build of 22 December. The summariser's prompt is the same since; how
-summaries are marked, stored and withdrawn was changed in review. The result does not show how
-other datasets or models do. The summarised rounds stay searchable, so it says nothing about
-finding what only a summary still holds.
+summaries are marked, stored and withdrawn was changed in review. Other datasets and models were
+not tried, and the summarised rounds stay searchable, so nothing is said about finding what only a
+summary still holds.
 
 ## Synthetic timeline suites
 
