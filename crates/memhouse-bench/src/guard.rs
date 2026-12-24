@@ -328,9 +328,11 @@ fn governance_rows(base: &GovernanceBase, gov: &crate::governance::GovernanceRep
     rows
 }
 
-/// The guard's row for a run with degraded recalls: always a failure.
+/// The guard's row for a run with degraded recalls, in the second round of a `--consolidate` run
+/// too: always a failure.
 fn degraded_row(run: &str, s: &Summary) -> Option<Row> {
-    let n = s.results.as_ref().map(|r| r.degraded_recalls).filter(|n| *n > 0)?;
+    let of = |r: &crate::runner::Aggregate| r.degraded_recalls + r.consolidation.as_ref().map_or(0, |c| c.after.degraded_recalls);
+    let n = s.results.as_ref().map(of).filter(|n| *n > 0)?;
     Some(Row { run: run.into(), metric: "degraded recalls".into(), baseline: 0.0, value: Some(n as f64), limit: "0 (a degraded recall is not scored)".into(), pass: false })
 }
 
@@ -475,6 +477,26 @@ mod tests {
             md.contains("## Not scored") && md.contains("2 of 4 recalls were degraded") && !md.contains("## Retrieval quality") && md.contains("## Latency and throughput"),
             "{md}"
         );
+
+        // Only the questions asked again with summaries.
+        let mut second = a_run(0, false);
+        let after = Box::new(a_run(1, false).results.unwrap());
+        second.results.as_mut().unwrap().consolidation = Some(crate::runner::ConsolidationTally {
+            summaries: 1,
+            sources: 5,
+            unsummarised: 0,
+            refused: 0,
+            failed: 0,
+            cost_usd: 0.0,
+            unpriced: 3,
+            shown: 0,
+            lost: 0,
+            gained: 0,
+            qa_change: None,
+            after,
+        });
+        assert!(degraded_row("locomo", &second).is_some_and(|r| !r.pass && r.value == Some(1.0)));
+        assert!(crate::report::markdown(&second).contains("$0.0000 without 3 calls whose cost is not known"));
 
         let allowed = a_run(2, true);
         assert!(judge(&quality, metric(&allowed, &quality.metric)).1, "scored as misses: 0.5 is above the limit");

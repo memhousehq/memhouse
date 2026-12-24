@@ -162,11 +162,11 @@ pub fn markdown(s: &Summary) -> String {
         if let Some(c) = &a.consolidation {
             let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
             // An unknown cost is not a cost of nothing.
-            let unpriced = if c.unpriced > 0 { format!(" without {} calls whose cost the provider did not report", c.unpriced) } else { String::new() };
+            let without = |n: u64| if n > 0 { format!(" without {n} calls whose cost is not known") } else { String::new() };
             let _ = writeln!(
                 o,
-                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}{unpriced}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
-                c.summaries, c.sources, c.refused, c.failed, c.cost_usd, c.unsummarised
+                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}{}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
+                c.summaries, c.sources, c.refused, c.failed, c.cost_usd, without(c.unpriced), c.unsummarised
             );
             if let Some(refusal) = a.incomplete() {
                 let _ = writeln!(o, "**{refusal}.**\n");
@@ -193,7 +193,7 @@ pub fn markdown(s: &Summary) -> String {
                     );
                 }
                 if let Some(l) = &c.after.llm {
-                    let _ = writeln!(o, "Answers and judgements with summaries cost ${:.2}.\n", l.total_cost_usd);
+                    let _ = writeln!(o, "Answers and judgements with summaries cost ${:.2}{}.\n", l.total_cost_usd, without(l.unpriced() as u64));
                 }
             }
         }

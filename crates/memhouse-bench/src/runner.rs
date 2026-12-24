@@ -5,6 +5,7 @@
 
 use crate::datasets::{self, Item, Question, Selection};
 use crate::metrics::{self, eval_ranking, unique_in_order, Estimate, Latency};
+use futures::FutureExt;
 use memhouse_core::consolidation::is_summary;
 use memhouse_core::types::*;
 use memhouse_core::Engine;
@@ -421,7 +422,11 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     // the configuration that model came with, which knows the run's tenant and not the item's.
     let tenant = Some(engine.cfg.memory.tenant.clone());
     let subject = format!("bench:{}:{}", spec.run_id, item.conv_id);
-    let result = replay(engine, spec, item, &subject).await;
+    // A panic too ends the item with an error, after its conversation is removed.
+    let result = std::panic::AssertUnwindSafe(replay(engine, spec, item, &subject)).catch_unwind().await.unwrap_or_else(|p| {
+        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+        Err(anyhow::anyhow!("panicked: {}", why.unwrap_or_default()))
+    });
     if !spec.keep {
         let of = engine.cfg.memory.tenant.clone();
         if let Err(why) = engine.reset_subject(tenant, &subject, Some("bench".into())).await {
@@ -729,7 +734,10 @@ async fn run_items(
         results.push(r);
     }
     for w in workers {
-        let _ = w.await;
+        // Its item is missing from the results.
+        if let Err(e) = w.await {
+            first_error.get_or_insert_with(|| anyhow::anyhow!("a worker of the run ended early: {e}"));
+        }
     }
     match first_error {
         Some(e) => Err(e),
@@ -915,6 +923,14 @@ fn role_tally<'a>(us: impl Iterator<Item = &'a LlmUsage>) -> RoleTally {
         cost_unknown_calls: us.iter().filter(|u| u.cost_usd.is_none()).count(),
         retries: us.iter().map(|u| u.attempts.saturating_sub(1) as u64).sum(),
         latency: metrics::latency(&us.iter().map(|u| u.ms).collect::<Vec<_>>()),
+    }
+}
+
+impl LlmTally {
+    /// Calls that count as nothing in the total, because neither the provider nor the price
+    /// table says what they cost.
+    pub fn unpriced(&self) -> usize {
+        self.answer.cost_unknown_calls + self.judge.cost_unknown_calls
     }
 }
 
@@ -1285,6 +1301,17 @@ mod tests {
         let err = run_item(&engine(chat).await, &paired(None, Some(0.7)), it).await.unwrap_err();
         assert!(err.to_string().contains("--max-cost-usd 0.7"), "{err:#}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_item_that_panics_fails_the_run_and_is_removed() {
+        let e = engine(memhouse_conformance::fakes::PricedChat::new("stub:panics", 1, 1, (0.5, 1.5), |_| panic!("no such thing"))).await;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(conversation(6)).await.unwrap();
+        drop(tx);
+        let err = run_items(e.clone(), paired(None, None), rx, |_| Ok(())).await.unwrap_err();
+        assert!(format!("{err:#}").contains("item conv: panicked: no such thing"), "{err:#}");
+        assert!(e.list(Some("bench:r:conv".into()), Some("bench:r:conv".into()), None, 100, 0, true).await.unwrap().is_empty());
     }
 
     /// The process exits after a run that failed: every item that was started has removed its
