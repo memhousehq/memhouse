@@ -145,7 +145,7 @@ pub fn gate_changed(tenant: &str) -> anyhow::Error {
 /// per model, so that nothing but the model differs and nothing is written to the database.
 pub async fn trial(engine: &Engine, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
     let limits = engine.cfg.eval.limits();
-    let mut out = Trial { id: Uuid::now_v7(), to: target(engine), tenants: vec![] };
+    let mut out = Trial { id: Uuid::now_v7(), to: target(next), tenants: vec![] };
     for tenant in engine.store.eval_tenants().await? {
         // Read, and not `policy_for`, which records the policy in the database it is asked of.
         let (base, active) = engine.policy_base(&tenant).await?.ok_or_else(|| gate_changed(&tenant))?;

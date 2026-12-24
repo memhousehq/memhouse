@@ -488,6 +488,8 @@ path from 0.x data other than export and import.
     when `memhouse reembed` has switched the database.
   - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
     a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
+    With a remote model it names the address the suites are sent to and asks first; `--dry-run`
+    embeds and sends nothing.
   - On Postgres a re-embedding no longer holds back recalls behind a long reader.
   - **Fixed: `[embedding] passage_prefix` was not put before the text of new memories**, only
     before that of re-embedded ones, so the two did not compare as they should. The default

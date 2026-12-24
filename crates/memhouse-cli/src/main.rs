@@ -376,7 +376,8 @@ enum Cmd {
     },
     /// Re-embed every stored memory with the model now in [embedding] (after changing it)
     Reembed {
-        /// Show what would be re-embedded and stop
+        /// Show what would be re-embedded and which evaluation suites would be replayed, and stop:
+        /// no text is embedded, or sent to a provider
         #[arg(long)]
         dry_run: bool,
         /// Drop an unfinished re-embedding; the current vectors are untouched
@@ -482,6 +483,15 @@ fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subjec
         println!("  for commits too: memhouse hook install-git --agent {agent}");
     }
     Ok(())
+}
+
+/// Ask on the terminal; anything but `y` is no.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut a = String::new();
+    std::io::stdin().lock().read_line(&mut a)?;
+    Ok(a.trim().eq_ignore_ascii_case("y"))
 }
 
 fn random_token(n: usize) -> String {
@@ -1064,8 +1074,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("gate:    not run: the evaluation suites are compared when the new model is in [embedding.next] and the old one in [embedding]");
                 None
             } else {
+                let (mut suites, tenants) = (0, eng.store.eval_tenants().await?);
+                for t in &tenants {
+                    suites += eng.store.eval_suites(t).await?.len();
+                }
+                println!("gate:    {suites} evaluation suite(s) of {} tenant(s) to replay with both models", tenants.len());
+                let mut receives: Vec<String> = [&cfg.embedding, &eng.cfg.embedding].into_iter().filter_map(|e| e.sends_text_to()).collect();
+                receives.dedup();
+                let sent = suites > 0 && !receives.is_empty();
+                if sent {
+                    println!("         the replay sends the suites' conversations and questions to {}", receives.join(" and "));
+                }
+                if dry_run {
+                    return Ok(());
+                }
+                if sent && !yes && !confirm("Replay the suites? [y/N] ")? {
+                    return Ok(());
+                }
                 let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, true)).await?;
-                println!("gate:    {} evaluation suite(s) of {} tenant(s) replayed with both models", trial.suites(), trial.tenants.len());
+                println!("gate:    {} suite(s) of {} tenant(s) replayed", trial.suites(), trial.tenants.len());
                 for (tenant, f) in trial.findings() {
                     println!("  {} {tenant}/{} {}: {:.1} -> {:.1} (limit {:.1})", if f.passed { "✓" } else { "✗" }, f.suite, f.metric, f.before, f.after, f.limit);
                 }
@@ -1081,14 +1108,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     Some(trial.allow(force).map_err(|e| e.context("the re-embedding was refused (choose another model, or pass --force to change anyway)"))?)
                 }
             };
-            if !yes {
-                eprint!("Re-embed {} memories? The old vectors are replaced at the end. [y/N] ", est.records);
-                std::io::stderr().flush()?;
-                let mut a = String::new();
-                std::io::stdin().lock().read_line(&mut a)?;
-                if !a.trim().eq_ignore_ascii_case("y") {
-                    return Ok(());
-                }
+            if !yes && !confirm(&format!("Re-embed {} memories? The old vectors are replaced at the end. [y/N] ", est.records))? {
+                return Ok(());
             }
             let started = std::time::Instant::now();
             let outcome = reembed::run(&eng, "cli", batch, gate, |done, total| {

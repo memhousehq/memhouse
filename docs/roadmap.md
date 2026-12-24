@@ -4114,6 +4114,9 @@ hosted checks; what changed:
   - **Decision: the gate runs before the backfill, on empty stores in memory**, so a refusal costs
     no embedding of the stored memories and the trial leaves nothing behind. It compares the
     models on Lite's search also for a Postgres database.
+  - **Decision: `--dry-run` runs no gate** (24 December 2026). With a remote model the replay
+    sends the suites' text to its provider, which a dry run must not do; it counts the suites
+    and names the address. The command itself names the address and asks before the replay.
   - **Changed on Postgres:** adding the staging columns and the switch give up their lock request
     after 150 ms and try again. They used to wait behind any long reader, with every new recall
     queued behind them: in a trial with one 6-second reader, 5 recalls ran out of time while the
