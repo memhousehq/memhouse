@@ -376,7 +376,8 @@ enum Cmd {
     },
     /// Re-embed every stored memory with the model now in [embedding] (after changing it)
     Reembed {
-        /// Show what would be re-embedded and stop
+        /// Show what would be re-embedded and which evaluation suites would be replayed, and stop:
+        /// no text is embedded, or sent to a provider
         #[arg(long)]
         dry_run: bool,
         /// Drop an unfinished re-embedding; the current vectors are untouched
@@ -385,6 +386,9 @@ enum Cmd {
         /// Records per embedding call and database write
         #[arg(long, default_value_t = 256)]
         batch: usize,
+        /// Go on although the tenants' evaluation suites do worse with the new model
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -479,6 +483,15 @@ fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subjec
         println!("  for commits too: memhouse hook install-git --agent {agent}");
     }
     Ok(())
+}
+
+/// Ask on the terminal; anything but `y` is no.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question}");
+    std::io::stderr().flush()?;
+    let mut a = String::new();
+    std::io::stdin().lock().read_line(&mut a)?;
+    Ok(a.trim().eq_ignore_ascii_case("y"))
 }
 
 fn random_token(n: usize) -> String {
@@ -1026,7 +1039,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             })?;
             println!("\n{}", migrate::describe_report(&req, &report, &switch).trim_end());
         }
-        Cmd::Reembed { dry_run, abort, batch, yes } => {
+        Cmd::Reembed { dry_run, abort, batch, force, yes } => {
             use memhouse_core::reembed;
             let cfg = Config::load(cfg_path.as_deref())?;
             if abort {
@@ -1035,7 +1048,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("{}", if had { "✓ unfinished re-embedding dropped; the current vectors are unchanged" } else { "nothing to abort" });
                 return Ok(());
             }
-            let eng = memhouse_server::build_reembed_engine(cfg, true).await?;
+            // `[embedding.next]` names the model to change to; without it `[embedding]` does, and
+            // the servers still on the old one have to be restarted.
+            let next = cfg.next_embedding();
+            let eng = memhouse_server::build_reembed_engine(next.clone().unwrap_or_else(|| cfg.clone()), true).await?;
             let to = reembed::target(&eng);
             let (from, unfinished) = eng.store.embedding_identity().await?;
             let from = from.ok_or_else(|| anyhow::anyhow!("this database has no memories yet (run `memhouse init` first)"))?;
@@ -1053,20 +1069,49 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(u) = unfinished.as_ref().filter(|u| **u != to) {
                 anyhow::bail!("an unfinished re-embedding to {u} exists; finish it with that configuration, or run `memhouse reembed --abort`");
             }
+            // The quality gate (TR-MS-04): before anything is embedded, so a refusal costs nothing.
+            let trial = if next.is_none() {
+                println!("gate:    not run: the evaluation suites are compared when the new model is in [embedding.next] and the old one in [embedding]");
+                None
+            } else {
+                // Read once: what is counted and agreed to here is what is replayed.
+                let suites = reembed::suites(&eng).await?;
+                let count: usize = suites.iter().map(|t| t.suites.len()).sum();
+                println!("gate:    {count} evaluation suite(s) of {} tenant(s) to replay with both models", suites.len());
+                let mut receives: Vec<String> = [&cfg.embedding, &eng.cfg.embedding].into_iter().filter_map(|e| e.sends_text_to()).collect();
+                receives.dedup();
+                let sent = count > 0 && !receives.is_empty();
+                if sent {
+                    println!("         the replay sends the suites' conversations and questions to {}", receives.join(" and "));
+                }
+                if dry_run {
+                    return Ok(());
+                }
+                if sent && !yes && !confirm("Replay the suites? [y/N] ")? {
+                    return Ok(());
+                }
+                let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, suites, true)).await?;
+                println!("gate:    {} suite(s) of {} tenant(s) replayed", trial.suites(), trial.tenants.len());
+                for (tenant, f) in trial.findings() {
+                    println!("  {} {tenant}/{} {}: {:.1} -> {:.1} (limit {:.1})", if f.passed { "✓" } else { "✗" }, f.suite, f.metric, f.before, f.after, f.limit);
+                }
+                Some(trial)
+            };
             if dry_run {
                 return Ok(());
             }
-            if !yes {
-                eprint!("Re-embed {} memories? The old vectors are replaced at the end. [y/N] ", est.records);
-                std::io::stderr().flush()?;
-                let mut a = String::new();
-                std::io::stdin().lock().read_line(&mut a)?;
-                if !a.trim().eq_ignore_ascii_case("y") {
-                    return Ok(());
+            let gate = match &trial {
+                None => None,
+                Some(trial) => {
+                    trial.audit(&eng, "cli", force).await?;
+                    Some(trial.allow(force).map_err(|e| e.context("the re-embedding was refused (choose another model, or pass --force to change anyway)"))?)
                 }
+            };
+            if !yes && !confirm(&format!("Re-embed {} memories? The old vectors are replaced at the end. [y/N] ", est.records))? {
+                return Ok(());
             }
             let started = std::time::Instant::now();
-            let outcome = reembed::run(&eng, "cli", batch, |done, total| {
+            let outcome = reembed::run(&eng, "cli", batch, gate, |done, total| {
                 let rate = done as f64 / started.elapsed().as_secs_f64().max(0.001);
                 eprint!("\r  {done}/{total} records ({rate:.0}/s)   ");
             })
@@ -1079,7 +1124,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     if r.second_vectors_dropped > 0 {
                         println!("  {} rounds kept only their main vector (their user-only text could not be recovered exactly)", r.second_vectors_dropped);
                     }
-                    println!("  Restart `memhouse serve` and MCP clients so they use the new model; processes on the old one now refuse to read or write.");
+                    if next.is_some() {
+                        println!("  Processes that have [embedding.next] use the new model from now on. Make it [embedding] in the configuration; any process without it refuses to read or write until it is restarted.");
+                    } else {
+                        println!("  Restart `memhouse serve` and MCP clients so they use the new model; processes on the old one now refuse to read or write.");
+                    }
                 }
             }
         }
@@ -1174,7 +1223,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Bench { cmd } => {
             let cfg = Config::load(cfg_path.as_deref())?;
-            memhouse_bench::main(cmd, cfg).await?;
+            Box::pin(memhouse_bench::main(cmd, cfg)).await?;
         }
     }
     Ok(())

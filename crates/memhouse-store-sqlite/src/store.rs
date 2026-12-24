@@ -9,6 +9,7 @@ use crate::vector::{from_f32_blob, to_bits, to_f32_blob, to_half, Probe};
 use crate::{meta, Ident, SqliteStore, SCHEMA_VERSION};
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
+use memhouse_core::engine::recalls_erased_key;
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind, Session};
 use memhouse_core::intake::AuditEntry;
@@ -401,6 +402,12 @@ impl Store for SqliteStore {
             // A record forgotten while this attempt ran left the proposal: retry with what is left.
             let queued = uuids(&queued)?;
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
+        }
+        if let Some((job, attempt)) = w.enriches {
+            // Facts of a job that another worker has claimed since are that worker's to store.
+            if first(&tx, "SELECT id FROM mh_enrich_job WHERE id = ?1 AND status = 'running' AND attempts = ?2", params![job, attempt], |r| Ok(r.get::<_, i64>(0)?))?.is_none() {
+                return Ok(false);
+            }
         }
         if !w.consolidates.is_empty() && !crate::consolidation::sources_unchanged(&tx, w)? {
             return Ok(false);
@@ -1139,6 +1146,10 @@ impl Store for SqliteStore {
 
     async fn eval_suite_put(&self, st: &memhouse_core::eval::StoredSuite) -> anyhow::Result<()> {
         suite_put_in(&self.conn(), st)
+    }
+
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
+        rows(&self.conn(), "SELECT DISTINCT tenant FROM mh_eval_suite ORDER BY tenant", [], |r| Ok(r.get(0)?))
     }
 
     async fn eval_suites(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::eval::StoredSuite>> {
@@ -1907,21 +1918,38 @@ impl Store for SqliteStore {
 
     #[tracing::instrument(name = "db.recall_put", skip_all, fields(db.system = "sqlite", db.operation = "INSERT"))]
     async fn recall_put(&self, r: &RecallRecord) -> anyhow::Result<()> {
+        let erased = r.user.as_deref().map(|user| format!("state.{}", recalls_erased_key(&r.tenant, user)));
         exec(
             &self.conn_relaxed(),
             // Not after an erasure of its subject or tenant (GOV-07): an explanation of a recall
             // made before one (within five seconds after its ledger row, which covers a recall
-            // that read while the erasure was being written) is not stored.
+            // that read while the erasure was being written) is not stored. The erasure of the
+            // user it was made for has no ledger row of its own: `recalls_delete` leaves a mark.
+            // What is written before that, it removes.
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?2 AND ((l.scope = 'subject' AND l.subject = ?3) OR l.scope = 'tenant') AND l.at + 5000000 >= ?6) \
+               AND NOT EXISTS (SELECT 1 FROM mh_meta k WHERE k.key = ?8 AND CAST(k.value AS INTEGER) + 5000000 >= ?6) \
              ON CONFLICT (id) DO NOTHING",
-            params![r.recall_id.to_string(), r.tenant, r.subject, r.principal, r.user, us(r.at), json(r)?],
+            params![r.recall_id.to_string(), r.tenant, r.subject, r.principal, r.user, us(r.at), json(r)?, erased],
         )?;
         Ok(())
     }
 
     async fn recall_get(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         first(&self.conn(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND id = ?2", [tenant, id.to_string().as_str()], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
+    }
+
+    async fn recall_erased(&self, r: &RecallRecord) -> anyhow::Result<bool> {
+        let user = r.user.as_deref().map(|user| format!("state.{}", recalls_erased_key(&r.tenant, user)));
+        // What `recall_put` compares with.
+        Ok(first(
+            &self.read(),
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?1 AND ((l.scope = 'subject' AND l.subject = ?2) OR l.scope = 'tenant') AND l.at + 5000000 >= ?3) \
+             OR EXISTS (SELECT 1 FROM mh_meta k WHERE k.key = ?4 AND CAST(k.value AS INTEGER) + 5000000 >= ?3)",
+            params![r.tenant, r.subject, us(r.at), user],
+            |_| Ok(()),
+        )?
+        .is_some())
     }
 
     async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
@@ -1932,7 +1960,21 @@ impl Store for SqliteStore {
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
         let before = older_than_days.map(|d| now().saturating_sub(micros(d as i64 * 86_400)));
-        exec(&self.conn(), "DELETE FROM mh_recall WHERE tenant = ?1 AND (?2 IS NULL OR acting_user = ?2) AND (?3 IS NULL OR at < ?3)", params![tenant, user, before])
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The moment of the erasure itself, which `recall_put` compares with: a request can be
+        // carried out long after it was made, and stays open while a legal hold keeps some of
+        // what it matches.
+        if let (Some(user), None) = (user, before) {
+            exec(
+                &tx,
+                "INSERT INTO mh_meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [format!("state.{}", recalls_erased_key(tenant, user)), now().to_string()],
+            )?;
+        }
+        let n = exec(&tx, "DELETE FROM mh_recall WHERE tenant = ?1 AND (?2 IS NULL OR acting_user = ?2) AND (?3 IS NULL OR at < ?3)", params![tenant, user, before])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     async fn set_labels(&self, tenant: &str, id: Uuid, labels: &[String]) -> anyhow::Result<bool> {
@@ -2233,6 +2275,17 @@ impl Store for SqliteStore {
         Ok((identity_of(&c, "")?, identity_of(&c, "reembed_target_")?))
     }
 
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        meta(&self.conn(), "embedder")
+    }
+
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        let held = identity_of(&self.conn(), "")?;
+        anyhow::ensure!(held.as_ref() == Some(to), "this database's memories are embedded with {}, not {to}", held.map(|h| h.to_string()).unwrap_or_else(|| "no model".into()));
+        *self.inner.ident.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ident { embedder: to.embedder.clone(), config: to.config_hash(), dim: to.dim });
+        Ok(())
+    }
+
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {
         let c = self.conn();
         let (records, second_vectors, characters): (i64, i64, i64) =
@@ -2317,7 +2370,7 @@ impl Store for SqliteStore {
         Ok(tx.commit()?)
     }
 
-    async fn reembed_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
+    async fn reembed_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
         let mut c = self.conn();
         // The one writer: nothing is written between the count and the switch.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2326,6 +2379,20 @@ impl Store for SqliteStore {
         let pending: i64 = first(&tx, "SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL", [], |r| Ok(r.get(0)?))?.unwrap_or(0);
         if pending > 0 {
             return Ok(Some(pending as u64));
+        }
+        let held = identity_of(&tx, "")?;
+        if let Some(from) = terms.from.as_ref().filter(|f| held.as_ref() != Some(f)) {
+            return Err(memhouse_core::reembed::baseline_changed(from, held.as_ref()));
+        }
+        if let Some(gate) = &terms.gate {
+            let suites: Vec<(String, String, String)> = rows(&tx, "SELECT tenant, name, hash FROM mh_eval_suite", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let base = gate.iter().map(|(tenant, _)| policy_base_in(&tx, tenant)).collect::<anyhow::Result<Vec<_>>>()?;
+            if let Some(tenant) = memhouse_core::reembed::gate_moved(gate, &suites, &base) {
+                return Err(memhouse_core::reembed::gate_changed(&tenant));
+            }
+        }
+        if let Some((tenant, e)) = &terms.audit {
+            audit_in(&tx, &e.actor, &e.action, tenant, e.subject.as_deref(), e.memory_id, &e.detail)?;
         }
         let old = meta(&tx, "embedder")?;
         exec(

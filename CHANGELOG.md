@@ -482,6 +482,30 @@ path from 0.x data other than export and import.
   - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
     `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
     (`terms_a_text_names` in the conformance kit).
+- The embedding model can be changed without a restart and without refusing recalls
+  ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
+  - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
+    when `memhouse reembed` has switched the database. A recall that is running at that moment is
+    done again with the new model in the time its `recall_timeout_ms` has left; without enough of
+    it the recall answers empty, flagged `degraded`.
+  - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
+    a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
+    With a remote model it names the address the suites are sent to and asks first; `--dry-run`
+    embeds and sends nothing.
+  - On Postgres a re-embedding no longer holds back recalls behind a long reader.
+  - **Fixed: `[embedding] passage_prefix` was not put before the text of new memories**, only
+    before that of re-embedded ones, so the two did not compare as they should. The default
+    model has no passage prefix and is not affected. A database that uses one should be
+    re-embedded once: without the prefix, then with it.
+  - A queued write, a session or old events that are erased while they are being processed are in
+    no later request to a remote embedder, or to the model of the write gate, of extraction or of
+    consolidation. A call given up before its first request is counted as refused, not as failed.
+  - An explanation of a recall that another process has erased is no longer given out from this
+    process's memory.
+  - Clients of remote models follow no redirect: the text goes to the configured address or
+    nowhere. Set `base_url` to the final address if yours redirects.
+  - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
+    `reembed_gate` are new.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

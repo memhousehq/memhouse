@@ -1183,6 +1183,8 @@ pub mod evidence {
         ("consolidation_once", "MEM-06 / ECON-06 (G25)"),
         ("terms_only_when_approved", "MEM-03 (G25)"),
         ("terms_keep_access", "MEM-03 / GOV-02 (G25)"),
+        ("reembed_under_load", "INT-08 / TR-MS-04 (G25)"),
+        ("reembed_gate", "TR-MS-04 / QUAL-05 (G25)"),
     ];
 
     pub const CONTROLS: &[Control] = &[

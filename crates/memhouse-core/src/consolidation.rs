@@ -20,10 +20,10 @@
 //!   as deferrable work, the first to stop (ECON-06).
 
 use crate::economics::{ModelCall, Spender, Work};
-use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine};
+use crate::engine::{approx_tokens, content_hash, truncate_chars, Engine, Origin, StillThere};
 use crate::error;
 use crate::intake::{AuditEntry, Entry, IntakeWrite, Item};
-use crate::traits::{ChatModel, EmbedKind};
+use crate::traits::{ChatModel, EmbedKind, Withdrawn};
 use crate::types::*;
 use chrono::{DateTime, Duration, NaiveTime, Utc};
 use serde::Serialize;
@@ -389,7 +389,13 @@ impl Engine {
                         break 'pass;
                     }
                     r.batches += 1;
-                    let outcome = self.consolidate_batch(&Spender { tenant, principal: AGENT, began }, chat, &g.key, &sources, &mut r.cost_usd, lease).await;
+                    // Asked before each request: an erasure may take any of the events meanwhile.
+                    let origin = Origin::Rounds(tenant, &sources);
+                    let spender = Spender { tenant, principal: AGENT, began, may: &StillThere { engine: self, origin: &origin } };
+                    let outcome = match self.consolidate_batch(&spender, chat, &g.key, &sources, &mut r.cost_usd, lease).await {
+                        Err(e) if e.is::<Withdrawn>() => Ok(Batch::Outrun),
+                        o => o,
+                    };
                     let label = match &outcome {
                         Ok(Batch::Stored { .. }) => "stored",
                         Ok(Batch::Outrun) => "outrun",
@@ -549,7 +555,7 @@ impl Engine {
         };
         let mut items = vec![Item::new(NewMemory::new(memory, hash), None, redactions)];
         items[0].derived = true;
-        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began).await?;
+        self.gate_stage(&policy, Entry::Commit, &mut items, spender.began, &Origin::Rounds(tenant, sources)).await?;
         // Only what the gate admits is stored: a quarantined or held summary would wait for a
         // reviewer in place of events that are themselves still there to be read.
         if items[0].rec.memory.status != MemoryStatus::Committed {
@@ -558,8 +564,9 @@ impl Engine {
         self.route_stage(&mut items);
         // Embedded without the vector cache, which an erasure clears by the records it finds:
         // a summary that is outrun below is never a record.
-        let text = crate::engine::vector_text(&items[0].rec.memory).to_string();
-        let mut v = self.embedder.embed(&[text], EmbedKind::Passage).await?;
+        let prefix = self.cfg.embedding.passage_prefix.as_deref().unwrap_or_default();
+        let text = format!("{prefix}{}", crate::engine::vector_text(&items[0].rec.memory));
+        let mut v = self.embedder.embed_while(&[text], EmbedKind::Passage, spender.may).await?;
         anyhow::ensure!(v.len() == 1, "the embedder returned {} vectors for one text", v.len());
         items[0].rec.embedding = v.pop();
         let rec = items.pop().expect("one item").rec;
@@ -676,13 +683,13 @@ impl ConsolidationJob {
     /// What the job does at `now`: a pass while the window is open, else only the gauges.
     pub async fn run_at(&self, now: DateTime<Utc>) -> anyhow::Result<Option<ConsolidationReport>> {
         let Some(close) = self.window.open_until(now) else {
-            self.engine.consolidation_backlog(&self.engine.cfg.memory.tenant).await?;
+            self.engine.now().consolidation_backlog(&self.engine.now().cfg.memory.tenant).await?;
             return Ok(None);
         };
         // Kept as a time from now, so a test may stand at another hour.
         let until = Utc::now() + (close - now);
         let limits = ConsolidationLimits { max_batches: Some(JOB_BATCHES), until: Some(until), stop: Some(self.stop.clone()) };
-        self.engine.consolidate(&limits).await.map(Some)
+        self.engine.now().consolidate(&limits).await.map(Some)
     }
 }
 
@@ -696,7 +703,7 @@ impl crate::intake::Job for ConsolidationJob {
             return Ok(false);
         }
         // Set first: a pass that fails waits its interval like one that ends.
-        *self.next.lock().expect("next") = std::time::Instant::now() + std::time::Duration::from_secs(self.engine.cfg.consolidation.interval_secs);
+        *self.next.lock().expect("next") = std::time::Instant::now() + std::time::Duration::from_secs(self.engine.now().cfg.consolidation.interval_secs);
         let Some(r) = self.run_at(Utc::now()).await? else { return Ok(false) };
         if r.summaries + r.withdrawn + r.refused + r.failed > 0 || r.stopped.is_some() {
             tracing::info!(

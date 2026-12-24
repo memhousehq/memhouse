@@ -1996,6 +1996,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 store.budget_settle(granted[1], Settlement::Spent { micro_usd: 450, priced: false }).await?;
                 store.budget_settle(granted[2], Settlement::Failed).await?;
                 let again = store.budget_settle(granted[2], Settlement::Failed).await?;
+                // A call that was not made leaves only its room.
+                let unsent = reserve(&econ, 10, WorkClass::Required, later);
+                anyhow::ensure!(store.budget_reserve(&unsent).await?.granted && store.budget_settle(unsent.id, Settlement::Unsent).await?, "a call that was not made could not be settled");
                 let p = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("the period row is gone"))?;
                 let settled = p.spent_micro_usd == 550 && (p.calls, p.unpriced_calls, p.failed_calls) == (2, 1, 1) && store.budget_reserved(&econ, start).await? == 0 && !again;
                 // The tier order under the store's own decision: at 55% all run; the large
@@ -2147,7 +2150,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         );
         r.outcome(
             "deferred_enrichment_job_waits",
-            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail or finish it",
+            "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail or finish it, nor store what it extracted",
             async {
                 let (waits, due) = ("kit:econ-job-waits", "kit:econ-job-due");
                 let mut ids = vec![];
@@ -2178,6 +2181,17 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 store.enrich_defer(id, stale[0].attempts, now - Duration::hours(1), "x", None).await?;
                 store.enrich_fail(id, stale[0].attempts, "x", 0).await?;
                 store.enrich_finish(id, stale[0].attempts, None, &EnrichOutcome::default()).await?;
+                let like = store.get(t, first.id).await?.ok_or_else(|| anyhow::anyhow!("the kit's first record is gone"))?;
+                let fact = |attempt: i32| {
+                    let mut n = NewMemory::new(like.clone(), format!("kit:fact-of-attempt-{attempt}"));
+                    (n.memory.id, n.memory.subject) = (Uuid::now_v7(), lost.into());
+                    let id = n.memory.id;
+                    (id, memhouse_core::intake::IntakeWrite { tenant: t.to_string(), records: vec![n], enriches: Some((current[0].id, attempt)), ..Default::default() })
+                };
+                let ((old, by_old), (new, by_new)) = (fact(stale[0].attempts), fact(current[0].attempts));
+                let refused = !store.apply_intake(&by_old).await? && store.get(t, old).await?.is_none();
+                let stored = store.apply_intake(&by_new).await? && store.get(t, new).await?.is_some();
+                anyhow::ensure!(refused && stored, "facts of the claim that was lost were refused: {refused}; facts of the claim in force were stored: {stored}");
                 let st = store.enrich_status(t, Some(lost)).await?;
                 let fenced = (st.running, st.deferred) == (1, 0) && store.enrich_claim_for(t, lost, 1, 60).await?.is_empty();
                 store.enrich_finish(id, current[0].attempts, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;

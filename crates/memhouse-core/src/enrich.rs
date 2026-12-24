@@ -8,7 +8,7 @@
 //! carry the session and message refs of the rounds they came from, and are deleted with
 //! those rounds. Extraction answers are cached by content, so a repeated session costs nothing.
 
-use crate::engine::{content_hash, Engine};
+use crate::engine::{content_hash, Engine, Origin, StillThere};
 use crate::types::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -59,7 +59,7 @@ struct Extracted {
     facts: Vec<ExtractedFact>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ExtractedFact {
     text: String,
     #[serde(default)]
@@ -453,9 +453,10 @@ impl Engine {
 
     /// Claim and process one job. Returns false when the queue is empty.
     pub async fn enrich_once(&self, spend: &Spend) -> anyhow::Result<bool> {
+        let this = self.now();
         let began = std::time::Instant::now();
-        let Some(job) = self.store.enrich_claim(1, 300).await?.pop() else { return Ok(false) };
-        self.enrich_claimed(job, spend, began).await
+        let Some(job) = this.store.enrich_claim(1, 300).await?.pop() else { return Ok(false) };
+        this.enrich_claimed(job, spend, began).await
     }
 
     /// Claim and process one job of this subject only (a replay, a test: nothing of another
@@ -469,7 +470,8 @@ impl Engine {
     /// `began` is from before the claim: an erasure between the claim and here is noticed too.
     async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend, began: std::time::Instant) -> anyhow::Result<bool> {
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
-        match self.enrich_job(&Attempt { job: &job, spend, began }).instrument(span.clone()).await {
+        let attempt = Attempt { job: &job, spend, began };
+        match Box::pin(self.enrich_job(&attempt)).instrument(span.clone()).await {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
@@ -563,7 +565,7 @@ impl Engine {
             }
             return Err(e);
         }
-        let (key, answer) = self.extract(chat, &prompt, attempt, &mut outcome, false).await?;
+        let (key, answer) = self.extract(chat, &prompt, attempt, &rounds, &mut outcome, false).await?;
         let (facts, complete) = parse_answer(&answer)?;
         let mut facts = with_confidence(facts, &rounds);
         let confidence = session_confidence(&facts.iter().map(|(_, c)| *c).collect::<Vec<_>>(), complete, user_chars);
@@ -577,7 +579,7 @@ impl Engine {
         if let Some(large) = self.chat_large.as_ref().filter(|_| cfg.escalate && confidence < cfg.escalate_below) {
             if spend.take_large(&job.tenant, &session, cfg.large_max_share) {
                 let mut again = EnrichOutcome { model: large.id(), ..Default::default() };
-                match self.extract(large, &prompt, attempt, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
+                match self.extract(large, &prompt, attempt, &rounds, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
                     Ok((better, _)) => {
                         facts = with_confidence(better, &rounds);
                         extractor = large.id();
@@ -607,7 +609,17 @@ impl Engine {
             }
         }
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
-        outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor).await?;
+        // Kept for a second try only where another embedding model may take over (INT-08).
+        let again = self.handover.is_some().then(|| facts.clone());
+        outcome.facts = match self.store_facts(attempt, &rounds, session_time, facts, &extractor).await {
+            Ok(n) => n,
+            // The switch fell between the facts' vectors and their insert: they are stored with
+            // the next model's. What was extracted stands, and so do its calls and their cost.
+            Err(e) => match (self.successor().await, again) {
+                (Some(next), Some(facts)) => next.store_facts(attempt, &rounds, session_time, facts, &extractor).await?,
+                _ => return Err(e),
+            },
+        };
         Ok((Some(key), outcome))
     }
 
@@ -631,9 +643,9 @@ impl Engine {
             for l in lists.iter_mut() {
                 let full = l.len() >= limit;
                 l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
-                short |= full && l.len() < crate::terms::EXTRACT_READ;
+                short |= full && l.len() < crate::terms::EXTRACT_MAX;
             }
-            if !short {
+            if !short || limit >= crate::terms::EXTRACT_READ_MAX {
                 break lists;
             }
             limit *= 4;
@@ -650,13 +662,15 @@ impl Engine {
     }
 
     /// One extraction by `chat`: from the cache when this prompt was answered before, else a
-    /// model call within `max_cost_usd`. Returns the cache key and the answer; tokens, cost and
+    /// model call within `max_cost_usd`, while the `rounds` the prompt shows are still stored.
+    /// Returns the cache key and the answer; tokens, cost and
     /// the call are added to `outcome`.
     async fn extract(
         &self,
         chat: &Arc<dyn crate::traits::ChatModel>,
         prompt: &str,
         attempt: &Attempt<'_>,
+        rounds: &[Memory],
         outcome: &mut EnrichOutcome,
         large: bool,
     ) -> anyhow::Result<(String, String)> {
@@ -694,7 +708,8 @@ impl Engine {
             memhouse.enrich_job = job.id,
         );
         // Within the tenant's budget (ECON-06): the call's largest cost is reserved first.
-        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began };
+        let origin = Origin::Rounds(&job.tenant, rounds);
+        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began, may: &StillThere { engine: self, origin: &origin } };
         let work = crate::economics::Work::Extraction { large };
         let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
             crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
@@ -842,9 +857,12 @@ impl Engine {
         if items.is_empty() {
             return Ok(0);
         }
-        self.gate_stage(&policy, Entry::Commit, &mut items, attempt.began).await?;
+        // The gate may ask a model too: neither it nor the embedder is given a fact whose rounds
+        // were deleted meanwhile, above all when the facts are stored a second time (INT-08).
+        let origin = Origin::Rounds(&job.tenant, rounds);
+        self.gate_stage(&policy, Entry::Commit, &mut items, attempt.began, &origin).await?;
         self.route_stage(&mut items);
-        self.embed_stage(&mut items).await?;
+        self.embed_stage(&mut items, &origin).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &job.tenant, &job.subject, Entry::Commit, &mut items).await?;
         let count = |s: MemoryStatus| items.iter().filter(|i| i.rec.memory.status == s).count();
         let (held, rejected, quarantined) = (count(MemoryStatus::Candidate), count(MemoryStatus::Rejected), count(MemoryStatus::Quarantined));
@@ -878,9 +896,10 @@ impl Engine {
             signals,
             requires,
             audit,
+            enriches: Some((job.id, job.attempts)),
             ..Default::default()
         };
-        self.store.apply_intake(&w).await?;
+        anyhow::ensure!(self.store.apply_intake(&w).await?, "another worker has claimed the job since its lease ran out: its facts are that worker's to store");
         Ok(n)
     }
 

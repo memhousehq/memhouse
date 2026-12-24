@@ -415,9 +415,10 @@ An explanation is written just after its recall returns: the store orders that w
 an erasure of the subject or tenant, and does not store the explanation of a recall made
 before the erasure (nor of one made in the five seconds after it, which covers a recall that
 read while the erasure was being written and a difference between two hosts' clocks). A
-`forget` by user has no such mark in the store: there the process that carries out the forget
-drops the explanations it still holds in memory, and one being written by another replica at
-that moment can outlive it until retention purges it.
+`forget` by user has the same rule: the store marks when that user's explanations were removed
+(under a hash of the user's name), and every replica compares with that mark. What counts is when
+the erasure was carried out, not when it was asked for, also while a legal hold keeps it open. The
+process that carries out an erasure also drops the explanations it still holds in memory.
 
 ## Legal hold
 
@@ -846,7 +847,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-124 checks pass on the current release on Postgres; on the Lite profile 119 apply and pass, and 5
+126 checks pass on the current release on Postgres; on the Lite profile 121 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -872,7 +873,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `policy_approval` | a proposed policy never runs, an unapproved activation is refused (also by the database), and records, explanations and spans carry the approved version |
 | `policy_rollback` | ranking weights changed by a policy change recall without a restart, also in a second process; rollback restores identical results |
 | `intake_candidates` | 200 writes are each answered `candidate` at once and stored exactly once; while they are queued, no PII canary is anywhere in the queue (the stage order: redaction before anything is written) |
-| `intake_restart` | proposals a killed worker held resume after their lease; one processed by two workers at once takes effect once (30 records, 30 write events); a stricter policy approved while writes are queued redacts and rejects what it now forbids |
+| `intake_restart` | proposals a killed worker held resume after their lease; one processed by two workers at once takes effect once (30 records, 30 write events); a stricter policy approved while writes are queued redacts and rejects what it now forbids; a record forgotten while its write runs is in no later request to a remote model |
 | `intake_poison` | a proposal that always fails is set aside after `max_attempts`, its record quarantined and audited, and the subject's next write still commits |
 | `intake_freshness` | a gated write is recallable within 5 s at p95 (tens of milliseconds in practice) |
 | `statement_gate` | of a labelled set, 0 plans or speculation committed (≤ 2%), every fact committed; held candidates recalled only on request; a correction supersedes with the old version kept; a plan is confirmed by its event or expires |
@@ -955,6 +956,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
 | `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor named to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; extraction is given a term's name and never its definition; a record of another type with a term's names in its metadata is not a term |
 | `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is told the names of the two open ones only, and no definition, and a session that names no term has the same prompt as without any term; a recall of 2 gives one place to the organisation, for its term or for its best memory, and a recall of 8 two, for both; neither a session note nor an open commitment beside it pushes the named term out of a recall of 2; its replaced definition is in no recall of another subject, also for a time in the past |
+| `reembed_under_load` | two serving engines with a next model, each with its own database connections ([operations.md](operations.md#changing-the-embedding-model)) recall and write without a pause while a third re-embeds the database and switches it, both models of one vector size: 0 recalls fail or are degraded, each finds the record asked for with a similarity only one model can give, and every write acknowledged is stored once and found with the new model; on Postgres the memory table is partitioned by month, and an engine that took over writes episodic records into their month |
+| `reembed_gate` | the evaluation suites of two tenants, replayed with both models before a re-embedding: a model that tells no text from another is refused, one that does as well is not; the trial leaves no record, policy, replay or staged vector in the database; each tenant's audit log has its own part of the decision and nothing of the other's; a suite changed, a first suite registered or a policy activated after the gate refuses the switch, and the switch's audit event names its gate |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 

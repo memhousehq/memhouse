@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 124 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 126 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -101,6 +101,11 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   questions, in the subject and the org partition, and given to fact extraction for the sessions
   that name it, without labelled or scoped ones. What a glossary does to a real model's
   extraction was not measured ([memory-types.md](memory-types.md#taxonomic-memory));
+- changing the embedding model of a running service (G25 part 4): a process that has the next model
+  configured takes over with it when `memhouse reembed` switches the database, without a
+  restart, after the tenants' evaluation suites were compared on both models. A recall that is
+  running at the switch is done again in the time its budget has left. Tested with stand-in models
+  only ([operations.md](operations.md#changing-the-embedding-model));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -3888,7 +3893,9 @@ hosted checks; what changed:
   - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
   - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
-  - [ ] re-embedding under synthetic load with zero recall errors, and the T1 guard on the new model before cut-over (shadow comparison), with the tenant's evaluation suites gated too (`Engine::eval_gate_now`, from G13)
+  - [x] re-embedding under synthetic load with zero recall errors, with the tenant's evaluation suites gated before the cut-over (22 December 2026, part 4; INT-08, TR-MS-04)
+  - [ ] ~~and~~ the T1 guard on the new model before cut-over (split from the line above on 22 December 2026: documented as a step of the operator's, never run with a second model)
+  - [x] added: `[embedding.next]`, with which a process takes over with the next model by itself; `memhouse reembed --force`; the audit event `embedding.gate`; `memhouse_embedding_handover_total`; two governance checks (`reembed_under_load`, `reembed_gate`) (22 December 2026)
   - [ ] shadow mode and holdout configuration; value report
 - **Done when:** a re-embedding under synthetic load has zero recall errors and passes the guard before cut-over.
 - **Guard:** T2. **Depends on:** G24.
@@ -4088,6 +4095,58 @@ hosted checks; what changed:
     definition words of the languages other than English were not reviewed by a speaker. A term
     record that a reviewer releases from the poison queue has no names until it is revised.
     Re-embedding under load, shadow mode, the holdout and the value report are the later parts.
+- **Result (2026-12-22), part 4: changing the embedding model of a running service (INT-08,
+  TR-MS-04).** The goal is not done. No API or schema change. The reader's account is
+  [operations.md](operations.md#changing-the-embedding-model).
+  - **Found first:** `memhouse reembed` kept the database consistent but not the service up. From the
+    switch on, every process on the old model refused recalls and writes until it was restarted,
+    and for up to five seconds before that could compare vectors of two models.
+  - **Built.** A process with `[embedding.next]` carries a second engine on the same database, with
+    the next model, and uses it from the switch on. After each recall it reads which model the
+    database holds; a recall the switch fell into is done again. `memhouse reembed` replays the
+    tenants' suites with both models first and refuses a model that does worse.
+  - **Decision: ask after the recall, not before.** The switch goes one way, so vectors read before
+    the database still named the old model were the old ones. Asking before proves nothing
+    about what is read next. The price is one small read per recall, only while a next model is
+    configured.
+  - **Decision: writes are not checked twice.** The database already refuses a record of the old
+    model, also one that was rejected as a duplicate, and in one transaction with what it
+    supersedes. The refused write is judged again with the next model.
+  - **Decision: the gate runs before the backfill, on empty stores in memory**, so a refusal costs
+    no embedding of the stored memories and the trial leaves nothing behind. It compares the
+    models on Lite's search also for a Postgres database.
+  - **Decision: `--dry-run` runs no gate** (24 December 2026). With a remote model the replay
+    sends the suites' text to its provider, which a dry run must not do; it counts the suites
+    and names the address. The command itself names the address and asks before the replay.
+  - **Changed on Postgres:** adding the staging columns and the switch give up their lock request
+    after 150 ms and try again. They used to wait behind any long reader, with every new recall
+    queued behind them: in a trial with one 6-second reader, 5 recalls ran out of time while the
+    columns were added.
+  - **Fixed on the way:** `[embedding] passage_prefix` was part of the cache key but not of the text
+    embedded for a new memory, and a consolidated summary had no prefix either. The default
+    model has none.
+  - **Verified** in a cloud container, with stand-ins for the embedding models. Governance:
+    **123 of 126 on Postgres and 118 of the 121 applicable on Lite**; the three that fail in both
+    compare meanings, which the stand-in cannot, and are left to CI's real model. In
+    `reembed_under_load` 0 of about 1,000 recalls and 100 writes failed on each profile while about
+    400 records were moved. The two worst moments (the switch between a request's embedding
+    and its search, for a recall and for a write) are unit tests on Lite. A server was switched by the
+    command while a 6-second reader held the Postgres table: 254 recalls, none failed, the slowest
+    190 ms.
+  - **Changed after review (24 December 2026).** The switch checks in its own transaction that the
+    suites and policies are those the gate compared, and writes its audit event there, with the
+    gate's id; each tenant's log gets only its own part of the gate. A recall done again keeps to
+    one `recall_timeout_ms` and is counted, audited and explained once. An extraction whose facts
+    met the switch keeps its calls and cost. An engine that takes over finds out by itself that
+    the Postgres table is partitioned. The trial no longer records the policy it reads.
+    What was erased while the old model embedded it is not sent to the next one. The docs no
+    longer promise that no recall fails at the switch: one that has used up most of
+    `recall_timeout_ms` by then answers empty, flagged `degraded`.
+  - **Not done, not verified.** No two real models were compared, and **the benchmark guard was not
+    run with a second model**, nor on this change. The load is that of one machine: 300 records,
+    six readers and two writers. The time the swap itself takes on a large Postgres table was not
+    measured. An import that runs across the switch fails.
+    Shadow mode, the holdout and the value report are the later parts.
 
 #### G26 — Quality iteration II
 

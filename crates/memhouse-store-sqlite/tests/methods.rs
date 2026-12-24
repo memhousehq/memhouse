@@ -550,6 +550,7 @@ async fn write_stage_and_queues() {
         consolidates: vec![],
         audit: vec![audit("memory.write"), audit("memory.supersede")],
         enrich: Some((S.into(), "sess".into(), vec![new_fact.id])),
+        enriches: None,
         outcome: json!({ "stored": 1 }),
         dead: None,
     };
@@ -869,13 +870,15 @@ async fn policies_identities_grants_and_evaluations() {
     // erasure, is not stored (the write is scheduled and may arrive late); one of a recall made
     // well after it is. Another subject's is not affected.
     let erased = "user:erased";
-    let late = RecallRecord { subject: erased.into(), ..recall(Some("ada"), Utc::now()) };
+    let late = RecallRecord { subject: erased.into(), ..recall(Some("cleo"), Utc::now()) };
     s.delete_subject(T, erased, "t", true).await.unwrap();
     s.recall_put(&late).await.unwrap();
     assert!(s.recall_get(T, late.recall_id).await.unwrap().is_none(), "an explanation written after the erasure of its subject");
-    let after = RecallRecord { subject: erased.into(), ..recall(Some("ada"), Utc::now() + Duration::seconds(30)) };
-    let other = RecallRecord { subject: "user:kept".into(), ..recall(Some("ada"), Utc::now()) };
+    assert!(s.recall_erased(&late).await.unwrap());
+    let after = RecallRecord { subject: erased.into(), ..recall(Some("cleo"), Utc::now() + Duration::seconds(30)) };
+    let other = RecallRecord { subject: "user:kept".into(), ..recall(Some("cleo"), Utc::now()) };
     s.recall_put(&after).await.unwrap();
+    assert!(!s.recall_erased(&after).await.unwrap() && !s.recall_erased(&other).await.unwrap());
     s.recall_put(&other).await.unwrap();
     assert!(s.recall_get(T, after.recall_id).await.unwrap().is_some() && s.recall_get(T, other.recall_id).await.unwrap().is_some());
     // A dotted key and a value that JSON escapes are found in the audit log as they were written.
@@ -937,14 +940,14 @@ async fn export_import_and_reembedding() {
     let to = EmbeddingIdentity { embedder: "test:bigger".into(), dim: 12, passage_prefix: String::new() };
     let estimate = s.reembed_estimate().await.unwrap();
     assert_eq!((estimate.records, estimate.second_vectors, estimate.characters, estimate.done), (1, 1, a.content.chars().count() as u64, 0));
-    assert!(s.reembed_cutover(&to).await.is_err(), "nothing in progress");
+    assert!(s.reembed_cutover(&to, &Default::default()).await.is_err(), "nothing in progress");
     s.reembed_begin(&to).await.unwrap();
     s.reembed_begin(&to).await.unwrap();
     assert!(s.reembed_begin(&EmbeddingIdentity { embedder: "test:third".into(), ..to.clone() }).await.is_err());
     assert_eq!(s.embedding_identity().await.unwrap().1, Some(to.clone()));
     let pending = s.reembed_pending(None, 10).await.unwrap();
     assert_eq!((pending.len(), pending[0].id, pending[0].alt_hash.as_deref()), (1, a.id, Some("alt-a")));
-    assert_eq!(s.reembed_cutover(&to).await.unwrap(), Some(1), "one record still to do");
+    assert_eq!(s.reembed_cutover(&to, &Default::default()).await.unwrap(), Some(1), "one record still to do");
     let big = |i: usize| (0..12).map(|j| if i == j { 1.0 } else { 0.0 }).collect::<Vec<f32>>();
     assert!(s.reembed_write(&to, &[ReembedVectors { id: a.id, embedding: axis(0, 0.0), alt: None }]).await.is_err(), "the wrong size");
     s.reembed_write(&to, &[ReembedVectors { id: a.id, embedding: big(5), alt: Some(("alt-new".into(), big(7))) }]).await.unwrap();
@@ -956,7 +959,7 @@ async fn export_import_and_reembedding() {
     assert_eq!(s.reembed_pending(None, 10).await.unwrap().len(), 1, "the aborted run's vectors are gone");
     s.reembed_write(&to, &[ReembedVectors { id: a.id, embedding: big(5), alt: Some(("alt-new".into(), big(7))) }]).await.unwrap();
     s.embed_cache_put("test:model", &[("old".into(), axis(0, 0.0))]).await.unwrap();
-    assert_eq!(s.reembed_cutover(&to).await.unwrap(), None);
+    assert_eq!(s.reembed_cutover(&to, &Default::default()).await.unwrap(), None);
     assert_eq!(s.embedding_identity().await.unwrap(), (Some(to.clone()), None));
     assert!(s.embed_cache_get("test:model", &["old".into()]).await.unwrap().is_empty());
     // This process is still on the old model: its recalls and its writes are refused.
@@ -1018,9 +1021,9 @@ async fn re_embedding_checks_the_whole_identity() {
     assert_eq!(s.reembed_estimate().await.unwrap().done, 0);
     s.reembed_write(&to, &vectors(12)).await.unwrap();
     // The switch names the recorded target, dimension included.
-    assert!(s.reembed_cutover(&other).await.unwrap_err().to_string().contains("no re-embedding"));
+    assert!(s.reembed_cutover(&other, &Default::default()).await.unwrap_err().to_string().contains("no re-embedding"));
     assert_eq!(s.embedding_identity().await.unwrap().1, Some(to.clone()));
-    assert_eq!(s.reembed_cutover(&to).await.unwrap(), None);
+    assert_eq!(s.reembed_cutover(&to, &Default::default()).await.unwrap(), None);
 
     // This process still has 8 dimensions under the same model name: refused, not served.
     let refused = s.search(&SearchQuery { mode: RetrievalMode::Dense, ..query(S, "", Some(axis(0, 0.0))) }).await.unwrap_err();
