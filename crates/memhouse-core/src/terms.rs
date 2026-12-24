@@ -26,6 +26,8 @@ pub const EXTRACT_MAX: usize = 20;
 /// Matching terms read per subject for an extraction, at first: more are read while those with
 /// a label or a scope, which are left out, take the places of others.
 pub(crate) const EXTRACT_READ: usize = 200;
+/// No more than this are read, however many are left out: the extraction does not wait for them.
+pub(crate) const EXTRACT_READ_MAX: usize = 3200;
 /// Names of one term, at most.
 const NAMES_MAX: usize = 20;
 /// A longer "name" is a sentence, not a term.

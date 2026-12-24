@@ -641,9 +641,9 @@ impl Engine {
             for l in lists.iter_mut() {
                 let full = l.len() >= limit;
                 l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
-                short |= full && l.len() < crate::terms::EXTRACT_READ;
+                short |= full && l.len() < crate::terms::EXTRACT_MAX;
             }
-            if !short {
+            if !short || limit >= crate::terms::EXTRACT_READ_MAX {
                 break lists;
             }
             limit *= 4;
