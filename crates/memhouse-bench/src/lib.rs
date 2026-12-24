@@ -274,6 +274,10 @@ pub struct RunArgs {
     /// With --answer-steps: the answer model has to search at least once, whatever the question
     #[arg(long)]
     pub search_first: bool,
+    /// With --answer-prompt 3: answer instructions on trial, from this file, instead of the ones
+    /// the product ships. They also say how the answer is written (a last line "Answer: ...")
+    #[arg(long)]
+    pub answer_instructions: Option<std::path::PathBuf>,
     /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
@@ -589,6 +593,15 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
 
     anyhow::ensure!(args.answer_steps == 0 || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--answer-steps needs --qa with --answer-prompt 3, and calls the model");
     anyhow::ensure!(!args.search_first || args.answer_steps > 0, "--search-first needs --answer-steps");
+    anyhow::ensure!(args.answer_instructions.is_none() || (args.qa && args.answer_prompt >= 3), "--answer-instructions needs --qa with --answer-prompt 3");
+    let trial = match &args.answer_instructions {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+            std::fs::write(out_dir.join("answer-instructions.txt"), &text)?;
+            Some(text)
+        }
+        None => None,
+    };
     let qa = if args.qa {
         let base =
             args.llm_base_url.clone().unwrap_or_else(|| if args.llm_provider == "anthropic" { "https://api.anthropic.com/v1".into() } else { "https://api.openai.com/v1".into() });
@@ -618,7 +631,20 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         } else {
             let api =
                 |model: &str, tokens, flag: Option<&str>| anyhow::Ok(reader::Reader::Api(Box::new(memhouse_models::Llm::new(&mk(model, tokens))?.with_price(price(flag, model)?))));
-            (api(&args.answer_model, if args.answer_prompt >= 2 { 1000 } else { 600 }, args.answer_price.as_deref())?, api(&args.judge_model, 10, args.judge_price.as_deref())?)
+            (
+                api(
+                    &args.answer_model,
+                    if trial.is_some() {
+                        2500
+                    } else if args.answer_prompt >= 2 {
+                        1000
+                    } else {
+                        600
+                    },
+                    args.answer_price.as_deref(),
+                )?,
+                api(&args.judge_model, 10, args.judge_price.as_deref())?,
+            )
         };
         Some(runner::QaSetup {
             answer,
@@ -628,6 +654,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             prompt_version: args.answer_prompt,
             answer_steps: args.answer_steps,
             search_first: args.search_first,
+            instructions: trial.clone(),
             max_cost_usd: args.max_cost_usd,
             spent_micro_usd: Default::default(),
             dry_run: match args.qa_dry_run {
@@ -674,6 +701,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
+            answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),
         },

@@ -96,6 +96,8 @@ pub struct QaSetup {
     pub answer_steps: usize,
     /// The answer model has to search in its first turn.
     pub search_first: bool,
+    /// Answer instructions on trial, instead of the ones the product ships.
+    pub instructions: Option<String>,
     /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
     pub max_cost_usd: Option<f64>,
     /// Spend so far in micro-dollars, shared by all workers.
@@ -192,6 +194,15 @@ const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memor
 - Answer at the granularity the question implies (\"three months\", not \"3 months and 9 days\"; a place, not a sentence about it).
 - Say that you don't know only when no memory bears on the question.";
 
+/// What the judge reads. An answer written after notes is judged without them, as a person would
+/// be given it: a right item in the notes of a wrong answer or a refusal must not make it right.
+fn judged(text: &str, notes: bool) -> &str {
+    match text.rfind("Answer:") {
+        Some(i) if notes => &text[i..],
+        _ => text,
+    }
+}
+
 fn answer_prompt(
     q: &Question,
     hits: &[Hit],
@@ -200,6 +211,7 @@ fn answer_prompt(
     version: u8,
     plan: Option<&memhouse_core::query::QueryPlan>,
     how: &memhouse_core::pack::Rendering,
+    trial: Option<&str>,
 ) -> (String, String) {
     let mut ctx: Vec<&Hit> = hits.iter().filter(|h| !is_fact(h)).take(k).collect();
     ctx.sort_by_key(|h| h.memory.occurred_at);
@@ -232,6 +244,10 @@ fn answer_prompt(
         let times: Vec<String> =
             plan.map(|p| p.windows.iter().filter(|w| !w.meaning.is_empty()).map(|w| format!("\"{}\" = {}", w.phrase, w.meaning)).collect()).unwrap_or_default();
         let times = if times.is_empty() { String::new() } else { format!("Time references in the question: {}\n", times.join("; ")) };
+        // A wording on trial says itself how the answer is worked out and written.
+        if let Some(text) = trial {
+            return (text.to_string(), format!("{block}\n\nToday's date: {today}\n{times}Question: {}", q.question));
+        }
         let user = format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nWork it out briefly, then end with a line \"Answer: <final answer>\".", q.question);
         return (memhouse_core::pack::ANSWER_INSTRUCTIONS.to_string(), user);
     }
@@ -423,6 +439,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     setup.prompt_version,
                     r.plan.as_ref(),
                     &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
+                    setup.instructions.as_deref(),
                 );
                 if refused {
                     None
@@ -449,7 +466,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                         }
                         a
                     };
-                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
+                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
                     setup.charge(&j.usage)?;
                     let correct = parse_judgement(&spec.dataset, &j.text);
                     Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
@@ -793,6 +810,14 @@ mod tests {
 
     fn item(questions: Vec<QuestionResult>) -> ItemResult {
         ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None }
+    }
+
+    #[test]
+    fn notes_are_not_judged() {
+        let reply = "Notes: 2026-03-01 bought a lamp.\nWorking: \"Answer:\" comes last.\nAnswer: 2 lamps\nin March";
+        assert_eq!(judged(reply, true), "Answer: 2 lamps\nin March");
+        assert_eq!(judged(reply, false), reply);
+        assert_eq!(judged("2 lamps", true), "2 lamps");
     }
 
     #[test]
