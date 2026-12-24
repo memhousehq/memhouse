@@ -203,17 +203,15 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
    speaker name other than `assistant` is not told from the user's words; such a round is
    shown no further than the part its vector is made from. The organisation's approved
-   [terms](memory-types.md#taxonomic-memory) that the session names are added with their
-   definitions, except those with a label or a scope.
+   [terms](memory-types.md#taxonomic-memory) that the session names are listed by name, without
+   their definitions, except those with a label or a scope.
 3. **Cache:** answers are stored in `mh_llm_cache` under
    sha256(prompt version, model, endpoint, prompt), so a repeated session is never paid for twice.
-   An answer to a prompt with definitions is not stored: it could outlive a deleted term.
 4. **Same stages as every write:** each fact is redacted, deduplicated per session, then goes
    through the gate (injection screen; the classifier, with the extractor's own reading as a
    hint: extracted plans are held as candidates, corrections supersede the extracted fact they
    correct), routing, embedding and the insert stage, as a `semantic`, `preference` or `commitment` memory with
-   `metadata.derived = true`, `source_ids` (the rounds it came from, and the terms whose
-   definitions it may repeat) and `observed_at` (when
+   `metadata.derived = true`, `source_ids` (the rounds it came from) and `observed_at` (when
    it was said: the time of the round it cites, the latest of them when it cites several or
    none). A resolved event date becomes the fact's `occurred_at` (what
    date-window recall filters on) and `metadata.event_date`. It is never later than the day it

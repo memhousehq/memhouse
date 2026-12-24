@@ -105,6 +105,12 @@ fn org_places(k: usize) -> usize {
     (k / 4).max(1)
 }
 
+/// The places left for the org partition's best hits, of `all`: its terms among the hits
+/// (`term`, in their order) have some already, those that stay among the `k` returned.
+fn org_places_left(all: usize, k: usize, term: &[bool]) -> usize {
+    (0..=all).rev().find(|p| term.iter().take(k - p).filter(|t| **t).count() + p <= all).unwrap_or(0)
+}
+
 fn off_task_record(id: Uuid) -> ExcludedRecord {
     ExcludedRecord {
         id,
@@ -1691,17 +1697,18 @@ impl Engine {
         // subject's own memories and never instead of all of them.
         if org_lists.iter().any(|l| !l.is_empty()) {
             // A term of the organisation that the question names has taken one already.
-            let terms = hits.iter().filter(|h| h.exact && h.org).count();
-            let places = org_places(k).min(k.saturating_sub(1)).saturating_sub(terms);
+            let terms: Vec<bool> = hits.iter().map(|h| h.exact && h.org).collect();
+            let places = org_places_left(org_places(k).min(k.saturating_sub(1)), k, &terms);
+            let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
             // Each subject's list by the rules of its own recall, before the places are given.
             let mut lists = Vec::with_capacity(org_lists.len());
             for (list, oq) in org_lists.into_iter().zip(&org_queries) {
-                let list = within(deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                let mut list = within(deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                // Before the places are filled, or one that is there already would take a place.
+                list.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
                 lists.push((list, 1.0));
             }
-            let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
             let mut org = fuse(lists, rank.rrf_k, places);
-            org.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
             crate::pack::score(&mut org, rank, req.as_of.unwrap_or(present), present);
             let at = hits.len().min(k - org.len().min(k));
             let floor = hits[..at].last().map(|h| h.score).unwrap_or(1.0);
@@ -2686,6 +2693,18 @@ mod tests {
 
     fn msg(role: &str, c: &str) -> Message {
         Message { role: role.into(), content: c.into(), timestamp: None, id: None }
+    }
+
+    #[test]
+    fn a_term_that_is_cut_off_takes_no_org_place() {
+        // One place of two: the term has it, unless a promise and a working note come first.
+        assert_eq!(org_places_left(1, 2, &[true, false, false]), 0);
+        assert_eq!(org_places_left(1, 2, &[false, false, true]), 1);
+        assert_eq!(org_places_left(1, 2, &[false, true]), 1);
+        assert_eq!(org_places_left(2, 8, &[true, false]), 1);
+        assert_eq!(org_places_left(2, 8, &[true, true, false]), 0);
+        assert_eq!(org_places_left(2, 8, &[]), 2);
+        assert_eq!(org_places_left(0, 1, &[false]), 0);
     }
 
     #[test]

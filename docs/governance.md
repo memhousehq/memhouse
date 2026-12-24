@@ -834,8 +834,7 @@ Enrichment is **off by default**. When it is on:
 - **Provenance:** every fact carries `metadata.derived = true`, `extractor`, `prompt_version` and
   `source_ids`, and has `source = "enrich:<model>"`, so derived facts can always be told apart from
   what a person said.
-- **Deletion** cascades to derived facts (shown above), also from an approved
-  [term](memory-types.md#taxonomic-memory) whose definition the fact may repeat (`term_ids`).
+- **Deletion** cascades to derived facts (shown above).
 - **Processor choice:** for regulated data, use a self-hosted model (Ollama, vLLM) or a provider
   under a DPA or BAA with zero data retention. Through OpenRouter, the processor is whichever
   upstream provider serves the model, so pin the provider or use the vendor's API directly.
@@ -954,8 +953,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `consolidation_rollback_exact` | a recall that returns a summary and its sources places the summary first and, after its rollback, exactly what it returned before the summary was written; the rollback is audited with who, why and the sources; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and one under a legal hold, also a hold on the agent that wrote a source, are refused; the deletion ledger, applied to the state from before the summary, keeps the same events out, and its later rows allow them again |
 | `consolidation_follows_deletion` | a summary goes with the first source that is forgotten (with a verified certificate), purged by retention or erased by origin; a source that is revised, quarantined or relabelled takes it out of recall at once and the retention pass removes it; under a legal hold neither goes until the release; a summary that alone is held is stored and no longer recalled once a source is deleted |
 | `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
-| `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor given to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; with a model that repeats the definitions it is given, the facts that do are deleted with the term and the conversation's own stay, no such answer is cached, and nothing is written when the term is deleted during the model call; a record of another type with a term's names in its metadata is not a term |
-| `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is offered the two open ones only, and a session that names no term has the same prompt as without any term; a recall of 2 gives one place to the organisation, for its term or for its best memory |
+| `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor named to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; extraction is given a term's name and never its definition; a record of another type with a term's names in its metadata is not a term |
+| `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is told the names of the two open ones only, and no definition, and a session that names no term has the same prompt as without any term; a recall of 2 gives one place to the organisation, for its term or for its best memory, and a recall of 8 two, for both |
 | `reembed_under_load` | two processes with a next model ([operations.md](operations.md#changing-the-embedding-model)) recall and write without a pause while a third re-embeds the database and switches it, both models of one vector size: 0 recalls fail or are degraded, each finds the record asked for with a similarity only one model can give, and every write acknowledged is stored once and found with the new model |
 | `reembed_gate` | the evaluation suites of two tenants, replayed with both models before a re-embedding: a model that tells no text from another is refused, one that does as well is not; the trial leaves no record, replay or staged vector in the database |
 
@@ -1010,10 +1009,6 @@ reviewers don't have to find them:
   chain, whose head you anchor outside the database.
 - **Syslog export is sent in the clear** (TCP or UDP): use a forwarder for TLS, or the OTLP
   endpoint over `https`.
-- **A term's definition can show in a fact.** An approved term without a label or a scope is given
-  to the extraction model for every session that names it; the model is told not to repeat
-  definitions, and nothing enforces that. Label a definition that not everyone may read
-  ([memory-types.md](memory-types.md#taxonomic-memory)).
 - **Staleness is as good as the hashes it is told.** A memory goes stale when a hook or a
   client reports its file with another hash; a file changed where no hook runs (another
   machine, a branch the agent never visits) is noticed when the file is next opened there or

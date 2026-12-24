@@ -4068,8 +4068,9 @@ hosted checks; what changed:
   - **Decision: the names are kept with the record, not computed at recall**, so the store
     filters by them under the reader's own labels, scopes and grants. The price: a term approved
     before has no names until it is revised.
-  - **Decision: extraction is offered no labelled and no scoped term.** A fact is read by whoever may
-    read the subject, and a model can repeat a definition in it.
+  - **Decision: extraction is told the names of terms, never their definitions, and of no labelled
+    or scoped term.** A fact is read by whoever may read the subject and outlives the term, and a
+    model can repeat what it is given.
   - **Decision: a prompt without terms is byte for byte the old one**, so answers cached before
     stay valid and the benchmarks' extraction does not change.
   - **Verified** in a cloud container, with a stand-in for the embedding model. Governance: **121 of
@@ -4079,18 +4080,16 @@ hosted checks; what changed:
     store conformance kit passes 35 of 35 on both. The probe's cost, on Postgres with 1,500 events and 200
     terms in the subject, 300 questions asked with and without it (debug build): search p50 22.0 against 21.2 ms,
     p95 23.9 against 22.9 ms.
-  - **Changed in review (2026-12-23).** A fact that does not stand in the conversation word for word, or
-    that has a word of a definition besides the term's name, is tied to the terms the model was given and is deleted with them; an answer that was given a
-    definition is not cached; a term deleted during the model call stops the write, and the session
-    is read again. The names moved to a key no earlier version's caller had a use for, so a value sent
-    to an older server is not trusted. Also: an organisation's term takes one of the organisation's
-    places, the extraction reads on past labelled and scoped terms, a period ends a sentence, and
-    joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions are
-    read. Known limits: the tie is by words, so it also takes facts the model only put in other words
-    and what a user said of a term in the words of its definition;
-    erasing the whole org subject does not reach the facts of other subjects.
-  - **Not done, not verified.** The benchmark guard was not run. **No real model has read a glossary**:
-    whether facts are better with one, or how often they repeat its definitions, is not measured. The
+  - **Changed in review (2026-12-24).** The first version gave the model the definitions too. Every
+    fact that might repeat one then had to be found again when the term was deleted, relabelled or
+    read by someone else, and no comparison of words finds them all; the definitions' use was never
+    measured. They are no longer given. Also: the names moved to a key no earlier version's caller
+    had a use for; an organisation's term takes one of the organisation's places; the extraction
+    reads on past labelled and scoped terms; a period or the like keeps two words from being one
+    name; joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions
+    are read.
+  - **Not done, not verified.** The benchmark guard was not run. **No real model has been told
+    the terms**: whether facts are better for it is not measured. The
     definition words of the languages other than English were not reviewed by a speaker. A term
     record that a reviewer releases from the poison queue has no names until it is revised.
     Re-embedding under load, shadow mode, the holdout and the value report are the later parts.
