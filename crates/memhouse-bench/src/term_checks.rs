@@ -209,7 +209,8 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
     let mut problems = vec![];
     let chat = Arc::new(Listening::default());
     let e = engine_on(base, &url, PgOptions::default(), extracting).await?.with_chat(Some(chat.clone()));
-    let spec = parse_spec(&format!("name = \"glossary\"\n[scope]\ntenant = \"{T}\"\n[recall]\norg_subjects = [\"glossary:all\"]"))?;
+    let spec =
+        parse_spec(&format!("name = \"glossary\"\n[scope]\ntenant = \"{T}\"\n[recall]\norg_subjects = [\"glossary:all\"]\n[types.commitment]\nhold_until_fulfilled = true"))?;
     let version = e.policy_propose(T, &spec, "admin:bench", None).await?.version;
     e.policy_approve(T, version, "admin:bench").await?;
     let root = e.caller(Identity::operator(&e.cfg, "bench"));
@@ -271,8 +272,9 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
         problems.push(format!("a recall of 2 returned {:?}", two.hits.iter().map(|h| (h.org, &h.memory.content)).collect::<Vec<_>>()));
     }
 
-    // A note of the session comes first, and does not push the named term out for a memory the
-    // question did not name.
+    // Of two places the last is the organisation's, and the term the question names has it before
+    // a memory it does not name: with a note of the session, and with an open promise as well,
+    // which then has the place the note had.
     let session = Scope { session: Some("acme-1".into()), ..Default::default() };
     let note = RememberRequest {
         subject: Some(subject.into()),
@@ -283,10 +285,26 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
         ..Default::default()
     };
     root.remember(note).await?;
-    let noted =
-        readers[0].0.recall(RecallRequest { subject: Some(subject.into()), query: "When is Heron paid?".into(), k: Some(2), scope: Some(session), ..Default::default() }).await?;
-    if noted.hits.len() != 2 || !noted.hits[0].working || noted.hits[1].memory.id != shared || !noted.hits[1].exact {
-        problems.push(format!("a recall of 2 with a session note returned {:?}", noted.hits.iter().map(|h| (h.org, h.exact, &h.memory.content)).collect::<Vec<_>>()));
+    for promised in [false, true] {
+        if promised {
+            let promise = RememberRequest {
+                subject: Some(subject.into()),
+                kind: Some(MemoryKind::Commitment),
+                content: "We will call Acme back on Friday.".into(),
+                wait: true,
+                ..Default::default()
+            };
+            root.remember(promise).await?;
+        }
+        let ask = RecallRequest { subject: Some(subject.into()), query: "When is Heron paid?".into(), k: Some(2), scope: Some(session.clone()), ..Default::default() };
+        let r = readers[0].0.recall(ask).await?;
+        let first = r.hits.first().is_some_and(|h| if promised { h.commitment.is_some() } else { h.working });
+        if r.hits.len() != 2 || !first || r.hits[1].memory.id != shared || !r.hits[1].exact {
+            problems.push(format!(
+                "a recall of 2 with a session note (and a promise: {promised}) returned {:?}",
+                r.hits.iter().map(|h| (h.org, h.exact, &h.memory.content)).collect::<Vec<_>>()
+            ));
+        }
     }
 
     // With two places for the organisation, its term leaves the other to its best other memory.
