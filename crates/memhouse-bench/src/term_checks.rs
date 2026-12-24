@@ -227,7 +227,9 @@ async fn only_when_approved(base: &Engine, url: String) -> Outcome {
     if !left.is_empty() || still != own {
         problems.push(format!("after the term was deleted the session has {left:?} and {still:?}"));
     }
-    prompt_of(&e, &chat, subject, "s2c", "Bo asked who owns the quokka score.").await?;
+    // Here, and with the deletion during the call below, every word of the definition was said too,
+    // in other sentences.
+    prompt_of(&e, &chat, subject, "s2c", "Bo asked who owns the quokka score. It was agreed that churn is a risk. We need it in percent.").await?;
     let before = facts_of(&e, subject, "s2c").await?.0.len();
     e.store.delete(T, c.id, "bench").await?;
     let (left, _) = facts_of(&e, subject, "s2c").await?;
@@ -242,7 +244,7 @@ async fn only_when_approved(base: &Engine, url: String) -> Outcome {
     // the session waits for its next try.
     let d = root.remember(term(subject, "Numbat rate means the share of trials that convert.")).await?;
     *chat.deletes.lock().unwrap() = Some((e.clone(), d.id));
-    if prompt_of(&e, &chat, subject, "s4", "The numbat rate rose in May.").await.is_ok() {
+    if prompt_of(&e, &chat, subject, "s4", "The numbat rate rose. It was agreed that this means work. A share of the trials convert.").await.is_ok() {
         problems.push("an extraction completed although its term was deleted during the call".into());
     }
     let (left, own) = facts_of(&e, subject, "s4").await?;
