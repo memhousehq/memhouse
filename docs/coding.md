@@ -9,7 +9,7 @@ has changed since.
 ## Contents
 
 - [What it does](#what-it-does)
-- [Set it up](#set-it-up)
+- [Set it up](#set-it-up): [one repository, for you alone](#one-repository-for-you-alone), [conversations](#conversations)
 - [Memories linked to files](#memories-linked-to-files)
 - [Staleness](#staleness)
 - [Revalidation](#revalidation)
@@ -64,6 +64,77 @@ shows what would be written.
 
 The MCP `instructions` of the coding template tell the agent the rest: link memories to files,
 call `file_memories` and `revalidate`, mark corrections.
+
+### One repository, for you alone
+
+```bash
+cd your-repository
+memhouse connect claude-code --local --hooks     # or: codex, cursor, vscode, gemini
+```
+
+Without `--local`, `connect` writes your own configuration, so every project gets MemHouse (VS
+Code has only a workspace's: `.vscode/mcp.json` in the current directory). `--project` writes the
+project's configuration and leaves it to you to keep it, and the agent's key in it, out of commits. `--local`
+connects the repository you are in, and nobody else sees it:
+
+- Claude Code keeps the server in its `local` scope, and the hooks go to
+  `.claude/settings.local.json`. The other agents get their project file (`.codex/config.toml`,
+  `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`), made readable by you alone.
+- Those files hold a key or this machine's paths, so they are named in the repository's
+  `.git/info/exclude`, which is never committed, with the backup left beside each. If git tracks
+  one of them already, or one is a symbolic link, the command stops and writes nothing to it.
+- The subject is `repo:<name>` unless `--subject` names another.
+- Each repository's connection has a key of its own. Connecting another repository, or the agent
+  for every project, does not end it. Running the command again in the same repository replaces it,
+  also for the hooks installed there. `--print` makes a new key for what it prints and ends none.
+- A key ends only when a new configuration took its place. When the command prints what you have to
+  add yourself, or fails halfway, the earlier keys go on working: see them with
+  `memhouse key list agent:codex`, and end one with `memhouse key revoke <id>`. That is also how to
+  end the key of a `--project` connection made by an earlier version, or through another
+  configuration file (`--config`), which connecting again does not end.
+
+Codex reads a project's configuration only in a folder you have told it to trust.
+
+### Conversations
+
+Background extraction ([enrichment](operations.md#enrichment-workers)) works on conversations
+sent to `ingest`. An agent does not send them by itself. To have a repository's conversations
+sent after every turn:
+
+```bash
+cd your-repository
+memhouse connect claude-code --local --conversations     # or: codex
+```
+
+This adds two hooks to `.claude/settings.local.json` (Codex: `.codex/hooks.json`, which runs
+after you have reviewed it with `/hooks` in Codex):
+
+| Event | Hook | What it does |
+|---|---|---|
+| `UserPromptSubmit` | `memhouse hook prompt-sent` | keeps the text you typed in a file only you can read, until the turn ends |
+| `Stop` | `memhouse hook turn-ended` | sends that text and the agent's last answer to `POST /v1/ingest` as one round, then deletes the file |
+
+**What is sent** is those two texts, up to 20,000 characters each: not the transcript, no tool
+calls, no tool output, no files. The server redacts and screens them as any other write, but a
+prompt can hold what you pasted into it. When enrichment is on, the redacted text goes to the
+provider you chose. It is off unless you ask for it, it needs `--local` so that it covers one
+repository and not every project on the machine, and removing the two hooks from the file turns
+it off.
+
+The file is in `turns/` beside the hook's key (`$MEMHOUSE_HOME/hook-keys/turns/`) and holds the
+text before redaction. The answer is written to it before MemHouse is opened, so a turn is not lost
+when MemHouse does not answer: it stays there and is sent, unchanged, after the next turn, up to 20
+turns. A session that never delivers is deleted after 7 days, the next time a prompt is sent. A
+turn you interrupt has no `Stop`: its prompt goes with the next turn. What was collected for one
+subject is never sent to another, also when you connect the repository again with another
+`--subject`, and what was collected for one database is not sent to another that the configuration
+is pointed at later. Two turns of a session with the same prompt and the same answer are stored once; of a
+long answer, only the beginning is compared (`[memory] assistant_chars`).
+
+The hook opens the installation itself, as the file hooks do, and waits for the round to be stored
+(with `--url`, the server it names does the work; `MEMHOUSE_URL` in the environment is not read, so
+that a session's environment does not decide where its conversation goes). If that takes too long, the round stays in the durable queue
+and the next running `memhouse serve` or agent stores it. Extraction runs in `memhouse serve`.
 
 ## Memories linked to files
 
@@ -155,12 +226,15 @@ new hash.
 ```text
 memhouse hook file-opened  [--format claude-code|gemini|text|json] [--subject S] [--path FILE]…
 memhouse hook file-edited  (the same options)
+memhouse hook prompt-sent  [--format claude-code|codex] [--subject S]
+memhouse hook turn-ended   (the same options)
 memhouse hook post-commit  [--repo DIR] [--from REV] [--to REV] [--subject S]
 memhouse hook install-git  [--repo DIR] [--agent NAME | --key-file FILE] [--print]
 
-Reaching MemHouse (all three hooks):
-  --url URL        a running server (or MEMHOUSE_URL); without it the installation named by
-                   --config is opened in this process
+Reaching MemHouse (all hooks):
+  --url URL        a running server; without it the installation named by --config is opened in
+                   this process. MEMHOUSE_URL sets it for the file and git hooks, not for
+                   prompt-sent and turn-ended
   --key-file FILE  the agent's API key (or MEMHOUSE_HOOK_KEY); a hook never uses another key
   --timeout-ms N   give up after this long (default 10,000)
 ```
