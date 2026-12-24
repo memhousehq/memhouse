@@ -32,6 +32,8 @@ fn source_span(text: &str) -> Option<std::ops::Range<usize>> {
 const PLACES: &[Place] = &[
     Place { file: "Cargo.toml", pattern: r#"(?m)^memhouse-[a-z-]+ = \{ path = "[^"]+", version = "([^"]+)" \}"#, count: 8, python: false },
     Place { file: "Cargo.lock", pattern: r#"(?m)^name = "memhouse-[a-z-]+"\nversion = "([^"]+)""#, count: 11, python: false },
+    Place { file: "ee/Cargo.toml", pattern: r#"(?m)^\[workspace\.package\]\nversion = "([^"]+)""#, count: 1, python: false },
+    Place { file: "ee/Cargo.lock", pattern: r#"(?m)^name = "memhouse-[a-z-]+"\nversion = "([^"]+)""#, count: 11, python: false },
     Place { file: "sdk/python/pyproject.toml", pattern: r#"(?m)^name = "memhouse"\nversion = "([^"]+)""#, count: 1, python: true },
     Place { file: "sdk/python/src/memhouse/__init__.py", pattern: r#"(?m)^__version__ = "([^"]+)""#, count: 1, python: true },
     Place { file: "sdk/python/uv.lock", pattern: r#"(?m)^name = "memhouse"\nversion = "([^"]+)""#, count: 1, python: true },
@@ -40,6 +42,13 @@ const PLACES: &[Place] = &[
     Place { file: "deploy/helm/memhouse/Chart.yaml", pattern: r#"(?m)^version: (\S+)$"#, count: 1, python: false },
     Place { file: "deploy/helm/memhouse/Chart.yaml", pattern: r#"(?m)^appVersion: "([^"]+)""#, count: 1, python: false },
 ];
+
+/// The places of this checkout: one without the commercial directory (as hosted CI builds the
+/// open source part) states the version nowhere in it.
+fn places(root: &Path) -> impl Iterator<Item = &'static Place> {
+    let has_ee = root.join(crate::boundary::DIR).join("Cargo.toml").is_file();
+    PLACES.iter().filter(move |p| has_ee || !p.file.starts_with(crate::boundary::DIR))
+}
 
 /// `MAJOR.MINOR.PATCH`, optionally with `-alpha.N`, `-beta.N` or `-rc.N`: the forms every
 /// registry the release publishes to can state.
@@ -81,7 +90,7 @@ pub fn check(root: &Path, version: &str) -> Result<Vec<String>, String> {
     if !valid(version) {
         problems.push(format!("Cargo.toml: version {version} is not MAJOR.MINOR.PATCH with an optional -alpha.N, -beta.N or -rc.N"));
     }
-    for place in PLACES {
+    for place in places(root) {
         let text = read(root, place.file)?;
         let want = if place.python { pep440(version) } else { version.to_string() };
         let found: Vec<String> = Regex::new(place.pattern).unwrap().captures_iter(&text).map(|c| c[1].to_string()).collect();
@@ -122,7 +131,7 @@ pub fn set(root: &Path, version: &str) -> Result<(), String> {
     let i = text_of("Cargo.toml", &mut texts)?;
     let span = source_span(&texts[i].2).ok_or("Cargo.toml: no [workspace.package] version; nothing was changed")?;
     texts[i].2.replace_range(span, version);
-    for place in PLACES {
+    for place in places(root) {
         let want = if place.python { pep440(version) } else { version.to_string() };
         let i = text_of(place.file, &mut texts)?;
         let text = &texts[i].2;
@@ -222,7 +231,7 @@ mod tests {
         assert_eq!(check(root, &version).unwrap(), Vec::<String>::new());
 
         let copy = std::env::temp_dir().join(format!("memhouse-version-{}", std::process::id()));
-        let mut files: Vec<&str> = PLACES.iter().map(|p| p.file).collect();
+        let mut files: Vec<&str> = places(root).map(|p| p.file).collect();
         files.push("CHANGELOG.md");
         for f in &files {
             let to = copy.join(f);

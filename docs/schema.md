@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **15** (`mh_meta.schema_version`). Version 1 to 14 databases upgrade in place on
+Schema version **17** (`mh_meta.schema_version`). Version 1 to 16 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -452,6 +452,20 @@ the database or in an archive imported later, stays an ordinary record. The chan
 older build refuses a database a newer one has opened: stop or drain the older build, start the
 new one, then the rest. To go back, restore the backup taken before the upgrade.
 
+## Policy layers
+
+Added in version 17 (G24; POL-06). An activation of a policy version belongs to a **layer**:
+`mh_policy_activation.layer` is empty for the tenant-wide policy, which is every activation from
+before, and `team:<id>` or `agent:<id>` for the policy of a team or an agent. A version runs only in
+the layer its spec names in `scope`, and each layer has its own last activation. The open source build
+runs the tenant-wide policy alone, and refuses the requests of a tenant with another layer active
+([policy.md](policy.md#limits-of-v1)).
+
+Version 17 adds that one column, with its default, and changes no record. The change is
+expand-only, and as with every version an older build refuses a database a newer one has opened:
+stop or drain the older build, start the new one, then the rest. To go back, restore the backup taken
+before the upgrade.
+
 ## Postgres mapping
 
 | Logical | Postgres |
@@ -474,7 +488,7 @@ new one, then the rest. To go back, restore the backup taken before the upgrade.
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |
-| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom; a trigger refuses a version that is not approved) |
+| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom, and since v17 in which `layer`: empty for the tenant-wide policy; a trigger refuses a version that is not approved) |
 | Intake queue (v6, not exported) | `mh_intake` (the proposal's id, a `seq` for per-subject order, tenant, subject, record ids, writer, user, source and scope for erasure, `status` `pending`, `running`, `done` or `dead`, attempts, lease, the redacted proposal as JSON until it is stored, its outcome, error, embedder with the same guard trigger as `mh_memory`); erased with the subject or tenant, by user, agent or source, pruned after `intake.keep_done_secs` |
 | Evaluation (v8, not exported) | `mh_eval_suite` (tenant, name, hash, the suite as JSON, who added it) and `mh_eval_run` (id, tenant, suite, suite hash, policy version, trigger, the run as JSON: counts, metrics, per-conversation counts, record outcomes, engine fingerprint); erased with the tenant ([evaluation.md](evaluation.md)) |
 | Grants (v7, not exported) | `mh_grant` (id, tenant, grantor and grantee agents, subject pattern, kinds, who created it, expiry, revocation); erased with the tenant. v7 also adds two partial indexes on `mh_memory`: on `metadata -> 'promoted_from'` (what was promoted from a record) and on `(tenant, subject, scope_session)` (a session's records) |

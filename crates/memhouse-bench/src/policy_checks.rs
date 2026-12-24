@@ -20,7 +20,7 @@ fn verdict(problems: Vec<String>, value: String, ok: &str) -> Outcome {
     (problems.is_empty(), value, if problems.is_empty() { ok.to_string() } else { problems.into_iter().take(6).collect::<Vec<_>>().join("; ") })
 }
 
-const CHECKS: [(&str, &str, &str); 3] = [
+const CHECKS: [(&str, &str, &str); 4] = [
     (
         "policy_precedence",
         "POL-04 / PR-1",
@@ -35,6 +35,11 @@ const CHECKS: [(&str, &str, &str); 3] = [
         "policy_rollback",
         "POL-08 / POL-01",
         "Changing ranking weights through a policy changes recall at once and in a second engine within the refresh time, without a restart; rolling back restores the earlier results exactly, audited",
+    ),
+    (
+        "policy_layers_fail_closed",
+        "POL-06 / PR-1 (G24)",
+        "A tenant with an active policy layer that this engine has no component to apply is refused on writes and reads, never served under the tenant's policy alone; other tenants are served; turning the layers off, audited, restores it",
     ),
 ];
 
@@ -57,7 +62,7 @@ async fn run_all(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         cfg.memory.recency_weight = 0.0;
         let e = e.reconfigure(cfg);
         let db = scratch.db().await?;
-        let out = vec![precedence(&e, &db).await?, approval(base, &e, &scratch.url, &db).await?, rollback(base, &e, &scratch.url, &db).await?];
+        let out = vec![precedence(&e, &db).await?, approval(base, &e, &scratch.url, &db).await?, rollback(base, &e, &scratch.url, &db).await?, layers_fail_closed(&e, &db).await?];
         db.close().await;
         anyhow::Ok(out)
     }
@@ -392,4 +397,51 @@ async fn rollback(base: &Engine, e: &Engine, url: &str, db: &Db) -> anyhow::Resu
         format!("{differ}/{} changed, {exact}/{} restored exactly", queries.len(), queries.len()),
         "the weights changed recall in this engine at once and in another within the refresh time; rollback restored identical ids and scores",
     ))
+}
+
+/// POL-06: an engine without a [`policy::PolicyLayers`] can't tell what a team's or an agent's
+/// layer forbids, so a tenant that has one active is refused, until an operator turns it off.
+async fn layers_fail_closed(e: &Engine, db: &Db) -> anyhow::Result<Outcome> {
+    let mut problems = vec![];
+    let (t, other) = ("pol-layered", "pol-unlayered");
+    let write = |tenant: &str| RememberRequest {
+        tenant: Some(tenant.into()),
+        subject: Some("customer:1".into()),
+        content: "The customer's plan is called Falcon".into(),
+        actor: Some("bench".into()),
+        wait: true,
+        ..Default::default()
+    };
+    let ask = |tenant: &str| RecallRequest { tenant: Some(tenant.into()), subject: Some("customer:1".into()), query: "Which plan?".into(), ..Default::default() };
+    e.remember(write(t)).await?;
+    // A layer as a build that has the component stores and activates it.
+    let stored = serde_json::json!({ "name": "gov-check", "scope": { "tenant": t, "team": "support" }, "recall": { "denied_labels": ["hr"] } });
+    let v = e.store.policy_propose(t, "gov-check", &stored, "hash", "bench", None).await?.version;
+    if e.policy_approve(t, v, "Bench Approver").await.is_ok() {
+        problems.push("a team's spec was approved as the tenant's policy".into());
+    }
+    let compiled = e.policy_for(t).await?.version.clone();
+    e.store.policy_commit(&policy::PolicyCommit::new(t, "team:support", policy::LayerChange::Approve { version: v }, "bench", &compiled)).await?;
+    e.policy_activated(t);
+    let mut refused = 0;
+    for (what, answer) in [("a write", e.remember(write(t)).await.map(|_| ())), ("a recall", e.recall(ask(t)).await.map(|_| ()))] {
+        match answer {
+            Err(err) if code_of(&err) == ErrorCode::Forbidden && format!("{err:#}").contains("team:support") => refused += 1,
+            Err(err) => problems.push(format!("{what} failed without naming the layer: {err:#}")),
+            Ok(()) => problems.push(format!("{what} was served without the layer")),
+        }
+    }
+    e.remember(write(other)).await?;
+    if e.recall(ask(other)).await?.hits.is_empty() {
+        problems.push("a tenant without layers is not served".into());
+    }
+    let dropped = e.policy_drop_layers(t, "Bench Operator").await?;
+    let audited = audits(db, t, "policy.rollback").await?;
+    if dropped != ["team:support"] || audited != 1 {
+        problems.push(format!("turned off {dropped:?} with {audited} audit event(s)"));
+    }
+    if e.recall(ask(t)).await?.hits.is_empty() {
+        problems.push("the tenant is not served after its layers were turned off".into());
+    }
+    Ok(verdict(problems, format!("{refused}/2 requests refused"), "a tenant with a layer the engine can't apply was refused on a write and a recall that name the layer, another tenant was served, and turning the layer off was audited and restored it"))
 }

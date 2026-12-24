@@ -3259,7 +3259,7 @@
       },
       "PolicySpecScope": {
         "additionalProperties": false,
-        "description": "What the policy governs. v1: one tenant (layers by org, team and agent come in G24).",
+        "description": "What the policy governs: one tenant. The scope of a team's or an agent's layer (POL-06) is read by\nthe build that merges layers, and is an unknown field here.",
         "properties": {
           "tenant": {
             "type": "string"

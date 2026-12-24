@@ -455,6 +455,10 @@ impl Engine {
         p.act_as = req.act_as;
         p.name = req.name.clone().filter(|v| !v.is_empty()).or(p.name);
         self.store.principal_put(&p).await?;
+        // The policy layers above its own follow from its team (POL-06).
+        if let Some(l) = &self.policy_layers {
+            l.principal_changed(tenant, &p.id);
+        }
         self.store
             .audit(
                 by,

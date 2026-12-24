@@ -510,3 +510,15 @@ path from 0.x data other than export and import.
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's
   categories and loses none, also when the template changes.
+- Policy layers (schema version 17): a policy per team and per agent over the tenant's (POL-06) is the
+  first commercial feature, in [`ee/`](ee/docs/policy-layers.md). It is in no release; what the open
+  source build has of it:
+  - An activation of a policy names its layer. A tenant with a team or agent layer active is refused
+    (`403 forbidden`) by a build that can't apply it, never served without it;
+    `memhouse policy drop-layers` turns the layers off.
+  - An approval, a rollback and a proposal of a policy are one transaction with their audit events.
+  - A queued write that is longer than a limit lowered since it was queued is rejected by the worker.
+    The metadata key `rejected_for` is the engine's own: one a caller sends is dropped.
+  - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
+    let a program built on these crates add routes, a command and the merging of layers.
+  - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.

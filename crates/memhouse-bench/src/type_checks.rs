@@ -989,6 +989,7 @@ async fn promotion(e: &Engine, db: &Db) -> Outcome {
                 code_refs: vec![],
                 refs_inherited: false,
                 refs_from: None,
+                chars: None,
             }],
             session_id: None,
             enqueued_at: chrono::Utc::now(),

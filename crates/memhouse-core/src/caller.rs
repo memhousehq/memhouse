@@ -28,7 +28,7 @@ pub struct Caller {
 }
 
 impl Caller {
-    fn tenant(&self) -> &str {
+    pub fn tenant(&self) -> &str {
         &self.who.principal.tenant
     }
 
@@ -50,7 +50,7 @@ impl Caller {
     /// The tenant's policy narrows a decision further (G08): labels it denies are neither written
     /// nor read.
     async fn with_policy(&self, req: &AccessRequest, mut d: Decision) -> anyhow::Result<Decision> {
-        let policy = self.engine.policy_for(&d.tenant).await?;
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
         if let Some(l) = req.labels.iter().find(|l| policy.policy.recall.denied_labels.contains(l)) {
             d.allowed = false;
             d.rule = "policy".into();
@@ -214,7 +214,7 @@ impl Caller {
     /// How a write of a kind enters (MEM-01): the type's gate decides who commits, and the
     /// tenant's policy whether ordinary proposals wait for review.
     async fn entry(&self, d: &Decision, kind: MemoryKind) -> anyhow::Result<Entry> {
-        let policy = self.engine.policy_for(&d.tenant).await?;
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
         let rules = policy.of(kind);
         let proposed = match policy.policy.write_gate.admission {
             Admission::Auto => Entry::ProposeAdmit,
@@ -258,7 +258,7 @@ impl Caller {
     /// A revision stays in its record's subject, so it may not turn the record into a type that
     /// is kept in its author's partition unless it is already there (ACC-10).
     async fn keeps_partition(&self, kind: MemoryKind, subject: &str) -> anyhow::Result<()> {
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         match &self.who.user {
             Some(u) if policy.of(kind).access.partition == Partition::Author && u != subject => {
                 Err(error::invalid(format!("{kind} memory is kept in its author's partition ({u}); a revision stays in its record's subject, so write it with remember")))
@@ -283,7 +283,7 @@ impl Caller {
 
     pub async fn remember(&self, mut req: RememberRequest) -> anyhow::Result<RememberResult> {
         let kind = req.kind.unwrap_or(MemoryKind::Semantic);
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         let mut subject = self.engine.subject(&req.subject);
         let mut a = AccessRequest::new(Operation::Remember);
         // ACC-10: a type kept in its author's partition is stored with the verified user it is
@@ -326,7 +326,7 @@ impl Caller {
         for id in &req.sources {
             sources.push(self.visible(Operation::Promote, *id).await?.0);
         }
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         // ACC-10: a type kept in its author's partition is not promoted into another subject's.
         if policy.of(kind).access.partition == Partition::Author {
             if let Some(u) = self.who.user.as_ref().filter(|u| **u != sources[0].subject) {
@@ -386,7 +386,7 @@ impl Caller {
         // A scope given with the revision is completed like a new write's: an agent's revision of
         // an agent-private type stays the agent's. Without one the old scope is inherited.
         if req.scope.is_some() {
-            let policy = self.engine.policy_for(self.tenant()).await?;
+            let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
             self.agent_private(&policy, kind, &mut req.scope);
         }
         let mut a = AccessRequest::new(Operation::Revise).record(&old).tenant(&req.tenant);
@@ -406,7 +406,7 @@ impl Caller {
 
     pub async fn ingest(&self, mut req: IngestRequest) -> anyhow::Result<IngestResult> {
         let subject = self.engine.subject(&req.subject);
-        let policy = self.engine.policy_for(self.tenant()).await?;
+        let policy = self.engine.policy_for_actor(self.tenant(), Some(self.who.id())).await?;
         self.agent_private(&policy, MemoryKind::Episodic, &mut req.scope);
         let mut a = AccessRequest::new(Operation::Ingest).subject(&subject).tenant(&req.tenant);
         a.kinds = vec![MemoryKind::Episodic];
@@ -447,7 +447,7 @@ impl Caller {
         // decision nor a grant about the customer says anything about another subject.
         // Not being let is not a refusal of this recall, so nothing is audited as one: the
         // caller asked for its subject and gets it.
-        let policy = self.engine.policy_for(&d.tenant).await?;
+        let policy = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?;
         let mut org = vec![];
         for o in policy.policy.recall.org_subjects.iter().filter(|o| Some(*o) != req.subject.as_ref()) {
             let mut a = AccessRequest::new(Operation::Recall).subject(o);
@@ -677,7 +677,7 @@ impl Caller {
         let a = AccessRequest::new(Operation::Review).record(&m);
         let mut d = self.decide(&a).await?;
         // The type says who settles its candidates: taxonomic terms are an administrator's (MEM-03).
-        let approver = self.engine.policy_for(&d.tenant).await?.of(m.kind).access.approver;
+        let approver = self.engine.policy_for_actor(&d.tenant, Some(self.who.id())).await?.of(m.kind).access.approver;
         if !self.approves(approver) {
             d.allowed = false;
             d.rule = "approver".into();

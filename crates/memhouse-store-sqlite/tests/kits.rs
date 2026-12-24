@@ -184,6 +184,7 @@ async fn queued_proposal_survives_a_restart() {
             code_refs: vec![],
             refs_inherited: false,
             refs_from: None,
+            chars: None,
         }],
         session_id: None,
         enqueued_at: Utc::now(),

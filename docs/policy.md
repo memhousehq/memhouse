@@ -360,6 +360,7 @@ validate ──► propose (v3, proposed) ──► approve --approver "Dana" (v
 | `memhouse policy diff --to v3` | Lists the settings that differ between the running policy and v3. Also `diff FILE` for an unstored spec, and `--from` to compare other versions. |
 | `memhouse policy approve 3 --approver "Dana Reviewer"` | Records the approver, compiles the spec again under the governance in force now, and activates it. |
 | `memhouse policy rollback --approver "Dana Reviewer" [--to v2\|default]` | Activates the policy that was active before the current one, or the named one. Only approved versions and the default can be activated. |
+| `memhouse policy drop-layers --approver "Dana Reviewer"` | Turns off every team and agent layer under the tenant's policy ([limits](#limits-of-v1)). |
 | `memhouse policy status` | Shows the running policy, every version with its proposer and approver, and the activations, newest first. |
 | `memhouse policy show [3]` | Prints a stored spec as TOML, or with no version the running compiled policy as JSON. |
 
@@ -413,8 +414,12 @@ roll back to one that compiles. Rolling back to a version that no longer compile
 
 ## Limits of v1
 
-- One policy per tenant. Layered org, team and agent policies with conflict reports (POL-06)
-  are not available in this version. A [template package](templates.md) can bring a policy: installing it proposes
+- One policy per tenant. A policy per team and per agent over the tenant's (POL-06) is a
+  [commercial feature](adr/0009-commercial-directory.md). This build stores such layers but can't
+  merge them, so it refuses every request of a tenant that has one active (`403 forbidden`) instead
+  of running it without the layer's restrictions. `memhouse policy drop-layers --approver "Dana
+  Reviewer"` turns a tenant's layers off, with an audit event each; their versions stay stored.
+  A [template package](templates.md) can bring a policy: installing it proposes
   and approves the package's policy as the tenant's next version, under the operator's name
   and through the same compiler and regression gate, and a template rollback activates the
   policy that ran before.

@@ -25,6 +25,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 14, what: "template installs", run: add_template_installs },
     Step { to: 15, what: "the usage meter and tenant budgets", run: add_economics },
     Step { to: 16, what: "summaries of old episodic memory", run: add_consolidation },
+    Step { to: 17, what: "policy layers", run: add_policy_layers },
 ];
 
 /// The oldest version the steps start from.
@@ -112,6 +113,15 @@ fn add_economics(c: &Connection) -> anyhow::Result<()> {
 /// Version 16 (G25; MEM-06): which event has which summary. A new table that starts empty and
 /// the triggers that keep it: `schema::DDL`, run after the steps, creates them.
 fn add_consolidation(_c: &Connection) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Version 17 (G24, POL-06): the layer an activation is of, empty for the tenant-wide policy,
+/// which is what every activation written before was.
+fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
+    if !has_column(c, "mh_policy_activation", "layer")? {
+        exec(c, "ALTER TABLE mh_policy_activation ADD COLUMN layer TEXT NOT NULL DEFAULT ''", [])?;
+    }
     Ok(())
 }
 
@@ -314,6 +324,48 @@ mod tests {
         store.session_put(&session("hash-two")).await.unwrap();
         store.delete_tenant("acme", "test").await.unwrap();
         assert!(store.session_get("hash-two").await.unwrap().is_none());
+    }
+
+    /// Version 17 adds the layer of an activation (POL-06): a version 16 file is copied, and what it held is the tenant-wide policy, as it was.
+    #[tokio::test]
+    async fn a_version_16_file_gains_policy_layers() {
+        use memhouse_core::policy::{LayerChange, PolicyCommit};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memhouse.db");
+        let spec = json!({ "name": "desk", "scope": { "tenant": "acme" } });
+        {
+            let store = SqliteStore::open(&path, "").unwrap();
+            store.migrate(4, EMBEDDER).await.unwrap();
+            assert_eq!(store.policy_propose("acme", "desk", &spec, "h1", "cli:ada", None).await.unwrap().version, 1);
+            assert!(store.policy_approve("acme", 1, "Dana", "policy-v1-aaa", None).await.unwrap());
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX mh_policy_activation_layer_idx; ALTER TABLE mh_policy_activation DROP COLUMN layer; \
+                 UPDATE mh_meta SET value = '16' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        let store = SqliteStore::open(&path, "").unwrap();
+        store.migrate(4, EMBEDDER).await.unwrap();
+        assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
+        let copies = snapshots(dir.path());
+        assert_eq!((copies.len(), version_of(&copies[0]).as_str()), (1, "16"));
+        // What was active is the tenant-wide policy.
+        assert_eq!(store.policy_active("acme").await.unwrap().unwrap().version, 1);
+        let history = store.policy_history("acme", 10).await.unwrap();
+        assert_eq!((history.len(), history[0].version), (1, Some(1)));
+        // A team's layer now has its own activations next to it.
+        let team = json!({ "name": "support", "scope": { "tenant": "acme", "team": "support" } });
+        assert_eq!(store.policy_propose("acme", "support", &team, "h2", "cli:ada", None).await.unwrap().version, 2);
+        let approve = PolicyCommit::new("acme", "team:support", LayerChange::Approve { version: 2 }, "Dana", "layers-bbb");
+        assert!(store.policy_commit(&approve).await.unwrap());
+        assert_eq!(store.policy_active("acme").await.unwrap().unwrap().version, 1);
+        assert_eq!(store.policy_active_layers_at("acme").await.unwrap().iter().map(|(_, r)| r.version).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(store.policy_history("acme", 10).await.unwrap().len(), 1);
+        let layer = store.policy_history_in("acme", "team:support", 10).await.unwrap();
+        assert_eq!((layer.len(), layer[0].version), (1, Some(2)));
     }
 
     fn snapshots(dir: &Path) -> Vec<PathBuf> {

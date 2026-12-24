@@ -163,7 +163,7 @@ impl PolicyBase {
 /// written: one store transaction ([`crate::Store::template_commit`]).
 ///
 /// Under the tenant's lock the store checks, in this order, `if_active`, `if_policy`,
-/// `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `gate_replays`, `suites_delete`, `suites_put`,
+/// `if_layers`, `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `gate_replays`, `suites_delete`, `suites_put`,
 /// `retire`, `revive`, `insert`, `audit`. A condition that does not hold is a conflict that
 /// names it; so is a `retire` or `revive` that finds its row in another state, a policy
 /// version number that was taken meanwhile, and a second active install for the tenant,
@@ -179,6 +179,9 @@ pub struct TemplateCommit {
     /// runs): both its id and its version must still be the last one's. It is what the
     /// regression gate compared the command's policy with.
     pub if_policy: Option<PolicyBase>,
+    /// When set: the last activation of every layer of the tenant that has a version active, as
+    /// the command's policy was checked against them (POL-06, [`crate::policy::UnderCheck`]).
+    pub if_layers: Option<Vec<(String, PolicyBase)>>,
     /// What the tenant has registered under a suite name: the suite's hash, or `None` for
     /// no suite. One entry for every name of `suites_delete` and `suites_put`, and for
     /// every suite the command reports as kept.
@@ -212,6 +215,7 @@ impl TemplateCommit {
             by: by.to_string(),
             if_active: None,
             if_policy: None,
+            if_layers: None,
             if_suites: vec![],
             if_gate_suites: None,
             gate_replays: vec![],
@@ -630,7 +634,7 @@ impl Engine {
     pub async fn template_commit(&self, plan: TemplatePlan) -> anyhow::Result<TemplateResult> {
         self.store.template_commit(&plan.commit).await?;
         // Only now: the commit may have activated a policy.
-        self.policies.invalidate(&plan.commit.tenant);
+        self.policy_activated(&plan.commit.tenant);
         Ok(plan.result)
     }
 
@@ -808,6 +812,19 @@ impl Engine {
                             return Err(e);
                         }
                     };
+                    // A policy that makes settings of the layers under it void is approved only by
+                    // someone who was shown them and said so, which an install cannot be (POL-06).
+                    if let Some(l) = &self.policy_layers {
+                        let under = l.check_under(self, tenant, spec).await?;
+                        if !under.overridden.is_empty() {
+                            self.template_refused(tenant, by, package, "overrides_lower_layers", json!({ "conflicts": under.audit })).await;
+                            return Err(error::conflict(format!(
+                                "the policy of template package {label} is not approved: {}\nChange those layers, then install: an install cannot accept what it overrides",
+                                crate::policy::overrides_text(&under.overridden)
+                            )));
+                        }
+                        commit.if_layers = Some(under.layers);
+                    }
                     // Recorded before a replay can stamp a record with its version; a
                     // compiled body is kept by its content and is no state of the tenant.
                     self.store.policy_put(&compiled.line()).await?;

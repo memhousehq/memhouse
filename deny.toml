@@ -30,6 +30,16 @@ private = { ignore = false }
 crate = "webpki-roots"
 allow = ["CDLA-Permissive-2.0"]
 
+# The commercial crates of ee/ (docs/adr/0009-commercial-directory.md), a workspace of its own that
+# is checked against this policy too. The root workspace holds none of them, so there these two
+# entries match nothing.
+[[licenses.exceptions]]
+crate = "memhouse-ee-policy"
+allow = ["LicenseRef-MemHouse-Commercial"]
+[[licenses.exceptions]]
+crate = "memhouse-ee-cli"
+allow = ["LicenseRef-MemHouse-Commercial"]
+
 [advisories]
 version = 2
 # Unmaintained or yanked crates are reported; vulnerabilities fail the build.

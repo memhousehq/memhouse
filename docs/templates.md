@@ -726,8 +726,8 @@ writes no event.
 ## Limits
 
 - The registry is a local directory. There is no remote registry and no upload over HTTP.
-- One template per tenant at a time; a tenant's policy is one layer (layers by org, team and
-  agent are later work of the same roadmap goal).
+- One template per tenant at a time. A template sets the tenant-wide policy, never that of a team or
+  an agent.
 - An install row is not memory: it is not in a Memory Format export. It moves with `memhouse
   migrate` and is removed when its tenant is erased ([schema.md](schema.md#template-install)).
 - A suite is the template's own by its content, not by a mark on it: a suite the tenant

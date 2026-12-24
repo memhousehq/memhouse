@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 126 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 127 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -3465,7 +3465,9 @@ hosted checks; what changed:
   - [x] added: support template 2.0.0, commitments held until confirmed (TPL-02, TR-TPL-05): `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`; a commitment is a candidate with a due date whoever writes it, fulfilled only by a connector event (settling objects in the provider seam, Zendesk tickets), marked on every recall hit; API 1.16, no schema change; governance check `commitment_not_fulfilled_before_confirmed` (13 December 2026)
   - [x] added: expiry of unconfirmed commitments by due date in the retention pass, recalled as overdue; governance check `commitment_expires_when_due` (13 December 2026)
   - [x] added: help-centre content in the org partition (TPL-02): the Zendesk object type `article` (opt-in), `recall.org_subjects`, `org` on a recall hit; governance check `help_centre_org_partition`. Built against the documented Help Center API and a mock account only (13 December 2026)
-  - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
+  - [x] added: layered policies (org, team, agent) with conflict detection (POL-06), in
+    [`ee/`](../ee/docs/policy-layers.md) ([ADR 0009](adr/0009-commercial-directory.md)); the open
+    source part has the schema, the seam and the refusal of a tenant whose layers it can't apply
   - [x] support, sales and success suites from the synthetic generator plus provider fixtures: `suites/starter.yaml` in each of the three packages, registered as `<template>.starter` at install (20 generated conversations and two or three cases written from the fixtures), written by `memhouse bench starter --write` and held to it by a test; governance check `template_ships_starter_suite` (13 December 2026)
   - [x] added: sales 2.0.0 and success 2.0.0: guidance for the deal's stage, for plan, usage, renewal and health, and for commitments; `email` and `phone` redacted; conversations kept 730 days; commitments not held (no connector settles them); upgrade from 1.0.0 and rollback. Support 2.1.0 is 2.0.0 with its starter suite (13 December 2026)
   - [x] added: the 500-conversation bound (TPL-08): `bench/samples/<template>-500.yaml`, `memhouse bench run --template <name>` (a built-in template's policy for a suite run), three tier 1 guard runs with a budget on the replay's time per conversation (`max` in `bench/baselines.json`); measured, not yet run through `bench guard` (13 December 2026)
@@ -3872,6 +3874,31 @@ hosted checks; what changed:
     template command now leaves out the suites the command removes (above). The goal's
     **Done** box, the goal tracker and the progress count are left as they are: the policy work
     (POL-02, POL-05, POL-06) is still open.
+- **Result (2026-12-24), part 4:** policies in layers (POL-06): one per team and one per agent
+  over the tenant's. The merging is a commercial feature in `ee/`
+  ([ADR 0009](adr/0009-commercial-directory.md), its first), and is in no release.
+  - **Built in the open source part.** Schema version 17: an activation names its layer
+    ([schema.md](schema.md#policy-layers)). A proposal, an approval and a rollback are one
+    transaction with their audit events. The engine takes the merging as a seam
+    (`policy::PolicyLayers`); without it, a tenant with a layer active is refused on every request,
+    and `memhouse policy drop-layers` turns the layers off. Seams for a program built on the
+    crates: `memhouse_server::Extension` (routes) and `memhouse_cli::Extra` (a command). A queued write
+    that a policy lowered since would refuse is rejected by the worker. No change of the REST API.
+  - **Built in `ee/`** ([policy-layers.md](../ee/docs/policy-layers.md)): the layers' specs, the
+    compiler that merges them (the strictest wins on governance, the most specific on tuning,
+    retention is the tenant's alone), the conflict report, versions, approval through the regression
+    gate and rollback per layer, routes under `/ee/v1/`, and the program `memhouse-ee`.
+  - **Built around it.** A hosted CI job for `ee/`, a release pipeline that removes `ee/` before it
+    compiles, and `scripts/release/open_source_only.py`, which stops a release whose files hold
+    anything from `ee/`.
+  - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
+    limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 50 tests; those of
+    what a policy must hold run on SQLite and on Postgres.
+  - **Not done, not verified.** The benchmark guard's quality runs were not run for this entry. The
+    release workflow with its new steps has not run on GitHub. The console shows no layers, and
+    team membership comes from the caller's principal, not from a directory. **Done** stays
+    open: `memhouse policy dry-run` (POL-05) and plain-language authoring (POL-02) remain.
 
 #### G25 — Economics, consolidation and re-embedding
 
