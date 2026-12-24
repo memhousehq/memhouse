@@ -302,8 +302,14 @@ async fn gate(base: &Engine, url: String) -> Outcome {
             anyhow::Ok(Engine::new(store, embedder, None, cfg))
         }
     };
-    let same = reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(Arc::new(crate::governance::StubEmbedder { id: "stub:f".into(), dim: 256 })).await?).await?;
-    let worse = reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(Arc::new(Blind)).await?).await?;
+    let same = reembed::trial(
+        &live,
+        reembed::suites(&live).await?,
+        &empty(live.embedder.clone()).await?,
+        &empty(Arc::new(crate::governance::StubEmbedder { id: "stub:f".into(), dim: 256 })).await?,
+    )
+    .await?;
+    let worse = reembed::trial(&live, reembed::suites(&live).await?, &empty(live.embedder.clone()).await?, &empty(Arc::new(Blind)).await?).await?;
     let mut problems = vec![];
     if (same.tenants.len(), same.suites()) != (2, 2) || same.findings().next().is_none() {
         problems.push(format!("{} suites of {} tenants were compared, not 2 of 2", same.suites(), same.tenants.len()));
@@ -336,7 +342,7 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     // A suite or a policy that changed after the gate: the switch is refused, and made once the
     // gate has looked again. What was embedded meanwhile is kept.
     let next = stub_engine(base, &url, "stub:f", 256, "", false).await?;
-    let again = || async { reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(next.embedder.clone()).await?).await };
+    let again = || async { reembed::trial(&live, reembed::suites(&live).await?, &empty(live.embedder.clone()).await?, &empty(next.embedder.clone()).await?).await };
     let mut gate = again().await?;
     for change in ["a changed suite", "the first suite of a tenant", "a rolled back policy"] {
         match change {

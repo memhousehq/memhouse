@@ -435,20 +435,28 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
     }
     // An explanation of a recall is written after the recall returns: one that arrives after
     // its subject was erased is not stored; another subject's is.
-    let explanation = |subject: &str| -> anyhow::Result<RecallRecord> {
+    let explanation = |subject: &str, user: Option<&str>| -> anyhow::Result<RecallRecord> {
         let at = Utc::now() - chrono::Duration::seconds(1);
         Ok(serde_json::from_value(json!({
-            "recall_id": Uuid::now_v7(), "at": at, "tenant": T, "subject": subject, "principal": "agent-1", "user": null, "policy_version": "p1",
+            "recall_id": Uuid::now_v7(), "at": at, "tenant": T, "subject": subject, "principal": "agent-1", "user": user, "policy_version": "p1",
             "authorizer": "scope", "query": "what was said", "k": 5, "denied_labels": [], "valid_at": at, "mode": "hybrid", "reranked": false, "returned": [],
             "stages": RecallStages::default(),
         }))?)
     };
-    let (late, elsewhere) = (explanation(d)?, explanation("hold:elsewhere")?);
+    let (late, elsewhere) = (explanation(d, None)?, explanation("hold:elsewhere", None)?);
     e.forget_by(forget(|r| r.subject = Some(d.into()))).await?;
     e.store.recall_put(&late).await?;
     e.store.recall_put(&elsewhere).await?;
     if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() {
         problems.push("an explanation written after the erasure of its subject was stored (or another subject's was not)".into());
+    }
+    // The same for the user the recall was made for.
+    let (late, elsewhere) = (explanation("hold:elsewhere", Some("user-gone"))?, explanation("hold:elsewhere", Some("user-kept"))?);
+    e.forget_by(forget(|r| r.user = Some("user-gone".into()))).await?;
+    e.store.recall_put(&late).await?;
+    e.store.recall_put(&elsewhere).await?;
+    if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() {
+        problems.push("an explanation written after the erasure of its user was stored (or another user's was not)".into());
     }
     verdict(
         problems,

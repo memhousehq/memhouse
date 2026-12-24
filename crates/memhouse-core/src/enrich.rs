@@ -890,9 +890,10 @@ impl Engine {
             signals,
             requires,
             audit,
+            enriches: Some((job.id, job.attempts)),
             ..Default::default()
         };
-        self.store.apply_intake(&w).await?;
+        anyhow::ensure!(self.store.apply_intake(&w).await?, "another worker has claimed the job since its lease ran out: its facts are that worker's to store");
         Ok(n)
     }
 
