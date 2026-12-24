@@ -327,8 +327,9 @@ async fn gate(base: &Engine, url: String) -> Outcome {
         let told: Vec<_> = live.store.audit_log(tenant, 100).await?.into_iter().filter(|a| a.action == "embedding.gate").collect();
         let own: Vec<_> = same.findings().filter(|(t, _)| *t == tenant).map(|(_, f)| serde_json::json!(f)).collect();
         let suite = format!("{tenant}-suite");
+        let names_other = |d: &str| d.contains(&format!("\"{other}\"")) || d.contains(&format!("{other}-suite"));
         let as_judged = |d: &serde_json::Value| d["findings"] == serde_json::json!(own) && !own.is_empty() && own.iter().all(|f| f["suite"] == suite);
-        if told.len() != 1 || told[0].detail.to_string().contains(&format!("{other}-suite")) || !as_judged(&told[0].detail) || told[0].detail["to"]["embedder"] != "stub:f" {
+        if told.len() != 1 || names_other(&told[0].detail.to_string()) || !as_judged(&told[0].detail) || told[0].detail["to"]["embedder"] != "stub:f" {
             problems.push(format!("tenant {tenant} was told of the gate {} times: {:?}", told.len(), told.iter().map(|a| &a.detail).collect::<Vec<_>>()));
         }
     }
