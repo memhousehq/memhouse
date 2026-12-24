@@ -254,11 +254,22 @@ pub async fn run(engine: &Engine, actor: &str, batch: usize, gate: Option<Allowe
             ReembedReport { from: from.clone(), to: to.clone(), records, second_vectors: seconds, second_vectors_dropped: dropped, passes, seconds: start.elapsed().as_secs_f64() };
         match engine.store.reembed_cutover(&to, &switch_terms(engine, actor, gate, &report)?).await? {
             None => return Ok(Outcome::Done(report)),
-            Some(left) if passes >= 10 => {
+            Some(left) if passes >= pass_limit(left, batch) => {
                 anyhow::bail!("{left} records keep arriving from writers on the old model; stop them and run `memhouse reembed` again (progress is kept)")
             }
             Some(_) => continue,
         }
+    }
+}
+
+/// After how many passes a run gives up. Records that keep arriving faster than they are
+/// embedded are not caught up with; a few that came while the switch waited for its lock cost
+/// next to nothing to embed, and the next attempt may find a quiet moment.
+fn pass_limit(left: u64, batch: usize) -> u32 {
+    if left > batch.max(1) as u64 {
+        10
+    } else {
+        100
     }
 }
 
@@ -285,6 +296,11 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> Message {
         Message { role: role.into(), content: content.into(), timestamp: None, id: None }
+    }
+
+    #[test]
+    fn a_run_gives_up_early_only_on_writers_it_cannot_catch_up_with() {
+        assert_eq!((pass_limit(12, 32), pass_limit(32, 32), pass_limit(33, 32), pass_limit(1, 0)), (100, 100, 10, 100));
     }
 
     #[test]
