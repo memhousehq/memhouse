@@ -342,15 +342,21 @@ async fn within(ms: u64, work: impl std::future::Future<Output = anyhow::Result<
 pub fn key_file_of(cfg_path: &Option<PathBuf>, agent: &str, place: Option<&Path>) -> PathBuf {
     let short = |p: &Path| memhouse_core::engine::content_hash(&p.to_string_lossy())[..8].to_string();
     let agent = &place.map(|p| format!("{agent}-at-{}", short(p))).unwrap_or_else(|| agent.to_string());
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let own = canonical(&memhouse_core::config::home_dir().join("config.toml"));
-    let name = match cfg_path.as_deref().map(canonical).filter(|p| *p != own) {
+    let name = match other_config(cfg_path) {
         Some(other) => format!("{agent}-{}.key", short(&other)),
         None => format!("{agent}.key"),
     };
     // Absolute, also when MEMHOUSE_HOME is not: a hook runs in the directory of its session.
     let file = memhouse_core::config::home_dir().join("hook-keys").join(name);
     std::path::absolute(&file).unwrap_or(file)
+}
+
+/// The configuration a command was given, when it is not the one in MemHouse's home. What
+/// connects through it is a connection of its own, with its own key and key file.
+pub fn other_config(cfg_path: &Option<PathBuf>) -> Option<PathBuf> {
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let own = canonical(&memhouse_core::config::home_dir().join("config.toml"));
+    cfg_path.as_deref().map(canonical).filter(|p| *p != own)
 }
 
 /// Write a key for the hooks to read: a file of the user's alone, in a directory of the

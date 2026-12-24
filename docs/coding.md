@@ -90,7 +90,8 @@ connects the repository you are in, and nobody else sees it:
 - A key ends only when a new configuration took its place. When the command prints what you have to
   add yourself, or fails halfway, the earlier keys go on working: see them with
   `memhouse key list agent:codex`, and end one with `memhouse key revoke <id>`. That is also how to
-  end the key of a `--project` connection made by an earlier version, which connecting again does not end.
+  end the key of a `--project` connection made by an earlier version, or through another
+  configuration file (`--config`), which connecting again does not end.
 
 Codex reads a project's configuration only in a folder you have told it to trust.
 

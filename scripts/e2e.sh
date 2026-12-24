@@ -158,7 +158,12 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
   test -z "$(find "$LITE_HOME/hook-keys/turns" -name '*.json')"
   "$BIN" recall "when does the kiosk open" -s repo:kiosk | grep "opens at seven" >/dev/null
-  # Connected again without the hooks' flag, and printed: the hooks installed before still work.
+  # Connected again without the hooks' flag, through another configuration of the same database,
+  # and printed: the hooks installed before still work.
+  cp "$LITE_HOME/config.toml" "$LITE_HOME/second.toml"
+  (cd "$LITE_HOME/kiosk" && "$BIN_HERE" --config "$LITE_HOME/second.toml" connect codex --local --no-verify) >/dev/null
+  KIOSK_SAID=$(echo "$SENT" | sed 's/opens at seven/has two tills/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY"; echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)
+  test "$KIOSK_SAID" = "$(printf '{}\n{}')"
   (cd "$LITE_HOME/kiosk" && "$BIN_HERE" connect codex --local --no-verify && "$BIN_HERE" connect codex --local --print) >/dev/null
   echo "$SENT" | sed 's/opens at seven/closes at nine/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY" >/dev/null
   # An address in the session's environment does not decide where its conversation goes.

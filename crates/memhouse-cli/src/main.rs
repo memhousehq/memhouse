@@ -846,6 +846,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 Some(dir) => format!("memhouse connect {} {}", if local { "--local" } else { "--project" }, dir.display()),
                 None => "memhouse connect".to_string(),
             };
+            // Two configurations can name one database: the hooks of each read their own key
+            // file, so connecting through one must not end the key of the other.
+            let made_for = match hook::other_config(&cfg_path) {
+                Some(other) if !print => format!("{made_for} --config {}", other.display()),
+                _ => made_for,
+            };
             for a in &agents {
                 let made = principals::agent_key(&eng, a, &made_for).await?;
                 let key = made.key.clone();
