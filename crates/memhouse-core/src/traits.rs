@@ -34,6 +34,11 @@ pub trait MaySend: Send + Sync {
     async fn check(&self) -> anyhow::Result<()>;
 }
 
+/// The refusal of a [`MaySend`]: what a text was taken from was erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("what the text was taken from was deleted meanwhile: it is not sent to a model")]
+pub struct Withdrawn;
+
 /// Texts that nothing takes back.
 pub struct Always;
 
@@ -56,10 +61,10 @@ pub trait Reranker: Send + Sync {
 pub trait ChatModel: Send + Sync {
     fn id(&self) -> String;
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)>;
-    /// The same for a text an erasure may remove meanwhile. A model that sends it again after a
-    /// failure overrides it and asks `may` before each request: the default asks once.
-    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
-        may.check().await?;
+    /// The same for a text an erasure may remove meanwhile. The caller has asked `may` before the
+    /// first request; a model that sends the text again after a failure overrides this and asks
+    /// before each further one.
+    async fn chat_while(&self, system: &str, user: &str, _may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
         self.chat(system, user).await
     }
     /// What the model charges, when that is known before a call (a configured price): a

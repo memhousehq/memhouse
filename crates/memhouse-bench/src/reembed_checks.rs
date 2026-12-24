@@ -372,9 +372,30 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     if switched.len() != 1 || switched[0].detail["gate"]["id"] != serde_json::json!(gate.id) || switched[0].detail["gate"]["tenants"] != 3 {
         problems.push(format!("the switch is audited as {:?}", switched.iter().map(|a| &a.detail).collect::<Vec<_>>()));
     }
+    // The database holds another model now than the one the gate compared with: neither a new
+    // gate, nor a run under the old one, nor the switch itself goes on.
+    let conflict = |r: anyhow::Result<()>| r.is_err_and(|e| memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict);
+    let third = stub_engine(base, &url, "stub:g", 256, "", false).await?;
+    let trial = reembed::trial(&live, reembed::suites(&live).await?, &empty(live.embedder.clone()).await?, &empty(third.embedder.clone()).await?).await;
+    let run = reembed::run(&third, "bench", 32, Some(gate.allow(false)?), |_, _| {}).await;
+    let to = reembed::target(&third);
+    third.store.reembed_begin(&to).await?;
+    let rows = third.store.reembed_pending(None, 1000).await?;
+    let vecs = third.embedder.embed(&rows.iter().map(|r| r.content.clone()).collect::<Vec<_>>(), EmbedKind::Passage).await?;
+    let staged: Vec<ReembedVectors> = rows.iter().zip(vecs).map(|(r, embedding)| ReembedVectors { id: r.id, embedding, alt: None }).collect();
+    third.store.reembed_write(&to, &staged).await?;
+    let switch = third.store.reembed_cutover(&to, &reembed::SwitchTerms { from: Some(gate.from.clone()), ..Default::default() }).await;
+    let refused = (conflict(trial.map(drop)), conflict(run.map(drop)), conflict(switch.map(drop)));
+    let holds = third.store.embedding_identity().await?.0;
+    if refused != (true, true, true) || holds.as_ref() != Some(&gate.to) {
+        problems.push(format!("against a model the database no longer holds, the gate, the run and the switch were refused: {refused:?}; it holds {holds:?}"));
+    }
+    if third.store.reembed_cutover(&to, &reembed::SwitchTerms { from: holds, ..Default::default() }).await?.is_some() {
+        problems.push("the switch from the model that the database holds was not made".into());
+    }
     verdict(
         problems,
         format!("{} of {} comparisons past the limit refused", worse.findings().filter(|(_, f)| !f.passed).count(), worse.findings().count()),
-        "two tenants' suites, replayed on empty stores in memory; three changes after the gate refused at the switch",
+        "two tenants' suites, replayed on empty stores in memory; three changes after the gate refused at the switch, and a gate against a model the database no longer holds",
     )
 }

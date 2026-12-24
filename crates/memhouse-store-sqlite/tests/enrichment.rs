@@ -4,7 +4,7 @@
 
 use memhouse_conformance::fakes::{EchoExtractor, HashEmbedder};
 use memhouse_core::enrich::Spend;
-use memhouse_core::traits::ChatModel;
+use memhouse_core::traits::{ChatModel, MaySend};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
@@ -34,6 +34,61 @@ impl ChatModel for DeletesDuringTheCall {
             self.store.delete(T, id, "dpo").await?;
         }
         EchoExtractor.chat(system, user).await
+    }
+}
+
+/// A remote model whose first request fails, after an erasure if there is something to erase, and
+/// which sends the text again if it still may.
+struct AsksAgain {
+    store: SqliteStore,
+    delete: Mutex<Vec<Uuid>>,
+    sent: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl ChatModel for AsksAgain {
+    fn id(&self) -> String {
+        "test:asks-again".into()
+    }
+    async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        EchoExtractor.chat(system, user).await
+    }
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ids = std::mem::take(&mut *self.delete.lock().unwrap());
+        for id in ids {
+            self.store.delete(T, id, "dpo").await?;
+        }
+        may.check().await?;
+        self.chat(system, user).await
+    }
+}
+
+/// A session that is erased while its extraction is under way is not sent to the model again.
+#[tokio::test]
+async fn an_erased_session_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(8));
+    store.migrate(8, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.memory.tenant = T.into();
+    cfg.embedding.dim = 8;
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.workers = 0;
+    let chat = Arc::new(AsksAgain { store: store.clone(), delete: Default::default(), sent: Default::default() });
+    let e = Engine::new(Arc::new(store), embedder, None, cfg).with_chat(Some(chat.clone()));
+    for (session, erased) in [("s1", false), ("s2", true)] {
+        let said = Message { role: "user".into(), content: format!("In {session} we adopted a kitten."), timestamp: None, id: None };
+        let r = e.ingest(IngestRequest { subject: Some(S.into()), session_id: Some(session.into()), messages: vec![said], wait: true, ..Default::default() }).await.unwrap();
+        if erased {
+            *chat.delete.lock().unwrap() = r.ids;
+        }
+        e.enrich_once_for(T, S, &Spend::default()).await.unwrap();
+        // The request that failed, and the second one only for the session that is still there.
+        assert_eq!(chat.sent.swap(0, std::sync::atomic::Ordering::SeqCst), if erased { 1 } else { 2 });
     }
 }
 

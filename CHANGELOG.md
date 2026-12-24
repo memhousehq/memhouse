@@ -501,8 +501,9 @@ path from 0.x data other than export and import.
     re-embedded once: without the prefix, then with it.
   - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
     model's baselines. A plain guard always runs the default model.
-  - A queued write or a session's facts that are erased while they are being judged are in no
-    later request to a remote embedder or to the model of the write gate.
+  - A queued write, a session or old events that are erased while they are being processed are in
+    no later request to a remote embedder, or to the model of the write gate, of extraction or of
+    consolidation. A call given up for that reason is counted as refused, not as failed.
   - An explanation of a recall that another process has erased is no longer given out from this
     process's memory.
   - Clients of remote models follow no redirect: the text goes to the configured address or

@@ -8,7 +8,7 @@
 //! carry the session and message refs of the rounds they came from, and are deleted with
 //! those rounds. Extraction answers are cached by content, so a repeated session costs nothing.
 
-use crate::engine::{content_hash, Engine, Origin};
+use crate::engine::{content_hash, Engine, Origin, StillThere};
 use crate::types::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -565,7 +565,7 @@ impl Engine {
             }
             return Err(e);
         }
-        let (key, answer) = self.extract(chat, &prompt, attempt, &mut outcome, false).await?;
+        let (key, answer) = self.extract(chat, &prompt, attempt, &rounds, &mut outcome, false).await?;
         let (facts, complete) = parse_answer(&answer)?;
         let mut facts = with_confidence(facts, &rounds);
         let confidence = session_confidence(&facts.iter().map(|(_, c)| *c).collect::<Vec<_>>(), complete, user_chars);
@@ -579,7 +579,7 @@ impl Engine {
         if let Some(large) = self.chat_large.as_ref().filter(|_| cfg.escalate && confidence < cfg.escalate_below) {
             if spend.take_large(&job.tenant, &session, cfg.large_max_share) {
                 let mut again = EnrichOutcome { model: large.id(), ..Default::default() };
-                match self.extract(large, &prompt, attempt, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
+                match self.extract(large, &prompt, attempt, &rounds, &mut again, true).await.and_then(|(_, a)| parse_answer(&a)) {
                     Ok((better, _)) => {
                         facts = with_confidence(better, &rounds);
                         extractor = large.id();
@@ -662,13 +662,15 @@ impl Engine {
     }
 
     /// One extraction by `chat`: from the cache when this prompt was answered before, else a
-    /// model call within `max_cost_usd`. Returns the cache key and the answer; tokens, cost and
+    /// model call within `max_cost_usd`, while the `rounds` the prompt shows are still stored.
+    /// Returns the cache key and the answer; tokens, cost and
     /// the call are added to `outcome`.
     async fn extract(
         &self,
         chat: &Arc<dyn crate::traits::ChatModel>,
         prompt: &str,
         attempt: &Attempt<'_>,
+        rounds: &[Memory],
         outcome: &mut EnrichOutcome,
         large: bool,
     ) -> anyhow::Result<(String, String)> {
@@ -706,7 +708,8 @@ impl Engine {
             memhouse.enrich_job = job.id,
         );
         // Within the tenant's budget (ECON-06): the call's largest cost is reserved first.
-        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began, may: &crate::traits::Always };
+        let origin = Origin::Rounds(&job.tenant, rounds);
+        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began, may: &StillThere { engine: self, origin: &origin } };
         let work = crate::economics::Work::Extraction { large };
         let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
             crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
