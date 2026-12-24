@@ -59,7 +59,7 @@ struct Extracted {
     facts: Vec<ExtractedFact>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 struct ExtractedFact {
     text: String,
     #[serde(default)]
@@ -471,15 +471,7 @@ impl Engine {
     async fn enrich_claimed(&self, job: EnrichJob, spend: &Spend, began: std::time::Instant) -> anyhow::Result<bool> {
         let span = tracing::info_span!("memhouse.enrich", memhouse.enrich_job = job.id, memhouse.subject = %job.subject, memhouse.facts = tracing::field::Empty, otel.status_code = tracing::field::Empty);
         let attempt = Attempt { job: &job, spend, began };
-        let mut done = Box::pin(self.enrich_job(&attempt)).instrument(span.clone()).await;
-        if done.is_err() {
-            // The facts could not be stored with the old model's vectors; the model's answer is
-            // cached, so doing it again costs no call.
-            if let Some(next) = self.successor().await {
-                done = Box::pin(next.enrich_job(&attempt)).instrument(span.clone()).await;
-            }
-        }
-        match done {
+        match Box::pin(self.enrich_job(&attempt)).instrument(span.clone()).await {
             Ok((key, outcome)) => {
                 span.record("memhouse.facts", outcome.facts);
                 crate::metrics::inc("memhouse_operations_total", &[("op", "enrich"), ("outcome", "ok")], 1.0);
@@ -617,7 +609,17 @@ impl Engine {
             }
         }
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
-        outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor).await?;
+        // Kept for a second try only where another embedding model may take over (INT-08).
+        let again = self.handover.is_some().then(|| facts.clone());
+        outcome.facts = match self.store_facts(attempt, &rounds, session_time, facts, &extractor).await {
+            Ok(n) => n,
+            // The switch fell between the facts' vectors and their insert: they are stored with
+            // the next model's. What was extracted stands, and so do its calls and their cost.
+            Err(e) => match (self.successor().await, again) {
+                (Some(next), Some(facts)) => next.store_facts(attempt, &rounds, session_time, facts, &extractor).await?,
+                _ => return Err(e),
+            },
+        };
         Ok((Some(key), outcome))
     }
 

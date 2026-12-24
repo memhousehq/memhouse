@@ -1390,7 +1390,7 @@ async fn reembed_scenario(base: &Engine, url: &str, db: &crate::scratch::Db) -> 
     b.store.reembed_begin(&reembed::target(&b)).await?;
     a.remember(RememberRequest { subject: Some(subj.clone()), content: "Written during the re-embedding".into(), actor: Some("bench".into()), wait: true, ..Default::default() })
         .await?;
-    let report = match reembed::run(&b, "bench", 2, |_, _| {}).await? {
+    let report = match reembed::run(&b, "bench", 2, None, |_, _| {}).await? {
         reembed::Outcome::Done(r) => r,
         reembed::Outcome::Current(_) => anyhow::bail!("re-embedding did nothing"),
     };

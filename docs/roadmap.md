@@ -4129,6 +4129,12 @@ hosted checks; what changed:
     and its search, for a recall and for a write) are unit tests on Lite. A server was switched by the
     command while a 6-second reader held the Postgres table: 254 recalls, none failed, the slowest
     190 ms.
+  - **Changed after review (24 December 2026).** The switch checks in its own transaction that the
+    suites and policies are those the gate compared, and writes its audit event there, with the
+    gate's id; each tenant's log gets only its own part of the gate. A recall done again keeps to
+    one `recall_timeout_ms` and is counted, audited and explained once. An extraction whose facts
+    met the switch keeps its calls and cost. An engine that takes over finds out by itself that
+    the Postgres table is partitioned. The trial no longer records the policy it reads.
   - **Not done, not verified.** No two real models were compared, and **the benchmark guard was not
     run with a second model**, nor on this change. The load is that of one machine: 300 records,
     six readers and two writers. The time the swap itself takes on a large Postgres table was not

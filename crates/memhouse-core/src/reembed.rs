@@ -7,9 +7,14 @@
 
 use crate::engine::{content_hash, Engine};
 use crate::eval::{compare, EvalTrigger, GateFinding};
+use crate::intake::AuditEntry;
+use crate::policy::GateInputs;
+use crate::template_install::{same_suites, PolicyBase};
 use crate::traits::EmbedKind;
 use crate::types::*;
+use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ReembedReport {
@@ -31,30 +36,107 @@ pub enum Outcome {
 }
 
 /// How the next model does on the tenants' evaluation suites, next to the current one.
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct Trial {
-    /// Suites replayed, of how many tenants.
-    pub suites: usize,
-    pub tenants: usize,
-    /// (tenant, comparison of one metric of one suite)
-    pub findings: Vec<(String, GateFinding)>,
+    /// Names this run of the gate in the audit log: in every tenant's `embedding.gate`, and in
+    /// the `embedding.reembed` of the switch it allowed.
+    pub id: Uuid,
+    pub to: EmbeddingIdentity,
+    pub tenants: Vec<TenantTrial>,
+}
+
+/// The gate's part of one tenant: what was replayed, and what came of it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TenantTrial {
+    pub tenant: String,
+    /// The suites and the policy the models were compared on.
+    #[serde(skip)]
+    pub inputs: GateInputs,
+    /// One comparison for each metric of each suite.
+    pub findings: Vec<GateFinding>,
+}
+
+impl TenantTrial {
+    pub fn passed(&self) -> bool {
+        self.findings.iter().all(|f| f.passed)
+    }
 }
 
 impl Trial {
     pub fn passed(&self) -> bool {
-        self.findings.iter().all(|(_, f)| f.passed)
+        self.tenants.iter().all(TenantTrial::passed)
     }
-    /// The comparisons that fell past the limits of `[eval]`.
-    pub fn failed(&self) -> impl Iterator<Item = &(String, GateFinding)> {
-        self.findings.iter().filter(|(_, f)| !f.passed)
+    /// Suites replayed, of all tenants.
+    pub fn suites(&self) -> usize {
+        self.tenants.iter().map(|t| t.inputs.suites.len()).sum()
+    }
+    pub fn findings(&self) -> impl Iterator<Item = (&str, &GateFinding)> {
+        self.tenants.iter().flat_map(|t| t.findings.iter().map(|f| (t.tenant.as_str(), f)))
     }
     /// Whether the re-embedding may go on: an error when a suite did worse than the limits
     /// allow, unless the operator says to go on anyway.
-    pub fn allow(&self, force: bool) -> anyhow::Result<()> {
-        let failed = self.failed().count();
+    pub fn allow(&self, force: bool) -> anyhow::Result<Allowed<'_>> {
+        let failed = self.findings().filter(|(_, f)| !f.passed).count();
         anyhow::ensure!(failed == 0 || force, "{failed} metric(s) of the tenants' evaluation suites fell past the limits of [eval] with the new model; nothing was changed");
+        Ok(Allowed { trial: self, forced: force })
+    }
+    /// Tell each tenant how its own suites did (`embedding.gate`), in its own audit log: another
+    /// tenant's name, suites and scores are not its auditors' to read.
+    pub async fn audit(&self, engine: &Engine, actor: &str, force: bool) -> anyhow::Result<()> {
+        for t in &self.tenants {
+            let detail = serde_json::json!({
+                "gate": self.id,
+                "to": self.to,
+                "passed": t.passed(),
+                "forced": force,
+                "suites": t.inputs.suites.iter().map(|(name, hash)| serde_json::json!({ "name": name, "hash": hash })).collect::<Vec<_>>(),
+                "policy": t.inputs.compared_with.flatten().and_then(|b| b.version),
+                "findings": t.findings,
+            });
+            engine.store.audit(actor, "embedding.gate", &t.tenant, None, None, detail).await?;
+        }
         Ok(())
     }
+}
+
+/// A gate that let the change go on ([`Trial::allow`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Allowed<'a> {
+    trial: &'a Trial,
+    forced: bool,
+}
+
+/// What the switch depends on and what it leaves in the audit log, both in its own transaction.
+#[derive(Debug, Clone, Default)]
+pub struct SwitchTerms {
+    /// Each tenant with evaluation suites, and what the gate compared the models on: the switch
+    /// is a conflict ([`gate_changed`]) unless that is still so of exactly these tenants. `None`:
+    /// no gate ran, or the operator goes on whatever it says.
+    pub gate: Option<Vec<(String, GateInputs)>>,
+    /// The tenant of the event, and the event.
+    pub audit: Option<(String, AuditEntry)>,
+}
+
+/// The first tenant whose suites or active policy are not what the gate read, for a store's
+/// check of [`SwitchTerms::gate`]: `suites` are all registered ones, as (tenant, name, hash), and
+/// `base` the last activation of each tenant of `gate`, in its order.
+pub fn gate_moved(gate: &[(String, GateInputs)], suites: &[(String, String, String)], base: &[Option<PolicyBase>]) -> Option<String> {
+    if let Some((new, ..)) = suites.iter().find(|(t, ..)| !gate.iter().any(|(g, _)| g == t)) {
+        return Some(new.clone());
+    }
+    let same = |(i, (tenant, read)): (usize, &(String, GateInputs))| {
+        let now: Vec<(String, String)> = suites.iter().filter(|(t, ..)| t == tenant).map(|(_, n, h)| (n.clone(), h.clone())).collect();
+        let moved = !same_suites(&read.suites, &now) || read.compared_with.is_some_and(|b| base.get(i) != Some(&b));
+        moved.then(|| tenant.clone())
+    };
+    gate.iter().enumerate().find_map(same)
+}
+
+/// The conflict of a switch whose gate no longer says anything about `tenant`.
+pub fn gate_changed(tenant: &str) -> anyhow::Error {
+    crate::error::conflict(format!(
+        "the database was not switched: the evaluation suites or the active policy of tenant {tenant} changed after the quality gate had compared the models. Run `memhouse reembed` again: the gate looks at what is there now, and no record is embedded twice"
+    ))
 }
 
 /// The quality gate of a model change (TR-MS-04, QUAL-05): replay every suite of every tenant of
@@ -63,16 +145,20 @@ impl Trial {
 /// per model, so that nothing but the model differs and nothing is written to the database.
 pub async fn trial(engine: &Engine, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
     let limits = engine.cfg.eval.limits();
-    let mut out = Trial::default();
+    let mut out = Trial { id: Uuid::now_v7(), to: target(engine), tenants: vec![] };
     for tenant in engine.store.eval_tenants().await? {
-        let policy = engine.policy_for(&tenant).await?;
-        out.tenants += 1;
-        for s in engine.store.eval_suites(&tenant).await? {
+        // Read, and not `policy_for`, which records the policy in the database it is asked of.
+        let (base, active) = engine.policy_base(&tenant).await?.ok_or_else(|| gate_changed(&tenant))?;
+        let policy = Arc::new(engine.policy_running(&tenant, active.as_ref()));
+        let suites = engine.store.eval_suites(&tenant).await?;
+        let inputs = GateInputs { suites: suites.iter().map(|s| (s.name.clone(), s.hash.clone())).collect(), compared_with: Some(base), replays: vec![] };
+        let mut findings = vec![];
+        for s in suites {
             let before = current.eval_replay(&tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
             let after = next.eval_replay(&tenant, &s.suite, Some(policy.clone()), EvalTrigger::ModelChange).await?;
-            out.suites += 1;
-            out.findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits).into_iter().map(|f| (tenant.clone(), f)));
+            findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
         }
+        out.tenants.push(TenantTrial { tenant, inputs, findings });
     }
     Ok(out)
 }
@@ -100,8 +186,9 @@ pub fn recover_focus(content: &str, alt_hash: &str, prefixes: &[&str]) -> Option
     None
 }
 
-/// Re-embed every record with the engine's embedder. `progress(done, total)` is called per batch.
-pub async fn run(engine: &Engine, actor: &str, batch: usize, mut progress: impl FnMut(u64, u64)) -> anyhow::Result<Outcome> {
+/// Re-embed every record with the engine's embedder. `gate` is the decision this is done under, if
+/// the quality gate ran. `progress(done, total)` is called per batch.
+pub async fn run(engine: &Engine, actor: &str, batch: usize, gate: Option<Allowed<'_>>, mut progress: impl FnMut(u64, u64)) -> anyhow::Result<Outcome> {
     let start = Instant::now();
     let to = target(engine);
     let (current, pending) = engine.store.embedding_identity().await?;
@@ -163,17 +250,32 @@ pub async fn run(engine: &Engine, actor: &str, batch: usize, mut progress: impl 
         }
         // Writers that kept the old model during the pass leave a few records behind; another
         // pass picks them up. The switch itself refuses while anything is pending.
-        match engine.store.reembed_cutover(&to).await? {
-            None => break,
+        let report =
+            ReembedReport { from: from.clone(), to: to.clone(), records, second_vectors: seconds, second_vectors_dropped: dropped, passes, seconds: start.elapsed().as_secs_f64() };
+        match engine.store.reembed_cutover(&to, &switch_terms(engine, actor, gate, &report)?).await? {
+            None => return Ok(Outcome::Done(report)),
             Some(left) if passes >= 10 => {
                 anyhow::bail!("{left} records keep arriving from writers on the old model; stop them and run `memhouse reembed` again (progress is kept)")
             }
             Some(_) => continue,
         }
     }
-    let report = ReembedReport { from, to, records, second_vectors: seconds, second_vectors_dropped: dropped, passes, seconds: start.elapsed().as_secs_f64() };
-    engine.store.audit(actor, "embedding.reembed", &engine.cfg.memory.tenant, None, None, serde_json::to_value(&report)?).await?;
-    Ok(Outcome::Done(report))
+}
+
+/// The conditions of the switch, and its audit event (`embedding.reembed`), which names the gate
+/// it was made under. Of the tenants it says only how many: it is in the operator's own log.
+fn switch_terms(engine: &Engine, actor: &str, gate: Option<Allowed<'_>>, report: &ReembedReport) -> anyhow::Result<SwitchTerms> {
+    let mut detail = serde_json::to_value(report)?;
+    detail["gate"] = match gate {
+        None => serde_json::Value::Null,
+        Some(Allowed { trial, forced }) => {
+            serde_json::json!({ "id": trial.id, "passed": trial.passed(), "forced": forced, "suites": trial.suites(), "tenants": trial.tenants.len() })
+        }
+    };
+    Ok(SwitchTerms {
+        gate: gate.filter(|g| !g.forced).map(|g| g.trial.tenants.iter().map(|t| (t.tenant.clone(), t.inputs.clone())).collect()),
+        audit: Some((engine.cfg.memory.tenant.clone(), AuditEntry { actor: actor.into(), action: "embedding.reembed".into(), subject: None, memory_id: None, detail })),
+    })
 }
 
 #[cfg(test)]
