@@ -871,7 +871,10 @@ fn summary_model(configured: &LlmConfig, args: &RunArgs) -> anyhow::Result<LlmCo
 fn price(flag: Option<&str>, model: &str) -> anyhow::Result<Option<(f64, f64)>> {
     if let Some(f) = flag {
         let (a, b) = f.split_once(',').context("price must be \"prompt,completion\" USD per 1M tokens")?;
-        return Ok(Some((a.trim().parse()?, b.trim().parse()?)));
+        let (a, b): (f64, f64) = (a.trim().parse()?, b.trim().parse()?);
+        // A negative price would take spend off the run's limit.
+        anyhow::ensure!([a, b].iter().all(|p| p.is_finite() && *p >= 0.0), "a price must be 0 or more, not \"{f}\"");
+        return Ok(Some((a, b)));
     }
     let name = model.rsplit('/').next().unwrap_or(model);
     Ok(match name {
@@ -928,5 +931,9 @@ mod tests {
         let llm = summary_model(&local, &args(&[&hosted[..], &["--consolidate-price", "0.03,0.13"]].concat())).unwrap();
         assert_eq!((llm.input_usd_per_mtok, llm.output_usd_per_mtok), (Some(0.03), Some(0.13)));
         assert!(summary_model(&default, &args(&hosted[..2])).is_ok());
+        for bad in ["-1,-1", "0,-0.1", "NaN,1", "1,inf"] {
+            assert!(price(Some(bad), "m").is_err(), "{bad}");
+        }
+        assert_eq!(price(Some("0,0"), "m").unwrap(), Some((0.0, 0.0)));
     }
 }

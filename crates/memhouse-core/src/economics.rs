@@ -1238,6 +1238,9 @@ pub enum ModelCall {
     Done {
         answer: String,
         usage: LlmUsage,
+        /// Whether the cost in `usage` is one: false when none is known, and when it is a
+        /// configured price times no token count.
+        priced: bool,
     },
     /// No call was made.
     Refused(Refusal),
@@ -1394,7 +1397,7 @@ impl ModelGate {
             None => count(metric::MODEL_UNPRICED, 1),
         }
         self.settle(req.id, settlement).await;
-        Ok(ModelCall::Done { answer, usage })
+        Ok(ModelCall::Done { answer, usage, priced: cost.is_some() })
     }
 }
 
