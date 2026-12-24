@@ -66,6 +66,8 @@ struct Old {
     /// The same, later: when the write gate reads a text after the switch, before the next model
     /// is given it.
     erase_at_gate: Mutex<bool>,
+    /// The model the write gate asks, if it asks one.
+    reads: Mutex<Option<Arc<PricedChat>>>,
 }
 
 /// The write gate's rules, and what happens meanwhile.
@@ -80,6 +82,20 @@ impl memhouse_core::traits::Classifier for Old {
             erase(&self.path).await?;
         }
         memhouse_core::classify::RuleClassifier.classify(text, kind, lang).await
+    }
+    async fn classify_within(
+        &self,
+        gate: &memhouse_core::economics::ModelGate,
+        who: &memhouse_core::economics::Spender<'_>,
+        text: &str,
+        kind: MemoryKind,
+        lang: &memhouse_core::lang::Detected,
+    ) -> anyhow::Result<memhouse_core::classify::Classification> {
+        let reads = self.reads.lock().unwrap().clone();
+        match reads {
+            Some(chat) => memhouse_core::classify::ChatClassifier { chat }.classify_within(gate, who, text, kind, lang).await,
+            None => self.classify(text, kind, lang).await,
+        }
     }
 }
 
@@ -152,7 +168,14 @@ async fn serving(path: &Path, texts: &[&str], at: &str) -> Engine {
 
 /// The same, with the old model still to be told when to switch.
 async fn serving_as(path: &Path, texts: &[&str], next: Next, cfg: Config) -> (Engine, Arc<Old>) {
-    let old = Arc::new(Old { path: path.into(), at: Mutex::new(None), then: Default::default(), erase: Default::default(), erase_at_gate: Default::default() });
+    let old = Arc::new(Old {
+        path: path.into(),
+        at: Mutex::new(None),
+        then: Default::default(),
+        erase: Default::default(),
+        erase_at_gate: Default::default(),
+        reads: Default::default(),
+    });
     let store = SqliteStore::open(path, "").unwrap();
     store.migrate(DIM, "test:old").await.unwrap();
     let after = Config { embedding: next_config().embedding, ..cfg.clone() };
@@ -270,9 +293,28 @@ async fn a_recall_an_erasure_overtakes_keeps_no_explanation() {
     let tenant = e.cfg.memory.tenant.clone();
     assert!(e.recall_record(&tenant, erased.unwrap().recall_id.unwrap()).await.unwrap().is_none());
     assert!(e.recall_record(&tenant, other.unwrap().recall_id.unwrap()).await.unwrap().is_some());
-    // What is asked after the erasure is explained as ever.
-    let after = ask(SUBJECT).await.unwrap();
-    assert!(e.recall_record(&tenant, after.recall_id.unwrap()).await.unwrap().is_some());
+}
+
+/// The same when another process erases: this one has no list of that erasure, and asks the
+/// database before it gives out what it holds in memory. Here the recall is done again by the
+/// next model, and dated by when it was asked.
+#[tokio::test]
+async fn an_erasure_by_another_process_covers_the_explanations_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let (e, old) = serving_as(&path, &["Biscuit is a greyhound"], Next::default(), config()).await;
+    (*old.at.lock().unwrap(), *old.erase.lock().unwrap()) = (Some("Biscuit is a greyhound".into()), true);
+    let tenant = e.cfg.memory.tenant.clone();
+    let r = dense(&e, "Biscuit is a greyhound").await;
+    assert_eq!((r.hits.len(), e.now().embedder.id()), (0, "test:next"));
+    assert!(e.recall_record(&tenant, r.recall_id.unwrap()).await.unwrap().is_none());
+
+    // One that was kept, and is erased later.
+    let ask = || e.recall(RecallRequest { subject: Some("user:other".into()), query: "Biscuit".into(), ..Default::default() });
+    let kept = ask().await.unwrap().recall_id.unwrap();
+    assert!(e.recall_record(&tenant, kept).await.unwrap().is_some());
+    next_engine(&path).forget_by(ForgetRequest { subject: Some("user:other".into()), ..Default::default() }).await.unwrap();
+    assert!(e.recall_record(&tenant, kept).await.unwrap().is_none());
 }
 
 /// One budget for the whole recall: the second attempt gets what the first one left.
@@ -351,6 +393,80 @@ async fn what_was_erased_meanwhile_is_not_given_to_the_next_model() {
     assert!(given.contains("phone call") && !given.contains("invoice"), "{given}");
 }
 
+/// The write gate may ask a remote model too: the second try does not send it what was erased.
+#[tokio::test]
+async fn what_was_erased_meanwhile_is_not_given_to_the_classifier_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.workers = 0;
+    for erased in [false, true] {
+        let reads = PricedChat::new("test:gate", 10, 2, (1.0, 2.0), |_| Ok(r#"{"statement": "fact", "confidence": 0.9}"#.into()));
+        let (e, old) = serving_as(&dir.path().join(format!("{erased}.db")), &[], Next::default(), cfg.clone()).await;
+        *old.reads.lock().unwrap() = Some(reads.clone());
+        let said = Message { role: "user".into(), content: "We adopted a kitten called Marzipan.".into(), timestamp: None, id: None };
+        e.ingest(IngestRequest { subject: Some(SUBJECT.into()), session_id: Some("s1".into()), messages: vec![said], wait: true, ..Default::default() }).await.unwrap();
+        (*old.at.lock().unwrap(), *old.erase.lock().unwrap()) = (Some("Marzipan is a kitten.".into()), erased);
+        e.enrich_once_for(&e.cfg.memory.tenant, SUBJECT, &Default::default()).await.unwrap();
+        assert_eq!((e.now().embedder.id(), old.at.lock().unwrap().is_none()), ("test:next", true));
+        // Once for each try, or for the first alone.
+        assert_eq!(reads.calls(), if erased { 1 } else { 2 });
+    }
+}
+
+/// A remote embedder that takes one text a request. A record is forgotten after the first.
+struct OneByOne {
+    path: std::path::PathBuf,
+    given: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for OneByOne {
+    fn id(&self) -> &str {
+        "test:next"
+    }
+    fn dim(&self) -> usize {
+        DIM
+    }
+    async fn embed(&self, texts: &[String], _: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| one_at(t.len() % 4)).collect())
+    }
+    async fn embed_while(&self, texts: &[String], kind: EmbedKind, may: &dyn memhouse_core::traits::MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
+        for t in texts {
+            may.check().await?;
+            let first = {
+                let mut given = self.given.lock().unwrap();
+                given.push(t.clone());
+                given.len() == 1
+            };
+            if first {
+                erase(&self.path).await?;
+            }
+        }
+        self.embed(texts, kind).await
+    }
+}
+
+/// The first attempt at a queued write is asked for each request as well, with no change of
+/// model in sight.
+#[tokio::test]
+async fn a_record_forgotten_during_a_write_is_in_no_later_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let store = SqliteStore::open(&path, "passage: ").unwrap();
+    store.migrate(DIM, "test:next").await.unwrap();
+    let given = Arc::new(Mutex::new(vec![]));
+    let e = Engine::new(Arc::new(store), Arc::new(OneByOne { path, given: given.clone() }), None, next_config());
+    let messages = ["Acme prefers a phone call.", "My number is on the last invoice."].map(|t| Message { role: "user".into(), content: t.into(), timestamp: None, id: None });
+    e.ingest(IngestRequest { subject: Some(SUBJECT.into()), session_id: Some("s1".into()), messages: messages.into(), ..Default::default() }).await.unwrap();
+    assert!(e.settle_subject(None, SUBJECT, std::time::Duration::from_secs(20)).await.unwrap());
+    let kept = e.list(None, Some(SUBJECT.into()), None, 10, 0, false).await.unwrap();
+    assert!(kept.len() == 1 && kept[0].content.contains("phone call"), "{kept:?}");
+    let given = given.lock().unwrap().join("\n");
+    assert!(given.contains("phone call") && !given.contains("invoice"), "{given}");
+}
+
 /// The write's near-duplicates are looked for after the switch with a vector of the old model:
 /// whatever that comparison says, the write is judged again and kept.
 #[tokio::test]
@@ -373,7 +489,14 @@ async fn an_engine_without_a_next_model_still_refuses() {
     store.migrate(DIM, "test:old").await.unwrap();
     let e = Engine::new(
         Arc::new(store),
-        Arc::new(Old { path: path.clone(), at: Mutex::new(None), then: Default::default(), erase: Default::default(), erase_at_gate: Default::default() }),
+        Arc::new(Old {
+            path: path.clone(),
+            at: Mutex::new(None),
+            then: Default::default(),
+            erase: Default::default(),
+            erase_at_gate: Default::default(),
+            reads: Default::default(),
+        }),
         None,
         config(),
     );

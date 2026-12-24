@@ -200,6 +200,16 @@ impl memhouse_core::IntakeQueue for SqliteStore {
         }))
     }
 
+    async fn holds(&self, p: &Proposal) -> anyhow::Result<bool> {
+        let ids: Option<String> =
+            first(&self.conn(), "SELECT record_ids FROM mh_intake WHERE id = ?1 AND status IN ('pending', 'running') AND payload IS NOT NULL", [p.id.to_string()], |r| {
+                Ok(r.get(0)?)
+            })?;
+        let Some(ids) = ids else { return Ok(false) };
+        let ids: HashSet<Uuid> = serde_json::from_str(&ids)?;
+        Ok(p.records.iter().all(|r| ids.contains(&r.memory.id)))
+    }
+
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>> {
         first(
             &self.conn(),

@@ -1867,6 +1867,14 @@ impl memhouse_core::IntakeQueue for PgStore {
         }))
     }
 
+    async fn holds(&self, p: &memhouse_core::intake::Proposal) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_intake WHERE id = $1 AND status IN ('pending', 'running') AND payload IS NOT NULL AND record_ids @> $2)")
+            .bind(p.id)
+            .bind(p.record_ids())
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(sqlx::query_scalar("SELECT id FROM mh_intake WHERE tenant = $1 AND record_ids @> ARRAY[$2]::uuid[] AND status IN ('pending', 'running') LIMIT 1")
             .bind(tenant)
@@ -3283,6 +3291,24 @@ impl Store for PgStore {
         let body: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&self.pool).await?;
         Ok(body.map(serde_json::from_value).transpose()?)
+    }
+
+    async fn recall_erased(&self, r: &RecallRecord) -> anyhow::Result<bool> {
+        // What `recall_put` compares with.
+        let user = r.user.as_deref().map(|u| format!("state.{}", recalls_erased_key(&r.tenant, u)));
+        let mark: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = $1").bind(user).fetch_optional(&self.pool).await?;
+        if mark.map(|at| at.parse::<i64>()).transpose()?.is_some_and(|at| at + 5_000_000 >= r.at.timestamp_micros()) {
+            return Ok(true);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $1 AND ((l.scope = 'subject' AND l.subject = $2) OR l.scope = 'tenant') \
+                            AND l.at + interval '5 seconds' >= $3)",
+        )
+        .bind(&r.tenant)
+        .bind(&r.subject)
+        .bind(r.at)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
