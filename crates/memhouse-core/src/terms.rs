@@ -46,6 +46,9 @@ fn unspaced(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ffff}')
 }
 
+/// What ends a clause, wherever it stands in a word. A period does too, but for an abbreviation.
+const STOPS: [char; 11] = ['!', '?', ';', '¡', '¿', '。', '！', '？', '；', '．', '…'];
+
 /// The words of a text without the punctuation around them ("(ARR)," is `ARR`). What belongs to
 /// a name stays: `R&D`, `on-call`, `C++`, `C#`, `.NET`. An empty word marks the end of a clause;
 /// the period of an abbreviation ("U.S.", "e.g.", an initial) does not end one.
@@ -56,7 +59,7 @@ fn words(text: &str) -> Vec<String> {
         let letters = |p: &str| (1..=2).contains(&p.chars().count()) && p.chars().all(char::is_alphabetic);
         let short = w[..ends].trim_start_matches(|c: char| !c.is_alphanumeric());
         let dotted = short.split('.').all(letters) && (short.contains('.') || short.chars().count() == 1);
-        let stop = w[ends..].contains(['!', '?', ';', '¿', '。', '！', '？', '；', '…']) || (w[ends..].contains('.') && !dotted);
+        let stop = w[ends..].contains(STOPS) || (w[ends..].contains('.') && !dotted);
         let mut t = w.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '+' && c != '#');
         let bare = t.trim_start_matches(|c: char| !c.is_alphanumeric());
         // ".NET", but not the "..." before a word.
@@ -99,7 +102,7 @@ pub fn haystack(text: &str) -> String {
             true => vec![String::new()],
             // A period or the like within a word joins no two of its parts ("fell.The").
             false => w
-                .split(['.', '!', '?', ';', '¿', '…'])
+                .split(|c| c == '.' || STOPS.contains(&c))
                 .enumerate()
                 .flat_map(|(i, s)| {
                     let parts = s.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(String::from);
@@ -363,6 +366,10 @@ mod tests {
             "enterprise!Account",
             "enterprise.Account",
             "enterprise;account",
+            "enterprise！Account",
+            "enterprise？account",
+            "enterprise；account",
+            "enterprise。account",
         ] {
             assert!(!found("enterprise account", text), "{text}");
         }
