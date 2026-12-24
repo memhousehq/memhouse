@@ -196,7 +196,7 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
         return turns::prompt_sent(&dir, &input);
     }
     let api = transport(cfg_path, &a.reach).await?;
-    turns::turn_ended(api.as_ref(), &dir, &input, &subject, format.harness()).await
+    turns::turn_ended(api.as_ref(), &dir, &input, &subject, format.harness(), a.reach.url.is_none()).await
 }
 
 /// Run a hook command. The hooks always succeed (fail open): what went wrong is one

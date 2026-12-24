@@ -141,10 +141,11 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   test -z "$(echo "$READ" | "$BIN" hook file-opened --key-file "$LITE_HOME/wrong.key" 2>/dev/null)"
   # One repository connected for its user alone: git sees no new file, a second repository's
   # connection leaves the first one's key valid, and a turn reaches the repository's memory.
+  BIN_HERE="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"  # run from inside the repositories
   for NAME in kiosk depot; do
     mkdir -p "$LITE_HOME/$NAME"
     git -C "$LITE_HOME/$NAME" init -q
-    (cd "$LITE_HOME/$NAME" && "$BIN" connect codex --local --conversations) | grep "Verified the MCP server" >/dev/null
+    (cd "$LITE_HOME/$NAME" && "$BIN_HERE" connect codex --local --conversations) | grep "Verified the MCP server" >/dev/null
     test -z "$(git -C "$LITE_HOME/$NAME" status --porcelain)"
   done
   grep 'repo:kiosk' "$LITE_HOME/kiosk/.codex/config.toml" >/dev/null
@@ -156,6 +157,7 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   test "$(echo "$SENT" | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY")" = '{}'
   test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
   test -z "$(ls -A "$LITE_HOME/hook-keys/turns")"
+  "$BIN" recall "when does the kiosk open" -s repo:kiosk | grep "opens at seven" >/dev/null
   # A migration to another file: verified, the configuration switched, the data and chain there.
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --dry-run | grep "Needs attention: nothing" >/dev/null
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null

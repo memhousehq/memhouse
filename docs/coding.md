@@ -120,8 +120,8 @@ redaction. When MemHouse does not answer, the turn stays there and goes with the
 40 messages; a session that never delivers is deleted after 7 days, the next time a prompt is sent. A
 turn you interrupt has no `Stop`: its prompt goes with the next turn.
 
-The hook queues the round. A running `memhouse serve` (or a connected agent's MCP server) stores
-it, and `memhouse serve` runs the extraction.
+The hook opens the installation itself, as the file hooks do, and stores the round before it ends
+(with `--url`, the server it names does). Extraction runs in `memhouse serve`.
 
 ## Memories linked to files
 

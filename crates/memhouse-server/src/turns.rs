@@ -105,7 +105,11 @@ pub fn prompt_sent(dir: &Path, input: &Value) -> anyhow::Result<()> {
 /// The turn ended: send what the user wrote and what the agent answered. A turn whose prompt
 /// was not seen (the hooks were installed in the middle of it, or a stop hook made the agent
 /// go on after its answer was sent) has nothing to send.
-pub async fn turn_ended(api: &dyn Transport, dir: &Path, input: &Value, subject: &str, source: &str) -> anyhow::Result<()> {
+///
+/// `wait` is for an API that runs in this process, which ends with the hook: the answer comes
+/// once the round is stored, where work still under way would be cut off and left to another
+/// process. A server is not waited for; it goes on by itself.
+pub async fn turn_ended(api: &dyn Transport, dir: &Path, input: &Value, subject: &str, source: &str, wait: bool) -> anyhow::Result<()> {
     let session = session(input)?;
     let file = waiting_file(dir, session);
     let mut waiting = read(&file)?;
@@ -117,7 +121,7 @@ pub async fn turn_ended(api: &dyn Transport, dir: &Path, input: &Value, subject:
         // Kept first: a server that does not answer gets the whole turn next time.
         write(&file, &waiting)?;
     }
-    let request = IngestRequest { subject: Some(subject.into()), session_id: Some(session.into()), messages: waiting, source: Some(source.into()), ..Default::default() };
+    let request = IngestRequest { subject: Some(subject.into()), session_id: Some(session.into()), messages: waiting, source: Some(source.into()), wait, ..Default::default() };
     let (status, answer) = api.post("/v1/ingest", &serde_json::to_value(&request)?).await?;
     // Sent, or refused for what it says (which another try does not change).
     let done = matches!(status, 200 | 400 | 413 | 422);
@@ -183,14 +187,14 @@ mod tests {
             let kept = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
             assert_eq!(kept.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
-        turn_ended(&api, &dir, &stop("../../s", "Done: pnpm it is."), "repo:shop", "claude-code").await.unwrap();
+        turn_ended(&api, &dir, &stop("../../s", "Done: pnpm it is."), "repo:shop", "claude-code", false).await.unwrap();
         assert_eq!(api.sent(0), vec![("user".into(), "Use pnpm here, never npm.".into()), ("assistant".into(), "Done: pnpm it is.".into())]);
         let body = api.1.lock().unwrap()[0].clone();
         assert_eq!((body["subject"].as_str(), body["session_id"].as_str(), body["source"].as_str()), (Some("repo:shop"), Some("../../s"), Some("claude-code")));
         assert!(!body.to_string().contains("transcript"), "{body}");
         assert_eq!(files(&dir), 0, "nothing stays behind");
         // The harness goes on after a stop hook of the user's: no prompt, nothing to send.
-        turn_ended(&api, &dir, &stop("../../s", "And tidied."), "repo:shop", "claude-code").await.unwrap();
+        turn_ended(&api, &dir, &stop("../../s", "And tidied."), "repo:shop", "claude-code", false).await.unwrap();
         assert_eq!(api.1.lock().unwrap().len(), 1);
     }
 
@@ -201,14 +205,14 @@ mod tests {
         prompt_sent(tmp.path(), &prompt("s", "one")).unwrap();
         // Another session's messages never mix in.
         prompt_sent(tmp.path(), &prompt("other", "elsewhere")).unwrap();
-        let e = turn_ended(&api, tmp.path(), &stop("s", "first"), "repo:shop", "codex").await.unwrap_err().to_string();
+        let e = turn_ended(&api, tmp.path(), &stop("s", "first"), "repo:shop", "codex", false).await.unwrap_err().to_string();
         assert!(e.contains("503") && e.contains("kept for the next turn"), "{e}");
         prompt_sent(tmp.path(), &prompt("s", "two")).unwrap();
-        turn_ended(&api, tmp.path(), &stop("s", "second"), "repo:shop", "codex").await.unwrap();
+        turn_ended(&api, tmp.path(), &stop("s", "second"), "repo:shop", "codex", false).await.unwrap();
         assert_eq!(api.sent(1).into_iter().map(|m| m.1).collect::<Vec<_>>(), ["one", "first", "two", "second"]);
         assert_eq!(files(tmp.path()), 1, "only the other session waits");
         // What the server refuses for its content is not tried again.
-        let e = turn_ended(&api, tmp.path(), &stop("other", "x"), "repo:shop", "codex").await.unwrap_err().to_string();
+        let e = turn_ended(&api, tmp.path(), &stop("other", "x"), "repo:shop", "codex", false).await.unwrap_err().to_string();
         assert!(e.contains("not stored") && files(tmp.path()) == 0, "{e}");
     }
 
