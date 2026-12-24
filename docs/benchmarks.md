@@ -257,7 +257,7 @@ in `report.md`.
 | Dataset | Answer / judge model | Questions | **Accuracy** | Enrichment cost | QA cost |
 |---|---|---|---|---|---|
 | LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2], [to be measured again](#why-the-longmemeval_s-score-will-be-measured-again) | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
-| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7] | about $0.03 (272 sessions) | $0.77 |
+| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7], [to be measured again](#why-the-locomo-score-will-be-measured-again) | about $0.03 (272 sessions) | $0.77 |
 
 Enrichment cost is paid once per extraction prompt: a rerun reads every extraction from the
 cache. The LoCoMo run is on the shipped answer instructions; the LongMemEval_S run was made
@@ -279,6 +279,35 @@ alone account for at most 0.8 points; what the examples did for other questions 
 a run without them. That run will replace the LongMemEval_S figures on this page, the table by question type
 included. The examples do not come from LoCoMo, and the retrieval results use no answer
 instructions.
+
+#### Why the LoCoMo score will be measured again
+
+Found on 24 December 2026: two of the worked examples in the extraction instructions `facts-v2`,
+which made the facts of the 28 November run, repeat sentences of LoCoMo almost word for word (a
+flooded home, with its session date, and a camping trip planned for the next month). Those
+sentences are evidence for at least 4 of the 1,540 questions, at most 0.3 points; the effect of
+the examples on other questions is unknown until a run without them. `facts-v3` replaces them with
+sentences that occur in neither dataset, and also changes how vague times are dated (below), so
+the figure on this page is that of the earlier instructions.
+
+#### Dates in extracted facts: `facts-v2` against `facts-v3`
+
+`facts-v3` (24 December 2026) gives no date to words that name no time ("recently", "lately",
+"just") and takes the time of what the user did from the user's words only. Both versions read the
+same 338 LongMemEval_S sessions with `qwen/qwen3.7-flash` (a sample chosen for time words, not a
+random one; $0.08 for everything), and a script compared the dates with the words of the rounds
+each fact cites:
+
+| Measure | `facts-v2` | `facts-v3` |
+|---|---|---|
+| Facts dated although the round has no word for a time | 50, in 28 sessions | 13, in 10 sessions |
+| Facts dated on the session's day although the user did not say "today" (160 sessions with vague words) | 114 | 15 |
+| Facts dated by a time only the assistant's reply mentions | 3, in 1 session | 0 |
+| Facts whose sentence has one resolvable phrase ("two weeks ago") and that have the right date | 178 of 230 (77%) | 181 of 234 (77%) |
+
+Some of the 13 are right: the date was given in another round. "Last weekend" came out as the
+Monday of that week in 6 sessions, against 2 before. Answer accuracy with `facts-v3`
+has not been measured.
 
 What the configuration is:
 
@@ -324,7 +353,7 @@ Published results with the same answer model (vendor-reported unless noted):
 | Zep (vendor; Mem0 measured 66.0) | 75.1 |
 | MemOS | 75.8 |
 | Hindsight (GPT-OSS-20B / -120B) | 83.2 |
-| **MemHouse** | **83.9** |
+| **MemHouse** ([to be measured again](#why-the-locomo-score-will-be-measured-again)) | **83.9** |
 | EverMemOS | 86.8 |
 | EverMemOS (GPT-4.1-mini) | 93.1 |
 

@@ -22,7 +22,11 @@ use uuid::Uuid;
 /// `facts-v2` (G38): the date of an event is written into the fact's text as an absolute date
 /// and returned as `date` only when it can be worked out; a changed value is stated as the new
 /// value; things that are counted later are one fact each.
-pub const PROMPT_VERSION: &str = "facts-v2";
+///
+/// `facts-v3`: a word that names no time ("recently", "lately", "just") gives no date, where v2
+/// often made it the week before; and the time of what the user did comes from the user's words,
+/// not from the assistant's.
+pub const PROMPT_VERSION: &str = "facts-v3";
 
 const SYSTEM: &str = "You extract long-term memories from a conversation so an assistant can answer questions about it months later. Output JSON only.";
 
@@ -34,11 +38,14 @@ Rules:
 - Time: every fact about something that happened or is planned says when, in its text, as an absolute date worked out from the session date: "on 14 July 2023" for a day, "in the week of 3 July 2023" for a week, "in June 2023" for a month, "in 2021" for a year. Never leave "yesterday", "last week", "recently", "next month" or "the session date" in a fact. Something that happened during the conversation itself has the session date.
 - A line "(dates: ...)" under a round gives the dates that the relative phrases of that round stand for: use them as they are.
 - "date" is the date of the event the fact is about: YYYY-MM-DD, or YYYY-MM when only the month is known, or YYYY when only the year is known (for a week, its Monday). It is never later than the session date, except for a plan, where it is the planned date. Use null when the fact has no time of its own (a preference, a trait, a relationship) or when the time cannot be worked out ("a while ago", "when I was younger"): never guess a date.
+- "recently", "lately", "these days", "the other day", "just" and "finally" name no day and no week: a fact that has only such a word gets "date": null, and its text says "shortly before" the session date, or "as of" it for something that goes on. Do not turn them into "yesterday" or "the week before".
+- When something happened to the user is known only from the user's own words. If the assistant mentions a time the user did not give or confirm ("so that was a month ago?"), leave it out.
 - Examples, for a session dated 2023-05-16 (Tuesday):
-  "I had an incident last week where my place got flooded" -> {"text": "The user's place got flooded in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "date": "2023-05-08"}
+  "Someone scratched my car last week" -> {"text": "Someone scratched the user's car in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "date": "2023-05-08"}
   "We got back from Rio yesterday" -> {"text": "The user got back from Rio on 15 May 2023.", "kind": "event", "date": "2023-05-15"}
-  "I just signed up for a pottery class" -> {"text": "The user signed up for a pottery class on 16 May 2023.", "kind": "event", "date": "2023-05-16"}
-  "We're thinking about going camping next month" -> {"text": "The user is thinking about going camping in June 2023.", "kind": "plan", "date": "2023-06"}
+  "I just joined a rowing club" -> {"text": "The user joined a rowing club shortly before 16 May 2023.", "kind": "event", "date": null}
+  "I've been baking a lot lately" -> {"text": "The user bakes a lot, as of 16 May 2023.", "kind": "fact", "date": null}
+  "We might repaint the kitchen next month" -> {"text": "The user may repaint the kitchen in June 2023.", "kind": "plan", "date": "2023-06"}
   "I ran a marathon a few years ago" -> {"text": "The user ran a marathon a few years before 2023.", "kind": "event", "date": null}
 - When the user changes or updates something (a new address, job, count, record, routine), state the new value as a fact and say what it replaces: "The user's commute now takes 30 minutes (it was 45 minutes before)."
 - Include preferences and opinions as facts ("the user prefers ..."), and plans with the date they are planned for.
