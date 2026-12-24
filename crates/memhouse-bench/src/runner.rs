@@ -292,16 +292,8 @@ fn judged(text: &str, notes: bool) -> &str {
     at.map_or(text, |i| &text[i..])
 }
 
-fn answer_prompt(
-    q: &Question,
-    hits: &[Hit],
-    k: usize,
-    n_facts: usize,
-    version: u8,
-    plan: Option<&memhouse_core::query::QueryPlan>,
-    how: &memhouse_core::pack::Rendering,
-    trial: Option<&str>,
-) -> (String, String) {
+fn answer_prompt(q: &Question, hits: &[Hit], setup: &QaSetup, plan: Option<&memhouse_core::query::QueryPlan>, how: &memhouse_core::pack::Rendering) -> (String, String) {
+    let (k, n_facts, version, trial) = (setup.answer_k, setup.answer_facts, setup.prompt_version, setup.instructions.as_deref());
     let (mut ctx, mut facts) = given(hits, k, n_facts);
     // In rank order, as a recall returns them.
     let ranked: Vec<Hit> = facts.iter().chain(&ctx).map(|h| (*h).clone()).collect();
@@ -631,12 +623,9 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                 let (sys, user) = answer_prompt(
                     q,
                     &hits,
-                    setup.answer_k,
-                    setup.answer_facts,
-                    setup.prompt_version,
+                    setup,
                     r.plan.as_ref(),
                     &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
-                    setup.instructions.as_deref(),
                 );
                 if !refused {
                     summaries_shown = given(&hits, setup.answer_k, 0).0.iter().filter(|h| is_summary(&h.memory)).count();
@@ -657,7 +646,7 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                         // What the model was already given, so a search returns only what is new.
                         let (rounds, facts) = given(&hits, setup.answer_k, setup.answer_facts);
                         let shown = facts.into_iter().chain(rounds).map(|h| h.memory.id);
-                        let search = crate::agent::Search { engine, subject: &subject, reference_time: q.date, rerank: spec.rerank };
+                        let search = crate::agent::Search { engine, subject, reference_time: q.date, rerank: spec.rerank };
                         let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
                         let (a, why) =
                             crate::agent::ask(&setup.answer, &sys, &user, shown, setup.answer_steps, setup.search_first, &search, &how, |u| setup.spending.charge(u.cost_usd))
