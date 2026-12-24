@@ -217,6 +217,7 @@ people = [
   "colega", "compañero", "compañera", "jefe", "jefa", "equipo", "vecino", "vecina", "primo", "prima",
   "tío", "tía", "abuela", "abuelo", "novio", "novia", "perro", "gato", "mascota",
 ]
+defines = ["significa", "significan", "se refiere a", "es", "son"]
 
 [values]
 stop = [

@@ -1645,7 +1645,7 @@
             "description": "Set on a commitment that is held until it is fulfilled (TPL-02, TR-TPL-05): `open` (a\npromise not yet confirmed: the record is a `candidate` and must not be read as done),\n`fulfilled` (its connector confirmed it) or `expired` (not confirmed by its due date,\nor cancelled). Open and recently overdue commitments of the subject are listed in every\nrecall, first, soonest due first, not ranked against the query."
           },
           "exact": {
-            "description": "Found by an exact structured-record match (HYB-02), not by similarity.",
+            "description": "Found by an exact match, not by similarity: of a structured record (HYB-02), or of a\nterm the question names (MEM-03).",
             "type": "boolean"
           },
           "keyword_rank": {

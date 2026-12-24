@@ -98,6 +98,7 @@ flowchart LR
 | Behaviour policy that can only tighten governance; approved, versioned, rolled back | the configuration (no spec) | `memhouse policy`, `/v1/policies` | `policy_precedence`, `policy_approval`, `policy_rollback` checks; `policy.*` events |
 | Model budget and storage quota per tenant: at the cap consolidation waits, then the large model is not used, then no model is called; **no governance step is skipped**, and the write gate's rules read every statement the model may not ([economics.md](economics.md#what-is-never-affected)) | no limit | `[budgets]`, `memhouse budget set` | `budget_never_skips_governance`, `budget_spend_stops_at_cap`, `quota_refuses_writes_only` checks; `budget.set`, `budget.soft_threshold`, `budget.work_deferred`, `budget.tier_lowered`, `budget.cap_reached`, `budget.quota_reached`, `budget.reservation_expired` events |
 | Consolidation of old events: a summary has the access of its sources, passes redaction and the injection screen, goes with the first source that goes or changes, and can be rolled back ([consolidation.md](consolidation.md)) | off | `[consolidation]`, `memhouse consolidate` | `consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once` checks; `memory.consolidate`, `consolidation.refuse`, `consolidation.withdraw`, `consolidation.rollback`, `consolidation.allow` events |
+| The organisation's terms: used only once an administrator approved them, and only for who may read them ([memory-types.md](memory-types.md#taxonomic-memory)) | on | `taxonomic` records | `terms_only_when_approved`, `terms_keep_access` checks |
 | Usage meter per tenant and agent, with no content and no query text ([economics.md](economics.md#the-usage-meter)) | on | `[usage]` | `usage_meter_accurate` check |
 | Content size limit | 20,000 chars | `max_content_chars` | 400 response |
 | Git-aware staleness: a memory about a file that changed is left out of recall until revalidated or revised ([coding.md](coding.md)) | always on, for memories with `code_refs` | — | `code_staleness`, `stale_until_revalidated`, `file_touched_access` checks; `memory.stale` / `memory.fresh` / `memory.revalidate` events |
@@ -845,7 +846,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-122 checks pass on the current release on Postgres; on the Lite profile 117 apply and pass, and 5
+124 checks pass on the current release on Postgres; on the Lite profile 119 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -952,6 +953,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `consolidation_rollback_exact` | a recall that returns a summary and its sources places the summary first and, after its rollback, exactly what it returned before the summary was written; the rollback is audited with who, why and the sources; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and one under a legal hold, also a hold on the agent that wrote a source, are refused; the deletion ledger, applied to the state from before the summary, keeps the same events out, and its later rows allow them again |
 | `consolidation_follows_deletion` | a summary goes with the first source that is forgotten (with a verified certificate), purged by retention or erased by origin; a source that is revised, quarantined or relabelled takes it out of recall at once and the retention pass removes it; under a legal hold neither goes until the release; a summary that alone is held is stored and no longer recalled once a source is deleted |
 | `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
+| `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor named to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; extraction is given a term's name and never its definition; a record of another type with a term's names in its metadata is not a term |
+| `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is told the names of the two open ones only, and no definition, and a session that names no term has the same prompt as without any term; a recall of 2 gives one place to the organisation, for its term or for its best memory, and a recall of 8 two, for both; neither a session note nor an open commitment beside it pushes the named term out of a recall of 2; its replaced definition is in no recall of another subject, also for a time in the past |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 
@@ -1004,9 +1007,6 @@ reviewers don't have to find them:
   chain, whose head you anchor outside the database.
 - **Syslog export is sent in the clear** (TCP or UDP): use a forwarder for TLS, or the OTLP
   endpoint over `https`.
-- **Taxonomic memory is stored and gated, not yet used specially**: term matching arrives in
-  G25. (Procedural memory is promoted on repeated correction and retrieved by task since G19:
-  [memory-types.md](memory-types.md#procedural-memory).)
 - **Staleness is as good as the hashes it is told.** A memory goes stale when a hook or a
   client reports its file with another hash; a file changed where no hook runs (another
   machine, a branch the agent never visits) is noticed when the file is next opened there or

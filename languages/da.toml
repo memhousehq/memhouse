@@ -266,6 +266,7 @@ people = [
   "kollega", "chef", "leder", "team", "hold", "nabo", "fætter", "kusine", "onkel", "tante",
   "bedstemor", "mormor", "farmor", "bedstefar", "morfar", "farfar", "hund", "kat", "kæledyr",
 ]
+defines = ["betyder", "står for", "er"]
 
 [values]
 stop = [

@@ -38,6 +38,7 @@ mod support_checks;
 pub mod synth;
 mod telemetry_checks;
 mod template_checks;
+mod term_checks;
 mod tier_checks;
 mod type_checks;
 

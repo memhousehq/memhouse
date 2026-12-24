@@ -218,6 +218,7 @@ Two kinds of list appear:
 | | `correction`, `preference`, `instruction`, `event` | patterns | |
 | | `instruction_start` | patterns | instruction markers that count only at the start of the statement |
 | `[relations]` | `relationship` | patterns, whole | a statement that relates two things; routed as a relationship |
+| | `defines` | patterns | the words between a term and its definition ("means", "stands for", "is"): what stands before them names a [taxonomic](memory-types.md#taxonomic-memory) record's term |
 | | `people` | words | people and animals a statement can be about |
 | `[values]` | `stop` | words | words that do not count as a word two statements share |
 | | `value_stop` | words | function words left out when two statements are compared |
@@ -237,7 +238,7 @@ Two kinds of list appear:
 | | `number_suffixes` | patterns | what can follow a number that is not an identifier ("1st", "3pm") |
 | `[query]` | `or`, `or_not` | words | "the A or the B"; "or not" |
 | | `between` | patterns, whole | two groups: "between (A) and (B)" |
-| | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles |
+| | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles, also dropped from the name of a term (one that ends with an apostrophe or a hyphen, such as `l['’]`, is joined to its noun) |
 | `[injection]` | `override`, `role_hijack`, `system_prompt`, `memory_directive`, `tool_directive` | patterns, whole | |
 
 Statement markers are joined as `\b(?:a|b|c)\b` and read in this order: speculation,

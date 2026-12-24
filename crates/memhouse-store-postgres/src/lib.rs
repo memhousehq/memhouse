@@ -810,20 +810,35 @@ struct Variant {
     no_session: bool,
     /// The statement also returns each row's vector (near-duplicate removal, ECON-03).
     vectors: bool,
+    /// Not a search: the terms a prepared text names (MEM-03).
+    terms: bool,
+    /// No superseded version, also with `as_of`.
+    current: bool,
 }
 
 impl Variant {
     fn of(q: &SearchQuery) -> Variant {
-        Variant { shared: !q.shared_agents.is_empty(), no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY), vectors: q.with_vectors }
+        Variant {
+            terms: q.terms,
+            current: q.current_only,
+            shared: !q.shared_agents.is_empty(),
+            no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY),
+            vectors: q.with_vectors,
+        }
     }
 }
 
 /// The filters of a recall. The default variant is the statement the guard's baselines were
 /// measured with.
 fn search_filters(v: Variant) -> String {
-    SEARCH_FILTERS
+    let f = SEARCH_FILTERS
         .replace("{AGENT}\n", if v.shared { AGENT_FILTER_SHARED } else { AGENT_FILTER })
-        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER })
+        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER });
+    if v.current {
+        f + "    AND m.status <> 'superseded'\n"
+    } else {
+        f
+    }
 }
 
 /// The single-statement hybrid recall (keyword + vector candidates fused by RRF, section 4.5).
@@ -856,6 +871,9 @@ fn search_sql_with(filtered: bool, v: Variant, ts: &[String]) -> String {
     // sides handle it element by element. With the 120 vectors of a recall of 100 and its
     // reserve that was a fifth of the statement's time on the benchmark machine (G38).
     let emb = if v.vectors { "vector_send(m.embedding)" } else { "NULL::bytea" };
+    if v.terms {
+        return terms_sql(&filters, emb);
+    }
     let sql = format!(
         r#"
 WITH q AS (
@@ -926,6 +944,28 @@ ORDER BY f.score DESC, f.sim DESC NULLS LAST
 "#
     );
     localize(sql, ts)
+}
+
+/// The terms of a subject that a prepared text names (MEM-03), with the parameters and the
+/// columns of the recall statement: it is one more probe under the recall's `UNION ALL`, so a
+/// recall stays one round trip. It reads the subject's taxonomic records alone, which
+/// `mh_memory_subject_idx` finds by status and kind.
+fn terms_sql(filters: &str, emb: &str) -> String {
+    format!(
+        r#"
+SELECT {COLS}, 1.0::float8 AS score, NULL::int AS krk, NULL::int AS vrk, NULL::float8 AS sim, {emb} AS emb, 0 AS probe
+FROM mh_memory m CROSS JOIN LATERAL (
+  SELECT max(octet_length(n #>> '{{}}')) AS len
+  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.metadata -> '{key}') = 'array' THEN m.metadata -> '{key}' ELSE '[]' END) n
+  WHERE jsonb_typeof(n) = 'string' AND strpos($17, ' ' || (n #>> '{{}}') || ' ') > 0
+) name
+WHERE m.tenant = $1 AND m.subject = $2 AND m.kind = 'taxonomic' AND m.status IN ('committed', 'superseded')
+{filters}
+    AND name.len IS NOT NULL
+ORDER BY name.len DESC, m.created_at DESC, m.id LIMIT $15
+"#,
+        key = memhouse_core::terms::KEY
+    )
 }
 
 /// The recall statement for the text-search configurations of the enabled languages. With
@@ -1021,7 +1061,7 @@ struct Probe {
 
 impl Probe {
     fn of(q: &SearchQuery) -> Probe {
-        let use_kw = q.mode != RetrievalMode::Dense;
+        let use_kw = q.mode != RetrievalMode::Dense && !q.terms;
         Probe {
             tsq: if use_kw { or_query(&q.text) } else { String::new() },
             kinds: q.kinds.as_ref().map(|ks| ks.iter().map(|k| k.as_str().to_string()).collect()),

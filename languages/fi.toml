@@ -222,6 +222,7 @@ people = [
   "setä", "eno", "täti", "isoäiti", "mummo", "isoisä", "ukki", "tyttöystävä", "poikaystävä",
   "koira", "koiran", "kissa", "kissan", "lemmikki",
 ]
+defines = ["tarkoittaa", "tarkoittavat", "on", "ovat"]
 
 [values]
 stop = [

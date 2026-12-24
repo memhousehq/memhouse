@@ -804,6 +804,8 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
             shared_agents: vec![],
             with_vectors: false,
             include_stale: false,
+            terms: false,
+            current_only: false,
         };
         let scoped = SearchQuery { scope: Scope { team: Some("support".into()), user: Some("ana".into()), ..Default::default() }, ..probe(RetrievalMode::Hybrid, vec![], None) };
         let variants = [
@@ -921,6 +923,8 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
                 shared_agents: vec![],
                 with_vectors: false,
                 include_stale: false,
+                terms: false,
+                current_only: false,
             };
             let hits = engine.store.search(&q).await?;
             let dist: std::collections::HashMap<Uuid, f64> = brute.iter().map(|(d, id)| (*id, *d)).collect();
@@ -1161,6 +1165,8 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // Consolidation: summaries keep to their sources' access and follow them, a rollback gives
     // the recall of before back, and no event gets two summaries (G25, MEM-06).
     checks.extend(crate::consolidation_checks::run(engine).await);
+    // Taxonomic memory in use: only approved terms, and only for who may read them (G25, MEM-03).
+    checks.extend(crate::term_checks::run(engine).await);
 
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {

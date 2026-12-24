@@ -466,6 +466,22 @@ path from 0.x data other than export and import.
   - The governance suite has 122 checks (117 apply on Lite): `consolidation_keeps_access`,
     `consolidation_rollback_exact`, `consolidation_follows_deletion` and `consolidation_once` are
     new.
+- The organisation's terms are used (`docs/memory-types.md`, "Taxonomic memory").
+  - A recall whose question names an approved `taxonomic` record returns its definition ahead of
+    the ranked memories, marked `"exact": true`: matched by name as whole words, without a model,
+    in the recalled subject and in the policy's org partition. At most 3 terms, and none when `k`
+    is 1.
+  - Fact extraction is told the names of the approved terms a conversation names, never their
+    definitions, and no term with a label or a scope. A conversation that names none is extracted
+    as before.
+  - A term's names are worked out when it is written, from `term` and `aliases` of a structured
+    record or from a definition ("ARR means ..."), in every built-in language, and kept in
+    `metadata.memhouse_term_names_v16`. **Terms written before this version have none: revise them once.**
+  - Language packs have a new optional list, `relations.defines`, and an article in `query.article`
+    may be one that is joined to its noun (`l'`, `il-`).
+  - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
+    `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
+    (`terms_a_text_names` in the conformance kit).
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

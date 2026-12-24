@@ -202,7 +202,9 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    The session date is what a round without a time of its own is read against: in a session
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
    speaker name other than `assistant` is not told from the user's words; such a round is
-   shown no further than the part its vector is made from.
+   shown no further than the part its vector is made from. The organisation's approved
+   [terms](memory-types.md#taxonomic-memory) that the session names are listed by name, without
+   their definitions, except those with a label or a scope.
 3. **Cache:** answers are stored in `mh_llm_cache` under
    sha256(prompt version, model, endpoint, prompt), so a repeated session is never paid for twice.
 4. **Same stages as every write:** each fact is redacted, deduplicated per session, then goes

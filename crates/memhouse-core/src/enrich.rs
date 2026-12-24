@@ -185,6 +185,24 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
     (out, user_chars)
 }
 
+/// What was said in the rounds, as far as [`render`] shows it, without the marks it adds around
+/// it (round numbers, speakers, resolved dates): the text a term is looked for in.
+fn said(rounds: &[Memory], assistant_chars: usize) -> String {
+    let mut out = String::new();
+    for r in rounds {
+        let (text, _) = render(std::slice::from_ref(r), assistant_chars, |_, _| vec![]);
+        for (i, line) in text.lines().skip(1).enumerate() {
+            // A speaker opens the round's text or, for a reply, its own line.
+            let speaker = line.split_once(": ").filter(|(who, _)| if i == 0 { !who.is_empty() && who.split_whitespace().count() <= 3 } else { *who == "assistant" });
+            out.push_str(speaker.map_or(line, |(_, t)| t));
+            out.push('\n');
+        }
+        // A clause ends with the round: no term is made of the end of one and the start of the next.
+        out.push_str(".\n");
+    }
+    out
+}
+
 /// Parse the model's answer: the JSON object in the text. A truncated answer (the model hit its
 /// token limit) still yields every complete fact object before the cut.
 fn parse(text: &str) -> anyhow::Result<Vec<ExtractedFact>> {
@@ -526,7 +544,13 @@ impl Engine {
         let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
-        let prompt = format!("{INSTRUCTIONS}{any_language}\n\nSession date: {date_line}\n\nConversation:\n{text}");
+        // They help a fact keep a name; the session is extracted without them when they cannot be read.
+        let terms = self.terms_for_extraction(job, &said(&rounds, cfg.assistant_chars)).await.unwrap_or_else(|e| {
+            tracing::warn!("enrichment job {} is extracted without the organisation's terms: {e:#}", job.id);
+            vec![]
+        });
+        let glossary = crate::terms::glossary(&terms);
+        let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
         // A tenant at its storage quota has no room for facts: the job waits an hour without
@@ -585,6 +609,44 @@ impl Engine {
         crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", &outcome.tier)], 1.0);
         outcome.facts = self.store_facts(attempt, &rounds, session_time, facts, &extractor).await?;
         Ok((Some(key), outcome))
+    }
+
+    /// The names of the approved terms a session names (MEM-03), of its subject and of the
+    /// organisation's subjects. Never their definitions: what a model is given can come back in a
+    /// fact, which would outlive the term and be read by who may not read it. A name is in the
+    /// session anyway. That it is a term is not: one with a label or a scope is left out.
+    async fn terms_for_extraction(&self, job: &EnrichJob, text: &str) -> anyhow::Result<Vec<String>> {
+        let haystack = crate::terms::haystack(text);
+        if haystack.is_empty() {
+            return Ok(vec![]);
+        }
+        let policy = self.policy_for(&job.tenant).await?;
+        let orgs = policy.policy.recall.org_subjects.iter().filter(|o| **o != job.subject);
+        let subjects: Vec<(bool, &String)> = std::iter::once((false, &job.subject)).chain(orgs.map(|o| (true, o))).collect();
+        let mut limit = crate::terms::EXTRACT_READ;
+        let lists = loop {
+            let probes: Vec<_> = subjects.iter().map(|(_, s)| crate::terms::probe_of(&job.tenant, s, &haystack, limit)).collect();
+            let mut lists = self.store.search_many(&probes).await?;
+            let mut short = false;
+            for l in lists.iter_mut() {
+                let full = l.len() >= limit;
+                l.retain(|h| h.memory.labels.is_empty() && h.memory.scope == crate::types::Scope::default());
+                short |= full && l.len() < crate::terms::EXTRACT_READ;
+            }
+            if !short {
+                break lists;
+            }
+            limit *= 4;
+        };
+        let best = crate::terms::best(subjects.iter().map(|(org, _)| *org).zip(lists).collect(), &haystack, crate::terms::EXTRACT_MAX);
+        let mut out: Vec<String> = vec![];
+        for name in best.iter().filter_map(|h| crate::terms::named(&h.memory, &haystack)) {
+            // Two terms may share a name.
+            if !out.iter().any(|n| n == name) {
+                out.push(name.to_string());
+            }
+        }
+        Ok(out)
     }
 
     /// One extraction by `chat`: from the cache when this prompt was answered before, else a
@@ -898,6 +960,13 @@ mod tests {
             "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
         );
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+        // What a term is looked for in has neither the marks nor the speakers.
+        let talk = [round("user: My round trip.\nassistant: Dates: none."), round("Red Desk: hello")];
+        assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\n.\nhello\n.\n");
+        // Two rounds do not make a term together; one round may, over its own lines.
+        let across = |rounds: &[Memory]| crate::terms::haystack(&said(rounds, 300)).contains(" enterprise account ");
+        assert!(!across(&[round("user: We sell to enterprise"), round("user: Account 5 is closed.")]));
+        assert!(across(&[round("user: Hello"), round("user: One enterprise\naccount is closed.")]));
         // A message stored on its own under a speaker's name is user text, in full.
         let named = round("Caroline: I went to the pride parade last week, it was wonderful.");
         assert_eq!(render(std::slice::from_ref(&named), 10, resolve).0, format!("[round 1]\n{}\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", named.content));

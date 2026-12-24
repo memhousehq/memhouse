@@ -188,6 +188,7 @@ people = [
   "stric", "teta", "tete", "babica", "babice", "dedek", "dedka", "punca", "fant", "pes", "psa",
   "maček", "mačka", "mačke", "ljubljenček",
 ]
+defines = ["pomeni", "pomenijo", "označuje", "je", "so"]
 
 [values]
 stop = [

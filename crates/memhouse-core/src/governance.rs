@@ -1181,6 +1181,8 @@ pub mod evidence {
         ("consolidation_rollback_exact", "MEM-06 (G25)"),
         ("consolidation_follows_deletion", "MEM-06 / GOV-07 / GOV-09 (G25)"),
         ("consolidation_once", "MEM-06 / ECON-06 (G25)"),
+        ("terms_only_when_approved", "MEM-03 (G25)"),
+        ("terms_keep_access", "MEM-03 / GOV-02 (G25)"),
     ];
 
     pub const CONTROLS: &[Control] = &[
