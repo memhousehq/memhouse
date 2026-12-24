@@ -1079,7 +1079,7 @@ Plan for it:
 | Cost | a paid API charges for the characters `--dry-run` shows (≈ 4 per token), once per record and once per second vector. |
 | Memory | with `[embedding.next]`, a process holds both models until the configuration is changed. |
 | Disk | the staging columns double the vector storage until the switch; dropped columns are reclaimed as autovacuum reuses the space, or at once by `VACUUM FULL mh_memory` in a maintenance window. |
-| Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If records keep arriving from old-model writers through 10 passes, the run stops and asks you to stop them; progress is kept. |
+| Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If more than a batch of records keeps arriving from old-model writers through 10 passes, or any through 100, the run stops and asks you to stop them; progress is kept. |
 
 ## Languages
 
