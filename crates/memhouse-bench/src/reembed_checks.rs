@@ -378,6 +378,9 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     let third = stub_engine(base, &url, "stub:g", 256, "", false).await?;
     let trial = reembed::trial(&live, reembed::suites(&live).await?, &empty(live.embedder.clone()).await?, &empty(third.embedder.clone()).await?).await;
     let run = reembed::run(&third, "bench", 32, Some(gate.allow(false)?), |_, _| {}).await;
+    // Nor does a gate that was run for one model let another one in.
+    let elsewhere = reembed::Trial { from: gate.to.clone(), ..gate.clone() };
+    let other = reembed::run(&third, "bench", 32, Some(elsewhere.allow(false)?), |_, _| {}).await;
     let to = reembed::target(&third);
     third.store.reembed_begin(&to).await?;
     let rows = third.store.reembed_pending(None, 1000).await?;
@@ -385,10 +388,12 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     let staged: Vec<ReembedVectors> = rows.iter().zip(vecs).map(|(r, embedding)| ReembedVectors { id: r.id, embedding, alt: None }).collect();
     third.store.reembed_write(&to, &staged).await?;
     let switch = third.store.reembed_cutover(&to, &reembed::SwitchTerms { from: Some(gate.from.clone()), ..Default::default() }).await;
-    let refused = (conflict(trial.map(drop)), conflict(run.map(drop)), conflict(switch.map(drop)));
+    let refused = (conflict(trial.map(drop)), conflict(run.map(drop)), conflict(switch.map(drop)), conflict(other.map(drop)));
     let holds = third.store.embedding_identity().await?.0;
-    if refused != (true, true, true) || holds.as_ref() != Some(&gate.to) {
-        problems.push(format!("against a model the database no longer holds, the gate, the run and the switch were refused: {refused:?}; it holds {holds:?}"));
+    if refused != (true, true, true, true) || holds.as_ref() != Some(&gate.to) {
+        problems.push(format!(
+            "against a model the database no longer holds, the gate, the run and the switch were refused, and a run under another model's gate: {refused:?}; it holds {holds:?}"
+        ));
     }
     if third.store.reembed_cutover(&to, &reembed::SwitchTerms { from: holds, ..Default::default() }).await?.is_some() {
         problems.push("the switch from the model that the database holds was not made".into());
@@ -396,6 +401,6 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     verdict(
         problems,
         format!("{} of {} comparisons past the limit refused", worse.findings().filter(|(_, f)| !f.passed).count(), worse.findings().count()),
-        "two tenants' suites, replayed on empty stores in memory; three changes after the gate refused at the switch, and a gate against a model the database no longer holds",
+        "two tenants' suites, replayed on empty stores in memory; three changes after the gate refused at the switch, and a gate against a model the database no longer holds or for another new one",
     )
 }

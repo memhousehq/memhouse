@@ -243,6 +243,9 @@ pub async fn run(engine: &Engine, actor: &str, batch: usize, gate: Option<Allowe
     if let Some(g) = gate.filter(|g| !g.forced && g.trial.from != from) {
         return Err(baseline_changed(&g.trial.from, Some(&from)));
     }
+    if let Some(g) = gate.filter(|g| !g.forced && g.trial.to != to) {
+        return Err(crate::error::conflict(format!("the database was not switched: the quality gate was run for {}, not for {to}", g.trial.to)));
+    }
     let est = engine.store.reembed_estimate().await?;
     engine.store.reembed_begin(&to).await?;
     let total = est.records;
