@@ -255,6 +255,11 @@ pub struct RunArgs {
     /// The model that writes the summaries; its spend counts against --max-cost-usd
     #[arg(long, default_value = "qwen/qwen3.7-flash")]
     pub consolidate_model: String,
+    /// Summary-model price in USD per million tokens, "prompt,completion" ("0,0" for a model that
+    /// costs nothing). With --max-cost-usd a price has to be known: this one, or the
+    /// configured one of the same model
+    #[arg(long)]
+    pub consolidate_price: Option<String>,
     /// With --qa: build each question's answer prompt and write it to prompts.jsonl in the run
     /// directory, without calling the answer or judge model (free; to see what a reader is given)
     #[arg(long)]
@@ -375,7 +380,7 @@ pub async fn main(cmd: BenchCmd, cfg: Config) -> anyhow::Result<()> {
                 }
             }
             // The summary and report are written, with the count and without quality values.
-            if let Some(refusal) = summary.results.as_ref().and_then(|a| a.refused()) {
+            if let Some(refusal) = summary.results.as_ref().and_then(|a| a.incomplete()) {
                 anyhow::bail!(refusal);
             }
             Ok(())
@@ -546,12 +551,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         cfg.consolidation.enabled = true;
         // By this run alone, on each conversation once its history is stored: all of it is old.
         cfg.consolidation.min_age_days = 0;
-        cfg.consolidation.llm.model = args.consolidate_model.clone();
-        cfg.consolidation.llm.api_key_env = Some(args.llm_key_env.clone());
-        if let Some(b) = &args.llm_base_url {
-            cfg.consolidation.llm.base_url = b.clone();
-        }
-        anyhow::ensure!(!cfg.consolidation.llm.base_url.is_empty(), "--consolidate sends the conversations to a model: name its endpoint with --llm-base-url");
+        cfg.consolidation.llm = summary_model(&cfg.consolidation.llm, &args)?;
+        memhouse_models::consolidation_key(&cfg)?;
     }
     cfg.memory.tenant = "bench".into();
     cfg.memory.recency_weight = 0.0;
@@ -579,8 +580,14 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         engine
     };
     let engine = if args.consolidate {
-        // Priced like the others, so a provider that reports no cost still counts.
-        let chat = memhouse_models::Llm::new(&cfg.consolidation.llm)?.with_price(price(None, &args.consolidate_model)?);
+        // Each item gets a tenant of its own (see `runner::run_item`), and what was set for the
+        // run's tenant would not hold for it.
+        let tenant = &cfg.memory.tenant;
+        anyhow::ensure!(
+            engine.store.policy_active(tenant).await?.is_none() && engine.store.budget_get(tenant).await?.is_none(),
+            "--consolidate runs under the default policy and budget, and the tenant '{tenant}' of this benchmark database has its own: use another --database-url"
+        );
+        let chat = memhouse_models::Llm::new(&cfg.consolidation.llm)?;
         engine.with_consolidation_chat(Some(std::sync::Arc::new(chat)))
     } else {
         engine
@@ -833,6 +840,39 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     Ok((summary, out_dir))
 }
 
+/// The model that writes the summaries of `--consolidate`. `--llm-base-url` names a whole
+/// endpoint: its protocol, its address and its key. Without it the configured endpoint is used
+/// as it is, so one that needs no key is given none.
+fn summary_model(configured: &LlmConfig, args: &RunArgs) -> anyhow::Result<LlmConfig> {
+    let mut llm = configured.clone();
+    if let Some(b) = &args.llm_base_url {
+        llm.provider = args.llm_provider.clone();
+        llm.base_url = b.clone();
+        llm.api_key_env = Some(args.llm_key_env.clone());
+        // Fields for one provider's requests are not another's.
+        if llm.provider != configured.provider {
+            llm.extra = None;
+        }
+    }
+    anyhow::ensure!(!llm.base_url.is_empty(), "--consolidate sends the conversations to a model: name its endpoint with --llm-base-url");
+    // A configured price is that of the configured model at the configured endpoint.
+    let same = args.consolidate_model == configured.model && llm.base_url == configured.base_url;
+    llm.model = args.consolidate_model.clone();
+    let own = configured.input_usd_per_mtok.zip(configured.output_usd_per_mtok).filter(|_| same && args.consolidate_price.is_none());
+    let known = match own {
+        Some(p) => Some(p),
+        None => price(args.consolidate_price.as_deref(), &llm.model)?,
+    };
+    (llm.input_usd_per_mtok, llm.output_usd_per_mtok) = known.unzip();
+    // A provider that reports no cost would let the run pass its limit without a word.
+    anyhow::ensure!(
+        known.is_some() || args.max_cost_usd.is_none(),
+        "--max-cost-usd can't be held without the price of {}: give it as --consolidate-price \"prompt,completion\" (USD per million tokens)",
+        llm.model
+    );
+    Ok(llm)
+}
+
 /// USD per million (prompt, completion) tokens: the explicit flag, else list prices for common
 /// models (by model name, with or without an OpenRouter `vendor/` prefix), else unknown.
 fn price(flag: Option<&str>, model: &str) -> anyhow::Result<Option<(f64, f64)>> {
@@ -863,5 +903,37 @@ mod tests {
         assert!(e.contains("the configured database itself"), "{e}");
         // Another model's file beside it is still its own.
         assert_eq!(bench_database(&beside, "local_other").await.unwrap(), "sqlite:/data/memhouse_bench_local_other.db");
+    }
+
+    /// `--consolidate`: which model gets the conversations, with which key, at which price.
+    #[test]
+    fn the_summary_model_is_the_named_endpoint_or_the_configured_one() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+        let args = |flags: &[&str]| <Cli as clap::Parser>::try_parse_from(["bench", "--consolidate"].iter().chain(flags)).unwrap().run;
+        let default = Config::default().consolidation.llm;
+        let e = summary_model(&default, &args(&[])).unwrap_err().to_string();
+        assert!(e.contains("--llm-base-url"), "{e}");
+        // A named endpoint brings its protocol and its key.
+        let there = args(&["--llm-base-url", "https://api.anthropic.com/v1", "--llm-provider", "anthropic", "--llm-key-env", "A_KEY"]);
+        let llm = summary_model(&default, &there).unwrap();
+        assert_eq!((llm.provider.as_str(), llm.base_url.as_str(), llm.api_key_env.as_deref(), llm.extra), ("anthropic", "https://api.anthropic.com/v1", Some("A_KEY"), None));
+        // The configured endpoint needs no key, and is given none.
+        let local = LlmConfig { base_url: "http://localhost:11434/v1".into(), api_key_env: None, input_usd_per_mtok: Some(0.0), output_usd_per_mtok: Some(0.0), ..default.clone() };
+        let llm = summary_model(&local, &args(&["--max-cost-usd", "1"])).unwrap();
+        assert_eq!((&llm.base_url, llm.api_key_env, llm.input_usd_per_mtok), (&local.base_url, None, Some(0.0)));
+        // A limit needs a price: not the configured one of another model or endpoint.
+        let hosted = ["--llm-base-url", "https://openrouter.ai/api/v1", "--max-cost-usd", "2"];
+        let other = ["--consolidate-model", "other", "--max-cost-usd", "2"];
+        for (configured, flags) in [(&default, &hosted[..]), (&local, &hosted[..]), (&local, &other[..])] {
+            let e = summary_model(configured, &args(flags)).unwrap_err().to_string();
+            assert!(e.contains("--consolidate-price"), "{e}");
+        }
+        let llm = summary_model(&local, &args(&[&hosted[..], &["--consolidate-price", "0.03,0.13"]].concat())).unwrap();
+        assert_eq!((llm.input_usd_per_mtok, llm.output_usd_per_mtok), (Some(0.03), Some(0.13)));
+        assert!(summary_model(&default, &args(&hosted[..2])).is_ok());
     }
 }
