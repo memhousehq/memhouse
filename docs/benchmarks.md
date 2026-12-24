@@ -444,28 +444,11 @@ does not reach it (stop the run instead). Rounds that are too few for a summary,
 was refused, stay without one as in the product, and the report counts them. A run that ends with
 an error removes the conversations it was at, unless `--keep` is given.
 
-**Whether answers get better or worse is not measured yet.** The one paid run (LoCoMo, 24 December
-2026, all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the
-summaries together with the extracted facts before the answer model was called. Its two rounds of
-answers, 83.1 [81.3–84.9] and 83.1 [81.3–85.0], were both given without any summary, so they are
-no comparison. What it does show is retrieval, where the summaries were ranked as in the product:
-
-| | without summaries | with summaries |
-|---|---|---|
-| session/recall_all@5 | 79.9 [77.9–82.0] | 80.9 [78.8–82.7] |
-| session/recall_all@10 | 87.3 [85.7–88.9] | 88.9 [87.3–90.4] |
-| session/ndcg@10 | 79.1 [77.6–80.5] | 80.3 [78.8–81.6] |
-
-317 summaries by `qwen/qwen3.7-flash`, the default, stand for 5,573 rounds; 22 more were not
-usable and not stored, and no call failed. The summaries cost $0.02. A single round is found less
-often with summaries (round/recall_all@10 63.3 instead of 65.5), because a summary takes a place
-in the ranking and counts there as a miss, also when it holds the answer.
-
-The run was made with a build of 22 December. The summariser's prompt is the same since; how
-summaries are marked, stored and withdrawn was changed in review. Other datasets and models were
-not tried, and the summarised rounds stay searchable, so nothing is said about finding what only a
-summary still holds. This run has no directory in `bench-results/`: its report sets the two rounds
-of answers side by side as a result, which they are not. The run that replaces it will have one.
+**What summaries do to answers is not measured yet.** The one paid run (LoCoMo, 24 December 2026,
+all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the summaries
+together with the extracted facts before the answer model was called, so both of its rounds were
+answered without them. None of its figures are given here, and it has no directory in
+`bench-results/`. The run that replaces it will have both.
 
 ## Synthetic timeline suites
 
@@ -714,7 +697,7 @@ memhouse bench run --suite governance
 memhouse bench report bench-results/*                                                   # comparison table
 ```
 
-Unless a result says otherwise, its run directory is in `bench-results/` (summary and report;
+Run directories for every number on this page are in `bench-results/` (summary and report;
 per-question `items.jsonl` files are written locally but not committed).
 
 ## Datasets and models: where they come from and their licences
