@@ -4,6 +4,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
+use memhouse_core::engine::recalls_erased_key;
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::types::*;
 use memhouse_core::Store;
@@ -3249,17 +3250,20 @@ impl Store for PgStore {
         let mut tx = self.pool.begin().await?;
         sqlx::query(governance::TENANT_ERASE_SHARED).bind(&r.tenant).execute(&mut *tx).await?;
         sqlx::query(SUBJECT_LOCK_SQL).bind(&r.tenant).bind(&r.subject).execute(&mut *tx).await?;
-        // The same for the user it was made for, whose erasure has no ledger row of its own: its
-        // deletion request is the mark, stored before anything is removed (`recalls_delete`).
+        // The same for the user it was made for, whose erasure has no ledger row of its own:
+        // `recalls_delete` leaves a mark. What is written before that, it removes.
         if let Some(user) = &r.user {
             sqlx::query("SELECT pg_advisory_xact_lock_shared(7270009, hashtext($1 || chr(31) || $2))").bind(&r.tenant).bind(user).execute(&mut *tx).await?;
+            let erased: Option<String> =
+                sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = $1").bind(format!("state.{}", recalls_erased_key(&r.tenant, user))).fetch_optional(&mut *tx).await?;
+            if erased.map(|at| at.parse::<i64>()).transpose()?.is_some_and(|at| at + 5_000_000 >= r.at.timestamp_micros()) {
+                return Ok(());
+            }
         }
         sqlx::query(
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT $1, $2, $3, $4, $5, $6, $7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $2 AND ((l.scope = 'subject' AND l.subject = $3) OR l.scope = 'tenant') \
                                AND l.at + interval '5 seconds' >= $6) \
-               AND NOT EXISTS (SELECT 1 FROM mh_deletion_request d WHERE d.tenant = $2 AND d.scope = 'user' AND d.value = $5 \
-                               AND (d.status = 'running' OR greatest(d.requested_at + interval '5 seconds', d.completed_at) >= $6)) \
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(r.recall_id)
@@ -3294,9 +3298,20 @@ impl Store for PgStore {
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         // Waits for an explanation of the user's recall that is being written, so that it is
-        // removed here; one written afterwards finds the deletion request (`recall_put`).
+        // removed here; one written afterwards finds the mark (`recall_put`). The mark is the
+        // moment of the erasure itself: a request can be carried out long after it was made, and
+        // stays open while a legal hold keeps some of what it matches.
         if let Some(user) = user {
             sqlx::query("SELECT pg_advisory_xact_lock(7270009, hashtext($1 || chr(31) || $2))").bind(tenant).bind(user).execute(&mut *tx).await?;
+            if older_than_days.is_none() {
+                sqlx::query(
+                    "INSERT INTO mh_meta (key, value) VALUES ($1, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text) \
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                )
+                .bind(format!("state.{}", recalls_erased_key(tenant, user)))
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         let r = sqlx::query("DELETE FROM mh_recall WHERE tenant = $1 AND ($2::text IS NULL OR acting_user = $2) AND ($3::int IS NULL OR at < now() - make_interval(days => $3))")
             .bind(tenant)

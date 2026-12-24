@@ -480,6 +480,7 @@ pub trait Store: Send + Sync {
         Ok(vec![])
     }
     /// Delete recall records of a tenant: all, or one acting user's, or those older than `days`.
+    /// From when it removed all of a user's, `recall_put` stores none of a recall made before.
     async fn recalls_delete(&self, _tenant: &str, _user: Option<&str>, _older_than_days: Option<u32>) -> anyhow::Result<u64> {
         Ok(0)
     }

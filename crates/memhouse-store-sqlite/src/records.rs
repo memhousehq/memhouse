@@ -552,6 +552,9 @@ impl SqliteStore {
         }
         let jobs = rows(c, "SELECT id, cache_key FROM mh_enrich_job WHERE tenant = ?1", params![tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
         drop_jobs(c, &jobs, true)?;
+        // The marks of its users' erasures (`recalls_delete`): the tenant's own is in the ledger. A
+        // hash follows the prefix, so that a tenant whose name goes on after a dot keeps its marks.
+        exec(c, "DELETE FROM mh_meta WHERE substr(key, 1, length(?1)) = ?1 AND length(key) = length(?1) + 64", [format!("state.recalls.erased.{tenant}.")])?;
         Ok((total, true))
     }
 }

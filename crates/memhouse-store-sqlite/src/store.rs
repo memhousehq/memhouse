@@ -9,6 +9,7 @@ use crate::vector::{from_f32_blob, to_bits, to_f32_blob, to_half, Probe};
 use crate::{meta, Ident, SqliteStore, SCHEMA_VERSION};
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
+use memhouse_core::engine::recalls_erased_key;
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind, Session};
 use memhouse_core::intake::AuditEntry;
@@ -1917,19 +1918,19 @@ impl Store for SqliteStore {
 
     #[tracing::instrument(name = "db.recall_put", skip_all, fields(db.system = "sqlite", db.operation = "INSERT"))]
     async fn recall_put(&self, r: &RecallRecord) -> anyhow::Result<()> {
+        let erased = r.user.as_deref().map(|user| format!("state.{}", recalls_erased_key(&r.tenant, user)));
         exec(
             &self.conn_relaxed(),
             // Not after an erasure of its subject or tenant (GOV-07): an explanation of a recall
             // made before one (within five seconds after its ledger row, which covers a recall
             // that read while the erasure was being written) is not stored. The erasure of the
-            // user it was made for has no ledger row of its own: its deletion request, stored
-            // before anything is removed, says the same.
+            // user it was made for has no ledger row of its own: `recalls_delete` leaves a mark.
+            // What is written before that, it removes.
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?2 AND ((l.scope = 'subject' AND l.subject = ?3) OR l.scope = 'tenant') AND l.at + 5000000 >= ?6) \
-               AND NOT EXISTS (SELECT 1 FROM mh_deletion_request d WHERE d.tenant = ?2 AND d.scope = 'user' AND d.value = ?5 \
-                               AND (d.status = 'running' OR max(d.requested_at + 5000000, coalesce(d.completed_at, 0)) >= ?6)) \
+               AND NOT EXISTS (SELECT 1 FROM mh_meta k WHERE k.key = ?8 AND CAST(k.value AS INTEGER) + 5000000 >= ?6) \
              ON CONFLICT (id) DO NOTHING",
-            params![r.recall_id.to_string(), r.tenant, r.subject, r.principal, r.user, us(r.at), json(r)?],
+            params![r.recall_id.to_string(), r.tenant, r.subject, r.principal, r.user, us(r.at), json(r)?, erased],
         )?;
         Ok(())
     }
@@ -1946,7 +1947,21 @@ impl Store for SqliteStore {
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
         let before = older_than_days.map(|d| now().saturating_sub(micros(d as i64 * 86_400)));
-        exec(&self.conn(), "DELETE FROM mh_recall WHERE tenant = ?1 AND (?2 IS NULL OR acting_user = ?2) AND (?3 IS NULL OR at < ?3)", params![tenant, user, before])
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The moment of the erasure itself, which `recall_put` compares with: a request can be
+        // carried out long after it was made, and stays open while a legal hold keeps some of
+        // what it matches.
+        if let (Some(user), None) = (user, before) {
+            exec(
+                &tx,
+                "INSERT INTO mh_meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                [format!("state.{}", recalls_erased_key(tenant, user)), now().to_string()],
+            )?;
+        }
+        let n = exec(&tx, "DELETE FROM mh_recall WHERE tenant = ?1 AND (?2 IS NULL OR acting_user = ?2) AND (?3 IS NULL OR at < ?3)", params![tenant, user, before])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     async fn set_labels(&self, tenant: &str, id: Uuid, labels: &[String]) -> anyhow::Result<bool> {

@@ -22,6 +22,8 @@ const FACT: &str = r#"{"facts": [{"text": "Marzipan is a kitten.", "rounds": [1]
 struct Next {
     /// How long a question takes it.
     asks: std::time::Duration,
+    /// The passages it was given.
+    given: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -35,6 +37,8 @@ impl Embedder for Next {
     async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         if kind == EmbedKind::Query {
             tokio::time::sleep(self.asks).await;
+        } else {
+            self.given.lock().unwrap().extend(texts.iter().cloned());
         }
         Ok(texts
             .iter()
@@ -56,6 +60,20 @@ struct Old {
     at: Mutex<Option<String>>,
     /// How long it goes on for after the switch.
     then: Mutex<std::time::Duration>,
+    /// Right after the switch, erase the subject, or only the last record of a write in the queue
+    /// that has more than one.
+    erase: Mutex<bool>,
+}
+
+async fn erase(path: &Path) -> anyhow::Result<()> {
+    let queued: Option<String> = rusqlite::Connection::open(path)?.query_row("SELECT max(record_ids) FROM mh_intake WHERE status = 'running'", [], |r| r.get(0))?;
+    let ids: Vec<String> = serde_json::from_str(queued.as_deref().unwrap_or("[]"))?;
+    let e = next_engine(path);
+    match &ids[..] {
+        [_, .., last] => assert_eq!(e.store.intake_queue().unwrap().discard(&e.cfg.memory.tenant, ForgetScope::Record, last).await?, 1),
+        _ => assert!(e.forget_by(ForgetRequest { subject: Some(SUBJECT.into()), ..Default::default() }).await?.deleted > 0),
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -69,7 +87,7 @@ impl Embedder for Old {
     async fn embed(&self, texts: &[String], _: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         let due = {
             let mut at = self.at.lock().unwrap();
-            let due = at.as_ref().is_some_and(|a| texts.iter().any(|t| t == a));
+            let due = at.as_ref().is_some_and(|a| texts.iter().any(|t| t.contains(a)));
             if due {
                 *at = None;
             }
@@ -77,6 +95,9 @@ impl Embedder for Old {
         };
         if due {
             assert!(matches!(reembed::run(&next_engine(&self.path), "test", 8, None, |_, _| {}).await?, Outcome::Done(_)));
+            if *self.erase.lock().unwrap() {
+                erase(&self.path).await?;
+            }
             let then = *self.then.lock().unwrap();
             tokio::time::sleep(then).await;
         }
@@ -113,7 +134,7 @@ async fn serving(path: &Path, texts: &[&str], at: &str) -> Engine {
 
 /// The same, with the old model still to be told when to switch.
 async fn serving_as(path: &Path, texts: &[&str], next: Next, cfg: Config) -> (Engine, Arc<Old>) {
-    let old = Arc::new(Old { path: path.into(), at: Mutex::new(None), then: Default::default() });
+    let old = Arc::new(Old { path: path.into(), at: Mutex::new(None), then: Default::default(), erase: Default::default() });
     let store = SqliteStore::open(path, "").unwrap();
     store.migrate(DIM, "test:old").await.unwrap();
     let after = Config { embedding: next_config().embedding, ..cfg.clone() };
@@ -191,7 +212,7 @@ async fn a_recall_an_erasure_overtakes_keeps_no_explanation() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("m.db"), "passage: ").unwrap();
     store.migrate(DIM, "test:next").await.unwrap();
-    let e = Engine::new(Arc::new(store), Arc::new(Next { asks: std::time::Duration::from_millis(500) }), None, next_config());
+    let e = Engine::new(Arc::new(store), Arc::new(Next { asks: std::time::Duration::from_millis(500), ..Default::default() }), None, next_config());
     remember(&e, "Biscuit is a greyhound").await;
     let ask = |subject: &'static str| e.recall(RecallRequest { subject: Some(subject.into()), query: "Biscuit".into(), mode: Some(RetrievalMode::Dense), ..Default::default() });
     let erase = async {
@@ -214,7 +235,7 @@ async fn a_recall_done_again_has_one_retrieval_budget() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
     cfg.memory.recall_timeout_ms = 1500;
-    let (e, old) = serving_as(&dir.path().join("m.db"), &["Biscuit is a greyhound"], Next { asks: std::time::Duration::from_millis(1000) }, cfg).await;
+    let (e, old) = serving_as(&dir.path().join("m.db"), &["Biscuit is a greyhound"], Next { asks: std::time::Duration::from_millis(1000), ..Default::default() }, cfg).await;
     *old.at.lock().unwrap() = Some("Biscuit is a greyhound".into());
     *old.then.lock().unwrap() = std::time::Duration::from_millis(700);
     let r = dense(&e, "Biscuit is a greyhound").await;
@@ -245,6 +266,40 @@ async fn facts_the_switch_falls_into_keep_their_extraction() {
     assert!(found.hits.iter().any(|h| h.memory.content == "Marzipan is a kitten." && h.similarity.unwrap() > 0.99));
 }
 
+/// The next model may be a remote one: what an erasure removed while the old model embedded it is
+/// not sent there by the second try, neither a session's facts nor a queued write.
+#[tokio::test]
+async fn what_was_erased_meanwhile_is_not_given_to_the_next_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.workers = 0;
+    let next = Next::default();
+    let given = next.given.clone();
+    let (e, old) = serving_as(&dir.path().join("facts.db"), &[], next, cfg).await;
+    let said = Message { role: "user".into(), content: "We adopted a kitten called Marzipan.".into(), timestamp: None, id: None };
+    e.ingest(IngestRequest { subject: Some(SUBJECT.into()), session_id: Some("s1".into()), messages: vec![said], wait: true, ..Default::default() }).await.unwrap();
+    (*old.at.lock().unwrap(), *old.erase.lock().unwrap()) = (Some("Marzipan is a kitten.".into()), true);
+    e.enrich_once_for(&e.cfg.memory.tenant, SUBJECT, &Default::default()).await.unwrap();
+    assert_eq!((e.now().embedder.id(), old.at.lock().unwrap().is_none()), ("test:next", true));
+    assert_eq!(*given.lock().unwrap(), Vec::<String>::new());
+
+    let next = Next::default();
+    let given = next.given.clone();
+    let (e, old) = serving_as(&dir.path().join("write.db"), &[], next, config()).await;
+    (*old.at.lock().unwrap(), *old.erase.lock().unwrap()) = (Some("Acme prefers a phone call".into()), true);
+    let messages = ["Acme prefers a phone call.", "My number is on the last invoice."].map(|t| Message { role: "user".into(), content: t.into(), timestamp: None, id: None });
+    e.ingest(IngestRequest { subject: Some(SUBJECT.into()), session_id: Some("s1".into()), messages: messages.into(), ..Default::default() }).await.unwrap();
+    // The first attempt runs in the background; what is left of the write is tried again.
+    assert!(e.settle_subject(None, SUBJECT, std::time::Duration::from_secs(20)).await.unwrap());
+    let kept = e.list(None, Some(SUBJECT.into()), None, 10, 0, false).await.unwrap();
+    assert_eq!((e.now().embedder.id(), old.at.lock().unwrap().is_none()), ("test:next", true));
+    let given = given.lock().unwrap().join("\n");
+    assert!(kept.len() == 1 && kept[0].content.contains("phone call"), "{kept:?}");
+    assert!(given.contains("phone call") && !given.contains("invoice"), "{given}");
+}
+
 /// The write's near-duplicates are looked for after the switch with a vector of the old model:
 /// whatever that comparison says, the write is judged again and kept.
 #[tokio::test]
@@ -265,7 +320,7 @@ async fn an_engine_without_a_next_model_still_refuses() {
     let path = dir.path().join("m.db");
     let store = SqliteStore::open(&path, "").unwrap();
     store.migrate(DIM, "test:old").await.unwrap();
-    let e = Engine::new(Arc::new(store), Arc::new(Old { path: path.clone(), at: Mutex::new(None), then: Default::default() }), None, config());
+    let e = Engine::new(Arc::new(store), Arc::new(Old { path: path.clone(), at: Mutex::new(None), then: Default::default(), erase: Default::default() }), None, config());
     remember(&e, "Biscuit is a greyhound").await;
     assert!(e.handed_over().await.unwrap().is_none());
     reembed::run(&next_engine(&path), "test", 8, None, |_, _| {}).await.unwrap();
