@@ -4084,8 +4084,10 @@ hosted checks; what changed:
     read by someone else, and no comparison of words finds them all; the definitions' use was never
     measured. They are no longer given. Also: the names moved to a key no earlier version's caller
     had a use for; an organisation's term takes one of the organisation's places; the extraction
-    reads on past labelled and scoped terms; a period or the like keeps two words from being one
-    name; joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions
+    reads on past labelled and scoped terms; a period or the like, and the end of a round, keeps
+    two words from being one name; replaced versions of the organisation's records are left out in
+    the stores' own search (`SearchQuery::current_only`), so they take no place of its limit;
+    joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions
     are read.
   - **Not done, not verified.** The benchmark guard was not run. **No real model has been told
     the terms**: whether facts are better for it is not measured. The

@@ -84,6 +84,7 @@ fn query(subject: &str, text: &str, embedding: Option<Vec<f32>>) -> SearchQuery 
         with_vectors: false,
         include_stale: false,
         terms: false,
+        current_only: false,
     }
 }
 

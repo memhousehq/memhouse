@@ -63,6 +63,7 @@ fn dense(tenant: &str, subject: &str, embedding: Vec<f32>, limit: usize) -> Sear
         with_vectors: false,
         include_stale: false,
         terms: false,
+        current_only: false,
     }
 }
 
