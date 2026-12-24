@@ -17,6 +17,30 @@ pub trait Embedder: Send + Sync {
     fn id(&self) -> &str;
     fn dim(&self) -> usize;
     async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>>;
+    /// The same for texts an erasure may remove meanwhile. An embedder that sends them away in
+    /// several requests, or sends one again after a failure, overrides it and asks `may` before
+    /// each: the default asks once.
+    async fn embed_while(&self, texts: &[String], kind: EmbedKind, may: &dyn MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
+        may.check().await?;
+        self.embed(texts, kind).await
+    }
+}
+
+/// Whether texts may still be given to a model ([`Embedder::embed_while`]).
+#[async_trait]
+pub trait MaySend: Send + Sync {
+    /// An error when they may not, for instance because what they were taken from is erased.
+    async fn check(&self) -> anyhow::Result<()>;
+}
+
+/// Texts that nothing takes back.
+pub struct Always;
+
+#[async_trait]
+impl MaySend for Always {
+    async fn check(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
