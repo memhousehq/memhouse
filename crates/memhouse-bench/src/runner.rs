@@ -96,8 +96,6 @@ pub struct QaSetup {
     pub answer_steps: usize,
     /// The answer model has to search in its first turn.
     pub search_first: bool,
-    /// Facts are given with the person's own words from their source rounds.
-    pub own_words: bool,
     /// Stop the run once this much has been spent (USD); costs without a known price count as 0.
     pub max_cost_usd: Option<f64>,
     /// Spend so far in micro-dollars, shared by all workers.
@@ -417,11 +415,6 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                 // Asked again after the facts recall: if that was the degraded one, the run
                 // will be refused, and this question's answer and judgement are not paid for.
                 let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
-                let mut rounds = std::collections::HashMap::new();
-                if setup.own_words {
-                    let ids: Vec<uuid::Uuid> = hits.iter().filter(|h| is_fact(h)).flat_map(|h| memhouse_core::pack::sources(&h.memory)).collect();
-                    rounds = engine.store.get_many(&engine.cfg.memory.tenant, &ids).await?.into_iter().map(|m| (m.id, m)).collect();
-                }
                 let (sys, user) = answer_prompt(
                     q,
                     &hits,
@@ -429,7 +422,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                     setup.answer_facts,
                     setup.prompt_version,
                     r.plan.as_ref(),
-                    &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds, sources: setup.own_words.then_some(&rounds) },
+                    &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
                 );
                 if refused {
                     None
@@ -448,7 +441,7 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
                         let given =
                             hits.iter().filter(|h| is_fact(h)).take(setup.answer_facts).chain(hits.iter().filter(|h| !is_fact(h)).take(setup.answer_k)).map(|h| h.memory.id);
                         let search = crate::agent::Search { engine, subject: &subject, reference_time: q.date, rerank: spec.rerank };
-                        let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds, sources: None };
+                        let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
                         let (a, why) = crate::agent::ask(&setup.answer, &sys, &user, given, setup.answer_steps, setup.search_first, &search, &how, |u| setup.charge(u)).await?;
                         if why.is_some() && degraded.is_none() {
                             spec.degraded.fetch_add(1, Ordering::Relaxed);

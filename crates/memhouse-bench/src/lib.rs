@@ -274,10 +274,6 @@ pub struct RunArgs {
     /// With --answer-steps: the answer model has to search at least once, whatever the question
     #[arg(long)]
     pub search_first: bool,
-    /// With --answer-prompt 3: a fact whose conversation round is not among the excerpts is given
-    /// with the person's own words from it
-    #[arg(long)]
-    pub own_words: bool,
     /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
@@ -632,7 +628,6 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             prompt_version: args.answer_prompt,
             answer_steps: args.answer_steps,
             search_first: args.search_first,
-            own_words: args.own_words,
             max_cost_usd: args.max_cost_usd,
             spent_micro_usd: Default::default(),
             dry_run: match args.qa_dry_run {
@@ -679,7 +674,6 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
-            own_words: args.own_words,
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),
         },

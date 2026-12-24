@@ -1855,7 +1855,7 @@ impl Engine {
             format,
             &subject,
             &mut cut,
-            &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds, sources: None },
+            &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds },
         );
         let audit = policy.policy.recall.audit_reads.then(|| {
             let returned = serde_json::json!({ "returned": hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() });

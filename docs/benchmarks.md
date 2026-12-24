@@ -271,8 +271,8 @@ identical LoCoMo runs differ on 65 of 1,540 verdicts but only 0.2 points in tota
 #### Why the LongMemEval_S score will be measured again
 
 Found on 23 December 2026: the premise check in the answer instructions (since answer prompt 2, so
-in the runs of 1 and 28 November) gives examples of similar things that are not the same, and they
-quote details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
+in the runs of 1 and 28 November) gave examples of similar things that are not the same, and they
+quoted details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
 football, a Senior Software Engineer and a Software Engineer Manager, a train and a bus. The
 instructions should not have seen the test, so the score is not fully clean. Those four questions
 alone account for at most 0.8 points; what the examples did for other questions is unknown until
@@ -474,8 +474,16 @@ that extracts them was not available).
 - **Tried and not kept: telling the model to answer when the parts of an answer are there**
   (commit 1a2c1b1). 209 again; 15 wrong refusals against 18 and 14 in the two runs without it, so
   nothing beyond chance, for 130 more tokens in every prompt.
-- **A stronger model** (`gpt-6.3-astra`, 25 questions only): 21 right, against 22 and 20 for
-  `gpt-6-luna` on the same ones. Too few to tell. `--questions <ids>` runs chosen questions, to
+- **Tried and not kept: more of the original words** (24 December, two runs each, commit b30a35f).
+  Facts given with the sentence they were read from: 209 and 204 right (−1.0 points against the
+  two plain runs, 95% interval −3.8 to +1.6), for 24% more input tokens. `--answer-k 20`, twice the
+  excerpts: 199 and 205 (−2.8, −6.0 to +0.2), for 53% more. The model passed over items it now had
+  in the person's own words.
+- **A stronger model reads the same context better.** Of the 26 questions that `gpt-6-luna` got
+  wrong three times, `gpt-6.3-astra` got 15 right and `gpt-6-luna`, asked once more, 1. On a sample
+  of 25 questions the two were level (21, against 22 and 20). Reading the 26 (one reader's
+  judgement): in about 11 a fact or excerpt was missing, wrong or easy to overlook, 4 were plain
+  misreadings, and in 11 the answer key or the judge is doubtful. `--questions <ids>` runs chosen questions, to
   look into errors that every run makes; its result is never a score.
 - **The judge.** `gpt-6-luna` as judge marked 4 to 6 refusals per run as right because their
   explanation held the answer.
