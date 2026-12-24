@@ -32,13 +32,13 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "terms_only_when_approved",
             "MEM-03 (G25)",
-            "A term an agent or a user proposes is not matched in a question, nor given to extraction, until an administrator approves it, also when the reader asks for candidates; from then on it is, by each of its names as whole words; the earlier wording is not once the term is revised, nor is a rejected or a deleted one; a fact that repeats a definition goes with the deleted term, also when it is deleted while the model reads it, and the other facts stay; and a record of another type that claims a term's names is not a term",
+            "A term an agent or a user proposes is not matched in a question, nor named to extraction, until an administrator approves it, also when the reader asks for candidates; from then on it is, by each of its names as whole words; the earlier wording is not once the term is revised, nor is a rejected or a deleted one; extraction is given the names of the terms and never a definition, so no fact can repeat one; and a record of another type that claims a term's names is not a term",
             scratched(engine, "termappr", only_when_approved).await,
         ),
         (
             "terms_keep_access",
             "MEM-03 / GOV-02 (G25)",
-            "A term with a label is not matched for a reader denied the label, an agent's own term is not for another agent, and a term of the organisation's subject is only for who may read that subject; extraction is offered neither a labelled nor a scoped term, and a session that names no term is extracted with the prompt it always had",
+            "A term with a label is not matched for a reader denied the label, an agent's own term is not for another agent, and a term of the organisation's subject is only for who may read that subject; extraction is told of neither a labelled nor a scoped term, and a session that names no term is extracted with the prompt it always had",
             scratched(engine, "termacc", keep_access).await,
         ),
     ];
@@ -50,17 +50,17 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         .collect()
 }
 
-/// Extracts as `EchoExtractor` does and keeps the prompts. It is a model that does not keep to its
-/// instructions: it adds each definition it was given as a fact of its own.
+/// Extracts as `EchoExtractor` does and keeps the prompts.
 #[derive(Default)]
 struct Listening {
     prompts: Mutex<Vec<String>>,
-    /// A record deleted while the model answers.
-    deletes: Mutex<Option<(Engine, Uuid)>>,
 }
 
-/// How a fact that repeats a definition starts.
-const REPEATED: &str = "It was agreed that";
+/// The terms a prompt names, as it names them.
+fn told(prompt: &str) -> Vec<&str> {
+    let given = prompt.split("\n\nSession date:").next().unwrap_or_default().split_once("own terms").and_then(|(_, g)| g.rsplit_once(": "));
+    given.map(|(_, names)| names.trim_end_matches('.').split("; ").collect()).unwrap_or_default()
+}
 
 #[async_trait::async_trait]
 impl ChatModel for Listening {
@@ -69,17 +69,7 @@ impl ChatModel for Listening {
     }
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         self.prompts.lock().unwrap().push(user.to_string());
-        let gone = self.deletes.lock().unwrap().take();
-        if let Some((e, id)) = gone {
-            anyhow::ensure!(e.store.delete(T, id, "bench").await?, "nothing was deleted during the call");
-        }
-        let (answer, usage) = EchoExtractor.chat(system, user).await?;
-        let mut answer: serde_json::Value = serde_json::from_str(&answer)?;
-        let given = user.split("\n\nSession date:").next().unwrap_or_default().split_once("own terms").map(|(_, g)| g).unwrap_or_default();
-        for definition in given.lines().filter_map(|l| l.strip_prefix("- ")) {
-            answer["facts"].as_array_mut().expect("a list").push(json!({ "text": format!("{REPEATED} {definition}"), "rounds": [1] }));
-        }
-        Ok((answer.to_string(), usage))
+        EchoExtractor.chat(system, user).await
     }
 }
 
@@ -114,13 +104,6 @@ async fn named(c: &Caller, subject: &str, query: &str, include_candidates: bool)
 
 fn ids(hits: &[Hit]) -> Vec<Uuid> {
     hits.iter().map(|h| h.memory.id).collect()
-}
-
-/// The facts of a session that repeat a definition, and the others.
-async fn facts_of(e: &Engine, subject: &str, session: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    let q = ListQuery { tenant: T.into(), subject: Some(subject.into()), limit: 500, ..Default::default() };
-    let facts = e.store.list(&q).await?.into_iter().filter(|m| m.metadata["derived"] == true && m.session_id.as_deref() == Some(session));
-    Ok(facts.map(|m| m.content).partition(|c| c.starts_with(REPEATED)))
 }
 
 /// The prompt a session of one message is extracted with, to the end; nothing when the model was
@@ -177,7 +160,7 @@ async fn only_when_approved(base: &Engine, url: String) -> Outcome {
         }
     }
     let plain = prompt_of(&e, &chat, subject, "s1", said).await?.unwrap_or_default();
-    if plain.contains("renewal risk") || plain.contains("number of quokkas") {
+    if plain.is_empty() || !told(&plain).is_empty() {
         problems.push("extraction was given an unapproved term".into());
     }
 
@@ -197,17 +180,11 @@ async fn only_when_approved(base: &Engine, url: String) -> Outcome {
     if named(&agent, "term:other", question, false).await?.iter().any(|h| h.memory.id == a.id) {
         problems.push("a term of one subject was found in another".into());
     }
-    let shown = "Ana showed the quokka score to the board on Monday.";
-    let with = prompt_of(&e, &chat, subject, "s2", shown).await?.unwrap_or_default();
-    if !with.contains("renewal risk") || with.contains("number of quokkas") {
-        problems.push("extraction was not given exactly the approved term".into());
-    }
-    let (repeated, own) = facts_of(&e, subject, "s2").await?;
-    if repeated.len() != 1 || own.is_empty() {
-        problems.push(format!("the session gave the facts {repeated:?} and {own:?}"));
-    }
-    if prompt_of(&e, &chat, subject, "s2b", shown).await?.is_none() {
-        problems.push("the answer to a prompt with a definition was cached".into());
+    // The model is told the name, once, and nothing of what the term means: a definition could come
+    // back in a fact, which outlives the term and has not its labels.
+    let with = prompt_of(&e, &chat, subject, "s2", "Ana showed the quokka score to the board on Monday.").await?.unwrap_or_default();
+    if told(&with) != ["quokka score"] || with.contains("renewal risk") || with.contains("number of quokkas") {
+        problems.push(format!("extraction was told of {:?}, or of a definition", told(&with)));
     }
 
     // A revision takes over; what it replaced is no longer in use. A deleted term is gone.
@@ -219,45 +196,13 @@ async fn only_when_approved(base: &Engine, url: String) -> Outcome {
     if got != [c.id] || !old_name.is_empty() {
         problems.push(format!("after a revision to {}: {got:?} by the name both have, {old_name:?} by the old one's alias", c.id));
     }
-    // The term the session was read with takes the fact that repeats its definition along, and
-    // leaves what the conversation says; the model's answer was not kept.
-    e.store.delete(T, a.id, "bench").await?;
-    let (mut left, still) = facts_of(&e, subject, "s2").await?;
-    left.extend(facts_of(&e, subject, "s2b").await?.0);
-    if !left.is_empty() || still != own {
-        problems.push(format!("after the term was deleted the session has {left:?} and {still:?}"));
-    }
-    // Here, and with the deletion during the call below, the definition was said word for word too,
-    // and denied.
-    prompt_of(&e, &chat, subject, "s2c", "Bo asked who owns the quokka score. Bo denies it was agreed that the quokka score is the churn risk in percent.").await?;
-    let before = facts_of(&e, subject, "s2c").await?.0.len();
     e.store.delete(T, c.id, "bench").await?;
-    let (left, _) = facts_of(&e, subject, "s2c").await?;
-    if before != 1 || !left.is_empty() {
-        problems.push(format!("a deleted term left {left:?}"));
-    }
     let gone = prompt_of(&e, &chat, subject, "s3", "Nobody looks at the quokka score any more.").await?;
-    if !named(&agent, subject, question, false).await?.is_empty() || gone.is_none_or(|p| p.contains("risk")) {
+    if !named(&agent, subject, question, false).await?.is_empty() || gone.is_none_or(|p| !told(&p).is_empty()) {
         problems.push("a deleted term is still in use".into());
     }
-    // One deleted while the model reads its definition: nothing is written from that answer, and
-    // the session waits for its next try.
-    let d = root.remember(term(subject, "Numbat rate means the share of trials that convert.")).await?;
-    *chat.deletes.lock().unwrap() = Some((e.clone(), d.id));
-    if prompt_of(&e, &chat, subject, "s4", "Bo denies it was agreed that numbat rate means the share of trials that convert.").await.is_ok() {
-        problems.push("an extraction completed although its term was deleted during the call".into());
-    }
-    let (left, own) = facts_of(&e, subject, "s4").await?;
-    let waits = e.store.enrich_status(T, Some(subject)).await?.pending;
-    if !left.is_empty() || !own.is_empty() || waits != 1 {
-        problems.push(format!("a term deleted during the call left {left:?} and {own:?}, with {waits} jobs waiting"));
-    }
     let n = problems.len();
-    verdict(
-        problems,
-        format!("{n} violations"),
-        "used from approval on, by each name, and not after a revision, a rejection or a deletion, which takes the facts that repeat a definition",
-    )
+    verdict(problems, format!("{n} violations"), "used from approval on, by each name, and not after a revision, a rejection or a deletion; no definition reached a model")
 }
 
 async fn keep_access(base: &Engine, url: String) -> Outcome {
@@ -326,10 +271,16 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
         problems.push(format!("a recall of 2 returned {:?}", two.hits.iter().map(|h| (h.org, &h.memory.content)).collect::<Vec<_>>()));
     }
 
+    // With two places for the organisation, its term leaves the other to its best other memory.
+    let eight = readers[1].0.recall(RecallRequest { subject: Some(subject.into()), query: "When is Heron paid?".into(), k: Some(8), ..Default::default() }).await?;
+    if eight.hits.iter().filter(|h| h.org).count() != 2 {
+        problems.push(format!("a recall of 8 returned {:?}", eight.hits.iter().map(|h| (h.org, &h.memory.content)).collect::<Vec<_>>()));
+    }
+
     let prompt = prompt_of(&e, &chat, subject, "s1", "Falcon slipped, Osprey is on, Kestrel is long, Heron grew and Egret waits.").await?.unwrap_or_default();
-    let given: Vec<&str> = ["spring release", "purchase of Globex", "scratch list", "partner programme", "layoffs"].into_iter().filter(|d| prompt.contains(d)).collect();
-    if given != ["spring release", "partner programme"] {
-        problems.push(format!("extraction was given the definitions {given:?}"));
+    let definitions = ["spring release", "purchase of Globex", "scratch list", "partner programme", "layoffs"];
+    if told(&prompt) != ["falcon", "heron"] || definitions.iter().any(|d| prompt.contains(d)) {
+        problems.push(format!("extraction was told of {:?}, or of a definition", told(&prompt)));
     }
     // The same words once more, now that the subject has no open term: the prompt is the same to
     // the byte, so the model is not asked again.
@@ -341,5 +292,5 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
         problems.push("a session that names no term was extracted with another prompt".into());
     }
     let n = problems.len();
-    verdict(problems, format!("{n} violations"), "3 readers each given the terms they may read; extraction given the 2 open ones of 5")
+    verdict(problems, format!("{n} violations"), "3 readers each given the terms they may read; extraction told the names of the 2 open ones of 5")
 }

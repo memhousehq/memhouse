@@ -74,23 +74,12 @@ model:
   subject's own before the organisation's. The reader's labels, scopes, grants, tags and `as_of`
   apply as to any memory. Terms are looked for as part of question analysis, so not with
   `"analyze": false`, and not when the request asks for attributes with `exact`.
-- **In a session.** When facts are [extracted](architecture.md#enrichment-asynchronous-llm-fact-extraction-optional) from a conversation, the terms it
-  names are given to the model with their definitions (at most 20, each up to 300 characters), so
-  it keeps the term and understands it. A definition is the record's text, with the `meaning` of a
-  structured record when the text does not give it. A fact can be read by everyone who may read the
-  subject, so a term with a label or a scope is never given to the model. **Label a definition
-  that not every reader of every subject may know.** A session that names no term is extracted
-  with the prompt it always had.
-
-**Deleting a term** deletes what extraction may have taken from its definition. A fact that does not
-stand in the conversation word for word ("The user" it begins with and a resolved date it ends
-with aside), or that has a word of a definition besides the term's name, is tied to every term the model was given: they are listed in its `source_ids`, with
-the rounds, and in `term_ids`. This errs on the side of deletion, so a fact the model merely put in
-other words goes too; the conversation stays, and so does a fact that quotes it and says nothing of
-what the term means. The model's answer is not cached when it was given a
-definition, and a term deleted while the model reads it makes the session be read again without
-it. Erasing the whole subject that holds the organisation's terms does not reach facts of other
-subjects: delete its terms one by one first. Revising a term leaves the facts as they are.
+- **In a session.** When facts are [extracted](architecture.md#enrichment-asynchronous-llm-fact-extraction-optional) from a conversation, the model is
+  told which of its words are the organisation's terms (at most 20), so that a fact keeps them as
+  they are. **It is told the names only, never what they mean**: a definition given to a model can
+  come back in a fact, which would outlive the term and be read by who may not read the term. A
+  term with a label or a scope is not told at all. A session that names no term is extracted with
+  the prompt it always had.
 
 **What a term is called** is worked out when it is written, and kept in
 `metadata.memhouse_term_names_v16` (the server's: what a caller puts there is replaced):
@@ -112,8 +101,9 @@ everyday word ("IT", "US") matches only in capitals.
 A period, `?`, `!` or `;` between two words keeps them from being one name; the periods of "U.S."
 or of an initial do not.
 
-A term written before the version that added this has no names, whatever its metadata holds, also
-when it is approved later: revise it once.
+A term written before the version that added this has no names, also when it is approved later:
+revise it once. (Earlier versions kept any metadata a caller sent. If one sent this key, its names
+are used until the term is revised.)
 
 ## Procedural memory
 
