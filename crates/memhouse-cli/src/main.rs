@@ -803,7 +803,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if agents.is_empty() {
                 println!("No supported agents detected. Use e.g. `memhouse connect cursor --print`.");
             }
-            let mut subject = subject;
+            // One connect at a time: each ends the keys before its own, and two at once could end
+            // the one the other has just written.
+            let _alone = if print { None } else { Some(connect::one_at_a_time()?) };
+            let (mut subject, named) = (subject.clone(), subject.is_some());
             let root = if local {
                 let here = std::env::current_dir()?;
                 let repo = memhouse_server::hook::find_repo(&here).ok_or_else(|| anyhow::anyhow!("--local connects a git repository, and {} is not in one", here.display()))?;
@@ -882,6 +885,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 // that install them they are left as they are, with the key they need now.
                 if !print && hook::key_file_of(&cfg_path, a, place.as_deref()).exists() {
                     hook::write_key_file(&cfg_path, a, place.as_deref(), &key)?;
+                    if named && !(hooks || conversations) {
+                        println!("  Hooks installed earlier keep the subject they were installed with; give --hooks or --conversations again to change it");
+                    }
                 }
                 if written {
                     made.replaced(&eng).await?;

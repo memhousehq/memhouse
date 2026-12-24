@@ -12,8 +12,8 @@
 //! The answer is kept in the file too before anything else is tried. What could not be
 //! delivered stays there, one entry per turn, and is sent unchanged after the next turn, up to
 //! [`MAX_TURNS`]. Sending a turn again is safe: `ingest` keeps one round of the same words per
-//! session. The file belongs to one destination ([`Spool`]): a session that goes on after its
-//! repository was connected to another subject or installation starts another.
+//! session. The file belongs to one subject and installation, and each turn in it to the
+//! database it was said to ([`Spool`]): what was kept for one never goes to another.
 //!
 //! Hook input formats (looked up on 24 December 2026), JSON on stdin with `session_id` and `cwd`:
 //! - Claude Code (code.claude.com/docs/en/hooks): `UserPromptSubmit` with `prompt`, `Stop`
@@ -50,6 +50,8 @@ const LOCK: &str = ".lock";
 /// One turn of a session: what the user typed and, once it has ended, the agent's answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Turn {
+    /// [`Spool::store`] when the prompt was sent.
+    store: String,
     prompts: Vec<Message>,
     answer: Option<Message>,
     /// Nothing is added to a turn that has ended, so that sending it again sends the same words.
@@ -62,8 +64,12 @@ pub struct Spool {
     pub dir: PathBuf,
     /// Whose memory the conversations are.
     pub subject: String,
-    /// The installation or server they are for.
+    /// The installation or server they are for: the configuration's path or the server's URL.
     pub destination: String,
+    /// The database behind it, without its credentials. A configuration can be pointed at
+    /// another one, and a turn said to the first is not sent there. Not needed by
+    /// [`turn_ended`], so that an answer is kept also when the configuration cannot be read.
+    pub store: String,
 }
 
 impl Spool {
@@ -151,6 +157,9 @@ pub fn prompt_sent(spool: &Spool, input: &Value) -> anyhow::Result<()> {
     tidy(&spool.dir);
     let mut turns = read(&file)?;
     let prompt = message("user", prompt);
+    if let Some(other) = turns.last_mut().filter(|t| !t.ended && t.store != spool.store) {
+        other.ended = true;
+    }
     match turns.last_mut().filter(|t| !t.ended) {
         // The turn before was interrupted: it has no end of its own.
         Some(open) => {
@@ -158,7 +167,7 @@ pub fn prompt_sent(spool: &Spool, input: &Value) -> anyhow::Result<()> {
             let over = open.prompts.len().saturating_sub(MAX_PROMPTS);
             open.prompts.drain(..over);
         }
-        None => turns.push(Turn { prompts: vec![prompt], answer: None, ended: false }),
+        None => turns.push(Turn { store: spool.store.clone(), prompts: vec![prompt], answer: None, ended: false }),
     }
     write(&file, &turns)
 }
@@ -195,7 +204,7 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
         read(&file)
     };
     let mut refused: Vec<String> = vec![];
-    while let Some(turn) = waiting()?.into_iter().next().filter(|t| t.ended) {
+    while let Some(turn) = waiting()?.into_iter().find(|t| t.ended && t.store == spool.store) {
         let sent = turn.clone();
         let request = IngestRequest {
             subject: Some(spool.subject.clone()),
@@ -211,7 +220,11 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
         let why = answer["error"].as_str().unwrap_or("no message");
         match status {
             200 => {
-                let left_out = serde_json::from_value::<IngestResult>(answer).map(|r| r.refused).unwrap_or(0);
+                // An answer that was cut off says nothing about the turn; sent again, a round
+                // that was stored is not stored twice.
+                let receipt = serde_json::from_value::<IngestResult>(answer)
+                    .map_err(|_| before(anyhow::anyhow!("MemHouse's answer could not be read; the turn is kept for the next time")))?;
+                let left_out = receipt.refused;
                 if left_out > 0 {
                     refused.push(format!("the policy refuses {left_out} round(s)"));
                 }
@@ -223,8 +236,8 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
         // another hook may have delivered the same turn.
         let _lock = locked(&spool.dir)?;
         let mut turns = read(&file)?;
-        if turns.first() == Some(&sent) {
-            turns.remove(0);
+        if let Some(i) = turns.iter().position(|t| *t == sent) {
+            turns.remove(i);
             write(&file, &turns)?;
         }
     }
@@ -256,7 +269,7 @@ mod tests {
         async fn post(&self, path: &str, body: &Value) -> anyhow::Result<(u16, Value)> {
             assert_eq!(path, "/v1/ingest");
             self.1.lock().unwrap().push(body.clone());
-            Ok((self.0.lock().unwrap().pop().expect("an answer"), json!({"error": "no"})))
+            Ok(self.0.lock().unwrap().pop().map(|status| (status, if status == 200 { json!(IngestResult::default()) } else { json!({"error": "no"}) })).expect("an answer"))
         }
     }
 
@@ -271,7 +284,7 @@ mod tests {
     }
 
     fn spool(dir: &Path, subject: &str) -> Spool {
-        Spool { dir: dir.into(), subject: subject.into(), destination: "/home/ada/.memhouse/config.toml".into() }
+        Spool { dir: dir.into(), subject: subject.into(), destination: "/home/ada/.memhouse/config.toml".into(), store: "sqlite:/home/ada/.memhouse/memhouse.db".into() }
     }
     async fn end(api: &Api, spool: &Spool, input: &Value) -> anyhow::Result<()> {
         turn_ended(spool, input)?;
@@ -344,7 +357,7 @@ mod tests {
             async fn post(&self, _: &str, _: &Value) -> anyhow::Result<(u16, Value)> {
                 *self.1.lock().unwrap() += 1;
                 prompt_sent(self.0, &prompt("s", "and now the tests"))?;
-                Ok((200, json!({})))
+                Ok((200, json!(IngestResult::default())))
             }
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -372,6 +385,44 @@ mod tests {
         assert_eq!(words(api.sent(0)), ["for the other", "yes"]);
         end(&api, &shop, &stop("s", "late")).await.unwrap();
         assert_eq!(words(api.sent(1)), ["for the shop", "kept before anything is opened"]);
+    }
+
+    #[tokio::test]
+    async fn what_was_said_to_one_database_is_not_sent_to_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = spool(tmp.path(), "repo:shop");
+        let second = Spool { store: "sqlite:/srv/other.db".into(), ..spool(tmp.path(), "repo:shop") };
+        prompt_sent(&first, &prompt("s", "one")).unwrap();
+        // The configuration cannot be read when the turn ends: its answer is kept.
+        assert!(turn_ended(&Spool { store: String::new(), ..spool(tmp.path(), "repo:shop") }, &stop("s", "first")).unwrap());
+        prompt_sent(&first, &prompt("s", "interrupted")).unwrap();
+        let api = Api::new(&[200, 200, 200]);
+        prompt_sent(&second, &prompt("s", "two")).unwrap();
+        end(&api, &second, &stop("s", "second")).await.unwrap();
+        assert_eq!(api.1.lock().unwrap().len(), 1);
+        assert_eq!(words(api.sent(0)), ["two", "second"]);
+        end(&api, &first, &stop("s", "late")).await.unwrap();
+        assert_eq!((words(api.sent(1)), words(api.sent(2))), (vec!["one".into(), "first".into()], vec!["interrupted".into()]));
+        assert_eq!(files(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_was_cut_off_does_not_count_as_stored() {
+        struct CutOff;
+        #[async_trait::async_trait]
+        impl Transport for CutOff {
+            async fn post(&self, _: &str, _: &Value) -> anyhow::Result<(u16, Value)> {
+                Ok((200, Value::Null))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let shop = spool(tmp.path(), "repo:shop");
+        prompt_sent(&shop, &prompt("s", "one")).unwrap();
+        turn_ended(&shop, &stop("s", "first")).unwrap();
+        assert!(deliver(&CutOff, &shop, &stop("s", ""), "claude-code", false).await.unwrap_err().to_string().contains("kept"));
+        let api = Api::new(&[200]);
+        end(&api, &shop, &stop("s", "")).await.unwrap();
+        assert_eq!(words(api.sent(0)), ["one", "first"]);
     }
 
     #[test]

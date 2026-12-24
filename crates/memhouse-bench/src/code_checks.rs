@@ -1352,7 +1352,7 @@ async fn hooks_in(e: &Engine, repo: &std::path::Path, s: &mut Suite) -> anyhow::
     let sent = json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "UserPromptSubmit", "prompt": words("hookprompt", 1) });
     let ended =
         json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "Stop", "last_assistant_message": words("hookanswer", 1) });
-    let spool = memhouse_server::turns::Spool { dir: turns, subject: subj.into(), destination: "bench".into() };
+    let spool = memhouse_server::turns::Spool { dir: turns, subject: subj.into(), destination: "bench".into(), store: "bench".into() };
     memhouse_server::turns::prompt_sent(&spool, &sent)?;
     memhouse_server::turns::turn_ended(&spool, &ended)?;
     let refused = memhouse_server::turns::deliver(&api(&reader_key), &spool, &ended, "claude-code", true).await;

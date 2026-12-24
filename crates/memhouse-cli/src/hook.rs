@@ -154,7 +154,7 @@ fn key_of(reach: &Reach) -> anyhow::Result<String> {
     Ok(key)
 }
 
-async fn transport(cfg_path: &Option<PathBuf>, reach: &Reach) -> anyhow::Result<Box<dyn Transport>> {
+async fn transport(cfg_path: &Option<PathBuf>, reach: &Reach, loaded: Option<memhouse_core::Config>) -> anyhow::Result<Box<dyn Transport>> {
     let key = key_of(reach)?;
     if let Some(url) = &reach.url {
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_millis(reach.timeout_ms)).build()?;
@@ -162,7 +162,11 @@ async fn transport(cfg_path: &Option<PathBuf>, reach: &Reach) -> anyhow::Result<
     }
     let path = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
     anyhow::ensure!(path.exists(), "no configuration at {}: run `memhouse up`, or give --url for a running server", path.display());
-    let engine = memhouse_server::build_engine(memhouse_core::Config::load(Some(&path))?, false).await?;
+    let cfg = match loaded {
+        Some(cfg) => cfg,
+        None => memhouse_core::Config::load(Some(&path))?,
+    };
+    let engine = memhouse_server::build_engine(cfg, false).await?;
     // No background worker runs here: what the hook's requests count is written at exit.
     crate::metered(&engine);
     Ok(Box::new(hook::InProcess { api: memhouse_server::Embedded::request_only(engine), key }))
@@ -191,7 +195,7 @@ async fn file_hook(cfg_path: &Option<PathBuf>, event: HookEvent, a: &FileArgs, f
     let opts = HookOpts { subject: a.subject.clone(), paths: a.paths.clone(), query: a.query.clone(), cwd: None };
     // Before anything is opened: most tool calls are about no file of a repository.
     let Some(asked) = hook::touched(event, input.as_ref(), &opts).await? else { return Ok(format.nothing().to_string()) };
-    let api = transport(cfg_path, &a.reach).await?;
+    let api = transport(cfg_path, &a.reach, None).await?;
     hook::run_asked(api.as_ref(), &asked, format).await
 }
 
@@ -204,14 +208,15 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
     // Beside the key the hook was given, in the directory only the user can read.
     let keys = a.key_file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| memhouse_core::config::home_dir().join("hook-keys"));
     let config = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
-    // The database is part of it: a configuration that is pointed at another one is another
-    // installation, and what was said to the first does not go there.
-    let destination = match &a.url {
-        Some(url) => url.clone(),
-        None => format!("{}\u{1f}{}", std::fs::canonicalize(&config).unwrap_or(config.clone()).display(), memhouse_core::Config::load(Some(&config))?.database.url),
-    };
-    let spool = turns::Spool { dir: keys.join("turns"), subject, destination };
+    let destination = a.url.clone().unwrap_or_else(|| std::fs::canonicalize(&config).unwrap_or(config.clone()).display().to_string());
+    // Read once: the database a turn is kept for is the one that is opened. Without its
+    // credentials, so that a new password is not another database.
+    let loaded = a.url.is_none().then(|| memhouse_core::Config::load(Some(&config))).transpose();
+    let store = loaded.as_ref().ok().and_then(|cfg| cfg.as_ref()).map(|cfg| memhouse_server::migrate::redact(&cfg.database.url)).unwrap_or_default();
+    let spool = turns::Spool { dir: keys.join("turns"), subject, destination, store };
     if !ended {
+        // Without a configuration nobody can say where the prompt may go: it is not kept.
+        loaded?;
         return turns::prompt_sent(&spool, &input);
     }
     // Kept before anything is opened: an installation that does not open loses no answer.
@@ -219,7 +224,7 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
         return Ok(());
     }
     let reach = Reach { url: a.url.clone(), key_file: a.key_file.clone(), key: a.key.clone(), timeout_ms: a.timeout_ms };
-    let api = transport(cfg_path, &reach).await?;
+    let api = transport(cfg_path, &reach, loaded?).await?;
     turns::deliver(api.as_ref(), &spool, &input, format.harness(), a.url.is_none()).await
 }
 
@@ -257,7 +262,7 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
             let work = async {
                 let dir = repo.clone().unwrap_or(std::env::current_dir()?);
                 let repo = hook::find_repo(&dir).ok_or_else(|| anyhow::anyhow!("{} is not in a git repository", dir.display()))?;
-                let api = transport(cfg_path, reach).await?;
+                let api = transport(cfg_path, reach, None).await?;
                 hook::run_post_commit(api.as_ref(), &repo, subject.as_deref(), from.as_deref(), to).await
             };
             (within(reach.timeout_ms, work).await, Format::Text, reach.timeout_ms)
@@ -343,7 +348,9 @@ pub fn key_file_of(cfg_path: &Option<PathBuf>, agent: &str, place: Option<&Path>
         Some(other) => format!("{agent}-{}.key", short(&other)),
         None => format!("{agent}.key"),
     };
-    memhouse_core::config::home_dir().join("hook-keys").join(name)
+    // Absolute, also when MEMHOUSE_HOME is not: a hook runs in the directory of its session.
+    let file = memhouse_core::config::home_dir().join("hook-keys").join(name);
+    std::path::absolute(&file).unwrap_or(file)
 }
 
 /// Write a key for the hooks to read: a file of the user's alone, in a directory of the

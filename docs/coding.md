@@ -231,8 +231,9 @@ memhouse hook post-commit  [--repo DIR] [--from REV] [--to REV] [--subject S]
 memhouse hook install-git  [--repo DIR] [--agent NAME | --key-file FILE] [--print]
 
 Reaching MemHouse (all hooks):
-  --url URL        a running server (or MEMHOUSE_URL); without it the installation named by
-                   --config is opened in this process
+  --url URL        a running server; without it the installation named by --config is opened in
+                   this process. MEMHOUSE_URL sets it for the file and git hooks, not for
+                   prompt-sent and turn-ended
   --key-file FILE  the agent's API key (or MEMHOUSE_HOOK_KEY); a hook never uses another key
   --timeout-ms N   give up after this long (default 10,000)
 ```

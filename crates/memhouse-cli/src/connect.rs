@@ -111,18 +111,33 @@ pub fn keep_out_of_git(root: &Path, file: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Wait for another `memhouse connect` of this installation to end. Until the file returned here
+/// is dropped, no other one starts.
+// `File::lock` is in Rust 1.89, and the workspace needs 1.94; clippy.toml names an older level.
+#[allow(clippy::incompatible_msrv)]
+pub fn one_at_a_time() -> anyhow::Result<std::fs::File> {
+    let dir = memhouse_core::config::home_dir();
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join("connect.lock");
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&file).with_context(|| format!("opening {}", file.display()))?;
+    lock.lock().with_context(|| format!("locking {}", file.display()))?;
+    Ok(lock)
+}
+
 /// The copy of a configuration's earlier content, left beside it.
 fn backup_of(file: &Path) -> PathBuf {
     file.with_extension(format!("{}.memhouse.bak", file.extension().and_then(|e| e.to_str()).unwrap_or("json")))
 }
 
 /// Write a configuration that holds a key, with a copy of the earlier content beside it. All
-/// of it is the user's alone, also when the file was there with wider permissions.
+/// of it is the user's alone, also when the file was there with wider permissions. When it
+/// cannot be written the earlier content is put back: an error means that no new key is in it.
 fn write_config(file: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if file.exists() {
+    let earlier = if file.exists() { Some(std::fs::read(file)?) } else { None };
+    if earlier.is_some() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -139,7 +154,14 @@ fn write_config(file: &Path, text: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(0o600);
     }
-    open.open(file).and_then(|mut f| f.write_all(text.as_bytes())).with_context(|| format!("writing {}", file.display()))
+    let written = open.open(file).and_then(|mut f| f.write_all(text.as_bytes()));
+    if written.is_err() {
+        let _ = match earlier {
+            Some(text) => std::fs::write(file, text),
+            None => std::fs::remove_file(file),
+        };
+    }
+    written.with_context(|| format!("writing {}", file.display()))
 }
 
 pub struct Launch {
