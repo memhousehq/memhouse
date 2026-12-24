@@ -193,6 +193,7 @@ people = [
   "sesternica", "strýko", "ujo", "teta", "tety", "babka", "babička", "dedko", "pes", "psa",
   "mačka", "mačky", "miláčik",
 ]
+defines = ["znamená", "znamenajú", "označuje", "je", "sú"]
 
 [values]
 stop = [

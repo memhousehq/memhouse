@@ -1,23 +1,26 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# Architecture (local profile)
+# Architecture
 
-This is the first implemented slice of the design. It covers the
-Standard-profile shape (one binary, customer's Postgres) running locally. Everything is built so
-that the Scale profile can replace adapters, not rewrite the engine (TR-CORE-01).
+How MemHouse is built: one binary with one engine, on your own Postgres (the Standard profile) or
+on a single SQLite file (the [Lite profile](lite.md)). Everything is built so that the planned
+Scale profile can replace adapters, not rewrite the engine (TR-CORE-01).
 
 ## Components
 
 | Component | Where | Notes |
 |---|---|---|
 | Engine | `memhouse-core::Engine` | One implementation of write gate, routing, ranking, supersession, deletion and audit events. Every transport (REST, MCP stdio, MCP HTTP, CLI, benchmark) calls it. |
-| Store adapter | `memhouse-store-postgres` | Implements the `Store` trait. Sharded Postgres and an embedded store can be added behind the same trait. |
-| Model adapters | `memhouse-models` | `Embedder` / `Reranker` traits: local ONNX (offline), any OpenAI-compatible endpoint. |
+| Store adapters | `memhouse-store-postgres`, `memhouse-store-sqlite` | Two implementations of the `Store` trait: Postgres + pgvector (Standard) and one SQLite file (Lite). Sharded Postgres can be added behind the same trait. |
+| Model adapters | `memhouse-models` | `Embedder` / `Reranker` traits: local ONNX (offline), any OpenAI-compatible endpoint. `ChatModel` for enrichment: any OpenAI-compatible or Anthropic endpoint, or [your own subscription](subscriptions.md). |
+| Context providers | `memhouse-providers` | The sync engine, the connectors (HubSpot, Zendesk, Salesforce, Shopify) and the [importers](importers.md) ([below](#context-providers)). |
 | Gateway | `memhouse-server` | axum REST and MCP-over-HTTP, bearer-key auth, the [admin console](console.md)'s pages and session. |
 | MCP stdio | `memhouse-server::mcp` | JSON-RPC 2.0, protocol 2025-06-18 (also accepts 2025-03-26 and 2024-11-05). |
 | Validation tool | `memhouse-bench` | Public datasets, governance gates, statistics, reports. |
+| Conformance kits | `memhouse-conformance` | One test suite per adapter type, and the profile suite ([conformance.md](conformance.md)). |
 
 ## Data model
 
+This is the Postgres layout; the Lite store holds the same [logical schema](schema.md) in SQLite.
 One table, `mh_memory`, holds every kind of memory. Key columns:
 
 - `tenant`, `subject`: the partition. Every query filters on both, so recall never leaves the subject.
@@ -38,6 +41,14 @@ Supporting tables:
 - `mh_intake`: the write pipeline's queue (schema v6): redacted proposals until the insert stage, then only their ids and outcome until pruned.
 - `mh_structured`: the queryable rows of structured records, answered by exact query (HYB-02).
 - `mh_grant`: grants that let one agent read another agent's agent-scoped records (INT-06, schema v7).
+- `mh_code_ref`, `mh_link`: the files a record depends on, and links between subjects.
+- `mh_principal`, `mh_api_key`, `mh_signing_key`, `mh_session`: who may call, and the console's sessions.
+- `mh_policy_spec`, `mh_policy_activation`, `mh_template_install`, `mh_eval_suite`, `mh_eval_run`: a tenant's policy versions, installed template, evaluation suites and their runs.
+- `mh_enrich_job`, `mh_llm_cache`, `mh_recall`: the enrichment queue and cache, and the stored explanation of each recall.
+- `mh_provider`, `mh_external_id`: configured context providers, and which record holds which outside fact (schema v13).
+- `mh_usage`, `mh_usage_storage`, `mh_tenant_budget`, `mh_budget_period`, `mh_budget_reservation`: the usage meter and tenant budgets ([economics.md](economics.md), schema v15).
+
+[schema.md](schema.md#postgres-mapping) lists every table.
 
 ### Memory types
 
@@ -191,7 +202,9 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    The session date is what a round without a time of its own is read against: in a session
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
    speaker name other than `assistant` is not told from the user's words; such a round is
-   shown no further than the part its vector is made from.
+   shown no further than the part its vector is made from. The organisation's approved
+   [terms](memory-types.md#taxonomic-memory) that the session names are listed by name, without
+   their definitions, except those with a label or a scope.
 3. **Cache:** answers are stored in `mh_llm_cache` under
    sha256(prompt version, model, endpoint, prompt), so a repeated session is never paid for twice.
 4. **Same stages as every write:** each fact is redacted, deduplicated per session, then goes
@@ -257,8 +270,6 @@ they map a file to `remember` and `ingest` calls and report what they could not 
 ## Not built yet (from the plan)
 
 - Relationship-based authorizer and access-policy decision register (ACC, D-01..D-07)
-- Plain-language policy compiler
-- Embedded store for the Lite profile
 - Sharded Scale profile and Temporal workflows
 
 The adapter traits are where these attach.

@@ -43,6 +43,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[providers]`](#providers): scheduling and limits of context-provider syncs
 - [`[templates]`](#templates-template-packages): trusted signing keys and the registry of template packages
 - [`[usage]`](#usage): the usage meter
+- [`[consolidation]`](#consolidation): summaries of old events
 - [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
@@ -74,6 +75,7 @@ request_dimensions = false           # provider = openai: send dimensions = dim
 timeout_secs = 60                    # provider = openai: per request
 max_retries = 3                      # provider = openai: after 429, 5xx or connection errors
 # cache_dir = "/var/lib/memhouse/models"
+# [embedding.next]                   # the model to change to, with the same keys; none by default
 
 [rerank]
 enabled = false
@@ -195,6 +197,19 @@ max_records = 0                      # 0 = no limit
 max_bytes = 0                        # 0 = no limit
 unpriced_call_usd = 0.01             # reserved for a call whose price is not configured
 reservation_timeout_secs = 900
+
+[consolidation]
+enabled = false
+window = ""                          # UTC, such as "01:00-05:00"; empty = at any time
+interval_secs = 900
+min_age_days = 90                    # an event is summarised this long after it was stored
+min_records = 5
+batch_records = 20                   # events per summary, one model call
+max_input_chars = 24000
+max_summary_chars = 1200
+
+[consolidation.llm]                  # as [enrich.llm]; base_url and api_key_env have no default
+model = "qwen/qwen3.7-flash"
 ```
 
 ---
@@ -216,7 +231,8 @@ separate migrate step. The database user needs `CREATE` rights on first start, o
 ## `[embedding]`
 
 The embedding model and dimension are **fixed per database**. MemHouse stores them in `mh_meta`
-and refuses to start with a different model. To change models, run `memhouse reembed` (in place,
+and refuses to start with a different model. To change models, name the new one in
+`[embedding.next]` and run `memhouse reembed` (in place,
 [operations](operations.md#changing-the-embedding-model)), or export and import into a new
 database, which embeds everything with the new model.
 
@@ -237,6 +253,7 @@ database, which embeds everything with the new model.
 | `sha256` | none | Local models: a table of file name to the expected SHA-256 at that revision (`"onnx/model.onnx" = "…"`). A file with a hash is checked when it is downloaded and when a process first loads it, and refused on a mismatch; a file without one is used with a warning. |
 | `cache_dir` | `$MEMHOUSE_HOME/models` | Where model files are downloaded. |
 | `query_prefix`, `passage_prefix` | BGE query instruction / none | Some models need prefixes (`nomic`: `search_query: ` and `search_document: `). |
+| `next` | none | A table with the same keys: the model to change to. `memhouse reembed` embeds every memory with it, and a process that has it takes over with it by itself, without a restart, when the database is switched; a recall the switch falls into is done again within its `recall_timeout_ms` ([operations](operations.md#changing-the-embedding-model)). It must be another model, not only another dimension or prefix. The process holds both models in memory until the table is moved to `[embedding]`. |
 
 Example: Ollama embeddings.
 
@@ -281,8 +298,9 @@ memhouse init --database-url postgres://… --embedding openai --model text-embe
 ```
 
 **Local or remote?** The local model needs no network and no account, but it is the biggest
-part of MemHouse's memory: about 160 MB per model session at load, 380–610 MB at peak while
-embedding (the store itself stays near 16 MB in the Lite spike, ADR 0002). On a small machine,
+part of MemHouse's memory: a command that loads it peaked at about 850 MB with one model session
+and 1.6 GB with four ([measured on Lite](lite.md#footprint-and-performance)); without a local
+model the Lite process stays near 53 MB. On a small machine,
 point `[embedding]` at an API (or an Ollama on another host) and MemHouse loads no model at all.
 Each text is then sent to that endpoint, so choose one your data is allowed to go to.
 
@@ -579,7 +597,7 @@ reverse.
 |---|---|---|
 | `redact` | `secret, card, ssn, iban` | also available: `email`, `phone`, `ip` |
 | `quarantine_injection` | true | instruction-like content is stored as `quarantined` and never recalled |
-| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels can only be set through `memhouse import` today; the write API doesn't take them yet. |
+| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels are set on a write (`labels` of `remember`, `revise` and `ingest`) or later with [`POST /v1/labels`](api.md). |
 | `audit_reads` | false | write a `memory.recall` audit event for every recall |
 | `episodic_retention_days` | 0 | purge conversation rounds older than this many days, with the facts and caches derived from them (0 = keep). The built-in default is to keep: an upgrade never starts deleting stored conversations by itself ([the decision](governance.md#retention)). Retention per type and per scope is set in a [policy](policy.md#retention-per-type-and-scope). |
 | `max_content_chars` | 20000 | longer `remember` content is rejected; longer ingest rounds are truncated |
@@ -720,11 +738,28 @@ At a cap the service defers consolidation, then stops using the large model, the
 model; it never skips a governance step
 ([what is never affected](economics.md#what-is-never-affected)).
 
+## `[consolidation]`
+
+[Consolidation](consolidation.md) summarises old episodic memory in batches (MEM-06, ECON-05).
+Off by default: it sends stored content to a model.
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `false` | run the scheduled job in `memhouse serve`, and allow `memhouse consolidate run`. Off, nothing is sent to the model |
+| `window` | `""` | the hours the job may start batches in, in UTC: `01:00-05:00`, also over midnight (`22:00-04:00`). Empty: at any time |
+| `interval_secs` | 900 | seconds between two passes while the window is open; at least 1. A pass that ended at its limit of 25 batches is followed by the next at once |
+| `min_age_days` | 90 | how many days after it was stored an event is summarised |
+| `min_records` | 5 | the fewest events one summary is written for; at least 2 |
+| `batch_records` | 20 | the most events one summary is written for (one model call); not below `min_records` |
+| `max_input_chars` | 24000 | the most characters of events sent in one call. When even `min_records` events are longer, each is cut to its share |
+| `max_summary_chars` | 1200 | the length a summary is asked to stay under. An answer more than twice as long is not stored |
+| `llm` | `qwen/qwen3.7-flash` | the model, a table with the keys of [`[enrich.llm]`](#enrich), its own defaults (`max_tokens` 1000) and prices. It is an API endpoint: the `provider` values that use a personal subscription are refused. `base_url` has no default and must be set to enable the job; `api_key_env` has none either, and without it no key is sent. With the job enabled, `memhouse serve` and `memhouse consolidate run` stop if it names a variable that isn't set |
+
 ## `[siem]`
 
 `memhouse serve` sends every audit event to a SIEM within seconds of its being written
 (GOV-15): as CEF over syslog, as OTLP logs, or both. Events hold identifiers, counts and hashes,
-never memory content. See [operations.md](operations.md#siem-export) for the formats and what
+and any reason a person typed, such as a reviewer's for a rejection; MemHouse puts no memory content in them. See [operations.md](operations.md#siem-export) for the formats and what
 happens when a receiver is down.
 
 | Key | Default | Notes |
@@ -774,17 +809,20 @@ docker run --rm -p 7077:7077 \
   -e MEMHOUSE_BIND=0.0.0.0:7077 \
   -e MEMHOUSE_API_KEY=$(openssl rand -hex 24) \
   -e MEMHOUSE_ENRICH=1 -e OPENAI_API_KEY=$OPENROUTER_KEY \
-  memhouse:latest serve
+  ghcr.io/memhousehq/memhouse:2.0.0-rc.3 serve
 ```
 
-(There is no published image yet; [operations.md](operations.md#container-image) shows a Dockerfile.)
+(2.0.0-rc.3 is a pre-release; [install.md](install.md#container-image) has the image's tags and how to verify it.)
 
 ## Templates
 
 A template sets how subjects are named, the redaction set, recency and the guidance text an agent
 receives over MCP `initialize`. Apply one with `memhouse up --template support` or
 `memhouse init --template sales …`. That writes `template`, `default_subject`, `recency_weight`
-and `redact` into the file, and you can edit them afterwards.
+and `redact` into the file, and you can edit them afterwards. Running `memhouse up --template`
+again keeps and prints a `default_subject` or `recency_weight` that is not what the file's
+template wrote. The `redact` list gains the template's categories and loses none, also when you
+change to a template with fewer: remove the ones you don't want by hand.
 
 A template can also be **installed for a tenant** as a versioned, signed package, with its
 policy, its evaluation suites and a history that can be rolled back: `memhouse template

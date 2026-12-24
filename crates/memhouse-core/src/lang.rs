@@ -153,6 +153,10 @@ pub struct Relations {
     /// not the user's.
     #[serde(default)]
     pub people: Vec<String>,
+    /// Patterns: the words between a term and its definition ("means", "stands for", "is"). What
+    /// stands before them names a taxonomic record's term (MEM-03).
+    #[serde(default)]
+    pub defines: Vec<String>,
 }
 
 /// The words that compare two statements' values (corrections and value updates, QUAL-01).
@@ -268,7 +272,8 @@ pub struct Query {
     /// Patterns: the question words a question starts with, dropped from a sub-query.
     #[serde(default)]
     pub lead: Vec<String>,
-    /// Patterns: leading articles and possessives, dropped from a sub-query.
+    /// Patterns: leading articles and possessives, dropped from a sub-query and from the name of a
+    /// term. One that ends with an apostrophe or a hyphen is joined to its noun.
     #[serde(default)]
     pub article: Vec<String>,
 }
@@ -414,6 +419,7 @@ pub struct Pack {
     pub(crate) instruction: Option<Regex>,
     pub(crate) event: Option<Regex>,
     pub(crate) relationship: Option<Regex>,
+    pub(crate) defines: Option<Regex>,
     pub(crate) time: TimeRules,
     pub(crate) query: QueryRules,
     pub(crate) injection: Vec<(&'static str, Regex)>,
@@ -470,6 +476,8 @@ impl std::fmt::Debug for Languages {
 
 /// The share of the winner's evidence at which another language is still a contender.
 const CONTENDER: f32 = 0.5;
+/// How a pattern of an article that is written as one with its noun ends (`query.article`).
+const JOINED: [&str; 4] = ["['’]", "'", "’", "-"];
 /// The evidence (points) and the lead over the runner-up that make a detection sure.
 const SURE_EVIDENCE: f32 = 2.0;
 const SURE_LEAD: f32 = 1.5;
@@ -695,6 +703,8 @@ impl Pack {
         };
         let relationship = c.any("relations.relationship", &file.relations.relationship);
         c.words("relations.people", &file.relations.people);
+        let defines = c.patterns("relations.defines", &file.relations.defines);
+        let defines = (!defines.is_empty()).then(|| Regex::new(&format!(r"(?i)\s(?:{})\b", defines.join("|"))).ok()).flatten();
         let v = &file.values;
         for (path, list) in [("values.stop", &v.stop), ("values.value_stop", &v.value_stop), ("values.identifier", &v.identifier), ("values.quantity", &v.quantity)] {
             c.words(path, list);
@@ -730,6 +740,7 @@ impl Pack {
             instruction,
             event,
             relationship,
+            defines,
             time,
             query,
             injection,
@@ -844,7 +855,14 @@ impl Pack {
             between,
             clause: (!clause.is_empty()).then(|| Regex::new(&format!(r"(?i)\s+(?:{})\s+", clause.join("|"))).ok()).flatten(),
             lead: (!lead.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\b\s*", lead.join("|"))).ok()).flatten(),
-            article: (!article.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\s+", article.join("|"))).ok()).flatten(),
+            article: {
+                // An article written as one with its noun ("l'azienda", "il-kelb") has no space
+                // after it.
+                let (joined, apart): (Vec<String>, Vec<String>) = article.into_iter().partition(|a| JOINED.iter().any(|end| a.ends_with(end)));
+                let forms: Vec<String> =
+                    [(apart, r"\s+"), (joined, r"\s*")].iter().filter(|(l, _)| !l.is_empty()).map(|(l, after)| format!("(?:{}){after}", l.join("|"))).collect();
+                (!forms.is_empty()).then(|| Regex::new(&format!("(?i)^(?:{})", forms.join("|"))).ok()).flatten()
+            },
         }
     }
 

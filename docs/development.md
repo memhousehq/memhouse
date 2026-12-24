@@ -30,7 +30,7 @@ extend it with a new store, model, transport, governance rule, template or data 
 flowchart BT
     core[memhouse-core<br/>engine · types · config · gate · query · enrich · templates · traits]
     pg[memhouse-store-postgres<br/>Store impl · DDL · hybrid SQL · audit chain]
-    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · LLM client]
+    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · chat models, ChatGPT sign-in, agent CLIs]
     server[memhouse-server<br/>axum REST · MCP stdio + HTTP · admin console]
     bench[memhouse-bench<br/>datasets · runner · metrics · governance suite · reports]
     cli[memhouse-cli<br/>the memhouse binary: up · init · connect · doctor · …]
@@ -63,6 +63,9 @@ replace the defaults without touching the engine.
 | `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries; `event_dates`, the rules that resolve a statement's relative time phrases to the day, week, month or year they name |
 | `core/src/pack.rs` | the last steps of a recall: scoring by policy weights, near-duplicate removal, the token budget, rendering (plain, Markdown, XML, and the `context` block with the answer instructions) |
 | `core/src/enrich.rs` | enrichment workers, prompt, robust JSON parsing, cost tracking |
+| `core/src/consolidation.rs` | consolidation of old events: the pass, the prompt, what is refused, rollback, the schedule and its job ([consolidation.md](consolidation.md)). Store side: `store-postgres/src/consolidation.rs`, `store-sqlite/src/consolidation.rs` (the links, the triggers); checks: `bench/src/consolidation_checks.rs` |
+| `core/src/reembed.rs`, `handover.rs` | changing the embedding model ([operations.md](operations.md#changing-the-embedding-model)): the gate, the backfill and the switch; the second engine a process carries for `[embedding.next]`, and when it takes over. Checks: `bench/src/reembed_checks.rs` |
+| `core/src/terms.rs` | taxonomic memory in use: the names of a term, a text in the form they are looked for in, the terms an extraction prompt names ([memory-types.md](memory-types.md#taxonomic-memory)). Store side: the `terms` probe of `search_many`; checks: `bench/src/term_checks.rs` |
 | `core/src/economics.rs` | the usage meter (counters in memory, the flush, the estimates of tokens and turns avoided), tenant budgets and quotas (limits, periods, the decision on a reservation, the stages), `ModelGate`, the one way to a chat model (reserve, call, settle, meter), and the usage report ([economics.md](economics.md)). Store side: `store-postgres/src/economics.rs`, `store-sqlite/src/economics.rs`; checks: `bench/src/economics_checks.rs` |
 | `core/src/templates.rs`, `template_pkg.rs`, `template_install.rs` | the five built-in templates as embedded packages (`core/templates/<name>/`); the package format, its digest, Ed25519 signatures and the local registry; install, upgrade and rollback for a tenant ([templates.md](templates.md)) |
 | `core/src/config.rs` | every config key, its default and its environment override |
@@ -72,7 +75,7 @@ replace the defaults without touching the engine.
 | `core/src/commitment.rs` | commitments held until fulfilled (TPL-02, TR-TPL-05): what a writer may state and what is the server's in `metadata.commitment`, the gate's hold, the changes (fulfil, expire, reopen, accept) each with its audit event, the engine's settle operation for a connector event and the expiry pass ([policy.md](policy.md#commitments-held-until-fulfilled)) |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (118 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (126 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -186,7 +189,7 @@ another repository.
 ### The benchmark guard
 
 ```bash
-memhouse bench guard              # tier 1: free, ~2 min
+memhouse bench guard              # tier 1: free, a few minutes
 memhouse bench guard --tier 2     # adds cached enrichment
 ```
 
@@ -232,20 +235,18 @@ A recall, from the HTTP handler to Postgres and back:
 ```mermaid
 sequenceDiagram
     participant H as server::recall
+    participant C as Caller::recall
     participant E as Engine::recall
     participant Q as query::analyze
     participant M as Embedder
-    participant S as Store::search
+    participant S as Store::search_many
     participant R as Reranker
-    H->>E: RecallRequest (actor from header)
+    H->>C: RecallRequest, principal of the key
+    C->>E: authorized: tenant, scope, denied labels
     E->>Q: query, reference_time
     Q-->>E: QueryPlan {windows, subqueries}
     E->>M: embed(query, Query)
-    par main probe
-        E->>S: SearchQuery {windows: []}
-    and window probe (if windows)
-        E->>S: SearchQuery {windows}
-    end
+    E->>S: all probes in one statement (main, and one per window)
     S-->>E: fused hits per probe
     E->>E: fuse probes (window_weight, window_top)
     opt rerank enabled
@@ -256,9 +257,11 @@ sequenceDiagram
     E-->>H: RecallResult {hits, timings, plan}
 ```
 
-Writes go `server::remember` → `Engine::remember` → `gate::screen` → `Store::find_by_hash` →
-`Engine::embed_passages` (embedding cache) → `Store::nearest` → `Store::insert` →
-`Store::audit`.
+Writes go `server::remember` → `Caller::remember` (authorize) → `Engine::remember` (redact, exact
+duplicate) → `IntakeQueue`, which is when the caller gets its answer; then the pipeline in
+[`intake.rs`](../crates/memhouse-core/src/intake.rs) gates, routes and embeds the proposal, and
+`Store::apply_intake` writes the records, the supersessions and the audit events in one transaction
+([architecture.md](architecture.md#write-path)).
 
 ## Extension points
 
@@ -463,9 +466,9 @@ that file read every built-in package and compile its policy.
 
 ### Feed data from other systems (context providers)
 
-A plugin system for context providers (HubSpot, Salesforce, Zendesk, Shopify) is designed but not
-built yet. Until it ships, the supported pattern is a **sync job** that writes through the public
-API. That way imported records pass the same gate and audit as everything else.
+For HubSpot, Zendesk, Salesforce and Shopify, use the [context providers](providers.md) that ship.
+For another system, [add a provider](#add-a-context-provider), or run a **sync job** of your own
+that writes through the public API. That way imported records pass the same gate and audit as everything else.
 
 ```mermaid
 flowchart LR
@@ -519,9 +522,8 @@ for deal in fetch_changed_deals(since=state["cursor"]):          # your CRM clie
     STATE.write_text(json.dumps(state))
 ```
 
-The planned plugin interface will move this loop into the server: a `ContextProvider` adapter
-with cursor-based `pull`, an id map kept in Postgres, and a scheduler. The rules above are the
-contract it will follow, so sync jobs written now will port across directly.
+A context provider does the same inside the server: cursor-based `pull`, the id map in the store and
+a scheduler, under the same rules. Move a job to a provider when it needs those.
 
 ## Change the API
 

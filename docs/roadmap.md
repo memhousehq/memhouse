@@ -4,9 +4,9 @@
 | Field | Value |
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
-| Date | 13 November 2026 |
+| Date | 13 November 2026; progress as of 23 December 2026 |
 | Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
-| Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
+| Product version | 2.0.0, not released yet; the pre-release 2.0.0-rc.3 is published (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
 starts with a `/goal` line that can be pasted as is. Goals run in order: each one assumes the
@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 118 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 126 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -54,7 +54,8 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   by policy version and the profile advisor; session login with a cookie script cannot read,
   a CSRF token, a Content-Security-Policy without inline script or style, and a CORS origin
   allow-list that is empty by default;
-- packaging and a release pipeline (G21, built, not yet run on GitHub and nothing published):
+- packaging and a release pipeline (G21; run on GitHub for three release candidates, the last
+  published on 30 November 2026 as the pre-release 2.0.0-rc.3):
   a non-root distroless container image, a Helm chart for a customer's own Postgres,
   `install.sh`, a Homebrew formula template, crates.io metadata, one product version in
   lockstep (`cargo xtask version`), a release workflow from a signed tag with Sigstore
@@ -92,10 +93,23 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   used, then no model is called, and no governance step is skipped. Tested with stand-in
   models of a known price only: the estimates are not measured against a holdout, and no
   real provider's cost reporting was exercised ([economics.md](economics.md));
+- consolidation of old events (G25 part 2, schema v16; off by default): a scheduled, batched job
+  that writes summaries linked to their sources, with their access, which go when a source goes or
+  changes and can be rolled back (`memhouse consolidate`). Tested with a stand-in summariser only:
+  no real model's summaries were judged ([consolidation.md](consolidation.md));
+- taxonomic memory in use (G25 part 3): a term an administrator approved is matched by name in
+  questions, in the subject and the org partition, and given to fact extraction for the sessions
+  that name it, without labelled or scoped ones. What a glossary does to a real model's
+  extraction was not measured ([memory-types.md](memory-types.md#taxonomic-memory));
+- changing the embedding model of a running service (G25 part 4): a process that has the next model
+  configured takes over with it when `memhouse reembed` switches the database, without a
+  restart, after the tenants' evaluation suites were compared on both models. A recall that is
+  running at the switch is done again in the time its budget has left. Tested with stand-in models
+  only ([operations.md](operations.md#changing-the-embedding-model));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
-  schema v5 and Memory Format v2 with conformance vectors (G04);
+  schema v2 and Memory Format v2 with conformance vectors (G04);
 - principals with per-principal keys and short-lived agent tokens, an authorizer on every call,
   propose-only agents and labels enforced inside the recall statement (G06);
 - OpenTelemetry traces, Prometheus metrics and a stored explanation for every recall (G07);
@@ -132,10 +146,14 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   seeded generator of synthetic timelines, storage and retrieval F1 with the stale-fact and
   contamination rates, a tenant's own suites, and a regression gate that refuses a policy that
   degrades them (G13, API 1.7, schema v8);
+- enrichment on the user's own subscription (done early from G33): Sign in with ChatGPT or,
+  as a grey area, an agent's command line, both on a local server only; or a Claude API key paid
+  from a plan's credits, which has no such limit ([subscriptions.md](subscriptions.md));
 - docs: API, configuration, operations, governance, policy, development, architecture, benchmarks.
 
-Published results: LongMemEval_S QA **86.0** (GPT-4o), LoCoMo QA **83.7** (GPT-4o-mini), recall
-p50 about 30 ms on a laptop.
+Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o;
+[to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)), LoCoMo QA **83.9**
+(GPT-4o-mini), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
 
 **What diverged from plan v1:** v1 built *Lite first* (an embedded store). The code went Postgres
 first. Plan v2 keeps that: the Lite store comes after the logical schema, API and conformance kit
@@ -143,10 +161,10 @@ are frozen (goals G04–G15), so it is written once against the final contracts 
 reworked.
 
 **What is missing from the code is the unbuilt part of each goal not ticked in the
-[goal tracker](#goal-tracker)** (G14 onwards, and G12's latency check; G25's re-embedding was done early). Some of those
-goals start from features that already work and are listed above. The largest gaps are relationship-based
-access (ACC), SDKs, the Lite store, release
-engineering, and all of Scale.
+[goal tracker](#goal-tracker)**: G12's latency check, G14's paid runs, the 2.0.0 release itself
+(G21), the rest of G24 and G25, and G26 onwards. Some of those goals start from features that already work and
+are listed above. The largest gaps are relationship-based access and the access-policy decision
+register (ACC, G27 and G28), enterprise security (G29), and all of Scale (G31 to G33).
 
 ---
 
@@ -207,7 +225,7 @@ including the governance suite.
 
 | Run | Metric | Baseline | Fails the guard if |
 |---|---|---|---|
-| Governance suite | checks passed | 114 / 114 (21 December 2026, G24 part 3) | any check fails, or fewer checks than the baseline |
+| Governance suite | checks passed | 118 / 118 (23 December 2026, G25 part 1) | any check fails, or fewer checks than the baseline |
 | LongMemEval_S, stride 10 (46 scored) | session recall_all@5 | 91.3 | drops by more than 2.2 (one question) |
 | | session nDCG@10 | 95.4 (28 November 2026, G38) | drops by more than 2.0 |
 | | round recall_all@10 | 87.0 (28 November 2026, G38) | drops by more than 2.2 |
@@ -246,7 +264,7 @@ including the governance suite.
 | LoCoMo + enrich (T2) | round recall_all@10 | 66.1 (28 November 2026, G38) | drops by more than 1.0 |
 | | session recall_all@5 | 80.9 (28 November 2026, G38) | drops by more than 1.0 |
 | LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38) | drops by more than 1.5 |
-| LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38) | drops by more than 2.0 |
+| LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38; [to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)) | drops by more than 2.0 |
 
 The values and thresholds live in `bench/baselines.json`; `memhouse bench guard` applies them.
 
@@ -446,7 +464,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [x] [G38 — Benchmark quality: honest measurement, event dates, complete answers](#g38--benchmark-quality-honest-measurement-event-dates-complete-answers) (28 November 2026; added that day, ahead of G23)
 - [x] [G23 — Context-provider plugin system, connectors and importers](#g23--context-provider-plugin-system-connectors-and-importers) (28 November 2026)
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
-- [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early)
+- [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early; usage meter and budgets built 23 December 2026)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
 - [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
 
@@ -2506,7 +2524,7 @@ one failure of the hosted checks; what changed:
 
 #### G21 — Packaging and release v1 (developer launch)
 
-- [ ] **Done** (built 27 November 2026; waiting for the maintainer's one-time setup and a release dry run on GitHub from a signed tag)
+- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release, the Homebrew tap, a Helm install on a clean cluster)
 
 > `/goal Make MemHouse releasable: multi-arch non-root container images, a Helm chart, install script, Homebrew tap and crates.io, lockstep versioning with a changelog, a release pipeline from a signed tag that signs artefacts keylessly with checksums, SBOM and provenance and publishes through OIDC trusted publishing (no stored registry tokens), the homebrew-tap and website repositories, a docs site, and a scripted quickstart test that reaches first recall in under 10 minutes on a clean container. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -2514,14 +2532,14 @@ one failure of the hosted checks; what changed:
   **SC-01**, **TR-OPS-03**, **PROF-05**, **DEP-08** (stateless service verified). Repository hygiene
   (licence, SPDX, DCO, secret scanning) is G02; hosted CI is G09.
 - **Deliverables:**
-  - [ ] release workflow with a `release` environment (required reviewer), OIDC publishing to crates.io, PyPI, npm and the container registry; Sigstore signing — the workflow is written (`.github/workflows/release.yml`) and linted, and its scripts are tested locally; it has not run on GitHub. What remains is the maintainer's: a tag signing key in `.github/release-signers`, the `release` environment with its reviewer, the trusted publishers on crates.io, PyPI and npm, then a dry run ([release.md § One-time setup](release.md#one-time-setup))
+  - [x] release workflow with a `release` environment (required reviewer), OIDC publishing to crates.io, PyPI, npm and the container registry; Sigstore signing — the workflow is written (`.github/workflows/release.yml`) and linted, and its scripts are tested locally; ~~it has not run on GitHub. What remains is the maintainer's: a tag signing key in `.github/release-signers`, the `release` environment with its reviewer, the trusted publishers on crates.io, PyPI and npm, then a dry run ([release.md § One-time setup](release.md#one-time-setup))~~ The setup is done and it ran on GitHub for three release candidates; rc.3 (30 November 2026) signed and published to crates.io, PyPI, npm and the container registry ([release.md](release.md))
   - [ ] `Dockerfile`, `deploy/helm/memhouse`, `install.sh`, Homebrew formula — split into the four boxes below; open until the last two are closed
     - [x] `Dockerfile`: built for `linux/arm64` and checked with `scripts/container-test.sh` (non-root, no shell, read-only root filesystem, Lite, two replicas on one Postgres)
     - [x] `install.sh`: checksum and signature verified before anything is installed; tested against a made-up release (`scripts/install-test.sh`)
     - [ ] `deploy/helm/memhouse`: written, linted, rendered and held to its schema (`scripts/helm-check.sh`); **not yet installed on a cluster**, which is DEP-05's test. Remains: an install on a clean cluster from [install.md](install.md#kubernetes-helm) alone, by the maintainer or a session with a cluster
     - [ ] Homebrew formula: the template and its generator (`packaging/homebrew`, `scripts/release/homebrew.sh`); the tap repository, `brew audit` and `brew test` on the first real formula are the maintainer's
   - [x] docs site built from `docs/` (`cargo xtask site`, built in hosted CI's `packaging checks` job and by the release; publishing it, on GitHub Pages or on the website, is in the one-time setup)
-  - [ ] package names reserved on the registries the release publishes to (crates.io `memhouse*`, PyPI, npm); trademark question revisited before the announcement (moved from G09) — the maintainer's, with the exact steps per registry in [release.md](release.md#one-time-setup). Nothing was reserved, registered or published by this session
+  - [ ] package names reserved on the registries the release publishes to (crates.io `memhouse*`, PyPI, npm); trademark question revisited before the announcement (moved from G09) — the maintainer's, with the exact steps per registry in [release.md](release.md#one-time-setup). Nothing was reserved, registered or published by this session. The packages of 2.0.0-rc.3 are published under these names (30 November 2026); no outcome of the trademark question is recorded here
   - [x] added: one product version in lockstep, `cargo xtask version` (check, `--set`, `--tag`, `--notes`), a step of `cargo xtask ci`
   - [x] added: crates.io packaging of the eight crates (metadata, the files a crate embeds reachable from inside it); `cargo package` builds each from its packed form
   - [x] added: the quickstart test (`scripts/quickstart-test.sh`, PROF-05) and the README's quickstart it runs
@@ -2531,6 +2549,11 @@ one failure of the hosted checks; what changed:
   - [x] added: the guides [install.md](install.md), [release.md](release.md) and [security/supply-chain.md](security/supply-chain.md)
 - **Done when:** a release dry run from a signed tag produces every artefact with SBOM and signatures; the quickstart test passes.
 - **Guard:** T3, plus T4 with the user's approval. **Depends on:** G20. **Milestone:** developer launch.
+
+**Progress (2026-11-30, noted 2026-12-23):** the workflow has run on GitHub from three signed tags.
+rc.1 failed while assembling, before anything was published; rc.2 published in part; rc.3
+published everything a pre-release publishes, with checksums, signatures, provenance and SBOMs.
+Statements below that it has not run describe 27 November.
 
 **Progress (2026-11-27):** the in-repository part is built. The goal is **not done**: its
 "Done when" asks for a release dry run from a signed tag with signatures, and signatures come
@@ -3865,10 +3888,14 @@ hosted checks; what changed:
   - [x] added: every chat-model call through one gate (`ModelGate`: reserve the call's largest cost in the store, call, settle, meter), for extraction and the write gate's model classifier; `Engine::budget_allows`, the seam consolidation will ask (19 December 2026)
   - [x] added: the storage quota (records and content bytes): writes refused with `507 quota_exceeded`, audited once per period; the error code `quota_exceeded`; `deferred` in the enrichment status (19 December 2026)
   - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
-  - [ ] consolidation job with a provenance-preserving summary and rollback
-  - [ ] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test)
+  - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
+  - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
+  - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
+  - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
-  - [ ] re-embedding under synthetic load with zero recall errors, and the T1 guard on the new model before cut-over (shadow comparison), with the tenant's evaluation suites gated too (`Engine::eval_gate_now`, from G13)
+  - [x] re-embedding under synthetic load with zero recall errors, with the tenant's evaluation suites gated before the cut-over (22 December 2026, part 4; INT-08, TR-MS-04)
+  - [ ] ~~and~~ the T1 guard on the new model before cut-over (split from the line above on 22 December 2026: documented as a step of the operator's, never run with a second model)
+  - [x] added: `[embedding.next]`, with which a process takes over with the next model by itself; `memhouse reembed --force`; the audit event `embedding.gate`; `memhouse_embedding_handover_total`; two governance checks (`reembed_under_load`, `reembed_gate`) (22 December 2026)
   - [ ] shadow mode and holdout configuration; value report
 - **Done when:** a re-embedding under synthetic load has zero recall errors and passes the guard before cut-over.
 - **Guard:** T2. **Depends on:** G24.
@@ -3977,6 +4004,149 @@ hosted checks; what changed:
     reranking are not metered. Consolidation, taxonomic memory in use, re-embedding under
     load, shadow mode, the holdout and the value report are the later parts; the goal's
     **Done** box, the tracker and the progress count are unchanged.
+- **Result (2026-12-22), part 2: consolidation of old events (MEM-06, ECON-05).**
+  The goal is still not done. No API change; schema v16 (expand-only). The reader's account is
+  [consolidation.md](consolidation.md).
+  - **Built.** A scheduled job, off by default, that writes one summary per batch of a subject's
+    committed events older than `min_age_days` (90), through `ModelGate` as
+    `Work::Consolidation`, the first work a budget stops. A summary is an ordinary episodic record with
+    `metadata.source_ids`, so deletion, retention, legal holds and certificates follow it as they
+    follow an extracted fact. It is redacted, screened and gated like a write, and stored only
+    when the gate commits it.
+  - **Decision: sources are never changed.** Not superseded and not hidden: `superseded` is
+    terminal and means "no longer true", and a source left alone makes a rollback the removal of
+    the summary and nothing else. A recall that returns both puts the summary first; a summary
+    below `k` is not brought in, so it never pushes an event out by that rule.
+  - **Decision: one access key per summary.** Sources must agree on subject, scope, session,
+    labels, source and acting user. That is stricter than a union of labels: a union would hide an
+    event's content from readers who may read the event, and mixing sources or users would break an
+    erasure by either.
+  - **Decision: a table with one row per event, kept by triggers.** The key (tenant, event) makes a
+    second summary impossible whatever runs at the same time; the triggers withdraw a summary in
+    the transaction that changes a source, on every path. A rolled-back, forgotten or refused
+    summary leaves a mark, so the same batch is not summarised or paid for again until
+    `memhouse consolidate allow`.
+  - **Decision: a summary goes with the first of its sources that goes**, also by retention; the
+    rest is summarised anew. The other reading, a summary that outlives purged events, would keep
+    what a retention rule says to remove.
+  - **Verified** (stand-in summarisers in the process or on this machine; nothing was paid).
+    Governance **122 of 122 on Postgres** (a throwaway pgvector container) and **117 of 117
+    applicable checks on a throwaway SQLite file** (5 not applicable, as before); `min_checks` is
+    122. 10,000 events in 20 subjects: 500 summaries, every event linked to exactly one, and the
+    event asked for by its own words is among the first ten for 200 of 200 questions before and
+    after. **Upgrade:** a Postgres database the previous version filled at schema 15 opened at 16
+    with every existing table unchanged but for the version, identical exported records and an
+    intact audit chain; the previous build refuses it afterwards. The commands and the server's
+    scheduled job were run by hand on a Lite file against a local stand-in for the model's HTTP
+    endpoint. The tier 1 benchmark guard
+    on the throwaway container: every quality metric equal to its baseline (consolidation is off by default,
+    so this shows that nothing else moved); its timings were not gated, on a busy machine.
+  - **Not done, not verified.** **No real model has written a summary**: its quality, and what it does
+    to recall on the reference suites (QUAL-05 allows 2 points of F1), are not measured; the
+    10,000-event test uses questions that are easy by construction. PERF-12 is not verified: there was no
+    24-hour soak and no measurement at the reference load. With a nightly window, events that become due
+    during the day wait for the night, so the 15-minute bound can hold only while the window is open or with no
+    window. A summary's grounding is checked by words, not by meaning. The job serves the tenant
+    its process is configured for, as retention does. A batch the provider fails on every time is
+    retried oldest first, and three of them stop a pass. The upgrade was exercised on a small
+    database (12 records). Guard tier 2 was not run, nor the SDKs' own tests (no API change).
+    Taxonomic memory in use, re-embedding under load, shadow mode, the holdout and the value
+    report are the later parts; the goal's **Done** box, the tracker and the progress count are
+    unchanged.
+- **Result (2026-12-22), part 3: taxonomic memory in use (MEM-03).** The goal is not done. No
+  API or schema change: a recall can now bring back a term with `"exact": true`, and a term's
+  record carries `metadata.memhouse_term_names_v16`. The reader's account is
+  [memory-types.md](memory-types.md#taxonomic-memory).
+  - **Built.** `terms.rs` works out the names of a term when it is written (`term` and `aliases` of
+    a structured record, or what a definition defines, by the language packs' new
+    `relations.defines`), and brings a question or a session to the form they are looked for in.
+    A recall sends one more probe with its search for its own subject and one for each subject of the
+    org partition, in the same statement on Postgres; the best named are placed ahead of the ranked
+    memories, at most three and never all places. Extraction is given the terms a session names.
+  - **Decision: names are matched, not meanings, and not stems.** The requirement is exact retrieval.
+    A term that resembles the question is still found by hybrid search, ranked like any memory.
+  - **Decision: the names are kept with the record, not computed at recall**, so the store
+    filters by them under the reader's own labels, scopes and grants. The price: a term approved
+    before has no names until it is revised.
+  - **Decision: extraction is told the names of terms, never their definitions, and of no labelled
+    or scoped term.** A fact is read by whoever may read the subject and outlives the term, and a
+    model can repeat what it is given.
+  - **Decision: a prompt without terms is byte for byte the old one**, so answers cached before
+    stay valid and the benchmarks' extraction does not change.
+  - **Verified** in a cloud container, with a stand-in for the embedding model. Governance: **121 of
+    124 on Postgres and 116 of the 119 applicable on Lite**; the three that fail in both compare
+    meanings (`statement_gate`, `corrections_supersede`, and the embedder kit in
+    `adapter_conformance`), which the stand-in cannot, and are left to CI's real model. The
+    store conformance kit passes 35 of 35 on both. The probe's cost, on Postgres with 1,500 events and 200
+    terms in the subject, 300 questions asked with and without it (debug build): search p50 22.0 against 21.2 ms,
+    p95 23.9 against 22.9 ms.
+  - **Changed in review (2026-12-24).** The first version gave the model the definitions too. Every
+    fact that might repeat one then had to be found again when the term was deleted, relabelled or
+    read by someone else, and no comparison of words finds them all; the definitions' use was never
+    measured. They are no longer given. Also: the names moved to a key no earlier version's caller
+    had a use for; an organisation's term takes one of the organisation's places; the extraction
+    reads on past labelled and scoped terms; a period or the like, and the end of a round, keeps
+    two words from being one name; replaced versions of the organisation's records are left out in
+    the stores' own search (`SearchQuery::current_only`), so they take no place of its limit;
+    joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions
+    are read.
+  - **Not done, not verified.** The benchmark guard was not run. **No real model has been told
+    the terms**: whether facts are better for it is not measured. The
+    definition words of the languages other than English were not reviewed by a speaker. A term
+    record that a reviewer releases from the poison queue has no names until it is revised.
+    Re-embedding under load, shadow mode, the holdout and the value report are the later parts.
+- **Result (2026-12-22), part 4: changing the embedding model of a running service (INT-08,
+  TR-MS-04).** The goal is not done. No API or schema change. The reader's account is
+  [operations.md](operations.md#changing-the-embedding-model).
+  - **Found first:** `memhouse reembed` kept the database consistent but not the service up. From the
+    switch on, every process on the old model refused recalls and writes until it was restarted,
+    and for up to five seconds before that could compare vectors of two models.
+  - **Built.** A process with `[embedding.next]` carries a second engine on the same database, with
+    the next model, and uses it from the switch on. After each recall it reads which model the
+    database holds; a recall the switch fell into is done again. `memhouse reembed` replays the
+    tenants' suites with both models first and refuses a model that does worse.
+  - **Decision: ask after the recall, not before.** The switch goes one way, so vectors read before
+    the database still named the old model were the old ones. Asking before proves nothing
+    about what is read next. The price is one small read per recall, only while a next model is
+    configured.
+  - **Decision: writes are not checked twice.** The database already refuses a record of the old
+    model, also one that was rejected as a duplicate, and in one transaction with what it
+    supersedes. The refused write is judged again with the next model.
+  - **Decision: the gate runs before the backfill, on empty stores in memory**, so a refusal costs
+    no embedding of the stored memories and the trial leaves nothing behind. It compares the
+    models on Lite's search also for a Postgres database.
+  - **Decision: `--dry-run` runs no gate** (24 December 2026). With a remote model the replay
+    sends the suites' text to its provider, which a dry run must not do; it counts the suites
+    and names the address. The command itself names the address and asks before the replay.
+  - **Changed on Postgres:** adding the staging columns and the switch give up their lock request
+    after 150 ms and try again. They used to wait behind any long reader, with every new recall
+    queued behind them: in a trial with one 6-second reader, 5 recalls ran out of time while the
+    columns were added.
+  - **Fixed on the way:** `[embedding] passage_prefix` was part of the cache key but not of the text
+    embedded for a new memory, and a consolidated summary had no prefix either. The default
+    model has none.
+  - **Verified** in a cloud container, with stand-ins for the embedding models. Governance:
+    **123 of 126 on Postgres and 118 of the 121 applicable on Lite**; the three that fail in both
+    compare meanings, which the stand-in cannot, and are left to CI's real model. In
+    `reembed_under_load` 0 of about 1,000 recalls and 100 writes failed on each profile while about
+    400 records were moved. The two worst moments (the switch between a request's embedding
+    and its search, for a recall and for a write) are unit tests on Lite. A server was switched by the
+    command while a 6-second reader held the Postgres table: 254 recalls, none failed, the slowest
+    190 ms.
+  - **Changed after review (24 December 2026).** The switch checks in its own transaction that the
+    suites and policies are those the gate compared, and writes its audit event there, with the
+    gate's id; each tenant's log gets only its own part of the gate. A recall done again keeps to
+    one `recall_timeout_ms` and is counted, audited and explained once. An extraction whose facts
+    met the switch keeps its calls and cost. An engine that takes over finds out by itself that
+    the Postgres table is partitioned. The trial no longer records the policy it reads.
+    What was erased while the old model embedded it is not sent to the next one. The docs no
+    longer promise that no recall fails at the switch: one that has used up most of
+    `recall_timeout_ms` by then answers empty, flagged `degraded`.
+  - **Not done, not verified.** No two real models were compared, and **the benchmark guard was not
+    run with a second model**, nor on this change. The load is that of one machine: 300 records,
+    six readers and two writers. The time the swap itself takes on a large Postgres table was not
+    measured. An import that runs across the switch fails.
+    Shadow mode, the holdout and the value report are the later parts.
 
 #### G26 — Quality iteration II
 

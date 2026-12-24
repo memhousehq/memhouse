@@ -201,6 +201,7 @@ people = [
   "babci", "dziadek", "dziadka", "dziewczyna", "dziewczyny", "chłopak", "chłopaka", "pies", "psa",
   "kot", "kota", "zwierzak",
 ]
+defines = ["oznacza", "oznaczają", "to", "jest", "są"]
 
 [values]
 stop = [

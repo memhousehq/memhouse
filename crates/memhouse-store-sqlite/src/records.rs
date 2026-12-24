@@ -120,6 +120,29 @@ pub(crate) fn drop_jobs(c: &Connection, jobs: &[(i64, Option<String>)], purge: b
     Ok(())
 }
 
+/// The ledger rows of a single deletion (`delete_with`).
+pub(crate) fn ledger_deleted(c: &Connection, tenant: &str, id: Uuid, subject: &str, gone: &[Uuid], kept_held: bool, actor: &str) -> anyhow::Result<()> {
+    // One `memory` row, which a replay re-applies with the cascade; or, when a legal hold
+    // kept a dependent, a `record` row for each id that went, re-applied exactly.
+    let at = now();
+    if kept_held {
+        for g in gone {
+            exec(
+                c,
+                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
+                params![at, tenant, subject, g.to_string(), actor],
+            )?;
+        }
+    } else {
+        exec(
+            c,
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'memory', ?5)",
+            params![at, tenant, subject, id.to_string(), actor],
+        )?;
+    }
+    Ok(())
+}
+
 impl SqliteStore {
     /// Insert records with every column; `skip_existing` ignores ids already present. Returns
     /// the ids inserted.
@@ -218,6 +241,7 @@ impl SqliteStore {
                 )?;
             }
             index_sources(c, &r.tenant, &id, &r.metadata)?;
+            crate::consolidation::link(c, r)?;
             inserted.push(r.id);
         }
         Ok(inserted)
@@ -340,6 +364,10 @@ impl SqliteStore {
         match row {
             Some((_, _, _, true, _)) if respect_holds => return Ok(None),
             Some((s, content, alt_hash, _, metadata)) => {
+                if promotions {
+                    // Only a replay of the ledger passes the holds by.
+                    crate::consolidation::forgotten(c, tenant, id, !respect_holds)?;
+                }
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).
                 self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
@@ -518,11 +546,15 @@ impl SqliteStore {
             "mh_budget_reservation",
             "mh_budget_period",
             "mh_tenant_budget",
+            "mh_consolidation",
         ] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }
         let jobs = rows(c, "SELECT id, cache_key FROM mh_enrich_job WHERE tenant = ?1", params![tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
         drop_jobs(c, &jobs, true)?;
+        // The marks of its users' erasures (`recalls_delete`): the tenant's own is in the ledger. A
+        // hash follows the prefix, so that a tenant whose name goes on after a dot keeps its marks.
+        exec(c, "DELETE FROM mh_meta WHERE substr(key, 1, length(?1)) = ?1 AND length(key) = length(?1) + 64", [format!("state.recalls.erased.{tenant}.")])?;
         Ok((total, true))
     }
 }

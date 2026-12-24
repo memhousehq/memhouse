@@ -49,6 +49,14 @@ impl Background {
             Ok(handles) => workers.extend(handles),
             Err(e) => tracing::warn!("context providers are not scheduled: {e:#}"),
         }
+        // Summaries of old episodic memory (MEM-06), one pass at a time on its own schedule.
+        if engine.cfg.consolidation.enabled && engine.chat_consolidation.is_some() {
+            use memhouse_core::intake::JobRunner;
+            match memhouse_core::consolidation::ConsolidationJob::new(engine.clone(), stop.clone()) {
+                Ok(job) => workers.extend(memhouse_core::intake::LocalRunner { stop: stop.clone(), idle: std::time::Duration::from_secs(1) }.spawn(Arc::new(job), 1)),
+                Err(e) => tracing::warn!("consolidation is not scheduled: {e:#}"),
+            }
+        }
         // What runs on a clock, each on a task of its own: a long retention pass does not hold
         // the SIEM export back on a multi-thread runtime, and one loop that ends leaves the
         // others running. The hourly retention pass (which also carries out deletions whose
@@ -78,6 +86,21 @@ impl Background {
         }
         if engine.cfg.siem.enabled() {
             timers.push(tokio::spawn(crate::siem::Exporter::new(engine).run()));
+        }
+        // A process that nobody asks anything takes over with the next model too (INT-08), so
+        // that its workers and its status follow the database.
+        if engine.cfg.embedding.next.is_some() {
+            let e = engine.clone();
+            timers.push(tokio::spawn(async move {
+                loop {
+                    match e.handed_over().await {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {}
+                        Err(err) => tracing::warn!("which embedding model the database holds could not be read: {err:#}"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+            }));
         }
         // The usage meter (ECON-01): what this process counted goes to the store every
         // `usage.flush_secs`, with the reservations that lapsed charged (ECON-06). A flush
@@ -246,6 +269,7 @@ impl Embedded {
     /// background workers of `memhouse serve`. Call it on a multi-threaded tokio runtime that
     /// lives as long as the value; the workers run on it.
     pub async fn open(cfg: Config) -> anyhow::Result<Embedded> {
+        memhouse_models::consolidation_key(&cfg)?;
         Ok(Embedded::from_engine(build_engine(cfg, false).await?))
     }
 

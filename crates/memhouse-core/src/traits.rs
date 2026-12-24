@@ -17,6 +17,36 @@ pub trait Embedder: Send + Sync {
     fn id(&self) -> &str;
     fn dim(&self) -> usize;
     async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>>;
+    /// The same for texts an erasure may remove meanwhile. An embedder that sends them away in
+    /// several requests, or sends one again after a failure, overrides it and asks `may` before
+    /// each: the default asks once.
+    async fn embed_while(&self, texts: &[String], kind: EmbedKind, may: &dyn MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
+        may.check().await?;
+        self.embed(texts, kind).await
+    }
+}
+
+/// Whether texts may still be given to a model ([`Embedder::embed_while`],
+/// [`ChatModel::chat_while`]).
+#[async_trait]
+pub trait MaySend: Send + Sync {
+    /// An error when they may not, for instance because what they were taken from is erased.
+    async fn check(&self) -> anyhow::Result<()>;
+}
+
+/// The refusal of a [`MaySend`]: what a text was taken from was erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("what the text was taken from was deleted meanwhile: it is not sent to a model")]
+pub struct Withdrawn;
+
+/// Texts that nothing takes back.
+pub struct Always;
+
+#[async_trait]
+impl MaySend for Always {
+    async fn check(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -31,6 +61,12 @@ pub trait Reranker: Send + Sync {
 pub trait ChatModel: Send + Sync {
     fn id(&self) -> String;
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)>;
+    /// The same for a text an erasure may remove meanwhile. The caller has asked `may` before the
+    /// first request; a model that sends the text again after a failure overrides this and asks
+    /// before each further one.
+    async fn chat_while(&self, system: &str, user: &str, _may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        self.chat(system, user).await
+    }
     /// What the model charges, when that is known before a call (a configured price): a
     /// tenant's budget then reserves the call's largest cost (ECON-06). `None`: the cost is
     /// known only from what the provider reports afterwards, if it reports one.
@@ -121,6 +157,9 @@ pub trait IntakeQueue: Send + Sync {
     /// The record with this id while its proposal is unfinished (as a `candidate`) or dead and
     /// not stored (as `quarantined`).
     async fn pending(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Memory>>;
+    /// Whether a proposal is unfinished and still has every record it was claimed with: an
+    /// erasure takes the record out of it, or all of it.
+    async fn holds(&self, p: &crate::intake::Proposal) -> anyhow::Result<bool>;
     /// The id of the unfinished proposal holding this record.
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>>;
     /// The commitments about an outside object that unfinished proposals of a tenant hold, in
@@ -276,6 +315,10 @@ pub trait Store: Send + Sync {
     }
     /// A tenant's suites, by name.
     async fn eval_suites(&self, _tenant: &str) -> anyhow::Result<Vec<crate::eval::StoredSuite>> {
+        Ok(vec![])
+    }
+    /// The tenants that have suites.
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
         Ok(vec![])
     }
     async fn eval_suite_delete(&self, _tenant: &str, _name: &str) -> anyhow::Result<bool> {
@@ -468,6 +511,11 @@ pub trait Store: Send + Sync {
     async fn recall_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         Ok(None)
     }
+    /// Whether an erasure covers this record, so that `recall_put` would not store it: asked
+    /// before a copy in memory is given out, since the erasure may be another process's.
+    async fn recall_erased(&self, _r: &RecallRecord) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// The tenant's recall explanations written at or after `since`, newest first: the recorded
     /// questions a suite sampled from the tenant's own data asks (TPL-08). They hold the query
     /// as it was asked, which is why retention purges them after
@@ -476,6 +524,7 @@ pub trait Store: Send + Sync {
         Ok(vec![])
     }
     /// Delete recall records of a tenant: all, or one acting user's, or those older than `days`.
+    /// From when it removed all of a user's, `recall_put` stores none of a recall made before.
     async fn recalls_delete(&self, _tenant: &str, _user: Option<&str>, _older_than_days: Option<u32>) -> anyhow::Result<u64> {
         Ok(0)
     }
@@ -632,6 +681,62 @@ pub trait Store: Send + Sync {
     async fn budget_expire(&self, _now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<u64> {
         anyhow::bail!("this store keeps no budgets")
     }
+
+    // Consolidation (MEM-06, `crate::consolidation`). A store that has it also withdraws a
+    // summary (committed to expired, quarantined to rejected) in the transaction that changes
+    // the status, labels, expiry, validity or staleness of one of its sources.
+
+    /// Events that are due for a summary: episodic, committed, stored before `before`, with no
+    /// end and no staleness, not themselves derived, without a summary and not kept out; in
+    /// groups of at least `min`, the oldest group first.
+    async fn consolidation_groups(&self, _tenant: &str, _before: chrono::DateTime<chrono::Utc>, _min: usize, _limit: usize) -> anyhow::Result<Vec<crate::consolidation::DueGroup>> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// The oldest due events of one group.
+    async fn consolidation_sources(
+        &self,
+        _tenant: &str,
+        _key: &crate::consolidation::GroupKey,
+        _before: chrono::DateTime<chrono::Utc>,
+        _limit: usize,
+    ) -> anyhow::Result<Vec<Memory>> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// All due events in groups of at least `min`.
+    async fn consolidation_backlog(&self, _tenant: &str, _before: chrono::DateTime<chrono::Utc>, _min: usize) -> anyhow::Result<crate::consolidation::Backlog> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    async fn consolidation_counts(&self, _tenant: &str) -> anyhow::Result<crate::consolidation::Counts> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Leave these events of a group out of later runs, all or none: false, writing nothing (no
+    /// audit event either), when one of them is no longer due, no longer has the group's labels,
+    /// or is not the version that was read.
+    async fn consolidation_keep_out(
+        &self,
+        _tenant: &str,
+        _key: &crate::consolidation::GroupKey,
+        _events: &[crate::consolidation::ReadEvent],
+        _why: crate::consolidation::KeepOut,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Remove up to `limit` withdrawn summaries that no legal hold matches, each with its
+    /// ledger rows and audit event. The events of an expired one are due again; those of a
+    /// rejected one are kept out. Returns how many went.
+    async fn consolidation_drop_withdrawn(&self, _tenant: &str, _limit: usize) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+    /// Remove a summary and keep its events out, with the ledger row and `audit` (completed
+    /// with the subject and the source ids), in one transaction.
+    async fn consolidation_rollback(&self, _tenant: &str, _id: Uuid, _by: &str, _audit: &crate::intake::AuditEntry) -> anyhow::Result<crate::consolidation::Rollback> {
+        anyhow::bail!("this store has no consolidation")
+    }
+    /// Forget which events were kept out (of a subject, or all), with an audit event.
+    async fn consolidation_allow(&self, _tenant: &str, _subject: Option<&str>, _by: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("this store has no consolidation")
+    }
     /// Set a mark of the tenant's period if it is not set, with its audit event in the same
     /// transaction. True when this call set it.
     async fn budget_mark(
@@ -709,6 +814,16 @@ pub trait Store: Send + Sync {
     async fn embedding_identity(&self) -> anyhow::Result<(Option<EmbeddingIdentity>, Option<EmbeddingIdentity>)> {
         anyhow::bail!("this store can't re-embed in place; export, then import into a new database")
     }
+    /// The model whose vectors the database holds now, read each time: a process that is to take
+    /// over with another model asks after every recall (`handover`), so it is one small read.
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.embedding_identity().await?.0.map(|i| i.embedder))
+    }
+    /// Write with this model from now on, which must be the one the database holds. Unlike
+    /// `migrate` it changes no schema, so it can be called under load.
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        self.migrate(to.dim, &to.embedder).await
+    }
     /// How much there is to re-embed (no changes made).
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {
         anyhow::bail!("this store can't re-embed in place")
@@ -725,8 +840,9 @@ pub trait Store: Send + Sync {
         anyhow::bail!("this store can't re-embed in place")
     }
     /// Switch to the target atomically if nothing is pending (writers are blocked meanwhile, readers
-    /// are not). Returns the number still pending when it couldn't switch.
-    async fn reembed_cutover(&self, _target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
+    /// are not). Returns the number still pending when it couldn't switch. The conditions of
+    /// `terms` are checked and its audit event is written in the switch's own transaction.
+    async fn reembed_cutover(&self, _target: &EmbeddingIdentity, _terms: &crate::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
         anyhow::bail!("this store can't re-embed in place")
     }
     /// Drop the target's vectors and forget the target; the current vectors are untouched.

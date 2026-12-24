@@ -283,5 +283,8 @@ See the [developer guide](development.md#build).
 | Lite embedded in Python | PyPI `memhouse-lite` (wheels for the three platforms above, CPython 3.9+) | `pip install memhouse-lite` |
 | Lite embedded in Node.js | npm `@memhouse/lite` (one package holding the addon of each platform) | `npm install @memhouse/lite` |
 
+Until 2.0.0 is released, name the pre-release: `memhouse==2.0.0rc3` and `memhouse-lite==2.0.0rc3`
+on PyPI, `@memhouse/sdk@next` and `@memhouse/lite@next` on npm.
+
 They carry the product version and are described in [sdk.md](sdk.md) and
 [lite.md](lite.md#embedded-python-and-node).

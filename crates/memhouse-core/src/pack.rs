@@ -216,6 +216,23 @@ pub fn dedup(hits: Vec<Hit>, reserve: Vec<Hit>, k: usize, rank: &Ranking, cut: &
     kept.into_iter().map(|(h, _)| h).collect()
 }
 
+/// MEM-06: move a summary that ranked below one of its own sources to the place just ahead of
+/// the best of them. Nothing is hidden and no source changes its order among the others. Only
+/// among the hits that ranked: a summary below `k` is not brought in, since it would push an
+/// event out (QUAL-05), and an exact match and working memory keep the places they were given.
+pub fn summaries_first(hits: &mut [Hit]) {
+    for i in 0..hits.len() {
+        if !crate::consolidation::is_summary(&hits[i].memory) || hits[i].exact {
+            continue;
+        }
+        let of = sources(&hits[i].memory);
+        if let Some(j) = hits[..i].iter().position(|h| !h.exact && !h.working && !h.org && of.contains(&h.memory.id)) {
+            hits[i].score = hits[j].score;
+            hits[j..=i].rotate_right(1);
+        }
+    }
+}
+
 /// The token budget as a hard cap (PERF-06): keep hits in rank order while their content fits,
 /// passing over one that does not (a smaller one below it may still fit). When a block is
 /// rendered, the block as a whole stays within the budget too: the lowest-ranked hits are

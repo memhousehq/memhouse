@@ -256,7 +256,7 @@ in `report.md`.
 
 | Dataset | Answer / judge model | Questions | **Accuracy** | Enrichment cost | QA cost |
 |---|---|---|---|---|---|
-| LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2] | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
+| LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2], [to be measured again](#why-the-longmemeval_s-score-will-be-measured-again) | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
 | LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7] | about $0.03 (272 sessions) | $0.77 |
 
 Enrichment cost is paid once per extraction prompt: a rerun reads every extraction from the
@@ -267,6 +267,18 @@ excerpts together" (measured on half of the multi-session questions only: 46 of 
 The same code and models scored 85.2 and 82.1 at the start of that day, and 86.0 and 83.7 on
 1 November (answer prompt 2): the answer models as served drift by a point or so, and two
 identical LoCoMo runs differ on 65 of 1,540 verdicts but only 0.2 points in total.
+
+#### Why the LongMemEval_S score will be measured again
+
+Found on 23 December 2026: the premise check in the answer instructions (since answer prompt 2, so
+in the runs of 1 and 28 November) gives examples of similar things that are not the same, and they
+quote details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
+football, a Senior Software Engineer and a Software Engineer Manager, a train and a bus. The
+instructions should not have seen the test, so the score is not fully clean. Those four questions
+alone account for at most 0.8 points; what the examples did for other questions is unknown until
+a run without them. That run will replace the LongMemEval_S figures on this page, the table by question type
+included. The examples do not come from LoCoMo, and the retrieval results use no answer
+instructions.
 
 What the configuration is:
 
@@ -299,7 +311,10 @@ Published results with the same answer model (vendor-reported unless noted):
 | Supermemory | 81.6 |
 | Hindsight (GPT-OSS-20B answer, -120B judge) | 83.6 |
 | Mastra Observational Memory (Redis reproduced) | 84.2 |
-| **MemHouse** | **88.6** |
+| Emergence, internal system (not released) | 86.0 |
+| Redis, its own system | 86.5 |
+| **MemHouse** ([to be measured again](#why-the-longmemeval_s-score-will-be-measured-again)) | **88.6** |
+| Chronos Low (GPT-4o answers, Gemini 3 Flash writes its prompts) | 92.6 |
 
 | LoCoMo, GPT-4o-mini | Accuracy |
 |---|---|
@@ -310,13 +325,18 @@ Published results with the same answer model (vendor-reported unless noted):
 | MemOS | 75.8 |
 | Hindsight (GPT-OSS-20B / -120B) | 83.2 |
 | **MemHouse** | **83.9** |
-| EverMemOS (GPT-4.1-mini) | 92.3 |
+| EverMemOS | 86.8 |
+| EverMemOS (GPT-4.1-mini) | 93.1 |
 
-On LongMemEval_S MemHouse scores above every published GPT-4o result we know of; Mastra's
-84.2 is below our 95% interval of 85.8–91.2. On LoCoMo it is ahead of every published
-GPT-4o-mini result; Hindsight's 83.2 used other models, and EverMemOS reports 92.3 with the
-stronger GPT-4.1-mini. All vendor numbers are self-reported except where a re-run is noted,
-and were collected on 1 November.
+MemHouse has neither the highest LongMemEval_S result with GPT-4o nor the highest LoCoMo result
+with GPT-4o-mini. On LongMemEval_S, [Chronos](https://arxiv.org/abs/2603.16862) reports 92.6,
+above our 95% interval of 85.8–91.2;
+[Redis](https://redis.io/agent-memory-benchmark-report/) and Emergence are inside it, so no lead is
+claimed over them; Mastra's 84.2 is below it. On LoCoMo,
+[EverMemOS](https://arxiv.org/abs/2601.02163) reports 86.8 with the same answer model and 93.1 with
+the stronger GPT-4.1-mini, and Hindsight's 83.2 used other models. All vendor numbers are
+self-reported except where a re-run is noted; they were collected on 1 November, and Redis,
+Emergence's internal system, EverMemOS and Chronos were added or corrected on 23 December 2026.
 
 By question type:
 
@@ -677,8 +697,9 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 118 checks on Postgres (113 apply to Lite); all
-pass, and [governance.md](governance.md) lists each one. Among them:
+`memhouse bench run --suite governance` runs 126 checks on Postgres (121 apply to Lite).
+A change is merged only when all of them pass in CI, with the real embedding model on both databases.
+[governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),
 PII canaries in storage (0 of 5), subject and tenant isolation (0 cross hits), deletion and
 subject erasure (0 remaining, including both cached vectors per round), stale facts (0%),

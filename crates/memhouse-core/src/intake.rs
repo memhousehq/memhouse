@@ -24,7 +24,7 @@
 //! extracts go through stages 4 to 7 like any write.
 
 use crate::classify::{self, Classification};
-use crate::engine::{content_hash, Engine};
+use crate::engine::{content_hash, Engine, Origin, StillThere};
 use crate::error;
 use crate::metrics;
 use crate::policy::CompiledPolicy;
@@ -228,9 +228,17 @@ pub struct IntakeWrite {
     /// Records that must still be stored when this is written (a promotion's sources): checked
     /// and locked inside the insert's transaction, so an erasure can't be outrun.
     pub requires: Vec<Uuid>,
+    /// If not empty, the one record is a summary of these, which are `requires` (MEM-06):
+    /// written only if every one of them is still the version read here (committed, not expiring, the summary's own labels) and has no
+    /// summary and no mark that keeps it out. Otherwise nothing is written, and the write
+    /// answers false.
+    pub consolidates: Vec<crate::consolidation::ReadEvent>,
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
+    /// The enrichment job these facts come from, and the attempt that holds it: nothing is
+    /// written, and the write answers false, once another worker has claimed the job.
+    pub enriches: Option<(i64, i32)>,
     /// Kept on the finished proposal for `outcome`.
     pub outcome: serde_json::Value,
     /// Set aside as poison with this error, its records stored as quarantined.
@@ -315,7 +323,7 @@ impl Job for IntakeWorker {
             }
             self.engine.intake.prune(self.engine.cfg.intake.keep_done_secs).await?;
         }
-        let e = &self.engine;
+        let e = self.engine.now();
         let began = Instant::now();
         let Some(job) = e.intake.claim(1, e.cfg.intake.lease_secs, None).await?.pop() else { return Ok(false) };
         e.process_job(job, began).await?;
@@ -345,6 +353,9 @@ impl IntakeQueue for NoQueue {
     }
     async fn pending(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Memory>> {
         Ok(None)
+    }
+    async fn holds(&self, _p: &Proposal) -> anyhow::Result<bool> {
+        Ok(false)
     }
     async fn pending_proposal(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(None)
@@ -591,7 +602,13 @@ impl Engine {
     /// (PERF-07); nothing is written.
     pub(crate) async fn enqueue(&self, p: &Proposal) -> anyhow::Result<()> {
         let t = Instant::now();
-        let r = self.intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        let mut r = self.now().intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        // The database refuses what a process on the old model queues once it moved to the next.
+        if r.is_err() {
+            if let Some(next) = self.successor().await {
+                r = next.intake.enqueue(p).await;
+            }
+        }
         metrics::observe("memhouse_intake_ack_seconds", &[], t.elapsed().as_secs_f64());
         r.map_err(|e| {
             metrics::inc("memhouse_intake_refused_total", &[], 1.0);
@@ -686,10 +703,24 @@ impl Engine {
     /// erasure of the tenant at any time since is noticed.
     /// Returns whether the pipeline succeeded.
     pub async fn process_job(&self, job: IntakeJob, began: Instant) -> anyhow::Result<bool> {
+        let this = self.now();
         let p = &job.proposal;
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
-        match self.run_pipeline(p, began).instrument(span.clone()).await {
+        // Boxed: the pipeline is a large future, and this one would hold two of them.
+        let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
+        // Also when the claim has run out meanwhile and another worker has taken it over: both
+        // judge the same proposal under the same policy, and the first to write it decides
+        // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
+        // there: a proposal whose models take longer than the lease would never be written.
+        if r.is_err() {
+            if let Some(next) = this.successor().await {
+                // A record that was forgotten meanwhile is not sent to the next model. What is
+                // left of the proposal is tried again as after any failure.
+                r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
+            }
+        }
+        match r {
             Ok(outcome) => {
                 self.intake.finish(p.id, &outcome).await?;
                 metrics::inc("memhouse_intake_total", &[("outcome", "ok")], 1.0);
@@ -807,7 +838,10 @@ impl Engine {
     }
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
+    /// `origin` is what is asked for again before the texts are embedded.
     pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
+        // What was forgotten since the claim is not sent to a model, by either attempt.
+        let origin = &Origin::Queued(p);
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
@@ -861,9 +895,9 @@ impl Engine {
                 it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
-        self.gate_stage(&policy, p.entry, &mut items, began).instrument(tracing::info_span!("intake.gate")).await?;
+        self.gate_stage(&policy, p.entry, &mut items, began, origin).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
-        self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
+        self.embed_stage(&mut items, origin).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
         let mut audit = vec![];
         let mut enrich = None;
@@ -908,11 +942,13 @@ impl Engine {
             tenant: p.tenant.clone(),
             signals: signals_of(&items),
             requires: required_sources(items.iter().map(|i| &i.rec)),
+            consolidates: vec![],
             records: items.into_iter().map(|i| i.rec).collect(),
             supersede,
             confirm,
             audit,
             enrich,
+            enriches: None,
             outcome: outcome.clone(),
             dead: None,
         };
@@ -981,8 +1017,9 @@ impl Engine {
     /// source is verified: both are a record of what was noted or said, screened for injection
     /// but not judged. The other types go through the statement classifier (QUAL-02).
     /// `began` is when the write or the extraction job began, for the usage meter.
-    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant) -> anyhow::Result<()> {
+    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant, origin: &Origin<'_>) -> anyhow::Result<()> {
         use crate::policy::TypeGate;
+        let may = StillThere { engine: self, origin };
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
             if m.status == MemoryStatus::Rejected {
@@ -996,6 +1033,10 @@ impl Engine {
                 o.remove("review");
                 o.remove("counted");
                 o.remove("pref_key");
+                // The mark of a summary is the consolidation job's to set (MEM-06).
+                if !it.derived {
+                    crate::consolidation::drop_mark(o);
+                }
             }
             if m.kind == MemoryKind::Preference {
                 if let Some(k) = preference_key(it.rec.structured.as_ref()) {
@@ -1011,7 +1052,7 @@ impl Engine {
             if type_gate.judges_statements() {
                 // A model the classifier asks is asked within the tenant's budget (ECON-06);
                 // when the budget refuses, the rules read the statement: the gate is not skipped.
-                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began };
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began, may: &may };
                 let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
@@ -1158,6 +1199,15 @@ impl Engine {
             if m.kind != MemoryKind::Episodic {
                 m.metadata["route"] = json!(it.route.as_str());
             }
+            // The names a term is found by (MEM-03): the server's to say, whatever was sent.
+            if m.kind == MemoryKind::Taxonomic {
+                let names = crate::terms::names(&m.content, it.rec.structured.as_ref(), pack, self.languages.values());
+                match (names.is_empty(), m.metadata.as_object_mut()) {
+                    (false, _) => m.metadata[crate::terms::KEY] = json!(names),
+                    (true, Some(o)) => drop(o.remove(crate::terms::KEY)),
+                    (true, None) => {}
+                }
+            }
             if it.route == Route::Code && !m.tags.iter().any(|t| t == "code") {
                 m.tags.push("code".into());
             }
@@ -1165,7 +1215,7 @@ impl Engine {
     }
 
     /// Stage 6: vectors for every record, and the user-only vector of rounds that have one.
-    pub(crate) async fn embed_stage(&self, items: &mut [Item]) -> anyhow::Result<()> {
+    pub(crate) async fn embed_stage(&self, items: &mut [Item], origin: &Origin<'_>) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1180,7 +1230,7 @@ impl Engine {
         let mut texts: Vec<String> = todo.iter().map(|i| crate::engine::vector_text(&items[*i].rec.memory).to_string()).collect();
         let focus: Vec<(usize, String)> = todo.iter().filter_map(|i| items[*i].focus.clone().map(|f| (*i, f))).collect();
         texts.extend(focus.iter().map(|(_, f)| f.clone()));
-        let mut vecs = self.embed_passages(&texts).await?;
+        let mut vecs = self.embed_passages_of(&texts, origin).await?;
         let focus_vecs = vecs.split_off(n);
         for (i, v) in todo.into_iter().zip(vecs) {
             items[i].rec.embedding = Some(v);

@@ -373,6 +373,14 @@ pub const TABLES: &[Table] = &[
         serial: false,
     },
     Table { name: "usage_storage", cols: &[("tenant", Text), ("bucket", Time), ("records", Int), ("bytes", Int), ("sampled_at", Time)], key: &["tenant", "bucket"], serial: false },
+    // Which event has which summary (MEM-06). The records bring the rows of their summaries
+    // with them; what this adds is the events that are kept out.
+    Table {
+        name: "consolidation",
+        cols: &[("tenant", Text), ("source_id", Uuid), ("subject", Text), ("summary_id", Uuid), ("reason", Text), ("by_whom", Text), ("at", Time)],
+        key: &["tenant", "source_id"],
+        serial: false,
+    },
     // Last, and in order: every event with the hashes it was written with, so the chain verifies.
     Table {
         name: "audit",

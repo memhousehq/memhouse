@@ -22,6 +22,7 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 - [SIEM export](#siem-export)
 - [Context providers](#context-providers)
 - [Usage and budgets](#usage-and-budgets)
+- [Consolidation](#consolidation)
 - [Moving between profiles](#moving-between-profiles)
 - [Upgrades](#upgrades)
 - [Changing the embedding model](#changing-the-embedding-model)
@@ -33,9 +34,10 @@ backups, upgrades, enrichment workers, monitoring and troubleshooting.
 
 ## Deployment shapes
 
-MemHouse is one binary. The only state it keeps is in Postgres; the model files on disk are a
-cache that is downloaded again if lost. Every MemHouse process is stateless, so you can run as many
-as you like against one database.
+MemHouse is one binary. On the Standard profile, the only state it keeps is in Postgres; the model
+files on disk are a cache that is downloaded again if lost. Every MemHouse process is stateless, so
+you can run as many as you like against one database. This guide is about that profile. The
+[Lite profile](lite.md) keeps everything in one SQLite file, owned by one server process.
 
 ```mermaid
 flowchart TB
@@ -57,6 +59,7 @@ flowchart TB
 
 | Shape | Use it when | Postgres |
 |---|---|---|
+| Lite | one person or one machine, no database to run | none: `memhouse up --lite` ([lite.md](lite.md)) |
 | Laptop | one person, local agents | `memhouse up` (Docker) |
 | Server | a team, or an on-prem regulated deployment | your own Postgres 16+ with pgvector |
 | Cloud | several services and high availability | a managed Postgres with pgvector |
@@ -144,7 +147,7 @@ memhouse doctor
 
 ## Container image
 
-`ghcr.io/memhousehq/memhouse` (from release 2.0.0), for `linux/amd64` and `linux/arm64`, or
+`ghcr.io/memhousehq/memhouse` (published for the pre-release as `2.0.0-rc.3`), for `linux/amd64` and `linux/arm64`, or
 `docker build -t memhouse .` from a checkout. It runs as the unprivileged user 65532, has no
 shell, writes only to `/data` and `/tmp`, answers `GET /health`, carries its own health check
 (`memhouse health`) and stops cleanly on SIGTERM. The [install guide](install.md#container-image)
@@ -168,7 +171,7 @@ services:
     environment: { POSTGRES_USER: memhouse, POSTGRES_PASSWORD: change-me, POSTGRES_DB: memhouse }
     volumes: [pgdata:/var/lib/postgresql/data]
   memhouse:
-    image: ghcr.io/memhousehq/memhouse:2.0.0     # or `build: .` from a checkout
+    image: ghcr.io/memhousehq/memhouse:2.0.0-rc.3     # or `build: .` from a checkout
     depends_on: [db]
     ports: ["127.0.0.1:7077:7077"]
     read_only: true
@@ -206,7 +209,8 @@ Then:
 - Use verified TLS to the database: `?sslmode=verify-full` in the URL
   ([TLS to the database](#tls-to-the-database)).
 - Keep `max_connections` × number of instances below the database's connection limit, or put
-  PgBouncer in transaction mode in front of it.
+  PgBouncer in transaction mode in front of it. While `[embedding.next]` is set, count it twice
+  per instance.
 - **Data residency:** with the default local embedding model, conversation text never leaves your
   network. Only enrichment (if you turn it on) sends text to the LLM endpoint you configure. Point
   it at a regional or self-hosted endpoint to keep data in region.
@@ -295,7 +299,9 @@ Rules of thumb:
 
 - **CPU** goes on embedding. Give the process two or more cores and set `[embedding] sessions` /
   `threads` for heavy ingest. With a remote embedding provider the process needs very little CPU.
-- **Memory:** the local model plus runtime is about 300–500 MB. The rerank model adds about as much.
+- **Memory:** with the local model, plan for about 1 GB with one model session and 2 GB with the automatic
+  four (peaks of 850 MB and 1.6 GB were [measured on Lite](lite.md#footprint-and-performance)). The rerank model comes on top. With a
+  remote embedding provider no model is loaded.
 - **Postgres:** recall scans one subject exactly (there is no approximate index by design), so
   latency grows with the size of the *subject*, not of the database. Subjects up to tens of
   thousands of memories stay fast. Keep `shared_buffers` large enough to hold the hot subjects'
@@ -543,6 +549,11 @@ a reset that leaves the caches. What is still *queued* is another matter: a repl
 `record` row also takes the record's own queued copy out of its proposal and removes queued
 promotions of it, so those proposals do not survive a restore.
 
+Rows whose scope begins with `consolidation-` delete nothing. They say, one row per event, that the
+event was kept out of [consolidation](consolidation.md#rollback) because its summary was
+`rolled_back`, `forgotten` or `refused`, because the model's answer was `unusable`, or that it was
+`allowed` again, and a replay sets the same mark.
+
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
 holds as they were when the backup was taken, so reconcile them with your hold history before
@@ -585,7 +596,7 @@ deleted after the backup) do not exist there either.
 subject filters (TR-DB-03). At the next start the service enables and forces a policy on every
 table that holds memory content or what is derived from it (`mh_memory` and its partitions,
 `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`,
-`mh_enrich_job`; the two content-addressed caches are readable by the service alone):
+`mh_enrich_job`, `mh_consolidation`; the two content-addressed caches are readable by the service alone):
 
 - a row is visible to a session whose settings name its tenant (`memhouse.tenant`) and, if the
   session names one, its subject (`memhouse.subject`);
@@ -674,7 +685,8 @@ otlp_headers_env = { authorization = "SIEM_TOKEN" }
 ```
 
 - An event carries what the audit log holds: the action, the actor, the tenant, the subject and
-  record identifiers, the detail and the two hashes of the chain. Never memory content.
+  record identifiers, the detail and the two hashes of the chain. MemHouse puts no memory content in it; a
+  reason a person types, such as a reviewer's for a rejection, is in the detail as typed.
 - The exporter keeps a cursor per receiver in the database and moves it when a send
   succeeded on this side. What that means differs by protocol:
   - **OTLP**: the collector answered the request with a 2xx status. This is the only one of
@@ -822,6 +834,25 @@ room is there as soon as records are gone. Retention frees room too.
 
 A budget is the tenant's row in `mh_tenant_budget`; it is in your backups, moves with
 `memhouse migrate`, and is erased with the tenant.
+
+## Consolidation
+
+Off by default. [consolidation.md](consolidation.md) says what it does; to start it:
+
+1. Set `enabled = true`, and the model and its price under `[consolidation.llm]`. Before you
+   restart the server, run `memhouse consolidate run --max-batches 5`, and read what it wrote. A summary is an
+   episodic record of the agent `consolidate` with a `source_ids` list and
+   `memhouse-summary-v16` in `metadata.consolidation.record`; `memhouse list` does not print
+   metadata, so read them with `GET /v1/subjects/<subject>/memories`.
+2. If you want it only at night, set a `window` in UTC. Restart the server: it starts the schedule.
+3. Watch `memhouse_consolidation_lag_seconds`: with a window it rises during the day and should be
+   back near 0 when the window closes. If it is not, the window is too short for the intake, or the
+   tenant's budget stopped the job (`memhouse budget show`).
+
+A summary that is wrong: `memhouse consolidate rollback <id> --reason "…" --by <you>`. A bad model or
+prompt: turn the job off and roll back the summaries it wrote. `memhouse forget --agent consolidate`
+removes them all at once, but also every record **scoped** to an agent named `consolidate`, events
+included: use it only if you have no such agent. Events under a legal hold keep their summary.
 
 ## Moving between profiles
 
@@ -971,27 +1002,77 @@ Changing the embedding model is different: see [Changing the embedding model](#c
 
 Vectors from different models (or the same model with a different passage prefix) can't be
 compared, so a database holds one embedder at a time. `memhouse reembed` moves every stored
-memory to the model now in `[embedding]`, in place, while the server keeps answering:
+memory to another model, in place, while the service keeps answering. Name that model in
+`[embedding.next]` and leave `[embedding]` as it is:
 
-```bash
-# 1. Edit [embedding] in the config (model, dim, provider, passage_prefix …). Nothing else changes yet:
-#    the running server keeps its old model; a new process refuses to start and points here.
-memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API)
-memhouse reembed              # asks first; --yes to skip the question
-# 2. Restart `memhouse serve`, workers and MCP clients so they load the new model.
+```toml
+[embedding]                 # the model the database holds now
+model = "bge-small-en-v1.5"
+dim = 384
+
+[embedding.next]            # the model to change to: the same keys, with their own defaults
+model = "bge-base-en-v1.5"
+dim = 768
 ```
 
-How it works:
+```bash
+# 1. Restart `memhouse serve`, workers and MCP clients with that configuration, one after the
+#    other. They load both models and go on with the current one.
+# 2. On one machine, with the same configuration:
+memhouse reembed --dry-run    # from / to, records, characters ≈ tokens (for a paid API); embeds and sends nothing
+memhouse reembed              # the quality gate, then asks; --yes to skip the questions
+# 3. Every process has taken over with the new model. When it suits you, move [embedding.next]
+#    to [embedding] in the configuration; until then a restarted process says so in its log.
+```
 
-1. New vectors are written into staging columns next to the current ones, in batches
+What happens:
+
+1. **The gate.** Every tenant's evaluation suites ([evaluation.md](evaluation.md)) are replayed
+   with both models, on empty stores in memory, and compared by the limits of `[eval]`. If a suite
+   does worse, nothing is changed and the command fails; `--force` goes on anyway. Each tenant's
+   audit log gets an `embedding.gate` event with its own suites and scores, and no other
+   tenant's. The replays use the configured reranker and no language model. If either model is a
+   remote API, the suites' conversations and questions are sent to it: the command names the
+   address and asks before it replays them, and it replays the suites it counted and no others.
+   `--dry-run` only counts the suites and names the address.
+   Tenants without suites are not compared: before a change that matters, also run
+   `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
+   ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.
+2. New vectors are written into staging columns next to the current ones, in batches
    (`--batch`, default 256). Recall and writes keep using the old model meanwhile.
-2. Records written during the run by processes still on the old model are picked up by another
+3. Records written during the run by processes still on the old model are picked up by another
    pass.
-3. One transaction blocks writes (not reads), checks nothing is pending, swaps the columns,
-   records the new embedder, dimension and prefix, deletes the old model's cached vectors and
-   writes an `embedding.reembed` audit event. A dimension change is fine (384 → 1536, say).
-4. From then on the database refuses writes from a process on the old model, and such a process's
-   recall fails within 5 seconds with "restart with the new [embedding] configuration".
+4. One transaction blocks writes, checks nothing is pending, swaps the columns, records the new
+   embedder, dimension and prefix, and deletes the old model's cached vectors. Recalls wait only
+   while the columns are swapped. On Postgres that, and adding the staging columns, needs the
+   table for itself: while a long reader (a backup, an export) holds it, the command lets go
+   within 150 ms, so that recalls do not queue behind it, and tries again for over a minute. A
+   dimension change is fine (384 → 1536, say). The same transaction checks that the suites and
+   active policies are still those the gate compared, and that the database still holds the model
+   the new one was compared with: if one changed since, the switch is refused
+   and `memhouse reembed` has to be run again, which repeats the gate and embeds nothing twice
+   (`--force` skips this check too). It also writes the `embedding.reembed` audit event, which
+   carries the id of the gate it was made under (`gate.id`, the `gate` of the tenants' events).
+5. A process with `[embedding.next]` notices the switch by itself: after each recall it reads
+   which model the database holds, and a recall the switch fell into is done again with the new
+   model, within the same `recall_timeout_ms`; only the answer given is metered, audited and
+   explained. The second try gets the time the first one left: if that is too short, the recall
+   answers empty and flagged `degraded`, like any that overruns its budget, rather than late or
+   with results of the wrong model. If your recalls usually need more than half of the budget,
+   raise `recall_timeout_ms` before the switch. A write that was being judged with old vectors is
+   refused by the database and judged again too, unless it was erased meanwhile: what is gone
+   when a model is about to be called (an embedder, the write gate's, extraction's or
+   consolidation's) is not sent to it. While `[embedding.next]` is set and the switch has not come, a recall
+   therefore costs one more small read, inside its budget: if that read fails or comes too late,
+   the recall is `degraded` too, since nothing says which model its results are from.
+   `memhouse_embedding_handover_total` counts the takeovers.
+
+**Without `[embedding.next]`**, `memhouse reembed` moves the database to the model in
+`[embedding]`, as before. The gate is not run, since the old model is not known, and every other
+process has to be restarted: from the switch on the database refuses writes from a process that
+has only the old model, and its recall fails within 5 seconds with "restart with the new
+[embedding] configuration". Use this to change only the prefix or the dimension of a model.
+An import that is running when the switch comes fails in either case: start it afterwards.
 
 Rounds that also have a vector of the user's words alone get it rebuilt too; the text is recovered
 from the round and checked against its stored hash. A round where that fails keeps only its main
@@ -1008,8 +1089,10 @@ Plan for it:
 |---|---|
 | Time | about as long as embedding the same records took at ingest (`--dry-run` shows the count; the run prints records per second). A remote API is limited by its rate limits. For a remote API set `batch_size` to 64 or more in `[embedding]`, so each request carries many texts. |
 | Cost | a paid API charges for the characters `--dry-run` shows (≈ 4 per token), once per record and once per second vector. |
+| Memory | with `[embedding.next]`, a process holds both models until the configuration is changed. |
+| Database connections | on Postgres, with `[embedding.next]`, a process has a connection pool for each model until it is restarted without it: allow 2 × `max_connections` per instance before you set it, or lower `max_connections`. |
 | Disk | the staging columns double the vector storage until the switch; dropped columns are reclaimed as autovacuum reuses the space, or at once by `VACUUM FULL mh_memory` in a maintenance window. |
-| Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If records keep arriving from old-model writers through 10 passes, the run stops and asks you to stop them; progress is kept. |
+| Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If more than a batch of records keeps arriving from old-model writers through 10 passes, or any through 100, the run stops and asks you to stop them; progress is kept. |
 
 ## Languages
 
@@ -1098,6 +1181,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_operations_total`, `memhouse_operation_duration_seconds` | op, outcome | outcome is `ok` or the error code |
 | `memhouse_recall_stage_duration_seconds` | stage: embed, search, rerank, total | |
 | `memhouse_recall_statements` | | database round trips per recall; 1 on Postgres (PERF-02) |
+| `memhouse_embedding_handover_total` | | times this process took over with `[embedding.next]` (at most 1) |
 | `memhouse_writes_total` | status: committed, candidate, quarantined, rejected, deduplicated | records the pipeline stored, by state |
 | `memhouse_intake_proposals`, `memhouse_intake_lag_seconds` | state: pending, running, done, dead | the intake queue and the age of its oldest unfinished proposal (TR-IN-06) |
 | `memhouse_intake_ack_seconds`, `memhouse_intake_duration_seconds`, `memhouse_intake_freshness_seconds` | | time to the durable acknowledgement (PERF-03), to run the pipeline, and from acknowledgement to stored (PERF-04) |
@@ -1114,6 +1198,7 @@ per recall. The governance check `telemetry_overhead` measures it on every guard
 | `memhouse_enrich_tier_total` | tier: rules, small, large | sessions by the tier that produced their facts |
 | `memhouse_enrich_tier_capped_total` | | escalations held back by the tenant's share |
 | `memhouse_budget_tenants`, `memhouse_budget_refusals_total`, `memhouse_budget_reservations_expired_total`, `memhouse_quota_refusals_total`, `memhouse_usage_flush_total`, `memhouse_usage_dropped_total` | stage; purpose, tier; outcome | budgets and the usage meter, without a tenant label: [Usage and budgets](#usage-and-budgets) |
+| `memhouse_consolidation_backlog_records`, `memhouse_consolidation_lag_seconds`, `memhouse_consolidation_batches_total` | outcome | [Consolidation](#consolidation): events that wait for a summary, how long the oldest has been due, batches by outcome |
 | `memhouse_build_info` | version, api_version | |
 
 ```yaml

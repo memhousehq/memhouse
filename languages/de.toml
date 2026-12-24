@@ -228,6 +228,7 @@ people = [
   "freunde", "kollege", "kollegin", "chef", "chefin", "team", "nachbar", "nachbarin", "cousin",
   "cousine", "onkel", "tante", "großmutter", "oma", "großvater", "opa", "hund", "katze", "haustier",
 ]
+defines = ["bedeutet", "bedeuten", "steht für", "stehen für", "bezeichnet", "ist", "sind"]
 
 [values]
 stop = [

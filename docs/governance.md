@@ -50,10 +50,20 @@ flowchart LR
 - With the default configuration **no data leaves your network.** Embeddings are computed locally
   and nothing calls home. The model files are downloaded once from Hugging Face; after that it can
   run air-gapped.
-- Text is redacted **before** it is embedded, stored or sent anywhere. Stored rows, vectors,
-  caches and enrichment prompts never see the raw secret.
-- The only optional outbound flow is enrichment, which sends a session's (already redacted) text
-  to the LLM endpoint you configure. That can be a self-hosted model.
+- What is written is redacted **before** it is embedded, stored or sent anywhere. Stored
+  memories, their vectors, caches and enrichment prompts never see the raw secret. A recall's
+  query is not a write and is not redacted: with a remote embedding endpoint it goes there as the
+  caller sent it.
+- Everything else that leaves is off until you configure it: enrichment (a session's already
+  redacted text goes to the LLM endpoint you choose, which can be self-hosted, or to
+  [your own subscription](subscriptions.md)), a model as the write gate's classifier
+  (`[intake] classifier = "llm"` or `"tiered"`: the redacted text of a statement goes to
+  `[intake.llm]`, and with `tiered` also to `[intake.large_llm]`, whether or not enrichment is
+  on), a remote embedding endpoint (redacted memories, and queries as they are),
+  [context providers](providers.md) (which read from your CRM or help desk), the export of traces
+  to your collector (identifiers and timings, never content), and the export of audit events to
+  your SIEM (identifiers, counts and hashes, and any reason a person typed, such as a
+  reviewer's for a rejection).
 
 ## Controls at a glance
 
@@ -87,6 +97,8 @@ flowchart LR
 | Baseline floor (`secret` redaction, injection screen) | can't be turned off | — | start-up refuses a weaker config |
 | Behaviour policy that can only tighten governance; approved, versioned, rolled back | the configuration (no spec) | `memhouse policy`, `/v1/policies` | `policy_precedence`, `policy_approval`, `policy_rollback` checks; `policy.*` events |
 | Model budget and storage quota per tenant: at the cap consolidation waits, then the large model is not used, then no model is called; **no governance step is skipped**, and the write gate's rules read every statement the model may not ([economics.md](economics.md#what-is-never-affected)) | no limit | `[budgets]`, `memhouse budget set` | `budget_never_skips_governance`, `budget_spend_stops_at_cap`, `quota_refuses_writes_only` checks; `budget.set`, `budget.soft_threshold`, `budget.work_deferred`, `budget.tier_lowered`, `budget.cap_reached`, `budget.quota_reached`, `budget.reservation_expired` events |
+| Consolidation of old events: a summary has the access of its sources, passes redaction and the injection screen, goes with the first source that goes or changes, and can be rolled back ([consolidation.md](consolidation.md)) | off | `[consolidation]`, `memhouse consolidate` | `consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once` checks; `memory.consolidate`, `consolidation.refuse`, `consolidation.withdraw`, `consolidation.rollback`, `consolidation.allow` events |
+| The organisation's terms: used only once an administrator approved them, and only for who may read them ([memory-types.md](memory-types.md#taxonomic-memory)) | on | `taxonomic` records | `terms_only_when_approved`, `terms_keep_access` checks |
 | Usage meter per tenant and agent, with no content and no query text ([economics.md](economics.md#the-usage-meter)) | on | `[usage]` | `usage_meter_accurate` check |
 | Content size limit | 20,000 chars | `max_content_chars` | 400 response |
 | Git-aware staleness: a memory about a file that changed is left out of recall until revalidated or revised ([coding.md](coding.md)) | always on, for memories with `code_refs` | — | `code_staleness`, `stale_until_revalidated`, `file_touched_access` checks; `memory.stale` / `memory.fresh` / `memory.revalidate` events |
@@ -403,9 +415,10 @@ An explanation is written just after its recall returns: the store orders that w
 an erasure of the subject or tenant, and does not store the explanation of a recall made
 before the erasure (nor of one made in the five seconds after it, which covers a recall that
 read while the erasure was being written and a difference between two hosts' clocks). A
-`forget` by user has no such mark in the store: there the process that carries out the forget
-drops the explanations it still holds in memory, and one being written by another replica at
-that moment can outlive it until retention purges it.
+`forget` by user has the same rule: the store marks when that user's explanations were removed
+(under a hash of the user's name), and every replica compares with that mark. What counts is when
+the erasure was carried out, not when it was asked for, also while a legal hold keeps it open. The
+process that carries out an erasure also drops the explanations it still holds in memory.
 
 ## Legal hold
 
@@ -429,7 +442,9 @@ memhouse hold release 0193a702-…
   with its certificate; the hourly retention pass does the same for anything left.
 - A hold matches a record the way the corresponding `forget` does: a `user` hold matches what
   the user wrote through an agent or what is scoped to the user, and so on. A record derived
-  or promoted from a held record is held only if a hold matches it too.
+  or promoted from a held record is held only if a hold matches it too. One exception: a
+  [consolidation summary](consolidation.md) is also held by a hold on the agent that wrote one of
+  its sources.
 - **A hold on a derived or promoted record keeps that record, not the request that passed
   it.** A forget by record tracks what it derived and stays `held`. A forget by user, agent or
   source matches records by their own fields: a promoted or derived record under a hold that
@@ -598,7 +613,9 @@ OTLP logs, or both, within seconds of its being written (GOV-15: 99.9% within 60
 Sending every event is not the SIEM holding every event: syslog has no acknowledgement, so an
 event a receiver loses after it accepted the bytes is not sent again, and an event an OTLP
 collector refuses for good is skipped (named or counted in the export's status).
-The events are what the audit log holds: identifiers, counts and hashes, never memory content.
+The events are what the audit log holds: identifiers, counts and hashes. MemHouse puts no memory
+content in them, but a reason a person types, such as a reviewer's for a rejection, is kept and
+exported as typed, so it should not quote the memory.
 A receiver that is detectably down delays its events; what counts as delivered differs by protocol (only OTLP is acknowledged by the receiver). Setup, formats and limits:
 [operations.md](operations.md#siem-export). The `siem_export` check runs both receivers,
 measures the delay of every event, and takes one receiver down.
@@ -830,7 +847,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-118 checks pass on the current release on Postgres; on the Lite profile 113 apply and pass, and 5
+126 checks pass on the current release on Postgres; on the Lite profile 121 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -856,7 +873,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `policy_approval` | a proposed policy never runs, an unapproved activation is refused (also by the database), and records, explanations and spans carry the approved version |
 | `policy_rollback` | ranking weights changed by a policy change recall without a restart, also in a second process; rollback restores identical results |
 | `intake_candidates` | 200 writes are each answered `candidate` at once and stored exactly once; while they are queued, no PII canary is anywhere in the queue (the stage order: redaction before anything is written) |
-| `intake_restart` | proposals a killed worker held resume after their lease; one processed by two workers at once takes effect once (30 records, 30 write events); a stricter policy approved while writes are queued redacts and rejects what it now forbids |
+| `intake_restart` | proposals a killed worker held resume after their lease; one processed by two workers at once takes effect once (30 records, 30 write events); a stricter policy approved while writes are queued redacts and rejects what it now forbids; a record forgotten while its write runs is in no later request to a remote model |
 | `intake_poison` | a proposal that always fails is set aside after `max_attempts`, its record quarantined and audited, and the subject's next write still commits |
 | `intake_freshness` | a gated write is recallable within 5 s at p95 (tens of milliseconds in practice) |
 | `statement_gate` | of a labelled set, 0 plans or speculation committed (≤ 2%), every fact committed; held candidates recalled only on request; a correction supersedes with the old version kept; a plan is confirmed by its event or expires |
@@ -909,7 +926,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `retention_scopes` | thirteen records under a type rule and three scope rules are each kept or purged by the most specific rule that matches, with their derived facts; expired working memory is purged; one audit event per rule; the built-in default keeps episodic memory (GOV-06) |
 | `retention_resume` | a pass over 2,300 rounds stopped after its first batch is continued by a new process: every record removed and counted once, one ledger row per round, one `retention.purge` event with the total; two interrupted deletions are each finished with one certificate; one waiting for a clean probe erases a record left meanwhile and completes once; a recovery pass does nothing while another holds the lease (TR-WF-02) |
 | `restore_replay` | a copy of the database taken before a record is deleted, a subject erased and rounds purged is "restored": the restore guard refuses it, the data is back until the ledger is re-applied, then gone again; a second replay changes nothing; an unknown ledger row is refused whole; the audit chain verifies; the guard then accepts the database (TR-WF-03) |
-| `rls_bypass` | Postgres, with row-level security on: a direct connection as a role that does not own the tables reads 0 rows of every memory table without the session settings, only its tenant's and its subject's with them, cannot write another tenant's row, and cannot take the service scope; the service keeps working within its tenant (TR-DB-03) |
+| `rls_bypass` | Postgres, with row-level security on: a direct connection as a role that does not own the tables reads 0 rows of every memory table without the session settings, only its tenant's and its subject's with them, cannot write another tenant's row, and cannot take the service scope; the service keeps working within its tenant, and so does the consolidation job, also as a role the policies bind (TR-DB-03) |
 | `episodic_partitions` | Postgres: the memory table is converted in place with every record still there and recalled; rounds of three months land in three partitions; retention drops a due month whole with its derived fact, structured form and ledger rows, keeps the month that holds a row under legal hold until the hold is released, and purges rounds from before the conversion by row (TR-DB-04) |
 | `audit_anchor` | two anchors match an untouched log; after the end of the log is removed and the chain continued, the chain verifies and the later anchor does not; an anchor of another installation is not compared (GOV-12) |
 | `siem_export` | the events of 120 writes reach a syslog receiver as CEF and an OTLP collector as logs, each once, all within 60 seconds, without memory content; a second replica stands by; with the syslog receiver down its events wait and arrive when it is back; an event the collector refuses for good is skipped and named, and the events around it arrive (GOV-15) |
@@ -933,6 +950,14 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `budget_spend_stops_at_cap` | a tenant with a budget of $0.01 (deferrable work to 30% of it, the large model to 50%) and fourteen sessions, each of which would cost $0.002 with both models: consolidation is refused from 30% while the large model still reads; from 50% the large model is not called, the small model's facts stand and the job's record says why; at the cap six sessions' jobs wait with the reason and no model is called; the models were paid exactly the cap; each stage was audited once; the sessions that wait are stored and recalled; another tenant's session is read by both models meanwhile; and raising the budget, refused without a reason, is audited with who and why and lets a waiting job run |
 | `budget_never_skips_governance` | a tenant whose budget is set to $0, with a model classifier that reads every statement as a plain fact (shown first to let a plan through while there is budget) and an extractor: an injected instruction is quarantined, a card number is redacted before storage, a plan is held as a candidate because the rules read it, a record with a denied label is not recalled, the four writes are audited and the chain verifies, the session's extraction job waits, a forget under a legal hold deletes nothing and one outside it is carried out, the released hold's deletion is carried out, the retention pass runs to its end; and neither model was called once |
 | `quota_refuses_writes_only` | a tenant with a quota of three records, holding three: a `remember`, an `ingest` and a `revise` each answer `quota_exceeded` and store nothing; the three refusals are one `budget.quota_reached` audit event and three counts in the meter; recall and forget work; the deleted record's room takes the next write and the one after is refused again; the quota raised by the operator is audited with who and why and lets a write through; another tenant writes throughout; and the tenant is erased at a quota of one, with its meter rows, its budget and its period row |
+| `consolidation_keeps_access` | old events of two subjects, two label sets, two agents' scopes, two sessions and two users are [summarised](consolidation.md) by a stand-in model: no summary mixes any of them, each links to its sources and carries exactly their access attributes, a principal denied the label is given neither the labelled events nor their summary, records that are not recalled and recent ones are in none, no source is changed, a card number the model writes is redacted, a summary that reads as an instruction is not stored and not paid for again, and a caller cannot pass a record off as a summary |
+| `consolidation_rollback_exact` | a recall that returns a summary and its sources places the summary first and, after its rollback, exactly what it returned before the summary was written; the rollback is audited with who, why and the sources; the summary is not written again until that is allowed; a revision of a summary, a rollback without a reason and one under a legal hold, also a hold on the agent that wrote a source, are refused; the deletion ledger, applied to the state from before the summary, keeps the same events out, and its later rows allow them again |
+| `consolidation_follows_deletion` | a summary goes with the first source that is forgotten (with a verified certificate), purged by retention or erased by origin; a source that is revised, quarantined or relabelled takes it out of recall at once and the retention pass removes it; under a legal hold neither goes until the release; a summary that alone is held is stored and no longer recalled once a source is deleted |
+| `consolidation_once` | a run whose model goes away midway, two workers at once and a repeated run leave each of 54 events with exactly one summary; a source changed while the model reads it leaves none; past the budget's soft threshold no summary is asked for |
+| `terms_only_when_approved` | a [term](memory-types.md#taxonomic-memory) proposed by an agent or a user is neither matched in a question (also when candidates are asked for) nor named to extraction until an administrator approves it; then it is found by each of its names as whole words, in its subject only; a revised, rejected or deleted one is not; extraction is given a term's name and never its definition; a record of another type with a term's names in its metadata is not a term |
+| `terms_keep_access` | five terms (open, labelled, one agent's own, and an open and a labelled one of the org partition) and three readers: each is given by name exactly those it may read; extraction is told the names of the two open ones only, and no definition, and a session that names no term has the same prompt as without any term; a recall of 2 gives one place to the organisation, for its term or for its best memory, and a recall of 8 two, for both; neither a session note nor an open commitment beside it pushes the named term out of a recall of 2; its replaced definition is in no recall of another subject, also for a time in the past |
+| `reembed_under_load` | two serving engines with a next model, each with its own database connections ([operations.md](operations.md#changing-the-embedding-model)) recall and write without a pause while a third re-embeds the database and switches it, both models of one vector size: 0 recalls fail or are degraded, each finds the record asked for with a similarity only one model can give, and every write acknowledged is stored once and found with the new model; on Postgres the memory table is partitioned by month, and an engine that took over writes episodic records into their month |
+| `reembed_gate` | the evaluation suites of two tenants, replayed with both models before a re-embedding: a model that tells no text from another is refused, one that does as well is not; the trial leaves no record, policy, replay or staged vector in the database; each tenant's audit log has its own part of the decision and nothing of the other's; a suite changed, a first suite registered or a policy activated after the gate refuses the switch, and the switch's audit event names its gate |
 
 Run it in CI and keep the reports: they are audit evidence for every release.
 
@@ -985,9 +1010,6 @@ reviewers don't have to find them:
   chain, whose head you anchor outside the database.
 - **Syslog export is sent in the clear** (TCP or UDP): use a forwarder for TLS, or the OTLP
   endpoint over `https`.
-- **Taxonomic memory is stored and gated, not yet used specially**: term matching arrives in
-  G25. (Procedural memory is promoted on repeated correction and retrieved by task since G19:
-  [memory-types.md](memory-types.md#procedural-memory).)
 - **Staleness is as good as the hashes it is told.** A memory goes stale when a hook or a
   client reports its file with another hash; a file changed where no hook runs (another
   machine, a branch the agent never visits) is noticed when the file is next opened there or
@@ -1014,9 +1036,9 @@ Short answers for vendor security reviews:
 
 | Question | Answer |
 |---|---|
-| Where is data stored? | In your Postgres database only. |
+| Where is data stored? | In your own database only: Postgres, or one SQLite file on the Lite profile. |
 | Does the vendor have access? | No. It is self-hosted open source with no telemetry. |
-| Is data sent to third parties? | No by default. Only optional enrichment calls the LLM endpoint you configure. |
+| Is data sent to third parties? | No by default. Only what you turn on: enrichment, consolidation (it sends stored events to be summarised), a model as the write gate's classifier and remote embeddings call the endpoint you configure (recall queries reach a remote embedding endpoint unredacted), context providers read from the systems you connect, and audit events and traces go to your own SIEM and collector. |
 | Encryption at rest? | Through your Postgres or disk encryption. |
 | Encryption in transit? | TLS at your reverse proxy and to the database. |
 | Authentication? | Bearer API keys, compared in constant time; there is no anonymous access. |
@@ -1027,4 +1049,4 @@ Short answers for vendor security reviews:
 | PII handling? | Secrets, card numbers, SSNs and IBANs (and optionally email, phone, IP) are redacted, masked or rejected before storage, per category. |
 | Evidence for SOC 2 / ISO 27001? | `memhouse evidence export` writes a bundle mapped to both, read from the running installation. |
 | AI-specific risks? | Instruction-like content is quarantined on every write path, including LLM-extracted facts. |
-| How are controls tested? | 100 automated checks (`memhouse bench run --suite governance`) on every release. |
+| How are controls tested? | Automated checks (`memhouse bench run --suite governance`) on every release. |

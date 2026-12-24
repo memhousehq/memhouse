@@ -43,6 +43,11 @@ marked `status = "stable"` once a speaker has reviewed it
   `ξέχασε`) make a narrative sentence such as "the customer forgot all the rules" an injection
   false alarm.
 
+- `relations.defines` (the words between a term and its definition) has the verbs for "means" and
+  "stands for" and the copula, which is also in other sentences: only the first words of a
+  taxonomic record are read with it. Irish has none (the verb comes first): a term is defined
+  there with a colon, an equals sign or a dash.
+
 ## Bulgarian (bg)
 
 - Left out of speculation: `може да`, the particle `май`, `сигурно`.

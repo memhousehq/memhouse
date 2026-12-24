@@ -197,6 +197,7 @@ people = [
   "týmu", "soused", "souseda", "sousedka", "bratranec", "sestřenice", "strýc", "teta", "tety",
   "babička", "babičky", "dědeček", "dědečka", "děda", "pes", "psa", "kočka", "kočky", "mazlíček",
 ]
+defines = ["znamená", "znamenají", "označuje", "je", "jsou"]
 
 [values]
 stop = [

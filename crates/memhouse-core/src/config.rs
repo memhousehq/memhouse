@@ -39,6 +39,68 @@ pub struct Config {
     pub usage: UsageConfig,
     /// Budgets and quotas of tenants: the defaults (ECON-06).
     pub budgets: BudgetsConfig,
+    /// Summaries of old episodic memory, written by a scheduled job (MEM-06).
+    pub consolidation: ConsolidationConfig,
+    /// Variables that hold credentials of the configuration this one was made from
+    /// ([`Config::next_embedding`]) and that it no longer names itself. Not a setting.
+    #[serde(skip)]
+    pub other_credential_env: Vec<String>,
+}
+
+/// Consolidation of old episodic memory (G25; MEM-06, ECON-05): a scheduled job summarises
+/// events in batches; the events stay, and every summary names its own
+/// (`docs/consolidation.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsolidationConfig {
+    /// Run the scheduled job in this process (`memhouse serve`). Off by default: it sends
+    /// stored content to `llm`.
+    pub enabled: bool,
+    /// The hours the job may run in, in UTC: `01:00-05:00`, also over midnight; empty for any
+    /// time.
+    pub window: String,
+    /// Seconds between two passes while the window is open.
+    pub interval_secs: u64,
+    /// How many days after it was stored an event is summarised.
+    pub min_age_days: u32,
+    /// The fewest events one summary is written for.
+    pub min_records: usize,
+    /// The most events one summary is written for (one model call).
+    pub batch_records: usize,
+    /// The most characters of events sent in one call. When even `min_records` events are
+    /// longer than this, each is cut to its share.
+    pub max_input_chars: usize,
+    /// The length a summary is asked to stay under, in characters. An answer more than twice
+    /// as long is not stored.
+    pub max_summary_chars: usize,
+    /// The model that writes the summaries. Keys left out of the table keep its defaults,
+    /// except where the events go and with which key, which have none: `base_url` must be
+    /// named to enable the job, and no key is sent unless `api_key_env` names one.
+    #[serde(deserialize_with = "consolidation_llm")]
+    pub llm: LlmConfig,
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        ConsolidationConfig {
+            enabled: false,
+            window: String::new(),
+            interval_secs: 900,
+            min_age_days: 90,
+            min_records: 5,
+            batch_records: 20,
+            max_input_chars: 24_000,
+            max_summary_chars: 1200,
+            llm: LlmConfig {
+                base_url: String::new(),
+                model: "qwen/qwen3.7-flash".into(),
+                api_key_env: None,
+                max_tokens: 1000,
+                extra: Some(serde_json::json!({ "reasoning": { "enabled": false } })),
+                ..LlmConfig::default()
+            },
+        }
+    }
 }
 
 /// The cost and value meter (G25, ECON-01): operations, model spend, recall tokens and the
@@ -514,7 +576,29 @@ pub struct EmbeddingConfig {
     /// Prefix added to queries (some models need one, e.g. "search_query: ").
     pub query_prefix: Option<String>,
     pub passage_prefix: Option<String>,
+    /// The model to change to (`[embedding.next]`, INT-08): `memhouse reembed` embeds every memory
+    /// with it, and a server that has both answers with this one until the database is moved to
+    /// the next and with the next from then on, without a restart. Takes the same keys. None:
+    /// the model does not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<EmbeddingConfig>>,
 }
+
+impl EmbeddingConfig {
+    /// Where the text to embed is sent, as scheme, host and port: the provider's own address
+    /// unless `base_url` says another. None for a local model, which sends nothing.
+    pub fn sends_text_to(&self) -> Option<String> {
+        if self.provider == "local" {
+            return None;
+        }
+        let url = self.base_url.as_deref().unwrap_or(OPENAI_BASE_URL);
+        // Without the rest of the URL, which may hold a credential.
+        Some(url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "the configured base_url".into()))
+    }
+}
+
+/// Where an API embedder without a `base_url` sends its requests.
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 impl Default for EmbeddingConfig {
     fn default() -> Self {
@@ -536,6 +620,7 @@ impl Default for EmbeddingConfig {
             sha256: Default::default(),
             query_prefix: Some("Represent this sentence for searching relevant passages: ".into()),
             passage_prefix: None,
+            next: None,
         }
     }
 }
@@ -844,6 +929,10 @@ fn overlay<'de, D: serde::Deserializer<'de>>(d: D, base: LlmConfig) -> Result<Ll
 
 fn intake_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
     overlay(d, IntakeConfig::default().large_llm)
+}
+
+fn consolidation_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
+    overlay(d, ConsolidationConfig::default().llm)
 }
 
 fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
@@ -1200,9 +1289,10 @@ impl Config {
     /// The environment variables this configuration reads credentials from, whatever their
     /// names: a program started for a subscription must not inherit them.
     pub fn credential_env(&self) -> Vec<String> {
-        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm)];
+        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm), Some(&self.consolidation.llm)];
         let keys = llms.into_iter().flatten().filter_map(|l| l.api_key_env.clone());
-        keys.chain(self.embedding.api_key_env.clone()).chain(self.siem.otlp_headers_env.values().cloned()).collect()
+        let embedding = [Some(&self.embedding), self.embedding.next.as_deref()].into_iter().flatten().filter_map(|e| e.api_key_env.clone());
+        keys.chain(embedding).chain(self.siem.otlp_headers_env.values().cloned()).chain(self.other_credential_env.iter().cloned()).collect()
     }
 
     /// Load from `path` (or the default location). A missing file yields defaults.
@@ -1260,12 +1350,24 @@ impl Config {
         anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
         anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
         anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
+        let k = &self.consolidation;
+        crate::consolidation::Window::parse(&k.window)?;
+        anyhow::ensure!(k.interval_secs >= 1, "consolidation.interval_secs is at least 1");
+        anyhow::ensure!(
+            (2..=k.batch_records).contains(&k.min_records) && k.batch_records <= 200,
+            "consolidation.min_records is at least 2 and at most consolidation.batch_records, which is at most 200"
+        );
+        anyhow::ensure!(
+            k.max_input_chars >= 1000 && (100..=20_000).contains(&k.max_summary_chars),
+            "consolidation.max_input_chars is at least 1000 and consolidation.max_summary_chars between 100 and 20000"
+        );
         for (table, m) in [
             ("llm", self.llm.as_ref()),
             ("intake.llm", Some(&self.intake.llm)),
             ("intake.large_llm", Some(&self.intake.large_llm)),
             ("enrich.llm", Some(&self.enrich.llm)),
             ("enrich.large_llm", Some(&self.enrich.large_llm)),
+            ("consolidation.llm", Some(&self.consolidation.llm)),
         ] {
             let Some(m) = m else { continue };
             for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
@@ -1315,9 +1417,22 @@ impl Config {
         Ok(())
     }
 
+    /// This configuration after its change of embedding model: `[embedding.next]` as `[embedding]`.
+    pub fn next_embedding(&self) -> Option<Config> {
+        let next = self.embedding.next.as_deref()?;
+        let mut c = self.clone();
+        // The old model's key is still in the environment, and still a credential.
+        c.other_credential_env = self.credential_env();
+        c.embedding = EmbeddingConfig { next: None, ..next.clone() };
+        Some(c)
+    }
+
     /// The security baseline configuration can't lower (TR-CORE-05, AP-10): `secret` is always
     /// redacted, the injection screen is always on, tokens are short-lived.
     pub fn check_floor(&self) -> anyhow::Result<()> {
+        if self.embedding.next.as_ref().is_some_and(|n| n.next.is_some()) {
+            anyhow::bail!("embedding.next.next: a database changes to one model at a time");
+        }
         if !self.governance.redact.iter().any(|r| r == "secret") {
             anyhow::bail!("governance.redact must include \"secret\": credentials are always redacted (security baseline)");
         }
@@ -1450,6 +1565,26 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// Every key of the configuration is hidden from a program started for a subscription, the
+    /// next embedding model's too.
+    #[test]
+    fn credentials_are_named_wherever_they_are_configured() {
+        let cfg: Config = toml::from_str("[embedding]\napi_key_env = \"NOW_KEY\"\n\n[embedding.next]\napi_key_env = \"NEXT_KEY\"\n").unwrap();
+        let hidden = cfg.credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+        // Also once the next model is the only one: the old one's key is still in the environment.
+        let hidden = cfg.next_embedding().unwrap().credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+    }
+
+    #[test]
+    fn an_embedding_model_says_where_text_goes() {
+        let to = |t: &str| toml::from_str::<EmbeddingConfig>(t).unwrap().sends_text_to();
+        assert_eq!(to("model = \"bge-small-en-v1.5\""), None);
+        assert_eq!(to("provider = \"openai\"").as_deref(), Some("https://api.openai.com"));
+        assert_eq!(to("provider = \"ollama\"\nbase_url = \"http://me:secret@gpu.internal:11434/v1?key=x\"").as_deref(), Some("http://gpu.internal:11434"));
+    }
+
     /// A subscription gets its own cheap model, never the API default's name.
     #[test]
     fn a_subscription_defaults_to_its_own_cheap_model() {
@@ -1476,6 +1611,21 @@ mod tests {
     }
 
     /// GOV-10: untrusted-source patterns match whole labels, with `*` for any run of characters.
+    /// The model to change to takes the keys of `[embedding]` with their own defaults, and is
+    /// not written where there is none.
+    #[test]
+    fn the_next_embedding_model_is_a_configuration_of_its_own() {
+        let cfg: Config = toml::from_str("[embedding]\nmodel = \"a\"\nquery_prefix = \"q: \"\n[embedding.next]\nmodel = \"b\"\ndim = 768\n").unwrap();
+        let next = cfg.next_embedding().unwrap();
+        assert_eq!((next.embedding.model.as_str(), next.embedding.dim), ("b", 768));
+        assert_eq!(next.embedding.query_prefix, EmbeddingConfig::default().query_prefix);
+        assert!(next.embedding.next.is_none() && next.check_floor().is_ok());
+        assert!(Config::default().next_embedding().is_none());
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("next"));
+        let twice: Config = toml::from_str("[embedding.next.next]\nmodel = \"c\"\n").unwrap();
+        assert!(twice.check_floor().unwrap_err().to_string().contains("one model at a time"));
+    }
+
     #[test]
     fn source_patterns_match_whole_labels() {
         for (pattern, source, matches) in [
@@ -1525,6 +1675,15 @@ mod tests {
     }
 
     /// A model table that sets one key keeps its tier's other defaults.
+    /// Stored events and a key go only where the operator said both go.
+    #[test]
+    fn consolidation_has_no_default_endpoint_or_key() {
+        let c: Config = toml::from_str("[consolidation]\nenabled = true\n[consolidation.llm]\nmodel = \"m\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.base_url.as_str(), c.consolidation.llm.api_key_env), ("", None));
+        let c: Config = toml::from_str("[consolidation.llm]\nbase_url = \"http://127.0.0.1:8080/v1\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.api_key_env, c.consolidation.llm.max_tokens), (None, 1000));
+    }
+
     #[test]
     fn a_partial_large_model_table_keeps_the_tiers_defaults() {
         let cfg: Config = toml::from_str("[enrich.large_llm]\napi_key_env = \"MY_KEY\"\n\n[intake.large_llm]\nmodel = \"my-large\"\n").unwrap();

@@ -682,7 +682,7 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
             Ok(("{}".into(), LlmUsage { prompt_tokens: 10, completion_tokens: 10, cost_usd: Some(0.8), cost_reported: true, ..Default::default() }))
         }
     }
-    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let chat: Arc<dyn ChatModel> = Arc::new(Dear);
     e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
     let s = e.budget_state(T).await.unwrap().spend;
@@ -704,6 +704,32 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
     e.usage_flush().await.unwrap();
     assert!(!e.meter.unwritten(), "a settlement without a reservation is tried for ever");
     assert_eq!(e.budget_state(T).await.unwrap().spend.spent_usd, 0.8);
+}
+
+/// A call whose text was erased before it: not made, and counted as refused, not as failed.
+#[tokio::test]
+async fn a_call_for_an_erased_text_is_a_refused_one() {
+    use memhouse_core::economics::{Spender, Work};
+    use memhouse_core::traits::{ChatModel, MaySend, Withdrawn};
+    struct Gone;
+    #[async_trait::async_trait]
+    impl MaySend for Gone {
+        async fn check(&self) -> anyhow::Result<()> {
+            Err(Withdrawn.into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_at(&dir.path().join("memhouse.db"), capped(5.0, 80, 90)).await.0;
+    let model = PricedChat::new("test:m", 10, 10, (1.0, 1.0), |_| Ok("{}".into()));
+    let chat: Arc<dyn ChatModel> = model.clone();
+    let who = Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &Gone };
+    let err = e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.err().unwrap();
+    assert!(err.is::<Withdrawn>() && model.calls() == 0);
+    let s = e.budget_state(T).await.unwrap().spend;
+    assert_eq!((s.spent_usd, s.reserved_usd, s.calls), (0.0, 0.0, 0));
+    e.usage_flush().await.unwrap();
+    let t = e.usage_report(T, &Default::default()).await.unwrap().totals;
+    assert_eq!(t.model.iter().map(|m| (m.calls, m.failed_calls, m.refused_calls)).collect::<Vec<_>>(), [(0, 0, 1)]);
 }
 
 /// A call a subscription covers is charged nothing, also when the program that made it counts
@@ -728,7 +754,7 @@ async fn a_call_a_subscription_covers_costs_the_budget_nothing() {
     let mut cfg = capped(1.0, 80, 90);
     cfg.budgets.unpriced_call_usd = 1.0;
     let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
-    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let chat: Arc<dyn ChatModel> = Arc::new(Covered);
     for _ in 0..2 {
         let r = e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
@@ -810,7 +836,7 @@ async fn a_call_of_work_from_before_an_erasure_is_not_counted() {
         }
     }
     let chat: Arc<dyn ChatModel> = Arc::new(Plain);
-    let spender = || memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let spender = || memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let before = spender();
     e.forget_by(ForgetRequest { all: true, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() }).await.unwrap();
     e.usage_flush().await.unwrap();

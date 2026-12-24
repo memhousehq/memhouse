@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, SubsecRound, Utc};
 use memhouse_core::eval::{EvalRun, EvalTrigger, StoredSuite};
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind};
-use memhouse_core::intake::{AuditEntry, Entry, Op, PendingRecord, Proposal};
+use memhouse_core::intake::{AuditEntry, Entry, IntakeWrite, Op, PendingRecord, Proposal};
 use memhouse_core::migrate::{record_hash, RecordVectors, AUDIT_ACTION, TABLES};
 use memhouse_core::types::*;
 use memhouse_core::Store;
@@ -619,6 +619,59 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.enrich_defer(waiting[0].id, waiting[0].attempts, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
     }
 
+    // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
+    {
+        use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
+        let round = |content: &str, at: DateTime<Utc>| Memory {
+            kind: MemoryKind::Episodic,
+            status: MemoryStatus::Committed,
+            created_at: at,
+            valid_from: at,
+            provenance: Provenance { agent: Some("agent:notes".into()), ..Default::default() },
+            ..crate::queue::memory(TENANT, "user:notes", content)
+        };
+        let event = |n: i64| {
+            let m = round(&format!("The boiler was serviced, visit {n}."), t(100 - n));
+            NewMemory { embedding: Some(vector(20 + n as u64)), ..NewMemory::new(m, hash_of(&format!("visit {n}"))) }
+        };
+        let events = [event(1), event(2), event(3)];
+        store.insert(&events).await?;
+        let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
+        let mut m = round("The boiler was serviced twice.", t(6));
+        m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": 2 } });
+        m.provenance.agent = Some("consolidate".into());
+        let (summary, first) = (m.id, of[0]);
+        let w = IntakeWrite {
+            tenant: TENANT.into(),
+            records: vec![NewMemory { embedding: Some(vector(24)), ..NewMemory::new(m, hash_of("visits")) }],
+            requires: of,
+            consolidates: events[..2].iter().map(|e| (&e.memory).into()).collect(),
+            ..Default::default()
+        };
+        anyhow::ensure!(store.apply_intake(&w).await?, "the summary was not written");
+        let audit = AuditEntry { actor: "consolidate".into(), action: "consolidation.refuse".into(), subject: Some("user:notes".into()), memory_id: None, detail: json!({}) };
+        let groups = store.consolidation_groups(TENANT, now, 1, 10).await?;
+        let key = &groups.iter().find(|g| g.key.subject == "user:notes").ok_or_else(|| anyhow::anyhow!("the third event is not due"))?.key;
+        anyhow::ensure!(store.consolidation_keep_out(TENANT, key, &[(&events[2].memory).into()], KeepOut::Unusable, &audit).await?, "the third event was not kept out");
+        // A hold on the summaries' own agent keeps the summary of an event that is deleted. Its
+        // metadata still names the event; the table no longer does.
+        let hold = memhouse_core::governance::LegalHold {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            target_kind: "agent".into(),
+            target: "consolidate".into(),
+            reason: "matter 2026-18".into(),
+            placed_by: "counsel".into(),
+            placed_at: t(5),
+            released_by: None,
+            released_at: None,
+        };
+        store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
+        anyhow::ensure!(store.delete(TENANT, first, "ada").await?, "the event was not deleted");
+        let kept = store.get(TENANT, summary).await?.map(|m| m.status);
+        anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
+    }
+
     // What a migration leaves behind.
     store.embed_cache_put(EMBEDDER, &[(hash_of("cached text"), vector(20))]).await?;
     store.llm_cache_put("cache-key-1", "small", "[]").await?;
@@ -626,7 +679,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
 
     Ok(Seeded {
         period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
-        records: rows.len() - 3,
+        records: rows.len() - 3 + 3,
         deleted,
         erased_subject,
         gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],

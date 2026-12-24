@@ -31,6 +31,8 @@ pub struct Engine {
     pub chat: Option<Arc<dyn ChatModel>>,
     /// The larger model of the last extraction tier (`enrich.escalate`, ECON-04).
     pub chat_large: Option<Arc<dyn ChatModel>>,
+    /// The model that writes summaries of old episodic memory (`[consolidation]`, MEM-06).
+    pub chat_consolidation: Option<Arc<dyn ChatModel>>,
     pub cfg: Arc<Config>,
     /// The compiled policy of each tenant (G08): read through `policy_for`.
     pub policies: Arc<crate::policy::PolicyCache>,
@@ -42,7 +44,7 @@ pub struct Engine {
     /// Record an explanation for every recall (GOV-04). Off only to measure what it costs.
     pub explain_recalls: bool,
     /// The latest recall records, so an explanation can be read before its row is written.
-    recent: Arc<std::sync::Mutex<std::collections::VecDeque<RecallRecord>>>,
+    recent: Arc<std::sync::Mutex<Recent>>,
     /// Where writes wait between intake and the gate (the `IntakeQueue` seam, G10).
     pub intake: Arc<dyn crate::traits::IntakeQueue>,
     /// The write gate's statement classifier (QUAL-02).
@@ -64,9 +66,12 @@ pub struct Engine {
     /// The usage meter of this process (ECON-01): counts between two flushes. Shared by the
     /// engines made from this one, so a reconfigured engine loses no count.
     pub meter: Arc<crate::economics::Meter>,
+    /// The engine that takes over when the database moves to `[embedding.next]` (INT-08).
+    pub(crate) handover: Option<Arc<crate::handover::Handover>>,
 }
 
 /// Who recalls, and the read constraints of their authorization decision.
+#[derive(Clone)]
 pub(crate) struct RecallContext {
     pub principal: String,
     pub user: Option<String>,
@@ -100,6 +105,27 @@ fn org_places(k: usize) -> usize {
     (k / 4).max(1)
 }
 
+/// The places left for the org partition's best hits, of `all`: its terms among the hits
+/// (`term`, in their order) have some already, those that stay among the `k` returned.
+fn org_places_left(all: usize, k: usize, term: &[bool]) -> usize {
+    (0..=all).rev().find(|p| term.iter().take(k - p).filter(|t| **t).count() + p <= all).unwrap_or(0)
+}
+
+/// The organisation's terms that notes and promises ahead of them push out of the first `stay`
+/// hits, at most `places`: taken out of `hits`, to have the org partition's places before its
+/// other hits do. The question named them.
+fn terms_pushed_out(hits: &mut Vec<Hit>, stay: usize, places: usize) -> Vec<Hit> {
+    let mut out = vec![];
+    for h in hits.split_off(stay.min(hits.len())) {
+        if h.exact && h.org && out.len() < places {
+            out.push(h);
+        } else {
+            hits.push(h);
+        }
+    }
+    out
+}
+
 fn off_task_record(id: Uuid) -> ExcludedRecord {
     ExcludedRecord {
         id,
@@ -120,6 +146,13 @@ fn write_hash(base: String, scope: &Scope) -> String {
 
 pub fn content_hash(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// The state key under which a store marks when it last removed the explanations of a user's
+/// recalls (`Store::recalls_delete`), in microseconds since 1970. The user is not readable in it:
+/// the mark outlives the user's data.
+pub fn recalls_erased_key(tenant: &str, user: &str) -> String {
+    format!("recalls.erased.{tenant}.{}", content_hash(user))
 }
 
 /// Hash of a request without its key and caller, for idempotency checks.
@@ -214,6 +247,7 @@ impl Engine {
             reranker,
             chat: None,
             chat_large: None,
+            chat_consolidation: None,
             cfg,
             policies: Default::default(),
             policy_source,
@@ -229,6 +263,7 @@ impl Engine {
             languages,
             deleted: Default::default(),
             meter: Default::default(),
+            handover: None,
         }
     }
 
@@ -334,6 +369,7 @@ impl Engine {
     pub fn reconfigure(self, cfg: Config) -> Engine {
         let (chat, intake, pii, inline) = (self.chat.clone(), self.intake.clone(), self.pii.clone(), self.inline_intake);
         let chat_large = self.chat_large.clone();
+        let chat_consolidation = self.chat_consolidation.clone();
         let meter = self.meter.clone();
         // A classifier built for another `intake.classifier` setting is not kept: the rules
         // stand in until the caller sets the new one with `with_classifier`.
@@ -350,6 +386,7 @@ impl Engine {
         let mut e = Engine::new(self.store, self.embedder, self.reranker, cfg).with_chat(chat).with_classifier(classifier).with_intake(intake).with_inline_intake(inline);
         e.pii = pii;
         e.chat_large = chat_large;
+        e.chat_consolidation = chat_consolidation;
         e.meter = meter;
         e
     }
@@ -410,27 +447,27 @@ impl Engine {
         outcome
     }
 
-    fn keep_recent(&self, r: RecallRecord) {
-        if let Ok(mut q) = self.recent.lock() {
-            if q.len() >= 256 {
-                q.pop_front();
-            }
-            q.push_back(r);
-        }
-    }
-
     /// Drop recent recall records that an erasure covers: an explanation holds the query text,
-    /// and must not be served from memory after its stored copy is erased.
-    fn forget_recent(&self, keep: impl Fn(&RecallRecord) -> bool) {
+    /// and must not be served from memory after its stored copy is erased. That holds for a
+    /// recall still running too: its record is not kept when it ends ([`Recent::keep`]).
+    fn forget_recent(&self, tenant: &str, what: Erased) {
         if let Ok(mut q) = self.recent.lock() {
-            q.retain(|r| keep(r));
+            q.forget(tenant, what);
         }
     }
 
-    /// A recall's record: from memory if it was recent, else from the store.
+    /// A recall's record: from memory if it was recent, else from the store. The one in memory
+    /// is given only if the store holds no erasure of it: this process sees its own at once
+    /// ([`Recent`]), not another one's (GOV-07).
     pub async fn recall_record(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
-        let recent = self.recent.lock().ok().and_then(|q| q.iter().find(|r| r.recall_id == id && r.tenant == tenant).cloned());
+        let recent = self.recent.lock().ok().and_then(|q| q.records.iter().find(|r| r.recall_id == id && r.tenant == tenant).cloned());
         match recent {
+            Some(r) if self.store.recall_erased(&r).await? => {
+                if let Ok(mut q) = self.recent.lock() {
+                    q.records.retain(|k| k.recall_id != id);
+                }
+                Ok(None)
+            }
             Some(r) => Ok(Some(r)),
             None => self.store.recall_get(tenant, id).await,
         }
@@ -450,7 +487,7 @@ impl Engine {
 
     /// Act as a verified caller: every operation is authorized first.
     pub fn caller(&self, who: crate::identity::Identity) -> crate::caller::Caller {
-        crate::caller::Caller { engine: self.clone(), who }
+        crate::caller::Caller { engine: self.now().clone(), who }
     }
 
     pub fn with_chat(mut self, chat: Option<Arc<dyn ChatModel>>) -> Engine {
@@ -474,6 +511,14 @@ impl Engine {
 
     /// Embed passages through the content-addressed cache, so re-ingesting the same text is free.
     pub async fn embed_passages(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_passages_of(texts, &Origin::Given).await
+    }
+
+    /// The same for texts taken from what an erasure may remove meanwhile: asked right before
+    /// each request to the model, which may be a remote one. No request begins once it is gone.
+    /// (An erasure that ends while one is under way is met by the insert, which checks again.
+    /// It is not made to wait: a slow provider must not hold back an erasure.)
+    pub(crate) async fn embed_passages_of(&self, texts: &[String], origin: &Origin<'_>) -> anyhow::Result<Vec<Vec<f32>>> {
         let model = self.embedder.id().to_string();
         let prefix = self.cfg.embedding.passage_prefix.clone().unwrap_or_default();
         let inputs: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
@@ -493,14 +538,27 @@ impl Engine {
         if !missing_idx.is_empty() {
             let batch = self.cfg.embedding.batch_size.max(1) * 4;
             for chunk in missing_idx.chunks(batch) {
-                let to_embed: Vec<String> = chunk.iter().map(|&i| texts[i].clone()).collect();
-                let vecs = self.embedder.embed(&to_embed, EmbedKind::Passage).await?;
+                let to_embed: Vec<String> = chunk.iter().map(|&i| inputs[i].clone()).collect();
+                let vecs = self.embedder.embed_while(&to_embed, EmbedKind::Passage, &StillThere { engine: self, origin }).await?;
                 let items: Vec<(String, Vec<f32>)> = chunk.iter().zip(vecs).map(|(&i, v)| (hashes[i].clone(), v)).collect();
                 self.store.embed_cache_put(&model, &items).await?;
                 fresh.extend(items);
             }
         }
         Ok(hashes.iter().map(|h| cached.get(h).or_else(|| fresh.get(h)).cloned().unwrap_or_default()).collect())
+    }
+
+    /// Whether all of it is still stored (or still queued).
+    async fn still_there(&self, origin: &Origin<'_>) -> anyhow::Result<bool> {
+        match origin {
+            Origin::Given => Ok(true),
+            Origin::Rounds(tenant, rounds) => {
+                let ids: Vec<Uuid> = rounds.iter().map(|r| r.id).collect();
+                let there = self.store.get_many(tenant, &ids).await?;
+                Ok(ids.iter().all(|id| there.iter().any(|m| m.id == *id && m.status == MemoryStatus::Committed)))
+            }
+            Origin::Queued(p) => self.intake.holds(p).await,
+        }
     }
 
     async fn embed_queries(&self, qs: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -702,6 +760,10 @@ impl Engine {
         // not kept. Nor is one a revision inherits: its text is the writer's, not the rounds'.
         if let Some(o) = metadata.as_object_mut() {
             o.remove("source_tokens");
+            // The mark of a summary is the consolidation job's to set (MEM-06). Dropped here and
+            // not only at the gate: a proposal that is still queued is read with its metadata,
+            // and one that is set aside never reaches the gate.
+            crate::consolidation::drop_mark(o);
         }
         // Structured records with the same text but other attributes are different records, and
         // so are commitments in the same words about another object or due at another time.
@@ -1060,19 +1122,109 @@ impl Engine {
 
     /// Recall with the labels a caller may not read filtered inside the statement (TR-RQ-03),
     /// traced (QUAL-07), measured, and recorded for its explanation (GOV-04).
-    pub(crate) async fn recall_with(&self, req: RecallRequest, mut ctx: RecallContext) -> anyhow::Result<RecallResult> {
-        let t0 = Instant::now();
-        // PERF-07: retrieval that fails or overruns its budget answers empty and flagged.
+    pub(crate) async fn recall_with(&self, req: RecallRequest, ctx: RecallContext) -> anyhow::Result<RecallResult> {
+        let e = self.now();
+        let asked = Asked { t0: Instant::now(), at: Utc::now() };
+        // PERF-07: retrieval that fails or overruns its budget answers empty and flagged. There
+        // is one budget, however many times the recall is done.
         let budget = self.cfg.memory.recall_timeout_ms;
-        let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
-        // Resolved before the span opens: a refresh read is not part of the recall's statement.
-        let policy = match within(deadline, self.policy_for(&self.tenant(&req.tenant))).await {
-            Ok(p) => p,
-            Err(e) => return degraded(e, t0, "recall"),
+        let mut deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
+        // Boxed: a recall is a large future, and this one would hold three of them.
+        if e.handover.is_none() {
+            let done = Box::pin(e.recall_here(req, ctx, &mut deadline)).await;
+            return e.recall_given(done, asked, deadline).await;
+        }
+        // A model is waiting to take over: if the database moved to it while this recall ran,
+        // or just before, what was compared may be vectors of two models (see `handover`). That
+        // answer is not given, so nothing is counted or recorded of it.
+        let done = Box::pin(e.recall_here(req.clone(), ctx.clone(), &mut deadline)).await;
+        // Not known is a failure inside, whatever the database says of it: the recall degrades.
+        let next = async { e.handed_over().await.map_err(|err| error::unavailable(format!("which embedding model the database holds could not be read: {err:#}"))) };
+        match within(deadline, next).await {
+            Ok(None) => e.recall_given(done, asked, deadline).await,
+            Ok(Some(next)) => {
+                let done = Box::pin(next.recall_here(req, ctx, &mut deadline)).await;
+                next.recall_given(done, asked, deadline).await
+            }
+            Err(err) => e.recall_given(RecallDone { result: Err(err), record: None, numbers: None, audit: None, ..done }, asked, deadline).await,
+        }
+    }
+
+    /// The end of a recall whose answer is the one given: its audit event where the policy asks
+    /// for one, then its counts and its explanation. These are dated by when the recall was
+    /// asked, not by its last attempt: an erasure since then covers them.
+    async fn recall_given(&self, done: RecallDone, asked: Asked, deadline: Option<tokio::time::Instant>) -> anyhow::Result<RecallResult> {
+        let RecallDone { mut result, span, tenant, principal, record, numbers, audit } = done;
+        let Asked { t0, at } = asked;
+        if let Some((actor, subject, detail)) = audit {
+            // Inside the recall's deadline too: an audit that can't be written in time degrades
+            // the answer to empty rather than returning unaudited reads late.
+            let written = within(deadline, self.store.audit(&actor, "memory.recall", &tenant, Some(&subject), None, detail)).instrument(span.clone()).await;
+            if let Err(e) = written {
+                result = Err(e);
+            }
+        }
+        let answered = result.is_ok();
+        let result = match result {
+            Err(e) if degradable(&e) => {
+                span.record("otel.status_code", "ERROR");
+                degraded(e, t0, "recall")
+            }
+            r => r,
         };
-        ctx.denied_labels = with_policy_labels(&ctx.denied_labels, &policy);
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                error::code_of(e).as_str()
+            }
+        };
+        metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
+        metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], t0.elapsed().as_secs_f64());
+        self.meter_op(t0, &tenant, &principal, "recall", outcome);
+        if answered {
+            if let Some(n) = numbers {
+                self.meter_recall(t0, &tenant, &principal, n);
+            }
+            if let Some(record) = record {
+                self.keep_explanation(RecallRecord { at, ..record }, t0);
+            }
+        }
+        result.map(|r| RecallResult { took_ms: t0.elapsed().as_secs_f64() * 1000.0, ..r })
+    }
+
+    /// Keep a recall's record for its explanation (GOV-04): in memory now, and in the store off
+    /// the request path. `began` is when the recall was asked: one that an erasure has overtaken
+    /// since leaves no explanation.
+    fn keep_explanation(&self, record: RecallRecord, began: Instant) {
+        let s = &record.stages;
+        for (stage, ms) in [("embed", s.embed_ms), ("search", s.search_ms), ("rerank", s.rerank_ms), ("total", s.total_ms)] {
+            metrics::observe("memhouse_recall_stage_duration_seconds", &[("stage", stage)], ms / 1000.0);
+        }
+        metrics::observe("memhouse_recall_statements", &[], s.statements as f64);
+        if !self.recent.lock().is_ok_and(|mut q| q.keep(record.clone(), began)) {
+            return;
+        }
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.recall_put(&record).await {
+                tracing::warn!("recall explanation {} not stored: {e:#}", record.recall_id);
+            }
+        });
+    }
+
+    /// One attempt at a recall, with nothing counted, audited or recorded yet: that is done of
+    /// the attempt whose answer is given ([`Engine::recall_given`]).
+    async fn recall_here(&self, req: RecallRequest, mut ctx: RecallContext, deadline: &mut Option<tokio::time::Instant>) -> RecallDone {
         let recall_id = Uuid::now_v7();
         let (tenant, principal) = (self.tenant(&req.tenant), ctx.principal.clone());
+        let done = |result, span| RecallDone { result, span, tenant: tenant.clone(), principal: principal.clone(), record: None, numbers: None, audit: None };
+        // Resolved before the span opens: a refresh read is not part of the recall's statement.
+        let policy = match within(*deadline, self.policy_for(&tenant)).await {
+            Ok(p) => p,
+            Err(e) => return done(Err(e), tracing::Span::none()),
+        };
+        ctx.denied_labels = with_policy_labels(&ctx.denied_labels, &policy);
         let span = tracing::info_span!(
             "memhouse.recall",
             memhouse.recall_id = %recall_id,
@@ -1085,26 +1237,10 @@ impl Engine {
             db.statements = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        let start = Instant::now();
-        let r = self.recall_inner(req, ctx, recall_id, &policy, deadline).instrument(span.clone()).await;
-        let r = match r {
-            Err(e) if degradable(&e) => {
-                span.record("otel.status_code", "ERROR");
-                degraded(e, t0, "recall")
-            }
-            r => r,
-        };
-        let outcome = match &r {
-            Ok(_) => "ok",
-            Err(e) => {
-                span.record("otel.status_code", "ERROR");
-                error::code_of(e).as_str()
-            }
-        };
-        metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
-        metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], start.elapsed().as_secs_f64());
-        self.meter_op(start, &tenant, &principal, "recall", outcome);
-        r
+        match self.recall_inner(req, ctx, recall_id, &policy, deadline).instrument(span.clone()).await {
+            Ok((r, numbers, record, audit)) => RecallDone { record, numbers, audit, ..done(Ok(r), span) },
+            Err(e) => done(Err(e), span),
+        }
     }
 
     async fn recall_inner(
@@ -1113,8 +1249,8 @@ impl Engine {
         ctx: RecallContext,
         recall_id: Uuid,
         policy: &CompiledPolicy,
-        mut deadline: Option<tokio::time::Instant>,
-    ) -> anyhow::Result<RecallResult> {
+        deadline: &mut Option<tokio::time::Instant>,
+    ) -> anyhow::Result<(RecallResult, Option<crate::economics::RecallNumbers>, Option<RecallRecord>, Option<ReadAudit>)> {
         let rank = &policy.policy.ranking;
         let denied_labels = ctx.denied_labels.clone();
         let start = Instant::now();
@@ -1167,7 +1303,7 @@ impl Engine {
                 Ok(vec![None; 1 + subqueries.len()])
             } else {
                 let texts: Vec<String> = std::iter::once(&req.query).chain(subqueries).cloned().collect();
-                let v = within(deadline, self.embed_queries(&texts).instrument(tracing::info_span!("recall.embed", texts = texts.len()))).await?;
+                let v = within(*deadline, self.embed_queries(&texts).instrument(tracing::info_span!("recall.embed", texts = texts.len()))).await?;
                 Ok::<_, anyhow::Error>(v.into_iter().map(Some).collect::<Vec<_>>())
             }
         };
@@ -1177,7 +1313,7 @@ impl Engine {
                     // A recall of working memory alone that asks for more than the cache keeps
                     // per session reads the store, so no note is out of its reach.
                     let more = (working_only && k > self.working.max_items()).then_some(k);
-                    within(deadline, self.session_working(&tenant, &subject, s, more).instrument(tracing::info_span!("recall.working"))).await.map(Some)
+                    within(*deadline, self.session_working(&tenant, &subject, s, more).instrument(tracing::info_span!("recall.working"))).await.map(Some)
                 }
                 None => Ok(None),
             }
@@ -1229,7 +1365,7 @@ impl Engine {
                         };
                         // Every filter is in the statement, before its limit: however many
                         // newer notes don't count, the newest that do are the ones returned.
-                        mine = within(deadline, self.store.list(&q)).await?.into_iter().filter(visible).collect();
+                        mine = within(*deadline, self.store.list(&q)).await?.into_iter().filter(visible).collect();
                         statements += 1;
                     }
                 }
@@ -1269,6 +1405,8 @@ impl Engine {
             // whether duplicates are removed or not.
             with_vectors: rank.dedup || req.render_format == Some(RenderFormat::Context),
             include_stale,
+            terms: false,
+            current_only: false,
         };
         // Extra probes: the same query inside the time windows it mentions, and one per sub-query.
         let mut probes: Vec<(SearchQuery, f32)> = vec![];
@@ -1311,6 +1449,16 @@ impl Engine {
             };
             readable.into_iter().filter(|o| o.subject != subject).collect()
         };
+        // MEM-03: the terms the question names, of the subject and of the organisation's
+        // knowledge, by exact match of their names: one more probe each in the same statement.
+        // Part of question analysis; attributes asked for explicitly decide alone.
+        let term_places = crate::terms::places(k);
+        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
+        let named_terms = if term_places == 0 || working_only || !analyzed || req.exact.is_some() || policy.of(MemoryKind::Taxonomic).retrieval != crate::policy::Retrieval::Exact {
+            String::new()
+        } else {
+            crate::terms::haystack(&req.query)
+        };
         let org_queries: Vec<SearchQuery> = org_reads
             .iter()
             .filter_map(|o| {
@@ -1324,23 +1472,34 @@ impl Engine {
                     // No kind both asked for and allowed is nothing to read, not every kind.
                     return None;
                 }
-                oq.limit = org_places(k);
+                // A term the question names may be among them, and has or loses its place elsewhere.
+                oq.limit = org_places(k) + if named_terms.is_empty() { 0 } else { term_places };
                 oq.per_retriever = oq.per_retriever.max(oq.limit);
                 // Held plans and proposals of the org subject are not the customer's to see.
                 oq.include_candidates = false;
+                // Nor are its replaced versions, which must not take the place of one in use.
+                oq.current_only = true;
                 oq.with_vectors = false;
                 Some(oq)
             })
             .collect();
+        let term_queries: Vec<(bool, SearchQuery)> = std::iter::once((false, &q))
+            .chain(org_queries.iter().map(|o| (true, o)))
+            .filter(|(_, o)| !named_terms.is_empty() && o.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Taxonomic)))
+            .map(|(org, o)| (org, crate::terms::probe(o, &named_terms)))
+            .collect();
         let t_search = Instant::now();
-        let n_probes = 1 + probes.len() + org_queries.len();
+        let n_probes = 1 + probes.len() + org_queries.len() + term_queries.len();
         let statements = if working_only { 0 } else { self.store.statements_per_recall(n_probes) };
-        let all: Vec<SearchQuery> = std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).collect();
+        let all: Vec<SearchQuery> =
+            std::iter::once(q.clone()).chain(probes.iter().map(|(p, _)| p.clone())).chain(org_queries.iter().cloned()).chain(term_queries.iter().map(|(_, t)| t.clone())).collect();
         let mut lists = if working_only {
             vec![vec![]]
         } else {
-            within(deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
+            within(*deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
         };
+        let term_lists = if term_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(term_queries.len())) };
+        let term_hits = crate::terms::best(term_queries.iter().map(|(org, _)| *org).zip(term_lists).collect(), &named_terms, term_places);
         // The org subjects' lists are kept apart: they are added after the subject's own
         // hits are ranked, and never fused with them.
         let org_lists: Vec<Vec<Hit>> = if org_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(org_queries.len())) };
@@ -1348,7 +1507,7 @@ impl Engine {
         // on identifiers in the question, never by similarity.
         let exact_values: Vec<String> = plan.as_ref().map(|p| p.exact.clone()).unwrap_or_default();
         let mut exact_statements = 0;
-        let exact_hits = if req.exact.is_some() || !exact_values.is_empty() {
+        let mut exact_hits = if req.exact.is_some() || !exact_values.is_empty() {
             let (rt, attrs) = match &req.exact {
                 Some(x) => (x.record_type.as_deref(), Some(&x.attrs).filter(|a| a.as_object().is_some_and(|o| !o.is_empty()))),
                 None => (None, None),
@@ -1362,9 +1521,9 @@ impl Engine {
                 Some(_) => (exact_values, true),
                 None => (exact_values, false),
             };
-            let mut found = within(deadline, self.store.structured_lookup(&xq, rt, attrs, &values).instrument(tracing::info_span!("recall.exact"))).await?;
+            let mut found = within(*deadline, self.store.structured_lookup(&xq, rt, attrs, &values).instrument(tracing::info_span!("recall.exact"))).await?;
             if fallback && !values.is_empty() && found.len() < k {
-                let more = within(deadline, self.store.structured_lookup(&xq, rt, None, &[]).instrument(tracing::info_span!("recall.exact"))).await?;
+                let more = within(*deadline, self.store.structured_lookup(&xq, rt, None, &[]).instrument(tracing::info_span!("recall.exact"))).await?;
                 let seen: std::collections::HashSet<Uuid> = found.iter().map(|h| h.memory.id).collect();
                 found.extend(more.into_iter().filter(|h| !seen.contains(&h.memory.id)));
                 found.truncate(k);
@@ -1374,6 +1533,9 @@ impl Engine {
         } else {
             vec![]
         };
+        // Records asked for by their identifier come before the terms.
+        let have: std::collections::HashSet<Uuid> = exact_hits.iter().map(|h| h.memory.id).collect();
+        exact_hits.extend(term_hits.into_iter().filter(|h| !have.contains(&h.memory.id)));
         let mut statements = statements + exact_statements + session_statements;
         // Each probe's list as a recall without the reserve would see it; what lies below is
         // the main list's reserve, which only fills places freed by duplicates.
@@ -1444,7 +1606,7 @@ impl Engine {
                 }
             }
             // The steps below are retrieval again: they get what retrieval had left.
-            deadline = deadline.map(|d| d + t_rerank.elapsed());
+            *deadline = deadline.map(|d| d + t_rerank.elapsed());
         }
 
         // HYB-05: the final score combines relevance, recency, confidence and validity with
@@ -1458,7 +1620,7 @@ impl Engine {
         let mut off_task: Vec<ExcludedRecord> = vec![];
         let procedure = |h: &Hit| h.memory.kind == MemoryKind::Procedural && h.memory.status == MemoryStatus::Committed;
         if policy.of(MemoryKind::Procedural).retrieval == crate::policy::Retrieval::TaskMatched && req.as_of.is_none() && hits.iter().chain(&reserve).any(procedure) {
-            let linked = within(deadline, self.task_links(&tenant, &subject, &req.paths, &mut statements).instrument(tracing::info_span!("recall.task"))).await?;
+            let linked = within(*deadline, self.task_links(&tenant, &subject, &req.paths, &mut statements).instrument(tracing::info_span!("recall.task"))).await?;
             let on_task = |m: &Memory| self.on_task(&req, &linked, m);
             let fetched = hits.len();
             hits.retain(|h| {
@@ -1479,7 +1641,7 @@ impl Engine {
                 // Each retriever as far as the refill looks: with `ranking.candidates = 1` it
                 // would otherwise return the one record that was just dropped.
                 refill.per_retriever = refill.per_retriever.max(refill.limit);
-                let mut more = within(deadline, self.store.search(&refill).instrument(tracing::info_span!("recall.task_refill"))).await?;
+                let mut more = within(*deadline, self.store.search(&refill).instrument(tracing::info_span!("recall.task_refill"))).await?;
                 statements += 1;
                 let have: std::collections::HashSet<Uuid> = hits.iter().chain(&reserve).map(|h| h.memory.id).chain(off_task.iter().map(|x| x.id)).collect();
                 more.retain(|h| !have.contains(&h.memory.id) && (!procedure(h) || on_task(&h.memory)));
@@ -1520,7 +1682,7 @@ impl Engine {
         let keyed = |h: &Hit| h.memory.kind == MemoryKind::Preference && h.memory.status == MemoryStatus::Committed && h.memory.metadata.get("pref_key").is_some();
         if req.as_of.is_none() && policy.of(MemoryKind::Preference).retrieval == crate::policy::Retrieval::ScopeOrdered && hits.iter().any(keyed) {
             let reader = crate::preference::Reader { scope: &scope, denied_labels: &ctx.denied_labels, shared_agents: &ctx.shared_agents, include_stale };
-            let effective = within(deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
+            let effective = within(*deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
             statements += 1;
             crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), req.exact.is_some(), &mut overridden);
         }
@@ -1575,7 +1737,7 @@ impl Engine {
             let places = crate::commitment::RECALL_MAX.min((k / 2).max(1));
             let mut standing: Vec<Memory> = vec![];
             loop {
-                let page = within(deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
+                let page = within(*deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
                 statements += 1;
                 cq.after = page.last().map(crate::commitment::position);
                 let last = page.len() < cq.limit;
@@ -1640,18 +1802,24 @@ impl Engine {
         }
         // The org partition's best hits take the last places (`org_places`), after the
         // subject's own memories and never instead of all of them.
-        if org_lists.iter().any(|l| !l.is_empty()) {
-            let places = org_places(k).min(k.saturating_sub(1));
+        if org_lists.iter().any(|l| !l.is_empty()) || hits.iter().any(|h| h.exact && h.org) {
+            // A term of the organisation that the question names has taken one already.
+            let terms: Vec<bool> = hits.iter().map(|h| h.exact && h.org).collect();
+            let places = org_places_left(org_places(k).min(k.saturating_sub(1)), k, &terms);
+            let pushed = terms_pushed_out(&mut hits, k - places, places);
+            let have: std::collections::HashSet<Uuid> = hits.iter().chain(&pushed).map(|h| h.memory.id).collect();
             // Each subject's list by the rules of its own recall, before the places are given.
             let mut lists = Vec::with_capacity(org_lists.len());
             for (list, oq) in org_lists.into_iter().zip(&org_queries) {
-                let list = within(deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                let mut list = within(*deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                // Before the places are filled, or one that is there already would take a place.
+                list.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
                 lists.push((list, 1.0));
             }
-            let have: std::collections::HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
-            let mut org = fuse(lists, rank.rrf_k, places);
-            org.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
-            crate::pack::score(&mut org, rank, req.as_of.unwrap_or(present), present);
+            let mut ranked = fuse(lists, rank.rrf_k, places - pushed.len());
+            crate::pack::score(&mut ranked, rank, req.as_of.unwrap_or(present), present);
+            let mut org = pushed;
+            org.extend(ranked);
             let at = hits.len().min(k - org.len().min(k));
             let floor = hits[..at].last().map(|h| h.score).unwrap_or(1.0);
             for (i, h) in org.iter_mut().enumerate() {
@@ -1672,6 +1840,9 @@ impl Engine {
                 detail: format!("rank {} of {} candidates; k = {k}", k + i + 1, candidates),
             }));
         }
+        // MEM-06: a summary recalled together with its sources stands just ahead of them. Only
+        // now, among the hits that are returned: one below k never takes an event's place.
+        crate::pack::summaries_first(&mut hits);
         cut.extend(overridden);
         // A procedure the exact probe returned after all is not also listed as left out.
         off_task.retain(|x| !hits.iter().any(|h| h.memory.id == x.id));
@@ -1686,22 +1857,10 @@ impl Engine {
             &mut cut,
             &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds, sources: None },
         );
-        if policy.policy.recall.audit_reads {
-            // Inside the recall's deadline too: an audit that can't be written in time degrades
-            // the answer to empty rather than returning unaudited reads late.
-            within(
-                deadline,
-                self.store.audit(
-                    req.actor.as_deref().unwrap_or("api"),
-                    "memory.recall",
-                    &tenant,
-                    Some(&subject),
-                    None,
-                    serde_json::json!({ "returned": hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() }),
-                ),
-            )
-            .await?;
-        }
+        let audit = policy.policy.recall.audit_reads.then(|| {
+            let returned = serde_json::json!({ "returned": hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() });
+            (req.actor.clone().unwrap_or_else(|| "api".into()), subject.clone(), returned)
+        });
         let rerank_ms = if use_rerank { t_rerank.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let total_ms = start.elapsed().as_secs_f64() * 1000.0;
         let span = tracing::Span::current();
@@ -1711,7 +1870,7 @@ impl Engine {
         span.record("db.statements", statements);
         // The meter's numbers of this recall (ECON-01): counted for every recall, from what
         // is in hand. No query and no content is kept, and no statement is added.
-        if self.metered(&tenant) {
+        let numbers = self.metered(&tenant).then(|| {
             let returned: Vec<crate::economics::Returned<'_>> = hits
                 .iter()
                 .map(|h| crate::economics::Returned {
@@ -1723,25 +1882,14 @@ impl Engine {
                 })
                 .collect();
             let u = &self.cfg.usage;
-            let numbers = crate::economics::recall_numbers(
-                &returned,
-                scope.session.as_deref().filter(|s| *s != crate::access::NOBODY),
-                started_at,
-                u.avoided_tokens_cap,
-                u.turn_min_age_secs,
-            );
-            self.meter_recall(start, &tenant, &ctx.principal, numbers);
-        }
-        if self.explain_recalls {
+            crate::economics::recall_numbers(&returned, scope.session.as_deref().filter(|s| *s != crate::access::NOBODY), started_at, u.avoided_tokens_cap, u.turn_min_age_secs)
+        });
+        let record = self.explain_recalls.then(|| {
             let t_instrument = Instant::now();
-            for (stage, ms) in [("embed", embed_ms), ("search", search_ms), ("rerank", rerank_ms), ("total", total_ms)] {
-                metrics::observe("memhouse_recall_stage_duration_seconds", &[("stage", stage)], ms / 1000.0);
-            }
-            metrics::observe("memhouse_recall_statements", &[], statements as f64);
-            let record = RecallRecord {
+            let mut record = RecallRecord {
                 recall_id,
-                // When the recall began, before anything of the subject was read: it is what
-                // the store compares with an erasure of the subject (`recall_put`).
+                // Replaced by when the recall was asked, which is what the store compares with
+                // an erasure (`recall_given`, `recall_put`).
                 at: started_at,
                 tenant: tenant.clone(),
                 subject: subject.clone(),
@@ -1784,18 +1932,10 @@ impl Engine {
                 cut,
                 stages: RecallStages { embed_ms, search_ms, rerank_ms, total_ms, statements, probes: n_probes, instrument_ms: 0.0 },
             };
-            let mut record = record;
             record.stages.instrument_ms = t_instrument.elapsed().as_secs_f64() * 1000.0;
-            self.keep_recent(record.clone());
-            // Written off the request path: the explanation is retrievable from memory meanwhile.
-            let store = self.store.clone();
-            tokio::spawn(async move {
-                if let Err(e) = store.recall_put(&record).await {
-                    tracing::warn!("recall explanation {} not stored: {e:#}", record.recall_id);
-                }
-            });
-        }
-        Ok(RecallResult {
+            record
+        });
+        let result = RecallResult {
             instructions: (format == Some(RenderFormat::Context)).then(|| crate::pack::ANSWER_INSTRUCTIONS.to_string()),
             rendered,
             hits,
@@ -1809,7 +1949,8 @@ impl Engine {
             recall_id: self.explain_recalls.then_some(recall_id),
             plan,
             degraded: None,
-        })
+        };
+        Ok((result, numbers, record, audit))
     }
 
     /// Replace a memory with new content; the old version stays for audit but is no longer recalled.
@@ -1845,6 +1986,11 @@ impl Engine {
         let old = self.store.get(&tenant, req.id).await?.ok_or_else(|| error::not_found(format!("memory {} not found", req.id)))?;
         if old.status != MemoryStatus::Committed {
             return Err(error::conflict(format!("memory {} is {}; only the current, committed version can be revised", req.id, old.status.as_str())));
+        }
+        // MEM-06: a summary says what its sources say. A corrected one would be neither: the
+        // correction belongs on the source, which withdraws the summary by itself.
+        if crate::consolidation::is_summary(&old) {
+            return Err(error::conflict(format!("memory {} is a summary of older memories: revise the one of its sources that is wrong, or roll the summary back", req.id)));
         }
         // References it does not name are the predecessor's, taken again by the store when it
         // inserts the revision (TPL-04).
@@ -2146,7 +2292,7 @@ impl Engine {
             }
             ForgetScope::Subject => {
                 let n = self.forget_subject(Some(tenant.to_string()), value, Some(actor.to_string())).await?;
-                self.forget_recent(|r| !(r.tenant == tenant && r.subject == value));
+                self.forget_recent(tenant, Erased::Subject(value.to_string()));
                 n
             }
             ForgetScope::Tenant => {
@@ -2161,7 +2307,7 @@ impl Engine {
                     self.meter.forget_tenant(tenant);
                 }
                 drop(quiet);
-                self.forget_recent(|r| r.tenant != tenant);
+                self.forget_recent(tenant, Erased::Tenant);
                 self.working.clear();
                 self.grants.clear();
                 self.store.audit(actor, "tenant.erase", tenant, None, None, serde_json::json!({ "records": n })).await?;
@@ -2202,9 +2348,11 @@ impl Engine {
                 self.working.clear();
                 if scope == ForgetScope::User {
                     // Explanations hold the user's queries: the stored ones, and those still
-                    // held in memory for a recall that was just made.
+                    // held in memory for a recall that was just made. These before, so that a
+                    // recall under way keeps none, and after, for those made meanwhile.
+                    self.forget_recent(tenant, Erased::User(value.to_string()));
                     self.store.recalls_delete(tenant, Some(value), None).await?;
-                    self.forget_recent(|r| !(r.tenant == tenant && r.user.as_deref() == Some(value)));
+                    self.forget_recent(tenant, Erased::User(value.to_string()));
                 }
                 // What still matches is what a legal hold keeps (GOV-09); anything else is a failure.
                 let left = self.store.forget_count(tenant, scope, value).await?;
@@ -2423,6 +2571,104 @@ pub(crate) fn retryable<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
     r.map_err(|e| if error::code_of(&e) == error::ErrorCode::Internal { error::unavailable(format!("the write was not accepted, so nothing was stored; retry: {e:#}")) } else { e })
 }
 
+/// What a recall that is audited (`recall.audit_reads`) leaves in the log: the actor, the
+/// subject, and the event's detail.
+type ReadAudit = (String, String, serde_json::Value);
+
+/// When a recall was asked, before anything was read, however many attempts it takes.
+struct Asked {
+    t0: Instant,
+    at: chrono::DateTime<Utc>,
+}
+
+pub(crate) struct StillThere<'a> {
+    pub engine: &'a Engine,
+    pub origin: &'a Origin<'a>,
+}
+
+#[async_trait::async_trait]
+impl crate::traits::MaySend for StillThere<'_> {
+    async fn check(&self) -> anyhow::Result<()> {
+        if self.engine.still_there(self.origin).await? {
+            Ok(())
+        } else {
+            Err(crate::traits::Withdrawn.into())
+        }
+    }
+}
+
+/// What a text for a model was taken from.
+pub(crate) enum Origin<'a> {
+    /// The caller has it: no erasure removes it.
+    Given,
+    /// Committed rounds of a tenant.
+    Rounds(&'a str, &'a [Memory]),
+    /// A write in the queue.
+    Queued(&'a crate::intake::Proposal),
+}
+
+/// One attempt at a recall, and what it leaves behind if its answer is the one given.
+struct RecallDone {
+    result: anyhow::Result<RecallResult>,
+    span: tracing::Span,
+    tenant: String,
+    principal: String,
+    record: Option<RecallRecord>,
+    numbers: Option<crate::economics::RecallNumbers>,
+    audit: Option<ReadAudit>,
+}
+
+/// The latest recall records of this process, and its latest erasures of what they hold.
+#[derive(Default)]
+struct Recent {
+    records: std::collections::VecDeque<RecallRecord>,
+    erased: std::collections::VecDeque<(Instant, String, Erased)>,
+    /// The latest erasure no longer on the list: whether it covers a recall from before it is
+    /// not known any more.
+    unlisted: Option<Instant>,
+}
+
+/// Which of a tenant's recall records an erasure covers.
+enum Erased {
+    Subject(String),
+    User(String),
+    Tenant,
+}
+
+impl Erased {
+    fn covers(&self, r: &RecallRecord) -> bool {
+        match self {
+            Erased::Subject(s) => r.subject == *s,
+            Erased::User(u) => r.user.as_ref() == Some(u),
+            Erased::Tenant => true,
+        }
+    }
+}
+
+impl Recent {
+    /// Keep the record of a recall that was asked at `began`, unless an erasure since then covers
+    /// it: the answer was still under way when the erasure looked for what to remove. Returns
+    /// whether it is kept. The caller holds the lock an erasure takes, so none falls in between.
+    fn keep(&mut self, r: RecallRecord, began: Instant) -> bool {
+        if self.unlisted.is_some_and(|at| at >= began) || self.erased.iter().any(|(at, tenant, what)| *at >= began && *tenant == r.tenant && what.covers(&r)) {
+            return false;
+        }
+        if self.records.len() >= 256 {
+            self.records.pop_front();
+        }
+        self.records.push_back(r);
+        true
+    }
+
+    fn forget(&mut self, tenant: &str, what: Erased) {
+        self.records.retain(|r| r.tenant != tenant || !what.covers(r));
+        if self.erased.len() >= 256 {
+            self.unlisted = self.erased.pop_front().map(|(at, ..)| at);
+        }
+        self.erased.push_back((Instant::now(), tenant.to_string(), what));
+    }
+}
+
 /// Await `fut` until `deadline` (if any); running out of time is a retryable failure.
 async fn within<T>(deadline: Option<tokio::time::Instant>, fut: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
     match deadline {
@@ -2629,6 +2875,18 @@ mod tests {
 
     fn msg(role: &str, c: &str) -> Message {
         Message { role: role.into(), content: c.into(), timestamp: None, id: None }
+    }
+
+    #[test]
+    fn a_term_that_is_cut_off_takes_no_org_place() {
+        // One place of two: the term has it, unless a promise and a working note come first.
+        assert_eq!(org_places_left(1, 2, &[true, false, false]), 0);
+        assert_eq!(org_places_left(1, 2, &[false, false, true]), 1);
+        assert_eq!(org_places_left(1, 2, &[false, true]), 1);
+        assert_eq!(org_places_left(2, 8, &[true, false]), 1);
+        assert_eq!(org_places_left(2, 8, &[true, true, false]), 0);
+        assert_eq!(org_places_left(2, 8, &[]), 2);
+        assert_eq!(org_places_left(0, 1, &[false]), 0);
     }
 
     #[test]

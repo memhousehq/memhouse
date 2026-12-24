@@ -768,7 +768,8 @@ export interface Hit {
    */
   commitment?: CommitmentState | null;
   /**
-   * Found by an exact structured-record match (HYB-02), not by similarity.
+   * Found by an exact match, not by similarity: of a structured record (HYB-02), or of a
+   * term the question names (MEM-03).
    */
   exact?: boolean;
   keyword_rank?: number | null;

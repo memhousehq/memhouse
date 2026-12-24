@@ -2,7 +2,7 @@
 # Logical schema v2
 
 This is the data model every MemHouse store holds, independent of how a store lays it out
-(TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
+(TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
 Schema version **15** (`mh_meta.schema_version`). Version 1 to 14 databases upgrade in place on
@@ -26,7 +26,8 @@ three new tables, none of them memory. Version 13 added
 neither of them memory. Version 14 added [template installs](#template-install): one new
 table, which is not memory. Version 15 added the
 [usage meter and tenant budgets](#usage-meter-and-budgets): five new tables, none of them
-memory, and the reason an extraction job waits, one nullable column.
+memory, and the reason an extraction job waits, one nullable column. Version 16 added the
+[consolidation links](#consolidation-links): one new table and two triggers.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -119,16 +120,17 @@ The engine's keys in `metadata`: `statement` and `route` (what the gate read and
 the record), `held` (`plan`, `speculation` or `signal`: why a candidate is held) and `signals`
 (how often a held signal was seen), `duplicate_of`, `supersedes_because`, `confirmed_by`,
 `derived` with `source_ids` (an extracted fact and the rounds it came from) and `source_tokens`
-(the size of those rounds), `promoted_from`
+(the size of those rounds), `memhouse_term_names_v16` (the names of a
+[term](memory-types.md#taxonomic-memory)), `consolidation` (`sources`, `from`, `to`: the record is a
+[summary](consolidation.md) of its `source_ids`), `promoted_from`
 with `promoted_from_kinds` and `promotion_reason` (a promoted record's sources, MEM-05),
 `pref_key` (a keyed preference's key), `ttl` (`session`: working memory that lives as long as
 its session), `quarantine_reasons`, and `commitment` on a
 [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `held`,
 `due_at`, `ref`, and after the fact `fulfilled_at` and `fulfilled_by`, `expired_at`,
 `expired_reason` and `cancelled_by`, `reopened_at` (with `held: "commitment"` while it is
-open). A write can't set `promoted_from`, `source_tokens`, `held`, `signals` or `pref_key` itself, and of
-`commitment` only `due_at` and `ref`. No column or table was added for it (the schema stays at
-version 15): the due date is a text of one fixed form in the metadata, compared inside the
+open). A write can't set `promoted_from`, `source_tokens`, `consolidation`, `held`, `signals` or `pref_key` itself, and of
+`commitment` only `due_at` and `ref`. No column or table was added for it: the due date is a text of one fixed form in the metadata, compared inside the
 statement.
 
 ### Lifecycle (CORE-02)
@@ -226,8 +228,12 @@ The specs a compiled policy comes from, their approval and their activations are
 
 `{tenant, key, subject, operation, request_hash, response, created_at}`. A write with a key that
 was seen before returns the stored response if the request is the same, and fails if it differs
-(CORE-06). Erasing the subject removes its keys. Exactly-once under concurrent repeats of the same
-key arrives with the intake queue (G10).
+(CORE-06). Erasing the subject removes its keys. The key is recorded once the write is queued, so of
+two repeats sent at the same moment both can be queued; the second is then checked for
+duplicates like any other write, so repeats sent at the same moment are not guaranteed to have one
+effect. One case where it shows: two of the same inferred preference count as two signals, which
+is enough to commit it at the default `[intake] preference_signals = 2`. Send a repeat after the
+first request has ended.
 
 ## Session
 
@@ -421,6 +427,31 @@ version an older build refuses a database a newer one has opened: stop or drain 
 build, start the new one (it brings the schema to version 15), then the rest. To go back,
 restore the backup taken before the upgrade.
 
+## Consolidation links
+
+Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation.md).
+
+- **Consolidation row** `{tenant, source_id, subject, summary_id, reason, by_whom, at}`, one per
+  event: either `summary_id`, the summary that covers the event, or `reason`, why it is kept out
+  (`rolled_back`, `forgotten`, `refused`, `unusable`), never both (a check constraint in both
+  stores). The primary key on tenant and event is what makes a second summary impossible. The rows
+  of a summary are written with it, from its `source_ids`, also by an import. They are not
+  exported; they move with `memhouse migrate` and go with their event, subject or tenant.
+- **A partial index on the memory table** over withdrawn summaries, by the mark in their
+  metadata, for the sweep that removes them.
+- **Two triggers on the memory table**, for episodic records only. When a record is deleted, its
+  rows go. When a source's `status`, `labels`, `valid_to`, `expires_at` or `stale_since` changes,
+  the summary that covers it stops being recalled in the same transaction (`committed` and
+  `candidate` become `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
+  record, present or future, can forget to.
+
+Version 16 adds no column to a record and rewrites none. What tells a summary from an ordinary
+record is `metadata.consolidation.record`, with the value `memhouse-summary-v16`, which no older
+build wrote: an older record that uses the key `consolidation` for something of its own, already in
+the database or in an archive imported later, stays an ordinary record. The change is expand-only, and as with every version an
+older build refuses a database a newer one has opened: stop or drain the older build, start the
+new one, then the rest. To go back, restore the backup taken before the upgrade.
+
 ## Postgres mapping
 
 | Logical | Postgres |
@@ -437,7 +468,9 @@ restore the backup taken before the upgrade.
 | Legal holds, deletion requests, job runs (v12, not exported) | `mh_legal_hold`, `mh_deletion_request`, `mh_job_run` (a partial unique index keeps one unfinished run per tenant and job) |
 | Monthly partitions (v12, optional) | with `[database] episodic_partitions`: `mh_memory` partitioned by list on `epart`; `mh_memory_rest` (the table as it was: rows without a month) and `mh_memory_e<YYYYMM>` per month of episodic memory, each with its own primary key on `id`. The foreign keys of `mh_structured`, `mh_code_ref` and `mh_link` are replaced by the trigger `mh_memory_children`, which deletes them with their record |
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |
+| Context providers (v13, not exported) | `mh_provider` (settings, cursor, state, schedule and lease), `mh_external_id` (which record holds which fact of which outside object) |
 | Usage meter and budgets (v15, not exported) | `mh_usage` (primary key: tenant, principal, bucket, metric, name, detail; `mh_usage_tenant_bucket_idx`), `mh_usage_storage` (tenant, bucket), `mh_tenant_budget` (tenant), `mh_budget_period` (tenant, period_start), `mh_budget_reservation` (id; indexes on tenant and period, and on `expires_at`); `mh_enrich_job.deferred_reason` (`text`, nullable). Amounts are `bigint` micro-USD. Not under row-level security: they hold no content, and the service reads them across tenants for the stage counts |
+| Consolidation links (v16, not exported) | `mh_consolidation` (primary key: tenant, source_id; an index on `summary_id`); the triggers `mh_memory_consolidation_ad` (after delete) and `mh_memory_consolidation_au` (after update) on `mh_memory`. No foreign key: with monthly partitions the memory table has no key to refer to |
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |

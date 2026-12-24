@@ -263,6 +263,7 @@ people = [
   "vrienden", "collega", "baas", "manager", "team", "buurman", "buurvrouw", "neef", "nicht", "oom",
   "tante", "oma", "grootmoeder", "opa", "grootvader", "hond", "kat", "huisdier",
 ]
+defines = ["betekent", "betekenen", "staat voor", "staan voor", "is", "zijn"]
 
 [values]
 stop = [

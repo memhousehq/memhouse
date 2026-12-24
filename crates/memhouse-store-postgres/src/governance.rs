@@ -9,6 +9,7 @@
 
 use crate::{PgStore, SUBJECT_LOCK_SQL};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use memhouse_core::consolidation::ledger_effect;
 use memhouse_core::engine::{content_hash, cut_vector_part};
 use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, JobRun, LedgerEntry, LegalHold, PurgeAge, PurgeOutcome, PurgeSpec, Reapplied, ScopeMatch, HELD_SQL,
@@ -110,6 +111,8 @@ BEGIN
   END LOOP;
   DROP TRIGGER IF EXISTS mh_memory_embedder_guard ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_tsv_lang ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_consolidation_ad ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_consolidation_au ON mh_memory;
   ALTER TABLE mh_memory RENAME TO mh_memory_rest;
   -- Proves to ATTACH that every row belongs to the partition of rows without a month.
   ALTER TABLE mh_memory_rest ADD CONSTRAINT mh_memory_rest_epart CHECK (epart IS NULL);
@@ -124,7 +127,7 @@ END $$;
 
 /// The tables row-level security covers (TR-DB-03): every table that holds memory content or
 /// what is derived from it, by tenant and subject.
-pub(crate) const RLS_TABLES: [&str; 8] = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job"];
+pub(crate) const RLS_TABLES: [&str; 9] = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job", "mh_consolidation"];
 /// Content-addressed caches: no tenant to key on, so only the service reads them.
 pub(crate) const RLS_SERVICE_TABLES: [&str; 2] = ["mh_embed_cache", "mh_llm_cache"];
 
@@ -320,6 +323,8 @@ impl PgStore {
             let mut tx = self.pool.begin().await?;
             sqlx::raw_sql(PARTITION_DDL).execute(&mut *tx).await?;
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&mut *tx).await?;
+            // The triggers of v16 on the new parent, so no change is made without them.
+            sqlx::raw_sql(crate::consolidation::SCHEMA_V16_DDL).execute(&mut *tx).await?;
             tx.commit().await?;
             partitioned = true;
             tracing::info!("schema: the memory table is now partitioned by month for episodic memory (TR-DB-04); existing rows were left where they are");
@@ -327,16 +332,17 @@ impl PgStore {
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&self.pool).await?;
         }
         self.partitioned.store(partitioned, std::sync::atomic::Ordering::Relaxed);
-        if self.rls {
-            self.rls_install().await?;
-        }
         Ok(())
     }
 
     /// Policies on every memory table, enabled and forced (the owner is bound by them too).
     /// Installed once: a start that finds them in place changes nothing, so an ordinary start
-    /// (and every command-line call) takes no lock on the memory tables for them.
-    async fn rls_install(&self) -> anyhow::Result<()> {
+    /// (and every command-line call) takes no lock on the memory tables for them. The last step
+    /// of `migrate`'s schema changes: by then every table it names is there.
+    pub(crate) async fn rls_install(&self) -> anyhow::Result<()> {
+        if !self.rls {
+            return Ok(());
+        }
         let status = self.rls().await?;
         if status["enabled_on_every_memory_table"] == true && self.meta("rls_version").await?.as_deref() == Some(RLS_VERSION) {
             return Ok(());
@@ -489,6 +495,10 @@ impl PgStore {
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         let mut removed: Vec<Uuid> = vec![];
         if found.is_some() {
+            if promotions {
+                // Only a replay of the ledger passes the holds by.
+                crate::consolidation::forgotten(tx, tenant, id, !respect_holds).await?;
+            }
             let row =
                 sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
             if let Some(row) = row {
@@ -794,6 +804,7 @@ impl PgStore {
             "mh_budget_reservation",
             "mh_budget_period",
             "mh_tenant_budget",
+            "mh_consolidation",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE tenant = $1"))).bind(tenant).execute(&mut *tx).await?;
         }
@@ -805,6 +816,12 @@ impl PgStore {
         .await?;
         // Notes of descendants a hold kept below a deleted record: none is left to reach.
         sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1").bind(format!("state.deletion.kept.{tenant}.")).execute(&mut *tx).await?;
+        // The marks of its users' erasures: the tenant's own is in the ledger. A hash follows the
+        // prefix, so that a tenant whose name goes on after a dot keeps its marks.
+        sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1 AND length(key) = length($1) + 64")
+            .bind(format!("state.recalls.erased.{tenant}."))
+            .execute(&mut *tx)
+            .await?;
         Ok(())
     }
 
@@ -994,10 +1011,20 @@ impl PgStore {
                         alt_hashes.push(h);
                     }
                 }
-                // Dropping a table fires no row trigger: what hangs on the rows goes here.
+                // Dropping a table fires no row trigger: what hangs on the rows goes here. First
+                // a summary of one of them, which a hold may keep: it is not recalled any more.
+                sqlx::query(
+                    "UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = greatest(now(), created_at) \
+                     WHERE tenant = $1 AND status IN ('committed', 'quarantined', 'candidate') AND id IN (SELECT summary_id FROM mh_consolidation WHERE tenant = $1 AND source_id = ANY($2))",
+                )
+                .bind(tenant)
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
                 for child in ["mh_structured", "mh_code_ref", "mh_link"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
+                sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND (source_id = ANY($2) OR summary_id = ANY($2))").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 n += ids.len() as u64 + self.purge_cascade(&mut tx, tenant, &ids, &subjects, &contents, &alt_hashes).await?;
             }
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE {name}"))).execute(&mut *tx).await?;
@@ -1396,7 +1423,8 @@ impl PgStore {
         let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
         ordered.sort_by_key(|e| e.at);
         // Refused before anything is applied: an unknown kind of deletion left out would be an erasure undone.
-        if let Some(e) = ordered.iter().find(|e| !["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant"].contains(&e.scope.as_str())) {
+        let known_scope = |s: &str| ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant"].contains(&s) || ledger_effect(s).is_some();
+        if let Some(e) = ordered.iter().find(|e| !known_scope(&e.scope)) {
             anyhow::bail!("unknown deletion-ledger scope {:?} (row of {}); nothing was applied", e.scope, e.at.to_rfc3339());
         }
         // One transaction for the whole replay, its ledger rows, its audit events and the end
@@ -1413,6 +1441,12 @@ impl PgStore {
                 continue;
             }
             let removed = match e.scope.as_str() {
+                s if ledger_effect(s).is_some() => {
+                    let reason = ledger_effect(s).flatten();
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
+                    crate::consolidation::reapply(&mut tx, e, id, reason).await?;
+                    0
+                }
                 "record" | "record-reset" => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
                     let removed = self.delete_exact_in(&mut tx, &e.tenant, id, e.scope == "record").await?;
@@ -1454,7 +1488,7 @@ impl PgStore {
                 .bind(&e.actor)
                 .execute(&mut *tx)
                 .await?;
-            if e.scope == "retention" || e.scope.starts_with("record") {
+            if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.clone(), e.scope.clone())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

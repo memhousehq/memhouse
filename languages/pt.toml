@@ -217,6 +217,7 @@ people = [
   "equipe", "vizinho", "vizinha", "primo", "prima", "tio", "tia", "avó", "avô", "namorado",
   "namorada", "cão", "cachorro", "gato", "animal",
 ]
+defines = ["significa", "significam", "refere-se a", "é", "são"]
 
 [values]
 stop = [

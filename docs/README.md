@@ -11,6 +11,7 @@
 | [Operations guide](operations.md) | run it on a server or in the cloud: deployment, TLS, sizing, enrichment workers, backups, upgrades, monitoring, troubleshooting |
 | [Governance and compliance](governance.md) | answer a security or privacy review: data flows, redaction, quarantine, erasure, audit chain, control mapping, known gaps |
 | [Developer guide](development.md) | change MemHouse itself: crate layout, build and test, extension points, schema changes, benchmarking a change |
+| [Consolidation](consolidation.md) | have old events summarised in the background, know what a summary may contain and what makes it go, and take one back |
 | [Usage, budgets and quotas](economics.md) | see what a tenant and its agents use and what their model calls cost (`GET /v1/usage`), read the estimates of what memory saved, give a tenant a model budget or a storage quota, and know what happens at a cap and what never does |
 | [Architecture](architecture.md) | understand how recall, writes and enrichment work inside |
 | [Memory types, scopes, promotion and sharing](memory-types.md) | use working memory in a session, scope memories and preferences, promote a note to a fact, or share one agent's memory with another |

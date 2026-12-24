@@ -233,6 +233,7 @@ people = [
   "szomszédja", "unokatestvér", "nagybácsi", "nagynéni", "nagymama", "nagypapa", "kutya",
   "kutyája", "macska", "macskája", "háziállat",
 ]
+defines = ["azt jelenti", "jelentése"]
 
 [values]
 stop = [

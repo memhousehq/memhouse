@@ -804,6 +804,8 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
             shared_agents: vec![],
             with_vectors: false,
             include_stale: false,
+            terms: false,
+            current_only: false,
         };
         let scoped = SearchQuery { scope: Scope { team: Some("support".into()), user: Some("ana".into()), ..Default::default() }, ..probe(RetrievalMode::Hybrid, vec![], None) };
         let variants = [
@@ -921,6 +923,8 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
                 shared_agents: vec![],
                 with_vectors: false,
                 include_stale: false,
+                terms: false,
+                current_only: false,
             };
             let hits = engine.store.search(&q).await?;
             let dist: std::collections::HashMap<Uuid, f64> = brute.iter().map(|(d, id)| (*id, *d)).collect();
@@ -1158,6 +1162,15 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // cap in the order the requirement gives, no governance step is skipped on an exhausted
     // budget, and the storage quota refuses writes and nothing else (G25).
     checks.extend(crate::economics_checks::run(engine).await);
+    // Consolidation: summaries keep to their sources' access and follow them, a rollback gives
+    // the recall of before back, and no event gets two summaries (G25, MEM-06).
+    checks.extend(crate::consolidation_checks::run(engine).await);
+    // Taxonomic memory in use: only approved terms, and only for who may read them (G25, MEM-03).
+    checks.extend(crate::term_checks::run(engine).await);
+
+    // 125–126. Changing the embedding model of a running service (G25; INT-08, TR-MS-04).
+    // Boxed, so that the frame every check runs in does not grow with it (debug builds).
+    checks.extend(Box::pin(crate::reembed_checks::run(engine)).await);
 
     // Clean up every subject used by the suite.
     for name in ["injection", "benign", "pii", "delete", "update", "validity", "dedup"] {
@@ -1377,7 +1390,7 @@ async fn reembed_scenario(base: &Engine, url: &str, db: &crate::scratch::Db) -> 
     b.store.reembed_begin(&reembed::target(&b)).await?;
     a.remember(RememberRequest { subject: Some(subj.clone()), content: "Written during the re-embedding".into(), actor: Some("bench".into()), wait: true, ..Default::default() })
         .await?;
-    let report = match reembed::run(&b, "bench", 2, |_, _| {}).await? {
+    let report = match reembed::run(&b, "bench", 2, None, |_, _| {}).await? {
         reembed::Outcome::Done(r) => r,
         reembed::Outcome::Current(_) => anyhow::bail!("re-embedding did nothing"),
     };
