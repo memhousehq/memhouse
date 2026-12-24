@@ -218,6 +218,8 @@ pub struct ConsolidationReport {
     /// Failed model calls; their events are tried again by a later pass.
     pub failed: u64,
     pub cost_usd: f64,
+    /// Answered model calls whose cost is not known, and so not in `cost_usd`.
+    pub unpriced: u64,
     /// Why the pass stopped before the work ran out (the budget, a quota, the model).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
@@ -392,7 +394,7 @@ impl Engine {
                     // Asked before each request: an erasure may take any of the events meanwhile.
                     let origin = Origin::Rounds(tenant, &sources);
                     let spender = Spender { tenant, principal: AGENT, began, may: &StillThere { engine: self, origin: &origin } };
-                    let outcome = match self.consolidate_batch(&spender, chat, &g.key, &sources, &mut r.cost_usd, lease).await {
+                    let outcome = match self.consolidate_batch(&spender, chat, &g.key, &sources, &mut r, lease).await {
                         Err(e) if e.is::<Withdrawn>() => Ok(Batch::Outrun),
                         o => o,
                     };
@@ -451,7 +453,7 @@ impl Engine {
         chat: &Arc<dyn ChatModel>,
         key: &GroupKey,
         sources: &[Memory],
-        cost: &mut f64,
+        report: &mut ConsolidationReport,
         lease: Option<&crate::governance::RecoveryLease>,
     ) -> anyhow::Result<Batch> {
         let (cfg, tenant) = (&self.cfg.consolidation, spender.tenant);
@@ -473,8 +475,9 @@ impl Engine {
             Err(e) if e.is::<crate::traits::ModelUnavailable>() => return Ok(Batch::Stop(format!("{e:#}"))),
             Err(e) => return Err(e),
             Ok(ModelCall::Refused(refusal)) => return Ok(Batch::Stop(refusal.message)),
-            Ok(ModelCall::Done { answer, usage }) => {
-                *cost += usage.cost_usd.unwrap_or(0.0);
+            Ok(ModelCall::Done { answer, usage, priced }) => {
+                report.cost_usd += usage.cost_usd.unwrap_or(0.0);
+                report.unpriced += u64::from(!priced);
                 answer
             }
         };
