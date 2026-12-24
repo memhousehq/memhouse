@@ -529,7 +529,9 @@ impl Llm {
         let start = std::time::Instant::now();
         let mut attempt = 0;
         loop {
-            may.check().await?;
+            if attempt > 0 {
+                may.check().await?;
+            }
             attempt += 1;
             match self.complete_once(system, user).await {
                 Ok(mut c) => {
@@ -925,7 +927,7 @@ mod api_tests {
         // The same for a chat model that is asked again after a failure.
         let (url, seen) = scripted(vec![(503, "{}".into()), ok()]).await;
         let c = LlmConfig { provider: "anthropic".into(), base_url: url, model: "claude-haiku-5-5".into(), ..Default::default() };
-        let err = Llm::new(&c).unwrap().chat_while("s", "u", &Erased(1.into())).await.unwrap_err();
+        let err = Llm::new(&c).unwrap().chat_while("s", "u", &Erased(0.into())).await.unwrap_err();
         assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
     }
 

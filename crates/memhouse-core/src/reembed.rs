@@ -42,6 +42,8 @@ pub struct Trial {
     /// Names this run of the gate in the audit log: in every tenant's `embedding.gate`, and in
     /// the `embedding.reembed` of the switch it allowed.
     pub id: Uuid,
+    /// What the database held, and the other model was compared with.
+    pub from: EmbeddingIdentity,
     pub to: EmbeddingIdentity,
     pub tenants: Vec<TenantTrial>,
 }
@@ -87,6 +89,7 @@ impl Trial {
         for t in &self.tenants {
             let detail = serde_json::json!({
                 "gate": self.id,
+                "from": self.from,
                 "to": self.to,
                 "passed": t.passed(),
                 "forced": force,
@@ -114,6 +117,9 @@ pub struct SwitchTerms {
     /// is a conflict ([`gate_changed`]) unless that is still so of exactly these tenants. `None`:
     /// no gate ran, or the operator goes on whatever it says.
     pub gate: Option<Vec<(String, GateInputs)>>,
+    /// What the gate compared the new model with: the switch is a conflict
+    /// ([`baseline_changed`]) when the database holds something else. `None` as for `gate`.
+    pub from: Option<EmbeddingIdentity>,
     /// The tenant of the event, and the event.
     pub audit: Option<(String, AuditEntry)>,
 }
@@ -137,6 +143,15 @@ pub fn gate_moved(gate: &[(String, GateInputs)], suites: &[(String, String, Stri
 pub fn gate_changed(tenant: &str) -> anyhow::Error {
     crate::error::conflict(format!(
         "the database was not switched: the evaluation suites or the active policy of tenant {tenant} changed after the quality gate had compared the models. Run `memhouse reembed` again: the gate looks at what is there now, and no record is embedded twice"
+    ))
+}
+
+/// The conflict of a gate that compared the new model with `compared`, which is not (or no
+/// longer) what the database `holds`.
+pub fn baseline_changed(compared: &EmbeddingIdentity, holds: Option<&EmbeddingIdentity>) -> anyhow::Error {
+    crate::error::conflict(format!(
+        "the database was not switched: the quality gate compares the new model with {compared}, and the database holds {}. Put what it holds in [embedding] and run `memhouse reembed` again",
+        holds.map(|h| h.to_string()).unwrap_or_else(|| "no model".into())
     ))
 }
 
@@ -165,7 +180,12 @@ pub async fn suites(engine: &Engine) -> anyhow::Result<Vec<TenantSuites>> {
 /// per model, so that nothing but the model differs and nothing is written to the database.
 pub async fn trial(engine: &Engine, replayed: Vec<TenantSuites>, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
     let limits = engine.cfg.eval.limits();
-    let mut out = Trial { id: Uuid::now_v7(), to: target(next), tenants: vec![] };
+    let from = target(current);
+    let held = engine.store.embedding_identity().await?.0;
+    if held.as_ref() != Some(&from) {
+        return Err(baseline_changed(&from, held.as_ref()));
+    }
+    let mut out = Trial { id: Uuid::now_v7(), from, to: target(next), tenants: vec![] };
     for TenantSuites { tenant, suites } in replayed {
         // Read, and not `policy_for`, which records the policy in the database it is asked of.
         let (base, active) = engine.policy_base(&tenant).await?.ok_or_else(|| gate_changed(&tenant))?;
@@ -218,6 +238,10 @@ pub async fn run(engine: &Engine, actor: &str, batch: usize, gate: Option<Allowe
         }
     } else if from == to {
         return Ok(Outcome::Current(from));
+    }
+    // Here so that nothing is embedded in vain; the switch looks again.
+    if let Some(g) = gate.filter(|g| !g.forced && g.trial.from != from) {
+        return Err(baseline_changed(&g.trial.from, Some(&from)));
     }
     let est = engine.store.reembed_estimate().await?;
     engine.store.reembed_begin(&to).await?;
@@ -313,6 +337,7 @@ fn switch_terms(engine: &Engine, actor: &str, gate: Option<Allowed<'_>>, report:
     };
     Ok(SwitchTerms {
         gate: gate.filter(|g| !g.forced).map(|g| g.trial.tenants.iter().map(|t| (t.tenant.clone(), t.inputs.clone())).collect()),
+        from: gate.filter(|g| !g.forced).map(|g| g.trial.from.clone()),
         audit: Some((engine.cfg.memory.tenant.clone(), AuditEntry { actor: actor.into(), action: "embedding.reembed".into(), subject: None, memory_id: None, detail })),
     })
 }

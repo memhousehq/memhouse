@@ -1996,6 +1996,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 store.budget_settle(granted[1], Settlement::Spent { micro_usd: 450, priced: false }).await?;
                 store.budget_settle(granted[2], Settlement::Failed).await?;
                 let again = store.budget_settle(granted[2], Settlement::Failed).await?;
+                // A call that was not made leaves only its room.
+                let unsent = reserve(&econ, 10, WorkClass::Required, later);
+                anyhow::ensure!(store.budget_reserve(&unsent).await?.granted && store.budget_settle(unsent.id, Settlement::Unsent).await?, "a call that was not made could not be settled");
                 let p = store.budget_period(&econ, start).await?.ok_or_else(|| anyhow::anyhow!("the period row is gone"))?;
                 let settled = p.spent_micro_usd == 550 && (p.calls, p.unpriced_calls, p.failed_calls) == (2, 1, 1) && store.budget_reserved(&econ, start).await? == 0 && !again;
                 // The tier order under the store's own decision: at 55% all run; the large

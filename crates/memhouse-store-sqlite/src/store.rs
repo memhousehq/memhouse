@@ -2380,6 +2380,10 @@ impl Store for SqliteStore {
         if pending > 0 {
             return Ok(Some(pending as u64));
         }
+        let held = identity_of(&tx, "")?;
+        if let Some(from) = terms.from.as_ref().filter(|f| held.as_ref() != Some(f)) {
+            return Err(memhouse_core::reembed::baseline_changed(from, held.as_ref()));
+        }
         if let Some(gate) = &terms.gate {
             let suites: Vec<(String, String, String)> = rows(&tx, "SELECT tenant, name, hash FROM mh_eval_suite", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let base = gate.iter().map(|(tenant, _)| policy_base_in(&tx, tenant)).collect::<anyhow::Result<Vec<_>>>()?;
