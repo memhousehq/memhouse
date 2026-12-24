@@ -452,61 +452,6 @@ async fn local_requests_only(req: Request, next: Next) -> Response {
         .into_response()
 }
 
-#[cfg(test)]
-mod subscription_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn requests_that_came_through_a_proxy_are_refused() {
-        use tower::ServiceExt;
-        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(local_requests_only));
-        let status = |headers: &[(&str, &str)]| {
-            let mut r = Request::builder().uri("/");
-            for (k, v) in headers {
-                r = r.header(*k, *v);
-            }
-            let app = app.clone();
-            async move { app.oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
-        };
-        assert_eq!(status(&[("host", "127.0.0.1:7077")]).await, 200);
-        assert_eq!(status(&[("host", "localhost:7077")]).await, 200);
-        assert_eq!(status(&[("host", "memhouse.example.com")]).await, 403);
-        assert_eq!(status(&[("host", "127.0.0.1:7077"), ("x-forwarded-for", "203.0.113.9")]).await, 403);
-        assert_eq!(status(&[]).await, 403);
-    }
-
-    #[test]
-    fn a_subscription_serves_this_machine_only() {
-        let ok = |provider: &str, bind: &str, public: Option<&str>| {
-            let mut c = Config::default();
-            c.enrich.enabled = true;
-            c.enrich.llm.provider = provider.into();
-            c.server.bind = bind.into();
-            c.server.public_url = public.map(String::from);
-            check_subscription_is_local(&c).is_ok()
-        };
-        for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
-            assert!(ok("claude-code", bind, None) && ok("chatgpt", bind, None), "{bind}");
-        }
-        for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
-            assert!(!ok("codex", bind, None) && !ok("chatgpt", bind, None), "{bind}");
-            assert!(ok("openai", bind, None), "{bind}");
-        }
-        assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
-        assert!(check_subscription_is_local(&Config::default()).is_ok());
-        // The large model counts once it can be called, for the workers too.
-        let mut c = Config::default();
-        (c.enrich.enabled, c.enrich.workers) = (true, 4);
-        c.enrich.large_llm.provider = "codex".into();
-        c.server.bind = "0.0.0.0:7077".into();
-        assert!(c.enrich.escalate || (check_subscription_is_local(&c).is_ok() && c.enrich.effective_workers() == 4));
-        c.enrich.escalate = true;
-        assert!(check_subscription_is_local(&c).is_err() && c.enrich.effective_workers() == 1);
-        c.enrich.workers = 0;
-        assert_eq!(c.enrich.effective_workers(), 0);
-    }
-}
-
 /// Serve the API on `[server] bind` with the background workers ([`embedded::Background`]:
 /// enrichment, the write pipeline, retention) until Ctrl-C or, on Unix, SIGTERM.
 pub async fn serve(engine: Engine) -> anyhow::Result<()> {
@@ -1012,3 +957,58 @@ async fn provider_ids(Who(c): Who, PathParam(name): PathParam<String>, QueryPara
 pub type DynStore = Arc<dyn Store>;
 
 pub use embedded::{embedded_config, lite_defaults, Embedded};
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn requests_that_came_through_a_proxy_are_refused() {
+        use tower::ServiceExt;
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(local_requests_only));
+        let status = |headers: &[(&str, &str)]| {
+            let mut r = Request::builder().uri("/");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            let app = app.clone();
+            async move { app.oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(&[("host", "127.0.0.1:7077")]).await, 200);
+        assert_eq!(status(&[("host", "localhost:7077")]).await, 200);
+        assert_eq!(status(&[("host", "memhouse.example.com")]).await, 403);
+        assert_eq!(status(&[("host", "127.0.0.1:7077"), ("x-forwarded-for", "203.0.113.9")]).await, 403);
+        assert_eq!(status(&[]).await, 403);
+    }
+
+    #[test]
+    fn a_subscription_serves_this_machine_only() {
+        let ok = |provider: &str, bind: &str, public: Option<&str>| {
+            let mut c = Config::default();
+            c.enrich.enabled = true;
+            c.enrich.llm.provider = provider.into();
+            c.server.bind = bind.into();
+            c.server.public_url = public.map(String::from);
+            check_subscription_is_local(&c).is_ok()
+        };
+        for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
+            assert!(ok("claude-code", bind, None) && ok("chatgpt", bind, None), "{bind}");
+        }
+        for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
+            assert!(!ok("codex", bind, None) && !ok("chatgpt", bind, None), "{bind}");
+            assert!(ok("openai", bind, None), "{bind}");
+        }
+        assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
+        assert!(check_subscription_is_local(&Config::default()).is_ok());
+        // The large model counts once it can be called, for the workers too.
+        let mut c = Config::default();
+        (c.enrich.enabled, c.enrich.workers) = (true, 4);
+        c.enrich.large_llm.provider = "codex".into();
+        c.server.bind = "0.0.0.0:7077".into();
+        assert!(c.enrich.escalate || (check_subscription_is_local(&c).is_ok() && c.enrich.effective_workers() == 4));
+        c.enrich.escalate = true;
+        assert!(check_subscription_is_local(&c).is_err() && c.enrich.effective_workers() == 1);
+        c.enrich.workers = 0;
+        assert_eq!(c.enrich.effective_workers(), 0);
+    }
+}
