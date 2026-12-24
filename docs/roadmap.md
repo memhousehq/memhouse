@@ -95,8 +95,8 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   real provider's cost reporting was exercised ([economics.md](economics.md));
 - consolidation of old events (G25 part 2, schema v16; off by default): a scheduled, batched job
   that writes summaries linked to their sources, with their access, which go when a source goes or
-  changes and can be rolled back (`memhouse consolidate`). Tested with a stand-in summariser only:
-  no real model's summaries were judged ([consolidation.md](consolidation.md));
+  changes and can be rolled back (`memhouse consolidate`). On LoCoMo, a real model's summaries
+  changed the answer accuracy by +0.0 points [−1.2 to +1.2] ([benchmarks.md](benchmarks.md));
 - taxonomic memory in use (G25 part 3): a term an administrator approved is matched by name in
   questions, in the subject and the org partition, and given to fact extraction for the sessions
   that name it, without labelled or scoped ones. What a glossary does to a real model's
@@ -3890,7 +3890,7 @@ hosted checks; what changed:
   - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
   - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
   - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
-  - [ ] added: what a real model's summaries do to answers: `memhouse bench run --consolidate`, which asks every question with and without them (built 22 December 2026, tried with stand-in models; the paid run on LoCoMo is still to be made)
+  - [x] added: what a real model's summaries do to answers: `memhouse bench run --consolidate`, which asks every question with and without them (built 22 December 2026; run on LoCoMo 24 December 2026: no change)
   - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
   - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
@@ -4153,6 +4153,18 @@ hosted checks; what changed:
     all governance checks and returns more replaced facts in two suites; `multilingual-e5-small`
     fails four governance checks and is past a limit in four suites. Recalls that ran out of time left
     LongMemEval_S without a score for both. Open: whether thresholds chosen for a model let it pass.
+- **Result (2026-12-24): a real model's summaries on LoCoMo (MEM-06, QUAL-05).** The goal is not
+  done.
+  - **Measured.** One paid run of `memhouse bench run --consolidate` on the maintainer's Mac: all 1,540
+    questions, asked with and without summaries. Answer accuracy 83.1% both times, change +0.0
+    points [−1.2 to +1.2], inside the 2 points QUAL-05 allows; 39 questions right only without
+    summaries, 39 only with them. Session recall@5 went from 79.9% to 80.9%, round recall@10 from
+    65.5% to 63.3% (a summary takes a place there and counts as a miss). 317 summaries of 5,573
+    rounds, 22 not usable, no failed call. $1.47 in all: $0.02 for the summaries, $0.04 for the
+    extraction, $1.41 for the answers and the judging.
+  - **Not shown.** The build was of 22 December, before the review changed how summaries are marked,
+    stored and withdrawn (the prompt is the same). Other datasets and models; the recall of what
+    only a summary still holds, because the summarised rounds stay searchable.
 
 #### G26 — Quality iteration II
 

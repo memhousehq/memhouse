@@ -172,7 +172,8 @@ row end a pass, and so does the first one that says the account has no credit le
 ## Limits
 
 - The quality of a summary is the model's. The checks above bound what is stored, not whether it is
-  a good summary: read some before you schedule the job.
+  a good summary: read some before you schedule the job. On one benchmark, the default model's
+  summaries left the answer accuracy as it was ([benchmarks.md](benchmarks.md)).
 - With a narrow window, what becomes due outside it waits for the next one. Watch
   `memhouse_consolidation_backlog_records` and `memhouse_consolidation_lag_seconds`.
 - A batch the model provider keeps failing on (not a refused answer, an error) is tried again by
