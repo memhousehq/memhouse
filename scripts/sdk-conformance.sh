@@ -35,7 +35,8 @@ step() { printf '\n== %s\n' "$*"; }
 SERVER=
 SCRATCH=
 cleanup() {
-  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null || true
+  # Wait for it to end: a server still writing its state makes the removal below fail.
+  [ -n "$SERVER" ] && { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; } || true
   [ -n "$SCRATCH" ] && rm -rf "$SCRATCH"
 }
 trap cleanup EXIT
