@@ -1138,7 +1138,9 @@ impl Engine {
         // or just before, what was compared may be vectors of two models (see `handover`). That
         // answer is not given, so nothing is counted or recorded of it.
         let done = Box::pin(e.recall_here(req.clone(), ctx.clone(), &mut deadline)).await;
-        match within(deadline, e.handed_over()).await {
+        // Not known is a failure inside, whatever the database says of it: the recall degrades.
+        let next = async { e.handed_over().await.map_err(|err| error::unavailable(format!("which embedding model the database holds could not be read: {err:#}"))) };
+        match within(deadline, next).await {
             Ok(None) => e.recall_given(done, asked, deadline).await,
             Ok(Some(next)) => {
                 let done = Box::pin(next.recall_here(req, ctx, &mut deadline)).await;
@@ -2580,8 +2582,11 @@ pub(crate) struct StillThere<'a> {
 #[async_trait::async_trait]
 impl crate::traits::MaySend for StillThere<'_> {
     async fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.engine.still_there(self.origin).await?, "what the text was taken from was deleted meanwhile: it is not sent to a model");
-        Ok(())
+        if self.engine.still_there(self.origin).await? {
+            Ok(())
+        } else {
+            Err(crate::traits::Withdrawn.into())
+        }
     }
 }
 

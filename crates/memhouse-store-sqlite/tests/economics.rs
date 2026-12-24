@@ -706,6 +706,32 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
     assert_eq!(e.budget_state(T).await.unwrap().spend.spent_usd, 0.8);
 }
 
+/// A call whose text was erased before it: not made, and counted as refused, not as failed.
+#[tokio::test]
+async fn a_call_for_an_erased_text_is_a_refused_one() {
+    use memhouse_core::economics::{Spender, Work};
+    use memhouse_core::traits::{ChatModel, MaySend, Withdrawn};
+    struct Gone;
+    #[async_trait::async_trait]
+    impl MaySend for Gone {
+        async fn check(&self) -> anyhow::Result<()> {
+            Err(Withdrawn.into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_at(&dir.path().join("memhouse.db"), capped(5.0, 80, 90)).await.0;
+    let model = PricedChat::new("test:m", 10, 10, (1.0, 1.0), |_| Ok("{}".into()));
+    let chat: Arc<dyn ChatModel> = model.clone();
+    let who = Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &Gone };
+    let err = e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.err().unwrap();
+    assert!(err.is::<Withdrawn>() && model.calls() == 0);
+    let s = e.budget_state(T).await.unwrap().spend;
+    assert_eq!((s.spent_usd, s.reserved_usd, s.calls), (0.0, 0.0, 0));
+    e.usage_flush().await.unwrap();
+    let t = e.usage_report(T, &Default::default()).await.unwrap().totals;
+    assert_eq!(t.model.iter().map(|m| (m.calls, m.failed_calls, m.refused_calls)).collect::<Vec<_>>(), [(0, 0, 1)]);
+}
+
 /// A call a subscription covers is charged nothing, also when the program that made it counts
 /// no tokens: it is not one of unknown cost.
 #[tokio::test]

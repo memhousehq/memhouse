@@ -277,6 +277,7 @@ impl SqliteStore {
         let (micro, calls, unpriced, failed) = match how {
             Settlement::Spent { micro_usd, priced } => (micro_usd.max(0), 1i64, (!priced) as i64, 0i64),
             Settlement::Failed => (0, 0, 0, 1),
+            Settlement::Unsent => (0, 0, 0, 0),
         };
         let n = exec(
             &tx,

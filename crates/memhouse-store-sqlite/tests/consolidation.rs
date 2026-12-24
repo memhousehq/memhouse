@@ -7,13 +7,13 @@
 use chrono::{Duration, SubsecRound, Utc};
 use memhouse_conformance::fakes::{HashEmbedder, PricedChat};
 use memhouse_core::consolidation::{is_summary, ConsolidationJob, ConsolidationLimits};
-use memhouse_core::traits::EmbedKind;
+use memhouse_core::traits::{ChatModel, EmbedKind, MaySend};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Embedder, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const T: &str = "acme";
@@ -27,7 +27,7 @@ fn config() -> Config {
     cfg
 }
 
-async fn engine_at(path: &Path, cfg: Config, chat: Arc<PricedChat>) -> Engine {
+async fn engine_at(path: &Path, cfg: Config, chat: Arc<dyn ChatModel>) -> Engine {
     let store = SqliteStore::open(path, "").unwrap();
     let embedder = Arc::new(HashEmbedder::new(64));
     store.migrate(64, &embedder.id).await.unwrap();
@@ -104,6 +104,52 @@ async fn ten_thousand_events_are_summarised_and_still_found() {
     let after = found().await;
     println!("found before {before:.3}, after {after:.3}");
     assert!(before > 0.9 && after >= before - 0.02, "found before {before}, after {after}");
+}
+
+/// A remote model whose first request fails, after an erasure if there is something to erase, and
+/// which sends the text again if it still may.
+struct AsksAgain {
+    store: SqliteStore,
+    delete: Mutex<Vec<Uuid>>,
+    sent: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl ChatModel for AsksAgain {
+    fn id(&self) -> String {
+        "test:asks-again".into()
+    }
+    async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        PricedChat::summariser().chat(system, user).await
+    }
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ids = std::mem::take(&mut *self.delete.lock().unwrap());
+        for id in ids {
+            self.store.delete(T, id, "dpo").await?;
+        }
+        may.check().await?;
+        self.chat(system, user).await
+    }
+}
+
+/// Old events of which one is erased while they are being summarised are not sent again: the
+/// batch is outrun, not failed, and what is left is another batch.
+#[tokio::test]
+async fn erased_events_are_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let chat = Arc::new(AsksAgain { store: SqliteStore::open(&path, "").unwrap(), delete: Default::default(), sent: Default::default() });
+    let e = engine_at(&path, config(), chat.clone()).await;
+    let texts: Vec<String> = (0..12).map(|i| format!("The meeting {i} agreed on item {i}")).collect();
+    let ids = insert(&e, "user:n", &texts, 120).await;
+    *chat.delete.lock().unwrap() = vec![ids[3]];
+    let sent = || chat.sent.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let r = e.consolidate(&ConsolidationLimits::default()).await.unwrap();
+    assert_eq!((r.summaries, r.outrun, r.failed, sent()), (0, 1, 0, 1), "{r:?}");
+    let r = e.consolidate(&ConsolidationLimits::default()).await.unwrap();
+    assert_eq!((r.summaries, r.sources, sent()), (1, 11, 2), "{r:?}");
 }
 
 /// ECON-05's acceptance: a nightly window. Outside it nothing runs, inside it the batches do,

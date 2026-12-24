@@ -209,6 +209,23 @@ async fn a_recall_the_switch_falls_into_is_answered_by_the_next_model() {
     assert_eq!(e.now().embedder.id(), "test:next");
 }
 
+/// A database that cannot say which model it holds degrades the recall, also when its message
+/// reads like a refusal of the request (this one has the word `expected`).
+#[tokio::test]
+async fn a_recall_that_cannot_learn_the_model_is_degraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let (e, _) = serving_as(&path, &["Biscuit is a greyhound"], Next::default(), config()).await;
+    // Reading the value fails; the row is made while it does not, since an insert reads it too.
+    let broken = "DROP TABLE mh_meta; CREATE TABLE mh_meta (key TEXT, value TEXT AS (json_extract('{}', '$.expected')));
+        INSERT INTO mh_meta (key) VALUES ('embedder'); PRAGMA writable_schema = ON;
+        UPDATE sqlite_master SET sql = replace(sql, '$.expected', 'expected') WHERE name = 'mh_meta'; PRAGMA schema_version = 9999";
+    rusqlite::Connection::open(&path).unwrap().execute_batch(broken).unwrap();
+    let r = dense(&e, "Biscuit is a greyhound").await;
+    assert!(r.hits.is_empty());
+    assert!(r.degraded.as_ref().unwrap().contains("which embedding model the database holds"), "{:?}", r.degraded);
+}
+
 /// The recall is done twice and answered once: the first answer is not counted, not audited and
 /// has no explanation.
 #[tokio::test]
