@@ -264,16 +264,21 @@ pub(crate) fn best(lists: Vec<(bool, Vec<Hit>)>, haystack: &str, limit: usize) -
     all.into_iter().take(limit).map(|(_, h)| h).collect()
 }
 
-/// What a term's record says it means, on one line: its text, with the meaning of its structured
-/// form when the text does not say it (a text may be the name alone).
+/// What a term's record says it means, on one line of at most `DEFINITION_CHARS`: its text, with
+/// the meaning of its structured form when the part of the text that fits does not say it (a text
+/// may be the name alone, or go on for long before it).
 pub(crate) fn definition(content: &str, structured: Option<&Structured>) -> String {
+    use crate::engine::truncate_chars;
     let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = line(content);
+    let content = line(content);
+    let text = truncate_chars(&content, DEFINITION_CHARS);
     let meaning = structured.and_then(|s| ["meaning", "definition"].iter().find_map(|k| s.attrs.get(k)?.as_str())).map(line).unwrap_or_default();
-    if !meaning.is_empty() && !out.to_lowercase().contains(&meaning.to_lowercase()) {
-        out = format!("{}: {meaning}", out.trim_end_matches([':', '.', ' ']));
+    if meaning.is_empty() || text.to_lowercase().contains(&meaning.to_lowercase()) {
+        return text.to_string();
     }
-    out
+    let meaning = truncate_chars(&meaning, DEFINITION_CHARS * 2 / 3);
+    let text = truncate_chars(text, DEFINITION_CHARS - 2 - meaning.chars().count());
+    format!("{}: {meaning}", text.trim_end_matches([':', '.', ' ']))
 }
 
 /// A conversation as the model was shown it, taken apart into what [`beyond`] compares a fact with.
@@ -301,24 +306,29 @@ impl Shown {
     }
 }
 
-/// Whether an extracted fact says more than one clause of the conversation does: whether its words,
-/// function words and resolved dates aside, are not all in one clause in the same order. It may
-/// then come from a definition the model was given, and is tied to it. Strict on purpose: words
-/// from several places can be put together to a definition, and one can be repeated in other words
-/// than its own. A fact that only shortens a clause says nothing that the stored conversation does
-/// not say too. One in a script without spaces, whose words cannot be told apart, is always tied.
+/// Whether an extracted fact says something else than the conversation: whether it is not, word for
+/// word, a run of words of one clause. It may then come from a definition the model was given, and
+/// is tied to it. Strict on purpose: a definition can be put together from words said in several
+/// places or left over when some are dropped, and can be repeated in other words than its own. The
+/// speaker the fact begins with ("The user's ...") and a resolved date it ends with are not
+/// compared: the prompt asks for both. A fact in a script without spaces, whose words cannot be
+/// told apart, is always tied.
 pub(crate) fn beyond(fact: &str, shown: &Shown, rules: &ValueRules) -> bool {
-    // "The user" is how a fact names the speaker, not something said.
-    let of: Vec<String> = words(fact).iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty() && w != "user").collect();
-    if of.iter().any(|w| w.chars().any(unspaced)) {
+    let all: Vec<String> = words(fact).iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect();
+    if all.iter().any(|w| w.chars().any(unspaced)) {
         return true;
     }
-    let of: Vec<&String> = of.iter().filter(|w| !rules.function.contains(w.as_str()) && !shown.dates.contains(*w)).collect();
-    let shortens = |clause: &Vec<String>| {
-        let mut said = clause.iter();
-        of.iter().all(|w| said.any(|s| s == *w))
-    };
-    !of.is_empty() && !shown.clauses.iter().any(shortens)
+    let mut of = &all[..];
+    let function = |w: &String| rules.function.contains(w.as_str());
+    if let Some(at) = of.iter().position(|w| w == "user").filter(|at| of[..*at].iter().all(function)) {
+        of = &of[at + 1..];
+    }
+    let undated = of.len() - of.iter().rev().take_while(|w| shown.dates.contains(*w)).count();
+    if undated < of.len() {
+        of = &of[..undated];
+        of = &of[..of.len() - of.iter().rev().take_while(|w| function(w)).count()];
+    }
+    !of.is_empty() && !shown.clauses.iter().any(|c| c.windows(of.len()).any(|run| run == of))
 }
 
 /// The glossary of an extraction prompt, or nothing when no term applies: a prompt without one
@@ -332,7 +342,7 @@ pub(crate) fn glossary(definitions: &[String]) -> String {
     );
     for line in definitions {
         s.push_str("\n- ");
-        s.push_str(crate::engine::truncate_chars(line, DEFINITION_CHARS));
+        s.push_str(line);
     }
     s
 }
@@ -418,6 +428,13 @@ mod tests {
         assert_eq!(definition("ARR", Some(&st)), "ARR: Annual recurring revenue");
         assert_eq!(definition("ARR is annual\nrecurring revenue.", Some(&st)), "ARR is annual recurring revenue.");
         assert_eq!(definition("ARR", None), "ARR");
+        // A long text leaves room for the meaning, and a long meaning for the text.
+        for (text, meaning) in [("ARR ".repeat(200), "yearly revenue".to_string()), ("ARR".into(), "yearly ".repeat(100)), ("ARR ".repeat(200), "yearly ".repeat(100))] {
+            let got = definition(&text, Some(&Structured { record_type: "term".into(), attrs: json!({ "meaning": meaning }) }));
+            assert!(got.starts_with("ARR") && got.contains(": yearly") && got.chars().count() <= DEFINITION_CHARS, "{got}");
+        }
+        let late = format!("{} yearly revenue", "ARR ".repeat(200));
+        assert!(definition(&late, Some(&Structured { record_type: "term".into(), attrs: json!({ "meaning": "yearly revenue" }) })).ends_with(": yearly revenue"));
         assert_eq!(glossary(&[]), "");
         assert!(glossary(&["ARR: x".into()]).ends_with("\n- ARR: x"));
     }
@@ -428,7 +445,9 @@ mod tests {
         let said = Shown::new("[round 1]\nuser: Our ARR fell to 5M last week.\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n");
         for (fact, more) in [
             ("The user's ARR fell to 5M", false),
-            ("ARR fell to 5M in the week of 2023-12-04", false),
+            ("ARR fell to 5M on 2023-12-04", false),
+            ("The user's ARR fell to 5M last week, 2023-12-04 to 2023-12-10.", false),
+            ("The ARR of the user fell to 5M", true),
             ("The annual recurring revenue fell to 5M", true),
             ("ARR dropped to 5M", true),
             ("ARR fell to 6M", true),
@@ -441,6 +460,9 @@ mod tests {
         let apart = Shown::new("user: Our ARR increased. The annual review means recurring meetings about revenue.");
         assert!(beyond("ARR means annual recurring revenue.", &apart, l.values()));
         assert!(!beyond("The user's ARR increased", &apart, l.values()));
+        // Nor when words between them are left out.
+        let denied = Shown::new("user: Our ARR means anything except annual recurring revenue.");
+        assert!(beyond("ARR means annual recurring revenue.", &denied, l.values()));
     }
 
     #[test]
