@@ -6,7 +6,7 @@
 //! resumed, or aborted before the switch without touching the current vectors.
 
 use crate::engine::{content_hash, Engine};
-use crate::eval::{compare, EvalTrigger, GateFinding};
+use crate::eval::{compare, EvalTrigger, GateFinding, StoredSuite};
 use crate::intake::AuditEntry;
 use crate::policy::GateInputs;
 use crate::template_install::{same_suites, PolicyBase};
@@ -26,6 +26,7 @@ pub struct ReembedReport {
     /// Second vectors whose text couldn't be recovered exactly; those records keep one vector.
     pub second_vectors_dropped: u64,
     pub passes: u32,
+    /// From the start to the end, the wait for the switch included.
     pub seconds: f64,
 }
 
@@ -139,18 +140,36 @@ pub fn gate_changed(tenant: &str) -> anyhow::Error {
     ))
 }
 
+/// A tenant's evaluation suites as they were read once, for the gate to replay.
+#[derive(Debug, Clone)]
+pub struct TenantSuites {
+    pub tenant: String,
+    pub suites: Vec<StoredSuite>,
+}
+
+/// Every tenant's evaluation suites, as they are now. One that changes or is added later is not
+/// replayed; the switch then finds that the gate did not see it ([`gate_changed`]).
+pub async fn suites(engine: &Engine) -> anyhow::Result<Vec<TenantSuites>> {
+    let mut out = vec![];
+    for tenant in engine.store.eval_tenants().await? {
+        let suites = engine.store.eval_suites(&tenant).await?;
+        out.push(TenantSuites { tenant, suites });
+    }
+    Ok(out)
+}
+
 /// The quality gate of a model change (TR-MS-04, QUAL-05): replay every suite of every tenant of
 /// `engine`'s database with both models, under the tenant's active policy, and compare them by
-/// the limits of `[eval]`. `current` and `next` are engines on empty stores of the same kind, one
+/// the limits of `[eval]`. The suites are `replayed` ([`suites`]) and no others: what an operator
+/// agreed to send to a model's provider is what is sent. `current` and `next` are engines on empty stores of the same kind, one
 /// per model, so that nothing but the model differs and nothing is written to the database.
-pub async fn trial(engine: &Engine, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
+pub async fn trial(engine: &Engine, replayed: Vec<TenantSuites>, current: &Engine, next: &Engine) -> anyhow::Result<Trial> {
     let limits = engine.cfg.eval.limits();
     let mut out = Trial { id: Uuid::now_v7(), to: target(next), tenants: vec![] };
-    for tenant in engine.store.eval_tenants().await? {
+    for TenantSuites { tenant, suites } in replayed {
         // Read, and not `policy_for`, which records the policy in the database it is asked of.
         let (base, active) = engine.policy_base(&tenant).await?.ok_or_else(|| gate_changed(&tenant))?;
         let policy = Arc::new(engine.policy_running(&tenant, active.as_ref()));
-        let suites = engine.store.eval_suites(&tenant).await?;
         let inputs = GateInputs { suites: suites.iter().map(|s| (s.name.clone(), s.hash.clone())).collect(), compared_with: Some(base), replays: vec![] };
         let mut findings = vec![];
         for s in suites {
@@ -250,10 +269,14 @@ pub async fn run(engine: &Engine, actor: &str, batch: usize, gate: Option<Allowe
         }
         // Writers that kept the old model during the pass leave a few records behind; another
         // pass picks them up. The switch itself refuses while anything is pending.
-        let report =
+        let mut report =
             ReembedReport { from: from.clone(), to: to.clone(), records, second_vectors: seconds, second_vectors_dropped: dropped, passes, seconds: start.elapsed().as_secs_f64() };
         match engine.store.reembed_cutover(&to, &switch_terms(engine, actor, gate, &report)?).await? {
-            None => return Ok(Outcome::Done(report)),
+            None => {
+                // The audit event says how long it took up to the switch, being written in it.
+                report.seconds = start.elapsed().as_secs_f64();
+                return Ok(Outcome::Done(report));
+            }
             Some(left) if passes >= pass_limit(left, batch) => {
                 anyhow::bail!("{left} records keep arriving from writers on the old model; stop them and run `memhouse reembed` again (progress is kept)")
             }
@@ -277,6 +300,11 @@ fn pass_limit(left: u64, batch: usize) -> u32 {
 /// it was made under. Of the tenants it says only how many: it is in the operator's own log.
 fn switch_terms(engine: &Engine, actor: &str, gate: Option<Allowed<'_>>, report: &ReembedReport) -> anyhow::Result<SwitchTerms> {
     let mut detail = serde_json::to_value(report)?;
+    // Written by the switch itself, so without the time that took.
+    if let Some(d) = detail.as_object_mut() {
+        d.remove("seconds");
+        d.insert("seconds_before_switch".into(), serde_json::json!(report.seconds));
+    }
     detail["gate"] = match gate {
         None => serde_json::Value::Null,
         Some(Allowed { trial, forced }) => {

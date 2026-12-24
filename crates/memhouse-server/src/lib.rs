@@ -123,10 +123,10 @@ pub async fn build_reembed_engine(cfg: Config, show_progress: bool) -> anyhow::R
 }
 
 /// The tenants' evaluation suites with the current model and with `next`, the engine of
-/// [`build_reembed_engine`]: what `memhouse reembed` asks before it changes anything. Both
+/// [`build_reembed_engine`], on `suites` ([`memhouse_core::reembed::suites`]): what `memhouse reembed` asks before it changes anything. Both
 /// replays run on an empty store in memory, with the configured reranker and without a language
 /// model, so they cost no model call but the embeddings.
-pub async fn reembed_trial(cfg: &Config, next: &Engine, show_progress: bool) -> anyhow::Result<memhouse_core::reembed::Trial> {
+pub async fn reembed_trial(cfg: &Config, next: &Engine, suites: Vec<memhouse_core::reembed::TenantSuites>, show_progress: bool) -> anyhow::Result<memhouse_core::reembed::Trial> {
     let reranker = memhouse_models::build_reranker(cfg, show_progress)?;
     let on = |cfg: &Config, embedder: Arc<dyn memhouse_core::Embedder>| {
         let (mut cfg, reranker) = (cfg.clone(), reranker.clone());
@@ -140,7 +140,7 @@ pub async fn reembed_trial(cfg: &Config, next: &Engine, show_progress: bool) -> 
     };
     let current = on(cfg, embedder_of(cfg, show_progress)?).await?;
     let after = on(&next.cfg, next.embedder.clone()).await?;
-    Box::pin(memhouse_core::reembed::trial(next, &current, &after)).await
+    Box::pin(memhouse_core::reembed::trial(next, suites, &current, &after)).await
 }
 
 /// An error response: `{"error": <message>, "code": <stable code>}` with the code's status.

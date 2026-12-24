@@ -2302,10 +2302,11 @@ impl Engine {
                 self.working.clear();
                 if scope == ForgetScope::User {
                     // Explanations hold the user's queries: the stored ones, and those still
-                    // held in memory for a recall that was just made. These first, so that a
-                    // recall that ends meanwhile stores none.
+                    // held in memory for a recall that was just made. These before, so that a
+                    // recall under way keeps none, and after, for those made meanwhile.
                     self.forget_recent(tenant, Erased::User(value.to_string()));
                     self.store.recalls_delete(tenant, Some(value), None).await?;
+                    self.forget_recent(tenant, Erased::User(value.to_string()));
                 }
                 // What still matches is what a legal hold keeps (GOV-09); anything else is a failure.
                 let left = self.store.forget_count(tenant, scope, value).await?;
