@@ -441,8 +441,10 @@ the price of the summary model (`--consolidate-price`, in the command its list p
 2026). Each conversation is summarised in a tenant of its own, under the default policy and budget: a
 policy or budget of the benchmark tenant refuses the run at its start, and one set while it runs
 does not reach it (stop the run instead). Rounds that are too few for a summary, or whose summary
-was refused, stay without one as in the product, and the report counts them. A run that ends with
-an error removes the conversations it was at, unless `--keep` is given.
+was refused, stay without one as in the product, and the report counts them. The limit is checked
+after every answer, judgement and summary, so each worker can go past it by the call it was at. A
+run that ends with an error first lets the other conversations stop at their next step and removes
+all of them, unless `--keep` is given; it names any that the store failed to remove.
 
 **What summaries do to answers is not measured yet.** The one paid run (LoCoMo, 24 December 2026,
 all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the summaries
