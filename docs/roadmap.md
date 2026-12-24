@@ -102,9 +102,10 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   that name it, without labelled or scoped ones. What a glossary does to a real model's
   extraction was not measured ([memory-types.md](memory-types.md#taxonomic-memory));
 - changing the embedding model of a running service (G25 part 4): a process that has the next model
-  configured takes over with it when `memhouse reembed` switches the database, without a failed
-  recall, after the tenants' evaluation suites were compared on both models. Tested with stand-in
-  models only ([operations.md](operations.md#changing-the-embedding-model));
+  configured takes over with it when `memhouse reembed` switches the database, without a
+  restart, after the tenants' evaluation suites were compared on both models. A recall that is
+  running at the switch is done again in the time its budget has left. Tested with stand-in models
+  only ([operations.md](operations.md#changing-the-embedding-model));
 - local CI (`cargo xtask ci`) with a pre-push hook and the benchmark guard (`memhouse bench guard`, G01);
 - repository hygiene (G02): Apache-2.0 `LICENSE` and SPDX headers, DCO sign-off hook, `cargo-deny` policy, and a built-in secret scanner (pre-commit and CI);
 - API v1 over REST and MCP with an OpenAPI 3.1 document and a stability policy (G05); logical
@@ -4138,6 +4139,9 @@ hosted checks; what changed:
     one `recall_timeout_ms` and is counted, audited and explained once. An extraction whose facts
     met the switch keeps its calls and cost. An engine that takes over finds out by itself that
     the Postgres table is partitioned. The trial no longer records the policy it reads.
+    What was erased while the old model embedded it is not sent to the next one. The docs no
+    longer promise that no recall fails at the switch: one that has used up most of
+    `recall_timeout_ms` by then answers empty, flagged `degraded`.
   - **Not done, not verified.** No two real models were compared, and **the benchmark guard was not
     run with a second model**, nor on this change. The load is that of one machine: 300 records,
     six readers and two writers. The time the swap itself takes on a large Postgres table was not

@@ -693,6 +693,16 @@ impl Engine {
         }
     }
 
+    /// Whether every record of the proposal is still in the queue.
+    async fn all_queued(&self, p: &Proposal) -> anyhow::Result<bool> {
+        for r in &p.records {
+            if self.intake.pending(&p.tenant, r.memory.id).await?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Stages 4 to 7 for one claimed proposal, then its completion; a failure is retried after a
     /// backoff, and after `intake.max_attempts` the proposal is set aside as poison and its records
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
@@ -712,7 +722,11 @@ impl Engine {
         // there: a proposal whose models take longer than the lease would never be written.
         if r.is_err() {
             if let Some(next) = this.successor().await {
-                r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
+                // The next model may be a remote one: a record that was forgotten meanwhile is
+                // not sent to it. What is left of the proposal is tried again as after any failure.
+                if next.all_queued(p).await.unwrap_or(false) {
+                    r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
+                }
             }
         }
         match r {

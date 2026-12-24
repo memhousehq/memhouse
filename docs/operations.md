@@ -1052,11 +1052,15 @@ What happens:
    (`--force` skips this check too). It also writes the `embedding.reembed` audit event, which
    carries the id of the gate it was made under (`gate.id`, the `gate` of the tenants' events).
 5. A process with `[embedding.next]` notices the switch by itself: after each recall it reads
-   which model the database holds, and a recall the switch fell into is done again with the
-   new model, within the same `recall_timeout_ms`; only the answer given is metered, audited and
-   explained. A write that was being judged with old vectors is refused by the database and judged
-   again too. While `[embedding.next]` is set and the switch has not come, a recall therefore
-   costs one more small read. `memhouse_embedding_handover_total` counts the takeovers.
+   which model the database holds, and a recall the switch fell into is done again with the new
+   model, within the same `recall_timeout_ms`; only the answer given is metered, audited and
+   explained. The second try gets the time the first one left: if that is too short, the recall
+   answers empty and flagged `degraded`, like any that overruns its budget, rather than late or
+   with results of the wrong model. If your recalls usually need more than half of the budget,
+   raise `recall_timeout_ms` before the switch. A write that was being judged with old vectors is
+   refused by the database and judged again too, unless it was erased meanwhile: that is not sent
+   to the new model. While `[embedding.next]` is set and the switch has not come, a recall
+   therefore costs one more small read. `memhouse_embedding_handover_total` counts the takeovers.
 
 **Without `[embedding.next]`**, `memhouse reembed` moves the database to the model in
 `[embedding]`, as before. The gate is not run, since the old model is not known, and every other

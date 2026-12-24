@@ -816,6 +816,12 @@ impl PgStore {
         .await?;
         // Notes of descendants a hold kept below a deleted record: none is left to reach.
         sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1").bind(format!("state.deletion.kept.{tenant}.")).execute(&mut *tx).await?;
+        // The marks of its users' erasures: the tenant's own is in the ledger. A hash follows the
+        // prefix, so that a tenant whose name goes on after a dot keeps its marks.
+        sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1 AND length(key) = length($1) + 64")
+            .bind(format!("state.recalls.erased.{tenant}."))
+            .execute(&mut *tx)
+            .await?;
         Ok(())
     }
 

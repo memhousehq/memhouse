@@ -458,6 +458,43 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
     if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() {
         problems.push("an explanation written after the erasure of its user was stored (or another user's was not)".into());
     }
+    // And for an erasure asked for an hour ago, carried out only now, and kept open by a hold:
+    // what counts is when it was carried out, for a recall before it and for one after.
+    let kept = "hold:kept";
+    e.store
+        .insert(&[record(&t, kept, MemoryKind::Semantic, words("kept", 0), 0, |m| {
+            m.provenance.user = Some("user-held".into());
+        })])
+        .await?;
+    let h_kept = e.hold_place(T, "subject", kept, "matter 2026-23", "counsel").await?;
+    let open = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::User,
+        value: "user-held".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::hours(1),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&open).await?;
+    let before = explanation("hold:elsewhere", Some("user-held"))?;
+    e.resume_deletions_all(T).await?;
+    let after = RecallRecord { at: Utc::now() + chrono::Duration::seconds(30), ..explanation("hold:elsewhere", Some("user-held"))? };
+    e.store.recall_put(&before).await?;
+    e.store.recall_put(&after).await?;
+    let status = e.deletion(T, open.id).await?.status;
+    let stored = (e.store.recall_get(T, before.recall_id).await?.is_some(), e.store.recall_get(T, after.recall_id).await?.is_some());
+    if status != DeletionStatus::Held || stored != (false, true) {
+        problems
+            .push(format!("an erasure of a user that a hold keeps open ({status:?}): explanations of a recall before and after it stored: {stored:?} ((false, true) expected)"));
+    }
+    e.hold_release(T, h_kept.id, "counsel").await?;
     verdict(
         problems,
         format!(

@@ -414,9 +414,10 @@ by user for that user's recalls. Retention purges them after `explanation_retent
 An explanation is written just after its recall returns: the store orders that write against
 an erasure of the subject or tenant, and does not store the explanation of a recall made
 before the erasure (nor of one made in the five seconds after it, which covers a recall that
-read while the erasure was being written and a difference between two hosts' clocks). For
-a `forget` by user the deletion request is that mark: it is stored before anything is removed,
-and until it is carried out no explanation of that user's recalls is stored, by any replica. The
+read while the erasure was being written and a difference between two hosts' clocks). A
+`forget` by user has the same rule: the store marks when that user's explanations were removed
+(under a hash of the user's name), and every replica compares with that mark. What counts is when
+the erasure was carried out, not when it was asked for, also while a legal hold keeps it open. The
 process that carries out an erasure also drops the explanations it still holds in memory.
 
 ## Legal hold
