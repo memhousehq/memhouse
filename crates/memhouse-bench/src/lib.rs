@@ -795,6 +795,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             consolidate: args.consolidate.then_some(spending),
             allow_degraded: args.allow_degraded,
             degraded: Default::default(),
+            stop: Default::default(),
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let workers = if args.enrich { engine.spawn_enrichment(args.enrich_workers, stop.clone(), Default::default()) } else { vec![] };
