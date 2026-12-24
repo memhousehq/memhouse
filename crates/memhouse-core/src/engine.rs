@@ -1345,6 +1345,16 @@ impl Engine {
             };
             readable.into_iter().filter(|o| o.subject != subject).collect()
         };
+        // MEM-03: the terms the question names, of the subject and of the organisation's
+        // knowledge, by exact match of their names: one more probe each in the same statement.
+        // Part of question analysis; attributes asked for explicitly decide alone.
+        let term_places = crate::terms::places(k);
+        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
+        let named_terms = if term_places == 0 || working_only || !analyzed || req.exact.is_some() || policy.of(MemoryKind::Taxonomic).retrieval != crate::policy::Retrieval::Exact {
+            String::new()
+        } else {
+            crate::terms::haystack(&req.query)
+        };
         let org_queries: Vec<SearchQuery> = org_reads
             .iter()
             .filter_map(|o| {
@@ -1358,7 +1368,8 @@ impl Engine {
                     // No kind both asked for and allowed is nothing to read, not every kind.
                     return None;
                 }
-                oq.limit = org_places(k);
+                // A term the question names may be among them, and has or loses its place elsewhere.
+                oq.limit = org_places(k) + if named_terms.is_empty() { 0 } else { term_places };
                 oq.per_retriever = oq.per_retriever.max(oq.limit);
                 // Held plans and proposals of the org subject are not the customer's to see.
                 oq.include_candidates = false;
@@ -1366,16 +1377,6 @@ impl Engine {
                 Some(oq)
             })
             .collect();
-        // MEM-03: the terms the question names, of the subject and of the organisation's
-        // knowledge, by exact match of their names: one more probe each in the same statement.
-        // Part of question analysis; attributes asked for explicitly decide alone.
-        let term_places = crate::terms::places(k);
-        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
-        let named_terms = if term_places == 0 || working_only || !analyzed || req.exact.is_some() || policy.of(MemoryKind::Taxonomic).retrieval != crate::policy::Retrieval::Exact {
-            String::new()
-        } else {
-            crate::terms::haystack(&req.query)
-        };
         let term_queries: Vec<(bool, SearchQuery)> = std::iter::once((false, &q))
             .chain(org_queries.iter().map(|o| (true, o)))
             .filter(|(_, o)| !named_terms.is_empty() && o.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Taxonomic)))

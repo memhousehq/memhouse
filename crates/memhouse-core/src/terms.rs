@@ -10,7 +10,7 @@
 //! Only committed terms are matched, and only an administrator commits one.
 
 use crate::lang::{Pack, ValueRules};
-use crate::types::{Hit, Memory, RetrievalMode, Scope, SearchQuery, Structured};
+use crate::types::{Hit, Memory, MemoryStatus, RetrievalMode, Scope, SearchQuery, Structured};
 use std::collections::HashSet;
 
 /// The metadata key a term's names are kept under. The server's: what a writer puts there is
@@ -65,6 +65,11 @@ fn words(text: &str) -> Vec<String> {
         // ".NET", but not the "..." before a word.
         let lead = &t[..t.len() - bare.len()];
         t = if lead.ends_with('.') && !lead.ends_with("..") { &t[t.len() - bare.len() - 1..] } else { bare };
+        // Marks before the word end what came before it ("enterprise !account").
+        let before = &w[..w.len() - w.trim_start_matches(|c: char| !c.is_alphanumeric()).len()];
+        if before.contains(STOPS) || before.contains("..") {
+            out.push(String::new());
+        }
         // "ARR's" names ARR.
         let t = t.strip_suffix("'s").or_else(|| t.strip_suffix("’s")).unwrap_or(t);
         if t.chars().any(char::is_alphanumeric) {
@@ -262,7 +267,8 @@ pub(crate) fn best(lists: Vec<(bool, Vec<Hit>)>, haystack: &str, limit: usize) -
     let mut seen = HashSet::new();
     let mut all: Vec<(usize, Hit)> = vec![];
     for (org, list) in lists {
-        for mut h in list {
+        // Of the organisation's knowledge a recall shows what is in use, also for a time in the past.
+        for mut h in list.into_iter().filter(|h| !org || h.memory.status == MemoryStatus::Committed) {
             if let Some(len) = named(&h.memory, haystack).map(str::len).filter(|_| seen.insert(h.memory.id)) {
                 h.org = org;
                 all.push((len, h));
@@ -370,6 +376,10 @@ mod tests {
             "enterprise？account",
             "enterprise；account",
             "enterprise。account",
+            "enterprise ！Account",
+            "enterprise ;account",
+            "enterprise ...account",
+            "enterprise (?) account",
         ] {
             assert!(!found("enterprise account", text), "{text}");
         }

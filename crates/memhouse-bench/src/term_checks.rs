@@ -291,6 +291,18 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
     if here.as_ref().is_none_or(|p| p.contains("own terms")) || there.is_some() {
         problems.push("a session that names no term was extracted with another prompt".into());
     }
+    // A revised definition of the organisation is its history: a recall of the past in the
+    // organisation's own subject finds it, one of a customer does not.
+    let then = chrono::Utc::now();
+    let mut newer = term(org, "Heron means the reseller programme.");
+    newer.supersedes = Some(shared);
+    root.remember(newer).await?;
+    for (asked, want) in [(org, true), (subject, false)] {
+        let r = readers[0].0.recall(RecallRequest { subject: Some(asked.into()), query: "what is Heron".into(), k: Some(8), as_of: Some(then), ..Default::default() }).await?;
+        if r.hits.iter().any(|h| h.memory.id == shared) != want {
+            problems.push(format!("the replaced term of the organisation, asked for as of then in {asked}: expected {want}"));
+        }
+    }
     let n = problems.len();
     verdict(problems, format!("{n} violations"), "3 readers each given the terms they may read; extraction told the names of the 2 open ones of 5")
 }
