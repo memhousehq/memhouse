@@ -139,6 +139,42 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   "$BIN" audit --limit 5 | grep memory.stale >/dev/null
   echo "mh_not_a_key" > "$LITE_HOME/wrong.key"
   test -z "$(echo "$READ" | "$BIN" hook file-opened --key-file "$LITE_HOME/wrong.key" 2>/dev/null)"
+  # One repository connected for its user alone: git sees no new file, a second repository's
+  # connection leaves the first one's key valid, and a turn reaches the repository's memory.
+  BIN_HERE="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"  # run from inside the repositories
+  for NAME in kiosk depot; do
+    mkdir -p "$LITE_HOME/$NAME"
+    git -C "$LITE_HOME/$NAME" init -q
+    (cd "$LITE_HOME/$NAME" && "$BIN_HERE" connect codex --local --conversations) | grep "Verified the MCP server" >/dev/null
+    test -z "$(git -C "$LITE_HOME/$NAME" status --porcelain)"
+  done
+  grep 'repo:kiosk' "$LITE_HOME/kiosk/.codex/config.toml" >/dev/null
+  grep "^MEMHOUSE_HOME = \"$LITE_HOME\"" "$LITE_HOME/kiosk/.codex/config.toml" >/dev/null
+  test "$(find "$LITE_HOME/hook-keys" -name 'codex-at-*.key' | wc -l)" -eq 2
+  KIOSK_KEY=$(sed -n 's/.*--key-file \([^ ]*\) .*/\1/p' "$LITE_HOME/kiosk/.codex/hooks.json" | head -1)
+  SENT='{"session_id":"e2e","cwd":"'"$LITE_HOME"'/kiosk","hook_event_name":"UserPromptSubmit","prompt":"The kiosk opens at seven."}'
+  ENDED='{"session_id":"e2e","cwd":"'"$LITE_HOME"'/kiosk","hook_event_name":"Stop","last_assistant_message":"Noted: seven."}'
+  test "$(echo "$SENT" | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY")" = '{}'
+  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
+  test -z "$(find "$LITE_HOME/hook-keys/turns" -name '*.json')"
+  "$BIN" recall "when does the kiosk open" -s repo:kiosk | grep "opens at seven" >/dev/null
+  # Connected again without the hooks' flag, through another configuration of the same database,
+  # and printed: the hooks installed before still work.
+  cp "$LITE_HOME/config.toml" "$LITE_HOME/second.toml"
+  (cd "$LITE_HOME/kiosk" && "$BIN_HERE" --config "$LITE_HOME/second.toml" connect codex --local --no-verify) >/dev/null
+  KIOSK_SAID=$(echo "$SENT" | sed 's/opens at seven/has two tills/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY"; echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)
+  test "$KIOSK_SAID" = "$(printf '{}\n{}')"
+  (cd "$LITE_HOME/kiosk" && "$BIN_HERE" connect codex --local --no-verify && "$BIN_HERE" connect codex --local --print) >/dev/null
+  echo "$SENT" | sed 's/opens at seven/closes at nine/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY" >/dev/null
+  # An address in the session's environment does not decide where its conversation goes.
+  test "$(echo "$ENDED" | MEMHOUSE_URL=http://127.0.0.1:9 "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
+  "$BIN" recall "when does the kiosk close" -s repo:kiosk | grep "closes at nine" >/dev/null
+  # A connect that fails at the hooks, after the configuration was written: its key works.
+  echo '{"hooks":{"Stop":"invalid"}}' >"$LITE_HOME/depot/.codex/hooks.json"
+  if (cd "$LITE_HOME/depot" && "$BIN_HERE" connect codex --local --conversations --no-verify) >/dev/null 2>&1; then exit 1; fi
+  sed -n 's/^MEMHOUSE_MCP_KEY = "\(.*\)"/\1/p' "$LITE_HOME/depot/.codex/config.toml" >"$LITE_HOME/depot.key"
+  echo "$SENT" | "$BIN" hook prompt-sent --format codex --subject repo:depot --key-file "$LITE_HOME/depot.key" >/dev/null
+  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --subject repo:depot --key-file "$LITE_HOME/depot.key" 2>&1)" = '{}'
   # A migration to another file: verified, the configuration switched, the data and chain there.
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --dry-run | grep "Needs attention: nothing" >/dev/null
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null
