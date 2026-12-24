@@ -148,7 +148,9 @@ impl Spend {
 ///
 /// Under a round, `dates` lists what the rules resolve its relative time phrases to ("last
 /// Thursday" = 2023-12-14), so the calendar arithmetic is done by the rules and the model
-/// only has to use the result (G38: small models miscount weekdays).
+/// only has to use the result (G38: small models miscount weekdays). Only the user's words are
+/// read for them ([`crate::engine::user_words`]): the prompt tells the model to use these dates
+/// as they are, so a phrase of the assistant's reply would date what the user did.
 fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &str) -> Vec<crate::query::EventDate>) -> (String, usize) {
     let mut out = String::new();
     let mut user_chars = 0;
@@ -163,7 +165,6 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
             None => (crate::engine::vector_text(r), None),
         };
         user_chars += user.chars().count();
-        let from = out.len();
         out.push_str(user.trim());
         if assistant.is_none() && user.len() < r.content.len() {
             out.push_str(" …");
@@ -177,7 +178,7 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
             }
             out.push('\n');
         }
-        let resolved: Vec<String> = dates(r, &out[from..]).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
+        let resolved: Vec<String> = dates(r, crate::engine::user_words(user)).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
         if !resolved.is_empty() {
             out.push_str(&format!("(dates: {})\n", resolved.join("; ")));
         }
@@ -986,6 +987,17 @@ mod tests {
         let across = |rounds: &[Memory]| crate::terms::haystack(&said(rounds, 300)).contains(" enterprise account ");
         assert!(!across(&[round("user: We sell to enterprise"), round("user: Account 5 is closed.")]));
         assert!(across(&[round("user: Hello"), round("user: One enterprise\naccount is closed.")]));
+        // A phrase of the reply is not resolved, whether the user gave a time or not: "just got
+        // back" is not dated by the assistant's "three weeks ago". Nor is a round that is only
+        // a reply.
+        let replies = [
+            round("user: I just got back from the lake, and I called Ann yesterday.\nassistant: So you went to the lake three weeks ago?"),
+            round("user: I like tea.\nassistant: Tea reached Europe last year, so to say."),
+            round("assistant: Did you sleep well last week?"),
+        ];
+        let (text, _) = render(&replies, 300, resolve);
+        assert_eq!(text.lines().filter(|l| l.starts_with("(dates:")).collect::<Vec<_>>(), ["(dates: \"yesterday\" = 2023-12-16 (Sat))"]);
+        assert!(text.contains("three weeks ago?"), "the reply itself is still shown");
         // A message stored on its own under a speaker's name is user text, in full.
         let named = round("Caroline: I went to the pride parade last week, it was wonderful.");
         assert_eq!(render(std::slice::from_ref(&named), 10, resolve).0, format!("[round 1]\n{}\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", named.content));

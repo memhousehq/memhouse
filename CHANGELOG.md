@@ -238,7 +238,8 @@ path from 0.x data other than export and import.
   that says a date was resolved. The rules resolve the same phrases without a model, for
   statements written directly and for the excerpts of a `context` block. A revision that names
   no metadata is dated by its own text, not by the text it replaces. A fact from a session
-  that carries no time at all gets no event date.
+  that carries no time at all gets no event date. Relative times are resolved from the user's
+  words only: a reply that says "three weeks ago" does not date what the user did.
 - Long replies are stored whole: an ingested round keeps every reply in full (before, the text
   past `[memory] assistant_chars` was stored nowhere), up to the policy's limit for one record
   (`write_gate.max_content_chars`: a round longer than that is still cut there, and what is

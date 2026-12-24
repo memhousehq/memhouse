@@ -2839,6 +2839,19 @@ pub fn cut_vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> Op
     (part.len() != content.len()).then_some(part)
 }
 
+/// What a round's text says in the user's own words: the part before the assistant's reply,
+/// nothing for a round that is only a reply, and all of a text with no reply marked
+/// `assistant:` in it (a statement, a message between named people).
+///
+/// Relative time phrases are resolved from this part only. A reply that says "three weeks
+/// ago" is a guess, an example or general knowledge, not when something happened to the user.
+pub fn user_words(content: &str) -> &str {
+    if content.starts_with("assistant:") {
+        return "";
+    }
+    content.split_once("\nassistant:").map_or(content, |(user, _)| user)
+}
+
 /// Weighted reciprocal rank fusion of several probes' ranked lists. The first list's hit data
 /// (keyword/vector ranks, similarity) is kept for a memory found by several probes.
 fn fuse(lists: Vec<(Vec<Hit>, f32)>, rrf_k: f32, limit: usize) -> Vec<Hit> {

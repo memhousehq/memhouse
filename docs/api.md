@@ -403,7 +403,8 @@ user: We went hiking last Friday and I got back yesterday.
 - **Dates.** A fact has the day it was said and, when its extraction resolved one, the day of
   the event it is about (`metadata.event_date`; a plan has `planned for`). An excerpt is dated by
   its conversation; the relative time phrases in it that can be resolved exactly are resolved
-  under it, by the language pack's rules, without a model.
+  under it, by the language pack's rules, without a model. Only the user's words are read for
+  them: a time the assistant's reply mentions is shown, but not resolved.
 - **Earlier statements.** Of extracted facts that say the same thing at different times (cosine
   0.8 or more, neither a dated event), the earlier ones are marked with the day of the latest.
   A value the write gate retired is not in the block at all; this mark covers a value that

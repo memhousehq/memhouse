@@ -226,6 +226,9 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    `event_date` when exactly one relative phrase in it resolves ("last Friday", "three days
    ago", "last month"; `query::event_dates`, with the time phrases of its language pack), and
    the `context` block of a recall resolves the phrases of each excerpt as it renders it.
+   In a round, for the extractor and in the `context` block, only the user's words are read for
+   such phrases, never the assistant's reply: "I just got back" is not dated by a reply that
+   says "three weeks ago".
 5. **Recall** finds facts and rounds in the same hybrid search. Facts become searchable when
    their job finishes (p50 a few seconds); until then recall serves the raw rounds.
 

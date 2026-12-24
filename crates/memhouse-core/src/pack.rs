@@ -397,7 +397,9 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                 let pack = m.language.as_deref().and_then(|l| langs.pack(l)).unwrap_or(langs.default_pack());
                 // A round is dated by when it was said; what it says happened "last week" is
                 // resolved here, by the rules, so the reader does not take the one for the other.
-                let resolved: Vec<String> = crate::query::event_dates(pack, &m.content, at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
+                // Only the user's words: when the reply says "three weeks ago", nobody was told so.
+                let resolved: Vec<String> =
+                    crate::query::event_dates(pack, crate::engine::user_words(&m.content), at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
                 let resolved = if resolved.is_empty() { String::new() } else { format!("\n(said on {}: {})", at.format("%Y-%m-%d"), resolved.join("; ")) };
                 let shown = crate::engine::vector_text(m);
                 let text = if whole.contains(&m.id) || shown.len() == m.content.len() { m.content.clone() } else { format!("{shown} […]") };
@@ -876,6 +878,12 @@ mod tests {
                 || block.contains("\"yesterday\" = 2023-07-14 (Fri); \"last friday\" = 2023-07-14 (Fri)"),
             "{block}"
         );
+        // What the reply says is not when it happened to the user: shown, but not resolved.
+        let mut guessed = hit("user: I just got back from the lake.\nassistant: So you went there three weeks ago?", 0.9);
+        guessed.memory.kind = MemoryKind::Episodic;
+        guessed.memory.occurred_at = Some(DateTime::parse_from_rfc3339("2023-07-15T09:30:00Z").unwrap().with_timezone(&Utc));
+        let guess = render("user:1", &[guessed], RenderFormat::Context, &Rendering::plain());
+        assert!(guess.contains("three weeks ago?") && !guess.contains("(said on"), "{guess}");
         // Oldest first, facts before excerpts, and no ids: the block is for a model to read.
         assert!(block.find("45 minutes").unwrap() < block.find("30 minutes").unwrap() && block.find("30 minutes").unwrap() < block.find("[excerpt 1]").unwrap());
         assert!(hits.iter().all(|h| !block.contains(&h.memory.id.to_string())));

@@ -97,7 +97,7 @@ pub(crate) async fn run(engine: &Engine, run_id: &str) -> Vec<Check> {
         (
             "event_dates",
             "QUAL-01 / HYB-03 (G38)",
-            "The date of an event is never later than the day it was said, from the extractor or from the rules, and a phrase that cannot be resolved leaves the event time unset, not guessed",
+            "The date of an event is never later than the day it was said, from the extractor or from the rules, a phrase that cannot be resolved leaves the event time unset, not guessed, and the rules date nothing from the assistant's words",
         ),
         (
             "current_value",
@@ -140,11 +140,18 @@ fn extracting(base: &Engine, script: Vec<(String, serde_json::Value)>) -> Engine
 }
 
 async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) -> anyhow::Result<()> {
+    exchange(e, subject, session, day, text, None).await
+}
+
+/// Store a session of one round, with the assistant's reply when there is one, and read it.
+async fn exchange(e: &Engine, subject: &str, session: &str, day: &str, text: &str, reply: Option<&str>) -> anyhow::Result<()> {
+    let mut messages = vec![Message { role: "user".into(), content: text.into(), timestamp: None, id: Some(format!("{session}-m0")) }];
+    messages.extend(reply.map(|r| Message { role: "assistant".into(), content: r.into(), timestamp: None, id: Some(format!("{session}-m1")) }));
     e.ingest(IngestRequest {
         subject: Some(subject.into()),
         session_id: Some(session.into()),
         session_time: Some(at(day)),
-        messages: vec![Message { role: "user".into(), content: text.into(), timestamp: None, id: Some(format!("{session}-m0")) }],
+        messages,
         actor: Some("bench".into()),
         wait: true,
         ..Default::default()
@@ -258,6 +265,29 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         Some(m) if m.metadata["planned_for"] == "2023-08-02" && m.metadata.get("event_date").is_none() => {}
         other => problems.push(format!("a plan's date: {:?}", other.map(|m| &m.metadata))),
     }
+    // The assistant's reply guesses when it was. The extractor is told to use the dates it is
+    // given as they are, so it must not be given one made from the guess; nor must the reader
+    // of the answer context. This extractor dates the fact only if it is shown that date.
+    let shown = "\"three weeks ago\" = ";
+    let guess = vec![(shown.to_string(), serde_json::json!([f("The user visited the Hiiumaa lighthouse in the week of 19 June 2023.", "event", serde_json::json!("2023-06-19"))]))];
+    let reply = "Lovely, I did not know you went to the lighthouse three weeks ago!";
+    exchange(&extracting(base, guess), subject, "s2", "2023-07-15", &format!("I just got back from the Hiiumaa lighthouse (note {token})."), Some(reply)).await?;
+    if let Some(m) = facts(&e, subject, true).await?.iter().find(|m| m.content.contains("Hiiumaa")) {
+        problems.push(format!("the extractor was given a date made from the assistant's reply: {:?}", m.content));
+    }
+    let r = e
+        .recall(RecallRequest {
+            subject: Some(subject.into()),
+            query: "Hiiumaa lighthouse".into(),
+            render_format: Some(RenderFormat::Context),
+            actor: Some("bench".into()),
+            ..Default::default()
+        })
+        .await?;
+    let block = r.rendered.unwrap_or_default();
+    if !block.contains(reply) || block.contains(shown) {
+        problems.push(format!("the answer context should show the reply and resolve nothing in it: {block:?}"));
+    }
     // The rules tier: a statement written directly, read with the language pack's phrases.
     let write = |text: String| {
         let e = e.clone();
@@ -312,7 +342,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said",
+        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing",
     ))
 }
 
