@@ -274,10 +274,22 @@ const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memor
 /// What the judge reads. An answer written after notes is judged without them, as a person would
 /// be given it: a right item in the notes of a wrong answer or a refusal must not make it right.
 fn judged(text: &str, notes: bool) -> &str {
-    match text.rfind("Answer:") {
-        Some(i) if notes => &text[i..],
-        _ => text,
+    if !notes {
+        return text;
     }
+    // The last line that starts with the word, however it is marked up: "Answer: 3",
+    // "**Answer:** 3", "### Answer" with the answer below.
+    let mut at = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '_' | '>' | '-'));
+        let rest = bare.strip_prefix("Answer").map(|r| r.trim_start_matches(['*', '_']));
+        if rest.is_some_and(|r| r.starts_with(':') || r.trim().is_empty()) {
+            at = Some(start);
+        }
+        start += line.len();
+    }
+    at.map_or(text, |i| &text[i..])
 }
 
 fn answer_prompt(
@@ -320,9 +332,10 @@ fn answer_prompt(
         let times: Vec<String> =
             plan.map(|p| p.windows.iter().filter(|w| !w.meaning.is_empty()).map(|w| format!("\"{}\" = {}", w.phrase, w.meaning)).collect()).unwrap_or_default();
         let times = if times.is_empty() { String::new() } else { format!("Time references in the question: {}\n", times.join("; ")) };
-        // A wording on trial says itself how the answer is worked out and written.
+        // A wording on trial says how the answer is worked out; the request for its three parts
+        // is repeated after the question, or a small model leaves the notes out.
         if let Some(text) = trial {
-            return (text.to_string(), format!("{block}\n\nToday's date: {today}\n{times}Question: {}", q.question));
+            return (text.to_string(), format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nReply in the three parts, each on a new line that starts with its name: \"Notes:\", \"Working:\", \"Answer:\".", q.question));
         }
         let user = format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nWork it out briefly, then end with a line \"Answer: <final answer>\".", q.question);
         return (memhouse_core::pack::ANSWER_INSTRUCTIONS.to_string(), user);
@@ -1121,6 +1134,9 @@ mod tests {
         assert_eq!(judged(reply, true), "Answer: 2 lamps\nin March");
         assert_eq!(judged(reply, false), reply);
         assert_eq!(judged("2 lamps", true), "2 lamps");
+        assert_eq!(judged("**Notes**\n- a lamp\n\n### Answer\n2 lamps", true), "### Answer\n2 lamps");
+        assert_eq!(judged("Notes: x\n**Answer:** 2 lamps", true), "**Answer:** 2 lamps");
+        assert_eq!(judged("Answers vary.\nAnswering later.", true), "Answers vary.\nAnswering later.");
     }
 
     #[test]
