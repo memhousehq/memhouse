@@ -276,17 +276,49 @@ pub(crate) fn definition(content: &str, structured: Option<&Structured>) -> Stri
     out
 }
 
-/// Whether an extracted fact says something that the conversation, as the model was shown it,
-/// does not: a word that does not occur there, function words aside. It may then come from a
-/// definition the model was given, and is tied to it. Strict on purpose: a fact in other words
-/// than the conversation's counts, since a definition too can be repeated in other words. So does
-/// every fact in a script without spaces, whose words cannot be told apart.
-pub(crate) fn beyond(fact: &str, conversation: &str, rules: &ValueRules) -> bool {
-    words(fact)
-        .iter()
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
-        .any(|w| w.chars().any(unspaced) || (!rules.function.contains(w.as_str()) && !conversation.contains(&format!(" {w} "))))
+/// A conversation as the model was shown it, taken apart into what [`beyond`] compares a fact with.
+#[derive(Default)]
+pub(crate) struct Shown {
+    /// The words of each clause, in order and in lower case.
+    clauses: Vec<Vec<String>>,
+    /// The words of the resolved dates the rules added.
+    dates: HashSet<String>,
+}
+
+impl Shown {
+    pub(crate) fn new(text: &str) -> Shown {
+        let lower = |ws: Vec<String>| ws.into_iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
+        let mut shown = Shown::default();
+        for line in text.lines() {
+            let ws = lower(words(line));
+            if line.starts_with("(dates: ") {
+                shown.dates.extend(ws);
+            } else {
+                shown.clauses.extend(ws.split(String::is_empty).filter(|c| !c.is_empty()).map(<[String]>::to_vec));
+            }
+        }
+        shown
+    }
+}
+
+/// Whether an extracted fact says more than one clause of the conversation does: whether its words,
+/// function words and resolved dates aside, are not all in one clause in the same order. It may
+/// then come from a definition the model was given, and is tied to it. Strict on purpose: words
+/// from several places can be put together to a definition, and one can be repeated in other words
+/// than its own. A fact that only shortens a clause says nothing that the stored conversation does
+/// not say too. One in a script without spaces, whose words cannot be told apart, is always tied.
+pub(crate) fn beyond(fact: &str, shown: &Shown, rules: &ValueRules) -> bool {
+    // "The user" is how a fact names the speaker, not something said.
+    let of: Vec<String> = words(fact).iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty() && w != "user").collect();
+    if of.iter().any(|w| w.chars().any(unspaced)) {
+        return true;
+    }
+    let of: Vec<&String> = of.iter().filter(|w| !rules.function.contains(w.as_str()) && !shown.dates.contains(*w)).collect();
+    let shortens = |clause: &Vec<String>| {
+        let mut said = clause.iter();
+        of.iter().all(|w| said.any(|s| s == *w))
+    };
+    !of.is_empty() && !shown.clauses.iter().any(shortens)
 }
 
 /// The glossary of an extraction prompt, or nothing when no term applies: a prompt without one
@@ -393,17 +425,22 @@ mod tests {
     #[test]
     fn a_fact_that_says_more_than_the_conversation_is_told() {
         let l = Languages::english();
-        let said = haystack("[round 1]\nuser: Our ARR fell to 5M last week.\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n");
+        let said = Shown::new("[round 1]\nuser: Our ARR fell to 5M last week.\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n");
         for (fact, more) in [
             ("The user's ARR fell to 5M", false),
             ("ARR fell to 5M in the week of 2023-12-04", false),
             ("The annual recurring revenue fell to 5M", true),
             ("ARR dropped to 5M", true),
             ("ARR fell to 6M", true),
+            ("5M fell to ARR", true),
             ("収益", true),
         ] {
             assert_eq!(beyond(fact, &said, l.values()), more, "{fact}");
         }
+        // Every word was said, but not together: the definition put them so.
+        let apart = Shown::new("user: Our ARR increased. The annual review means recurring meetings about revenue.");
+        assert!(beyond("ARR means annual recurring revenue.", &apart, l.values()));
+        assert!(!beyond("The user's ARR increased", &apart, l.values()));
     }
 
     #[test]
