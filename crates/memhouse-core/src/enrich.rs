@@ -720,7 +720,7 @@ impl Engine {
         let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began, may: &StillThere { engine: self, origin: &origin } };
         let work = crate::economics::Work::Extraction { large };
         let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
-            crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
+            crate::economics::ModelCall::Done { answer, usage, .. } => (answer, usage),
             // The large model is optional: its refusal leaves the small model's facts.
             crate::economics::ModelCall::Refused(r) if large => return Err(r.into()),
             // At the cap the session waits for the next period; its rounds stay searchable.

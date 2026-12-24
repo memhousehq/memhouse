@@ -424,12 +424,16 @@ pub const SAME_STATEMENT_COSINE: f32 = 0.8;
 /// is current. Nothing is removed: the earlier fact is still what was true then.
 ///
 /// A dated event is never marked, and never marks: "went camping in June" and "went camping
-/// in August" are two trips, however alike their words.
+/// in August" are two trips, however alike their words. Nor does a summary of older rounds
+/// (MEM-06): that of June is not replaced by that of August.
 pub fn earlier_statements(facts: &[&Hit]) -> std::collections::HashMap<uuid::Uuid, chrono::NaiveDate> {
     let said = |h: &Hit| said_date(&h.memory).or_else(|| h.memory.occurred_at.map(|t| t.date_naive()));
     let state = |h: &&&Hit| {
         let m = &h.memory;
-        event_date(m).is_none() && m.metadata.get("planned_for").is_none() && m.metadata.get("statement").and_then(|s| s.as_str()) != Some("event")
+        !crate::consolidation::is_summary(m)
+            && event_date(m).is_none()
+            && m.metadata.get("planned_for").is_none()
+            && m.metadata.get("statement").and_then(|s| s.as_str()) != Some("event")
     };
     let states: Vec<&&Hit> = facts.iter().filter(state).collect();
     let mut out = std::collections::HashMap::new();
@@ -899,6 +903,16 @@ mod tests {
             fact("The user went camping on 20 August 2023.", "2023-09-01", Some("2023-08-20"), [1.0, 0.0]),
         ];
         assert!(earlier_statements(&[&trips[0], &trips[1]]).is_empty());
+        // Nor are the summaries of two periods (MEM-06): the later does not restate the earlier.
+        let summary = |said: &str| {
+            let mut h = fact("The user talked about work and the garden.", said, None, [1.0, 0.0]);
+            h.memory.kind = MemoryKind::Episodic;
+            h.memory.provenance.agent = Some(crate::consolidation::AGENT.into());
+            h.memory.metadata = serde_json::json!({ "derived": true, "source_ids": [], "consolidation": { "record": crate::consolidation::RECORD } });
+            assert!(crate::consolidation::is_summary(&h.memory));
+            h
+        };
+        assert!(earlier_statements(&[&summary("2023-06-10"), &summary("2023-08-10")]).is_empty());
         // Below the excerpts given whole, a long reply is cut where its vector ends, and marked.
         let long = |score: f32, minute: u32| {
             let mut h = hit(&format!("user: dessert places?\nassistant: {}the last is Zyx Bakery.", "Another one. ".repeat(20)), score);

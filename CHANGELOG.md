@@ -486,6 +486,8 @@ path from 0.x data other than export and import.
   - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
     `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
     (`terms_a_text_names` in the conformance kit).
+- `memhouse bench run --consolidate` asks a dataset's questions a second time once its rounds
+  have summaries, and reports both side by side ([docs/benchmarks.md](docs/benchmarks.md)).
 - The embedding model can be changed without a restart and without refusing recalls
   ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
   - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
