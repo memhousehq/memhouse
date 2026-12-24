@@ -513,7 +513,8 @@ path from 0.x data other than export and import.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
   Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
   `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key
-  of its own, so connecting a second repository does not end the first one's. `codex --project`
+  of its own, so connecting a second repository does not end the first one's. An earlier key ends only once
+  the new one is written, and `--print` ends no key in use. `codex --project`
   writes the project's `.codex/config.toml`; it wrote the user's before.
 - `memhouse connect claude-code|codex --local --conversations` installs two hooks that send what
   the user writes and what the agent answers to `ingest` after every turn, so that enrichment has

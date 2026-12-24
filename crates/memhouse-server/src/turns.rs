@@ -9,8 +9,11 @@
 //! ever read from the hook's input: not the transcript file it names, no tool call, no tool
 //! output and no file. The server redacts and gates them as any other ingest.
 //!
-//! What could not be delivered stays in the file and goes with the next turn, up to
-//! [`MAX_WAITING`] messages; sending a round again is safe, `ingest` keeps one of each.
+//! The answer is kept in the file too before anything else is tried. What could not be
+//! delivered stays there, one entry per turn, and is sent unchanged after the next turn, up to
+//! [`MAX_TURNS`]. Sending a turn again is safe: `ingest` keeps one round of the same words per
+//! session. The file belongs to one destination ([`Spool`]): a session that goes on after its
+//! repository was connected to another subject or installation starts another.
 //!
 //! Hook input formats (looked up on 24 December 2026), JSON on stdin with `session_id` and `cwd`:
 //! - Claude Code (code.claude.com/docs/en/hooks): `UserPromptSubmit` with `prompt`, `Stop`
@@ -21,13 +24,18 @@
 use crate::hook::Transport;
 use anyhow::Context;
 use chrono::Utc;
-use memhouse_core::types::{IngestRequest, Message};
+use memhouse_core::types::{IngestRequest, IngestResult, Message};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The most messages kept for a server that does not answer; the oldest go first.
-pub const MAX_WAITING: usize = 40;
+/// The most turns kept for a server that does not answer; the oldest go first.
+pub const MAX_TURNS: usize = 20;
+
+/// The most prompts of one turn: those of turns the user interrupted go with the next one that
+/// ends. With [`MAX_MESSAGE_CHARS`] a turn stays under the 2 MB the server reads of a request.
+pub const MAX_PROMPTS: usize = 10;
 
 /// The longest text kept of one message, in characters: the default of
 /// `[governance] max_content_chars`, over which the server shortens a round anyway.
@@ -36,10 +44,33 @@ pub const MAX_MESSAGE_CHARS: usize = 20_000;
 /// What a session left behind is deleted after this long.
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// The file that holds a session's undelivered messages. The session's id is the harness's
-/// text, so the name is its hash, never the id.
-fn waiting_file(dir: &Path, session: &str) -> PathBuf {
-    dir.join(format!("{}.json", &memhouse_core::engine::content_hash(session)[..32]))
+/// One turn of a session: what the user typed and, once it has ended, the agent's answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Turn {
+    prompts: Vec<Message>,
+    answer: Option<Message>,
+    /// Nothing is added to a turn that has ended, so that sending it again sends the same words.
+    ended: bool,
+}
+
+/// Where one connection keeps what it has not delivered, and where that goes.
+pub struct Spool {
+    /// The directory, of the user's alone.
+    pub dir: PathBuf,
+    /// Whose memory the conversations are.
+    pub subject: String,
+    /// The installation or server they are for.
+    pub destination: String,
+}
+
+impl Spool {
+    /// The file of a session's undelivered turns. Its name is a hash of the session, the subject
+    /// and the destination: text collected for one is never sent to another, and the session's id,
+    /// which is the harness's text, is not used as a path.
+    fn file(&self, input: &Value) -> anyhow::Result<PathBuf> {
+        let of = format!("{}\u{1f}{}\u{1f}{}", self.destination, self.subject, session(input)?);
+        Ok(self.dir.join(format!("{}.json", &memhouse_core::engine::content_hash(&of)[..32])))
+    }
 }
 
 fn text<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
@@ -54,7 +85,7 @@ fn message(role: &str, content: &str) -> Message {
     Message { role: role.into(), content: content.chars().take(MAX_MESSAGE_CHARS).collect(), timestamp: Some(Utc::now()), id: None }
 }
 
-fn read(file: &Path) -> anyhow::Result<Vec<Message>> {
+fn read(file: &Path) -> anyhow::Result<Vec<Turn>> {
     match std::fs::read(file) {
         // A file that is not ours to read any more (cut short, another version) is started again.
         Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
@@ -63,9 +94,13 @@ fn read(file: &Path) -> anyhow::Result<Vec<Message>> {
     }
 }
 
-/// Write the waiting messages, whole or not at all, readable by the user alone.
-fn write(file: &Path, messages: &[Message]) -> anyhow::Result<()> {
+/// Write the waiting turns, whole or not at all, readable by the user alone; with none left
+/// the file goes.
+fn write(file: &Path, turns: &[Turn]) -> anyhow::Result<()> {
     use std::io::Write;
+    if turns.is_empty() {
+        return std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()));
+    }
     let dir = file.parent().context("no directory")?;
     std::fs::create_dir_all(dir)?;
     let part = file.with_extension(format!("{}.part", std::process::id()));
@@ -77,7 +112,7 @@ fn write(file: &Path, messages: &[Message]) -> anyhow::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         open.mode(0o600);
     }
-    let latest = &messages[messages.len().saturating_sub(MAX_WAITING)..];
+    let latest = &turns[turns.len().saturating_sub(MAX_TURNS)..];
     open.open(&part).and_then(|mut f| f.write_all(&serde_json::to_vec(latest)?)).with_context(|| format!("writing {}", part.display()))?;
     std::fs::rename(&part, file).with_context(|| format!("writing {}", file.display()))
 }
@@ -93,47 +128,77 @@ fn tidy(dir: &Path) {
 }
 
 /// The user sent a prompt: keep its text until the turn ends. Nothing is sent.
-pub fn prompt_sent(dir: &Path, input: &Value) -> anyhow::Result<()> {
-    tidy(dir);
+pub fn prompt_sent(spool: &Spool, input: &Value) -> anyhow::Result<()> {
+    tidy(&spool.dir);
     let Some(prompt) = text(input, "prompt") else { return Ok(()) };
-    let file = waiting_file(dir, session(input)?);
-    let mut waiting = read(&file)?;
-    waiting.push(message("user", prompt));
-    write(&file, &waiting)
+    let file = spool.file(input)?;
+    let mut turns = read(&file)?;
+    let prompt = message("user", prompt);
+    match turns.last_mut().filter(|t| !t.ended) {
+        // The turn before was interrupted: it has no end of its own.
+        Some(open) => {
+            open.prompts.push(prompt);
+            let over = open.prompts.len().saturating_sub(MAX_PROMPTS);
+            open.prompts.drain(..over);
+        }
+        None => turns.push(Turn { prompts: vec![prompt], answer: None, ended: false }),
+    }
+    write(&file, &turns)
 }
 
-/// The turn ended: send what the user wrote and what the agent answered. A turn whose prompt
-/// was not seen (the hooks were installed in the middle of it, or a stop hook made the agent
-/// go on after its answer was sent) has nothing to send.
+/// The turn ended: keep the agent's answer with it. This comes before a server or an
+/// installation is opened, which can fail. Whether anything waits to be sent is returned.
+///
+/// A stop with no prompt since the last one (the hooks were installed in the middle of the
+/// turn, or a stop hook of the user's made the agent go on) adds nothing.
+pub fn turn_ended(spool: &Spool, input: &Value) -> anyhow::Result<bool> {
+    let file = spool.file(input)?;
+    let mut turns = read(&file)?;
+    if let Some(open) = turns.last_mut().filter(|t| !t.ended) {
+        open.answer = text(input, "last_assistant_message").map(|a| message("assistant", a));
+        open.ended = true;
+        write(&file, &turns)?;
+    }
+    Ok(!turns.is_empty())
+}
+
+/// Send the session's turns that wait, oldest first, each as a request of its own. A turn
+/// leaves the file when it was answered for: accepted, or refused for what it says, which
+/// another try does not change. The first one that gets no such answer ends the attempt.
 ///
 /// `wait` is for an API that runs in this process, which ends with the hook: the answer comes
-/// once the round is stored, where work still under way would be cut off and left to another
-/// process. A server is not waited for; it goes on by itself.
-pub async fn turn_ended(api: &dyn Transport, dir: &Path, input: &Value, subject: &str, source: &str, wait: bool) -> anyhow::Result<()> {
-    let session = session(input)?;
-    let file = waiting_file(dir, session);
-    let mut waiting = read(&file)?;
-    if waiting.is_empty() {
-        return Ok(());
+/// once the round is stored, where work still under way would be cut off. A round that is still
+/// queued when the server's own wait ends is accepted all the same: the queue is durable, and
+/// another process stores it. A server is not waited for.
+pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: &str, wait: bool) -> anyhow::Result<()> {
+    let file = spool.file(input)?;
+    let mut turns = read(&file)?;
+    let mut refused: Vec<String> = vec![];
+    while let Some(turn) = turns.first().filter(|t| t.ended).cloned() {
+        let request = IngestRequest {
+            subject: Some(spool.subject.clone()),
+            session_id: Some(session(input)?.into()),
+            messages: turn.prompts.into_iter().chain(turn.answer).collect(),
+            source: Some(source.into()),
+            wait,
+            ..Default::default()
+        };
+        let (status, answer) = api.post("/v1/ingest", &serde_json::to_value(&request)?).await?;
+        let why = answer["error"].as_str().unwrap_or("no message");
+        match status {
+            200 => {
+                let left_out = serde_json::from_value::<IngestResult>(answer).map(|r| r.refused).unwrap_or(0);
+                if left_out > 0 {
+                    refused.push(format!("the policy refuses {left_out} round(s)"));
+                }
+            }
+            400 | 413 | 422 => refused.push(format!("MemHouse answered {status}: {why}")),
+            _ => anyhow::bail!("MemHouse answered {status}: {why}; {} turn(s) are kept for the next time", turns.len()),
+        }
+        turns.remove(0);
+        write(&file, &turns)?;
     }
-    if let Some(answer) = text(input, "last_assistant_message") {
-        waiting.push(message("assistant", answer));
-        // Kept first: a server that does not answer gets the whole turn next time.
-        write(&file, &waiting)?;
-    }
-    let request = IngestRequest { subject: Some(subject.into()), session_id: Some(session.into()), messages: waiting, source: Some(source.into()), wait, ..Default::default() };
-    let (status, answer) = api.post("/v1/ingest", &serde_json::to_value(&request)?).await?;
-    // Sent, or refused for what it says (which another try does not change).
-    let done = matches!(status, 200 | 400 | 413 | 422);
-    if done {
-        std::fs::remove_file(&file).with_context(|| format!("removing {}", file.display()))?;
-    }
-    anyhow::ensure!(
-        status == 200,
-        "MemHouse answered {status}: {}; the conversation was {}",
-        answer["error"].as_str().unwrap_or("no message"),
-        if done { "not stored" } else { "kept for the next turn" }
-    );
+    anyhow::ensure!(refused.is_empty(), "not stored: {}", refused.join("; "));
     Ok(())
 }
 
@@ -175,57 +240,100 @@ mod tests {
         std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
     }
 
+    fn spool(dir: &Path, subject: &str) -> Spool {
+        Spool { dir: dir.into(), subject: subject.into(), destination: "/home/ada/.memhouse/config.toml".into() }
+    }
+    async fn end(api: &Api, spool: &Spool, input: &Value) -> anyhow::Result<()> {
+        turn_ended(spool, input)?;
+        deliver(api, spool, input, "claude-code", false).await
+    }
+    fn words(sent: Vec<(String, String)>) -> Vec<String> {
+        sent.into_iter().map(|m| m.1).collect()
+    }
+
     #[tokio::test]
     async fn a_turn_is_sent_once_with_the_two_texts_only() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("turns");
+        let shop = spool(&tmp.path().join("turns"), "repo:shop");
         let api = Api::new(&[200]);
-        prompt_sent(&dir, &prompt("../../s", "Use pnpm here, never npm.")).unwrap();
+        prompt_sent(&shop, &prompt("../../s", "Use pnpm here, never npm.")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let kept = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+            let kept = std::fs::read_dir(&shop.dir).unwrap().next().unwrap().unwrap();
             assert_eq!(kept.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
-        turn_ended(&api, &dir, &stop("../../s", "Done: pnpm it is."), "repo:shop", "claude-code", false).await.unwrap();
+        end(&api, &shop, &stop("../../s", "Done: pnpm it is.")).await.unwrap();
         assert_eq!(api.sent(0), vec![("user".into(), "Use pnpm here, never npm.".into()), ("assistant".into(), "Done: pnpm it is.".into())]);
         let body = api.1.lock().unwrap()[0].clone();
         assert_eq!((body["subject"].as_str(), body["session_id"].as_str(), body["source"].as_str()), (Some("repo:shop"), Some("../../s"), Some("claude-code")));
         assert!(!body.to_string().contains("transcript"), "{body}");
-        assert_eq!(files(&dir), 0, "nothing stays behind");
-        // The harness goes on after a stop hook of the user's: no prompt, nothing to send.
-        turn_ended(&api, &dir, &stop("../../s", "And tidied."), "repo:shop", "claude-code", false).await.unwrap();
+        assert_eq!(files(&shop.dir), 0, "nothing stays behind");
+        // The agent goes on after a stop hook of the user's: no prompt, nothing to send.
+        end(&api, &shop, &stop("../../s", "And tidied.")).await.unwrap();
         assert_eq!(api.1.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn an_undelivered_turn_goes_with_the_next_one() {
+    async fn an_undelivered_turn_is_sent_again_unchanged() {
         let tmp = tempfile::tempdir().unwrap();
-        let api = Api::new(&[503, 200, 400]);
-        prompt_sent(tmp.path(), &prompt("s", "one")).unwrap();
+        let shop = spool(tmp.path(), "repo:shop");
+        let api = Api::new(&[503, 503, 200, 200, 400, 200]);
+        prompt_sent(&shop, &prompt("s", "one")).unwrap();
         // Another session's messages never mix in.
-        prompt_sent(tmp.path(), &prompt("other", "elsewhere")).unwrap();
-        let e = turn_ended(&api, tmp.path(), &stop("s", "first"), "repo:shop", "codex", false).await.unwrap_err().to_string();
-        assert!(e.contains("503") && e.contains("kept for the next turn"), "{e}");
-        prompt_sent(tmp.path(), &prompt("s", "two")).unwrap();
-        turn_ended(&api, tmp.path(), &stop("s", "second"), "repo:shop", "codex", false).await.unwrap();
-        assert_eq!(api.sent(1).into_iter().map(|m| m.1).collect::<Vec<_>>(), ["one", "first", "two", "second"]);
-        assert_eq!(files(tmp.path()), 1, "only the other session waits");
-        // What the server refuses for its content is not tried again.
-        let e = turn_ended(&api, tmp.path(), &stop("other", "x"), "repo:shop", "codex", false).await.unwrap_err().to_string();
-        assert!(e.contains("not stored") && files(tmp.path()) == 0, "{e}");
+        prompt_sent(&shop, &prompt("other", "elsewhere")).unwrap();
+        let e = end(&api, &shop, &stop("s", "first")).await.unwrap_err().to_string();
+        assert!(e.contains("503") && e.contains("kept for the next time"), "{e}");
+        // Another stop of the same turn does not change its words, and so not its round.
+        assert!(end(&api, &shop, &stop("s", "more")).await.is_err());
+        assert_eq!(api.sent(0), api.sent(1));
+        prompt_sent(&shop, &prompt("s", "two")).unwrap();
+        end(&api, &shop, &stop("s", "second")).await.unwrap();
+        assert_eq!((words(api.sent(2)), words(api.sent(3))), (vec!["one".into(), "first".into()], vec!["two".into(), "second".into()]));
+        assert_eq!(files(&shop.dir), 1, "only the other session waits");
+        // What the server refuses for its content is not tried again, and does not hold up the next.
+        let e = end(&api, &shop, &stop("other", "x")).await.unwrap_err().to_string();
+        assert!(e.contains("not stored") && files(&shop.dir) == 0, "{e}");
+        prompt_sent(&shop, &prompt("other", "again")).unwrap();
+        end(&api, &shop, &stop("other", "y")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_was_kept_for_one_subject_is_not_sent_to_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shop, elsewhere) = (spool(tmp.path(), "repo:shop"), spool(tmp.path(), "repo:elsewhere"));
+        let api = Api::new(&[200, 200]);
+        prompt_sent(&shop, &prompt("s", "for the shop")).unwrap();
+        assert!(turn_ended(&shop, &stop("s", "kept before anything is opened")).unwrap());
+        // The repository is connected to another subject while the session goes on.
+        prompt_sent(&elsewhere, &prompt("s", "for the other")).unwrap();
+        end(&api, &elsewhere, &stop("s", "yes")).await.unwrap();
+        assert_eq!(words(api.sent(0)), ["for the other", "yes"]);
+        end(&api, &shop, &stop("s", "late")).await.unwrap();
+        assert_eq!(words(api.sent(1)), ["for the shop", "kept before anything is opened"]);
     }
 
     #[test]
     fn what_waits_is_bounded() {
         let tmp = tempfile::tempdir().unwrap();
-        for i in 0..MAX_WAITING + 5 {
-            prompt_sent(tmp.path(), &prompt("s", &format!("{i} {}", "é".repeat(MAX_MESSAGE_CHARS)))).unwrap();
+        let shop = spool(tmp.path(), "repo:shop");
+        for i in 0..MAX_TURNS + 5 {
+            prompt_sent(&shop, &prompt("s", &format!("{i}"))).unwrap();
+            turn_ended(&shop, &stop("s", "ok")).unwrap();
         }
-        let kept = read(&waiting_file(tmp.path(), "s")).unwrap();
-        assert_eq!((kept.len(), kept[0].content.starts_with("5 "), kept[0].content.chars().count()), (MAX_WAITING, true, MAX_MESSAGE_CHARS));
-        prompt_sent(tmp.path(), &prompt("empty", "  \n")).unwrap();
-        assert_eq!(files(tmp.path()), 1);
-        assert!(prompt_sent(tmp.path(), &json!({"prompt": "no session"})).is_err());
+        let kept = read(&shop.file(&prompt("s", "")).unwrap()).unwrap();
+        assert_eq!((kept.len(), kept[0].prompts[0].content.as_str()), (MAX_TURNS, "5"));
+        // Prompts of interrupted turns, at the longest: one request the server still reads.
+        for i in 0..MAX_PROMPTS + 3 {
+            prompt_sent(&shop, &prompt("long", &format!("{i} {}", "\u{1}😀".repeat(MAX_MESSAGE_CHARS)))).unwrap();
+        }
+        turn_ended(&shop, &stop("long", &"\u{1}😀".repeat(MAX_MESSAGE_CHARS))).unwrap();
+        let kept = read(&shop.file(&prompt("long", "")).unwrap()).unwrap();
+        let size = serde_json::to_string(&kept).unwrap().len();
+        assert!(kept[0].prompts.len() == MAX_PROMPTS && kept[0].prompts[0].content.starts_with("3 ") && size < 2_000_000, "{size}");
+        let files_before = files(tmp.path());
+        prompt_sent(&shop, &prompt("empty", "  \n")).unwrap();
+        assert_eq!(files(tmp.path()), files_before);
+        assert!(prompt_sent(&shop, &json!({"prompt": "no session"})).is_err());
     }
 }

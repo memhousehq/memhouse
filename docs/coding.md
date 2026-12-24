@@ -72,20 +72,23 @@ cd your-repository
 memhouse connect claude-code --local --hooks     # or: codex, cursor, vscode, gemini
 ```
 
-Without `--local`, `connect` writes your own configuration (every project gets MemHouse), and
-with `--project` the project's, which a team may commit. `--local` connects the repository you
-are in, and nobody else sees it:
+Without `--local`, `connect` writes your own configuration, so every project gets MemHouse (VS
+Code has only a workspace's: `.vscode/mcp.json` in the current directory). `--project` writes the
+project's configuration and leaves it to you to keep it, and the agent's key in it, out of commits. `--local`
+connects the repository you are in, and nobody else sees it:
 
 - Claude Code keeps the server in its `local` scope, and the hooks go to
   `.claude/settings.local.json`. The other agents get their project file (`.codex/config.toml`,
   `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`), readable by you alone when
   the command creates it.
 - Those files hold a key or this machine's paths, so they are named in the repository's
-  `.git/info/exclude`, which is never committed. If git tracks the file already, the command
-  stops and writes nothing to it.
+  `.git/info/exclude`, which is never committed, with the backup left beside each. If git tracks
+  one of them already, or one is a symbolic link, the command stops and writes nothing to it.
 - The subject is `repo:<name>` unless `--subject` names another.
 - Each repository's connection has a key of its own. Connecting another repository, or the agent
-  for every project, does not end it; running the command again in the same repository replaces it.
+  for every project, does not end it. Running the command again in the same repository replaces it,
+  also for the hooks installed there. `--print` makes a key for what it prints and ends no other
+  than the one it printed before.
 
 Codex reads a project's configuration only in a folder you have told it to trust.
 
@@ -115,13 +118,17 @@ provider you chose. It is off unless you ask for it, it needs `--local` so that 
 repository and not every project on the machine, and removing the two hooks from the file turns
 it off.
 
-The file is in `turns/` beside the hook's key (`$MEMHOUSE_HOME/hook-keys/turns/`) and holds the text before
-redaction. When MemHouse does not answer, the turn stays there and goes with the next one, up to
-40 messages; a session that never delivers is deleted after 7 days, the next time a prompt is sent. A
-turn you interrupt has no `Stop`: its prompt goes with the next turn.
+The file is in `turns/` beside the hook's key (`$MEMHOUSE_HOME/hook-keys/turns/`) and holds the
+text before redaction. The answer is written to it before MemHouse is opened, so a turn is not lost
+when MemHouse does not answer: it stays there and is sent, unchanged, after the next turn, up to 20
+turns. A session that never delivers is deleted after 7 days, the next time a prompt is sent. A
+turn you interrupt has no `Stop`: its prompt goes with the next turn. What was collected for one
+subject is never sent to another, also when you connect the repository again with another
+`--subject`. Two turns of a session with exactly the same prompt and answer are stored once.
 
-The hook opens the installation itself, as the file hooks do, and stores the round before it ends
-(with `--url`, the server it names does). Extraction runs in `memhouse serve`.
+The hook opens the installation itself, as the file hooks do, and waits for the round to be stored
+(with `--url`, the server it names does the work). If that takes too long, the round stays in the durable queue
+and the next running `memhouse serve` or agent stores it. Extraction runs in `memhouse serve`.
 
 ## Memories linked to files
 

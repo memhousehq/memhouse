@@ -30,7 +30,7 @@ pub const AGENTS: &[Agent] = &[
 pub enum Place {
     /// The user's own configuration: every project.
     User,
-    /// The project's configuration in the current directory, which a team may commit.
+    /// The project's configuration in the current directory. It holds the agent's key.
     Project,
     /// The repository at this root, for this user alone: files git is told to leave out.
     Local(PathBuf),
@@ -68,18 +68,28 @@ pub fn local_file(agent: &str) -> anyhow::Result<Option<&'static str>> {
     }))
 }
 
-/// Keep a file that holds this machine's paths or a key out of the repository's commits: it is
-/// named, with its backup, in the repository's own exclude file (`.git/info/exclude`), which is never
-/// committed. A file git tracks already is refused, before anything is written to it.
+/// Keep a file that holds this machine's paths or a key out of the repository's commits, and the
+/// copy of its earlier content that is left beside it: both are named in the repository's own
+/// exclude file (`.git/info/exclude`), which is never committed. Refused, before anything is
+/// written: one that git tracks, that git would still offer to commit, or that is a symbolic
+/// link, behind which there may be a file git tracks.
 pub fn keep_out_of_git(root: &Path, file: &str) -> anyhow::Result<()> {
     let git = |args: &[&str]| crate::hook::git_at(root).args(args).output().context("--local needs git, to keep the agent's key out of the repository");
-    anyhow::ensure!(
-        !git(&["ls-files", "--error-unmatch", "--", file])?.status.success(),
-        "{file} is committed in this repository, and a key must not be: connect without --local, or stop tracking it (git rm --cached {file})"
-    );
-    let backup = format!("{file}.memhouse.bak");
-    // `check-ignore` answers 0 only for a path that is ignored; asked one at a time.
-    if git(&["check-ignore", "-q", "--", file])?.status.success() && git(&["check-ignore", "-q", "--", &backup])?.status.success() {
+    let backup = backup_of(Path::new(file)).display().to_string();
+    let both = [file, backup.as_str()];
+    for f in both {
+        anyhow::ensure!(
+            !std::fs::symlink_metadata(root.join(f)).is_ok_and(|m| m.file_type().is_symlink()),
+            "{f} is a symbolic link: --local does not write a key through it. Replace it with a file, or connect without --local"
+        );
+        anyhow::ensure!(
+            !git(&["ls-files", "--error-unmatch", "--", f])?.status.success(),
+            "{f} is committed in this repository, and a key must not be: connect without --local, or stop tracking it (git rm --cached {f})"
+        );
+    }
+    // `check-ignore` answers 0 when any path it is given is ignored, so each is asked alone.
+    let ignored = |f: &str| anyhow::Ok(git(&["check-ignore", "-q", "--", f])?.status.success());
+    if ignored(file)? && ignored(&backup)? {
         return Ok(());
     }
     let asked = git(&["rev-parse", "--git-path", "info/exclude"])?;
@@ -94,9 +104,16 @@ pub fn keep_out_of_git(root: &Path, file: &str) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&exclude, text).with_context(|| format!("writing {}", exclude.display()))?;
-    // A `!` rule of the repository's .gitignore wins over the exclude file.
-    anyhow::ensure!(git(&["check-ignore", "-q", "--", file])?.status.success(), "git still does not ignore {file} (see `git check-ignore -v {file}`); nothing was connected");
+    for f in both {
+        // A `!` rule of the repository's .gitignore wins over the exclude file.
+        anyhow::ensure!(ignored(f)?, "git still does not ignore {f} (see `git check-ignore -v {f}`); nothing was connected");
+    }
     Ok(())
+}
+
+/// The copy of a configuration's earlier content, left beside it.
+fn backup_of(file: &Path) -> PathBuf {
+    file.with_extension(format!("{}.memhouse.bak", file.extension().and_then(|e| e.to_str()).unwrap_or("json")))
 }
 
 /// Write a configuration that holds a key: a new file is the user's alone, an existing one
@@ -188,8 +205,7 @@ fn merge_json(file: &Path, path_keys: &[&str], entry: Value) -> anyhow::Result<b
         std::fs::create_dir_all(dir)?;
     }
     if file.exists() {
-        let bak = file.with_extension(format!("{}.memhouse.bak", file.extension().and_then(|e| e.to_str()).unwrap_or("json")));
-        std::fs::copy(file, &bak)?;
+        std::fs::copy(file, backup_of(file))?;
     }
     write_config(file, &(serde_json::to_string_pretty(&root)? + "\n"))?;
     Ok(true)
@@ -238,7 +254,7 @@ fn write_codex(file: &Path, launch: &Launch) -> anyhow::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     if file.exists() {
-        std::fs::copy(file, file.with_extension("toml.memhouse.bak"))?;
+        std::fs::copy(file, backup_of(file))?;
     }
     write_config(file, &toml::to_string_pretty(&doc)?)
 }
@@ -501,6 +517,19 @@ mod tests {
         std::fs::write(root.join(".cursor/mcp.json"), "{}").unwrap();
         assert!(git(&["add", ".cursor/mcp.json"]).unwrap().status.success());
         assert!(keep_out_of_git(root, ".cursor/mcp.json").unwrap_err().to_string().contains("is committed"));
+        // Neither is its backup, tracked or un-ignored by the repository, which would get the earlier key.
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(root.join(".vscode/mcp.json.memhouse.bak"), "{}").unwrap();
+        assert!(git(&["add", ".vscode/mcp.json.memhouse.bak"]).unwrap().status.success());
+        assert!(keep_out_of_git(root, ".vscode/mcp.json").unwrap_err().to_string().contains("mcp.json.memhouse.bak is committed"));
+        std::fs::write(root.join(".gitignore"), "!/.gemini/settings.json.memhouse.bak\n").unwrap();
+        assert!(keep_out_of_git(root, ".gemini/settings.json").unwrap_err().to_string().contains("does not ignore .gemini/settings.json.memhouse.bak"));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(root.join(file)).unwrap();
+            std::os::unix::fs::symlink(root.join(".cursor/mcp.json"), root.join(file)).unwrap();
+            assert!(keep_out_of_git(root, file).unwrap_err().to_string().contains("symbolic link"));
+        }
         assert!(local_file("claude-code").unwrap().is_none() && local_file("windsurf").is_err());
     }
 }

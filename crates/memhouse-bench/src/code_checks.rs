@@ -1352,11 +1352,12 @@ async fn hooks_in(e: &Engine, repo: &std::path::Path, s: &mut Suite) -> anyhow::
     let sent = json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "UserPromptSubmit", "prompt": words("hookprompt", 1) });
     let ended =
         json!({ "session_id": "conv", "cwd": repo, "transcript_path": words("hooktranscript", 1), "hook_event_name": "Stop", "last_assistant_message": words("hookanswer", 1) });
-    memhouse_server::turns::prompt_sent(&turns, &sent)?;
-    let refused = memhouse_server::turns::turn_ended(&api(&reader_key), &turns, &ended, subj, "claude-code", true).await;
+    let spool = memhouse_server::turns::Spool { dir: turns, subject: subj.into(), destination: "bench".into() };
+    memhouse_server::turns::prompt_sent(&spool, &sent)?;
+    memhouse_server::turns::turn_ended(&spool, &ended)?;
+    let refused = memhouse_server::turns::deliver(&api(&reader_key), &spool, &ended, "claude-code", true).await;
     s.case("a conversation is not stored for a credential that may not write", refused.is_err(), || format!("{refused:?}"));
-    memhouse_server::turns::prompt_sent(&turns, &sent)?;
-    memhouse_server::turns::turn_ended(&api(&agent_key), &turns, &ended, subj, "claude-code", true).await?;
+    memhouse_server::turns::deliver(&api(&agent_key), &spool, &ended, "claude-code", true).await?;
     e.settle_subject(None, subj, std::time::Duration::from_secs(10)).await?;
     let stored: Vec<Memory> = e.list(None, Some(subj.into()), None, 50, 0, true).await?.into_iter().filter(|m| m.session_id.as_deref() == Some("conv")).collect();
     let all = serde_json::to_string(&stored)?;

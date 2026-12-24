@@ -158,6 +158,11 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
   test -z "$(ls -A "$LITE_HOME/hook-keys/turns")"
   "$BIN" recall "when does the kiosk open" -s repo:kiosk | grep "opens at seven" >/dev/null
+  # Connected again without the hooks' flag, and printed: the hooks installed before still work.
+  (cd "$LITE_HOME/kiosk" && "$BIN_HERE" connect codex --local --no-verify && "$BIN_HERE" connect codex --local --print) >/dev/null
+  echo "$SENT" | sed 's/opens at seven/closes at nine/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY" >/dev/null
+  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
+  "$BIN" recall "when does the kiosk close" -s repo:kiosk | grep "closes at nine" >/dev/null
   # A migration to another file: verified, the configuration switched, the data and chain there.
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --dry-run | grep "Needs attention: nothing" >/dev/null
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null

@@ -120,7 +120,8 @@ enum Cmd {
         /// Print the configuration instead of writing it
         #[arg(long)]
         print: bool,
-        /// Write project-level config (in the current directory) where the agent supports it
+        /// Write project-level config (in the current directory) where the agent supports it. It holds
+        /// the agent's key: don't commit it
         #[arg(long)]
         project: bool,
         /// Connect this git repository only, for you alone (claude-code, codex, cursor, vscode,
@@ -470,7 +471,7 @@ enum Cmd {
 
 /// `memhouse connect <agent> --hooks`: the harness's hook configuration for file-opened and
 /// file-edited (TR-TPL-03), merged into its settings file, and the key file the hooks read.
-fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subject: Option<&str>, project: bool, root: Option<&Path>, print: bool) -> anyhow::Result<()> {
+fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subject: Option<&str>, project: bool, place: Option<&Path>, print: bool) -> anyhow::Result<()> {
     let home = memhouse_core::config::user_home().unwrap_or_else(|| PathBuf::from("."));
     // A project file that is committed must not carry this machine's paths: Claude Code has a
     // local one beside it; Gemini CLI has only the project's settings file.
@@ -484,12 +485,12 @@ fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subjec
             return Ok(());
         }
     };
-    let file = match root {
+    let file = match place {
+        _ if project => PathBuf::from(in_project),
         Some(root) => root.join(in_project),
-        None if project => PathBuf::from(in_project),
         None => users,
     };
-    let key_file = if print { hook::key_file_of(cfg_path, agent, root) } else { hook::write_key_file(cfg_path, agent, root, key)? };
+    let key_file = if print { hook::key_file_of(cfg_path, agent, place) } else { hook::write_key_file(cfg_path, agent, place, key)? };
     let line = |which: &str| hook::command_line(cfg_path, which, Some(format), &key_file, subject);
     let (opened, edited) = (line("file-opened")?, line("file-edited")?);
     let entries = if agent == "gemini" { hook::gemini_entries(&opened, &edited) } else { hook::claude_code_entries(&opened, &edited) };
@@ -830,14 +831,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             // Each agent gets its own propose-only principal and key (GOV-01, GOV-08).
             let eng = engine(cfg.clone()).await?;
             let mut verify_with = None;
+            // The directory this connection is for, when it is not the user's own.
+            let place = match &root {
+                Some(root) => Some(root.clone()),
+                None if project => Some(std::env::current_dir()?.canonicalize()?),
+                None => None,
+            };
+            // A printed configuration is a connection of its own: printing ends no key in use.
+            let made_for = match &place {
+                _ if print => "memhouse connect --print".to_string(),
+                Some(dir) => format!("memhouse connect {} {}", if local { "--local" } else { "--project" }, dir.display()),
+                None => "memhouse connect".to_string(),
+            };
             for a in &agents {
-                let key = principals::agent_key(&eng, a, root.as_deref()).await?;
+                let made = principals::agent_key(&eng, a, &made_for).await?;
+                let key = made.key.clone();
                 let mut launch = self_launch(&cfg_path, &subject)?;
                 launch.env.push(("MEMHOUSE_MCP_KEY".into(), key.clone()));
                 if a != "http" && a != "zed" && a != "goose" {
                     verify_with = Some(self_launch_with_key(&cfg_path, &subject, &key)?);
                 }
-                connect::connect(&connect::ConnectOpts {
+                let opts = connect::ConnectOpts {
                     agent: a.clone(),
                     launch,
                     print_only: print,
@@ -848,12 +862,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     },
                     http_url: health_url(&cfg.server.bind),
                     api_key: Some(key.clone()),
-                })?;
-                if hooks {
-                    install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, root.as_deref(), print)?;
+                };
+                let write = || -> anyhow::Result<()> {
+                    connect::connect(&opts)?;
+                    if hooks {
+                        install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, place.as_deref(), print)?;
+                    }
+                    if let (true, Some(root), Some(subject)) = (conversations, &root, &subject) {
+                        install_conversation_hooks(&cfg_path, a, &key, subject, root, print)?;
+                    }
+                    // Hooks installed earlier read their key from this file: without the flags
+                    // that install them they are left as they are, with the key they need now.
+                    if !print && hook::key_file_of(&cfg_path, a, place.as_deref()).exists() {
+                        hook::write_key_file(&cfg_path, a, place.as_deref(), &key)?;
+                    }
+                    Ok(())
+                };
+                match write() {
+                    Ok(()) => made.replaced(&eng).await?,
+                    Err(e) => {
+                        made.abandoned(&eng).await?;
+                        return Err(e);
+                    }
                 }
-                if let (true, Some(root), Some(subject)) = (conversations, &root, &subject) {
-                    install_conversation_hooks(&cfg_path, a, &key, subject, root, print)?;
+                if project && !print && a != "claude-desktop" && a != "windsurf" {
+                    println!("  This project's configuration holds {a}'s key: don't commit it (`--local` instead of `--project` keeps it out of git)");
                 }
                 println!("  {a} acts as agent:{a} (propose-only; `memhouse principal add agent:{a} --commit` grants direct commits)");
             }

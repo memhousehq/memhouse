@@ -191,12 +191,18 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
     let Some(subject) = a.subject.clone().or_else(|| hook::find_repo(&cwd).map(|r| r.subject())) else { return Ok(()) };
     // Beside the key the hook was given, in the directory only the user can read.
     let keys = a.reach.key_file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| memhouse_core::config::home_dir().join("hook-keys"));
-    let dir = keys.join("turns");
+    let config = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
+    let destination = a.reach.url.clone().unwrap_or_else(|| std::fs::canonicalize(&config).unwrap_or(config).display().to_string());
+    let spool = turns::Spool { dir: keys.join("turns"), subject, destination };
     if !ended {
-        return turns::prompt_sent(&dir, &input);
+        return turns::prompt_sent(&spool, &input);
+    }
+    // Kept before anything is opened: an installation that does not open loses no answer.
+    if !turns::turn_ended(&spool, &input)? {
+        return Ok(());
     }
     let api = transport(cfg_path, &a.reach).await?;
-    turns::turn_ended(api.as_ref(), &dir, &input, &subject, format.harness(), a.reach.url.is_none()).await
+    turns::deliver(api.as_ref(), &spool, &input, format.harness(), a.reach.url.is_none()).await
 }
 
 /// Run a hook command. The hooks always succeed (fail open): what went wrong is one
@@ -309,7 +315,7 @@ async fn within(ms: u64, work: impl std::future::Future<Output = anyhow::Result<
 /// has `<agent>.key`; a deployment named by another configuration file has a file of its own,
 /// named after that path, so connecting it does not replace the key the first one's hooks read.
 ///
-/// A connection of one repository (`place`) has a key and so a file of its own, named after it.
+/// A connection of one directory (`place`) has a key and so a file of its own, named after it.
 pub fn key_file_of(cfg_path: &Option<PathBuf>, agent: &str, place: Option<&Path>) -> PathBuf {
     let short = |p: &Path| memhouse_core::engine::content_hash(&p.to_string_lossy())[..8].to_string();
     let agent = &place.map(|p| format!("{agent}-at-{}", short(p))).unwrap_or_else(|| agent.to_string());
