@@ -682,7 +682,7 @@ async fn a_settlement_the_store_refused_is_made_by_the_next_flush() {
             Ok(("{}".into(), LlmUsage { prompt_tokens: 10, completion_tokens: 10, cost_usd: Some(0.8), cost_reported: true, ..Default::default() }))
         }
     }
-    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let chat: Arc<dyn ChatModel> = Arc::new(Dear);
     e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
     let s = e.budget_state(T).await.unwrap().spend;
@@ -728,7 +728,7 @@ async fn a_call_a_subscription_covers_costs_the_budget_nothing() {
     let mut cfg = capped(1.0, 80, 90);
     cfg.budgets.unpriced_call_usd = 1.0;
     let (e, _) = engine_at(&dir.path().join("memhouse.db"), cfg).await;
-    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let who = memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let chat: Arc<dyn ChatModel> = Arc::new(Covered);
     for _ in 0..2 {
         let r = e.model_gate().call(&who, Work::Extraction { large: false }, &chat, "s", "u").await.unwrap();
@@ -810,7 +810,7 @@ async fn a_call_of_work_from_before_an_erasure_is_not_counted() {
         }
     }
     let chat: Arc<dyn ChatModel> = Arc::new(Plain);
-    let spender = || memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now() };
+    let spender = || memhouse_core::economics::Spender { tenant: T, principal: "enrich", began: std::time::Instant::now(), may: &memhouse_core::traits::Always };
     let before = spender();
     e.forget_by(ForgetRequest { all: true, confirm: Some(T.into()), actor: Some("ops".into()), ..Default::default() }).await.unwrap();
     e.usage_flush().await.unwrap();
