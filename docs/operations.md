@@ -1028,8 +1028,9 @@ What happens:
 
 1. **The gate.** Every tenant's evaluation suites ([evaluation.md](evaluation.md)) are replayed
    with both models, on empty stores in memory, and compared by the limits of `[eval]`. If a suite
-   does worse, nothing is changed and the command fails; `--force` goes on anyway. The result is
-   audited as `embedding.gate`. The replays use the configured reranker and no language model.
+   does worse, nothing is changed and the command fails; `--force` goes on anyway. Each tenant's
+   audit log gets an `embedding.gate` event with its own suites and scores, and no other
+   tenant's. The replays use the configured reranker and no language model.
    Tenants without suites are not compared: before a change that matters, also run
    `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
    ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.
@@ -1041,11 +1042,16 @@ What happens:
    embedder, dimension and prefix, and deletes the old model's cached vectors. Recalls wait only
    while the columns are swapped. On Postgres that, and adding the staging columns, needs the
    table for itself: while a long reader (a backup, an export) holds it, the command lets go
-   within 150 ms, so that recalls do not queue behind it, and tries again for over a minute. An `embedding.reembed` audit event is
-   written. A dimension change is fine (384 → 1536, say).
+   within 150 ms, so that recalls do not queue behind it, and tries again for over a minute. A
+   dimension change is fine (384 → 1536, say). The same transaction checks that the suites and
+   active policies are still those the gate compared: if one changed since, the switch is refused
+   and `memhouse reembed` has to be run again, which repeats the gate and embeds nothing twice
+   (`--force` skips this check too). It also writes the `embedding.reembed` audit event, which
+   carries the id of the gate it was made under (`gate.id`, the `gate` of the tenants' events).
 5. A process with `[embedding.next]` notices the switch by itself: after each recall it reads
    which model the database holds, and a recall the switch fell into is done again with the
-   new model. A write that was being judged with old vectors is refused by the database and judged
+   new model, within the same `recall_timeout_ms`; only the answer given is metered, audited and
+   explained. A write that was being judged with old vectors is refused by the database and judged
    again too. While `[embedding.next]` is set and the switch has not come, a recall therefore
    costs one more small read. `memhouse_embedding_handover_total` counts the takeovers.
 

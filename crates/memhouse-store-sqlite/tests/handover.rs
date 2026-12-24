@@ -3,6 +3,7 @@
 //! two steps of one request, here by the embedder itself, while it makes the request's vectors.
 //! The same under load, and on Postgres, is the governance check `reembed_under_load`.
 
+use memhouse_conformance::fakes::PricedChat;
 use memhouse_core::reembed::{self, Outcome};
 use memhouse_core::traits::EmbedKind;
 use memhouse_core::types::*;
@@ -13,10 +14,15 @@ use std::sync::{Arc, Mutex};
 
 const SUBJECT: &str = "user:u";
 const DIM: usize = 8;
+const FACT: &str = r#"{"facts": [{"text": "Marzipan is a kitten.", "rounds": [1]}]}"#;
 
 /// The next model puts a text one place further than the old one, where the old one has another
 /// text of these tests: a comparison across the two finds the wrong record.
-struct Next;
+#[derive(Default)]
+struct Next {
+    /// How long a question takes it.
+    asks: std::time::Duration,
+}
 
 #[async_trait::async_trait]
 impl Embedder for Next {
@@ -27,6 +33,9 @@ impl Embedder for Next {
         DIM
     }
     async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        if kind == EmbedKind::Query {
+            tokio::time::sleep(self.asks).await;
+        }
         Ok(texts
             .iter()
             .map(|t| {
@@ -45,6 +54,8 @@ fn one_at(i: usize) -> Vec<f32> {
 struct Old {
     path: std::path::PathBuf,
     at: Mutex<Option<String>>,
+    /// How long it goes on for after the switch.
+    then: Mutex<std::time::Duration>,
 }
 
 #[async_trait::async_trait]
@@ -65,7 +76,9 @@ impl Embedder for Old {
             due
         };
         if due {
-            assert!(matches!(reembed::run(&next_engine(&self.path), "test", 8, |_, _| {}).await?, Outcome::Done(_)));
+            assert!(matches!(reembed::run(&next_engine(&self.path), "test", 8, None, |_, _| {}).await?, Outcome::Done(_)));
+            let then = *self.then.lock().unwrap();
+            tokio::time::sleep(then).await;
         }
         Ok(texts.iter().map(|t| one_at(t.len() % 4)).collect())
     }
@@ -85,20 +98,30 @@ fn config() -> Config {
 }
 
 fn next_engine(path: &Path) -> Engine {
-    Engine::new(Arc::new(SqliteStore::open(path, "passage: ").unwrap()), Arc::new(Next), None, next_config())
+    Engine::new(Arc::new(SqliteStore::open(path, "passage: ").unwrap()), Arc::new(Next::default()), None, next_config())
 }
 
 /// A serving engine with a next model, holding `texts`, that is switched while it embeds `at`.
 async fn serving(path: &Path, texts: &[&str], at: &str) -> Engine {
-    let old = Arc::new(Old { path: path.into(), at: Mutex::new(None) });
+    let (e, old) = serving_as(path, texts, Next::default(), config()).await;
+    *old.at.lock().unwrap() = Some(at.into());
+    e
+}
+
+/// The same, with the old model still to be told when to switch.
+async fn serving_as(path: &Path, texts: &[&str], next: Next, cfg: Config) -> (Engine, Arc<Old>) {
+    let old = Arc::new(Old { path: path.into(), at: Mutex::new(None), then: Default::default() });
     let store = SqliteStore::open(path, "").unwrap();
     store.migrate(DIM, "test:old").await.unwrap();
-    let e = Engine::new(Arc::new(store), old.clone(), None, config()).with_next(Arc::new(SqliteStore::open(path, "passage: ").unwrap()), Arc::new(Next), next_config()).unwrap();
+    let after = Config { embedding: next_config().embedding, ..cfg.clone() };
+    let e = Engine::new(Arc::new(store), old.clone(), None, cfg)
+        .with_chat(Some(PricedChat::new("test:chat", 100, 20, (1.0, 2.0), |_| Ok(FACT.into()))))
+        .with_next(Arc::new(SqliteStore::open(path, "passage: ").unwrap()), Arc::new(next), after)
+        .unwrap();
     for t in texts {
         assert_eq!(remember(&e, t).await.status, MemoryStatus::Committed);
     }
-    *old.at.lock().unwrap() = Some(at.into());
-    e
+    (e, old)
 }
 
 async fn remember(e: &Engine, text: &str) -> RememberResult {
@@ -118,6 +141,81 @@ async fn a_recall_the_switch_falls_into_is_answered_by_the_next_model() {
     assert_eq!(r.hits[0].memory.content, "Biscuit is a greyhound");
     assert!(r.hits[0].similarity.unwrap() > 0.99);
     assert_eq!(e.now().embedder.id(), "test:next");
+}
+
+/// The recall is done twice and answered once: the first answer is not counted, not audited and
+/// has no explanation.
+#[tokio::test]
+async fn a_recall_done_again_is_one_recall_to_the_meter_and_the_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let mut cfg = config();
+    cfg.governance.audit_reads = true;
+    let (e, old) = serving_as(&path, &["Biscuit is a greyhound", "Acme prefers mail"], Next::default(), cfg).await;
+    *old.at.lock().unwrap() = Some("Biscuit is a greyhound".into());
+    let r = dense(&e, "Biscuit is a greyhound").await;
+    let (tenant, given) = (e.cfg.memory.tenant.clone(), r.hits.iter().map(|h| h.memory.id).collect::<Vec<_>>());
+    assert_eq!((e.now().embedder.id(), given.is_empty()), ("test:next", false));
+
+    e.usage_flush().await.unwrap();
+    let t = e.usage_report(&tenant, &Default::default()).await.unwrap().totals;
+    let ops: Vec<(&str, u64)> = t.operations.iter().filter(|o| o.op == "recall").map(|o| (o.outcome.as_str(), o.count)).collect();
+    assert_eq!(ops, [("ok", 1)]);
+    assert_eq!(t.recalls, 1);
+    let read: Vec<_> = e.store.audit_log(&tenant, 100).await.unwrap().into_iter().filter(|a| a.action == "memory.recall").collect();
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert_eq!(read[0].detail["returned"], serde_json::json!(given));
+    // Written off the request path: the one explanation is the answer's.
+    let kept = || {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let mut st = c.prepare("SELECT id FROM mh_recall").unwrap();
+        let ids: Vec<String> = st.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        ids
+    };
+    for _ in 0..200 {
+        if !kept().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(kept(), [r.recall_id.unwrap().to_string()]);
+}
+
+/// One budget for the whole recall: the second attempt gets what the first one left.
+#[tokio::test]
+async fn a_recall_done_again_has_one_retrieval_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.memory.recall_timeout_ms = 1500;
+    let (e, old) = serving_as(&dir.path().join("m.db"), &["Biscuit is a greyhound"], Next { asks: std::time::Duration::from_millis(1000) }, cfg).await;
+    *old.at.lock().unwrap() = Some("Biscuit is a greyhound".into());
+    *old.then.lock().unwrap() = std::time::Duration::from_millis(700);
+    let r = dense(&e, "Biscuit is a greyhound").await;
+    assert!(r.degraded.is_some() && r.hits.is_empty() && r.took_ms > 1400.0, "{:?} after {} ms", r.degraded, r.took_ms);
+    // With the budget to itself the next model answers.
+    assert_eq!(dense(&e, "Biscuit is a greyhound").await.degraded, None);
+}
+
+/// Facts whose insert the switch refused are stored with the next model's vectors; the job keeps
+/// the calls and the cost of its extraction.
+#[tokio::test]
+async fn facts_the_switch_falls_into_keep_their_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.enrich.enabled = true;
+    cfg.enrich.min_user_chars = 1;
+    cfg.enrich.workers = 0;
+    let (e, old) = serving_as(&dir.path().join("m.db"), &[], Next::default(), cfg).await;
+    let said = Message { role: "user".into(), content: "We adopted a kitten called Marzipan.".into(), timestamp: None, id: None };
+    e.ingest(IngestRequest { subject: Some(SUBJECT.into()), session_id: Some("s1".into()), messages: vec![said], wait: true, ..Default::default() }).await.unwrap();
+    *old.at.lock().unwrap() = Some("Marzipan is a kitten.".into());
+    let tenant = e.cfg.memory.tenant.clone();
+    assert!(e.enrich_once_for(&tenant, SUBJECT, &Default::default()).await.unwrap());
+    assert_eq!(e.now().embedder.id(), "test:next");
+    let outcomes = e.store.enrich_outcomes(&tenant, SUBJECT).await.unwrap();
+    assert_eq!(outcomes.iter().map(|o| (o.calls, o.cached, o.facts, o.usage.cost_usd.is_some_and(|c| c > 0.0))).collect::<Vec<_>>(), [(1, false, 1, true)]);
+    let found = dense(&e, "Marzipan is a kitten.").await;
+    assert!(found.hits.iter().any(|h| h.memory.content == "Marzipan is a kitten." && h.similarity.unwrap() > 0.99));
 }
 
 /// The write's near-duplicates are looked for after the switch with a vector of the old model:
@@ -140,12 +238,12 @@ async fn an_engine_without_a_next_model_still_refuses() {
     let path = dir.path().join("m.db");
     let store = SqliteStore::open(&path, "").unwrap();
     store.migrate(DIM, "test:old").await.unwrap();
-    let e = Engine::new(Arc::new(store), Arc::new(Old { path: path.clone(), at: Mutex::new(None) }), None, config());
+    let e = Engine::new(Arc::new(store), Arc::new(Old { path: path.clone(), at: Mutex::new(None), then: Default::default() }), None, config());
     remember(&e, "Biscuit is a greyhound").await;
     assert!(e.handed_over().await.unwrap().is_none());
-    reembed::run(&next_engine(&path), "test", 8, |_, _| {}).await.unwrap();
+    reembed::run(&next_engine(&path), "test", 8, None, |_, _| {}).await.unwrap();
     let refused = e.remember(RememberRequest { subject: Some(SUBJECT.into()), content: "Acme prefers email".into(), wait: true, ..Default::default() }).await;
     assert!(refused.unwrap_err().to_string().contains("now embedded with test:next"));
-    let same = Engine::new(e.store.clone(), Arc::new(Next), None, next_config());
-    assert!(same.with_next(e.store.clone(), Arc::new(Next), next_config()).is_err());
+    let same = Engine::new(e.store.clone(), Arc::new(Next::default()), None, next_config());
+    assert!(same.with_next(e.store.clone(), Arc::new(Next::default()), next_config()).is_err());
 }
