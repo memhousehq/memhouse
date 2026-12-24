@@ -4078,14 +4078,14 @@ hosted checks; what changed:
     store conformance kit passes 35 of 35 on both. The probe's cost, on Postgres with 1,500 events and 200
     terms in the subject, 300 questions asked with and without it (debug build): search p50 22.0 against 21.2 ms,
     p95 23.9 against 22.9 ms.
-  - **Changed in review (2026-12-23).** A fact that says something the conversation does not is
+  - **Changed in review (2026-12-23).** A fact that does more than shorten one clause of the conversation is
     tied to the terms the model was given and is deleted with them; an answer that was given a
     definition is not cached; a term deleted during the model call stops the write, and the session
     is read again. The names moved to a key no earlier version's caller had a use for, so a value sent
     to an older server is not trusted. Also: an organisation's term takes one of the organisation's
     places, the extraction reads on past labelled and scoped terms, a period ends a sentence, and
     joined articles (French, Italian, Maltese) and unaccented Greek and Romanian definitions are
-    read. Known limits: the tie is by words, so it also takes facts the model only put in other words;
+    read. Known limits: the tie is by words, so it also takes facts the model only put in other words or put together;
     erasing the whole org subject does not reach the facts of other subjects.
   - **Not done, not verified.** The benchmark guard was not run. **No real model has read a glossary**:
     whether facts are better with one, or how often they repeat its definitions, is not measured. The

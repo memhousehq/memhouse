@@ -755,7 +755,7 @@ impl Engine {
         let policy = self.policy_for(&job.tenant).await?;
         let mut items: Vec<Item> = vec![];
         let mut seen = std::collections::HashSet::new();
-        let shown = if offered.terms.is_empty() { String::new() } else { crate::terms::haystack(offered.shown) };
+        let shown = if offered.terms.is_empty() { Default::default() } else { crate::terms::Shown::new(offered.shown) };
         for (f, confidence) in facts {
             // Facts go through the same stages as any write, under the tenant's policy now.
             let kind = kind_of(f.kind.as_deref());
