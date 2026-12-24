@@ -124,7 +124,8 @@ when MemHouse does not answer: it stays there and is sent, unchanged, after the 
 turns. A session that never delivers is deleted after 7 days, the next time a prompt is sent. A
 turn you interrupt has no `Stop`: its prompt goes with the next turn. What was collected for one
 subject is never sent to another, also when you connect the repository again with another
-`--subject`. Two turns of a session with exactly the same prompt and answer are stored once.
+`--subject`. Two turns of a session with the same prompt and the same answer are stored once; of a
+long answer, only the beginning is compared (`[memory] assistant_chars`).
 
 The hook opens the installation itself, as the file hooks do, and waits for the round to be stored
 (with `--url`, the server it names does the work). If that takes too long, the round stays in the durable queue
