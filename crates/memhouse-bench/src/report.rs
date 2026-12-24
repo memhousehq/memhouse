@@ -177,9 +177,11 @@ pub fn markdown(s: &Summary) -> String {
         }
         if let Some(c) = &a.consolidation {
             let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
+            // An unknown cost is not a cost of nothing.
+            let unpriced = if c.unpriced > 0 { format!(" without {} calls whose cost the provider did not report", c.unpriced) } else { String::new() };
             let _ = writeln!(
                 o,
-                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
+                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}{unpriced}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
                 c.summaries, c.sources, c.refused, c.failed, c.cost_usd, c.unsummarised
             );
             if let Some(refusal) = a.incomplete() {
