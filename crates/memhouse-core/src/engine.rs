@@ -1305,6 +1305,7 @@ impl Engine {
             with_vectors: rank.dedup || req.render_format == Some(RenderFormat::Context),
             include_stale,
             terms: false,
+            current_only: false,
         };
         // Extra probes: the same query inside the time windows it mentions, and one per sub-query.
         let mut probes: Vec<(SearchQuery, f32)> = vec![];
@@ -1374,6 +1375,8 @@ impl Engine {
                 oq.per_retriever = oq.per_retriever.max(oq.limit);
                 // Held plans and proposals of the org subject are not the customer's to see.
                 oq.include_candidates = false;
+                // Nor are its replaced versions, which must not take the place of one in use.
+                oq.current_only = true;
                 oq.with_vectors = false;
                 Some(oq)
             })
