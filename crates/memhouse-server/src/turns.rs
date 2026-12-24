@@ -205,7 +205,9 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
             wait,
             ..Default::default()
         };
-        let (status, answer) = api.post("/v1/ingest", &serde_json::to_value(&request)?).await?;
+        // What was refused before it is said also when this one does not get through.
+        let before = |e: anyhow::Error| if refused.is_empty() { e } else { anyhow::anyhow!("{e:#}; not stored: {}", refused.join("; ")) };
+        let (status, answer) = api.post("/v1/ingest", &serde_json::to_value(&request)?).await.map_err(before)?;
         let why = answer["error"].as_str().unwrap_or("no message");
         match status {
             200 => {
@@ -215,7 +217,7 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
                 }
             }
             400 | 413 | 422 => refused.push(format!("MemHouse answered {status}: {why}")),
-            _ => anyhow::bail!("MemHouse answered {status}: {why}; {} turn(s) are kept for the next time", waiting()?.len()),
+            _ => return Err(before(anyhow::anyhow!("MemHouse answered {status}: {why}; {} turn(s) are kept for the next time", waiting()?.len()))),
         }
         // From the file as it is now: a prompt may have come while the answer was awaited, and
         // another hook may have delivered the same turn.
@@ -324,6 +326,13 @@ mod tests {
         assert!(e.contains("not stored") && files(&shop.dir) == 0, "{e}");
         prompt_sent(&shop, &prompt("other", "again")).unwrap();
         end(&api, &shop, &stop("other", "y")).await.unwrap();
+        // The refusal is said also when a later turn does not get through.
+        let api = Api::new(&[503, 422, 503]);
+        for text in ["three", "four"] {
+            prompt_sent(&shop, &prompt("s", text)).unwrap();
+            let e = end(&api, &shop, &stop("s", "ok")).await.unwrap_err().to_string();
+            assert!(e.contains("1 turn(s) are kept") && e.contains("422") == (text == "four"), "{e}");
+        }
     }
 
     /// The user sends the next prompt while the turn before is still being delivered.
