@@ -24,7 +24,7 @@
 //! extracts go through stages 4 to 7 like any write.
 
 use crate::classify::{self, Classification};
-use crate::engine::{content_hash, Engine};
+use crate::engine::{content_hash, Engine, Origin};
 use crate::error;
 use crate::metrics;
 use crate::policy::CompiledPolicy;
@@ -693,16 +693,6 @@ impl Engine {
         }
     }
 
-    /// Whether every record of the proposal is still in the queue.
-    async fn all_queued(&self, p: &Proposal) -> anyhow::Result<bool> {
-        for r in &p.records {
-            if self.intake.pending(&p.tenant, r.memory.id).await?.is_none() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Stages 4 to 7 for one claimed proposal, then its completion; a failure is retried after a
     /// backoff, and after `intake.max_attempts` the proposal is set aside as poison and its records
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
@@ -715,18 +705,16 @@ impl Engine {
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
         // Boxed: the pipeline is a large future, and this one would hold two of them.
-        let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
+        let mut r = Box::pin(this.run_pipeline(p, began, &Origin::Given)).instrument(span.clone()).await;
         // Also when the claim has run out meanwhile and another worker has taken it over: both
         // judge the same proposal under the same policy, and the first to write it decides
         // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
         // there: a proposal whose models take longer than the lease would never be written.
         if r.is_err() {
             if let Some(next) = this.successor().await {
-                // The next model may be a remote one: a record that was forgotten meanwhile is
-                // not sent to it. What is left of the proposal is tried again as after any failure.
-                if next.all_queued(p).await.unwrap_or(false) {
-                    r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
-                }
+                // A record that was forgotten meanwhile is not sent to the next model. What is
+                // left of the proposal is tried again as after any failure.
+                r = Box::pin(next.run_pipeline(p, began, &Origin::Queued(p))).instrument(span.clone()).await;
             }
         }
         match r {
@@ -847,7 +835,8 @@ impl Engine {
     }
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
-    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
+    /// `origin` is what is asked for again before the texts are embedded.
+    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant, origin: &Origin<'_>) -> anyhow::Result<serde_json::Value> {
         let policy = self.policy_for(&p.tenant).await?;
         let mut items: Vec<Item> = p
             .records
@@ -903,7 +892,7 @@ impl Engine {
         }
         self.gate_stage(&policy, p.entry, &mut items, began).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
-        self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
+        self.embed_stage(&mut items, origin).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
         let mut audit = vec![];
         let mut enrich = None;
@@ -1220,7 +1209,7 @@ impl Engine {
     }
 
     /// Stage 6: vectors for every record, and the user-only vector of rounds that have one.
-    pub(crate) async fn embed_stage(&self, items: &mut [Item]) -> anyhow::Result<()> {
+    pub(crate) async fn embed_stage(&self, items: &mut [Item], origin: &Origin<'_>) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1235,7 +1224,7 @@ impl Engine {
         let mut texts: Vec<String> = todo.iter().map(|i| crate::engine::vector_text(&items[*i].rec.memory).to_string()).collect();
         let focus: Vec<(usize, String)> = todo.iter().filter_map(|i| items[*i].focus.clone().map(|f| (*i, f))).collect();
         texts.extend(focus.iter().map(|(_, f)| f.clone()));
-        let mut vecs = self.embed_passages(&texts).await?;
+        let mut vecs = self.embed_passages_of(&texts, origin).await?;
         let focus_vecs = vecs.split_off(n);
         for (i, v) in todo.into_iter().zip(vecs) {
             items[i].rec.embedding = Some(v);
