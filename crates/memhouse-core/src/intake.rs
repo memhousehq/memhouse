@@ -236,6 +236,9 @@ pub struct IntakeWrite {
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
+    /// The enrichment job these facts come from, and the attempt that holds it: nothing is
+    /// written, and the write answers false, once another worker has claimed the job.
+    pub enriches: Option<(i64, i32)>,
     /// Kept on the finished proposal for `outcome`.
     pub outcome: serde_json::Value,
     /// Set aside as poison with this error, its records stored as quarantined.
@@ -937,6 +940,7 @@ impl Engine {
             confirm,
             audit,
             enrich,
+            enriches: None,
             outcome: outcome.clone(),
             dead: None,
         };

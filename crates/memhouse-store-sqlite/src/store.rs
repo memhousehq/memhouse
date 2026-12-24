@@ -402,6 +402,12 @@ impl Store for SqliteStore {
             let queued = uuids(&queued)?;
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
         }
+        if let Some((job, attempt)) = w.enriches {
+            // Facts of a job that another worker has claimed since are that worker's to store.
+            if first(&tx, "SELECT id FROM mh_enrich_job WHERE id = ?1 AND status = 'running' AND attempts = ?2", params![job, attempt], |r| Ok(r.get::<_, i64>(0)?))?.is_none() {
+                return Ok(false);
+            }
+        }
         if !w.consolidates.is_empty() && !crate::consolidation::sources_unchanged(&tx, w)? {
             return Ok(false);
         }
@@ -1915,9 +1921,13 @@ impl Store for SqliteStore {
             &self.conn_relaxed(),
             // Not after an erasure of its subject or tenant (GOV-07): an explanation of a recall
             // made before one (within five seconds after its ledger row, which covers a recall
-            // that read while the erasure was being written) is not stored.
+            // that read while the erasure was being written) is not stored. The erasure of the
+            // user it was made for has no ledger row of its own: its deletion request, stored
+            // before anything is removed, says the same.
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?2 AND ((l.scope = 'subject' AND l.subject = ?3) OR l.scope = 'tenant') AND l.at + 5000000 >= ?6) \
+               AND NOT EXISTS (SELECT 1 FROM mh_deletion_request d WHERE d.tenant = ?2 AND d.scope = 'user' AND d.value = ?5 \
+                               AND (d.status = 'running' OR max(d.requested_at + 5000000, coalesce(d.completed_at, 0)) >= ?6)) \
              ON CONFLICT (id) DO NOTHING",
             params![r.recall_id.to_string(), r.tenant, r.subject, r.principal, r.user, us(r.at), json(r)?],
         )?;

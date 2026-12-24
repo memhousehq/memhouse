@@ -1074,14 +1074,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 println!("gate:    not run: the evaluation suites are compared when the new model is in [embedding.next] and the old one in [embedding]");
                 None
             } else {
-                let (mut suites, tenants) = (0, eng.store.eval_tenants().await?);
-                for t in &tenants {
-                    suites += eng.store.eval_suites(t).await?.len();
-                }
-                println!("gate:    {suites} evaluation suite(s) of {} tenant(s) to replay with both models", tenants.len());
+                // Read once: what is counted and agreed to here is what is replayed.
+                let suites = reembed::suites(&eng).await?;
+                let count: usize = suites.iter().map(|t| t.suites.len()).sum();
+                println!("gate:    {count} evaluation suite(s) of {} tenant(s) to replay with both models", suites.len());
                 let mut receives: Vec<String> = [&cfg.embedding, &eng.cfg.embedding].into_iter().filter_map(|e| e.sends_text_to()).collect();
                 receives.dedup();
-                let sent = suites > 0 && !receives.is_empty();
+                let sent = count > 0 && !receives.is_empty();
                 if sent {
                     println!("         the replay sends the suites' conversations and questions to {}", receives.join(" and "));
                 }
@@ -1091,7 +1090,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 if sent && !yes && !confirm("Replay the suites? [y/N] ")? {
                     return Ok(());
                 }
-                let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, true)).await?;
+                let trial = Box::pin(memhouse_server::reembed_trial(&cfg, &eng, suites, true)).await?;
                 println!("gate:    {} suite(s) of {} tenant(s) replayed", trial.suites(), trial.tenants.len());
                 for (tenant, f) in trial.findings() {
                     println!("  {} {tenant}/{} {}: {:.1} -> {:.1} (limit {:.1})", if f.passed { "✓" } else { "✗" }, f.suite, f.metric, f.before, f.after, f.limit);

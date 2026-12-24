@@ -94,6 +94,9 @@ fn config() -> Config {
     let mut cfg = Config::default();
     cfg.embedding.dim = DIM;
     cfg.embedding.query_prefix = None;
+    // The whole re-embedding runs inside a recall here, which a busy machine takes its time for.
+    // The budget has a test of its own.
+    cfg.memory.recall_timeout_ms = 0;
     cfg
 }
 
@@ -188,9 +191,7 @@ async fn a_recall_an_erasure_overtakes_keeps_no_explanation() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("m.db"), "passage: ").unwrap();
     store.migrate(DIM, "test:next").await.unwrap();
-    let mut cfg = next_config();
-    cfg.memory.recall_timeout_ms = 0;
-    let e = Engine::new(Arc::new(store), Arc::new(Next { asks: std::time::Duration::from_millis(500) }), None, cfg);
+    let e = Engine::new(Arc::new(store), Arc::new(Next { asks: std::time::Duration::from_millis(500) }), None, next_config());
     remember(&e, "Biscuit is a greyhound").await;
     let ask = |subject: &'static str| e.recall(RecallRequest { subject: Some(subject.into()), query: "Biscuit".into(), mode: Some(RetrievalMode::Dense), ..Default::default() });
     let erase = async {
