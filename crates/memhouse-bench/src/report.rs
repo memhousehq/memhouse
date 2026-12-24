@@ -37,6 +37,9 @@ pub struct RunConfig {
     /// The answer model had to search at least once.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub search_first: bool,
+    /// Facts were given with the person's own words from their source rounds.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub own_words: bool,
     #[serde(default)]
     pub enrich_model: Option<String>,
     pub host: String,
@@ -95,10 +98,11 @@ pub fn markdown(s: &Summary) -> String {
     if let Some(m) = &c.answer_model {
         let _ = writeln!(
             o,
-            "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}) |",
+            "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}{}) |",
             c.answer_k.unwrap_or(0),
             c.enrich_model.as_ref().map(|e| format!(" + facts from `{e}`")).unwrap_or_default(),
             c.answer_prompt.unwrap_or(1),
+            if c.own_words { ", facts with the person's own words" } else { "" },
             c.answer_steps.map(|n| format!(", up to {n} turns of further searches{}", if c.search_first { ", at least one" } else { "" })).unwrap_or_default()
         );
         let _ = writeln!(o, "| Judge model | `{}` |", c.judge_model.clone().unwrap_or_default());

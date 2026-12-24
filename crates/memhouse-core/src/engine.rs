@@ -1684,7 +1684,7 @@ impl Engine {
             format,
             &subject,
             &mut cut,
-            &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds },
+            &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds, sources: None },
         );
         if policy.policy.recall.audit_reads {
             // Inside the recall's deadline too: an audit that can't be written in time degrades
