@@ -281,17 +281,34 @@ pub(crate) fn definition(content: &str, structured: Option<&Structured>) -> Stri
     format!("{}: {meaning}", text.trim_end_matches([':', '.', ' ']))
 }
 
-/// A conversation as the model was shown it, taken apart into what [`beyond`] compares a fact with.
+/// A term an extraction is given.
+pub(crate) struct Given {
+    pub id: uuid::Uuid,
+    /// The line of the glossary.
+    pub definition: String,
+    pub names: Vec<String>,
+}
+
+impl Given {
+    pub(crate) fn new(m: &Memory, structured: Option<&Structured>) -> Given {
+        let names = m.metadata.get(KEY).and_then(|n| n.as_array()).into_iter().flatten().filter_map(|n| n.as_str()).map(String::from).collect();
+        Given { id: m.id, definition: definition(&m.content, structured), names }
+    }
+}
+
+/// What the model was shown, taken apart into what [`beyond`] compares a fact with.
 #[derive(Default)]
 pub(crate) struct Shown {
     /// The words of each clause, in order and in lower case.
     clauses: Vec<Vec<String>>,
     /// The words of the resolved dates the rules added.
     dates: HashSet<String>,
+    /// Of each term given: its names, as words, the longest first; and the words of its definition.
+    terms: Vec<(Vec<Vec<String>>, HashSet<String>)>,
 }
 
 impl Shown {
-    pub(crate) fn new(text: &str) -> Shown {
+    pub(crate) fn new(text: &str, given: &[Given]) -> Shown {
         let lower = |ws: Vec<String>| ws.into_iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
         let mut shown = Shown::default();
         for line in text.lines() {
@@ -302,16 +319,40 @@ impl Shown {
                 shown.clauses.extend(ws.split(String::is_empty).filter(|c| !c.is_empty()).map(<[String]>::to_vec));
             }
         }
+        for g in given {
+            let mut names: Vec<Vec<String>> = g.names.iter().map(|n| lower(words(n))).filter(|n| !n.is_empty()).collect();
+            names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+            shown.terms.push((names, lower(words(&g.definition)).into_iter().filter(|w| !w.is_empty()).collect()));
+        }
         shown
     }
 }
 
-/// Whether an extracted fact says something else than the conversation: whether it is not, word for
-/// word, a run of words of one clause. It may then come from a definition the model was given, and
-/// is tied to it. Strict on purpose: a definition can be put together from words said in several
-/// places or left over when some are dropped, and can be repeated in other words than its own. The
-/// speaker the fact begins with ("The user's ...") and a resolved date it ends with are not
-/// compared: the prompt asks for both. A fact in a script without spaces, whose words cannot be
+/// Whether a fact has a word of a definition besides the term's name. One name is set aside, the
+/// longest the fact has: "ARR fell" has none, "ARR means annual recurring revenue" has three.
+fn repeats(fact: &[String], names: &[Vec<String>], definition: &HashSet<String>, rules: &ValueRules) -> bool {
+    let name = names.iter().find(|n| fact.windows(n.len()).any(|run| run == &n[..]));
+    let mut at = 0;
+    while at < fact.len() {
+        if let Some(n) = name.filter(|n| fact[at..].starts_with(n)) {
+            at += n.len();
+            continue;
+        }
+        if definition.contains(&fact[at]) && !rules.function.contains(fact[at].as_str()) {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Whether an extracted fact may come from a definition the model was given, and is then tied to it.
+/// It is free only when it is, word for word, a run of words of one clause of the conversation and
+/// has no word of a definition besides the term's name. Strict on purpose: a definition can be
+/// repeated in other words than its own, and the conversation can say its words and not mean them
+/// ("I deny that ARR means ..."), which no comparison of words can tell. The speaker the fact begins
+/// with ("The user's ...") and a resolved date it ends with are not compared: the prompt asks for
+/// both. A fact in a script without spaces, whose words cannot be
 /// told apart, is always tied.
 pub(crate) fn beyond(fact: &str, shown: &Shown, rules: &ValueRules) -> bool {
     let all: Vec<String> = words(fact).iter().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect();
@@ -327,6 +368,9 @@ pub(crate) fn beyond(fact: &str, shown: &Shown, rules: &ValueRules) -> bool {
     if undated < of.len() {
         of = &of[..undated];
         of = &of[..of.len() - of.iter().rev().take_while(|w| function(w)).count()];
+    }
+    if shown.terms.iter().any(|(names, definition)| repeats(of, names, definition, rules)) {
+        return true;
     }
     !of.is_empty() && !shown.clauses.iter().any(|c| c.windows(of.len()).any(|run| run == of))
 }
@@ -442,7 +486,12 @@ mod tests {
     #[test]
     fn a_fact_that_says_more_than_the_conversation_is_told() {
         let l = Languages::english();
-        let said = Shown::new("[round 1]\nuser: Our ARR fell to 5M last week.\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n");
+        let arr = [Given {
+            id: uuid::Uuid::nil(),
+            definition: "ARR means annual recurring revenue, a figure of the year.".into(),
+            names: vec!["arr".into(), "annual recurring revenue".into()],
+        }];
+        let said = Shown::new("[round 1]\nuser: Our ARR fell to 5M last week.\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", &arr);
         for (fact, more) in [
             ("The user's ARR fell to 5M", false),
             ("ARR fell to 5M on 2023-12-04", false),
@@ -457,12 +506,18 @@ mod tests {
             assert_eq!(beyond(fact, &said, l.values()), more, "{fact}");
         }
         // Every word was said, but not together: the definition put them so.
-        let apart = Shown::new("user: Our ARR increased. The annual review means recurring meetings about revenue.");
+        let apart = Shown::new("user: Our ARR increased. The annual review means recurring meetings about revenue.", &arr);
         assert!(beyond("ARR means annual recurring revenue.", &apart, l.values()));
         assert!(!beyond("The user's ARR increased", &apart, l.values()));
-        // Nor when words between them are left out.
-        let denied = Shown::new("user: Our ARR means anything except annual recurring revenue.");
-        assert!(beyond("ARR means annual recurring revenue.", &denied, l.values()));
+        // Nor when it was said and not meant: what is left out changes the sense.
+        for said in ["Our ARR means anything except annual recurring revenue.", "I deny that ARR means annual recurring revenue."] {
+            let denied = Shown::new(&format!("user: {said}"), &arr);
+            assert!(beyond("ARR means annual recurring revenue.", &denied, l.values()), "{said}");
+        }
+        // The term by its long name, and with both of its names.
+        let long = Shown::new("user: Annual recurring revenue fell. ARR, annual recurring revenue, fell.", &arr);
+        assert!(!beyond("Annual recurring revenue fell", &long, l.values()));
+        assert!(beyond("ARR, annual recurring revenue, fell", &long, l.values()));
     }
 
     #[test]
