@@ -257,6 +257,7 @@ pub(crate) fn probe_of(tenant: &str, subject: &str, haystack: &str, limit: usize
         with_vectors: false,
         include_stale: false,
         terms: true,
+        current_only: false,
     }
 }
 
