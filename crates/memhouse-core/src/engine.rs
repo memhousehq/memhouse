@@ -1096,36 +1096,101 @@ impl Engine {
     /// traced (QUAL-07), measured, and recorded for its explanation (GOV-04).
     pub(crate) async fn recall_with(&self, req: RecallRequest, ctx: RecallContext) -> anyhow::Result<RecallResult> {
         let e = self.now();
+        let t0 = Instant::now();
+        // PERF-07: retrieval that fails or overruns its budget answers empty and flagged. There
+        // is one budget, however many times the recall is done.
+        let budget = self.cfg.memory.recall_timeout_ms;
+        let mut deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
         // Boxed: a recall is a large future, and this one would hold three of them.
         if e.handover.is_none() {
-            return Box::pin(e.recall_here(req, ctx)).await;
+            let done = Box::pin(e.recall_here(req, ctx, &mut deadline)).await;
+            return e.recall_given(done, t0, deadline).await;
         }
         // A model is waiting to take over: if the database moved to it while this recall ran,
-        // or just before, what was compared may be vectors of two models (see `handover`).
-        let t0 = Instant::now();
-        let r = Box::pin(e.recall_here(req.clone(), ctx.clone())).await;
-        let budget = self.cfg.memory.recall_timeout_ms;
-        let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
+        // or just before, what was compared may be vectors of two models (see `handover`). That
+        // answer is not given, so nothing is counted or recorded of it.
+        let done = Box::pin(e.recall_here(req.clone(), ctx.clone(), &mut deadline)).await;
         match within(deadline, e.handed_over()).await {
-            Ok(None) => r,
-            Ok(Some(next)) => Box::pin(next.recall_here(req, ctx)).await,
-            Err(err) => degraded(err, t0, "recall"),
+            Ok(None) => e.recall_given(done, t0, deadline).await,
+            Ok(Some(next)) => {
+                let done = Box::pin(next.recall_here(req, ctx, &mut deadline)).await;
+                next.recall_given(done, t0, deadline).await
+            }
+            Err(err) => e.recall_given(RecallDone { result: Err(err), record: None, numbers: None, audit: None, ..done }, t0, deadline).await,
         }
     }
 
-    async fn recall_here(&self, req: RecallRequest, mut ctx: RecallContext) -> anyhow::Result<RecallResult> {
-        let t0 = Instant::now();
-        // PERF-07: retrieval that fails or overruns its budget answers empty and flagged.
-        let budget = self.cfg.memory.recall_timeout_ms;
-        let deadline = (budget > 0).then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(budget));
-        // Resolved before the span opens: a refresh read is not part of the recall's statement.
-        let policy = match within(deadline, self.policy_for(&self.tenant(&req.tenant))).await {
-            Ok(p) => p,
-            Err(e) => return degraded(e, t0, "recall"),
+    /// The end of a recall whose answer is the one given: its audit event where the policy asks
+    /// for one, then its counts and its explanation.
+    async fn recall_given(&self, done: RecallDone, t0: Instant, deadline: Option<tokio::time::Instant>) -> anyhow::Result<RecallResult> {
+        let RecallDone { mut result, span, start, tenant, principal, record, numbers, audit } = done;
+        if let Some((actor, subject, detail)) = audit {
+            // Inside the recall's deadline too: an audit that can't be written in time degrades
+            // the answer to empty rather than returning unaudited reads late.
+            let written = within(deadline, self.store.audit(&actor, "memory.recall", &tenant, Some(&subject), None, detail)).instrument(span.clone()).await;
+            if let Err(e) = written {
+                result = Err(e);
+            }
+        }
+        let answered = result.is_ok();
+        let result = match result {
+            Err(e) if degradable(&e) => {
+                span.record("otel.status_code", "ERROR");
+                degraded(e, t0, "recall")
+            }
+            r => r,
         };
-        ctx.denied_labels = with_policy_labels(&ctx.denied_labels, &policy);
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(e) => {
+                span.record("otel.status_code", "ERROR");
+                error::code_of(e).as_str()
+            }
+        };
+        metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
+        metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], t0.elapsed().as_secs_f64());
+        self.meter_op(start, &tenant, &principal, "recall", outcome);
+        if answered {
+            if let Some(n) = numbers {
+                self.meter_recall(start, &tenant, &principal, n);
+            }
+            if let Some(record) = record {
+                self.keep_explanation(record);
+            }
+        }
+        result.map(|r| RecallResult { took_ms: t0.elapsed().as_secs_f64() * 1000.0, ..r })
+    }
+
+    /// Keep a recall's record for its explanation (GOV-04): in memory now, and in the store off
+    /// the request path.
+    fn keep_explanation(&self, record: RecallRecord) {
+        let s = &record.stages;
+        for (stage, ms) in [("embed", s.embed_ms), ("search", s.search_ms), ("rerank", s.rerank_ms), ("total", s.total_ms)] {
+            metrics::observe("memhouse_recall_stage_duration_seconds", &[("stage", stage)], ms / 1000.0);
+        }
+        metrics::observe("memhouse_recall_statements", &[], s.statements as f64);
+        self.keep_recent(record.clone());
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Err(e) = store.recall_put(&record).await {
+                tracing::warn!("recall explanation {} not stored: {e:#}", record.recall_id);
+            }
+        });
+    }
+
+    /// One attempt at a recall, with nothing counted, audited or recorded yet: that is done of
+    /// the attempt whose answer is given ([`Engine::recall_given`]).
+    async fn recall_here(&self, req: RecallRequest, mut ctx: RecallContext, deadline: &mut Option<tokio::time::Instant>) -> RecallDone {
+        let start = Instant::now();
         let recall_id = Uuid::now_v7();
         let (tenant, principal) = (self.tenant(&req.tenant), ctx.principal.clone());
+        let done = |result, span| RecallDone { result, span, start, tenant: tenant.clone(), principal: principal.clone(), record: None, numbers: None, audit: None };
+        // Resolved before the span opens: a refresh read is not part of the recall's statement.
+        let policy = match within(*deadline, self.policy_for(&tenant)).await {
+            Ok(p) => p,
+            Err(e) => return done(Err(e), tracing::Span::none()),
+        };
+        ctx.denied_labels = with_policy_labels(&ctx.denied_labels, &policy);
         let span = tracing::info_span!(
             "memhouse.recall",
             memhouse.recall_id = %recall_id,
@@ -1138,26 +1203,10 @@ impl Engine {
             db.statements = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
-        let start = Instant::now();
-        let r = self.recall_inner(req, ctx, recall_id, &policy, deadline).instrument(span.clone()).await;
-        let r = match r {
-            Err(e) if degradable(&e) => {
-                span.record("otel.status_code", "ERROR");
-                degraded(e, t0, "recall")
-            }
-            r => r,
-        };
-        let outcome = match &r {
-            Ok(_) => "ok",
-            Err(e) => {
-                span.record("otel.status_code", "ERROR");
-                error::code_of(e).as_str()
-            }
-        };
-        metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
-        metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], start.elapsed().as_secs_f64());
-        self.meter_op(start, &tenant, &principal, "recall", outcome);
-        r
+        match self.recall_inner(req, ctx, recall_id, &policy, deadline).instrument(span.clone()).await {
+            Ok((r, numbers, record, audit)) => RecallDone { record, numbers, audit, ..done(Ok(r), span) },
+            Err(e) => done(Err(e), span),
+        }
     }
 
     async fn recall_inner(
@@ -1166,8 +1215,8 @@ impl Engine {
         ctx: RecallContext,
         recall_id: Uuid,
         policy: &CompiledPolicy,
-        mut deadline: Option<tokio::time::Instant>,
-    ) -> anyhow::Result<RecallResult> {
+        deadline: &mut Option<tokio::time::Instant>,
+    ) -> anyhow::Result<(RecallResult, Option<crate::economics::RecallNumbers>, Option<RecallRecord>, Option<ReadAudit>)> {
         let rank = &policy.policy.ranking;
         let denied_labels = ctx.denied_labels.clone();
         let start = Instant::now();
@@ -1218,7 +1267,7 @@ impl Engine {
                 Ok(vec![None; 1 + subqueries.len()])
             } else {
                 let texts: Vec<String> = std::iter::once(&req.query).chain(subqueries).cloned().collect();
-                let v = within(deadline, self.embed_queries(&texts).instrument(tracing::info_span!("recall.embed", texts = texts.len()))).await?;
+                let v = within(*deadline, self.embed_queries(&texts).instrument(tracing::info_span!("recall.embed", texts = texts.len()))).await?;
                 Ok::<_, anyhow::Error>(v.into_iter().map(Some).collect::<Vec<_>>())
             }
         };
@@ -1228,7 +1277,7 @@ impl Engine {
                     // A recall of working memory alone that asks for more than the cache keeps
                     // per session reads the store, so no note is out of its reach.
                     let more = (working_only && k > self.working.max_items()).then_some(k);
-                    within(deadline, self.session_working(&tenant, &subject, s, more).instrument(tracing::info_span!("recall.working"))).await.map(Some)
+                    within(*deadline, self.session_working(&tenant, &subject, s, more).instrument(tracing::info_span!("recall.working"))).await.map(Some)
                 }
                 None => Ok(None),
             }
@@ -1279,7 +1328,7 @@ impl Engine {
                         };
                         // Every filter is in the statement, before its limit: however many
                         // newer notes don't count, the newest that do are the ones returned.
-                        mine = within(deadline, self.store.list(&q)).await?.into_iter().filter(visible).collect();
+                        mine = within(*deadline, self.store.list(&q)).await?.into_iter().filter(visible).collect();
                         statements += 1;
                     }
                 }
@@ -1409,7 +1458,7 @@ impl Engine {
         let mut lists = if working_only {
             vec![vec![]]
         } else {
-            within(deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
+            within(*deadline, self.store.search_many(&all).instrument(tracing::info_span!("recall.search", probes = n_probes, db.statements = statements))).await?
         };
         let term_lists = if term_queries.is_empty() { vec![] } else { lists.split_off(lists.len().saturating_sub(term_queries.len())) };
         let term_hits = crate::terms::best(term_queries.iter().map(|(org, _)| *org).zip(term_lists).collect(), &named_terms, term_places);
@@ -1434,9 +1483,9 @@ impl Engine {
                 Some(_) => (exact_values, true),
                 None => (exact_values, false),
             };
-            let mut found = within(deadline, self.store.structured_lookup(&xq, rt, attrs, &values).instrument(tracing::info_span!("recall.exact"))).await?;
+            let mut found = within(*deadline, self.store.structured_lookup(&xq, rt, attrs, &values).instrument(tracing::info_span!("recall.exact"))).await?;
             if fallback && !values.is_empty() && found.len() < k {
-                let more = within(deadline, self.store.structured_lookup(&xq, rt, None, &[]).instrument(tracing::info_span!("recall.exact"))).await?;
+                let more = within(*deadline, self.store.structured_lookup(&xq, rt, None, &[]).instrument(tracing::info_span!("recall.exact"))).await?;
                 let seen: std::collections::HashSet<Uuid> = found.iter().map(|h| h.memory.id).collect();
                 found.extend(more.into_iter().filter(|h| !seen.contains(&h.memory.id)));
                 found.truncate(k);
@@ -1519,7 +1568,7 @@ impl Engine {
                 }
             }
             // The steps below are retrieval again: they get what retrieval had left.
-            deadline = deadline.map(|d| d + t_rerank.elapsed());
+            *deadline = deadline.map(|d| d + t_rerank.elapsed());
         }
 
         // HYB-05: the final score combines relevance, recency, confidence and validity with
@@ -1533,7 +1582,7 @@ impl Engine {
         let mut off_task: Vec<ExcludedRecord> = vec![];
         let procedure = |h: &Hit| h.memory.kind == MemoryKind::Procedural && h.memory.status == MemoryStatus::Committed;
         if policy.of(MemoryKind::Procedural).retrieval == crate::policy::Retrieval::TaskMatched && req.as_of.is_none() && hits.iter().chain(&reserve).any(procedure) {
-            let linked = within(deadline, self.task_links(&tenant, &subject, &req.paths, &mut statements).instrument(tracing::info_span!("recall.task"))).await?;
+            let linked = within(*deadline, self.task_links(&tenant, &subject, &req.paths, &mut statements).instrument(tracing::info_span!("recall.task"))).await?;
             let on_task = |m: &Memory| self.on_task(&req, &linked, m);
             let fetched = hits.len();
             hits.retain(|h| {
@@ -1554,7 +1603,7 @@ impl Engine {
                 // Each retriever as far as the refill looks: with `ranking.candidates = 1` it
                 // would otherwise return the one record that was just dropped.
                 refill.per_retriever = refill.per_retriever.max(refill.limit);
-                let mut more = within(deadline, self.store.search(&refill).instrument(tracing::info_span!("recall.task_refill"))).await?;
+                let mut more = within(*deadline, self.store.search(&refill).instrument(tracing::info_span!("recall.task_refill"))).await?;
                 statements += 1;
                 let have: std::collections::HashSet<Uuid> = hits.iter().chain(&reserve).map(|h| h.memory.id).chain(off_task.iter().map(|x| x.id)).collect();
                 more.retain(|h| !have.contains(&h.memory.id) && (!procedure(h) || on_task(&h.memory)));
@@ -1595,7 +1644,7 @@ impl Engine {
         let keyed = |h: &Hit| h.memory.kind == MemoryKind::Preference && h.memory.status == MemoryStatus::Committed && h.memory.metadata.get("pref_key").is_some();
         if req.as_of.is_none() && policy.of(MemoryKind::Preference).retrieval == crate::policy::Retrieval::ScopeOrdered && hits.iter().any(keyed) {
             let reader = crate::preference::Reader { scope: &scope, denied_labels: &ctx.denied_labels, shared_agents: &ctx.shared_agents, include_stale };
-            let effective = within(deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
+            let effective = within(*deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
             statements += 1;
             crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), req.exact.is_some(), &mut overridden);
         }
@@ -1650,7 +1699,7 @@ impl Engine {
             let places = crate::commitment::RECALL_MAX.min((k / 2).max(1));
             let mut standing: Vec<Memory> = vec![];
             loop {
-                let page = within(deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
+                let page = within(*deadline, self.store.commitments(&cq).instrument(tracing::info_span!("recall.commitments"))).await?;
                 statements += 1;
                 cq.after = page.last().map(crate::commitment::position);
                 let last = page.len() < cq.limit;
@@ -1724,7 +1773,7 @@ impl Engine {
             // Each subject's list by the rules of its own recall, before the places are given.
             let mut lists = Vec::with_capacity(org_lists.len());
             for (list, oq) in org_lists.into_iter().zip(&org_queries) {
-                let mut list = within(deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
+                let mut list = within(*deadline, self.org_rules(policy, &req, oq, list, &mut statements, (&mut off_task, &mut overridden))).await?;
                 // Before the places are filled, or one that is there already would take a place.
                 list.retain(|h| !have.contains(&h.memory.id) && h.memory.status == MemoryStatus::Committed);
                 lists.push((list, 1.0));
@@ -1770,22 +1819,10 @@ impl Engine {
             &mut cut,
             &crate::pack::Rendering { langs: &self.languages, whole_rounds: self.cfg.memory.context_whole_rounds },
         );
-        if policy.policy.recall.audit_reads {
-            // Inside the recall's deadline too: an audit that can't be written in time degrades
-            // the answer to empty rather than returning unaudited reads late.
-            within(
-                deadline,
-                self.store.audit(
-                    req.actor.as_deref().unwrap_or("api"),
-                    "memory.recall",
-                    &tenant,
-                    Some(&subject),
-                    None,
-                    serde_json::json!({ "returned": hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() }),
-                ),
-            )
-            .await?;
-        }
+        let audit = policy.policy.recall.audit_reads.then(|| {
+            let returned = serde_json::json!({ "returned": hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() });
+            (req.actor.clone().unwrap_or_else(|| "api".into()), subject.clone(), returned)
+        });
         let rerank_ms = if use_rerank { t_rerank.elapsed().as_secs_f64() * 1000.0 } else { 0.0 };
         let total_ms = start.elapsed().as_secs_f64() * 1000.0;
         let span = tracing::Span::current();
@@ -1795,7 +1832,7 @@ impl Engine {
         span.record("db.statements", statements);
         // The meter's numbers of this recall (ECON-01): counted for every recall, from what
         // is in hand. No query and no content is kept, and no statement is added.
-        if self.metered(&tenant) {
+        let numbers = self.metered(&tenant).then(|| {
             let returned: Vec<crate::economics::Returned<'_>> = hits
                 .iter()
                 .map(|h| crate::economics::Returned {
@@ -1807,22 +1844,11 @@ impl Engine {
                 })
                 .collect();
             let u = &self.cfg.usage;
-            let numbers = crate::economics::recall_numbers(
-                &returned,
-                scope.session.as_deref().filter(|s| *s != crate::access::NOBODY),
-                started_at,
-                u.avoided_tokens_cap,
-                u.turn_min_age_secs,
-            );
-            self.meter_recall(start, &tenant, &ctx.principal, numbers);
-        }
-        if self.explain_recalls {
+            crate::economics::recall_numbers(&returned, scope.session.as_deref().filter(|s| *s != crate::access::NOBODY), started_at, u.avoided_tokens_cap, u.turn_min_age_secs)
+        });
+        let record = self.explain_recalls.then(|| {
             let t_instrument = Instant::now();
-            for (stage, ms) in [("embed", embed_ms), ("search", search_ms), ("rerank", rerank_ms), ("total", total_ms)] {
-                metrics::observe("memhouse_recall_stage_duration_seconds", &[("stage", stage)], ms / 1000.0);
-            }
-            metrics::observe("memhouse_recall_statements", &[], statements as f64);
-            let record = RecallRecord {
+            let mut record = RecallRecord {
                 recall_id,
                 // When the recall began, before anything of the subject was read: it is what
                 // the store compares with an erasure of the subject (`recall_put`).
@@ -1866,18 +1892,10 @@ impl Engine {
                 cut,
                 stages: RecallStages { embed_ms, search_ms, rerank_ms, total_ms, statements, probes: n_probes, instrument_ms: 0.0 },
             };
-            let mut record = record;
             record.stages.instrument_ms = t_instrument.elapsed().as_secs_f64() * 1000.0;
-            self.keep_recent(record.clone());
-            // Written off the request path: the explanation is retrievable from memory meanwhile.
-            let store = self.store.clone();
-            tokio::spawn(async move {
-                if let Err(e) = store.recall_put(&record).await {
-                    tracing::warn!("recall explanation {} not stored: {e:#}", record.recall_id);
-                }
-            });
-        }
-        Ok(RecallResult {
+            record
+        });
+        let result = RecallResult {
             instructions: (format == Some(RenderFormat::Context)).then(|| crate::pack::ANSWER_INSTRUCTIONS.to_string()),
             rendered,
             hits,
@@ -1891,7 +1909,8 @@ impl Engine {
             recall_id: self.explain_recalls.then_some(recall_id),
             plan,
             degraded: None,
-        })
+        };
+        Ok((result, numbers, record, audit))
     }
 
     /// Replace a memory with new content; the old version stays for audit but is no longer recalled.
@@ -2508,6 +2527,22 @@ impl Engine {
 /// the caller may retry it (PERF-07).
 pub(crate) fn retryable<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
     r.map_err(|e| if error::code_of(&e) == error::ErrorCode::Internal { error::unavailable(format!("the write was not accepted, so nothing was stored; retry: {e:#}")) } else { e })
+}
+
+/// What a recall that is audited (`recall.audit_reads`) leaves in the log: the actor, the
+/// subject, and the event's detail.
+type ReadAudit = (String, String, serde_json::Value);
+
+/// One attempt at a recall, and what it leaves behind if its answer is the one given.
+struct RecallDone {
+    result: anyhow::Result<RecallResult>,
+    span: tracing::Span,
+    start: Instant,
+    tenant: String,
+    principal: String,
+    record: Option<RecallRecord>,
+    numbers: Option<crate::economics::RecallNumbers>,
+    audit: Option<ReadAudit>,
 }
 
 /// Await `fut` until `deadline` (if any); running out of time is a retryable failure.

@@ -3,11 +3,11 @@
 //! INT-08, TR-MS-04). Each runs on a scratch database of the profile under test, with stand-in
 //! embedders in this process: nothing is paid.
 //!
-//! - `reembed_under_load`: two serving processes recall and write without a pause while a third
-//!   re-embeds the database and switches it; no recall and no write fails, and none is answered
-//!   by comparing vectors of two models.
+//! - `reembed_under_load`: two serving engines, each with connections of its own, recall and
+//!   write without a pause while a third re-embeds the database and switches it; no recall and
+//!   no write fails, and none is answered by comparing vectors of two models.
 //! - `reembed_gate`: a model that does worse on a tenant's evaluation suite is refused before
-//!   anything is changed.
+//!   anything is changed, and the switch is refused when what the gate looked at has changed.
 
 use crate::eval_checks::controlled;
 use crate::gov2_checks::{scratched, verdict, words};
@@ -28,13 +28,13 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         (
             "reembed_under_load",
             "INT-08 / TR-MS-04 (G25)",
-            "Two processes that recall and write without a pause while the database is re-embedded and switched to another model take over with it by themselves: no recall fails or is degraded, none compares vectors of two models, and every write is stored once, with the new model's vector",
+            "Two serving engines that recall and write without a pause while the database is re-embedded and switched to another model take over with it by themselves: no recall fails or is degraded, none compares vectors of two models, and every write is stored once, with the new model's vector",
             scratched(engine, "reload", under_load).await,
         ),
         (
             "reembed_gate",
             "TR-MS-04 / QUAL-05 (G25)",
-            "Before a re-embedding the tenants' evaluation suites are replayed with both models: a model that does worse than the limits allow is refused, one that does as well is not, and the trial leaves nothing in the database",
+            "Before a re-embedding the tenants' evaluation suites are replayed with both models: a model that does worse than the limits allow is refused, one that does as well is not, and the trial leaves nothing in the database. The switch is refused when a suite or a policy changed since, names the decision it was made under, and each tenant's log holds only its own part of it",
             scratched(engine, "regate", gate).await,
         ),
     ];
@@ -97,7 +97,11 @@ async fn on(base: &Engine, url: &str, which: Exact, serve: bool) -> anyhow::Resu
 }
 
 async fn remember(e: &Engine, content: String, wait: bool) -> anyhow::Result<RememberResult> {
-    e.remember(RememberRequest { subject: Some(SUBJECT.into()), content, actor: Some("bench".into()), wait, ..Default::default() }).await
+    remember_as(e, content, wait, None).await
+}
+
+async fn remember_as(e: &Engine, content: String, wait: bool, kind: Option<MemoryKind>) -> anyhow::Result<RememberResult> {
+    e.remember(RememberRequest { subject: Some(SUBJECT.into()), content, kind, actor: Some("bench".into()), wait, ..Default::default() }).await
 }
 
 /// Ask for a record by its own text, by vectors alone, and say what is wrong with the answer.
@@ -133,6 +137,10 @@ impl Load {
 }
 
 async fn under_load(base: &Engine, url: String) -> Outcome {
+    // On Postgres with monthly partitions (TR-DB-04), which an engine that takes over has to
+    // find out without migrating.
+    let options = memhouse_store_postgres::PgOptions { row_level_security: false, episodic_partitions: true };
+    crate::scratch::open_store_with(&url, 2, options).await?.migrate(DIM, OLD.id).await?;
     let first = on(base, &url, OLD, true).await?;
     let texts: Vec<String> = (0..RECORDS).map(|i| words("reload", i)).collect();
     for t in &texts {
@@ -143,6 +151,8 @@ async fn under_load(base: &Engine, url: String) -> Outcome {
         let (now, next) = (on(base, &url, OLD, true).await?, on(base, &url, NEW, false).await?);
         servers.push(now.with_next(next.store.clone(), next.embedder.clone(), (*next.cfg).clone())?);
     }
+    // Connected before the load starts: an error here leaves no task running.
+    let changer = on(base, &url, NEW, false).await?;
     let load = Arc::new(Load::default());
     let mut tasks = vec![];
     for (s, e) in servers.iter().enumerate() {
@@ -169,7 +179,8 @@ async fn under_load(base: &Engine, url: String) -> Outcome {
             let mut i = 0;
             while !load.stop.load(SeqCst) {
                 let text = words(&format!("written {s}"), i);
-                match remember(&e, text.clone(), i % 2 == 0).await {
+                let kind = (i % 3 == 0).then_some(MemoryKind::Episodic);
+                match remember_as(&e, text.clone(), i % 2 == 0, kind).await {
                     Ok(r) if r.deduplicated || matches!(r.status, MemoryStatus::Rejected | MemoryStatus::Quarantined) => {
                         load.problem(format!("a write became {} (duplicate: {})", r.status.as_str(), r.deduplicated))
                     }
@@ -191,9 +202,8 @@ async fn under_load(base: &Engine, url: String) -> Outcome {
         }
     };
     reached("before", 60).await;
-    // The process that re-embeds; small batches, so that writes arrive during the passes.
-    let changer = on(base, &url, NEW, false).await?;
-    let moved = reembed::run(&changer, "bench", 32, |_, _| {}).await;
+    // Small batches, so that writes arrive during the passes.
+    let moved = reembed::run(&changer, "bench", 32, None, |_, _| {}).await;
     load.switched.store(true, SeqCst);
     if moved.is_ok() {
         reached("after", 120).await;
@@ -217,6 +227,14 @@ async fn under_load(base: &Engine, url: String) -> Outcome {
     }
     if servers.iter().any(|e| e.now().embedder.id() != NEW.id) {
         problems.push("a server did not take over with the new model".into());
+    }
+    if let Some(months) = changer.store.episodic_partitions().await?.or(first.store.episodic_partitions().await?) {
+        for e in &servers {
+            remember_as(e, words("episode", months.len()), true, Some(MemoryKind::Episodic)).await?;
+            if e.now().store.episodic_partitions().await?.is_none_or(|p| p.is_empty()) {
+                problems.push("a server that took over keeps episodic records out of their month's partition".into());
+            }
+        }
     }
     // Every acknowledged write is there, once, and is found by the new model's vector.
     let written = std::mem::take(&mut *load.written.lock().expect("written"));
@@ -263,8 +281,6 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     let live = stub_engine(base, &url, "stub:e", 256, "", true).await?;
     for tenant in ["default", "other"] {
         live.eval_suite_put(tenant, &controlled(6), "bench").await?;
-        // Kept with the first use of a tenant, whoever asks.
-        live.policy_for(tenant).await?;
     }
     remember(&live, words("gate", 0), true).await?;
     // Without the size on disk: vacuuming changes that at a time of its own.
@@ -284,8 +300,8 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     let same = reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(Arc::new(crate::governance::StubEmbedder { id: "stub:f".into(), dim: 256 })).await?).await?;
     let worse = reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(Arc::new(Blind)).await?).await?;
     let mut problems = vec![];
-    if (same.tenants, same.suites) != (2, 2) || same.findings.is_empty() {
-        problems.push(format!("{} suites of {} tenants were compared, not 2 of 2", same.suites, same.tenants));
+    if (same.tenants.len(), same.suites()) != (2, 2) || same.findings().next().is_none() {
+        problems.push(format!("{} suites of {} tenants were compared, not 2 of 2", same.suites(), same.tenants.len()));
     }
     if let Err(e) = same.allow(false) {
         problems.push(format!("a model that does as well was refused: {e:#}"));
@@ -299,9 +315,51 @@ async fn gate(base: &Engine, url: String) -> Outcome {
     if left().await? != was {
         problems.push(format!("the trial changed the database: {was:?}, then {:?}", left().await?));
     }
+
+    // Each tenant's log has its own part of the decision, and nothing of the other's.
+    same.audit(&live, "bench", false).await?;
+    for (tenant, other) in [("default", "other"), ("other", "default")] {
+        let told: Vec<_> = live.store.audit_log(tenant, 100).await?.into_iter().filter(|a| a.action == "embedding.gate").collect();
+        if told.len() != 1 || told[0].detail.to_string().contains(&format!("\"{other}\"")) || told[0].detail["findings"].as_array().is_none_or(|f| f.is_empty()) {
+            problems.push(format!("tenant {tenant} was told of the gate {} times: {:?}", told.len(), told.iter().map(|a| &a.detail).collect::<Vec<_>>()));
+        }
+    }
+    // A suite or a policy that changed after the gate: the switch is refused, and made once the
+    // gate has looked again. What was embedded meanwhile is kept.
+    let next = stub_engine(base, &url, "stub:f", 256, "", false).await?;
+    let again = || async { reembed::trial(&live, &empty(live.embedder.clone()).await?, &empty(next.embedder.clone()).await?).await };
+    let mut gate = again().await?;
+    for change in ["a changed suite", "the first suite of a tenant", "a rolled back policy"] {
+        match change {
+            "a changed suite" => drop(live.eval_suite_put("other", &controlled(4), "bench").await?),
+            "the first suite of a tenant" => drop(live.eval_suite_put("third", &controlled(4), "bench").await?),
+            _ => live.store.policy_activate("other", None, "{}", "rollback", "bench").await?,
+        }
+        match reembed::run(&next, "bench", 32, Some(gate.allow(false)?), |_, _| {}).await {
+            Err(e) if memhouse_core::error::code_of(&e) == memhouse_core::error::ErrorCode::Conflict => {}
+            Err(e) => problems.push(format!("after {change} the switch failed with another error: {e:#}")),
+            Ok(_) => problems.push(format!("the database was switched after {change}, which the gate had not seen")),
+        }
+        if live.store.embedding_identity().await?.0 != was.1 .0 {
+            anyhow::bail!("the database was switched after {change}: {}", problems.join("; "));
+        }
+        gate = again().await?;
+    }
+    let moved = match reembed::run(&next, "bench", 32, Some(gate.allow(false)?), |_, _| {}).await? {
+        reembed::Outcome::Done(r) => r,
+        reembed::Outcome::Current(_) => anyhow::bail!("re-embedding did nothing"),
+    };
+    if moved.records != 0 {
+        problems.push(format!("{} records were embedded again after the refused switches", moved.records));
+    }
+    // The switch and the name of the decision it was made under are one event.
+    let switched: Vec<_> = live.store.audit_log("default", 100).await?.into_iter().filter(|a| a.action == "embedding.reembed").collect();
+    if switched.len() != 1 || switched[0].detail["gate"]["id"] != serde_json::json!(gate.id) || switched[0].detail["gate"]["tenants"] != 3 {
+        problems.push(format!("the switch is audited as {:?}", switched.iter().map(|a| &a.detail).collect::<Vec<_>>()));
+    }
     verdict(
         problems,
-        format!("{} of {} comparisons past the limit refused", worse.failed().count(), worse.findings.len()),
-        "two tenants' suites, replayed on empty stores in memory",
+        format!("{} of {} comparisons past the limit refused", worse.findings().filter(|(_, f)| !f.passed).count(), worse.findings().count()),
+        "two tenants' suites, replayed on empty stores in memory; three changes after the gate refused at the switch",
     )
 }

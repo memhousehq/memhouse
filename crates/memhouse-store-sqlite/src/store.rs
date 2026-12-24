@@ -2332,7 +2332,7 @@ impl Store for SqliteStore {
         Ok(tx.commit()?)
     }
 
-    async fn reembed_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
+    async fn reembed_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
         let mut c = self.conn();
         // The one writer: nothing is written between the count and the switch.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2341,6 +2341,16 @@ impl Store for SqliteStore {
         let pending: i64 = first(&tx, "SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL", [], |r| Ok(r.get(0)?))?.unwrap_or(0);
         if pending > 0 {
             return Ok(Some(pending as u64));
+        }
+        if let Some(gate) = &terms.gate {
+            let suites: Vec<(String, String, String)> = rows(&tx, "SELECT tenant, name, hash FROM mh_eval_suite", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let base = gate.iter().map(|(tenant, _)| policy_base_in(&tx, tenant)).collect::<anyhow::Result<Vec<_>>>()?;
+            if let Some(tenant) = memhouse_core::reembed::gate_moved(gate, &suites, &base) {
+                return Err(memhouse_core::reembed::gate_changed(&tenant));
+            }
+        }
+        if let Some((tenant, e)) = &terms.audit {
+            audit_in(&tx, &e.actor, &e.action, tenant, e.subject.as_deref(), e.memory_id, &e.detail)?;
         }
         let old = meta(&tx, "embedder")?;
         exec(

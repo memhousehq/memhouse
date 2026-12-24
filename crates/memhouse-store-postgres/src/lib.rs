@@ -735,7 +735,7 @@ impl PgStore {
     }
 
     /// One attempt at the switch of a re-embedding.
-    async fn try_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Cutover> {
+    async fn try_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Cutover> {
         let mut tx = self.pool.begin().await?;
         // Blocks writers (and other re-embedders) but not readers, until commit.
         sqlx::query("LOCK TABLE mh_memory IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
@@ -751,6 +751,29 @@ impl PgStore {
         // go, so deletions never have to chase them (TR-WF-01).
         if let Some(old) = old {
             sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
+        }
+        // What the switch waits for from here on it gives up after a moment, and starts over: the
+        // others may wait for the memory table, which this transaction holds.
+        sqlx::query(GIVE_UP_SOON).execute(&mut *tx).await?;
+        if let Some(gate) = &terms.gate {
+            // Nobody registers a suite or activates a policy between this look and the switch.
+            if !got(sqlx::query("LOCK TABLE mh_eval_suite, mh_policy_activation IN SHARE MODE").execute(&mut *tx).await)? {
+                return Ok(Cutover::Busy);
+            }
+            let suites: Vec<(String, String, String)> = sqlx::query_as("SELECT tenant, name, hash FROM mh_eval_suite").fetch_all(&mut *tx).await?;
+            let mut base = vec![];
+            for (tenant, _) in gate {
+                base.push(policy_base_on(&mut tx, tenant).await?);
+            }
+            if let Some(tenant) = memhouse_core::reembed::gate_moved(gate, &suites, &base) {
+                return Err(memhouse_core::reembed::gate_changed(&tenant));
+            }
+        }
+        if let Some((tenant, event)) = &terms.audit {
+            if !got(sqlx::query("SELECT pg_advisory_xact_lock(7270001)").execute(&mut *tx).await)? {
+                return Ok(Cutover::Busy);
+            }
+            self.audit_in(&mut tx, tenant, event).await?;
         }
         // From here on readers wait too, for as long as changing the catalog takes; what can take
         // longer is done above.
@@ -812,16 +835,24 @@ impl PgStore {
 /// would hold back every recall behind this transaction: it is given up well within a recall's
 /// time, and the caller rolls back and tries again.
 async fn lock_readers_out(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> anyhow::Result<bool> {
-    sqlx::query("SET LOCAL lock_timeout = '150ms'").execute(&mut **tx).await?;
-    if let Err(e) = sqlx::query("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut **tx).await {
-        return match e.as_database_error().and_then(|d| d.code()).as_deref() {
-            // lock_not_available, deadlock_detected
-            Some("55P03" | "40P01") => Ok(false),
-            _ => Err(e.into()),
-        };
+    sqlx::query(GIVE_UP_SOON).execute(&mut **tx).await?;
+    if !got(sqlx::query("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut **tx).await)? {
+        return Ok(false);
     }
     sqlx::query("SET LOCAL lock_timeout = 0").execute(&mut **tx).await?;
     Ok(true)
+}
+
+const GIVE_UP_SOON: &str = "SET LOCAL lock_timeout = '150ms'";
+
+/// Whether a lock was got: not if it was given up, and the transaction is then over.
+fn got<T>(lock: Result<T, sqlx::Error>) -> anyhow::Result<bool> {
+    match lock {
+        Ok(_) => Ok(true),
+        // lock_not_available, deadlock_detected
+        Err(e) if matches!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("55P03" | "40P01")) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// How long to wait between two attempts at that lock: a little over a minute in all.
@@ -4534,9 +4565,9 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn reembed_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
+    async fn reembed_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
         for wait in lock_waits() {
-            match self.try_cutover(target).await? {
+            match self.try_cutover(target, terms).await? {
                 Cutover::Done => return Ok(None),
                 Cutover::Pending(n) => return Ok(Some(n)),
                 Cutover::Busy => tokio::time::sleep(wait).await,
@@ -4548,6 +4579,9 @@ impl Store for PgStore {
     async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
         let held = self.identity_of("").await?;
         anyhow::ensure!(held.as_ref() == Some(to), "this database's memories are embedded with {}, not {to}", held.map(|h| h.to_string()).unwrap_or_else(|| "no model".into()));
+        // `migrate` never ran on this connection: what it reads of the schema is read here, or
+        // episodic records would miss their month's partition (TR-DB-04).
+        self.partitioned.store(self.memory_is_partitioned().await?, std::sync::atomic::Ordering::Relaxed);
         *self.embedder.lock().unwrap() = Some(to.embedder.clone());
         *self.embedder_config.lock().unwrap() = Some(to.config_hash());
         Ok(())
