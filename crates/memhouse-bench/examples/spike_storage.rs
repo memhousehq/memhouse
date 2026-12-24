@@ -367,6 +367,7 @@ async fn main() -> anyhow::Result<()> {
             with_vectors: false,
             include_stale: false,
             terms: false,
+            current_only: false,
         };
         let pgk = store.search(&sq).await?;
         let session_of: HashMap<&str, &str> = rounds.iter().map(|r| (r.id.as_str(), r.session.as_str())).collect();

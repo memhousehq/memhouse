@@ -1347,6 +1347,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 with_vectors: false,
                 include_stale: false,
                 terms: false,
+                current_only: false,
             };
             let mut wrong = vec![];
             for granted in [[false, true], [true, false], [true, true], [false, false]] {
@@ -1376,7 +1377,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "terms_a_text_names",
-        "a probe for terms (`SearchQuery::terms`) gives the committed taxonomic records of the subject with a name that occurs in the prepared text between spaces, exactly as it is written there: not a candidate or a rejected one, whatever the reader asks to see, nor another type or subject, nor one with a label the reader is denied; newest first, within the limit, with metadata of any shape beside them, and next to a search of the same call without changing it",
+        "a probe for terms (`SearchQuery::terms`) gives the committed taxonomic records of the subject with a name that occurs in the prepared text between spaces, exactly as it is written there: not a candidate or a rejected one, whatever the reader asks to see, nor another type or subject, nor one with a label the reader is denied; the one with the longest such name first, then newest first, within the limit, with metadata of any shape beside them, and next to a search of the same call without changing it; with `current_only`, a probe for a time in the past gives no superseded version, nor does one take a place of the limit",
         async {
             let tenant = format!("{tenant}-terms");
             let now = chrono::Utc::now();
@@ -1421,6 +1422,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 row("t7", serde_json::json!("arr"), 8, &|_| {}),
                 row("t8", serde_json::json!([5, null, "", true, { "arr": 1 }]), 0, &|_| {}),
                 row("t9", serde_json::json!({ "arr": "arr" }), 10, &|_| {}),
+                row("t10", serde_json::json!(["big arr"]), 20, &|_| {}),
+                row("zed now", serde_json::json!(["zed"]), 30, &|_| {}),
+                row("zed then", serde_json::json!(["zed"]), 21, &|m| m.status = MemoryStatus::Superseded),
             ];
             store.insert(&rows).await?;
             let probe = |text: &str, denied: &[&str], limit: usize| SearchQuery {
@@ -1446,6 +1450,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 with_vectors: false,
                 include_stale: false,
                 terms: true,
+                current_only: false,
             };
             let mut wrong = vec![];
             for (text, denied, limit, want) in [
@@ -1455,6 +1460,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 (" is 5 or true or null in arr ", &[][..], 1, &["t0"][..]),
                 (" the annual recurring revenue ", &["secret"][..], 10, &["t0"][..]),
                 (" annual recurring\nrevenue barrel ARR ", &[][..], 10, &[][..]),
+                (" is big arr big ", &["secret"][..], 10, &["t10", "t0"][..]),
+                (" is big arr big ", &[][..], 1, &["t10"][..]),
                 (" is it 100% größe ", &[][..], 10, &["t1"][..]),
                 (" is it 1000 größe or r&dax ", &[][..], 10, &[][..]),
                 ("", &[][..], 10, &[][..]),
@@ -1475,6 +1482,17 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let alone = store.search_many(&[probe(text, denied, limit)]).await?;
                 if alone.len() != 1 || alone[0].iter().map(|h| h.memory.content.as_str()).collect::<Vec<_>>() != want {
                     wrong.push(format!("{text:?} alone named other terms"));
+                }
+            }
+            for terms in [true, false] {
+                for (current_only, limit, want) in [(true, 1, &["zed now"][..]), (true, 9, &["zed now"][..]), (false, 9, &["zed now", "zed then"][..])] {
+                    let past = SearchQuery { as_of: Some(chrono::Utc::now()), terms, current_only, text: " zed ".into(), ..probe("", &[], limit) };
+                    let got = store.search_many(&[past]).await?;
+                    let mut found: Vec<&str> = got.iter().flatten().map(|h| h.memory.content.as_str()).collect();
+                    found.sort_unstable();
+                    if found != want {
+                        wrong.push(format!("as of a time in the past (terms {terms}, current_only {current_only}, limit {limit}): {found:?}, not {want:?}"));
+                    }
                 }
             }
             Ok(unless(wrong.is_empty(), || wrong.join("; ")))

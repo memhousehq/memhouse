@@ -89,6 +89,7 @@ impl Engine {
             with_vectors: false,
             include_stale: true,
             terms: false,
+            current_only: false,
         };
         let candidates = self.store.search_unfiltered(&q).await?;
         let returned: HashSet<_> = record.returned.iter().map(|r| r.id).collect();
