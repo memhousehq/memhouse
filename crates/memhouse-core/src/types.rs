@@ -1370,8 +1370,12 @@ pub struct SearchQuery {
     /// Not a search: this probe returns the subject's terms that `text` names (MEM-03). `text` is
     /// a prepared text ([`crate::terms::haystack`]), and a hit is a `taxonomic` record, never a
     /// candidate, with a name (a string of the list `metadata.memhouse_term_names_v16`) that occurs in it between
-    /// spaces, exactly. The other filters hold as in any probe; at most `limit`, newest first.
+    /// spaces, exactly. The other filters hold as in any probe; at most `limit`, the one with the
+    /// longest such name (in bytes) first, then newest first.
     pub terms: bool,
+    /// Superseded versions are left out also with `as_of`: what a recall shows of the
+    /// organisation's knowledge is what is in use now.
+    pub current_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

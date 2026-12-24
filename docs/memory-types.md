@@ -79,7 +79,9 @@ model:
   told which of its words are the organisation's terms (at most 20), so that a fact keeps them as
   they are. **It is told the names only, never what they mean**: a definition given to a model can
   come back in a fact, which would outlive the term and be read by who may not read the term. A
-  term with a label or a scope is not told at all. A session that names no term is extracted with
+  term with a label or a scope is not told at all. The organisation's names go to the model you
+  configured whoever wrote the conversation, also a writer who may not read the org subject: give a
+  term a label if its name alone is confidential. A session that names no term is extracted with
   the prompt it always had.
 
 **What a term is called** is worked out when it is written, and kept in
@@ -100,7 +102,7 @@ account", so give the plural as an alias where it matters. An abbreviation spell
 everyday word ("IT", "US") matches only in capitals.
 
 A period, `?`, `!` or `;` between two words keeps them from being one name; the periods of "U.S."
-or of an initial do not.
+or of an initial do not. Two rounds of a conversation do not make a name together.
 
 A term written before the version that added this has no names, also when it is approved later:
 revise it once. (Earlier versions kept any metadata a caller sent. If one sent this key, its names

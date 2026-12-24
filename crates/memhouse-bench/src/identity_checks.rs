@@ -442,6 +442,7 @@ async fn labels(api: &mut Api, keys: &Keys, e: &Engine, db: &Db) -> anyhow::Resu
         with_vectors: false,
         include_stale: false,
         terms: false,
+        current_only: false,
     };
     match Profile::of(e) {
         Profile::Postgres => {

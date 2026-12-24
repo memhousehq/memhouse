@@ -197,6 +197,8 @@ fn said(rounds: &[Memory], assistant_chars: usize) -> String {
             out.push_str(speaker.map_or(line, |(_, t)| t));
             out.push('\n');
         }
+        // A clause ends with the round: no term is made of the end of one and the start of the next.
+        out.push_str(".\n");
     }
     out
 }
@@ -960,7 +962,11 @@ mod tests {
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
         // What a term is looked for in has neither the marks nor the speakers.
         let talk = [round("user: My round trip.\nassistant: Dates: none."), round("Red Desk: hello")];
-        assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\nhello\n");
+        assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\n.\nhello\n.\n");
+        // Two rounds do not make a term together; one round may, over its own lines.
+        let across = |rounds: &[Memory]| crate::terms::haystack(&said(rounds, 300)).contains(" enterprise account ");
+        assert!(!across(&[round("user: We sell to enterprise"), round("user: Account 5 is closed.")]));
+        assert!(across(&[round("user: Hello"), round("user: One enterprise\naccount is closed.")]));
         // A message stored on its own under a speaker's name is user text, in full.
         let named = round("Caroline: I went to the pride parade last week, it was wonderful.");
         assert_eq!(render(std::slice::from_ref(&named), 10, resolve).0, format!("[round 1]\n{}\n(dates: \"last week\" = 2023-12-04 to 2023-12-10)\n", named.content));

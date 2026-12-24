@@ -299,7 +299,8 @@ async fn keep_access(base: &Engine, url: String) -> Outcome {
     root.remember(newer).await?;
     for (asked, want) in [(org, true), (subject, false)] {
         let r = readers[0].0.recall(RecallRequest { subject: Some(asked.into()), query: "what is Heron".into(), k: Some(8), as_of: Some(then), ..Default::default() }).await?;
-        if r.hits.iter().any(|h| h.memory.id == shared) != want {
+        // By its name where it is wanted, in no way at all where it is not.
+        if r.hits.iter().any(|h| h.memory.id == shared && (h.exact || !want)) != want {
             problems.push(format!("the replaced term of the organisation, asked for as of then in {asked}: expected {want}"));
         }
     }

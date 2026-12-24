@@ -812,20 +812,33 @@ struct Variant {
     vectors: bool,
     /// Not a search: the terms a prepared text names (MEM-03).
     terms: bool,
+    /// No superseded version, also with `as_of`.
+    current: bool,
 }
 
 impl Variant {
     fn of(q: &SearchQuery) -> Variant {
-        Variant { terms: q.terms, shared: !q.shared_agents.is_empty(), no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY), vectors: q.with_vectors }
+        Variant {
+            terms: q.terms,
+            current: q.current_only,
+            shared: !q.shared_agents.is_empty(),
+            no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY),
+            vectors: q.with_vectors,
+        }
     }
 }
 
 /// The filters of a recall. The default variant is the statement the guard's baselines were
 /// measured with.
 fn search_filters(v: Variant) -> String {
-    SEARCH_FILTERS
+    let f = SEARCH_FILTERS
         .replace("{AGENT}\n", if v.shared { AGENT_FILTER_SHARED } else { AGENT_FILTER })
-        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER })
+        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER });
+    if v.current {
+        f + "    AND m.status <> 'superseded'\n"
+    } else {
+        f
+    }
 }
 
 /// The single-statement hybrid recall (keyword + vector candidates fused by RRF, section 4.5).
@@ -941,13 +954,15 @@ fn terms_sql(filters: &str, emb: &str) -> String {
     format!(
         r#"
 SELECT {COLS}, 1.0::float8 AS score, NULL::int AS krk, NULL::int AS vrk, NULL::float8 AS sim, {emb} AS emb, 0 AS probe
-FROM mh_memory m
+FROM mh_memory m CROSS JOIN LATERAL (
+  SELECT max(octet_length(n #>> '{{}}')) AS len
+  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.metadata -> '{key}') = 'array' THEN m.metadata -> '{key}' ELSE '[]' END) n
+  WHERE jsonb_typeof(n) = 'string' AND strpos($17, ' ' || (n #>> '{{}}') || ' ') > 0
+) name
 WHERE m.tenant = $1 AND m.subject = $2 AND m.kind = 'taxonomic' AND m.status IN ('committed', 'superseded')
 {filters}
-    AND EXISTS (
-      SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.metadata -> '{key}') = 'array' THEN m.metadata -> '{key}' ELSE '[]' END) n
-      WHERE jsonb_typeof(n) = 'string' AND strpos($17, ' ' || (n #>> '{{}}') || ' ') > 0)
-ORDER BY m.created_at DESC, m.id LIMIT $15
+    AND name.len IS NOT NULL
+ORDER BY name.len DESC, m.created_at DESC, m.id LIMIT $15
 "#,
         key = memhouse_core::terms::KEY
     )
