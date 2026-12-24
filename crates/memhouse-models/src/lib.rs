@@ -6,6 +6,7 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use memhouse_core::config::{Config, EmbeddingConfig, LlmConfig, RerankConfig};
+use memhouse_core::traits::{Always, MaySend};
 use memhouse_core::{ChatModel, EmbedKind, Embedder, Reranker};
 use serde_json::json;
 use std::sync::Arc;
@@ -347,9 +348,10 @@ impl OpenAiEmbedder {
     }
 
     /// One request, retried after rate limits, server errors and connection failures.
-    async fn call(&self, body: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn call(&self, body: &serde_json::Value, may: &dyn MaySend) -> anyhow::Result<serde_json::Value> {
         let mut attempt = 0;
         loop {
+            may.check().await?;
             let mut req = self.http.post(&self.url).json(body);
             if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
@@ -388,14 +390,17 @@ impl Embedder for OpenAiEmbedder {
     fn dim(&self) -> usize {
         self.dim
     }
-    async fn embed(&self, texts: &[String], _kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_while(texts, kind, &Always).await
+    }
+    async fn embed_while(&self, texts: &[String], _kind: EmbedKind, may: &dyn MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(self.batch) {
             let mut body = json!({ "model": self.model, "input": chunk });
             if self.request_dimensions {
                 body["dimensions"] = json!(self.dim);
             }
-            let body = self.call(&body).await?;
+            let body = self.call(&body, may).await?;
             let mut data: Vec<(usize, Vec<f32>)> = body["data"]
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("embedding response has no `data` array"))?
@@ -878,6 +883,31 @@ mod api_tests {
         assert_eq!(v, vec![vec![0.5, 0.5]]);
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert!(!seen.lock().unwrap()[0].contains("dimensions"));
+    }
+
+    /// Says yes so many times, then no: what the texts were taken from is erased meanwhile.
+    struct Erased(std::sync::atomic::AtomicI32);
+
+    #[async_trait]
+    impl MaySend for Erased {
+        async fn check(&self) -> anyhow::Result<()> {
+            anyhow::ensure!(self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0, "erased");
+            Ok(())
+        }
+    }
+
+    /// Neither the next batch nor a request sent again leaves once the texts are erased.
+    #[tokio::test]
+    async fn asks_before_every_request() {
+        let ok = || (200, json!({"data": [{"index": 0, "embedding": [0.5, 0.5]}]}).to_string());
+        for (first, batches) in [(ok(), 2), ((503, "{}".into()), 1)] {
+            let (url, seen) = scripted(vec![first, ok()]).await;
+            let mut c = cfg(&url, 2);
+            c.batch_size = 1;
+            let e = OpenAiEmbedder::new(&c).unwrap();
+            let err = e.embed_while(&texts(batches), EmbedKind::Passage, &Erased(1.into())).await.unwrap_err();
+            assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
+        }
     }
 
     #[tokio::test]
