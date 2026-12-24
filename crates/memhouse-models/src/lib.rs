@@ -324,7 +324,7 @@ pub struct OpenAiEmbedder {
 
 impl OpenAiEmbedder {
     pub fn new(cfg: &EmbeddingConfig) -> anyhow::Result<OpenAiEmbedder> {
-        let base = cfg.base_url.clone().unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let base = cfg.base_url.clone().unwrap_or_else(|| memhouse_core::config::OPENAI_BASE_URL.into());
         let key = api_key(&cfg.api_key_env);
         if let (Some(name), None) = (&cfg.api_key_env, &key) {
             anyhow::bail!("embedding.api_key_env names {name}, but that environment variable is not set");

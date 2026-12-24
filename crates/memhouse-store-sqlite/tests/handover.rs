@@ -181,6 +181,32 @@ async fn a_recall_done_again_is_one_recall_to_the_meter_and_the_logs() {
     assert_eq!(kept(), [r.recall_id.unwrap().to_string()]);
 }
 
+/// An erasure that overtakes a recall leaves nothing of its query, though the recall ends, and
+/// would keep its explanation, after the erasure has looked for what to remove.
+#[tokio::test]
+async fn a_recall_an_erasure_overtakes_keeps_no_explanation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("m.db"), "passage: ").unwrap();
+    store.migrate(DIM, "test:next").await.unwrap();
+    let mut cfg = next_config();
+    cfg.memory.recall_timeout_ms = 0;
+    let e = Engine::new(Arc::new(store), Arc::new(Next { asks: std::time::Duration::from_millis(500) }), None, cfg);
+    remember(&e, "Biscuit is a greyhound").await;
+    let ask = |subject: &'static str| e.recall(RecallRequest { subject: Some(subject.into()), query: "Biscuit".into(), mode: Some(RetrievalMode::Dense), ..Default::default() });
+    let erase = async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        e.forget_by(ForgetRequest { subject: Some(SUBJECT.into()), ..Default::default() }).await
+    };
+    let (erased, other, forgot) = tokio::join!(ask(SUBJECT), ask("user:other"), erase);
+    assert_eq!(forgot.unwrap().deleted, 1);
+    let tenant = e.cfg.memory.tenant.clone();
+    assert!(e.recall_record(&tenant, erased.unwrap().recall_id.unwrap()).await.unwrap().is_none());
+    assert!(e.recall_record(&tenant, other.unwrap().recall_id.unwrap()).await.unwrap().is_some());
+    // What is asked after the erasure is explained as ever.
+    let after = ask(SUBJECT).await.unwrap();
+    assert!(e.recall_record(&tenant, after.recall_id.unwrap()).await.unwrap().is_some());
+}
+
 /// One budget for the whole recall: the second attempt gets what the first one left.
 #[tokio::test]
 async fn a_recall_done_again_has_one_retrieval_budget() {
