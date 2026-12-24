@@ -120,8 +120,7 @@ The engine's keys in `metadata`: `statement` and `route` (what the gate read and
 the record), `held` (`plan`, `speculation` or `signal`: why a candidate is held) and `signals`
 (how often a held signal was seen), `duplicate_of`, `supersedes_because`, `confirmed_by`,
 `derived` with `source_ids` (an extracted fact and the rounds it came from) and `source_tokens`
-(the size of those rounds), `term_ids` (those of its `source_ids` that are terms whose definition
-it may repeat), `memhouse_term_names_v16` (the names of a
+(the size of those rounds), `memhouse_term_names_v16` (the names of a
 [term](memory-types.md#taxonomic-memory)), `consolidation` (`sources`, `from`, `to`: the record is a
 [summary](consolidation.md) of its `source_ids`), `promoted_from`
 with `promoted_from_kinds` and `promotion_reason` (a promoted record's sources, MEM-05),
