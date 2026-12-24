@@ -180,7 +180,7 @@ pub fn render(subject: &str, hits: &[Hit]) -> String {
 
 pub use crate::pack::approx_tokens;
 
-fn truncate_chars(s: &str, n: usize) -> &str {
+pub(crate) fn truncate_chars(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
         Some((i, _)) => &s[..i],
         None => s,

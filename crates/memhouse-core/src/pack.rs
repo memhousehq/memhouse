@@ -328,9 +328,13 @@ fn own_words(fact: &str, round: &Memory, taken: &mut HashSet<(uuid::Uuid, usize)
     let mut start = 0;
     let mut chars = said.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        // A full stop ends a sentence before a space only ("2.5 km" is one word); the CJK
-        // marks and a line break always do.
-        let ends = matches!(c, '\n' | '。' | '！' | '？') || (matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|(_, n)| n.is_whitespace()));
+        // A full stop ends a sentence before a space only ("2.5 km" is one word), and not after
+        // a short capitalised word ("Dr. Weber"); the CJK marks and a line break always do.
+        let title = || {
+            let word = said[start..i].rsplit(|c: char| !c.is_alphabetic()).next().unwrap_or("");
+            c == '.' && word.chars().count() <= 3 && word.chars().next().is_some_and(char::is_uppercase)
+        };
+        let ends = matches!(c, '\n' | '。' | '！' | '？') || (matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|(_, n)| n.is_whitespace()) && !title());
         if ends {
             sentences.push(&said[start..i + c.len_utf8()]);
             start = i + c.len_utf8();
@@ -340,7 +344,7 @@ fn own_words(fact: &str, round: &Memory, taken: &mut HashSet<(uuid::Uuid, usize)
     let sentences: Vec<&str> = sentences.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect();
     let of_fact = words(fact);
     let shared = |i: usize| words(sentences[i]).intersection(&of_fact).count();
-    let best = (0..sentences.len()).max_by_key(|&i| (shared(i), std::cmp::Reverse(i))).filter(|&i| shared(i) > 0)?;
+    let best = (0..sentences.len()).max_by_key(|&i| (shared(i), std::cmp::Reverse(i))).filter(|&i| shared(i) > 1)?;
     if taken.contains(&(round.id, best)) {
         return None;
     }
@@ -357,8 +361,12 @@ fn own_words(fact: &str, round: &Memory, taken: &mut HashSet<(uuid::Uuid, usize)
     }
     taken.extend((from..=to).map(|i| (round.id, i)));
     let text = sentences[from..=to].join(" ");
-    let cut: String = text.chars().take(2 * OWN_WORDS_CHARS).collect();
-    Some(if cut.len() < text.len() { format!("{cut} […]") } else { cut })
+    let cut = crate::engine::truncate_chars(&text, 2 * OWN_WORDS_CHARS);
+    Some(match cut.len() < text.len() {
+        // At a space, so that no word is given in part.
+        true => format!("{} […]", cut.rsplit_once(char::is_whitespace).map_or(cut, |(whole, _)| whole)),
+        false => text,
+    })
 }
 
 /// The rounds a derived fact was read from (`metadata.source_ids`).
@@ -402,7 +410,8 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
     let earlier = earlier_statements(&facts);
     let mut out: Vec<String> = vec![];
     if !facts.is_empty() {
-        let mut taken = HashSet::new();
+        // Sentences already given, and their text: the same message may have been sent twice.
+        let (mut taken, mut given) = (HashSet::new(), HashSet::new());
         let lines: Vec<String> = facts
             .iter()
             .map(|h| {
@@ -422,7 +431,8 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                 let from = if from.is_empty() { String::new() } else { format!(" (from excerpt {})", from.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")) };
                 let own = match how.sources {
                     Some(rounds) if from.is_empty() => {
-                        let quotes: Vec<String> = sources(m).iter().filter_map(|id| rounds.get(id)).filter_map(|r| own_words(&m.content, r, &mut taken)).collect();
+                        let quotes: Vec<String> =
+                            sources(m).iter().filter_map(|id| rounds.get(id)).filter_map(|r| own_words(&m.content, r, &mut taken)).filter(|q| given.insert(q.clone())).collect();
                         if quotes.is_empty() {
                             String::new()
                         } else {
@@ -717,6 +727,16 @@ mod tests {
         with.push(Hit { memory: round, ..hit("", 0.5) });
         assert!(!render_context("s", &with, &how).contains("in their words"));
         assert!(!render_context("s", &facts, &Rendering { sources: None, ..how }).contains("in their words"));
+    }
+
+    #[test]
+    fn own_words_keep_titles_and_words_whole() {
+        let quote = |fact: &str, said: &str| own_words(fact, &hit(&format!("user: {said}"), 1.0).memory, &mut HashSet::new());
+        let long = "word ".repeat(60);
+        assert_eq!(quote("The user met Dr. Weber.", &format!("{long}. I met Dr. Weber near St. Anne's yard. {long}.")).unwrap(), "I met Dr. Weber near St. Anne's yard.");
+        assert_eq!(quote("The user has 7 lamps.", "7"), None);
+        let cut = quote("The user says word after word.", &"word after ".repeat(80)).unwrap();
+        assert!(cut.ends_with("word […]") || cut.ends_with("after […]"), "{cut}");
     }
 
     #[test]
