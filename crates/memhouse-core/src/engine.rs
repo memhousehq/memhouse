@@ -503,6 +503,13 @@ impl Engine {
 
     /// Embed passages through the content-addressed cache, so re-ingesting the same text is free.
     pub async fn embed_passages(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_passages_of(texts, &Origin::Given).await
+    }
+
+    /// The same for texts taken from what an erasure may remove meanwhile: asked right before
+    /// each call of the model, which may be a remote one. Nothing is sent once it is gone. (An
+    /// erasure that ends while the call is under way is met by the insert, which checks again.)
+    pub(crate) async fn embed_passages_of(&self, texts: &[String], origin: &Origin<'_>) -> anyhow::Result<Vec<Vec<f32>>> {
         let model = self.embedder.id().to_string();
         let prefix = self.cfg.embedding.passage_prefix.clone().unwrap_or_default();
         let inputs: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
@@ -523,6 +530,7 @@ impl Engine {
             let batch = self.cfg.embedding.batch_size.max(1) * 4;
             for chunk in missing_idx.chunks(batch) {
                 let to_embed: Vec<String> = chunk.iter().map(|&i| inputs[i].clone()).collect();
+                anyhow::ensure!(self.still_there(origin).await?, "what the text was taken from was deleted meanwhile: it is not embedded");
                 let vecs = self.embedder.embed(&to_embed, EmbedKind::Passage).await?;
                 let items: Vec<(String, Vec<f32>)> = chunk.iter().zip(vecs).map(|(&i, v)| (hashes[i].clone(), v)).collect();
                 self.store.embed_cache_put(&model, &items).await?;
@@ -530,6 +538,26 @@ impl Engine {
             }
         }
         Ok(hashes.iter().map(|h| cached.get(h).or_else(|| fresh.get(h)).cloned().unwrap_or_default()).collect())
+    }
+
+    /// Whether all of it is still stored (or still queued).
+    async fn still_there(&self, origin: &Origin<'_>) -> anyhow::Result<bool> {
+        match origin {
+            Origin::Given => Ok(true),
+            Origin::Rounds(tenant, rounds) => {
+                let ids: Vec<Uuid> = rounds.iter().map(|r| r.id).collect();
+                let there = self.store.get_many(tenant, &ids).await?;
+                Ok(ids.iter().all(|id| there.iter().any(|m| m.id == *id && m.status == MemoryStatus::Committed)))
+            }
+            Origin::Queued(p) => {
+                for r in &p.records {
+                    if self.intake.pending(&p.tenant, r.memory.id).await?.is_none() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
     }
 
     async fn embed_queries(&self, qs: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -1095,7 +1123,7 @@ impl Engine {
     /// traced (QUAL-07), measured, and recorded for its explanation (GOV-04).
     pub(crate) async fn recall_with(&self, req: RecallRequest, ctx: RecallContext) -> anyhow::Result<RecallResult> {
         let e = self.now();
-        let t0 = Instant::now();
+        let asked = Asked { t0: Instant::now(), at: Utc::now() };
         // PERF-07: retrieval that fails or overruns its budget answers empty and flagged. There
         // is one budget, however many times the recall is done.
         let budget = self.cfg.memory.recall_timeout_ms;
@@ -1103,26 +1131,28 @@ impl Engine {
         // Boxed: a recall is a large future, and this one would hold three of them.
         if e.handover.is_none() {
             let done = Box::pin(e.recall_here(req, ctx, &mut deadline)).await;
-            return e.recall_given(done, t0, deadline).await;
+            return e.recall_given(done, asked, deadline).await;
         }
         // A model is waiting to take over: if the database moved to it while this recall ran,
         // or just before, what was compared may be vectors of two models (see `handover`). That
         // answer is not given, so nothing is counted or recorded of it.
         let done = Box::pin(e.recall_here(req.clone(), ctx.clone(), &mut deadline)).await;
         match within(deadline, e.handed_over()).await {
-            Ok(None) => e.recall_given(done, t0, deadline).await,
+            Ok(None) => e.recall_given(done, asked, deadline).await,
             Ok(Some(next)) => {
                 let done = Box::pin(next.recall_here(req, ctx, &mut deadline)).await;
-                next.recall_given(done, t0, deadline).await
+                next.recall_given(done, asked, deadline).await
             }
-            Err(err) => e.recall_given(RecallDone { result: Err(err), record: None, numbers: None, audit: None, ..done }, t0, deadline).await,
+            Err(err) => e.recall_given(RecallDone { result: Err(err), record: None, numbers: None, audit: None, ..done }, asked, deadline).await,
         }
     }
 
     /// The end of a recall whose answer is the one given: its audit event where the policy asks
-    /// for one, then its counts and its explanation.
-    async fn recall_given(&self, done: RecallDone, t0: Instant, deadline: Option<tokio::time::Instant>) -> anyhow::Result<RecallResult> {
-        let RecallDone { mut result, span, start, tenant, principal, record, numbers, audit } = done;
+    /// for one, then its counts and its explanation. These are dated by when the recall was
+    /// asked, not by its last attempt: an erasure since then covers them.
+    async fn recall_given(&self, done: RecallDone, asked: Asked, deadline: Option<tokio::time::Instant>) -> anyhow::Result<RecallResult> {
+        let RecallDone { mut result, span, tenant, principal, record, numbers, audit } = done;
+        let Asked { t0, at } = asked;
         if let Some((actor, subject, detail)) = audit {
             // Inside the recall's deadline too: an audit that can't be written in time degrades
             // the answer to empty rather than returning unaudited reads late.
@@ -1148,13 +1178,13 @@ impl Engine {
         };
         metrics::inc("memhouse_operations_total", &[("op", "recall"), ("outcome", outcome)], 1.0);
         metrics::observe("memhouse_operation_duration_seconds", &[("op", "recall")], t0.elapsed().as_secs_f64());
-        self.meter_op(start, &tenant, &principal, "recall", outcome);
+        self.meter_op(t0, &tenant, &principal, "recall", outcome);
         if answered {
             if let Some(n) = numbers {
-                self.meter_recall(start, &tenant, &principal, n);
+                self.meter_recall(t0, &tenant, &principal, n);
             }
             if let Some(record) = record {
-                self.keep_explanation(record, t0);
+                self.keep_explanation(RecallRecord { at, ..record }, t0);
             }
         }
         result.map(|r| RecallResult { took_ms: t0.elapsed().as_secs_f64() * 1000.0, ..r })
@@ -1183,10 +1213,9 @@ impl Engine {
     /// One attempt at a recall, with nothing counted, audited or recorded yet: that is done of
     /// the attempt whose answer is given ([`Engine::recall_given`]).
     async fn recall_here(&self, req: RecallRequest, mut ctx: RecallContext, deadline: &mut Option<tokio::time::Instant>) -> RecallDone {
-        let start = Instant::now();
         let recall_id = Uuid::now_v7();
         let (tenant, principal) = (self.tenant(&req.tenant), ctx.principal.clone());
-        let done = |result, span| RecallDone { result, span, start, tenant: tenant.clone(), principal: principal.clone(), record: None, numbers: None, audit: None };
+        let done = |result, span| RecallDone { result, span, tenant: tenant.clone(), principal: principal.clone(), record: None, numbers: None, audit: None };
         // Resolved before the span opens: a refresh read is not part of the recall's statement.
         let policy = match within(*deadline, self.policy_for(&tenant)).await {
             Ok(p) => p,
@@ -1852,8 +1881,8 @@ impl Engine {
             let t_instrument = Instant::now();
             let mut record = RecallRecord {
                 recall_id,
-                // When the recall began, before anything of the subject was read: it is what
-                // the store compares with an erasure of the subject (`recall_put`).
+                // Replaced by when the recall was asked, which is what the store compares with
+                // an erasure (`recall_given`, `recall_put`).
                 at: started_at,
                 tenant: tenant.clone(),
                 subject: subject.clone(),
@@ -2537,11 +2566,26 @@ pub(crate) fn retryable<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
 /// subject, and the event's detail.
 type ReadAudit = (String, String, serde_json::Value);
 
+/// When a recall was asked, before anything was read, however many attempts it takes.
+struct Asked {
+    t0: Instant,
+    at: chrono::DateTime<Utc>,
+}
+
+/// What a text to embed was taken from.
+pub(crate) enum Origin<'a> {
+    /// The caller has it: no erasure removes it.
+    Given,
+    /// Committed rounds of a tenant.
+    Rounds(&'a str, &'a [Memory]),
+    /// A write in the queue.
+    Queued(&'a crate::intake::Proposal),
+}
+
 /// One attempt at a recall, and what it leaves behind if its answer is the one given.
 struct RecallDone {
     result: anyhow::Result<RecallResult>,
     span: tracing::Span,
-    start: Instant,
     tenant: String,
     principal: String,
     record: Option<RecallRecord>,
