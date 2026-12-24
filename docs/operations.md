@@ -209,7 +209,8 @@ Then:
 - Use verified TLS to the database: `?sslmode=verify-full` in the URL
   ([TLS to the database](#tls-to-the-database)).
 - Keep `max_connections` × number of instances below the database's connection limit, or put
-  PgBouncer in transaction mode in front of it.
+  PgBouncer in transaction mode in front of it. While `[embedding.next]` is set, count it twice
+  per instance.
 - **Data residency:** with the default local embedding model, conversation text never leaves your
   network. Only enrichment (if you turn it on) sends text to the LLM endpoint you configure. Point
   it at a regional or self-hosted endpoint to keep data in region.
@@ -1093,6 +1094,7 @@ Plan for it:
 | Time | about as long as embedding the same records took at ingest (`--dry-run` shows the count; the run prints records per second). A remote API is limited by its rate limits. For a remote API set `batch_size` to 64 or more in `[embedding]`, so each request carries many texts. |
 | Cost | a paid API charges for the characters `--dry-run` shows (≈ 4 per token), once per record and once per second vector. |
 | Memory | with `[embedding.next]`, a process holds both models until the configuration is changed. |
+| Database connections | on Postgres, with `[embedding.next]`, a process has a connection pool for each model until it is restarted without it: allow 2 × `max_connections` per instance before you set it, or lower `max_connections`. |
 | Disk | the staging columns double the vector storage until the switch; dropped columns are reclaimed as autovacuum reuses the space, or at once by `VACUUM FULL mh_memory` in a maintenance window. |
 | Writers | writes go on during the run; they wait only for the switch itself (well under a second plus the last few records). If more than a batch of records keeps arriving from old-model writers through 10 passes, or any through 100, the run stops and asks you to stop them; progress is kept. |
 
