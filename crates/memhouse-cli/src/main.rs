@@ -837,7 +837,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 None if project => Some(std::env::current_dir()?.canonicalize()?),
                 None => None,
             };
-            // A printed configuration is a connection of its own: printing ends no key in use.
+            // Which connection a key is for: a new key takes the place of the same one's only.
             let made_for = match &place {
                 _ if print => "memhouse connect --print".to_string(),
                 Some(dir) => format!("memhouse connect {} {}", if local { "--local" } else { "--project" }, dir.display()),
@@ -863,27 +863,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     http_url: health_url(&cfg.server.bind),
                     api_key: Some(key.clone()),
                 };
-                let write = || -> anyhow::Result<()> {
-                    connect::connect(&opts)?;
-                    if hooks {
-                        install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, place.as_deref(), print)?;
-                    }
-                    if let (true, Some(root), Some(subject)) = (conversations, &root, &subject) {
-                        install_conversation_hooks(&cfg_path, a, &key, subject, root, print)?;
-                    }
-                    // Hooks installed earlier read their key from this file: without the flags
-                    // that install them they are left as they are, with the key they need now.
-                    if !print && hook::key_file_of(&cfg_path, a, place.as_deref()).exists() {
-                        hook::write_key_file(&cfg_path, a, place.as_deref(), &key)?;
-                    }
-                    Ok(())
-                };
-                match write() {
-                    Ok(()) => made.replaced(&eng).await?,
+                let written = match connect::connect(&opts) {
+                    Ok(written) => written,
                     Err(e) => {
                         made.abandoned(&eng).await?;
                         return Err(e);
                     }
+                };
+                // From here the new key can be in use: a failure ends neither it nor the ones
+                // before it, which the hooks may still have.
+                if hooks {
+                    install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, place.as_deref(), print)?;
+                }
+                if let (true, Some(root), Some(subject)) = (conversations, &root, &subject) {
+                    install_conversation_hooks(&cfg_path, a, &key, subject, root, print)?;
+                }
+                // Hooks installed earlier read their key from this file: without the flags
+                // that install them they are left as they are, with the key they need now.
+                if !print && hook::key_file_of(&cfg_path, a, place.as_deref()).exists() {
+                    hook::write_key_file(&cfg_path, a, place.as_deref(), &key)?;
+                }
+                if written {
+                    made.replaced(&eng).await?;
+                } else if made.has_earlier() {
+                    // On stderr: what is printed above may be read by a program.
+                    eprintln!("  This made a new key, and the earlier ones of agent:{a} keep working. To end those you no longer use: `memhouse key list agent:{a}`, `memhouse key revoke <id>`");
                 }
                 if project && !print && a != "claude-desktop" && a != "windsurf" {
                     println!("  This project's configuration holds {a}'s key: don't commit it (`--local` instead of `--project` keeps it out of git)");

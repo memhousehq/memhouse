@@ -95,15 +95,15 @@ pub fn keep_out_of_git(root: &Path, file: &str) -> anyhow::Result<()> {
     let asked = git(&["rev-parse", "--git-path", "info/exclude"])?;
     anyhow::ensure!(asked.status.success(), "git does not know the repository at {}: {}", root.display(), String::from_utf8_lossy(&asked.stderr).trim());
     let exclude = root.join(String::from_utf8_lossy(&asked.stdout).trim());
-    let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&format!("# memhouse connect --local\n/{file}\n/{backup}\n"));
+    let last_line_open = std::fs::read(&exclude).is_ok_and(|t| t.last().is_some_and(|b| *b != b'\n'));
+    let lines = format!("{}# memhouse connect --local\n/{file}\n/{backup}\n", if last_line_open { "\n" } else { "" });
     if let Some(dir) = exclude.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&exclude, text).with_context(|| format!("writing {}", exclude.display()))?;
+    // Added at the end in one write, never written anew from what was read: another connect
+    // that runs at the same time keeps its lines.
+    let mut open = std::fs::OpenOptions::new();
+    open.append(true).create(true).open(&exclude).and_then(|mut f| f.write_all(lines.as_bytes())).with_context(|| format!("writing {}", exclude.display()))?;
     for f in both {
         // A `!` rule of the repository's .gitignore wins over the exclude file.
         anyhow::ensure!(ignored(f)?, "git still does not ignore {f} (see `git check-ignore -v {f}`); nothing was connected");
@@ -116,9 +116,22 @@ fn backup_of(file: &Path) -> PathBuf {
     file.with_extension(format!("{}.memhouse.bak", file.extension().and_then(|e| e.to_str()).unwrap_or("json")))
 }
 
-/// Write a configuration that holds a key: a new file is the user's alone, an existing one
-/// keeps its permissions.
+/// Write a configuration that holds a key, with a copy of the earlier content beside it. All
+/// of it is the user's alone, also when the file was there with wider permissions.
 fn write_config(file: &Path, text: &str) -> anyhow::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if file.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // First, because the copy takes the file's permissions.
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("making {} readable by you alone, for the key it gets", file.display()))?;
+        }
+        std::fs::copy(file, backup_of(file))?;
+    }
     let mut open = std::fs::OpenOptions::new();
     open.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -201,12 +214,6 @@ fn merge_json(file: &Path, path_keys: &[&str], entry: Value) -> anyhow::Result<b
             cur = obj.entry(k.to_string()).or_insert_with(|| json!({}));
         }
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    if file.exists() {
-        std::fs::copy(file, backup_of(file))?;
-    }
     write_config(file, &(serde_json::to_string_pretty(&root)? + "\n"))?;
     Ok(true)
 }
@@ -250,12 +257,6 @@ fn write_codex(file: &Path, launch: &Launch) -> anyhow::Result<()> {
     let mut doc: toml::Table = if existing.trim().is_empty() { toml::Table::new() } else { existing.parse().with_context(|| format!("parsing {}", file.display()))? };
     let servers = doc.entry("mcp_servers").or_insert_with(|| toml::Value::Table(Default::default()));
     servers.as_table_mut().context("mcp_servers is not a table")?.insert("memhouse".into(), toml::Value::Table(codex_entry(launch)));
-    if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    if file.exists() {
-        std::fs::copy(file, backup_of(file))?;
-    }
     write_config(file, &toml::to_string_pretty(&doc)?)
 }
 
@@ -268,11 +269,13 @@ pub struct ConnectOpts {
     pub api_key: Option<String>,
 }
 
-pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
+/// Write the agent's configuration, or print it. Whether it was written is returned: a printed
+/// one, also in place of a file that could not be merged, is the user's to install.
+pub fn connect(o: &ConnectOpts) -> anyhow::Result<bool> {
     let l = &o.launch;
-    let print = |what: &str, v: Value| -> anyhow::Result<()> {
+    let print = |what: &str, v: Value| -> anyhow::Result<bool> {
         println!("{what}:\n{}", serde_json::to_string_pretty(&v)?);
-        Ok(())
+        Ok(false)
     };
     match o.agent.as_str() {
         "claude-code" => {
@@ -306,7 +309,7 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
                 if matches!(o.place, Place::Project) {
                     print("or add to .mcp.json", json!({"mcpServers": {"memhouse": l.std_entry()}}))?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             let _ = claude().args(["mcp", "remove", "--scope", scope, "memhouse"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
             let st = claude().args(&args).status().context("running `claude mcp add`")?;
@@ -322,6 +325,8 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
             if merge_json(&f, &["mcpServers", "memhouse"], l.std_entry())? {
                 println!("✓ Claude Desktop: wrote {} (restart Claude Desktop to load it)", f.display());
+            } else {
+                return Ok(false);
             }
         }
         "cursor" => {
@@ -331,6 +336,8 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
             if merge_json(&f, &["mcpServers", "memhouse"], l.std_entry())? {
                 println!("✓ Cursor: wrote {}", f.display());
+            } else {
+                return Ok(false);
             }
         }
         "windsurf" => {
@@ -340,6 +347,8 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
             if merge_json(&f, &["mcpServers", "memhouse"], l.std_entry())? {
                 println!("✓ Windsurf: wrote {}", f.display());
+            } else {
+                return Ok(false);
             }
         }
         "vscode" => {
@@ -351,6 +360,8 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
             if merge_json(&f, &["servers", "memhouse"], e)? {
                 println!("✓ VS Code: wrote {} in this workspace", f.display());
+            } else {
+                return Ok(false);
             }
         }
         "gemini" => {
@@ -360,13 +371,15 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
             }
             if merge_json(&f, &["mcpServers", "memhouse"], l.std_entry())? {
                 println!("✓ Gemini CLI: wrote {}", f.display());
+            } else {
+                return Ok(false);
             }
         }
         "codex" => {
             let f = o.place.file(".codex/config.toml", home().join(".codex/config.toml"));
             if o.print_only {
                 println!("{}:\n{}", f.display(), codex_snippet(l)?);
-                return Ok(());
+                return Ok(false);
             }
             write_codex(&f, l)?;
             println!("✓ Codex: wrote {}", f.display());
@@ -376,9 +389,11 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
         }
         "zed" => {
             print("Add to ~/.config/zed/settings.json", json!({"context_servers": {"memhouse": {"command": l.command, "args": l.args, "env": l.env_json()}}}))?;
+            return Ok(false);
         }
         "goose" => {
             println!("Add to ~/.config/goose/config.yaml:\n{}", goose_snippet(l));
+            return Ok(false);
         }
         "http" => {
             let key = o.api_key.clone().unwrap_or_else(|| "<api key from `memhouse key`>".into());
@@ -390,10 +405,11 @@ pub fn connect(o: &ConnectOpts) -> anyhow::Result<()> {
                 json!({"mcpServers": {"memhouse": {"type": "http", "url": format!("{}/mcp", o.http_url), "headers": {"Authorization": format!("Bearer {key}")}}}}),
             )?;
             println!("\nREST: POST {}/v1/recall  {{\"subject\":\"user:alice\",\"query\":\"...\"}}", o.http_url);
+            return Ok(false);
         }
         other => anyhow::bail!("unknown agent '{other}'. Supported: {}", AGENTS.iter().map(|a| a.name).collect::<Vec<_>>().join(", ")),
     }
-    Ok(())
+    Ok(true)
 }
 
 pub fn which(bin: &str) -> Option<PathBuf> {
@@ -490,7 +506,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            let mode = |f: &Path| std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&file), 0o600);
+            // Also a file that others could read before it got the key, and the copy of it.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_codex(&file, &launch()).unwrap();
+            assert_eq!((mode(&file), mode(&backup_of(&file))), (0o600, 0o600));
         }
     }
 
@@ -503,10 +524,14 @@ mod tests {
             return; // no git on this machine
         }
         let file = local_file("codex").unwrap().unwrap();
+        // What is in the exclude file stays, also without a line end.
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/exclude"), "/notes").unwrap();
         for _ in 0..2 {
             keep_out_of_git(root, file).unwrap();
         }
         let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
+        assert!(exclude.starts_with("/notes\n# memhouse"), "{exclude}");
         assert_eq!(exclude.matches("/.codex/config.toml\n").count(), 1, "{exclude}");
         write_codex(&root.join(file), &launch()).unwrap();
         write_codex(&root.join(file), &launch()).unwrap();

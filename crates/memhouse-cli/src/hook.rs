@@ -58,8 +58,20 @@ pub struct TurnArgs {
     /// The harness: claude-code or codex
     #[arg(long, default_value = "claude-code")]
     format: String,
-    #[command(flatten)]
-    reach: Reach,
+    /// A running server's base URL; without it the hook opens this installation itself. Given
+    /// here only: MEMHOUSE_URL is not read, so that a session's environment does not decide
+    /// where its conversation goes
+    #[arg(long)]
+    url: Option<String>,
+    /// A file that holds the agent's API key (`memhouse connect <agent> --local --conversations` writes one)
+    #[arg(long)]
+    key_file: Option<PathBuf>,
+    /// The agent's API key, when no key file is given
+    #[arg(long, env = "MEMHOUSE_HOOK_KEY", hide_env_values = true)]
+    key: Option<String>,
+    /// Give up after this long; what was not sent is kept
+    #[arg(long, default_value_t = 10_000)]
+    timeout_ms: u64,
 }
 
 #[derive(Subcommand)]
@@ -190,9 +202,14 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
     let cwd = input["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
     let Some(subject) = a.subject.clone().or_else(|| hook::find_repo(&cwd).map(|r| r.subject())) else { return Ok(()) };
     // Beside the key the hook was given, in the directory only the user can read.
-    let keys = a.reach.key_file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| memhouse_core::config::home_dir().join("hook-keys"));
+    let keys = a.key_file.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_else(|| memhouse_core::config::home_dir().join("hook-keys"));
     let config = cfg_path.clone().unwrap_or_else(memhouse_core::config::default_config_path);
-    let destination = a.reach.url.clone().unwrap_or_else(|| std::fs::canonicalize(&config).unwrap_or(config).display().to_string());
+    // The database is part of it: a configuration that is pointed at another one is another
+    // installation, and what was said to the first does not go there.
+    let destination = match &a.url {
+        Some(url) => url.clone(),
+        None => format!("{}\u{1f}{}", std::fs::canonicalize(&config).unwrap_or(config.clone()).display(), memhouse_core::Config::load(Some(&config))?.database.url),
+    };
     let spool = turns::Spool { dir: keys.join("turns"), subject, destination };
     if !ended {
         return turns::prompt_sent(&spool, &input);
@@ -201,8 +218,9 @@ async fn turn_hook(cfg_path: &Option<PathBuf>, ended: bool, a: &TurnArgs, format
     if !turns::turn_ended(&spool, &input)? {
         return Ok(());
     }
-    let api = transport(cfg_path, &a.reach).await?;
-    turns::deliver(api.as_ref(), &spool, &input, format.harness(), a.reach.url.is_none()).await
+    let reach = Reach { url: a.url.clone(), key_file: a.key_file.clone(), key: a.key.clone(), timeout_ms: a.timeout_ms };
+    let api = transport(cfg_path, &reach).await?;
+    turns::deliver(api.as_ref(), &spool, &input, format.harness(), a.url.is_none()).await
 }
 
 /// Run a hook command. The hooks always succeed (fail open): what went wrong is one
@@ -211,7 +229,7 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
     let began = std::time::Instant::now();
     let (answered, dog) = match &cmd {
         HookCmd::FileOpened(a) | HookCmd::FileEdited(a) => watchdog(a.reach.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
-        HookCmd::PromptSent(a) | HookCmd::TurnEnded(a) => watchdog(a.reach.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
+        HookCmd::PromptSent(a) | HookCmd::TurnEnded(a) => watchdog(a.timeout_ms, Format::parse(&a.format).unwrap_or_default()),
         HookCmd::PostCommit { reach, .. } => watchdog(reach.timeout_ms, Format::Text),
         HookCmd::InstallGit { .. } => Default::default(),
     };
@@ -233,7 +251,7 @@ pub async fn run(cfg_path: &Option<PathBuf>, cmd: HookCmd) -> anyhow::Result<()>
                 turn_hook(cfg_path, matches!(cmd, HookCmd::TurnEnded(_)), a, format).await?;
                 Ok(format.nothing().to_string())
             };
-            (within(a.reach.timeout_ms, work).await, format.unwrap_or_default(), a.reach.timeout_ms)
+            (within(a.timeout_ms, work).await, format.unwrap_or_default(), a.timeout_ms)
         }
         HookCmd::PostCommit { subject, repo, from, to, reach } => {
             let work = async {

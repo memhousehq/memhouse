@@ -44,8 +44,11 @@ pub const MAX_MESSAGE_CHARS: usize = 20_000;
 /// What a session left behind is deleted after this long.
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// The name of the lock file in a spool's directory.
+const LOCK: &str = ".lock";
+
 /// One turn of a session: what the user typed and, once it has ended, the agent's answer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Turn {
     prompts: Vec<Message>,
     answer: Option<Message>,
@@ -71,6 +74,19 @@ impl Spool {
         let of = format!("{}\u{1f}{}\u{1f}{}", self.destination, self.subject, session(input)?);
         Ok(self.dir.join(format!("{}.json", &memhouse_core::engine::content_hash(&of)[..32])))
     }
+}
+
+/// The lock of a spool's directory: hooks of one session can overlap (a prompt is sent while
+/// the turn before is still being delivered), and each reads the file and writes it again. Held
+/// for that only, never while a server is waited for; it ends with the returned file.
+// `File::lock` is in Rust 1.89, and the workspace needs 1.94; clippy.toml names an older level.
+#[allow(clippy::incompatible_msrv)]
+fn locked(dir: &Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join(LOCK);
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(&file).with_context(|| format!("opening {}", file.display()))?;
+    lock.lock().with_context(|| format!("locking {}", file.display()))?;
+    Ok(lock)
 }
 
 fn text<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
@@ -119,7 +135,7 @@ fn write(file: &Path, turns: &[Turn]) -> anyhow::Result<()> {
 
 /// Delete what sessions that ended without delivering left behind.
 fn tidy(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.file_name() != LOCK) {
         let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > KEEP);
         if old {
             let _ = std::fs::remove_file(entry.path());
@@ -129,9 +145,10 @@ fn tidy(dir: &Path) {
 
 /// The user sent a prompt: keep its text until the turn ends. Nothing is sent.
 pub fn prompt_sent(spool: &Spool, input: &Value) -> anyhow::Result<()> {
-    tidy(&spool.dir);
     let Some(prompt) = text(input, "prompt") else { return Ok(()) };
     let file = spool.file(input)?;
+    let _lock = locked(&spool.dir)?;
+    tidy(&spool.dir);
     let mut turns = read(&file)?;
     let prompt = message("user", prompt);
     match turns.last_mut().filter(|t| !t.ended) {
@@ -153,6 +170,7 @@ pub fn prompt_sent(spool: &Spool, input: &Value) -> anyhow::Result<()> {
 /// turn, or a stop hook of the user's made the agent go on) adds nothing.
 pub fn turn_ended(spool: &Spool, input: &Value) -> anyhow::Result<bool> {
     let file = spool.file(input)?;
+    let _lock = locked(&spool.dir)?;
     let mut turns = read(&file)?;
     if let Some(open) = turns.last_mut().filter(|t| !t.ended) {
         open.answer = text(input, "last_assistant_message").map(|a| message("assistant", a));
@@ -172,9 +190,13 @@ pub fn turn_ended(spool: &Spool, input: &Value) -> anyhow::Result<bool> {
 /// another process stores it. A server is not waited for.
 pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: &str, wait: bool) -> anyhow::Result<()> {
     let file = spool.file(input)?;
-    let mut turns = read(&file)?;
+    let waiting = || -> anyhow::Result<Vec<Turn>> {
+        let _lock = locked(&spool.dir)?;
+        read(&file)
+    };
     let mut refused: Vec<String> = vec![];
-    while let Some(turn) = turns.first().filter(|t| t.ended).cloned() {
+    while let Some(turn) = waiting()?.into_iter().next().filter(|t| t.ended) {
+        let sent = turn.clone();
         let request = IngestRequest {
             subject: Some(spool.subject.clone()),
             session_id: Some(session(input)?.into()),
@@ -193,10 +215,16 @@ pub async fn deliver(api: &dyn Transport, spool: &Spool, input: &Value, source: 
                 }
             }
             400 | 413 | 422 => refused.push(format!("MemHouse answered {status}: {why}")),
-            _ => anyhow::bail!("MemHouse answered {status}: {why}; {} turn(s) are kept for the next time", turns.len()),
+            _ => anyhow::bail!("MemHouse answered {status}: {why}; {} turn(s) are kept for the next time", waiting()?.len()),
         }
-        turns.remove(0);
-        write(&file, &turns)?;
+        // From the file as it is now: a prompt may have come while the answer was awaited, and
+        // another hook may have delivered the same turn.
+        let _lock = locked(&spool.dir)?;
+        let mut turns = read(&file)?;
+        if turns.first() == Some(&sent) {
+            turns.remove(0);
+            write(&file, &turns)?;
+        }
     }
     anyhow::ensure!(refused.is_empty(), "not stored: {}", refused.join("; "));
     Ok(())
@@ -237,7 +265,7 @@ mod tests {
         json!({"session_id": session, "cwd": "/repo", "hook_event_name": "Stop", "transcript_path": "/secret/transcript.jsonl", "stop_hook_active": false, "last_assistant_message": text})
     }
     fn files(dir: &Path) -> usize {
-        std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+        std::fs::read_dir(dir).map(|d| d.flatten().filter(|e| e.file_name() != LOCK).count()).unwrap_or(0)
     }
 
     fn spool(dir: &Path, subject: &str) -> Spool {
@@ -260,7 +288,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let kept = std::fs::read_dir(&shop.dir).unwrap().next().unwrap().unwrap();
+            let kept = std::fs::read_dir(&shop.dir).unwrap().flatten().find(|e| e.file_name() != LOCK).unwrap();
             assert_eq!(kept.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
         end(&api, &shop, &stop("../../s", "Done: pnpm it is.")).await.unwrap();
@@ -296,6 +324,30 @@ mod tests {
         assert!(e.contains("not stored") && files(&shop.dir) == 0, "{e}");
         prompt_sent(&shop, &prompt("other", "again")).unwrap();
         end(&api, &shop, &stop("other", "y")).await.unwrap();
+    }
+
+    /// The user sends the next prompt while the turn before is still being delivered.
+    #[tokio::test]
+    async fn a_prompt_sent_during_a_delivery_is_kept() {
+        struct Busy<'a>(&'a Spool, Mutex<usize>);
+        #[async_trait::async_trait]
+        impl Transport for Busy<'_> {
+            async fn post(&self, _: &str, _: &Value) -> anyhow::Result<(u16, Value)> {
+                *self.1.lock().unwrap() += 1;
+                prompt_sent(self.0, &prompt("s", "and now the tests"))?;
+                Ok((200, json!({})))
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let shop = spool(tmp.path(), "repo:shop");
+        prompt_sent(&shop, &prompt("s", "fix it")).unwrap();
+        turn_ended(&shop, &stop("s", "fixed")).unwrap();
+        let busy = Busy(&shop, Mutex::new(0));
+        deliver(&busy, &shop, &stop("s", "fixed"), "claude-code", false).await.unwrap();
+        assert_eq!(*busy.1.lock().unwrap(), 1);
+        let api = Api::new(&[200]);
+        end(&api, &shop, &stop("s", "they pass")).await.unwrap();
+        assert_eq!(words(api.sent(0)), ["and now the tests", "they pass"]);
     }
 
     #[tokio::test]

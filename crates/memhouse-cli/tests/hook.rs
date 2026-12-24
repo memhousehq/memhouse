@@ -333,6 +333,7 @@ async fn a_turn_of_two_harnesses_is_ingested() {
     std::fs::write(&key_file, format!("{KEY}\n")).unwrap();
     let key_file = key_file.display().to_string();
     let turns = home.join("turns");
+    let waiting = || std::fs::read_dir(&turns).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count();
     for (format, nothing) in [("claude-code", ""), ("codex", "{}")] {
         let sent = json!({"session_id": format, "cwd": repo, "hook_event_name": "UserPromptSubmit", "prompt": format!("In {format}, always use pnpm here.")});
         let ended = json!({"session_id": format, "cwd": repo, "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "Understood, pnpm."});
@@ -341,10 +342,10 @@ async fn a_turn_of_two_harnesses_is_ingested() {
         assert_eq!(run("prompt-sent", &sent), (nothing.into(), String::new()));
         // MemHouse cannot even be opened: the turn goes on, and what was said waits, the answer too.
         let (out, err) = run_with(&home.join("missing.key").display().to_string(), "turn-ended", &ended);
-        assert!(out == nothing && err.contains("does not block") && std::fs::read_dir(&turns).unwrap().count() == 1, "{out} {err}");
+        assert!(out == nothing && err.contains("does not block") && waiting() == 1, "{out} {err}");
         assert_eq!(run("prompt-sent", &json!({"session_id": format, "cwd": repo, "prompt": "Thanks!"})), (nothing.into(), String::new()));
         assert_eq!(run("turn-ended", &json!({"session_id": format, "cwd": repo, "last_assistant_message": "Any time."})), (nothing.into(), String::new()));
-        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 0);
+        assert_eq!(waiting(), 0);
     }
     engine.settle_subject(None, "repo:widgets", std::time::Duration::from_secs(10)).await.unwrap();
     let rounds = engine.list(None, Some("repo:widgets".into()), None, 50, 0, false).await.unwrap();
@@ -356,6 +357,6 @@ async fn a_turn_of_two_harnesses_is_ingested() {
     std::fs::create_dir_all(&lone).unwrap();
     if memhouse_server::hook::find_repo(&lone).is_none() {
         let out = hook(&home, &["hook", "prompt-sent", "--key-file", &key_file], Some(&json!({"session_id": "x", "cwd": lone, "prompt": "private"})));
-        assert!(out.status.success() && std::fs::read_dir(&turns).unwrap().count() == 0);
+        assert!(out.status.success() && waiting() == 0);
     }
 }

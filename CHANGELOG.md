@@ -514,7 +514,9 @@ path from 0.x data other than export and import.
   Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
   `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key
   of its own, so connecting a second repository does not end the first one's. An earlier key ends only once
-  the new one is written, and `--print` ends no key in use. `codex --project`
+  a new configuration took its place: `--print` and a failed `connect` end none. A `--project`
+  connection has a key of its own too; the one an earlier version made for it stays valid until
+  `memhouse key revoke`. Files that get a key are made readable by the user alone. `codex --project`
   writes the project's `.codex/config.toml`; it wrote the user's before.
 - `memhouse connect claude-code|codex --local --conversations` installs two hooks that send what
   the user writes and what the agent answers to `ingest` after every turn, so that enrichment has

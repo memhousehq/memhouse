@@ -280,6 +280,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Whether keys made for the same connection before are still in use.
+    pub fn has_earlier(&self) -> bool {
+        !self.earlier.is_empty()
+    }
+
     /// The new key is where the agent reads it: the ones before it end.
     pub async fn replaced(self, eng: &Engine) -> anyhow::Result<()> {
         for k in &self.earlier {

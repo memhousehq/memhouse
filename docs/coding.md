@@ -79,16 +79,18 @@ connects the repository you are in, and nobody else sees it:
 
 - Claude Code keeps the server in its `local` scope, and the hooks go to
   `.claude/settings.local.json`. The other agents get their project file (`.codex/config.toml`,
-  `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`), readable by you alone when
-  the command creates it.
+  `.cursor/mcp.json`, `.vscode/mcp.json`, `.gemini/settings.json`), made readable by you alone.
 - Those files hold a key or this machine's paths, so they are named in the repository's
   `.git/info/exclude`, which is never committed, with the backup left beside each. If git tracks
   one of them already, or one is a symbolic link, the command stops and writes nothing to it.
 - The subject is `repo:<name>` unless `--subject` names another.
 - Each repository's connection has a key of its own. Connecting another repository, or the agent
   for every project, does not end it. Running the command again in the same repository replaces it,
-  also for the hooks installed there. `--print` makes a key for what it prints and ends no other
-  than the one it printed before.
+  also for the hooks installed there. `--print` makes a new key for what it prints and ends none.
+- A key ends only when a new configuration took its place. When the command prints what you have to
+  add yourself, or fails halfway, the earlier keys go on working: see them with
+  `memhouse key list agent:codex`, and end one with `memhouse key revoke <id>`. That is also how to
+  end the key of a `--project` connection made by an earlier version, which connecting again does not end.
 
 Codex reads a project's configuration only in a folder you have told it to trust.
 
@@ -124,11 +126,13 @@ when MemHouse does not answer: it stays there and is sent, unchanged, after the 
 turns. A session that never delivers is deleted after 7 days, the next time a prompt is sent. A
 turn you interrupt has no `Stop`: its prompt goes with the next turn. What was collected for one
 subject is never sent to another, also when you connect the repository again with another
-`--subject`. Two turns of a session with the same prompt and the same answer are stored once; of a
+`--subject`, and what was collected for one database is not sent to another that the configuration
+is pointed at later. Two turns of a session with the same prompt and the same answer are stored once; of a
 long answer, only the beginning is compared (`[memory] assistant_chars`).
 
 The hook opens the installation itself, as the file hooks do, and waits for the round to be stored
-(with `--url`, the server it names does the work). If that takes too long, the round stays in the durable queue
+(with `--url`, the server it names does the work; `MEMHOUSE_URL` in the environment is not read, so
+that a session's environment does not decide where its conversation goes). If that takes too long, the round stays in the durable queue
 and the next running `memhouse serve` or agent stores it. Extraction runs in `memhouse serve`.
 
 ## Memories linked to files

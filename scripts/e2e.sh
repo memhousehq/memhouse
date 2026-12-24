@@ -156,13 +156,20 @@ if [ -d "$MEMHOUSE_HOME/models" ]; then ln -s "$MEMHOUSE_HOME/models" "$LITE_HOM
   ENDED='{"session_id":"e2e","cwd":"'"$LITE_HOME"'/kiosk","hook_event_name":"Stop","last_assistant_message":"Noted: seven."}'
   test "$(echo "$SENT" | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY")" = '{}'
   test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
-  test -z "$(ls -A "$LITE_HOME/hook-keys/turns")"
+  test -z "$(find "$LITE_HOME/hook-keys/turns" -name '*.json')"
   "$BIN" recall "when does the kiosk open" -s repo:kiosk | grep "opens at seven" >/dev/null
   # Connected again without the hooks' flag, and printed: the hooks installed before still work.
   (cd "$LITE_HOME/kiosk" && "$BIN_HERE" connect codex --local --no-verify && "$BIN_HERE" connect codex --local --print) >/dev/null
   echo "$SENT" | sed 's/opens at seven/closes at nine/' | "$BIN" hook prompt-sent --format codex --key-file "$KIOSK_KEY" >/dev/null
-  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
+  # An address in the session's environment does not decide where its conversation goes.
+  test "$(echo "$ENDED" | MEMHOUSE_URL=http://127.0.0.1:9 "$BIN" hook turn-ended --format codex --key-file "$KIOSK_KEY" 2>&1)" = '{}'
   "$BIN" recall "when does the kiosk close" -s repo:kiosk | grep "closes at nine" >/dev/null
+  # A connect that fails at the hooks, after the configuration was written: its key works.
+  echo '{"hooks":{"Stop":"invalid"}}' >"$LITE_HOME/depot/.codex/hooks.json"
+  if (cd "$LITE_HOME/depot" && "$BIN_HERE" connect codex --local --conversations --no-verify) >/dev/null 2>&1; then exit 1; fi
+  sed -n 's/^MEMHOUSE_MCP_KEY = "\(.*\)"/\1/p' "$LITE_HOME/depot/.codex/config.toml" >"$LITE_HOME/depot.key"
+  echo "$SENT" | "$BIN" hook prompt-sent --format codex --subject repo:depot --key-file "$LITE_HOME/depot.key" >/dev/null
+  test "$(echo "$ENDED" | "$BIN" hook turn-ended --format codex --subject repo:depot --key-file "$LITE_HOME/depot.key" 2>&1)" = '{}'
   # A migration to another file: verified, the configuration switched, the data and chain there.
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --dry-run | grep "Needs attention: nothing" >/dev/null
   "$BIN" migrate --to "sqlite:$LITE_HOME/moved/memhouse.db" --yes | grep "now names the target" >/dev/null
