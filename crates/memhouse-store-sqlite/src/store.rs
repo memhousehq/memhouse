@@ -1939,6 +1939,19 @@ impl Store for SqliteStore {
         first(&self.conn(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND id = ?2", [tenant, id.to_string().as_str()], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?))
     }
 
+    async fn recall_erased(&self, r: &RecallRecord) -> anyhow::Result<bool> {
+        let user = r.user.as_deref().map(|user| format!("state.{}", recalls_erased_key(&r.tenant, user)));
+        // What `recall_put` compares with.
+        Ok(first(
+            &self.read(),
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?1 AND ((l.scope = 'subject' AND l.subject = ?2) OR l.scope = 'tenant') AND l.at + 5000000 >= ?3) \
+             OR EXISTS (SELECT 1 FROM mh_meta k WHERE k.key = ?4 AND CAST(k.value AS INTEGER) + 5000000 >= ?3)",
+            params![r.tenant, r.subject, us(r.at), user],
+            |_| Ok(()),
+        )?
+        .is_some())
+    }
+
     async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
         rows(&self.read(), "SELECT body FROM mh_recall WHERE tenant = ?1 AND at >= ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![tenant, us(since), lim(limit)], |r| {
             Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)

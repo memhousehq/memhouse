@@ -706,7 +706,7 @@ impl Engine {
             memhouse.enrich_job = job.id,
         );
         // Within the tenant's budget (ECON-06): the call's largest cost is reserved first.
-        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began };
+        let who = crate::economics::Spender { tenant: &job.tenant, principal: "enrich", began, may: &crate::traits::Always };
         let work = crate::economics::Work::Extraction { large };
         let (a, usage) = match self.model_gate().call(&who, work, chat, SYSTEM, prompt).instrument(span.clone()).await? {
             crate::economics::ModelCall::Done { answer, usage } => (answer, usage),
@@ -854,9 +854,12 @@ impl Engine {
         if items.is_empty() {
             return Ok(0);
         }
-        self.gate_stage(&policy, Entry::Commit, &mut items, attempt.began).await?;
+        // The gate may ask a model too: neither it nor the embedder is given a fact whose rounds
+        // were deleted meanwhile, above all when the facts are stored a second time (INT-08).
+        let origin = Origin::Rounds(&job.tenant, rounds);
+        self.gate_stage(&policy, Entry::Commit, &mut items, attempt.began, &origin).await?;
         self.route_stage(&mut items);
-        self.embed_stage(&mut items, &Origin::Rounds(&job.tenant, rounds)).await?;
+        self.embed_stage(&mut items, &origin).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &job.tenant, &job.subject, Entry::Commit, &mut items).await?;
         let count = |s: MemoryStatus| items.iter().filter(|i| i.rec.memory.status == s).count();
         let (held, rejected, quarantined) = (count(MemoryStatus::Candidate), count(MemoryStatus::Rejected), count(MemoryStatus::Quarantined));

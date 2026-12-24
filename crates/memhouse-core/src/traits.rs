@@ -26,7 +26,8 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-/// Whether texts may still be given to a model ([`Embedder::embed_while`]).
+/// Whether texts may still be given to a model ([`Embedder::embed_while`],
+/// [`ChatModel::chat_while`]).
 #[async_trait]
 pub trait MaySend: Send + Sync {
     /// An error when they may not, for instance because what they were taken from is erased.
@@ -55,6 +56,12 @@ pub trait Reranker: Send + Sync {
 pub trait ChatModel: Send + Sync {
     fn id(&self) -> String;
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)>;
+    /// The same for a text an erasure may remove meanwhile. A model that sends it again after a
+    /// failure overrides it and asks `may` before each request: the default asks once.
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        may.check().await?;
+        self.chat(system, user).await
+    }
     /// What the model charges, when that is known before a call (a configured price): a
     /// tenant's budget then reserves the call's largest cost (ECON-06). `None`: the cost is
     /// known only from what the provider reports afterwards, if it reports one.
@@ -145,6 +152,9 @@ pub trait IntakeQueue: Send + Sync {
     /// The record with this id while its proposal is unfinished (as a `candidate`) or dead and
     /// not stored (as `quarantined`).
     async fn pending(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Memory>>;
+    /// Whether a proposal is unfinished and still has every record it was claimed with: an
+    /// erasure takes the record out of it, or all of it.
+    async fn holds(&self, p: &crate::intake::Proposal) -> anyhow::Result<bool>;
     /// The id of the unfinished proposal holding this record.
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>>;
     /// The commitments about an outside object that unfinished proposals of a tenant hold, in
@@ -495,6 +505,11 @@ pub trait Store: Send + Sync {
     }
     async fn recall_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
         Ok(None)
+    }
+    /// Whether an erasure covers this record, so that `recall_put` would not store it: asked
+    /// before a copy in memory is given out, since the erasure may be another process's.
+    async fn recall_erased(&self, _r: &RecallRecord) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// The tenant's recall explanations written at or after `since`, newest first: the recorded
     /// questions a suite sampled from the tenant's own data asks (TPL-08). They hold the query

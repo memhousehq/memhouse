@@ -499,6 +499,12 @@ path from 0.x data other than export and import.
     before that of re-embedded ones, so the two did not compare as they should. The default
     model has no passage prefix and is not affected. A database that uses one should be
     re-embedded once: without the prefix, then with it.
+  - A queued write or a session's facts that are erased while they are being judged are in no
+    later request to a remote embedder or to the model of the write gate.
+  - An explanation of a recall that another process has erased is no longer given out from this
+    process's memory.
+  - Clients of remote models follow no redirect: the text goes to the configured address or
+    nowhere. Set `base_url` to the final address if yours redirects.
   - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
     `reembed_gate` are new.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
