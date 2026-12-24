@@ -44,7 +44,7 @@ pub struct Engine {
     /// Record an explanation for every recall (GOV-04). Off only to measure what it costs.
     pub explain_recalls: bool,
     /// The latest recall records, so an explanation can be read before its row is written.
-    recent: Arc<std::sync::Mutex<std::collections::VecDeque<RecallRecord>>>,
+    recent: Arc<std::sync::Mutex<Recent>>,
     /// Where writes wait between intake and the gate (the `IntakeQueue` seam, G10).
     pub intake: Arc<dyn crate::traits::IntakeQueue>,
     /// The write gate's statement classifier (QUAL-02).
@@ -440,26 +440,18 @@ impl Engine {
         outcome
     }
 
-    fn keep_recent(&self, r: RecallRecord) {
-        if let Ok(mut q) = self.recent.lock() {
-            if q.len() >= 256 {
-                q.pop_front();
-            }
-            q.push_back(r);
-        }
-    }
-
     /// Drop recent recall records that an erasure covers: an explanation holds the query text,
-    /// and must not be served from memory after its stored copy is erased.
-    fn forget_recent(&self, keep: impl Fn(&RecallRecord) -> bool) {
+    /// and must not be served from memory after its stored copy is erased. That holds for a
+    /// recall still running too: its record is not kept when it ends ([`Recent::keep`]).
+    fn forget_recent(&self, tenant: &str, what: Erased) {
         if let Ok(mut q) = self.recent.lock() {
-            q.retain(|r| keep(r));
+            q.forget(tenant, what);
         }
     }
 
     /// A recall's record: from memory if it was recent, else from the store.
     pub async fn recall_record(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<RecallRecord>> {
-        let recent = self.recent.lock().ok().and_then(|q| q.iter().find(|r| r.recall_id == id && r.tenant == tenant).cloned());
+        let recent = self.recent.lock().ok().and_then(|q| q.records.iter().find(|r| r.recall_id == id && r.tenant == tenant).cloned());
         match recent {
             Some(r) => Ok(Some(r)),
             None => self.store.recall_get(tenant, id).await,
@@ -1155,21 +1147,24 @@ impl Engine {
                 self.meter_recall(start, &tenant, &principal, n);
             }
             if let Some(record) = record {
-                self.keep_explanation(record);
+                self.keep_explanation(record, t0);
             }
         }
         result.map(|r| RecallResult { took_ms: t0.elapsed().as_secs_f64() * 1000.0, ..r })
     }
 
     /// Keep a recall's record for its explanation (GOV-04): in memory now, and in the store off
-    /// the request path.
-    fn keep_explanation(&self, record: RecallRecord) {
+    /// the request path. `began` is when the recall was asked: one that an erasure has overtaken
+    /// since leaves no explanation.
+    fn keep_explanation(&self, record: RecallRecord, began: Instant) {
         let s = &record.stages;
         for (stage, ms) in [("embed", s.embed_ms), ("search", s.search_ms), ("rerank", s.rerank_ms), ("total", s.total_ms)] {
             metrics::observe("memhouse_recall_stage_duration_seconds", &[("stage", stage)], ms / 1000.0);
         }
         metrics::observe("memhouse_recall_statements", &[], s.statements as f64);
-        self.keep_recent(record.clone());
+        if !self.recent.lock().is_ok_and(|mut q| q.keep(record.clone(), began)) {
+            return;
+        }
         let store = self.store.clone();
         tokio::spawn(async move {
             if let Err(e) = store.recall_put(&record).await {
@@ -2252,7 +2247,7 @@ impl Engine {
             }
             ForgetScope::Subject => {
                 let n = self.forget_subject(Some(tenant.to_string()), value, Some(actor.to_string())).await?;
-                self.forget_recent(|r| !(r.tenant == tenant && r.subject == value));
+                self.forget_recent(tenant, Erased::Subject(value.to_string()));
                 n
             }
             ForgetScope::Tenant => {
@@ -2267,7 +2262,7 @@ impl Engine {
                     self.meter.forget_tenant(tenant);
                 }
                 drop(quiet);
-                self.forget_recent(|r| r.tenant != tenant);
+                self.forget_recent(tenant, Erased::Tenant);
                 self.working.clear();
                 self.grants.clear();
                 self.store.audit(actor, "tenant.erase", tenant, None, None, serde_json::json!({ "records": n })).await?;
@@ -2308,9 +2303,10 @@ impl Engine {
                 self.working.clear();
                 if scope == ForgetScope::User {
                     // Explanations hold the user's queries: the stored ones, and those still
-                    // held in memory for a recall that was just made.
+                    // held in memory for a recall that was just made. These first, so that a
+                    // recall that ends meanwhile stores none.
+                    self.forget_recent(tenant, Erased::User(value.to_string()));
                     self.store.recalls_delete(tenant, Some(value), None).await?;
-                    self.forget_recent(|r| !(r.tenant == tenant && r.user.as_deref() == Some(value)));
                 }
                 // What still matches is what a legal hold keeps (GOV-09); anything else is a failure.
                 let left = self.store.forget_count(tenant, scope, value).await?;
@@ -2543,6 +2539,57 @@ struct RecallDone {
     record: Option<RecallRecord>,
     numbers: Option<crate::economics::RecallNumbers>,
     audit: Option<ReadAudit>,
+}
+
+/// The latest recall records of this process, and its latest erasures of what they hold.
+#[derive(Default)]
+struct Recent {
+    records: std::collections::VecDeque<RecallRecord>,
+    erased: std::collections::VecDeque<(Instant, String, Erased)>,
+    /// The latest erasure no longer on the list: whether it covers a recall from before it is
+    /// not known any more.
+    unlisted: Option<Instant>,
+}
+
+/// Which of a tenant's recall records an erasure covers.
+enum Erased {
+    Subject(String),
+    User(String),
+    Tenant,
+}
+
+impl Erased {
+    fn covers(&self, r: &RecallRecord) -> bool {
+        match self {
+            Erased::Subject(s) => r.subject == *s,
+            Erased::User(u) => r.user.as_ref() == Some(u),
+            Erased::Tenant => true,
+        }
+    }
+}
+
+impl Recent {
+    /// Keep the record of a recall that was asked at `began`, unless an erasure since then covers
+    /// it: the answer was still under way when the erasure looked for what to remove. Returns
+    /// whether it is kept. The caller holds the lock an erasure takes, so none falls in between.
+    fn keep(&mut self, r: RecallRecord, began: Instant) -> bool {
+        if self.unlisted.is_some_and(|at| at >= began) || self.erased.iter().any(|(at, tenant, what)| *at >= began && *tenant == r.tenant && what.covers(&r)) {
+            return false;
+        }
+        if self.records.len() >= 256 {
+            self.records.pop_front();
+        }
+        self.records.push_back(r);
+        true
+    }
+
+    fn forget(&mut self, tenant: &str, what: Erased) {
+        self.records.retain(|r| r.tenant != tenant || !what.covers(r));
+        if self.erased.len() >= 256 {
+            self.unlisted = self.erased.pop_front().map(|(at, ..)| at);
+        }
+        self.erased.push_back((Instant::now(), tenant.to_string(), what));
+    }
 }
 
 /// Await `fut` until `deadline` (if any); running out of time is a retryable failure.
