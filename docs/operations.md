@@ -1032,8 +1032,8 @@ What happens:
    audit log gets an `embedding.gate` event with its own suites and scores, and no other
    tenant's. The replays use the configured reranker and no language model. If either model is a
    remote API, the suites' conversations and questions are sent to it: the command names the
-   address and asks before it replays them. `--dry-run` only counts the suites and names the
-   address.
+   address and asks before it replays them, and it replays the suites it counted and no others.
+   `--dry-run` only counts the suites and names the address.
    Tenants without suites are not compared: before a change that matters, also run
    `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
    ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.

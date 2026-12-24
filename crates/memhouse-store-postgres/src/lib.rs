@@ -2238,6 +2238,17 @@ impl Store for PgStore {
             // A record forgotten while this attempt ran left the proposal: retry with what is left.
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
         }
+        if let Some((job, attempt)) = w.enriches {
+            // Locks the job: it is not claimed again before these facts are committed.
+            let held: Option<i64> = sqlx::query_scalar("SELECT id FROM mh_enrich_job WHERE id = $1 AND status = 'running' AND attempts = $2 FOR UPDATE")
+                .bind(job)
+                .bind(attempt)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if held.is_none() {
+                return Ok(false);
+            }
+        }
         if !w.consolidates.is_empty() && !self.sources_unchanged(&mut tx, w).await? {
             return Ok(false);
         }
@@ -3238,10 +3249,17 @@ impl Store for PgStore {
         let mut tx = self.pool.begin().await?;
         sqlx::query(governance::TENANT_ERASE_SHARED).bind(&r.tenant).execute(&mut *tx).await?;
         sqlx::query(SUBJECT_LOCK_SQL).bind(&r.tenant).bind(&r.subject).execute(&mut *tx).await?;
+        // The same for the user it was made for, whose erasure has no ledger row of its own: its
+        // deletion request is the mark, stored before anything is removed (`recalls_delete`).
+        if let Some(user) = &r.user {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(7270009, hashtext($1 || chr(31) || $2))").bind(&r.tenant).bind(user).execute(&mut *tx).await?;
+        }
         sqlx::query(
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT $1, $2, $3, $4, $5, $6, $7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $2 AND ((l.scope = 'subject' AND l.subject = $3) OR l.scope = 'tenant') \
                                AND l.at + interval '5 seconds' >= $6) \
+               AND NOT EXISTS (SELECT 1 FROM mh_deletion_request d WHERE d.tenant = $2 AND d.scope = 'user' AND d.value = $5 \
+                               AND (d.status = 'running' OR greatest(d.requested_at + interval '5 seconds', d.completed_at) >= $6)) \
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(r.recall_id)
@@ -3274,12 +3292,19 @@ impl Store for PgStore {
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        // Waits for an explanation of the user's recall that is being written, so that it is
+        // removed here; one written afterwards finds the deletion request (`recall_put`).
+        if let Some(user) = user {
+            sqlx::query("SELECT pg_advisory_xact_lock(7270009, hashtext($1 || chr(31) || $2))").bind(tenant).bind(user).execute(&mut *tx).await?;
+        }
         let r = sqlx::query("DELETE FROM mh_recall WHERE tenant = $1 AND ($2::text IS NULL OR acting_user = $2) AND ($3::int IS NULL OR at < now() - make_interval(days => $3))")
             .bind(tenant)
             .bind(user)
             .bind(older_than_days.map(|d| d as i32))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(r.rows_affected())
     }
 
