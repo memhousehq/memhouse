@@ -222,7 +222,8 @@ report is also written to `bench-results/guard/`.
   the model of `[embedding.next]` (without that table, of `[embedding]`) and its own prefixes,
   in a benchmark database of its own. A plain guard always uses the model the baselines were
   measured with, whatever is configured. Quality and governance are gated by the default model's
-  baselines, timings are only reported, and `--update` is refused.
+  baselines, timings are only reported, and `--update` is refused, as is an `--embedding-model`
+  among the extra arguments.
 - **After a deliberate improvement**, record the new values with `memhouse bench guard --update`
   (thresholds are kept) and commit `bench/baselines.json` with the change.
 

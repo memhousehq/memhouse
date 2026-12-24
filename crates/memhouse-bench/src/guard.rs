@@ -147,8 +147,10 @@ fn fmt(metric: &str, v: f64) -> String {
 /// change to. The baselines' own model has nothing to be judged for.
 fn candidate(cfg: &Config, baseline: &str) -> anyhow::Result<Config> {
     let c = cfg.next_embedding().unwrap_or_else(|| cfg.clone());
+    // A local model has more than one name: with its organisation, or in part.
+    let repository = |name: &str| memhouse_models::local::resolve_embedding(name).map_or_else(|_| name.to_string(), |(_, _, code)| code);
     anyhow::ensure!(
-        c.embedding.provider != "local" || c.embedding.model != baseline,
+        c.embedding.provider != "local" || repository(&c.embedding.model) != repository(baseline),
         "--next-model: {baseline} is the model of the baselines; name the model to judge in [embedding.next]"
     );
     Ok(c)
@@ -162,6 +164,26 @@ fn common_args(g: &GuardArgs, model: Option<&str>, label: &str) -> Vec<String> {
     v
 }
 
+/// The extra arguments go to every run as they are, so none may put another model in the place
+/// of the one the report names.
+fn judges_one_model(g: &GuardArgs) -> anyhow::Result<()> {
+    let a = RunArgv::try_parse_from(common_args(g, None, "arguments"))?.args;
+    anyhow::ensure!(a.embedding_model.is_none(), "--next-model judges the configured model: name it in [embedding.next], not with --embedding-model among the extra arguments");
+    Ok(())
+}
+
+/// How to repeat the LongMemEval sample on the full set, with the model that was judged. An
+/// `--embedding-model` names a local model and drops prefixes: a configured one is repeated from
+/// the configuration.
+fn full_set(judged: &str, next: bool) -> String {
+    let run = "bench run --dataset longmemeval-s";
+    if next {
+        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]`")
+    } else {
+        format!("`memhouse {run} --embedding-model {judged}`")
+    }
+}
+
 pub async fn run(mut g: GuardArgs, mut cfg: Config) -> anyhow::Result<()> {
     if g.update && !g.extra.is_empty() {
         anyhow::bail!("--update can't be combined with extra run arguments");
@@ -169,6 +191,7 @@ pub async fn run(mut g: GuardArgs, mut cfg: Config) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&g.baselines).with_context(|| format!("reading {}", g.baselines.display()))?;
     let mut base: Baselines = serde_json::from_str(&text).with_context(|| format!("parsing {}", g.baselines.display()))?;
     let judged = if g.next_model {
+        judges_one_model(&g)?;
         cfg = candidate(&cfg, &base.embedding_model)?;
         g.skip_latency = true;
         eprintln!("guard: judging {} ({}, {} dimensions) by the baselines of {}", cfg.embedding.model, cfg.embedding.provider, cfg.embedding.dim, base.embedding_model);
@@ -274,8 +297,8 @@ pub async fn run(mut g: GuardArgs, mut cfg: Config) -> anyhow::Result<()> {
     } else {
         format!(
             "\n**Guard failed: {failed} metric(s) past their threshold.** If only the LongMemEval 50-question sample tripped, confirm on the full set \
-             (`memhouse bench run --dataset longmemeval-s --embedding-model {}`) before calling it a regression.{}\n",
-            judged,
+             ({}) before calling it a regression.{}\n",
+            full_set(&judged, g.next_model),
             if latency_failed == failed { " Only timings failed: check the machine's load (`uptime`) and rerun; on a busy machine use `--skip-latency`." } else { "" }
         )
     });
@@ -374,6 +397,11 @@ mod tests {
         let mut own = cfg.clone();
         own.embedding.next = None;
         assert!(candidate(&own, baseline).is_err());
+        // Nor under its full name.
+        own.embedding.model = format!("Qdrant/{baseline}");
+        assert!(candidate(&own, baseline).is_err());
+        own.embedding.provider = "openai".into();
+        assert!(candidate(&own, baseline).is_ok());
 
         // Its runs take the model from the configuration, prefixes included; a plain guard names
         // the baselines' model whatever is configured. The arguments of both are valid.
@@ -383,6 +411,12 @@ mod tests {
         let plain = RunArgv::try_parse_from(common_args(&g, Some(baseline), "x")).unwrap().args;
         assert_eq!(plain.embedding_model.as_deref(), Some(baseline));
         assert!(Argv::try_parse_from(["guard", "--next-model", "--update"]).is_err());
+
+        // No extra argument puts another model in its place, and the others stay allowed.
+        let extra = |args: &[&str]| judges_one_model(&Argv::try_parse_from([&["guard", "--next-model", "--"], args].concat()).unwrap().g);
+        assert!(extra(&["--embedding-model", "other"]).is_err() && extra(&["--embedding-model=other"]).is_err());
+        assert!(extra(&["--vector-weight", "0"]).is_ok() && extra(&[]).is_ok());
+        assert!(!full_set("text-embedding-3-small", true).contains("--embedding-model") && full_set(baseline, false).ends_with("--embedding-model bge-small-en-v1.5-onnx-Q`"));
     }
 
     fn a_check(id: &str, passed: bool, not_applicable: Option<&str>) -> Check {
