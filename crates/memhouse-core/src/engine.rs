@@ -41,6 +41,9 @@ pub struct Engine {
     /// One tenant run under a fixed policy whatever is active: the scratch tenant of an
     /// evaluation replay (QUAL-05).
     pub(crate) policy_pin: Option<Arc<(String, Arc<CompiledPolicy>)>>,
+    /// An engine that shows what another policy would do ([`crate::preview`]): what it is asked
+    /// is not traffic, so it is neither audited, explained, metered nor counted.
+    pub(crate) preview: bool,
     /// What merges policy layers for a caller (the `PolicyLayers` seam, POL-06). Without one, a
     /// tenant that has an active layer is refused.
     pub(crate) policy_layers: Option<Arc<dyn crate::policy::PolicyLayers>>,
@@ -255,6 +258,7 @@ impl Engine {
             policies: Default::default(),
             policy_source,
             policy_pin: None,
+            preview: false,
             policy_layers: None,
             explain_recalls: true,
             recent: Default::default(),
@@ -1171,6 +1175,10 @@ impl Engine {
     /// asked, not by its last attempt: an erasure since then covers them.
     async fn recall_given(&self, done: RecallDone, asked: Asked, deadline: Option<tokio::time::Instant>) -> anyhow::Result<RecallResult> {
         let RecallDone { mut result, span, tenant, principal, record, numbers, audit } = done;
+        if self.preview {
+            // The failure itself, not an empty answer: the two policies are compared.
+            return result;
+        }
         let Asked { t0, at } = asked;
         if let Some((actor, subject, detail)) = audit {
             // Inside the recall's deadline too: an audit that can't be written in time degrades

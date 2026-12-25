@@ -386,8 +386,13 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let (n, broken) = store.audit_verify().await?;
             let log = store.audit_log(t, 500).await?;
             let has = |action: &str| log.iter().any(|a| a.action == action);
+            // One action's events, newest first, and no more than asked for.
+            let ids = |l: &[memhouse_core::types::AuditEvent]| l.iter().filter(|a| a.action == "memory.write").map(|a| a.id).collect::<Vec<_>>();
+            let (writes, two) = (ids(&log), store.audit_of_action(t, "memory.write", 2).await?);
+            let by_action = two.len() == writes.len().min(2) && ids(&two) == writes[..two.len()] && store.audit_of_action("kit-someone-else", "memory.write", 2).await?.is_empty();
             Ok(unless(
                 broken.is_none()
+                    && by_action
                     && n > 0
                     && has("memory.write")
                     && has("memory.supersede")

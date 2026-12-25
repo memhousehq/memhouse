@@ -45,6 +45,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[usage]`](#usage): the usage meter
 - [`[consolidation]`](#consolidation): summaries of old events
 - [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
+- [`[extensions]`](#extensions): settings of features another build adds
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -771,6 +772,12 @@ happens when a receiver is down.
 | `otlp_headers_env` | `{}` | headers for the OTLP endpoint, by header name, each naming the environment variable that holds its value (`authorization = "SIEM_TOKEN"`); the values are never in the file |
 | `interval_secs` | 5 | seconds between two reads of the audit log (1 to 30); an event's delay is at most this plus the time to send a batch |
 | `batch` | 500 | events sent per batch (1 to 5000) |
+
+## `[extensions]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `extensions.<name>` | none | a table of settings for a feature that another build of the program adds, such as the [commercial features](adr/0009-commercial-directory.md). This build keeps what is there and reads none of it |
 
 ## Environment variables
 

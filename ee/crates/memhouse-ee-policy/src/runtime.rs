@@ -17,7 +17,7 @@ use crate::spec::{Layer, LayerSpec};
 use crate::Layers;
 use memhouse_core::error;
 use memhouse_core::identity::Principal;
-use memhouse_core::policy::{team_id, CompiledPolicy, PolicyLayers, PolicySpec, PolicySpecRecord, UnderCheck, REFRESH};
+use memhouse_core::policy::{team_id, CompiledPolicy, PolicyLayers, PolicySpec, PolicySpecRecord, UnderCheck, Unmet, REFRESH};
 use memhouse_core::template_install::PolicyBase;
 use memhouse_core::{Config, Engine};
 use std::collections::HashMap;
@@ -299,6 +299,10 @@ impl PolicyLayers for LayeredPolicies {
             audit: crate::merge::audit_conflicts(&overridden),
             advice: "Change those layers, or approve with `memhouse-ee layers approve --accept-conflicts` (`accept_conflicts=true`): the stricter value of the tenant's policy then wins and they are shown as overridden".into(),
         })
+    }
+
+    async fn unmet(&self, engine: &Engine, tenant: &str, spec_hash: &str) -> anyhow::Result<Option<Unmet>> {
+        Layers::of(engine).dry_run_unmet(tenant, spec_hash).await
     }
 
     /// A caller under its team's layer manages the principals of that team, itself included; one

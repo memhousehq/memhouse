@@ -538,6 +538,11 @@ path from 0.x data other than export and import.
   - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
     let a program built on these crates add routes, a command and the merging of layers.
   - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.
+- Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
+  have done with the tenant's recent writes and recalls, before it is approved. The open source build
+  has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
+  active, leaving no trace), `Engine::eval_gate_preview`, `Store::audit_of_action`,
+  `PolicyLayers::unmet`, and the configuration table `[extensions]`, which it keeps and does not read.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
   Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
   `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key

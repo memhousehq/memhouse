@@ -9,7 +9,7 @@ Everything outside `ee/` is open source and complete without it
 
 | Crate | What it is |
 |---|---|
-| `memhouse-ee-policy` | [policy layers](docs/policy-layers.md): a policy per team and per agent over the tenant's, with conflict reports |
+| `memhouse-ee-policy` | [policy layers](docs/policy-layers.md): a policy per team and per agent over the tenant's, with conflict reports; and the [policy dry run](docs/policy-dry-run.md): what a policy would change, before it is approved |
 | `memhouse-ee-cli` | the program `memhouse-ee`: everything `memhouse` does, and the features above |
 
 ## Building and testing

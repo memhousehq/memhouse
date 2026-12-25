@@ -1189,6 +1189,10 @@ impl Store for SqliteStore {
         rows(&self.conn(), "SELECT * FROM mh_audit WHERE id > ?1 ORDER BY id LIMIT ?2", params![after, lim(limit)], audit_event_of)
     }
 
+    async fn audit_of_action(&self, tenant: &str, action: &str, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        rows(&self.conn(), "SELECT * FROM mh_audit WHERE tenant = ?1 AND action = ?2 ORDER BY id DESC LIMIT ?3", params![tenant, action, lim(limit)], audit_event_of)
+    }
+
     async fn audit_find(&self, tenant: &str, action: &str, key: &str, value: &str) -> anyhow::Result<bool> {
         // `detail` is JSON kept as text, read as `audit_log` reads it: the key is a field's
         // literal name (not a path), as on Postgres.
