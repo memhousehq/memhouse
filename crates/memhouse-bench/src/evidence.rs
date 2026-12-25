@@ -37,10 +37,27 @@ fn shown(m: &Memory, rank: usize, whole: usize) -> &str {
     }
 }
 
-/// Whether an excerpt shown as `text` still has the message `r` of its round: a long reply can
-/// end the shown part before the messages after it begin.
-fn holds(text: &str, m: &Memory, r: &str, said: &HashMap<&str, &str>) -> bool {
-    text.len() == m.content.len() || said.get(r).is_none_or(|s| text.contains(s.trim().chars().take(40).collect::<String>().trim_end()))
+/// The messages of a round that an excerpt shown as `text` still has: a long reply can end the
+/// shown part before the messages after it begin. A round is its messages in order, each as
+/// `role: words` on a new line, so a message is found by its place and not by its words, which
+/// an earlier message may have said too.
+fn held<'a>(text: &str, m: &'a Memory, said: &HashMap<&str, &str>) -> Vec<&'a str> {
+    if text.len() == m.content.len() {
+        return refs(m).collect();
+    }
+    let (mut out, mut at) = (vec![], 0);
+    for r in refs(m) {
+        // Where this message's words begin, after its role.
+        let Some(start) = m.content[at..].find(": ").map(|i| at + i + 2).filter(|s| *s < text.len()) else { break };
+        out.push(r);
+        let words = said.get(r).map_or("", |s| s.trim());
+        if words.is_empty() || !m.content[start..].starts_with(words) {
+            // Stored with other words: where the next message begins is not known.
+            break;
+        }
+        at = start + words.len();
+    }
+    out
 }
 
 fn place(m: &Memory) -> Option<(&str, i64)> {
@@ -79,10 +96,7 @@ pub fn coverage(q: &Question, hits: &[Hit], stored: &Stored, k: usize, whole: us
     let tokens: usize = base.iter().enumerate().map(|(i, m)| approx_tokens(shown(m, i, whole))).sum();
     let at: HashMap<(&str, i64), &Memory> = stored.rounds.iter().filter_map(|m| Some((place(m)?, m))).collect();
     let mut record = |name: &str, added: &[&Memory]| {
-        let held: HashSet<&str> = (base.iter().chain(added).enumerate())
-            .flat_map(|(i, m)| refs(m).filter(move |r| holds(shown(m, i, whole), m, r, stored.said)))
-            .filter(|r| evidence.contains(r))
-            .collect();
+        let held: HashSet<&str> = (base.iter().chain(added).enumerate()).flat_map(|(i, m)| held(shown(m, i, whole), m, stored.said)).filter(|r| evidence.contains(r)).collect();
         out.insert(format!("evidence/share/{name}"), held.len() as f64 / evidence.len() as f64);
         out.insert(format!("evidence/all/{name}"), (held.len() == evidence.len()) as u8 as f64);
     };
@@ -154,6 +168,13 @@ mod tests {
         // Whole at rank 2, the last message is there; shortened, it is not.
         assert_eq!(coverage(&q, &hits, &stored, 2, 0)["evidence/share/base"], 1.0);
         assert_eq!(coverage(&q, &hits, &stored, 2, 1)["evidence/share/base"], 0.0);
+        // The same words in an earlier message do not stand for the one that is left out.
+        let mut twice = round("a", 2, "b1,b2,b3");
+        twice.content = format!("user: yes\nassistant: {reply}\nassistant: yes");
+        twice.metadata["vector_chars"] = serde_json::json!("user: yes\nassistant: ".len() + 20);
+        let said = HashMap::from([("b1", "yes"), ("b2", reply.as_str()), ("b3", "yes")]);
+        assert_eq!(held(vector_text(&twice), &twice, &said), ["b1", "b2"]);
+        assert_eq!(held(&twice.content, &twice, &said), ["b1", "b2", "b3"]);
         // An added excerpt that is given whole costs all of its text, and does not fit here.
         let ids = HashSet::from([rounds[0].id]);
         let fits = |whole: usize| fill(rounds.iter(), &ids, 40, whole).len();
