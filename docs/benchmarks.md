@@ -511,6 +511,18 @@ that extracts them was not available).
   two plain runs, 95% interval −3.8 to +1.6), for 24% more input tokens. `--answer-k 20`, twice the
   excerpts: 199 and 205 (−2.8, −6.0 to +0.2), for 53% more. The model passed over items it now had
   in the person's own words.
+- **Tried and not kept: notes before the answer** (24 December, commit e72e079). The model first
+  lists the entries that bear on the question, then works from the list, a method published as
+  Chain-of-Note. Two wordings, chosen with `--answer-instructions <file>`
+  ([`notes-1`](../bench/instructions/notes-1.txt), [`notes-2`](../bench/instructions/notes-2.txt)):
+  `notes-2` 210 and 207 right (−0.2 points against the two plain runs, 95% interval −3.6 to +3.2),
+  `notes-1` 199 in one run (−4.0, −8.2 to 0.0), for more than three times the output tokens and
+  twice the time. The model found more items, then argued some of them away. An earlier run of
+  `notes-2` (209) does not count: only 65 of its 250 replies had notes, and the judge read them.
+- **No further wordings are tried on these 250 questions** (decided 25 December). Five changes have
+  not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
+  questions whose context it changes, with more repeats and a rule for keeping it that is fixed
+  before the run.
 - **A stronger model reads the same context better.** Of the 26 questions that `gpt-6-luna` got
   wrong three times, `gpt-6.3-astra` got 15 right and `gpt-6-luna`, asked once more, 1. On a sample
   of 25 questions the two were level (21, against 22 and 20). Reading the 26 (one reader's
