@@ -1570,9 +1570,9 @@ struct Cached {
 }
 
 impl PolicyCache {
-    fn fresh(&self, tenant: &str) -> Option<Arc<CompiledPolicy>> {
+    fn fresh(&self, tenant: &str) -> Option<(Arc<CompiledPolicy>, Vec<String>)> {
         let m = self.entries.lock().ok()?;
-        m.get(tenant).filter(|c| c.checked.elapsed() < REFRESH).map(|c| c.policy.clone())
+        m.get(tenant).filter(|c| c.checked.elapsed() < REFRESH).map(|c| (c.policy.clone(), c.under.clone()))
     }
 
     /// The cached policy if `active` is still the version it was compiled from.
@@ -1588,11 +1588,6 @@ impl PolicyCache {
         if let Ok(mut m) = self.entries.lock() {
             m.insert(tenant.to_string(), Cached { policy, active, under, checked: Instant::now() });
         }
-    }
-
-    /// The active layers under a tenant's policy, as read with that policy.
-    fn layers_under(&self, tenant: &str) -> Vec<String> {
-        self.entries.lock().ok().and_then(|m| m.get(tenant).map(|c| c.under.clone())).unwrap_or_default()
     }
 
     /// Forget a tenant's policy, so the next operation reads the active version again.
@@ -1624,9 +1619,15 @@ impl Engine {
     /// governance (logged as an error: governance always wins). Recorded in `mh_policy` before
     /// any record can carry its version.
     pub async fn policy_for(&self, tenant: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
+        Ok(self.policy_and_layers(tenant).await?.0)
+    }
+
+    /// [`Engine::policy_for`] with the keys of the layers active under that policy, both from one
+    /// read: an activation between two reads would show a tenant as having no layers.
+    pub(crate) async fn policy_and_layers(&self, tenant: &str) -> anyhow::Result<(Arc<CompiledPolicy>, Vec<String>)> {
         if let Some((t, p)) = self.policy_pin.as_deref() {
             if t == tenant {
-                return Ok(p.clone());
+                return Ok((p.clone(), vec![]));
             }
         }
         // Names with the scratch mark belong to evaluation replays: the queue hands their
@@ -1647,13 +1648,13 @@ impl Engine {
         }
         let n = active.as_ref().map(|r| r.version);
         if let Some(p) = self.policies.confirm(tenant, n, &under) {
-            return Ok(p);
+            return Ok((p, under));
         }
         let compiled = self.policy_running(tenant, active.as_ref());
         self.store.policy_put(&compiled.line()).await?;
         let p = Arc::new(compiled);
-        self.policies.put(tenant, n, under, p.clone());
-        Ok(p)
+        self.policies.put(tenant, n, under.clone(), p.clone());
+        Ok((p, under))
     }
 
     /// The policy that runs for a tenant whose active spec is `active` (`None`: no spec is
@@ -1754,10 +1755,7 @@ impl Engine {
             }
         };
         // POL-06: what the version would override in the layers under it needs the approver's word.
-        let under = match &self.policy_layers {
-            Some(l) => Some(l.check_under(self, tenant, &spec).await?),
-            None => None,
-        };
+        let under = self.check_under(tenant, Some(&spec)).await?;
         let overridden = under.as_ref().map(|u| u.overridden.as_slice()).unwrap_or_default();
         if !overridden.is_empty() && !accept_overrides {
             let conflicts = under.as_ref().map(|u| u.audit.clone()).unwrap_or_default();
@@ -1833,9 +1831,8 @@ impl Engine {
                 None => return Err(error::invalid("there is no earlier policy to roll back to")),
             },
         };
-        let mut under = None;
-        let compiled = match target {
-            PolicyTarget::Default => default_policy(&self.cfg, tenant),
+        let (compiled, under) = match target {
+            PolicyTarget::Default => (default_policy(&self.cfg, tenant), self.check_under(tenant, None).await?),
             PolicyTarget::Version(n) => {
                 let rec = self.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
                 let layer = layer_key_of(&rec.spec);
@@ -1853,10 +1850,8 @@ impl Engine {
                         return Err(error::invalid(format!("policy v{n} no longer compiles under the current governance: {e:#}")));
                     }
                 };
-                if let Some(l) = &self.policy_layers {
-                    under = Some(l.check_under(self, tenant, &serde_json::from_value(rec.spec.clone())?).await?);
-                }
-                compiled
+                let under = self.check_under(tenant, Some(&serde_json::from_value(rec.spec.clone())?)).await?;
+                (compiled, under)
             }
         };
         self.store.policy_put(&compiled.line()).await?;

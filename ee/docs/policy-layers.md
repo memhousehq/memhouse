@@ -15,6 +15,7 @@ configuration.
 - [Commands](#commands)
 - [REST](#rest)
 - [Going back to the open source build](#going-back-to-the-open-source-build)
+- [Before the first layer](#before-the-first-layer)
 
 ## The three layers
 
@@ -91,8 +92,19 @@ queued under a higher limit is stored at the length it was admitted with. A laye
 authenticated principal. If the principal's
 team cannot be read (the store fails), the operation fails with the store's error instead of
 running under the tenant's policy without the team's layer, and the failure is not remembered:
-the next operation asks again. Background work that has no caller (enrichment, retention,
+the next operation asks again. The tenant's policy and the layers over it are read together, so
+an operation never runs under one from before an activation and the other from after it. Background work that has no caller (enrichment, retention,
 staleness) runs under the tenant's policy.
+
+**A caller can't manage its way out of its layer.** A caller that may manage principals and API keys
+(`principal:manage`) and runs under a layer itself manages only principals the layer holds too:
+
+- under its team's layer, principals of the same team, and it can't move them, or itself, to
+  another team or to none;
+- under a layer of its own, itself alone.
+
+Anything else is `403 forbidden`. A caller under no layer, and the operator's own commands
+(`memhouse principal`, `memhouse key`), are not limited.
 
 ## Conflicts
 
@@ -178,7 +190,9 @@ becomes active over a setting it overrides without that acknowledgement. A comma
 **agent's** layer (an approval, a rollback, a reset to `default`) is also held to the agent's
 team: the team decides which layer is above the agent's, so the store reads the principal
 again inside the transaction, and if the agent was moved to another team since the command
-checked it, the command answers `409` and changes nothing. A team's or agent's layer reset to
+checked it, the command answers `409` and changes nothing. An approval in a **team's** layer is held
+to the teams of all agents with an active layer in the same way, since they decide which overrides
+need the acknowledgement. A team's or agent's layer reset to
 `default` answers with the policy its callers inherit, and is held to the layers that policy
 was read from in the same way, so the answer and the `policy.rollback` event name the policy
 that runs; a reset of the tenant's policy depends on no layer. A proposal and its
@@ -255,11 +269,21 @@ upper layer is not held up this way: it activates at once, and its audit event n
 overrides. A version that would loosen the layers above it can't be activated by a rollback of
 its own layer either.
 
-A layer that no longer compiles over the layers above it (governance changed, or tuning
-settings of two layers are invalid together, such as both search weights at 0) is treated as
-the tenant's policy is in [that case](../../docs/policy.md#when-governance-changes): its governance settings still
-apply where they compile, the rest is left out, the engine logs an error, and the status and
-the conflict report carry a warning.
+**When the configuration changes under a layer** (a restart with stricter governance, or with
+another ranking), an approved layer may no longer compile. It never loses its restrictions for
+that:
+
+1. A governance setting that is now looser than the configuration runs with the configuration's
+   value; lists the layer extends (`denied_labels`, `redaction.categories`) keep its entries and
+   gain the configuration's.
+2. If it still does not compile, because tuning settings are invalid together (such as both search
+   weights at 0), its tuning is left out and its governance settings stay.
+3. If that is not enough either (it allows only languages the server no longer reads), the requests
+   of the layer's callers are refused with `403 forbidden` until the layer is replaced or rolled
+   back. Callers it does not apply to are not affected.
+
+Each case logs an error, and the status and the conflict report carry a warning that says which
+one it is.
 
 ## Commands
 
@@ -321,4 +345,18 @@ layer forbids. Turn the layers off first, with either program:
 memhouse policy drop-layers --approver "Dana Reviewer"
 ```
 
-Every layer turned off has its `policy.rollback` audit event, and the versions stay stored.
+Every layer turned off has its `policy.rollback` audit event, and the versions stay stored. The
+command ends with success only when no layer is active any more; if layers are activated while it
+runs, it says so and is run again.
+
+Until then the open source build also refuses to change the tenant's policy (an approval, a
+rollback, a template command): it can't say what the change would override.
+
+## Before the first layer
+
+Layers came with schema version 17. A process of an older version that is still running when the
+database is upgraded does not know them: it takes the tenant's newest activation, a layer's
+included, for the policy of every caller. Stop every process older than version 17 **before you
+approve the first layer**. `drop-layers` is the way back to the open source build of this version,
+not to an older one: an older build refuses the database whatever layers it has, so going back
+further means restoring the backup taken before the upgrade.

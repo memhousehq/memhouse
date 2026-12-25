@@ -3887,13 +3887,13 @@ hosted checks; what changed:
   - **Built in `ee/`** ([policy-layers.md](../ee/docs/policy-layers.md)): the layers' specs, the
     compiler that merges them (the strictest wins on governance, the most specific on tuning,
     retention is the tenant's alone), the conflict report, versions, approval through the regression
-    gate and rollback per layer, routes under `/ee/v1/`, and the program `memhouse-ee`.
+    gate and rollback per layer, routes under `/v1/policy-layers`, and the program `memhouse-ee`.
   - **Built around it.** A hosted CI job for `ee/`, a release pipeline that removes `ee/` before it
     compiles, and `scripts/release/open_source_only.py`, which stops a release whose files hold
     anything from `ee/`.
   - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
     limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
-    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 51 tests; those of
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 58 tests; those of
     what a policy must hold run on SQLite and on Postgres.
   - **Not done, not verified.** The benchmark guard's quality runs were not run for this entry. The
     release workflow with its new steps has not run on GitHub. The console shows no layers, and

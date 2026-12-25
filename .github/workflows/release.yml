@@ -672,6 +672,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      # What is uploaded is packed here again, from the same tree as the packages the build job
+      # checked: without ee/, and read by the same check before the first upload.
+      - name: remove ee/
+        run: rm -rf ee
+      - name: the crates hold nothing from ee/
+        run: |
+          cargo package --workspace --exclude xtask --exclude memhouse-lite-python --exclude memhouse-lite-node --locked --no-verify
+          scripts/release/open_source_only.py target/package/*.crate
       - name: publish
         env:
           VERSION: ${{ needs.verify.outputs.version }}

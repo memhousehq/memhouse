@@ -1332,3 +1332,141 @@ async fn a_layer_read_overtaken_by_an_invalidation_is_not_cached() {
     // A read nothing overtook is kept: the next request is answered from the cache.
     assert!(Arc::ptr_eq(&after, &e.policy_for_actor(T, Some(BOT)).await.unwrap()));
 }
+
+fn as_admin(e: &Layered, principal: Principal) -> memhouse_core::caller::Caller {
+    use memhouse_core::identity::{Identity, Via};
+    e.caller(Identity {
+        scopes: PrincipalKind::User.permissions().into_iter().chain([memhouse_core::identity::perm::PRINCIPAL.to_string()]).collect(),
+        principal,
+        user: None,
+        key_id: None,
+        expires_at: None,
+        via: Via::Key,
+    })
+}
+
+fn attributes(team: Option<&str>) -> memhouse_core::admin::PrincipalRequest {
+    memhouse_core::admin::PrincipalRequest { team: team.map(str::to_string), ..serde_json::from_value(serde_json::json!({})).unwrap() }
+}
+
+/// A caller held by a layer does not make itself a principal, or a key of one, that the layer
+/// does not hold; without a layer over the caller nothing is asked.
+#[tokio::test]
+async fn a_caller_under_a_layer_manages_nobody_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let me = e.store.principal_get(BOT).await.unwrap().unwrap();
+    let caller = as_admin(&e, me);
+    let key = |of: &str| memhouse_core::admin::KeyRequest { principal: of.into(), ..serde_json::from_value(serde_json::json!({ "principal": of })).unwrap() };
+    caller.principal_put("agent:free", &attributes(None)).await.unwrap();
+    caller.key_create(&key(OTHER)).await.unwrap();
+
+    activate(&e, &spec(TEAM, "[recall]\ndenied_labels = [\"finance\"]")).await;
+    for team in [None, Some("sales")] {
+        says(caller.principal_put("agent:helper", &attributes(team)).await, "under the policy layer of the team support");
+        says(caller.principal_put(BOT, &attributes(team)).await, "under the policy layer of the team support");
+    }
+    says(caller.key_create(&key(OTHER)).await, "under the policy layer of the team support");
+    caller.principal_put("agent:helper", &attributes(Some("support"))).await.unwrap();
+    caller.key_create(&key("agent:helper")).await.unwrap();
+
+    // Its own layer holds no other principal, of its team or not.
+    activate(&e, &spec(AGENT, "[recall]\ndenied_labels = [\"finance\", \"legal\"]")).await;
+    says(caller.key_create(&key("agent:helper")).await, "a policy layer of its own");
+    caller.principal_put(BOT, &attributes(Some("support"))).await.unwrap();
+}
+
+/// What a layer asks to be audited is audited on the file path of a read too.
+#[tokio::test]
+async fn a_file_touched_read_is_audited_as_the_layer_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec(TEAM, "[recall]\naudit_reads = true")).await;
+    let touch = |id: &'static str| {
+        let e = e.clone();
+        async move {
+            let mut p = Principal::new(id, T, PrincipalKind::Agent, "test");
+            p.team = (id == BOT).then(|| "support".to_string());
+            let req = serde_json::from_value(serde_json::json!({ "subject": "repo:app", "files": [{ "path": "src/a.rs" }] })).unwrap();
+            as_admin(&e, p).file_touched(req).await.unwrap();
+        }
+    };
+    touch(OTHER).await;
+    assert!(audits(&e, "memory.recall").await.is_empty(), "the tenant does not audit reads");
+    touch(BOT).await;
+    assert_eq!(audits(&e, "memory.recall").await.len(), 1);
+}
+
+/// An engine rebuilt for another configuration still merges the layers, under that configuration.
+#[tokio::test]
+async fn a_reconfigured_engine_keeps_its_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 60")).await;
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().policy.write_gate.max_content_chars, 60);
+    let mut cfg = (*e.cfg).clone();
+    cfg.memory.default_k = 3;
+    let again = e.engine.clone().reconfigure(cfg);
+    let p = again.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!((p.policy.write_gate.max_content_chars, p.policy.ranking.default_k), (60, 3));
+}
+
+/// The configuration changed under an approved layer. What the layer restricts still runs, the
+/// configuration's value where that is stricter now; where the restrictions can't be kept, the
+/// layer's callers are refused and nobody else is.
+#[tokio::test]
+async fn a_layer_the_configuration_outgrew_never_loses_its_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 3000\n[memory_types]\nallowed = [\"semantic\"]\n[language]\nenabled = [\"en\"]")).await;
+    let with = |change: &dyn Fn(&mut Config)| {
+        let mut cfg = (*e.cfg).clone();
+        change(&mut cfg);
+        Layered::new(e.engine.clone().reconfigure(cfg))
+    };
+    let lower = with(&|c| c.governance.max_content_chars = 2000);
+    let p = lower.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!((p.policy.write_gate.max_content_chars, p.policy.memory_types.allowed.clone()), (2000, vec![MemoryKind::Semantic]));
+    let status = lower.status(T, &Layer::Team("support".into())).await.unwrap().status;
+    assert!(status.warning.as_deref().is_some_and(|w| w.contains("the configuration's value runs")), "{:?}", status.warning);
+
+    let nothing_shared = with(&|c| c.language.enabled = vec!["de".into()]);
+    says(nothing_shared.policy_for_actor(T, Some(BOT)).await, "refused rather than run without its restrictions");
+    nothing_shared.policy_for_actor(T, Some(OTHER)).await.unwrap();
+}
+
+/// A team's approval asks for the approver's word by who is in the team; an agent that joins
+/// between that check and the commit makes the approval run again.
+#[tokio::test]
+async fn a_teams_layer_is_written_only_while_the_agents_are_in_the_teams_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let race = Racing::over(&mut e, dir.path());
+    race.run(vec![Meanwhile::BotMoved(None)]).await;
+    activate(&e, &spec(AGENT, "[write_gate]\nmax_content_chars = 2500")).await;
+    let rec = e.propose(T, &spec(TEAM, "[write_gate]\nmax_content_chars = 2000"), "cli:ada").await.unwrap();
+    let before = written(&e).await;
+    race.next(Meanwhile::BotMoved(Some("support")));
+    says(e.approve(T, rec.record.version, "Dana").await, "the team of agent:support-bot changed since this command checked it");
+    assert_eq!(written(&e).await, before, "the refused approval wrote something");
+    says(e.approve(T, rec.record.version, "Dana").await, "overrides 1 setting of the layers under it");
+    e.approve_accepting(T, rec.record.version, "Dana").await.unwrap();
+}
+
+/// A template's rollback names what the policy it brings back overrides, as any rollback does.
+#[tokio::test]
+async fn a_template_rollback_audits_what_it_overrides() {
+    use memhouse_core::template_install::InstallOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec("", "[write_gate]\nmax_content_chars = 1000")).await;
+    let package = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
+    e.template_install(T, &package, "ops:ada", InstallOptions::default()).await.unwrap();
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 1500")).await;
+    e.template_rollback(T, "support", "ops:ada").await.unwrap();
+    let last = audits(&e, "policy.rollback").await.pop().unwrap();
+    assert_eq!(
+        (&last["to"], &last["overridden"][0]["path"], &last["overridden"][0]["lower"]),
+        (&serde_json::json!(1), &serde_json::json!("write_gate.max_content_chars"), &serde_json::json!("team:support"))
+    );
+}

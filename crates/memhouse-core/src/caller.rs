@@ -897,10 +897,19 @@ impl Caller {
     async fn target_within_own(&self, principal: &str) -> anyhow::Result<()> {
         match self.engine.store.principal_get(principal).await? {
             Some(p) if p.tenant == self.tenant() => {
+                self.under_own_layers(principal, p.team.as_deref()).await?;
                 self.within_own(&PrincipalRequest { subjects: p.subjects, kinds: p.kinds, denied_labels: p.denied_labels, ..Default::default() })
             }
             // Not this tenant's, or none: the engine answers `not_found` for both.
             _ => Ok(()),
+        }
+    }
+
+    /// The same for the policy layers a caller is under (POL-06).
+    async fn under_own_layers(&self, id: &str, team: Option<&str>) -> anyhow::Result<()> {
+        match &self.engine.policy_layers {
+            Some(l) => l.may_manage(&self.engine, &self.who.principal, id, team).await,
+            None => Ok(()),
         }
     }
 
@@ -929,6 +938,7 @@ impl Caller {
     pub async fn principal_put(&self, id: &str, req: &PrincipalRequest) -> anyhow::Result<PrincipalInfo> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
         self.within_own(req)?;
+        self.under_own_layers(id, req.team.as_deref()).await?;
         Ok(self.engine.principal_put(self.tenant(), id, req, self.who.id()).await?.into())
     }
 

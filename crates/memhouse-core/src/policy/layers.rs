@@ -12,6 +12,7 @@
 //! turn the layers off ([`Engine::policy_drop_layers`]).
 
 use super::*;
+use crate::identity::Principal;
 use crate::template_install::PolicyBase;
 
 /// The key of the layer a stored spec is for, from its `scope`: empty for the tenant-wide policy.
@@ -32,7 +33,7 @@ pub fn team_id(team: Option<&str>) -> Option<&str> {
 }
 
 /// Whether a principal's team, as a store reads it inside a commit, is the one a command read
-/// ([`PolicyCommit::if_team`]).
+/// ([`PolicyCommit::if_teams`]).
 pub fn team_is(stored: Option<&str>, expected: Option<&str>) -> bool {
     team_id(stored) == team_id(expected)
 }
@@ -82,7 +83,7 @@ pub enum LayerChange {
 /// An approval or a rollback with what the tenant must still be for it to be written and the
 /// audit events it is written with: one store transaction ([`crate::Store::policy_commit`]).
 ///
-/// Under the tenant's lock the store checks `gate`, `if_last`, `if_layers` and `if_team`, then
+/// Under the tenant's lock the store checks `gate`, `if_last`, `if_layers` and `if_teams`, then
 /// that the version's spec is for `layer` ([`layer_key_of`]), then writes `change` and `audit`.
 /// A condition that does not hold is a conflict that says what changed; a version of another
 /// layer is an error. Whenever the result is an error, or `false`, nothing was written.
@@ -105,9 +106,9 @@ pub struct PolicyCommit {
     /// tenant-wide one included, exactly. An activation, not only a version: a layer that was
     /// left and activated again meanwhile is not the layer the command read.
     pub if_layers: Option<Vec<(String, PolicyBase)>>,
-    /// When set: a principal of the tenant and its team as the command read it (`None`: no team,
-    /// or no such principal). The store reads it again inside the transaction ([`team_is`]).
-    pub if_team: Option<(String, Option<String>)>,
+    /// Principals of the tenant, each with its team as the command read it (`None`: no team, or
+    /// no such principal). The store reads them again inside the transaction ([`team_is`]).
+    pub if_teams: Vec<(String, Option<String>)>,
     /// The audit events of the command, in order.
     pub audit: Vec<crate::intake::AuditEntry>,
 }
@@ -124,7 +125,7 @@ impl PolicyCommit {
             gate: None,
             if_last: None,
             if_layers: None,
-            if_team: None,
+            if_teams: vec![],
             audit: vec![],
         }
     }
@@ -151,7 +152,7 @@ pub fn layers_changed() -> anyhow::Error {
     )
 }
 
-/// The conflict of a [`PolicyCommit`] whose `if_team` does not hold.
+/// The conflict of a [`PolicyCommit`] whose `if_teams` does not hold.
 pub fn team_changed(principal: &str) -> anyhow::Error {
     error::conflict(format!(
         "the team of {principal} changed since this command checked it (the principal was updated meanwhile), so the layers above its own are not the ones the command compared with; nothing was changed by it: run the command again"
@@ -206,10 +207,25 @@ pub trait PolicyLayers: Send + Sync {
     async fn policy_for(&self, engine: &Engine, tenant: &str, org: Arc<CompiledPolicy>, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>>;
     /// A tenant-wide policy that is about to be activated, compared with the layers under it.
     async fn check_under(&self, engine: &Engine, tenant: &str, spec: &PolicySpec) -> anyhow::Result<UnderCheck>;
+    /// Whether `me` may manage the principal `id` of its tenant, which is or is to be in `team`
+    /// (its attributes, its keys). A caller held by a layer does not make itself a principal, or a
+    /// key of one, that the layer does not hold.
+    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, team: Option<&str>) -> anyhow::Result<()>;
+    /// The same layers for an engine with another configuration: nothing merged under the
+    /// configuration before is kept.
+    fn reconfigured(&self) -> Arc<dyn PolicyLayers>;
     /// A policy of the tenant was activated by this process.
     fn activated(&self, tenant: &str);
     /// A principal of the tenant was updated by this process: it may be in another team.
     fn principal_changed(&self, tenant: &str, principal: &str);
+}
+
+/// The refusal of a tenant whose active layers this engine can't apply.
+fn cant_apply(tenant: &str, under: &[String]) -> anyhow::Error {
+    error::forbidden(format!(
+        "tenant {tenant} has active policy layers ({}) that this build of MemHouse can't apply, so its requests are refused rather than run without their restrictions; run a build that has them, or turn them off with `memhouse policy drop-layers`",
+        under.join(", ")
+    ))
 }
 
 impl Engine {
@@ -223,7 +239,7 @@ impl Engine {
     /// tenant's, or what [`PolicyLayers`] merges over it. Without one, a tenant that has an
     /// active layer is refused.
     pub async fn policy_for_actor(&self, tenant: &str, actor: Option<&str>) -> anyhow::Result<Arc<CompiledPolicy>> {
-        let org = self.policy_for(tenant).await?;
+        let (org, under) = self.policy_and_layers(tenant).await?;
         // A pinned engine (an evaluation replay) runs its one policy.
         if self.policy_pin.as_deref().is_some_and(|(t, _)| t == tenant) {
             return Ok(org);
@@ -231,13 +247,26 @@ impl Engine {
         match (&self.policy_layers, actor) {
             (Some(l), Some(actor)) => l.policy_for(self, tenant, org, actor).await,
             (Some(_), None) => Ok(org),
-            (None, _) => match self.policies.layers_under(tenant) {
-                under if under.is_empty() => Ok(org),
-                under => Err(error::forbidden(format!(
-                    "tenant {tenant} has active policy layers ({}) that this build of MemHouse can't apply, so its requests are refused rather than run without their restrictions; run a build that has them, or turn them off with `memhouse policy drop-layers`",
-                    under.join(", ")
-                ))),
-            },
+            (None, _) if under.is_empty() => Ok(org),
+            (None, _) => Err(cant_apply(tenant, &under)),
+        }
+    }
+
+    /// A tenant-wide policy that is about to be activated (`None`: the default policy) and the
+    /// layers under it. Without [`PolicyLayers`] nothing can say what it overrides in them, so a
+    /// tenant that has any is refused.
+    pub(crate) async fn check_under(&self, tenant: &str, spec: Option<&PolicySpec>) -> anyhow::Result<Option<UnderCheck>> {
+        match (&self.policy_layers, spec) {
+            (Some(l), Some(spec)) => Ok(Some(l.check_under(self, tenant, spec).await?)),
+            (Some(_), None) => Ok(None),
+            (None, _) => {
+                let under: Vec<String> = self.policy_source.active_layers_at(tenant).await?.iter().map(|(_, r)| layer_key_of(&r.spec)).filter(|k| !k.is_empty()).collect();
+                if under.is_empty() {
+                    Ok(None)
+                } else {
+                    Err(cant_apply(tenant, &under))
+                }
+            }
         }
     }
 
@@ -247,24 +276,35 @@ impl Engine {
     pub async fn policy_drop_layers(&self, tenant: &str, by: &str) -> anyhow::Result<Vec<String>> {
         let by = approver_name(by)?;
         let mut dropped = vec![];
-        for (activation, rec) in self.policy_source.active_layers_at(tenant).await? {
-            let layer = layer_key_of(&rec.spec);
-            if layer.is_empty() {
-                continue;
+        // Read again until none is left: another process may activate one meanwhile, and the
+        // answer is that the tenant has none.
+        for _ in 0..5 {
+            let active = self.policy_source.active_layers_at(tenant).await?;
+            let under: Vec<_> = active.into_iter().map(|(a, r)| (a, layer_key_of(&r.spec), r)).filter(|(_, l, _)| !l.is_empty()).collect();
+            if under.is_empty() {
+                self.policy_activated(tenant);
+                return Ok(dropped);
             }
-            let compiled = self.policy_for(tenant).await?.version.clone();
-            let detail = json!({ "from": rec.version, "to": null, "compiled": compiled, "layer": layer });
-            let change = LayerChange::Activate { version: None, action: "rollback".into() };
-            let commit = PolicyCommit {
-                if_last: Some(Some(PolicyBase { activation, version: Some(rec.version) })),
-                audit: vec![policy_event(by, "policy.rollback", detail)],
-                ..PolicyCommit::new(tenant, &layer, change, by, &compiled)
-            };
-            self.policy_source.commit(&commit).await?;
-            dropped.push(layer);
+            for (activation, layer, rec) in under {
+                let compiled = self.policy_for(tenant).await?.version.clone();
+                let detail = json!({ "from": rec.version, "to": null, "compiled": compiled, "layer": layer });
+                let change = LayerChange::Activate { version: None, action: "rollback".into() };
+                let commit = PolicyCommit {
+                    if_last: Some(Some(PolicyBase { activation, version: Some(rec.version) })),
+                    audit: vec![policy_event(by, "policy.rollback", detail)],
+                    ..PolicyCommit::new(tenant, &layer, change, by, &compiled)
+                };
+                self.policy_source.commit(&commit).await?;
+                if !dropped.contains(&layer) {
+                    dropped.push(layer);
+                }
+            }
         }
         self.policy_activated(tenant);
-        Ok(dropped)
+        Err(error::conflict(format!(
+            "layers of tenant {tenant} are being activated while this command turns them off ({} turned off so far), and some are still active: stop whoever approves them, then run it again",
+            dropped.join(", ")
+        )))
     }
 
     /// Forget what this process remembers of a tenant's policies, after an activation.

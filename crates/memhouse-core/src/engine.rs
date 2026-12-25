@@ -375,6 +375,7 @@ impl Engine {
         let chat_large = self.chat_large.clone();
         let chat_consolidation = self.chat_consolidation.clone();
         let meter = self.meter.clone();
+        let policy_layers = self.policy_layers.as_ref().map(|l| l.reconfigured());
         // A classifier built for another `intake.classifier` setting is not kept: the rules
         // stand in until the caller sets the new one with `with_classifier`.
         let classifier: Arc<dyn crate::traits::Classifier> = if cfg.intake.classifier == self.cfg.intake.classifier {
@@ -392,6 +393,7 @@ impl Engine {
         e.chat_large = chat_large;
         e.chat_consolidation = chat_consolidation;
         e.meter = meter;
+        e.policy_layers = policy_layers;
         e
     }
 
@@ -792,8 +794,8 @@ impl Engine {
             };
             // A record the worker rejected because the limit had been lowered while it was
             // queued is no duplicate of this write: this request passed the limit in force
-            // now, so it is written. (The lookup prefers a committed or held record of the
-            // same content, so this is reached only when the rejected one is all there is.)
+            // now, so it is written. (The lookup prefers any other record of the same content,
+            // so this is reached only when such a rejected one is all there is.)
             // Records rejected for what they hold or where they come from stay duplicates:
             // the same content is rejected for the same reason again.
             let size_rejected = stored.as_ref().is_some_and(|m| {

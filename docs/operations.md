@@ -1001,6 +1001,9 @@ policy, the `list` label in a registered suite or `[query] list` in a language p
 A process that does not know the key refuses the whole document: a policy then falls back to the
 configuration's default (an error in the log says so; governance still applies), a tenant's
 suites can't be replayed, so the gate approves no policy there, and a pack stops the start.
+The same holds for policy layers (schema 17, a [commercial feature](adr/0009-commercial-directory.md)):
+a process of an older version takes the newest activation of a tenant, a layer's included, for its
+policy. Stop the last old process before the first layer is approved.
 Approve, register or deploy such a document after the last old process has stopped. Before going
 back to an older version, put documents back that it can read:
 

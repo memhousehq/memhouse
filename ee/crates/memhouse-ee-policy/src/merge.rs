@@ -541,6 +541,40 @@ impl Stack {
         found
     }
 
+    /// The actions a layer sets by listing a category without one ([`actions_turned_on`]), where a
+    /// layer above gave the category a weaker action. A stronger one above stands: a list says
+    /// that a category is on, not that it is to be treated more mildly.
+    fn tighten_actions(&mut self, label: &str, actions: &BTreeMap<String, Value>) -> Vec<PolicyConflict> {
+        let mut found = vec![];
+        for (path, action) in actions {
+            let Some((upper, _)) = self.fields.get(path) else { continue };
+            if !matches!(compare(Class::Action, upper, action), Cmp::Tighter(_)) {
+                continue;
+            }
+            for (other, value) in self.set.get(path).into_iter().flatten() {
+                if matches!(compare(Class::Action, value, action), Cmp::Tighter(_)) {
+                    found.push(PolicyConflict {
+                        path: path.clone(),
+                        upper: other.clone(),
+                        upper_value: value.clone(),
+                        lower: label.to_string(),
+                        lower_value: action.clone(),
+                        rule: ConflictRule::Strictest,
+                        winner: label.to_string(),
+                        effective: action.clone(),
+                        reason: format!(
+                            "a governance setting: the {label} layer lists the category without an action, which is stricter than the {other} layer's, and the stricter value wins"
+                        ),
+                        potential: false,
+                    });
+                }
+            }
+            self.fields.insert(path.clone(), (action.clone(), label.to_string()));
+            self.set.entry(path.clone()).or_default().push((label.to_string(), action.clone()));
+        }
+        found
+    }
+
     /// Fill in each conflict's `winner` and `effective` from the merge as it ended: the layer
     /// whose value runs for the caller the layers were merged for, and that value as the
     /// policy compiled from the merge (`body`) has it: what the effective policy's `fields`
@@ -562,21 +596,65 @@ impl Stack {
 
     /// The merged fields as one spec for the tenant, to be compiled like any other.
     fn spec(&self, tenant: &str) -> Result<PolicySpec, Vec<Violation>> {
-        let bad = |m: String| vec![Violation { path: "layers".into(), rule: "format".into(), message: m }];
-        let mut root = serde_json::Map::new();
-        for (path, (v, _)) in &self.fields {
-            let mut parts: Vec<&str> = path.split('.').collect();
-            let leaf = parts.pop().unwrap_or_default();
-            let mut at = &mut root;
-            for p in parts {
-                at = at.entry(p.to_string()).or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| bad(format!("{path} is set both as a value and as a section")))?;
-            }
-            at.insert(leaf.to_string(), v.clone());
-        }
-        root.insert("name".into(), json!("effective"));
-        root.insert("scope".into(), json!({ "tenant": tenant }));
-        serde_json::from_value(Value::Object(root)).map_err(|e| bad(format!("the merged layers can't be read as a spec: {e}")))
+        spec_of(tenant, self.fields.iter().map(|(path, (v, _))| (path, v)))
     }
+}
+
+/// Fields by dotted path ([`spec_fields`]) as a spec of the tenant.
+fn spec_of<'a>(tenant: &str, fields: impl Iterator<Item = (&'a String, &'a Value)>) -> Result<PolicySpec, Vec<Violation>> {
+    let bad = |m: String| vec![Violation { path: "layers".into(), rule: "format".into(), message: m }];
+    let mut root = serde_json::Map::new();
+    for (path, v) in fields {
+        let mut parts: Vec<&str> = path.split('.').collect();
+        let leaf = parts.pop().unwrap_or_default();
+        let mut at = &mut root;
+        for p in parts {
+            at = at.entry(p.to_string()).or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| bad(format!("{path} is set both as a value and as a section")))?;
+        }
+        at.insert(leaf.to_string(), v.clone());
+    }
+    root.insert("name".into(), json!("effective"));
+    root.insert("scope".into(), json!({ "tenant": tenant }));
+    serde_json::from_value(Value::Object(root)).map_err(|e| bad(format!("the merged layers can't be read as a spec: {e}")))
+}
+
+/// `fields` compiled alone as the layer of `of` (its team or agent).
+fn compile_fields(cfg: &Config, tenant: &str, of: &LayerSpec, fields: &BTreeMap<String, Value>) -> Result<CompiledPolicy, Vec<Violation>> {
+    let spec = spec_of(tenant, fields.iter())?;
+    LayerSpec { team: of.team.clone(), agent: of.agent.clone(), spec }.compile(cfg, tenant, None)
+}
+
+/// A layer's fields with each governance field that is looser than `config`, the policy the
+/// configuration gives, brought to it: a list by what both ask for, any other setting to the
+/// configuration's value. A field that has nothing in common with the configuration's stays as it
+/// is, and does not compile.
+fn held_to(config: &CompiledBody, fields: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let mut leaves = BTreeMap::new();
+    flatten("", &plain(config), &mut leaves);
+    let mut out = fields.clone();
+    for (path, value) in out.iter_mut() {
+        let c = class(path);
+        if matches!(c, Class::Tuning | Class::OrgOnly) {
+            continue;
+        }
+        let Some(own) = implied(config, path).or_else(|| compiled_value(config, &leaves, path)) else { continue };
+        if c == Class::Narrow && !items(value).iter().any(|x| items(&own).contains(x)) {
+            continue;
+        }
+        let amounts = (path == "redaction.categories").then(|| categories_on(value, fields.keys()));
+        if let Cmp::Looser(e) = compare(c, &own, amounts.as_ref().unwrap_or(value)) {
+            *value = e;
+        }
+    }
+    out
+}
+
+/// The actions a layer sets by listing a category without giving it one: what its policy does with
+/// the category when compiled alone.
+fn actions_turned_on(alone: &CompiledBody, fields: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let listed = fields.get("redaction.categories").map(items).unwrap_or_default();
+    let paths = listed.into_iter().map(|c| format!("redaction.actions.{c}")).filter(|p| !fields.contains_key(p));
+    paths.filter_map(|p| implied(alone, &p).map(|v| (p, v))).collect()
 }
 
 /// A spec field's value in a compiled policy, by the spec's path: `leaves` is the compiled
@@ -601,19 +679,41 @@ pub(crate) struct Link<'a> {
     pub mode: Mode,
 }
 
+/// What of a layer is not in the merged policy as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// Its tuning settings.
+    Tuning,
+    /// What is looser than the configuration is now: the configuration's value runs.
+    Looser,
+    /// All of it, its restrictions included.
+    Whole,
+}
+
 /// A layer that was not merged as written.
 pub(crate) struct Problem {
     pub label: String,
-    /// Only its tuning fields were left out; else the whole layer.
-    pub tuning_only: bool,
+    pub left: Left,
     pub violations: Vec<Violation>,
 }
 
 impl Problem {
     pub(crate) fn text(&self) -> String {
         let why: Vec<String> = self.violations.iter().map(|v| v.to_string()).collect();
-        let what = if self.tuning_only { "its tuning settings are not applied, its governance settings are" } else { "it is not applied" };
+        let what = match (self.left, self.lost()) {
+            (Left::Tuning, _) => "its tuning settings are not applied, its governance settings are",
+            (Left::Looser, _) => "where it is looser than the configuration, the configuration's value runs",
+            (Left::Whole, true) => "the requests of its callers are refused rather than run without its restrictions",
+            (Left::Whole, false) => "it is not applied",
+        };
         format!("the {} layer does not compile over the layers above it, so {what}: {}", self.label, why.join("; "))
+    }
+
+    /// Whether restrictions of a team or an agent are missing from the merged policy. (The tenant's
+    /// own policy, where it no longer compiles, is replaced by the configuration, as in the open
+    /// source engine.)
+    pub(crate) fn lost(&self) -> bool {
+        self.left == Left::Whole && self.label != "org"
     }
 }
 
@@ -649,17 +749,43 @@ pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Opt
                 note_origins(&mut origins, &base.policy, &c.policy, "org");
                 base = c;
             }
-            Err(v) => problems.push(Problem { label: "org".into(), tuning_only: false, violations: v }),
+            Err(v) => problems.push(Problem { label: "org".into(), left: Left::Whole, violations: v }),
         }
     }
     let mut current = base.policy.clone();
     let (mut refs, mut conflicts) = (vec![], vec![]);
     for l in links {
-        if let Err(v) = l.spec.compile(cfg, tenant, l.version) {
-            problems.push(Problem { label: l.label.clone(), tuning_only: false, violations: v });
-            continue;
+        let mut fields = spec_fields(l.spec);
+        let mut alone = l.spec.compile(cfg, tenant, l.version);
+        if l.mode == Mode::Active {
+            // A layer that compiled when it was approved and does not under the configuration as it
+            // is now: what it restricts still runs, with the configuration's value where the layer
+            // is now looser, and without its tuning if that is what does not compile.
+            if let Err(v) = &alone {
+                let was = v.clone();
+                let held = held_to(&default_policy(cfg, tenant).policy, &fields);
+                alone = compile_fields(cfg, tenant, l.spec, &held);
+                if alone.is_ok() {
+                    fields = held;
+                    problems.push(Problem { label: l.label.clone(), left: Left::Looser, violations: was });
+                } else {
+                    let strict: BTreeMap<_, _> = held.into_iter().filter(|(p, _)| class(p) != Class::Tuning).collect();
+                    alone = compile_fields(cfg, tenant, l.spec, &strict);
+                    if alone.is_ok() {
+                        fields = strict;
+                        problems.push(Problem { label: l.label.clone(), left: Left::Tuning, violations: was });
+                    }
+                }
+            }
         }
-        let fields = spec_fields(l.spec);
+        let alone = match alone {
+            Ok(c) => c.policy,
+            Err(v) => {
+                problems.push(Problem { label: l.label.clone(), left: Left::Whole, violations: v });
+                continue;
+            }
+        };
+        let turned_on = actions_turned_on(&alone, &fields);
         // Tuning settings of two layers can be valid each and invalid together (both search
         // weights 0). The layer's governance settings are then still merged: what tightens is
         // never dropped because of what tunes.
@@ -673,13 +799,14 @@ pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Opt
                 let from = origins.get(path).or_else(|| path.starts_with("redaction.actions.").then(|| origins.get("redaction.categories")).flatten());
                 implied(&current, path).map(|v| (v, from.cloned().unwrap_or_else(|| CONFIG.to_string())))
             };
-            let found = trial.apply_over(&l.label, &fields, l.mode, false, tuning, &floor);
+            let mut found = trial.apply_over(&l.label, &fields, l.mode, false, tuning, &floor);
+            found.extend(trial.tighten_actions(&l.label, &turned_on));
             match trial.spec(tenant).and_then(|s| compile(&s, cfg, tenant, None)) {
                 Ok(c) => {
                     merged = Some((trial, found, c));
                     break;
                 }
-                Err(v) => problems.push(Problem { label: l.label.clone(), tuning_only: tuning, violations: v }),
+                Err(v) => problems.push(Problem { label: l.label.clone(), left: if tuning { Left::Tuning } else { Left::Whole }, violations: v }),
             }
         }
         let Some((trial, found, c)) = merged else { continue };
@@ -941,7 +1068,7 @@ mod tests {
     }
 
     /// Tuning settings that are valid each and invalid together leave the layer's governance
-    /// settings applied; a layer that does not compile on its own is left out.
+    /// settings applied, and so does a configuration that changed under it.
     #[test]
     fn a_layer_that_does_not_merge_still_tightens() {
         let cfg = Config::default();
@@ -949,15 +1076,48 @@ mod tests {
         let team = spec(TEAM, "[ranking]\nvector_weight = 0\n[recall]\ndenied_labels = [\"legal\"]");
         let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active)]);
         assert_eq!(e.problems.len(), 1);
-        assert!(e.problems[0].tuning_only && e.problems[0].text().contains("team:support"));
+        assert!(e.problems[0].left == Left::Tuning && e.problems[0].text().contains("team:support"));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["legal"]);
         assert_eq!((e.policy.policy.ranking.keyword_weight, e.policy.policy.ranking.vector_weight), (0.0, cfg.memory.vector_weight));
-        // Governance tightened after the layer was approved: the layer no longer compiles.
+        // The configuration changed after the layer was approved, and the layer no longer compiles on
+        // its own. A label governance denies now joins the layer's; the layer's stays.
         let mut strict = Config::default();
         strict.governance.denied_labels = vec!["hr".into()];
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
-        assert!(e.problems.len() == 1 && !e.problems[0].tuning_only);
-        assert_eq!(e.policy, default_policy(&strict, "acme"));
+        assert_eq!((e.problems.len(), e.problems[0].left, e.problems[0].lost()), (1, Left::Looser, false));
+        assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
+        // Its tuning is what does not compile now: only that is left out.
+        strict.memory.keyword_weight = 0.0;
+        let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
+        assert_eq!((e.problems.len(), e.problems[0].left), (1, Left::Tuning));
+        assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
+        // A candidate is refused as it always was: nothing of it is brought to the configuration.
+        let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Candidate)]);
+        assert!(e.problems.len() == 1 && e.problems[0].lost());
+    }
+
+    /// A category a lower layer lists without an action is redacted in full, also where a layer
+    /// above masks it; a layer above that rejects it still does.
+    #[test]
+    fn a_listed_category_tightens_the_action_above() {
+        let mut cfg = Config::default();
+        cfg.governance.redact = vec!["secret".into()];
+        let team = spec(TEAM, "[redaction]\ncategories = [\"secret\", \"card\"]");
+        for (above, runs) in [("mask", "card"), ("reject", "card:reject")] {
+            let org = spec("", &format!("[redaction.actions]\ncard = \"{above}\""));
+            for mode in [Mode::Candidate, Mode::Active] {
+                let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, mode)]);
+                assert_eq!(e.policy.policy.redaction.rules(), vec!["secret", runs], "{above}");
+                let c = e.conflicts.iter().find(|c| c.path == "redaction.actions.card");
+                assert_eq!(c.map(|c| (c.rule, c.winner.as_str(), &c.effective)), (above == "mask").then_some((ConflictRule::Strictest, "team:support", &json!("redact"))));
+            }
+        }
+        // An agent under both does not weaken it again.
+        let org = spec("", "[redaction.actions]\ncard = \"mask\"");
+        let agent = spec(AGENT, "[redaction.actions]\ncard = \"mask\"");
+        let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active), link("agent:agent:bot", &agent, Mode::Active)]);
+        assert_eq!(e.policy.policy.redaction.rules(), vec!["secret", "card"]);
+        assert!(e.conflicts.iter().any(|c| c.rule == ConflictRule::Overridden && c.upper == "team:support" && c.lower == "agent:agent:bot"), "{:#?}", e.conflicts);
     }
 
     /// Finding 4906373790: a category an upper layer lists in `redaction.categories` without

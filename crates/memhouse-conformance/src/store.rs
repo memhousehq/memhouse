@@ -119,7 +119,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "find_by_hash_prefers_the_live_record",
-        "of several records with one content hash, the lookup by hash gives the committed one, else the candidate, whatever order they were written and updated in",
+        "of several records with one content hash, the lookup by hash gives the committed one, else the candidate, else one rejected for more than its length, whatever order they were written and updated in",
         async {
             let hash = memhouse_core::engine::content_hash(&format!("kit-{}", Uuid::new_v4().simple()));
             let base = store.get(t, first.id).await?.ok_or_else(|| anyhow::anyhow!("the first record is gone"))?;
@@ -130,9 +130,16 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 m.created_at += chrono::Duration::milliseconds(n);
                 NewMemory::new(m, hash.clone())
             };
+            // A record rejected for its length alone, which the engine writes again once the
+            // limit allows it, answers only where there is no other.
+            let mut long = copy(MemoryStatus::Rejected, -1);
+            long.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): memhouse_core::intake::REJECTED_FOR_SIZE });
+            store.insert(std::slice::from_ref(&long)).await?;
+            let alone = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(long.memory.id);
             // A rejected repeat written first, then the candidate it repeats, then a later repeat.
             let (early, held, late) = (copy(MemoryStatus::Rejected, 0), copy(MemoryStatus::Candidate, 1), copy(MemoryStatus::Rejected, 2));
             store.insert(std::slice::from_ref(&early)).await?;
+            let judged = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(early.memory.id);
             store.insert(std::slice::from_ref(&held)).await?;
             store.insert(std::slice::from_ref(&late)).await?;
             let mut picks = vec![store.find_by_hash(t, "kit:same-hash", &hash).await?];
@@ -145,12 +152,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let committed = copy(MemoryStatus::Committed, 3);
             store.insert(std::slice::from_ref(&committed)).await?;
             let now = store.find_by_hash(t, "kit:same-hash", &hash).await?;
-            for id in [early.memory.id, held.memory.id, late.memory.id, committed.memory.id] {
+            for id in [long.memory.id, early.memory.id, held.memory.id, late.memory.id, committed.memory.id] {
                 store.delete(t, id, "conformance").await?;
             }
-            Ok(unless(picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
+            Ok(unless(alone && judged && picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
                 format!(
-                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}",
+                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}; a record rejected for its length was found alone: {alone}, and came after another rejected one: {judged}",
                     picks.iter().filter(|p| **p == Some(held.memory.id)).count(),
                     picks.len(),
                     now == Some(committed.memory.id)
@@ -2029,7 +2036,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 gate: None,
                 if_last: None,
                 if_layers: None,
-                if_team: None,
+                if_teams: vec![],
                 audit: vec![],
             };
             let store_ref = &store;
@@ -2149,7 +2156,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 // Each active spec with the activation it is active by, from one read.
                 && store.policy_active_layers_at(p).await?.into_iter().map(|(id, s)| (id, s.version)).collect::<Vec<_>>() == [(org_at.activation, org1.version), (last("team:kit").await?.map_or(0, |b| b.activation), team1.version)];
 
-            // 5b. An agent's layer is held to the agent's team (`if_team`): the store reads
+            // 5b. An agent's layer is held to the agent's team (`if_teams`): the store reads
             // the principal again inside the commit and compares the team in its one form
             // (trimmed; blank, absent, no such principal and a principal of another tenant
             // are all "no team"). Another team refuses the commit, as a conflict, with
@@ -2172,7 +2179,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let stranger1 = store.policy_propose_commit(&agent_spec("kit-stranger-1", &stranger)).await?;
             let in_team = |team: Option<&str>| PolicyCommit {
                 if_last: Some(None),
-                if_team: Some((bot.clone(), team.map(str::to_string))),
+                if_teams: vec![(bot.clone(), team.map(str::to_string))],
                 audit: vec![event("kit.policy.approve")],
                 ..commit(&format!("agent:{bot}"), LayerChange::Approve { version: bot1.version })
             };
@@ -2184,11 +2191,11 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 ("a blank team expected where the principal has one", in_team(Some("  "))),
                 (
                     "a team expected for a principal of another tenant",
-                    PolicyCommit { if_team: Some((stranger.clone(), Some("kit".into()))), ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) },
+                    PolicyCommit { if_teams: vec![(stranger.clone(), Some("kit".into()))], ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) },
                 ),
                 (
                     "a team expected for an id that is no principal",
-                    PolicyCommit { if_team: Some((format!("agent:{p}-nobody"), Some("kit".into()))), ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) },
+                    PolicyCommit { if_teams: vec![(format!("agent:{p}-nobody"), Some("kit".into()))], ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) },
                 ),
             ] {
                 let r = store.policy_commit(&wrong).await;
@@ -2199,7 +2206,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             // The team in its one form, and "no team" for a principal the tenant does not have.
             let team_right = store.policy_commit(&in_team(Some("kit"))).await?
                 && store
-                    .policy_commit(&PolicyCommit { if_team: Some((stranger.clone(), None)), ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) })
+                    .policy_commit(&PolicyCommit { if_teams: vec![(stranger.clone(), None)], ..commit(&format!("agent:{stranger}"), LayerChange::Approve { version: stranger1.version }) })
                     .await?;
             // The principal moves; a rollback prepared while it was in the first team is
             // refused, and one that read the new team is written.
@@ -2208,7 +2215,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let moved_from = last_of(format!("agent:{bot}")).await?;
             let reset = |team: &str| PolicyCommit {
                 if_last: Some(moved_from),
-                if_team: Some((bot.clone(), Some(team.to_string()))),
+                if_teams: vec![(bot.clone(), Some(team.to_string()))],
                 ..commit(&format!("agent:{bot}"), LayerChange::Activate { version: None, action: "rollback".into() })
             };
             let before = snap().await?;

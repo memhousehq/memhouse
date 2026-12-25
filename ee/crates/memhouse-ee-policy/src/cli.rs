@@ -233,7 +233,10 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 println!("conflicts with other layers ({}):", r.conflicts.len());
                 print_conflicts(&r.conflicts);
             }
-            println!("Review it with `memhouse-ee layers show {0}`; activate it with `memhouse-ee layers approve {0} --approver <name>`", r.record.version);
+            println!(
+                "Review it with `memhouse-ee layers show {0} --tenant {tenant}`; activate it with `memhouse-ee layers approve {0} --tenant {tenant} --approver <name>`",
+                r.record.version
+            );
         }
         LayersCmd::Approve { version: v, approver, accept_conflicts } => {
             let n = version(&v)?;
@@ -247,10 +250,15 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
         LayersCmd::Rollback { to, approver } => {
             let to = to.as_deref().map(PolicyTarget::parse).transpose()?;
             let c = layers.rollback(&tenant, &layer, to, &approver).await?;
-            let what = match (layers.status(&tenant, &layer).await?.status.active, &layer) {
-                (Some(v), _) => format!("v{v}"),
-                (None, Layer::Org) => "the default policy".into(),
-                (None, _) => "no policy of its own".into(),
+            // The rollback is done: a failure to read what it went back to is not one of it.
+            let what = match (layers.status(&tenant, &layer).await.map(|s| s.status.active), &layer) {
+                (Ok(Some(v)), _) => format!("v{v}"),
+                (Ok(None), Layer::Org) => "the default policy".into(),
+                (Ok(None), _) => "no policy of its own".into(),
+                (Err(e), _) => {
+                    eprintln!("warning: the rollback is done, but the layer's status could not be read: {e:#}");
+                    "an earlier policy".into()
+                }
             };
             println!("✓ rolled back to {what} for tenant {tenant}{}: {}", of_layer(&layer), c.version);
         }

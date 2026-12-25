@@ -463,7 +463,9 @@ runs the tenant-wide policy alone, and refuses the requests of a tenant with ano
 
 Version 17 adds that one column, with its default, and changes no record. The change is
 expand-only, and as with every version an older build refuses a database a newer one has opened:
-stop or drain the older build, start the new one, then the rest. To go back, restore the backup taken
+stop or drain the older build, start the new one, then the rest. A process of an older build that was
+left running reads the newest activation as the tenant's policy, whatever its layer: stop it before
+the first layer is approved. To go back, restore the backup taken
 before the upgrade.
 
 ## Postgres mapping

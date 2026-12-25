@@ -28,7 +28,7 @@
 use crate::error;
 use crate::eval::{StoredSuite, Suite};
 use crate::intake::AuditEntry;
-use crate::policy::{compile, violations_error, PolicyActivation, PolicyTarget};
+use crate::policy::{compile, violations_error, PolicyActivation, PolicySpec, PolicyTarget};
 use crate::template_pkg::{Manifest, Package, Registry, Trust, Version};
 use crate::templates::Template;
 use crate::Engine;
@@ -572,6 +572,13 @@ fn suites_by_name(registered: &[StoredSuite]) -> HashMap<String, String> {
     registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect()
 }
 
+/// The stored spec of a version a rollback goes back to; none for the default policy.
+async fn spec_of(engine: &Engine, tenant: &str, target: PolicyTarget) -> anyhow::Result<Option<PolicySpec>> {
+    let PolicyTarget::Version(n) = target else { return Ok(None) };
+    let rec = engine.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
+    Ok(Some(serde_json::from_value(rec.spec)?))
+}
+
 impl Engine {
     /// The template installed for a tenant now, if one is.
     pub async fn template_active(&self, tenant: &str) -> anyhow::Result<Option<TemplateInstall>> {
@@ -814,8 +821,7 @@ impl Engine {
                     };
                     // A policy that makes settings of the layers under it void is approved only by
                     // someone who was shown them and said so, which an install cannot be (POL-06).
-                    if let Some(l) = &self.policy_layers {
-                        let under = l.check_under(self, tenant, spec).await?;
+                    if let Some(under) = self.check_under(tenant, Some(spec)).await? {
                         if !under.overridden.is_empty() {
                             self.template_refused(tenant, by, package, "overrides_lower_layers", json!({ "conflicts": under.audit })).await;
                             return Err(error::conflict(format!(
@@ -962,7 +968,17 @@ impl Engine {
                     .await
                     .map_err(|e| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label())))?;
                 self.store.policy_put(&compiled.line()).await?;
-                commit.audit.push(event(by, "policy.rollback", json!({ "from": running, "to": target.version(), "compiled": compiled.version })));
+                let mut detail = json!({ "from": running, "to": target.version(), "compiled": compiled.version });
+                // As any rollback (POL-06): not held up by what it overrides in the layers under
+                // the policy, which its audit event names.
+                let spec = spec_of(self, tenant, target).await?;
+                if let Some(under) = self.check_under(tenant, spec.as_ref()).await? {
+                    if !under.overridden.is_empty() {
+                        detail["overridden"] = under.audit;
+                    }
+                    commit.if_layers = Some(under.layers);
+                }
+                commit.audit.push(event(by, "policy.rollback", detail));
                 commit.policy = Some(PolicyWrite::Activate { version: target.version(), compiled: compiled.version });
                 ("rolled_back", target.version())
             }

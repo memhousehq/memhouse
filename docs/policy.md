@@ -417,7 +417,9 @@ roll back to one that compiles. Rolling back to a version that no longer compile
 - One policy per tenant. A policy per team and per agent over the tenant's (POL-06) is a
   [commercial feature](adr/0009-commercial-directory.md). This build stores such layers but can't
   merge them, so it refuses every request of a tenant that has one active (`403 forbidden`) instead
-  of running it without the layer's restrictions. `memhouse policy drop-layers --approver "Dana
+  of running it without the layer's restrictions, and it refuses to change that tenant's policy (an
+  approval, a rollback, a template command), since it can't say what the change would override.
+  `memhouse policy drop-layers --approver "Dana
   Reviewer"` turns a tenant's layers off, with an audit event each; their versions stay stored.
   A [template package](templates.md) can bring a policy: installing it proposes
   and approves the package's policy as the tenant's next version, under the operator's name

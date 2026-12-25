@@ -493,7 +493,7 @@ pub trait Store: Send + Sync {
     /// the tenant's lock (the one [`Store::template_commit`] takes): check `gate`, `if_last` (the
     /// layer's last activation, id and version), `if_layers` (the last activation, id and
     /// version, of every layer that has a version active, the tenant-wide one included) and
-    /// `if_team` (the team of the named principal of the tenant, read again inside the
+    /// `if_teams` (the team of each named principal of the tenant, read again inside the
     /// transaction and compared with `policy::team_is`); check that the version's spec is
     /// for the layer (`policy::layer_key_of` of its stored spec); then write the approval and
     /// activation, or the activation, and every audit event. A condition that does not hold

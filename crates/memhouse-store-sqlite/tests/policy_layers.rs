@@ -61,6 +61,12 @@ async fn a_tenant_with_layers_is_refused_until_they_are_off() {
         assert!(err.contains("is a spec of the team:support layer"), "{err}");
     }
 
+    // Nor is the tenant's own policy changed by a build that can't say what that does to the layers.
+    let org = e.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": T } }), "h", "ada", None).await.unwrap().version;
+    for r in [e.policy_approve(T, org, "Dana").await, e.policy_rollback(T, Some(memhouse_core::policy::PolicyTarget::Default), "Dana").await] {
+        assert_eq!(code_of(&r.expect_err("the tenant's policy changed over layers nobody compared it with")), ErrorCode::Forbidden);
+    }
+
     // Only a named operator turns them off; each has its audit event, and the tenant is served.
     assert!(e.policy_drop_layers(T, " ").await.is_err());
     assert_eq!(e.policy_drop_layers(T, "Dana").await.unwrap(), ["team:support", "agent:agent:bot"]);

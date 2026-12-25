@@ -529,7 +529,9 @@ path from 0.x data other than export and import.
   source build has of it:
   - An activation of a policy names its layer. A tenant with a team or agent layer active is refused
     (`403 forbidden`) by a build that can't apply it, never served without it;
-    `memhouse policy drop-layers` turns the layers off.
+    `memhouse policy drop-layers` turns the layers off. Until then that build does not change the tenant's
+    policy either. Stop processes of older versions before the first layer is approved
+    ([upgrades](docs/operations.md#upgrades)).
   - An approval, a rollback and a proposal of a policy are one transaction with their audit events.
   - A queued write that is longer than a limit lowered since it was queued is rejected by the worker.
     The metadata key `rejected_for` is the engine's own: one a caller sends is dropped.

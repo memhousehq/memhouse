@@ -2661,7 +2661,7 @@ impl Store for PgStore {
         // update of the held record (a counted repeat) moves it behind its rejected repeats.
         Ok(sqlx::query_scalar(
             "SELECT id FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' \
-             ORDER BY CASE status WHEN 'committed' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1",
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN metadata->>'rejected_for' IS NULL THEN 2 ELSE 3 END, created_at, id LIMIT 1",
         )
         .bind(tenant)
         .bind(subject)
@@ -3453,7 +3453,7 @@ impl Store for PgStore {
 
     async fn principal_put(&self, p: &memhouse_core::identity::Principal) -> anyhow::Result<()> {
         // Under the tenant's lock, which a policy commit holds while it reads an agent's team
-        // again and writes (`PolicyCommit::if_team`): a change of team is whole before that
+        // again and writes (`PolicyCommit::if_teams`): a change of team is whole before that
         // read or after that commit, never between the two. The lock is the first thing this
         // transaction takes and the statement below takes no other, so the order of locks is
         // the one every other holder uses (`template::tenant_lock`).
@@ -4130,10 +4130,10 @@ impl Store for PgStore {
                 return Err(memhouse_core::policy::layers_changed());
             }
         }
-        // The agent's team, read again here, under the tenant's lock: `principal_put` takes
+        // The agents' teams, read again here, under the tenant's lock: `principal_put` takes
         // the same lock, so an update of the principal is whole before this read or waits
         // until this transaction ends, and the activation is written under the team read.
-        if let Some((principal, expected)) = &c.if_team {
+        for (principal, expected) in &c.if_teams {
             let stored: Option<Option<String>> =
                 sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(principal).bind(tenant).fetch_optional(&mut *tx).await?;
             if !memhouse_core::policy::team_is(stored.flatten().as_deref(), expected.as_deref()) {

@@ -17,6 +17,7 @@ import io
 import re
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -110,7 +111,32 @@ def self_test():
             found = []
             check(what, wrap({**clean, **files}), found)
             assert found, f"{what} was not found"
+    # A file that is not in an archive is judged by its path as well.
+    with tempfile.TemporaryDirectory() as d:
+        loose = Path(d, "ee", "Cargo.toml")
+        loose.parent.mkdir()
+        loose.write_bytes(b"")
+        for given in (d, str(loose)):
+            assert scan([given]), given
     print("open_source_only: self-test ok")
+
+
+def scan(args):
+    """What is not open source in the files and directories given."""
+    # Each file with the path it is judged by: as given, or as it lies in the directory given.
+    files = []
+    for a in map(Path, args):
+        files += [(f, f.relative_to(a)) for f in sorted(a.rglob("*")) if f.is_file()] if a.is_dir() else [(a, a)]
+    # A directory that is empty because a step before this one failed is not a release that passed.
+    if not files:
+        raise SystemExit("open_source_only: no artefact to check")
+    found = []
+    for f, path in files:
+        if MEMBER.search(path.as_posix()):
+            found.append(f"{f}: is from ee/")
+        check(str(f), f.read_bytes(), found)
+    print(f"open_source_only: read {len(files)} file(s)")
+    return found
 
 
 def main(args):
@@ -118,20 +144,12 @@ def main(args):
         return self_test()
     if not args or any(a.startswith("-") for a in args):
         raise SystemExit("usage: scripts/release/open_source_only.py <file or directory>... | --self-test")
-    files = []
-    for a in map(Path, args):
-        files += sorted(f for f in a.rglob("*") if f.is_file()) if a.is_dir() else [a]
-    # A directory that is empty because a step before this one failed is not a release that passed.
-    if not files:
-        raise SystemExit("open_source_only: no artefact to check")
-    found = []
-    for f in files:
-        check(str(f), f.read_bytes(), found)
+    found = scan(args)
     for line in found:
         print(f"open_source_only: {line}", file=sys.stderr)
     if found:
         raise SystemExit(1)
-    print(f"open_source_only: {len(files)} artefact(s) hold nothing from ee/")
+    print("open_source_only: nothing in them is from ee/")
 
 
 if __name__ == "__main__":

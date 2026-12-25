@@ -86,8 +86,8 @@ pub(crate) struct Inherited {
     pub policy: CompiledPolicy,
     /// As [`LayerCheck::layers`].
     pub layers: Vec<(String, PolicyBase)>,
-    /// As [`LayerCheck::member`].
-    pub member: Option<(String, Option<String>)>,
+    /// As [`LayerCheck::teams`].
+    pub teams: Vec<(String, Option<String>)>,
 }
 
 /// A spec compiled for its layer, as the layers stand: everything here is from one read of
@@ -107,16 +107,17 @@ pub(crate) struct LayerCheck {
     /// layer's active version (and, for an agent, its team's) merged over it. The regression
     /// gate's reference (QUAL-05). Absent when the spec does not compile on its own.
     pub running: Option<CompiledPolicy>,
-    /// For an agent's layer: the agent's principal id and its team as the check read it
-    /// ([`team_id`]; none: no team, or no stored principal). The team decides which layer
-    /// is above the agent's, so the commit is held to it (`PolicyCommit::if_team`).
-    pub member: Option<(String, Option<String>)>,
+    /// Every principal whose team the check read, with that team ([`team_id`]; none: no team, or
+    /// no stored principal): the agent of an agent's layer, and for a team's layer the agent of
+    /// every active one. The team decides which layer is above the agent's, and so what the
+    /// approver is asked about: the commit is held to it (`PolicyCommit::if_teams`).
+    pub teams: Vec<(String, Option<String>)>,
 }
 
 impl LayerCheck {
     /// A spec that does not compile on its own: nothing was read.
     pub(crate) fn failed(violations: Vec<Violation>) -> LayerCheck {
-        LayerCheck { compiled: None, violations, conflicts: vec![], layers: vec![], running: None, member: None }
+        LayerCheck { compiled: None, violations, conflicts: vec![], layers: vec![], running: None, teams: vec![] }
     }
 
     /// The settings of lower layers the spec makes void for callers that are under both
@@ -300,15 +301,15 @@ impl<'e> Layers<'e> {
         }
         audit.push(policy_event(approver, "policy.approve", detail));
         // The approval, the activation and their audit events, or nothing: written only while the
-        // layers are what the check above read, each by the activation it was read under, this
-        // layer's activation is the one the gate compared with, and, for an agent's layer, the
-        // agent is in the team the check found it in. If any changed, the approver runs the
+        // layers are what the check above read, each by the activation it was read under, this layer's
+        // activation is the one the gate compared with, and every agent the check asked the team of is
+        // still in that team. If any changed, the approver runs the
         // command again.
         let commit = PolicyCommit {
             gate,
             if_last: Some(last),
             if_layers: Some(check.layers),
-            if_team: check.member,
+            if_teams: check.teams,
             audit,
             ..PolicyCommit::new(tenant, &layer.key(), LayerChange::Approve { version }, approver, &compiled.version)
         };
@@ -342,13 +343,13 @@ impl<'e> Layers<'e> {
                 None => return Err(error::invalid("there is no earlier policy to roll back to")),
             },
         };
-        let (compiled, conflicts, read, member) = match target {
+        let (compiled, conflicts, read, teams) = match target {
             // What the layer's callers run under without it: the layers above, as read here. The
             // commit is held to that read, so the policy answered and audited is the one that runs
             // once it is written.
             PolicyTarget::Default => {
                 let i = self.layer_without(tenant, layer).await?;
-                (i.policy, vec![], i.layers, i.member)
+                (i.policy, vec![], i.layers, i.teams)
             }
             PolicyTarget::Version(n) => {
                 let rec = self
@@ -364,7 +365,7 @@ impl<'e> Layers<'e> {
                 }
                 let check = self.layer_check(tenant, &stored(&rec)?, Some(n)).await?;
                 match check.compiled {
-                    Some(c) if check.violations.is_empty() => (c, check.conflicts, check.layers, check.member),
+                    Some(c) if check.violations.is_empty() => (c, check.conflicts, check.layers, check.teams),
                     _ => {
                         self.refused(tenant, by, Some(n), "does_not_compile", layer, (&check.violations, &check.conflicts)).await;
                         return Err(error::invalid(format!(
@@ -390,7 +391,7 @@ impl<'e> Layers<'e> {
         let commit = PolicyCommit {
             if_last: Some(last),
             if_layers: Some(read),
-            if_team: member,
+            if_teams: teams,
             audit: vec![policy_event(by, "policy.rollback", detail)],
             ..PolicyCommit::new(tenant, &layer.key(), change, by, &compiled.version)
         };
@@ -475,7 +476,7 @@ impl<'e> Layers<'e> {
         let org = find(&active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
         let me = Link { label: layer.label(), spec, version, mode: Mode::Candidate };
         let (mut conflicts, mut violations): (Vec<PolicyConflict>, Vec<Violation>) = (vec![], vec![]);
-        let mut member = None;
+        let mut teams = vec![];
         let mut mine = |problems: &[Problem]| {
             for p in problems.iter().filter(|p| p.label == me.label) {
                 violations.extend(p.violations.iter().cloned());
@@ -506,7 +507,9 @@ impl<'e> Layers<'e> {
                 // override in another agent's layer is reported and recorded as `potential`.
                 for a in &active {
                     let Layer::Agent(id) = &a.layer else { continue };
-                    let member = principal_team(self.engine, tenant, id).await?.as_deref() == Some(t.as_str());
+                    let team = principal_team(self.engine, tenant, id).await?;
+                    let member = team.as_deref() == Some(t.as_str());
+                    teams.push((id.clone(), team));
                     let label = a.layer.label();
                     let links = [Link { mode: Mode::Active, ..me.clone() }, a.link(Mode::Active)];
                     for mut c in effective(cfg, tenant, org, &links).conflicts.into_iter().filter(|c| (c.upper == me.label || c.upper == COMBINED) && c.lower == label) {
@@ -524,7 +527,7 @@ impl<'e> Layers<'e> {
             }
             Layer::Agent(id) => {
                 let team = principal_team(self.engine, tenant, id).await?;
-                member = Some((id.clone(), team.clone()));
+                teams.push((id.clone(), team.clone()));
                 let over = team.as_ref().and_then(|t| find(&active, &Layer::Team(t.clone())));
                 let links: Vec<Link<'_>> = over.map(|t| t.link(Mode::Active)).into_iter().chain([me.clone()]).collect();
                 let eff = effective(cfg, tenant, org, &links);
@@ -548,7 +551,7 @@ impl<'e> Layers<'e> {
         }
         let mut seen = std::collections::HashSet::new();
         violations.retain(|v| seen.insert((v.path.clone(), v.message.clone())));
-        Ok(LayerCheck { compiled: Some(compiled), violations, conflicts, layers, running: Some(running), member })
+        Ok(LayerCheck { compiled: Some(compiled), violations, conflicts, layers, running: Some(running), teams })
     }
 
     /// A team's or agent's spec compiled over the layers above it, or its violations as an error.
@@ -565,16 +568,16 @@ impl<'e> Layers<'e> {
     /// command that answers with the policy holds its commit to them.
     async fn layer_without(&self, tenant: &str, layer: &Layer) -> anyhow::Result<Inherited> {
         let active = layers_now(self.engine, tenant, Some(layer)).await?;
-        let (team, member) = match layer {
+        let (team, teams) = match layer {
             Layer::Agent(id) => {
                 let team = principal_team(self.engine, tenant, id).await?;
-                (team.clone(), Some((id.clone(), team)))
+                (team.clone(), vec![(id.clone(), team)])
             }
             // A team's callers without its layer run the tenant's policy (and each its own
             // layer, which is not this layer's).
-            _ => (None, None),
+            _ => (None, vec![]),
         };
-        Ok(Inherited { policy: chain(&self.engine.cfg, tenant, &active.layers, team.as_deref(), None).policy, layers: active.bases, member })
+        Ok(Inherited { policy: chain(&self.engine.cfg, tenant, &active.layers, team.as_deref(), None).policy, layers: active.bases, teams })
     }
 
     /// What a team's or agent's callers run under now, and a warning when the layer is not

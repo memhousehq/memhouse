@@ -326,7 +326,7 @@ pub(crate) fn policy_active_bases_in(c: &Connection, tenant: &str) -> anyhow::Re
 }
 
 /// The team of a principal of the tenant as stored (`None`: no such principal of the
-/// tenant, or it has no team), for a commit's `if_team`.
+/// tenant, or it has no team), for a commit's `if_teams`.
 pub(crate) fn principal_team_in(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<Option<String>> {
     Ok(first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [id, tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?.flatten())
 }
@@ -769,7 +769,7 @@ impl Store for SqliteStore {
         first(
             &self.read(),
             "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' \
-             ORDER BY CASE status WHEN 'committed' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1",
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN json_extract(metadata, '$.rejected_for') IS NULL THEN 2 ELSE 3 END, created_at, id LIMIT 1",
             [tenant, subject, hash],
             |r| uuid_of(&r.get::<_, String>(0)?),
         )
@@ -1849,11 +1849,11 @@ impl Store for SqliteStore {
                 return Err(memhouse_core::policy::layers_changed());
             }
         }
-        // The agent's team, read again here. This connection holds the database's one
+        // The agents' teams, read again here. This connection holds the database's one
         // write lock from the transaction's first statement, so no principal update can
         // land between this read and the commit: the read is of the team the activation
         // is written under.
-        if let Some((principal, expected)) = &c.if_team {
+        for (principal, expected) in &c.if_teams {
             if !memhouse_core::policy::team_is(principal_team_in(&tx, tenant, principal)?.as_deref(), expected.as_deref()) {
                 return Err(memhouse_core::policy::team_changed(principal));
             }

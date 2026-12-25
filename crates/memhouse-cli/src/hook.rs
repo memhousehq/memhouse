@@ -492,7 +492,8 @@ fn our_command(command: &str) -> bool {
     // Only the options `command_line` writes, each with its value: a line with any other
     // (`--path`, `--timeout-ms`) was edited by hand and is the user's.
     let generated = |options: &[String]| options.chunks(2).all(|o| matches!(o, [flag, _] if matches!(flag.as_str(), "--format" | "--key-file" | "--subject")));
-    matches!(name, "memhouse" | "memhouse.exe")
+    // `memhouse-ee` is this program with the commercial features: it installs the same hooks.
+    matches!(name.strip_suffix(".exe").unwrap_or(name), "memhouse" | "memhouse-ee")
         && matches!(rest, [hook, which, options @ ..] if hook == "hook" && matches!(which.as_str(), "file-opened" | "file-edited" | "prompt-sent" | "turn-ended") && generated(options))
 }
 
@@ -634,6 +635,7 @@ mod tests {
         // Another program's hook with the same words is the user's, and stays.
         root["hooks"]["PostToolUse"].as_array_mut().unwrap().push(json!({"matcher": "Read", "hooks": [{"type": "command", "command": "mytool hook file-opened --all"}]}));
         assert!(our_command("'/opt/my tools/memhouse' --config /c hook file-opened --key-file /k") && our_command("C:\\bin\\memhouse.exe hook file-edited"));
+        assert!(our_command("/bin/memhouse-ee hook prompt-sent --key-file /k") && our_command("C:\\bin\\memhouse-ee.exe hook file-edited"));
         assert!(!our_command("mytool hook file-opened") && !our_command("/bin/memhouse-wrapper hook file-opened") && !our_command("/bin/memhouse mcp"));
         // Ours with a command of the user's attached is the user's: never replaced.
         for theirs in [
