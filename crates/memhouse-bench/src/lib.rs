@@ -245,6 +245,11 @@ pub struct RunArgs {
     pub enrich: bool,
     #[arg(long, default_value = "qwen/qwen3.7-flash")]
     pub enrich_model: String,
+    /// openai, or chatgpt: extract on your own ChatGPT plan, like `--llm-provider chatgpt`. Give a
+    /// model of the plan with `--enrich-model`; `--plan-calls-per-hour` holds it back too. The
+    /// answers are kept, so a run that met the plan's limit goes on where it stopped
+    #[arg(long, default_value = "openai", value_parser = ["openai", "chatgpt"])]
+    pub enrich_provider: String,
     #[arg(long, default_value_t = 8)]
     pub enrich_workers: usize,
     /// Stop enrichment LLM calls once they have cost this much (USD)
@@ -550,6 +555,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         if let Some(b) = &args.llm_base_url {
             cfg.enrich.llm.base_url = b.clone();
         }
+        if args.enrich_provider == memhouse_core::harness::CHATGPT {
+            anyhow::ensure!(args.enrich_large_model.is_none(), "--enrich-provider chatgpt goes without --enrich-large-model, which asks an API");
+            cfg.enrich.llm.provider = args.enrich_provider.clone();
+            cfg.enrich.llm.subscription.max_calls_per_hour = args.plan_calls_per_hour;
+        }
         cfg.enrich.workers = args.enrich_workers;
         cfg.enrich.max_cost_usd = args.enrich_max_cost_usd;
         if let Some(large) = &args.enrich_large_model {
@@ -735,7 +745,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
             answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
-            enrich_model: args.enrich.then(|| args.enrich_model.clone()),
+            enrich_model: args.enrich.then(|| if args.enrich_provider == "openai" { args.enrich_model.clone() } else { format!("{}:{}", args.enrich_provider, args.enrich_model) }),
             host: host_info(),
         },
         results: None,

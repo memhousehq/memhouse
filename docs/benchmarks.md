@@ -484,7 +484,8 @@ Rules for these runs, fixed on 23 December 2026 before the first of them:
 
 A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-6-luna
 --judge-model gpt-6-luna`, after `memhouse enrich use chatgpt`. It shares the plan's limits with
-your own work; `--plan-calls-per-hour` holds it back. Such a run compares MemHouse with itself,
+your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provider chatgpt
+--enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
 not with results published for GPT-4o.
 
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
