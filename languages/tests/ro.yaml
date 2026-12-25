@@ -77,3 +77,5 @@ conversations:
           - {q: "Ce s-a întâmplat cu tichetul #4521 și factura INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Câte concerte am văzut anul acesta?", list: true}
           - {q: "Enumeră restaurantele pe care le-am încercat.", list: true}
+          - {q: "Care sunt restaurantele pe care le-am încercat?", list: true}
+          - {q: "Care este culoarea mașinii mele?", list: false}

@@ -75,3 +75,5 @@ conversations:
           - {q: "Kas nutiko kreipiniui #4521 ir sąskaitai INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Kiek koncertų šiemet aplankiau?", list: true}
           - {q: "Kuriuos restoranus išbandžiau?", list: true}
+          - {q: "Kokius restoranus išbandžiau?", list: true}
+          - {q: "Kokia mano automobilio spalva?", list: false}

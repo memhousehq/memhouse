@@ -75,3 +75,6 @@ conversations:
           - {q: "Wat is er gebeurd met ticket #4521 en factuur INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Hoeveel concerten heb ik dit jaar bezocht?", list: true}
           - {q: "Welke restaurants heb ik geprobeerd?", list: true}
+          - {q: "Welke musea heb ik bezocht?", list: true}
+          - {q: "Welke auto's heb ik gehad?", list: true}
+          - {q: "Welke kleur heeft mijn auto?", list: false}

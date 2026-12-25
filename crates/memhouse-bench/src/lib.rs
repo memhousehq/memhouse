@@ -686,6 +686,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_model: qa.as_ref().map(|q| q.answer.id()),
             judge_model: qa.as_ref().map(|q| q.judge.id()),
             answer_k: qa.as_ref().map(|q| q.answer_k),
+            evidence_k: args.evidence.then_some(args.answer_k),
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),

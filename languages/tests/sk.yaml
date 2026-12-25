@@ -75,3 +75,5 @@ conversations:
           - {q: "Čo sa stalo s tiketom #4521 a faktúrou INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Koľko koncertov som tento rok navštívil?", list: true}
           - {q: "Vymenuj reštaurácie, ktoré som vyskúšal.", list: true}
+          - {q: "Ktoré reštaurácie som vyskúšal?", list: true}
+          - {q: "Ktoré mesto mám najradšej?", list: false}

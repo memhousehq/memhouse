@@ -29,6 +29,9 @@ pub struct RunConfig {
     pub answer_model: Option<String>,
     pub judge_model: Option<String>,
     pub answer_k: Option<usize>,
+    /// `--evidence`: how many of the best-ranked excerpts the comparison starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_k: Option<usize>,
     #[serde(default)]
     pub answer_prompt: Option<u8>,
     #[serde(default)]
@@ -163,8 +166,9 @@ pub fn markdown(s: &Summary) -> String {
             let _ = writeln!(o, "## Evidence for count and list questions\n");
             let _ = writeln!(
                 o,
-                "{} questions. The labelled evidence messages that the best-ranked excerpts hold, and what each way of adding excerpts within the same extra tokens makes of it.\n",
-                base.n
+                "{} questions. The labelled evidence messages that the {}best-ranked excerpts hold (`base`), and what each way of adding excerpts within the same extra tokens makes of it.\n",
+                base.n,
+                c.evidence_k.map(|k| format!("{k} ")).unwrap_or_default()
             );
             let _ = writeln!(o, "| | evidence held | all of it held |\n|---|---|---|");
             for (k, share) in a.retrieval.iter() {

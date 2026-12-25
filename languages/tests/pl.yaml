@@ -75,3 +75,5 @@ conversations:
           - {q: "Co się stało ze zgłoszeniem #4521 i fakturą INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Ile koncertów odwiedziłem w tym roku?", list: true}
           - {q: "Wymień restauracje, które wypróbowałem.", list: true}
+          - {q: "Które restauracje wypróbowałem?", list: true}
+          - {q: "Które miasto lubię najbardziej?", list: false}

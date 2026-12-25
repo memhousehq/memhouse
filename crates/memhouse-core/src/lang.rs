@@ -565,13 +565,22 @@ impl Check {
     /// `\b(?:a|b)\b`, or nothing for an empty list.
     fn word_group(&mut self, path: &str, list: &[String]) -> Option<Regex> {
         let ok = self.patterns(path, list);
-        (!ok.is_empty()).then(|| Regex::new(&format!(r"(?i)\b(?:{})\b", ok.join("|"))).ok()).flatten()
+        self.joined(path, &ok, |all| format!(r"(?i)\b(?:{all})\b"))
     }
 
     /// `a|b`, each a whole expression.
     fn any(&mut self, path: &str, list: &[String]) -> Option<Regex> {
         let ok = self.patterns(path, list);
-        (!ok.is_empty()).then(|| Regex::new(&format!("(?i){}", ok.join("|"))).ok()).flatten()
+        self.joined(path, &ok, |all| format!("(?i){all}"))
+    }
+
+    /// Patterns that are valid one by one can fail together (two groups of one name): that is
+    /// a problem of the pack, not a rule that never matches.
+    fn joined(&mut self, path: &str, ok: &[String], whole: impl Fn(String) -> String) -> Option<Regex> {
+        if ok.is_empty() {
+            return None;
+        }
+        Regex::new(&whole(ok.join("|"))).map_err(|e| self.err(path, format!("the patterns are not valid together: {}", e.to_string().lines().last().unwrap_or("").trim()))).ok()
     }
 
     /// Templates as one expression. `allowed` lists the placeholders a template may use.
@@ -1242,6 +1251,9 @@ mod tests {
         // A pattern that matches everything.
         let e = Pack::parse(&minimal("[injection]\noverride = [\"(?:ignore)?\"]"), "x.toml").unwrap_err();
         assert!(e.to_string().contains("matches empty text"), "{e}");
+        // Valid one by one and not together: refused, not a rule that is silently off.
+        let e = Pack::parse(&minimal("[query]\nlist = [\"(?P<n>how many)\", \"(?P<n>which)\"]"), "x.toml").unwrap_err();
+        assert!(e.to_string().contains("query.list: the patterns are not valid together"), "{e}");
         // Wrong format, code, placeholder, list length.
         assert!(Pack::parse(&minimal("").replace("format = 1", "format = 2"), "x.toml").unwrap_err().to_string().contains("not supported"));
         assert!(Pack::parse(&minimal("").replace("\"xx\"", "\"English\""), "x.toml").unwrap_err().to_string().contains("not a language code"));

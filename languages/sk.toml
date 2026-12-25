@@ -362,7 +362,7 @@ year = ["rok(?:a|u|y|ov|om|mi|och)?"]
 # Questions whose answer is a count or a list.
 list = [
   "koľko(?:krát)?", "celkovo", "dokopy", "všetk(?:y|ých|o|a)", "všetci", "ktorí", "ktorých",
-  "vymenuj",
+  "vymenuj", "^ktoré\\s+(?:sú|\\p{L}+[eyáéia])",
 ]
 or = ["alebo", "či"]
 or_not = ["alebo nie", "či nie", "alebo ani"]

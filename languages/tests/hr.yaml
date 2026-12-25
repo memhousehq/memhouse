@@ -75,3 +75,5 @@ conversations:
           - {q: "Što se dogodilo s tiketom #4521 i računom INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Koliko sam koncerata posjetio ove godine?", list: true}
           - {q: "Nabroji restorane koje sam isprobao.", list: true}
+          - {q: "Koje restorane sam isprobao?", list: true}
+          - {q: "Koje je boje moj auto?", list: false}

@@ -239,7 +239,7 @@ Two kinds of list appear:
 | `[query]` | `or`, `or_not` | words | "the A or the B"; "or not" |
 | | `between` | patterns, whole | two groups: "between (A) and (B)" |
 | | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles, also dropped from the name of a term (one that ends with an apostrophe or a hyphen, such as `l['’]`, is joined to its noun) |
-| | `list` | patterns | a question that contains one asks for a count or a list ("how many", "in total") |
+| | `list` | patterns | a question that contains one asks for a count or a list ("how many", "in total"). They are joined as `\b(?:a\|b)\b`, so a match begins and ends at a word: `how many\?` never matches at the end of a question, `how many` does. `^` ties a pattern to the start of the question, where a word such as "which" is not a relative pronoun |
 | `[injection]` | `override`, `role_hijack`, `system_prompt`, `memory_directive`, `tool_directive` | patterns, whole | |
 
 Statement markers are joined as `\b(?:a|b|c)\b` and read in this order: speculation,
@@ -253,8 +253,8 @@ lower-cased question, between word boundaries. German: `ago = ["vor\\s+{num}\\s+
 "Whole" patterns are used as written; they carry their own word boundaries.
 
 Packs are validated and compiled once, at start. A pack is refused when it is not valid TOML,
-has an unknown key, a pattern that does not compile or that matches empty text (it would match
-everything), no speculation or plan markers, a template with an unknown placeholder, or the
+has an unknown key, a pattern that does not compile, alone or joined with the others of its list, or that
+matches empty text (it would match everything), no speculation or plan markers, a template with an unknown placeholder, or the
 wrong number of weekdays or months.
 
 ## Writing and testing a pack

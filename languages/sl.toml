@@ -358,6 +358,7 @@ year = ["let(?:o|a|u|om|oma|i|ih)?"]
 # Questions whose answer is a count or a list.
 list = [
   "koliko(?:krat)?", "skupno", "vs[ei]\\s+(?:moj[ei]|naš[ei])", "vseh", "katerih", "naštej",
+  "^kater[iea]\\s+so", "^katere\\s+\\p{L}{5,}e",
 ]
 or = ["ali"]
 or_not = ["ali ne", "ali pa ne"]

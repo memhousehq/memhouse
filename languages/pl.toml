@@ -373,7 +373,7 @@ year = ["rok(?:u|iem)?", "lat(?:a|ami|ach)?"]
 # Questions whose answer is a count or a list.
 list = [
   "ile", "ilu", "łącznie", "w\\s+sumie", "wszystki(?:e|ch|mi)", "wszyscy", "którzy", "których",
-  "którymi", "wymień",
+  "którymi", "wymień", "^które\\s+(?:są|\\p{L}+[eyai])",
 ]
 or = ["czy", "albo", "lub"]
 or_not = ["czy nie", "albo nie", "lub nie"]

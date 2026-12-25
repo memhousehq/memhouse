@@ -75,3 +75,5 @@ conversations:
           - {q: "Kas notika ar pieteikumu #4521 un rēķinu INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Cik koncertu es šogad apmeklēju?", list: true}
           - {q: "Kurus restorānus esmu izmēģinājis?", list: true}
+          - {q: "Cik man ir bērnu?", list: true}
+          - {q: "Kāda ir manas automašīnas krāsa?", list: false}

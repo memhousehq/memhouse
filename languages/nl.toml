@@ -394,7 +394,7 @@ year = ["jaar", "jaren"]
 [query]
 # Questions whose answer is a count or a list.
 list = [
-  "hoeveel", "hoe vaak", "in totaal", "alle", "welke\\s+\\p{L}+(?:en|s)",
+  "hoeveel", "hoe vaak", "in totaal", "alle", "welke\\s+\\p{L}+(?:en|a|['’]?s)",
 ]
 or = ["of"]
 or_not = ["of niet"]

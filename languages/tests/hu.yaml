@@ -75,3 +75,5 @@ conversations:
           - {q: "Mi történt a #4521 jeggyel és az INV2024-77 számlával?", ids: ["4521", "inv2024-77"]}
           - {q: "Hány koncerten voltam idén?", list: true}
           - {q: "Melyek azok az éttermek, amelyeket kipróbáltam?", list: true}
+          - {q: "Mely éttermeket próbáltam ki?", list: true}
+          - {q: "Melyik a kedvenc városom?", list: false}

@@ -75,3 +75,5 @@ conversations:
           - {q: "X'ġara bit-tikit #4521 u bil-fattura INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "Kemm-il kunċert attendejt din is-sena?", list: true}
           - {q: "Elenka r-ristoranti kollha li ppruvajt.", list: true}
+          - {q: "Liema ristoranti ppruvajt?", list: true}
+          - {q: "Liema kulur hija l-karozza tiegħi?", list: false}

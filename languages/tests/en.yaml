@@ -73,3 +73,6 @@ conversations:
           - {q: "What happened to ticket #4521 and invoice INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "How many concerts did I go to this year?", list: true}
           - {q: "List all the restaurants I have tried.", list: true}
+          - {q: "Which books did Alice read?", list: true}
+          - {q: "Which books has she read?", list: true}
+          - {q: "What is Alice's phone number?", list: false}

@@ -414,6 +414,7 @@ year = ["an", "ani", "anul", "anii"]
 # Questions whose answer is a count or a list.
 list = [
   "c[âa][țţt]i", "c[âa]te", "[îi]n\\s+total", "to[țţt]i", "toate", "enumer[ăa]",
+  "care\\s+(?:sunt|erau|au\\s+fost)",
 ]
 or = ["sau", "ori"]
 or_not = ["sau nu"]

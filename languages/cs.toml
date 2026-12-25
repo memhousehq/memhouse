@@ -358,7 +358,7 @@ year = ["rok(?:u|y|ů|em)?", "roce", "let(?:y|ech)?", "léta"]
 # Questions whose answer is a count or a list.
 list = [
   "kolik(?:rát|a|ati)?", "celkem", "dohromady", "všechn[yoa]", "všech", "kteří", "kterých",
-  "vyjmenuj",
+  "vyjmenuj", "^které\\s+(?:jsou|\\p{L}+[eyéěií])",
 ]
 or = ["nebo", "anebo", "či"]
 or_not = ["nebo ne", "či ne", "nebo ani"]

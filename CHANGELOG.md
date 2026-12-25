@@ -514,7 +514,10 @@ path from 0.x data other than export and import.
   a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
   question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
   off by default) a recall that names no `k` returns that many more memories for such a
-  question.
+  question. `memhouse recall` without `-k` now takes the policy's `default_k` too, where it
+  always asked for 10.
+- A language pack whose patterns are valid one by one but not joined (two groups of one name) is
+  refused with the name of the list; the rule was silently off before.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

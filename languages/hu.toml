@@ -363,7 +363,7 @@ year = ["év(?:vel|ben|et|ig|ek|ekben)?"]
 [query]
 # Questions whose answer is a count or a list.
 list = [
-  "hány\\p{L}*", "mennyi", "összesen", "az\\s+összes", "melyek\\p{L}*", "kik", "sorold\\s+fel",
+  "hány\\p{L}*", "mennyi", "összesen", "az\\s+összes", "mely(?:ek\\p{L}*)?", "kik", "sorold\\s+fel",
 ]
 or = ["vagy"]
 or_not = ["vagy nem", "vagy sem"]

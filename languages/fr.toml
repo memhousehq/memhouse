@@ -319,7 +319,7 @@ year = ["ans?", "années?"]
 [query]
 # Questions whose answer is a count or a list.
 list = [
-  "combien d(?:e|['’])", "au total", "en tout", "tou(?:s|tes)\\s+(?:les|mes|nos)", "quel(?:s|les)",
+  "combien", "au total", "en tout", "tou(?:s|tes)\\s+(?:les|mes|nos)", "quel(?:s|les)",
   "lesquel(?:le)?s", "énumère",
 ]
 or = ["ou"]

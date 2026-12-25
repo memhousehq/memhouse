@@ -356,7 +356,7 @@ year = ["gad(?:s|a|u|i|iem|ā|os)?"]
 [query]
 # Questions whose answer is a count or a list.
 list = [
-  "cik\\s+(?:daudz\\p{L}*|reižu|reizes|\\p{L}+u)", "pavisam", "vis(?:i|as|us|os|ās)",
+  "cik\\s+(?:daudz\\p{L}*|reižu|reizes|(?:\\p{L}+\\s+){0,3}\\p{L}+u)", "pavisam", "vis(?:i|as|us|os|ās)",
   "kur(?:i|us|os|ās|iem|ām)", "uzskaiti",
 ]
 or = ["vai"]

@@ -390,7 +390,8 @@ year = ["met(?:ai|us|ų|ais)"]
 # Questions whose answer is a count or a list.
 list = [
   "kiek", "iš\\s+viso", "vis(?:i|os|us|as|ų)",
-  "kur(?:ie|ios|iuos|iuose|iose|iais|iomis|ių|iems|ioms)", "išvardy?[ik]\\p{L}*",
+  "kur(?:ie|ios|iuos|iuose|iose|iais|iomis|ių|iems|ioms)", "kok(?:ie|ius|ias|iuos|iuose|iose|iais|iomis|ių|iems|ioms)",
+  "išvardy?[ik]\\p{L}*",
 ]
 or = ["ar", "arba"]
 or_not = ["ar ne"]

@@ -348,7 +348,8 @@ year = ["jahr(?:e|en|es)?"]
 [query]
 # Questions whose answer is a count or a list.
 list = [
-  "wie\\s*viele?", "wie oft", "insgesamt", "alle (?:meine|unsere|die)[nr]?", "sämtliche[nr]?",
+  "wie\\s*viel(?:e[nr]?)?", "wie oft", "insgesamt", "alle[nr]?\\s+\\p{L}{3,}", "sämtliche[nr]?",
+  "welchen?\\s+\\p{L}+(?:en|er|s)", "welche\\s+\\p{L}+e\\s+(?:habe|haben|sind|waren)",
 ]
 or = ["oder"]
 or_not = ["oder nicht"]

@@ -349,6 +349,7 @@ year = ["años?"]
 # Questions whose answer is a count or a list.
 list = [
   "cu[aá]nt[oa]s", "en total", "cu[aá]les", "tod[oa]s\\s+(?:los|las|mis|nuestr[oa]s)", "enumera",
+  "qué\\s+\\p{L}{2,}[aeo]s",
 ]
 or = ["o", "u"]
 or_not = ["o no"]

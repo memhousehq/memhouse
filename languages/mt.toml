@@ -403,6 +403,7 @@ year = ["sena", "snin", "sen"]
 # Questions whose answer is a count or a list.
 list = [
   "kemm(?:-il)?", "b['’]kollox", "kollha", "elenka",
+  "liema\\s+\\p{L}+(?:i|iet|at)", "x['’]inhuma",
 ]
 or = ["jew"]
 or_not = ["jew le"]

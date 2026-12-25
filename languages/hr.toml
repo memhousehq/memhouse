@@ -336,6 +336,7 @@ year = ["godin(?:a|e|u|i|ama)"]
 # Questions whose answer is a count or a list.
 list = [
   "koliko", "ukupno", "sv[ei]\\s+(?:moj[ei]|naš[ei])", "svih", "kojih", "nabroji",
+  "^koj[ei]\\s+su", "^koje\\s+(?:(?:sam|si|smo|ste)\\s+)?\\p{L}+(?:ove|eve|ane|ene|ele|ice|ige)",
 ]
 or = ["ili"]
 or_not = ["ili ne"]

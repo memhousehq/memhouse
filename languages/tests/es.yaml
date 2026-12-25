@@ -75,3 +75,5 @@ conversations:
           - {q: "¿Qué pasó con el ticket #4521 y la factura INV2024-77?", ids: ["4521", "inv2024-77"]}
           - {q: "¿Cuántos conciertos he visto este año?", list: true}
           - {q: "¿Cuáles son los restaurantes que he probado?", list: true}
+          - {q: "¿Qué restaurantes he probado?", list: true}
+          - {q: "¿Qué es lo que más me gusta?", list: false}

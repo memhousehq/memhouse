@@ -469,26 +469,30 @@ memhouse bench run --dataset longmemeval-s --types multi-session --evidence
 
 ### Counts and lists
 
-23 December 2026, `bge-small-en-v1.5-onnx-Q`, SQLite, no reranker and
+LongMemEval_S 23 December, LoCoMo 25 December 2026, `bge-small-en-v1.5-onnx-Q`, SQLite, no reranker and
 no enrichment. The share of the labelled evidence messages held by the excerpts, in percent with
 95% bootstrap confidence intervals, and in brackets the share of the questions with all of theirs
 held. LongMemEval_S: the 83 questions of its multi-session type that the English pack reads as a
-count or a list; LoCoMo: 56 such questions of all types.
+count or a list; LoCoMo: 158 such questions of all types.
 
 | Excerpts returned | LongMemEval_S | LoCoMo |
 |---|---|---|
-| 10 (the default) | 80.8 [74.7–86.3] (60.2) | 55.2 [44.3–66.1] (41.1) |
-| 15 (`list_extra = 5`) | 90.4 [85.8–94.4] (77.1) | 64.3 [53.4–74.6] (50.0) |
-| 20 (`list_extra = 10`) | 92.9 [88.7–96.2] (83.1) | 68.2 [58.4–76.9] (50.0) |
+| 10 (the default) | 80.8 [74.7–86.3] (60.2) | 47.5 [41.4–53.8] (29.7) |
+| 15 (`list_extra = 5`) | 90.4 [85.8–94.4] (77.1) | 53.3 [47.1–59.6] (34.8) |
+| 20 (`list_extra = 10`) | 92.9 [88.7–96.2] (83.1) | 57.9 [51.8–64.1] (38.6) |
 
 The other ways to spend the same tokens, added to the 10 best-ranked excerpts:
 
 | Added | LongMemEval_S, +50% / +100% tokens | LoCoMo, +50% / +100% tokens |
 |---|---|---|
-| the next in rank order | 90.0 / 93.6 | 60.6 / 66.4 |
-| the next from the sessions already found | 91.2 / 93.7 | 63.9 / 68.8 |
-| the rounds beside the excerpts | 85.0 / 85.9 | 63.3 / 63.6 |
-| the best of other sessions | 82.1 / 82.1 | 57.1 / 58.4 |
+| the next in rank order | 90.0 / 93.6 | 52.7 / 55.9 |
+| the next from the sessions already found | 91.2 / 93.7 | 54.9 / 57.2 |
+| the rounds beside the excerpts | 85.0 / 85.9 | 53.2 / 55.2 |
+| the best of other sessions | 82.1 / 82.1 | 49.6 / 51.6 |
+
+LoCoMo was measured again after the English pack learnt questions about another person ("what
+books has Melanie read"): it read 56 of its questions as a count or a list before. The 83 of
+LongMemEval_S are the same.
 
 The next in rank order and the next from the sessions already found are within each other's
 intervals, so recall takes the simpler one: [`[memory] list_extra`](configuration.md#memory)
