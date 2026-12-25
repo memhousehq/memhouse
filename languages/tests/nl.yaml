@@ -77,4 +77,10 @@ conversations:
           - {q: "Welke restaurants heb ik geprobeerd?", list: true}
           - {q: "Welke musea heb ik bezocht?", list: true}
           - {q: "Welke auto's heb ik gehad?", list: true}
+          - {q: "Welke redenen heb ik opgegeven?", list: true}
+          - {q: "Welke boeken heb ik gelezen?", list: true}
           - {q: "Welke kleur heeft mijn auto?", list: false}
+          - {q: "Welke reden heb ik opgegeven?", list: false}
+          - {q: "Welke keuken heb ik gekozen?", list: false}
+          - {q: "Welke prijs heb ik betaald?", list: false}
+          - {q: "Welke fiets heb ik gekocht?", list: false}

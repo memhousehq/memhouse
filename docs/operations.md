@@ -1016,6 +1016,12 @@ and not joined switched their rule off without a word, and now stop the start. B
 the binary, run the new version's `memhouse lang check <file>` on every pack of your own, also of
 a language that is not enabled, and repair or remove what it refuses.
 
+Prefer to repair a pack that replaces a built-in language. Without your file the built-in pack takes
+over, and the service starts and looks healthy, but your own `[injection]` rules are gone: text that
+only they caught is stored and not quarantined, and restoring the rules later does not go back over
+it. So before clients write again, check with a text that only your rules catch that it is still
+quarantined.
+
 Changing the embedding model is different: see [Changing the embedding model](#changing-the-embedding-model).
 
 ## Changing the embedding model
