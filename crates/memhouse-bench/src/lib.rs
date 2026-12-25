@@ -308,11 +308,26 @@ fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>().trim_matches('_').to_string()
 }
 
+/// The name of an embedding configuration's benchmark database. A local model is known by its
+/// name. One behind an endpoint is not: another deployment may answer to the same name, and the
+/// database keeps the vectors of texts it has seen, so everything that says which vectors these
+/// are goes into the name as a digest. A long name gets one too, instead of its end: Postgres
+/// cuts a name at 63 bytes, and the governance suite appends the names of its scratch databases.
+fn bench_name(e: &memhouse_core::config::EmbeddingConfig) -> String {
+    const LONGEST: usize = 45;
+    let name = format!("memhouse_bench_{}", slug(&format!("{}_{}", e.provider, e.model)));
+    if e.provider == "local" && name.len() <= LONGEST {
+        return name;
+    }
+    let identity = format!("{:?}", (&e.provider, &e.model, &e.base_url, e.dim, &e.passage_prefix));
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes()));
+    format!("{}_{}", name[..name.len().min(LONGEST - 9)].trim_end_matches('_'), &digest[..8])
+}
+
 /// Create (if needed) a dedicated benchmark database next to the user's one, so benchmark data
 /// never mixes with real memories and each embedding model gets its own schema dimension. On
 /// the Lite profile it is another SQLite file, created when it is first opened.
-async fn bench_database(base_url: &str, model: &str) -> anyhow::Result<String> {
-    let db = format!("memhouse_bench_{}", slug(model)).chars().take(60).collect::<String>();
+async fn bench_database(base_url: &str, db: &str) -> anyhow::Result<String> {
     // Lite: a file of its own beside the user's database, in the same private directory.
     if let Some(path) = memhouse_server::sqlite_path(base_url) {
         let bench = path.with_file_name(format!("{db}.db"));
@@ -560,7 +575,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     cfg.database.max_connections = cfg.database.max_connections.max(args.concurrency as u32 * 2 + 4);
     cfg.database.url = match &args.database_url {
         Some(u) => u.clone(),
-        None => bench_database(&cfg.database.url, &format!("{}_{}", cfg.embedding.provider, cfg.embedding.model)).await?,
+        None => bench_database(&cfg.database.url, &bench_name(&cfg.embedding)).await?,
     };
     let mode = match args.mode.as_str() {
         "hybrid" => RetrievalMode::Hybrid,
@@ -901,12 +916,40 @@ mod tests {
 
     #[tokio::test]
     async fn the_lite_benchmark_file_is_never_the_configured_database() {
-        let beside = bench_database("sqlite:/data/memhouse.db", "local_bge-small").await.unwrap();
+        let beside = bench_database("sqlite:/data/memhouse.db", "memhouse_bench_local_bge_small").await.unwrap();
         assert_eq!(beside, "sqlite:/data/memhouse_bench_local_bge_small.db");
-        let e = bench_database(&beside, "local_bge-small").await.unwrap_err().to_string();
+        let e = bench_database(&beside, "memhouse_bench_local_bge_small").await.unwrap_err().to_string();
         assert!(e.contains("the configured database itself"), "{e}");
         // Another model's file beside it is still its own.
-        assert_eq!(bench_database(&beside, "local_other").await.unwrap(), "sqlite:/data/memhouse_bench_local_other.db");
+        assert_eq!(bench_database(&beside, "memhouse_bench_local_other").await.unwrap(), "sqlite:/data/memhouse_bench_local_other.db");
+    }
+
+    #[test]
+    fn a_benchmark_database_is_one_embedding_configurations_own() {
+        let named = |provider: &str, model: &str, base_url: Option<&str>| {
+            bench_name(&memhouse_core::config::EmbeddingConfig { provider: provider.into(), model: model.into(), base_url: base_url.map(Into::into), ..Default::default() })
+        };
+        // The databases of the local models keep the names they have.
+        assert_eq!(named("local", "bge-small-en-v1.5-onnx-Q", None), "memhouse_bench_local_bge_small_en_v1_5_onnx_q");
+        assert_eq!(named("local", "multilingual-e5-small", None), "memhouse_bench_local_multilingual_e5_small");
+        // The same model name at another endpoint, or a name that differs only in what a
+        // database name can't hold or where it would be cut, is another database.
+        let long = "an-organisation/a-very-long-embedding-model-name-v2";
+        let names = [
+            named("openai", "embed", None),
+            named("openai", "embed", Some("http://one/v1")),
+            named("openai", "embed", Some("http://two/v1")),
+            named("openai", "em-bed", None),
+            named("openai", "em_bed", None),
+            named("openai", &format!("{long}.0"), None),
+            named("openai", &format!("{long}.1"), None),
+            named("local", &format!("{long}.0"), None),
+            named("local", &format!("{long}.1"), None),
+        ];
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+        // Room for the suite's scratch databases within the 63 bytes of a Postgres name.
+        assert!(names.iter().all(|n| n.len() <= 45), "{names:?}");
+        assert_eq!(named("openai", "embed", None), named("openai", "embed", None));
     }
 
     /// `--consolidate`: which model gets the conversations, with which key, at which price.
