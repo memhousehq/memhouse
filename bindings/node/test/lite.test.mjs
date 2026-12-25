@@ -34,7 +34,7 @@ const directories = []
 // Set by a test that needs a pipeline worker to be busy: the stand-in fails every request until
 // FAILING ms after the first, then takes `ms` for the next one: `{ ms, arrived(), finished() }`.
 // The write's own task, which close() does not wait for, tries for `wait_timeout_ms` (1 s
-// here), and which attempts are its and which a worker's is a race. After that time only a
+// in that test), and which attempts are its and which a worker's is a race. After that time only a
 // worker is left to make one.
 const FAILING = 1200
 let hold = null
@@ -79,8 +79,8 @@ function directory() {
   return dir
 }
 
-/** A config.toml for a Lite deployment in a new temporary directory. */
-function config() {
+/** A config.toml for a Lite deployment in a new temporary directory, with `more` at its end. */
+function config(more = '') {
   const dir = directory()
   const path = join(dir, 'config.toml')
   writeFileSync(
@@ -96,12 +96,9 @@ base_url = "http://127.0.0.1:${embeddings.address().port}"
 sessions = 1
 max_retries = 0
 
-[intake]
-wait_timeout_ms = 1000
-
 [server]
 api_keys = ["${KEY}"]
-`,
+${more}`,
   )
   return path
 }
@@ -192,7 +189,7 @@ test('close', async () => {
 })
 
 test('closes made at the same time all wait for the workers', async () => {
-  const lite = await Lite.open({ config: config() })
+  const lite = await Lite.open({ config: config('\n[intake]\nwait_timeout_ms = 1000\n') })
   let finished = false
   const busy = new Promise((arrived) => (hold = { ms: 700, arrived, finished: () => (finished = true) }))
   try {

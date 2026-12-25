@@ -30,7 +30,7 @@ def embed(text: str) -> list:
 class Hold:
     """For a test that needs a pipeline worker to be busy: the stand-in fails every request until
     `FAILING` seconds after the first, then takes `seconds` for the next one. The write's own
-    task, which `close()` does not wait for, tries for `wait_timeout_ms` (1 s here), and which
+    task, which `close()` does not wait for, tries for `wait_timeout_ms` (1 s in that test), and which
     attempts are its and which a worker's is a race. After that time only a worker is left to
     make one."""
 
@@ -100,6 +100,15 @@ def clean_environment(monkeypatch):
 
 
 @pytest.fixture
+def short_wait_config(config):
+    """`config`, with a write's own task giving up after 1 s: before `Hold`'s requests stop
+    failing, so the one that is held is a worker's. Every other test keeps the default time."""
+    with open(config, "a") as f:
+        f.write("\n[intake]\nwait_timeout_ms = 1000\n")
+    return config
+
+
+@pytest.fixture
 def config(tmp_path, embeddings_url):
     """A ``config.toml`` for a Lite deployment in ``tmp_path`` (a directory only we can use)."""
     tmp_path.chmod(0o700)
@@ -116,9 +125,6 @@ dim = {DIM}
 base_url = "{embeddings_url}"
 sessions = 1
 max_retries = 0
-
-[intake]
-wait_timeout_ms = 1000
 
 [server]
 api_keys = ["{KEY}"]
