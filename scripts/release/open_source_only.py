@@ -116,17 +116,17 @@ def self_test():
         loose = Path(d, "ee", "Cargo.toml")
         loose.parent.mkdir()
         loose.write_bytes(b"")
-        for given in (d, str(loose)):
+        for given in (d, str(loose.parent), str(loose)):
             assert scan([given]), given
     print("open_source_only: self-test ok")
 
 
 def scan(args):
     """What is not open source in the files and directories given."""
-    # Each file with the path it is judged by: as given, or as it lies in the directory given.
+    # Each file with the path it is judged by: as given, or from the name of the directory given on.
     files = []
     for a in map(Path, args):
-        files += [(f, f.relative_to(a)) for f in sorted(a.rglob("*")) if f.is_file()] if a.is_dir() else [(a, a)]
+        files += [(f, a.resolve().name / f.relative_to(a)) for f in sorted(a.rglob("*")) if f.is_file()] if a.is_dir() else [(a, a)]
     # A directory that is empty because a step before this one failed is not a release that passed.
     if not files:
         raise SystemExit("open_source_only: no artefact to check")
