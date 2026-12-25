@@ -292,7 +292,9 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         problems.push(format!("the answer context should show the reply and resolve nothing in it: {block:?}"));
     }
     // A date the extractor cannot show the user's words for: nothing quoted, or words only the
-    // assistant said. With the date in its text the fact is not stored; without, it has no date.
+    // assistant said. The fact is stored without it, in its text as well; where the sentence
+    // cannot be told without the date ("a ticket for"), it is not stored. A fact about what is
+    // still to come, in the user's words, keeps its day as a plan does.
     let unstated = vec![(
         format!("telescope {token}"),
         serde_json::json!([
@@ -300,20 +302,26 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
             f("The user cleaned the attic in June 2023.", "event", "a month ago", serde_json::json!("2023-06")),
             f("The user found an old sextant.", "event", "last week", serde_json::json!("2023-07-03")),
             f("The user mended the balcony door on 13 July 2023.", "event", "on Thursday", serde_json::json!("2023-07-13")),
+            f("The user holds a ticket for 20 July 2023 to the planetarium.", "fact", "", serde_json::json!("2023-07-20")),
+            f("The user has thesis deadlines in the week of 24 July 2023.", "fact", "in the next two weeks", serde_json::json!("2023-07-24")),
         ]),
     )];
-    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door.");
+    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I hold a ticket to the planetarium. My thesis deadlines are in the next two weeks.");
     exchange(&extracting(base, unstated), subject, "s3", "2023-07-15", &text, Some("So the attic was a month ago, and the sextant last week?")).await?;
     let stored = facts(&e, subject, true).await?;
     let find = |word: &str| stored.iter().find(|m| m.content.contains(word));
-    for word in ["telescope", "attic"] {
-        if let Some(m) = find(word) {
-            problems.push(format!("a fact with a date the user did not state is stored: {:?}", m.content));
+    for word in ["telescope", "attic", "sextant"] {
+        match find(word) {
+            Some(m) if !m.content.contains("2023") && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+            other => problems.push(format!("a fact whose date the user did not state should be stored without it: {:?}", other.map(|m| (&m.content, &m.metadata, m.occurred_at)))),
         }
     }
-    match find("sextant") {
-        Some(m) if m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
-        other => problems.push(format!("a date only the assistant stated was kept: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+    if let Some(m) = find("planetarium") {
+        problems.push(format!("a date the user did not state is stored in a fact's text: {:?}", m.content));
+    }
+    match find("deadlines") {
+        Some(m) if m.metadata["planned_for"] == "2023-07-24" && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+        other => problems.push(format!("a fact about what is still to come: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
     }
     match find("balcony") {
         Some(m) if m.metadata["event_date"] == "2023-07-13" => {}
@@ -373,7 +381,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored",
+        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it",
     ))
 }
 
