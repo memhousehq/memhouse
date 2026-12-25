@@ -5,7 +5,7 @@
 
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::error::{code_of, ErrorCode};
-use memhouse_core::policy::{LayerChange, PolicyCommit};
+use memhouse_core::policy::{LayerChange, PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord, PolicyTarget, StorePolicies};
 use memhouse_core::types::{RecallRequest, RememberRequest};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
@@ -75,4 +75,70 @@ async fn a_tenant_with_layers_is_refused_until_they_are_off() {
     audited.sort_by_key(|l| l.to_string());
     assert_eq!(audited, [json!("agent:agent:bot"), json!("team:support")]);
     assert_eq!(e.recall(ask()).await.unwrap().hits.len(), 1);
+}
+
+/// The store's policies, with a team's layer approved elsewhere just before this engine's commit.
+struct LayerBeforeCommit {
+    inner: StorePolicies,
+    store: Arc<dyn Store>,
+}
+
+#[async_trait::async_trait]
+impl PolicySource for LayerBeforeCommit {
+    async fn propose(&self, p: &PolicyProposal) -> anyhow::Result<PolicySpecRecord> {
+        self.inner.propose(p).await
+    }
+    async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
+        self.inner.spec(tenant, version).await
+    }
+    async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        self.inner.specs(tenant).await
+    }
+    async fn commit(&self, c: &PolicyCommit) -> anyhow::Result<bool> {
+        let version = self.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": T, "team": "support" } }), "h", "eve", None).await?.version;
+        assert!(self.store.policy_commit(&PolicyCommit::new(T, "team:support", LayerChange::Approve { version }, "Eve", "layers-elsewhere")).await?);
+        self.inner.commit(c).await
+    }
+    async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
+        self.inner.active(tenant).await
+    }
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        self.inner.active_layers_at(tenant).await
+    }
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        self.inner.history_in(tenant, layer, limit).await
+    }
+}
+
+/// "No layer is active" is a condition of the commit, not only a check before it: a first layer
+/// activated in between refuses the tenant's policy, which nobody compared with it.
+#[tokio::test]
+async fn a_first_layer_activated_meanwhile_refuses_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(16));
+    store.migrate(16, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.embedding.dim = 16;
+    let mut e = Engine::new(Arc::new(store), embedder, None, cfg);
+    let mut versions = vec![];
+    for _ in 0..3 {
+        versions.push(e.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": T } }), "h", "ada", None).await.unwrap().version);
+    }
+    e.policy_approve(T, versions[0], "Dana").await.unwrap();
+    e.policy_approve(T, versions[1], "Dana").await.unwrap();
+    let plain = e.policy_source.clone();
+    let racing = Arc::new(LayerBeforeCommit { inner: StorePolicies(e.store.clone()), store: e.store.clone() });
+    for back in [None, Some(PolicyTarget::Version(versions[0])), Some(PolicyTarget::Default)] {
+        e.policy_source = racing.clone();
+        let refused = match back {
+            None => e.policy_approve(T, versions[2], "Dana").await,
+            to => e.policy_rollback(T, to, "Dana").await,
+        };
+        let refused = refused.expect_err("the tenant's policy changed over a layer nobody compared it with");
+        assert_eq!(code_of(&refused), ErrorCode::Conflict, "{refused:#}");
+        e.policy_source = plain.clone();
+        assert_eq!(e.policy_status(T).await.unwrap().active, Some(versions[1]));
+        e.policy_drop_layers(T, "Dana").await.unwrap();
+    }
 }

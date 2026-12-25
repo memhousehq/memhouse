@@ -87,12 +87,12 @@ async fn without_layers_nothing_changes() {
     let e = engine(dir.path()).await;
     let default = e.policy_for(T).await.unwrap();
     for actor in [Some(BOT), Some(OTHER), Some("cli"), None] {
-        assert!(Arc::ptr_eq(&e.policy_for_actor(T, actor).await.unwrap(), &default));
+        assert_eq!(e.policy_for_actor(T, actor).await.unwrap().version, default.version);
     }
     activate(&e, &spec("", "[ranking]\nrecency_weight = 0.3")).await;
     let org = e.policy_for(T).await.unwrap();
     assert!(org.version.starts_with("policy-v1-") && org.policy.layers.is_empty());
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some(BOT)).await.unwrap(), &org));
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().version, org.version);
     let s = e.status(T, &Layer::Org).await.unwrap();
     assert!(s.layers.is_empty() && s.layer == "org" && s.status.specs.len() == 1);
     assert!(e.conflicts(T, None).await.unwrap().conflicts.is_empty());
@@ -189,13 +189,13 @@ async fn a_layer_only_tightens_and_binds_its_callers() {
     assert_eq!(rec.conflicts, checked.conflicts);
     assert_eq!(e.layers().version(T, rec.record.version).await.unwrap().conflicts, checked.conflicts);
     // Proposed is not active: the agent still runs the tenant's policy.
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some(BOT)).await.unwrap(), &e.policy_for(T).await.unwrap()));
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().version, e.policy_for(T).await.unwrap().version);
     e.approve(T, rec.record.version, "Dana").await.unwrap();
 
     // The agent under the layer is held to it at once (no wait for the cache), the other is not.
     let (mine, theirs) = (e.policy_for_actor(T, Some(BOT)).await.unwrap(), e.policy_for_actor(T, Some(OTHER)).await.unwrap());
     assert_eq!((mine.policy.write_gate.max_content_chars, theirs.policy.write_gate.max_content_chars), (60, 4000));
-    assert!(Arc::ptr_eq(&theirs, &e.policy_for(T).await.unwrap()));
+    assert_eq!(theirs.version, e.policy_for(T).await.unwrap().version);
     assert!(Arc::ptr_eq(&mine, &e.policy_for_actor(T, Some(BOT)).await.unwrap()), "the merged policy is cached");
     let long = "The customer asked for the invoice to be sent to the billing address on file each month";
     says(e.remember(write(BOT, MemoryKind::Semantic, long)).await, "the limit is 60");
@@ -210,7 +210,7 @@ async fn a_layer_only_tightens_and_binds_its_callers() {
 
     // A rollback of the layer frees the agent again, at once.
     e.rollback(T, &Layer::Agent(BOT.into()), Some(PolicyTarget::Default), "Dana").await.unwrap();
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some(BOT)).await.unwrap(), &e.policy_for(T).await.unwrap()));
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().version, e.policy_for(T).await.unwrap().version);
 }
 
 /// A team's layer applies to the principals of the team, and an agent's own layer over it.
@@ -501,7 +501,7 @@ async fn a_failed_team_lookup_fails_closed_and_is_not_cached() {
     assert_eq!((bot.policy.write_gate.max_content_chars, bot.policy.recall.denied_labels.clone()), (60, vec!["legal".to_string()]));
     says(e.remember(write(BOT, MemoryKind::Semantic, long)).await, "the limit is 60");
     // An actor that is no stored principal has no team, as before, and that is remembered.
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some("cli:ops")).await.unwrap(), &e.policy_for(T).await.unwrap()));
+    assert_eq!(e.policy_for_actor(T, Some("cli:ops")).await.unwrap().version, e.policy_for(T).await.unwrap().version);
 }
 
 /// Finding 4906373787: a `team` or `agent` selector that is given and empty is an invalid
@@ -1132,7 +1132,7 @@ async fn a_team_has_one_form_for_the_running_policy_and_the_reports() {
         e.remember(write("agent:spaced", MemoryKind::Semantic, "The customer asked for the invoice to be sent to the billing address on file each month")).await,
         "the limit is 60",
     );
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some("agent:blank")).await.unwrap(), &org));
+    assert_eq!(e.policy_for_actor(T, Some("agent:blank")).await.unwrap().version, org.version);
     let report = e.effective_principal(T, "agent:blank").await.unwrap();
     assert_eq!((report.team, report.policy.version.as_str()), (None, org.version.as_str()));
     // A team's proposal sees the spaced principal's layer as a member's.
@@ -1151,7 +1151,11 @@ async fn a_team_has_one_form_for_the_running_policy_and_the_reports() {
     // A team of spaces only is stored as given too, as before layers; it names no policy
     // layer. An empty one is no team.
     assert_eq!(e.principal_put(T, "agent:new", &put("   "), "ops").await.unwrap().team.as_deref(), Some("   "));
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some("agent:new")).await.unwrap(), &e.policy_for(T).await.unwrap()), "the update is seen at once, and a blank team has no layer");
+    assert_eq!(
+        e.policy_for_actor(T, Some("agent:new")).await.unwrap().version,
+        e.policy_for(T).await.unwrap().version,
+        "the update is seen at once, and a blank team has no layer"
+    );
     assert_eq!(e.principal_put(T, "agent:new", &put(""), "ops").await.unwrap().team, None);
 }
 
@@ -1209,7 +1213,7 @@ async fn a_team_lookup_overtaken_by_a_refresh_is_not_remembered() {
     e.policies.activated(T);
     assert_eq!(e.policy_for_actor(T, Some(OTHER)).await.unwrap().version, org.version);
     assert!(!e.policies.caller_team_keep(&read), "an answer read before the refresh was put into the refreshed entry");
-    assert!(Arc::ptr_eq(&e.policy_for_actor(T, Some(BOT)).await.unwrap(), &e.policy_for(T).await.unwrap()), "the bot ran under the team it had left");
+    assert_eq!(e.policy_for_actor(T, Some(BOT)).await.unwrap().version, e.policy_for(T).await.unwrap().version, "the bot ran under the team it had left");
 
     // Overtaken by this engine's own update of the principal.
     let read = e.policies.caller_team_read(&e, T, BOT).await.unwrap();
@@ -1300,6 +1304,16 @@ async fn the_workers_limit_is_admissions_and_a_size_rejection_is_no_duplicate() 
     says(e.remember(write(BOT, MemoryKind::Semantic, long)).await, "the limit is 60");
     // The limit allows it again: a new write, not the rejected record as its duplicate.
     e.rollback(T, &agent, Some(PolicyTarget::Default), "Dana").await.unwrap();
+    // A record that only carries the worker's mark, as metadata of an older version or an
+    // imported file can, is the duplicate it was: the worker did not reject it.
+    let judged = "The customer said that the head office is closed for the whole of August";
+    let id = e.remember(write(BOT, MemoryKind::Semantic, judged)).await.unwrap().id;
+    sql_on(
+        &dir.path().join("memhouse.db"),
+        &format!("UPDATE mh_memory SET status = 'rejected', metadata = '{{\"rejected_for\":\"write_gate.max_content_chars\"}}' WHERE id = '{id}'"),
+    );
+    let repeat = e.remember(write(BOT, MemoryKind::Semantic, judged)).await.unwrap();
+    assert_eq!((repeat.id, repeat.deduplicated), (id, true));
     let again = e.remember(write(BOT, MemoryKind::Semantic, long)).await.unwrap();
     assert_eq!((again.status.as_str(), again.deduplicated), ("committed", false));
     assert_ne!(again.id, over);
@@ -1367,13 +1381,47 @@ async fn a_caller_under_a_layer_manages_nobody_outside_it() {
         says(caller.principal_put(BOT, &attributes(team)).await, "under the policy layer of the team support");
     }
     says(caller.key_create(&key(OTHER)).await, "under the policy layer of the team support");
+    // Nor is one it does not hold taken into the team, disabled, or its key ended.
+    says(caller.principal_put(OTHER, &attributes(Some("support"))).await, "under the policy layer of the team support");
+    says(caller.principal_set_disabled(OTHER, true).await, "under the policy layer of the team support");
+    let (theirs, _) = e.key_create(T, OTHER, None, None, "ops", None).await.unwrap();
+    says(caller.key_revoke(&theirs.id).await, "under the policy layer of the team support");
+    let mut user = Principal::new("user:lead", T, PrincipalKind::User, "test");
+    user.team = Some("support".into());
+    e.store.principal_put(&user).await.unwrap();
+    let token = |agent: &str| memhouse_core::types::TokenRequest { agent: Some(agent.into()), ..serde_json::from_value(serde_json::json!({})).unwrap() };
+    says(as_admin(&e, user.clone()).issue_token(token(OTHER)).await, "under the policy layer of the team support");
+    says(as_admin(&e, user).issue_token(token(BOT)).await, "this credential can't issue tokens");
+    assert_eq!(e.store.principal_get(OTHER).await.unwrap().map(|p| (p.team, p.disabled_at.is_some())), Some((None, false)));
+    assert!(e.store.api_key_get(&theirs.id).await.unwrap().unwrap().revoked_at.is_none());
+
     caller.principal_put("agent:helper", &attributes(Some("support"))).await.unwrap();
     caller.key_create(&key("agent:helper")).await.unwrap();
 
     // Its own layer holds no other principal, of its team or not.
     activate(&e, &spec(AGENT, "[recall]\ndenied_labels = [\"finance\", \"legal\"]")).await;
     says(caller.key_create(&key("agent:helper")).await, "a policy layer of its own");
+    says(caller.principal_set_disabled("agent:helper", true).await, "a policy layer of its own");
     caller.principal_put(BOT, &attributes(Some("support"))).await.unwrap();
+}
+
+/// The tenant's policy and the layers come from one read: a policy this engine still remembers
+/// from before is not run with the layers as they are now. Here every state of the tenant denies
+/// the label, by the team's layer and then by the tenant's own policy.
+#[tokio::test]
+async fn the_tenants_policy_and_its_layers_are_of_one_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec("", "[ranking]\ndefault_k = 9")).await;
+    activate(&e, &spec(TEAM, "[recall]\ndenied_labels = [\"finance\"]")).await;
+    let denying = e.propose(T, &spec("", "[recall]\ndenied_labels = [\"finance\"]"), "cli:ada").await.unwrap().record.version;
+    // This engine knows the tenant's policy, and not yet its layers.
+    assert!(e.policy_for(T).await.unwrap().policy.recall.denied_labels.is_empty());
+    assert!(approve_in(&*e.store, "", denying, "Eve", "policy-elsewhere").await.unwrap());
+    activate_in(&*e.store, "team:support", None, "policy-elsewhere", "rollback", "Eve").await.unwrap();
+    for who in [BOT, OTHER] {
+        assert_eq!(e.policy_for_actor(T, Some(who)).await.unwrap().policy.recall.denied_labels, vec!["finance"], "{who}");
+    }
 }
 
 /// What a layer asks to be audited is audited on the file path of a read too.

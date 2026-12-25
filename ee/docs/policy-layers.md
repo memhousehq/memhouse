@@ -93,17 +93,21 @@ authenticated principal. If the principal's
 team cannot be read (the store fails), the operation fails with the store's error instead of
 running under the tenant's policy without the team's layer, and the failure is not remembered:
 the next operation asks again. The tenant's policy and the layers over it are read together, so
-an operation never runs under one from before an activation and the other from after it. Background work that has no caller (enrichment, retention,
-staleness) runs under the tenant's policy.
+an operation never runs under one from before an activation and the other from after it. A write
+that a worker has already begun to process when a layer is activated is finished under the policy
+it began with, like a request that is being answered at that moment; a write processed after that
+is checked against the new one.
+Background work that has no caller (enrichment, retention, staleness) runs under the tenant's policy.
 
 **A caller can't manage its way out of its layer.** A caller that may manage principals and API keys
 (`principal:manage`) and runs under a layer itself manages only principals the layer holds too:
 
 - under its team's layer, principals of the same team, and it can't move them, or itself, to
-  another team or to none;
+  another team or to none, nor take a principal of another team, or of none, into its own;
 - under a layer of its own, itself alone.
 
-Anything else is `403 forbidden`. A caller under no layer, and the operator's own commands
+Managing is: changing or disabling the principal, creating, rotating and revoking its keys, and
+issuing a token for it. Anything else is `403 forbidden`. A caller under no layer, and the operator's own commands
 (`memhouse principal`, `memhouse key`), are not limited.
 
 ## Conflicts

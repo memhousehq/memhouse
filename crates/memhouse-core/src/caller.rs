@@ -905,7 +905,17 @@ impl Caller {
         }
     }
 
-    /// The same for the policy layers a caller is under (POL-06).
+    /// The same for the policy layers a caller is under (POL-06), for a principal as it is stored:
+    /// the layer that holds it now is the one that says who may change it.
+    async fn stored_under_own_layers(&self, id: &str) -> anyhow::Result<()> {
+        match self.engine.store.principal_get(id).await? {
+            Some(p) if p.tenant == self.tenant() => self.under_own_layers(id, p.team.as_deref()).await,
+            // Not this tenant's, or none: for the engine to answer.
+            _ => Ok(()),
+        }
+    }
+
+    /// The same for a principal that is, or is to be, in `team`.
     async fn under_own_layers(&self, id: &str, team: Option<&str>) -> anyhow::Result<()> {
         match &self.engine.policy_layers {
             Some(l) => l.may_manage(&self.engine, &self.who.principal, id, team).await,
@@ -938,6 +948,7 @@ impl Caller {
     pub async fn principal_put(&self, id: &str, req: &PrincipalRequest) -> anyhow::Result<PrincipalInfo> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
         self.within_own(req)?;
+        self.stored_under_own_layers(id).await?;
         self.under_own_layers(id, req.team.as_deref()).await?;
         Ok(self.engine.principal_put(self.tenant(), id, req, self.who.id()).await?.into())
     }
@@ -948,6 +959,7 @@ impl Caller {
         if disabled && id == self.who.id() {
             return Err(error::invalid("a principal does not disable itself; expected another principal"));
         }
+        self.stored_under_own_layers(id).await?;
         Ok(self.engine.principal_set_disabled(self.tenant(), id, disabled, self.who.id()).await?.into())
     }
 
@@ -969,6 +981,9 @@ impl Caller {
 
     pub async fn key_revoke(&self, id: &str) -> anyhow::Result<KeyRevoked> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
+        if let Some(k) = self.engine.store.api_key_get(id).await? {
+            self.stored_under_own_layers(&k.principal_id).await?;
+        }
         self.engine.key_revoke(self.tenant(), id, self.who.id()).await?;
         Ok(KeyRevoked { revoked: id.to_string() })
     }
@@ -1060,6 +1075,11 @@ impl Caller {
                 _ => return Err(error::not_found(format!("no active agent {a} in this tenant"))),
             },
         };
+        // A token acts as its agent, under that agent's layers: as with a key, a caller held by a
+        // layer gets one only for an agent the layer holds too.
+        if agent.id != p.id {
+            self.under_own_layers(&agent.id, agent.team.as_deref()).await?;
+        }
         let user = match (p.kind, &req.user) {
             (PrincipalKind::User, Some(u)) if Some(u) != self.who.user.as_ref() => return Err(error::forbidden("a user's token acts for that user only")),
             (PrincipalKind::User, _) => self.who.user.clone(),

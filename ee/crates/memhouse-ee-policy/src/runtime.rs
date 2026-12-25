@@ -250,13 +250,11 @@ impl LayeredPolicies {
 #[async_trait::async_trait]
 impl PolicyLayers for LayeredPolicies {
     /// The tenant's policy with the layer of the actor's team and the actor's own layer merged over
-    /// it. A caller under neither gets the tenant's policy itself. Nothing is read from the store
-    /// while the cache is fresh. If the caller's team, or a layer, cannot be read, the call fails.
-    async fn policy_for(&self, engine: &Engine, tenant: &str, org: Arc<CompiledPolicy>, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
+    /// it. A caller under neither gets the tenant's policy itself, from the same read of the layers:
+    /// a policy read apart from them could be the one from before an activation that also took a
+    /// layer away. Nothing is read from the store while the cache is fresh. If the caller's team, or a layer, cannot be read, the call fails.
+    async fn policy_for(&self, engine: &Engine, tenant: &str, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
         let active = self.layer_snapshot(engine, tenant).await?;
-        if active.layers.iter().all(|a| a.layer == Layer::Org) {
-            return Ok(org);
-        }
         let agent = find(&active.layers, &Layer::Agent(actor.to_string())).map(|_| actor.to_string());
         // Who is in which team is asked only where a team has a layer.
         let team = if active.layers.iter().any(|a| matches!(a.layer, Layer::Team(_))) {
@@ -264,9 +262,6 @@ impl PolicyLayers for LayeredPolicies {
         } else {
             None
         };
-        if agent.is_none() && team.is_none() {
-            return Ok(org);
-        }
         let key = (team, agent);
         // From the entry of the layers this request read, as it is kept only there (below):
         // a request whose own read was not stored is answered from that read throughout.

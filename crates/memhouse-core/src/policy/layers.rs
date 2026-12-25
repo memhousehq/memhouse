@@ -202,9 +202,9 @@ pub struct UnderCheck {
 /// ([`REFRESH`]). An answer that can't be given is an error, never the tenant's policy alone.
 #[async_trait::async_trait]
 pub trait PolicyLayers: Send + Sync {
-    /// The policy an operation by the principal `actor` runs under; `org` is the tenant's policy.
-    /// It is recorded with [`crate::Store::policy_put`] before it is returned (GOV-03).
-    async fn policy_for(&self, engine: &Engine, tenant: &str, org: Arc<CompiledPolicy>, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>>;
+    /// The policy an operation by the principal `actor` runs under: the tenant's policy and the
+    /// layers over it, all from one read. It is recorded with [`crate::Store::policy_put`] before it is returned (GOV-03).
+    async fn policy_for(&self, engine: &Engine, tenant: &str, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>>;
     /// A tenant-wide policy that is about to be activated, compared with the layers under it.
     async fn check_under(&self, engine: &Engine, tenant: &str, spec: &PolicySpec) -> anyhow::Result<UnderCheck>;
     /// Whether `me` may manage the principal `id` of its tenant, which is or is to be in `team`
@@ -239,30 +239,43 @@ impl Engine {
     /// tenant's, or what [`PolicyLayers`] merges over it. Without one, a tenant that has an
     /// active layer is refused.
     pub async fn policy_for_actor(&self, tenant: &str, actor: Option<&str>) -> anyhow::Result<Arc<CompiledPolicy>> {
-        let (org, under) = self.policy_and_layers(tenant).await?;
         // A pinned engine (an evaluation replay) runs its one policy.
-        if self.policy_pin.as_deref().is_some_and(|(t, _)| t == tenant) {
-            return Ok(org);
-        }
+        let pinned = self.policy_pin.as_deref().is_some_and(|(t, _)| t == tenant);
         match (&self.policy_layers, actor) {
-            (Some(l), Some(actor)) => l.policy_for(self, tenant, org, actor).await,
-            (Some(_), None) => Ok(org),
-            (None, _) if under.is_empty() => Ok(org),
-            (None, _) => Err(cant_apply(tenant, &under)),
+            _ if pinned => self.policy_for(tenant).await,
+            // Not handed the tenant's policy as this engine has it: that is another read than the
+            // one of the layers, and of the two together no state of the tenant need have existed.
+            (Some(l), Some(actor)) => {
+                served_tenant(tenant)?;
+                l.policy_for(self, tenant, actor).await
+            }
+            (Some(_), None) => self.policy_for(tenant).await,
+            (None, _) => match self.policy_and_layers(tenant).await? {
+                (org, under) if under.is_empty() => Ok(org),
+                (_, under) => Err(cant_apply(tenant, &under)),
+            },
         }
     }
 
     /// A tenant-wide policy that is about to be activated (`None`: the default policy) and the
     /// layers under it. Without [`PolicyLayers`] nothing can say what it overrides in them, so a
-    /// tenant that has any is refused.
+    /// tenant that has any is refused, and one that has none is held to that: the answer carries
+    /// the activations it was read from, for the commit to compare (`if_layers`).
     pub(crate) async fn check_under(&self, tenant: &str, spec: Option<&PolicySpec>) -> anyhow::Result<Option<UnderCheck>> {
         match (&self.policy_layers, spec) {
             (Some(l), Some(spec)) => Ok(Some(l.check_under(self, tenant, spec).await?)),
             (Some(_), None) => Ok(None),
             (None, _) => {
-                let under: Vec<String> = self.policy_source.active_layers_at(tenant).await?.iter().map(|(_, r)| layer_key_of(&r.spec)).filter(|k| !k.is_empty()).collect();
+                let layers: Vec<(String, PolicyBase)> = self
+                    .policy_source
+                    .active_layers_at(tenant)
+                    .await?
+                    .iter()
+                    .map(|(a, r)| (layer_key_of(&r.spec), PolicyBase { activation: *a, version: Some(r.version) }))
+                    .collect();
+                let under: Vec<String> = layers.iter().map(|(k, _)| k.clone()).filter(|k| !k.is_empty()).collect();
                 if under.is_empty() {
-                    Ok(None)
+                    Ok(Some(UnderCheck { layers, ..Default::default() }))
                 } else {
                     Err(cant_apply(tenant, &under))
                 }

@@ -819,6 +819,16 @@ fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
+/// Names with the scratch mark belong to evaluation replays: the queue hands their writes to the
+/// replaying engine only, so an ordinary tenant can't have one (its writes would wait for a
+/// worker that never takes them).
+fn served_tenant(tenant: &str) -> anyhow::Result<()> {
+    if tenant.contains(crate::eval::SCRATCH_MARK) {
+        return Err(error::invalid(format!("tenant names containing '{}' are reserved for evaluation replays", crate::eval::SCRATCH_MARK)));
+    }
+    Ok(())
+}
+
 /// The configuration as a policy: what runs while no spec is active, and the governance every
 /// spec is compiled against.
 pub fn default_policy(cfg: &Config, tenant: &str) -> CompiledPolicy {
@@ -1630,12 +1640,7 @@ impl Engine {
                 return Ok((p.clone(), vec![]));
             }
         }
-        // Names with the scratch mark belong to evaluation replays: the queue hands their
-        // writes to the replaying engine only, so an ordinary tenant can't have one (its
-        // writes would wait for a worker that never takes them).
-        if tenant.contains(crate::eval::SCRATCH_MARK) {
-            return Err(error::invalid(format!("tenant names containing '{}' are reserved for evaluation replays", crate::eval::SCRATCH_MARK)));
-        }
+        served_tenant(tenant)?;
         if let Some(p) = self.policies.fresh(tenant) {
             return Ok(p);
         }

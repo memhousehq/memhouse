@@ -797,10 +797,15 @@ impl Engine {
             // now, so it is written. (The lookup prefers any other record of the same content,
             // so this is reached only when such a rejected one is all there is.)
             // Records rejected for what they hold or where they come from stay duplicates:
-            // the same content is rejected for the same reason again.
-            let size_rejected = stored.as_ref().is_some_and(|m| {
+            // the same content is rejected for the same reason again. So does a record that only
+            // carries the mark: the worker's own audit event is what says it was the worker's.
+            let marked = stored.as_ref().is_some_and(|m| {
                 m.status == MemoryStatus::Rejected && m.metadata.get(crate::intake::REJECTED_FOR).and_then(|v| v.as_str()) == Some(crate::intake::REJECTED_FOR_SIZE)
             });
+            let size_rejected = match existing.filter(|_| marked) {
+                Some(id) => self.store.audit_find(&tenant, "memory.reject", crate::intake::REJECTED_FOR_SIZE_EVENT, &id.to_string()).await?,
+                None => false,
+            };
             let existing = existing.filter(|_| !size_rejected);
             // A held correction the gate recognised by its wording counts its repeats too.
             let counted = stored.as_ref().is_some_and(|m| m.status == MemoryStatus::Candidate && m.metadata.get("counted").is_some());

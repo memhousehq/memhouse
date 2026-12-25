@@ -769,7 +769,7 @@ impl Store for SqliteStore {
         first(
             &self.read(),
             "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' \
-             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN json_extract(metadata, '$.rejected_for') IS NULL THEN 2 ELSE 3 END, created_at, id LIMIT 1",
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN json_extract(metadata, '$.rejected_for') = 'write_gate.max_content_chars' THEN 3 ELSE 2 END, created_at, id LIMIT 1",
             [tenant, subject, hash],
             |r| uuid_of(&r.get::<_, String>(0)?),
         )

@@ -137,7 +137,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             store.insert(std::slice::from_ref(&long)).await?;
             let alone = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(long.memory.id);
             // A rejected repeat written first, then the candidate it repeats, then a later repeat.
-            let (early, held, late) = (copy(MemoryStatus::Rejected, 0), copy(MemoryStatus::Candidate, 1), copy(MemoryStatus::Rejected, 2));
+            // Another value under the engine's key is no rejection for length.
+            let (mut early, held, late) = (copy(MemoryStatus::Rejected, 0), copy(MemoryStatus::Candidate, 1), copy(MemoryStatus::Rejected, 2));
+            early.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): "other" });
             store.insert(std::slice::from_ref(&early)).await?;
             let judged = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(early.memory.id);
             store.insert(std::slice::from_ref(&held)).await?;

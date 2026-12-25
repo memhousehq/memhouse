@@ -122,6 +122,10 @@ pub struct PendingRecord {
 pub const REJECTED_FOR: &str = "rejected_for";
 /// [`REJECTED_FOR`] of a record over `write_gate.max_content_chars`.
 pub const REJECTED_FOR_SIZE: &str = "write_gate.max_content_chars";
+/// The field of the `memory.reject` audit event of such a record that holds the record's id. The
+/// mark on the record alone proves nothing: before it had a meaning a caller could write the same
+/// metadata, and an import keeps what the file says. Only the worker writes this event.
+pub(crate) const REJECTED_FOR_SIZE_EVENT: &str = "rejected_for_size";
 
 /// The metadata keys that are the engine's own at admission: each is written by the engine
 /// and read back by it to decide something, so a value a caller supplied would decide it
@@ -464,6 +468,8 @@ pub(crate) struct Item {
     /// Queued under another policy than the one in force now: what its writer was allowed to
     /// commit then says nothing about a gate that has since been raised.
     pub policy_changed: bool,
+    /// Rejected by this worker for its length alone ([`REJECTED_FOR_SIZE`]).
+    pub over_size: bool,
     /// The new wording of a commitment that was held until fulfilled: held too, whatever the
     /// policy in force says of new commitments.
     pub stays_held: bool,
@@ -489,6 +495,7 @@ impl Item {
             confirms: vec![],
             signal: None,
             policy_changed: false,
+            over_size: false,
             stays_held: false,
             promised_at: None,
         }
@@ -939,6 +946,7 @@ impl Engine {
             let Some(chars) = queued.chars.filter(|chars| it.policy_changed && p.op != Op::Ingest && *chars > max && m.status != MemoryStatus::Rejected) else { continue };
             m.status = MemoryStatus::Rejected;
             m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_SIZE);
+            it.over_size = true;
             it.note = Some(format!("rejected: content is {chars} characters; the limit is now {max} (write_gate.max_content_chars of policy {})", policy.version));
         }
         // A promotion whose source was erased while it was queued is not written (MEM-05, GOV-07):
@@ -1582,6 +1590,9 @@ impl Engine {
                 }
                 if *action == "memory.reject" {
                     detail["reason"] = json!(it.note.clone().unwrap_or_default());
+                    if it.over_size {
+                        detail[REJECTED_FOR_SIZE_EVENT] = json!(m.id);
+                    }
                     if let Some(d) = it.duplicate_of {
                         detail["duplicate_of"] = json!(d);
                     }
