@@ -4194,8 +4194,8 @@ hosted checks; what changed:
   excerpts do about as well as the next from the sessions already found, and better than
   neighbouring rounds on LongMemEval_S, so recall takes the simplest, a larger `k` for such a
   question (`[memory] list_extra`, `ranking.list_extra` in a policy; off by default). With 15
-  excerpts instead of 10 the share of the labelled evidence held rises from 80.8% to 90.4% on
-  LongMemEval_S and from 47.5% to 53.3% on LoCoMo (158 questions,
+  excerpts instead of 10 the share of the labelled evidence held rises from 80.5% to 90.1% on
+  LongMemEval_S and from 46.6% to 53.1% on LoCoMo (159 questions,
   measured again on 25 December after the English pack learnt questions about another person). It stays off: with 20
   excerpts `gpt-6-luna` answered no more of these questions right than with 10 (two runs each,
   −5.4 points, 95% interval −11.3 to 0.0). Still open for this deliverable: session facts as

@@ -77,3 +77,6 @@ conversations:
           - {q: "Which books has she read?", list: true}
           - {q: "What is Alice's phone number?", list: false}
           - {q: "Which bus did Alice take?", list: false}
+          - {q: "Which bus did I take?", list: false}
+          - {q: "What time did I wake up?", list: false}
+          - {q: "Which people did I meet?", list: true}

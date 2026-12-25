@@ -472,34 +472,36 @@ memhouse bench run --dataset longmemeval-s --types multi-session --evidence
 LongMemEval_S 23 December, LoCoMo 25 December 2026, `bge-small-en-v1.5-onnx-Q`, SQLite, no reranker and
 no enrichment. The share of the labelled evidence messages held by the excerpts, in percent with
 95% bootstrap confidence intervals, and in brackets the share of the questions with all of theirs
-held. LongMemEval_S: the 83 questions of its multi-session type that the English pack reads as a
-count or a list; LoCoMo: 158 such questions of all types.
+held. LongMemEval_S: the 78 questions of its multi-session type that the English pack reads as a
+count or a list; LoCoMo: 159 such questions of all types.
 
 | Excerpts returned | LongMemEval_S | LoCoMo |
 |---|---|---|
-| 10 (the default) | 80.8 [74.7–86.3] (60.2) | 47.5 [41.4–53.8] (29.7) |
-| 15 (`list_extra = 5`) | 90.4 [85.8–94.4] (77.1) | 53.3 [47.1–59.6] (34.8) |
-| 20 (`list_extra = 10`) | 92.9 [88.7–96.2] (83.1) | 57.9 [51.8–64.1] (38.6) |
+| 10 (the default) | 80.5 [74.1–86.3] (60.3) | 46.6 [40.4–52.7] (28.9) |
+| 15 (`list_extra = 5`) | 90.1 [85.2–94.3] (76.9) | 53.1 [47.0–59.2] (34.6) |
+| 20 (`list_extra = 10`) | 92.7 [88.4–96.5] (83.3) | 57.7 [51.4–63.8] (38.4) |
 
 The other ways to spend the same tokens, added to the 10 best-ranked excerpts:
 
 | Added | LongMemEval_S, +50% / +100% tokens | LoCoMo, +50% / +100% tokens |
 |---|---|---|
-| the next in rank order | 90.0 / 93.6 | 52.7 / 55.9 |
-| the next from the sessions already found | 91.2 / 93.7 | 54.9 / 57.2 |
-| the rounds beside the excerpts | 85.0 / 85.9 | 53.2 / 55.2 |
-| the best of other sessions | 82.1 / 82.1 | 49.6 / 51.6 |
+| the next in rank order | 89.6 / 93.5 | 52.8 / 56.7 |
+| the next from the sessions already found | 91.0 / 93.3 | 54.2 / 56.5 |
+| the rounds beside the excerpts | 84.0 / 85.0 | 53.2 / 54.5 |
+| the best of other sessions | 81.9 / 81.9 | 48.6 / 50.2 |
 
 LoCoMo was measured again after the English pack learnt questions about another person ("what
-books has Melanie read"): it read 56 of its questions as a count or a list before. The 83 of
-LongMemEval_S are the same.
+books has Melanie read"): it read 56 of its questions as a count or a list before. The pack also
+stopped reading questions about one thing ("what time did I go to bed") as lists: the figures of
+LongMemEval_S are those of the same runs without five such questions. Two LoCoMo runs of one
+version differed by up to a point: near ties in the ranking do not always fall the same way.
 
 The next in rank order and the next from the sessions already found are within each other's
 intervals, so recall takes the simpler one: [`[memory] list_extra`](configuration.md#memory)
 returns that many more memories for a question read as a count or a list. It is off by default,
 because these numbers say what the context holds, not whether answers get better, and the one
-answer model tried so far did not do better: on the 111 count and list questions of half of
-LongMemEval_S, `gpt-6-luna` had 79 and 84 right in two runs with 20 excerpts, and 87 and 88 with
+answer model tried so far did not do better: on the 111 questions of half of
+LongMemEval_S that the pack read as a count or a list at the time, `gpt-6-luna` had 79 and 84 right in two runs with 20 excerpts, and 87 and 88 with
 10 (−5.4 points, 95% interval −11.3 to 0.0). 15 excerpts and other answer models were not tried.
 Turn it on only if your own answers get better with it; the share of evidence held is no reason
 by itself.

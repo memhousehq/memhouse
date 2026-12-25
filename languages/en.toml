@@ -306,7 +306,7 @@ list = [
   "how many", "how often", "in total", "altogether", "total (?:number|amount|cost|sum)",
   "list (?:all|the|my|every)", "name (?:all|every)", "all (?:of )?(?:the|my|our)",
   "(?:what|which) are (?:all|the|my|our)",
-  "(?:what|which)\\s+(?:\\w+\\s+){1,2}(?:did|do|have|were|are) (?:i|we|he|she|they)",
+  "(?:what|which)\\s+(?:\\w+\\s+)?(?:people|children|men|women)\\s+(?:did|do|does|have|has|had|are|were)",
   # A plural in -s, not a noun such as "bus", "address" or "analysis".
   "(?:what|which)\\s+(?:\\w+\\s+)?\\w*[^\\Wsui]s\\s+(?:did|do|does|have|has|had|are|were)",
 ]
