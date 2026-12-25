@@ -198,7 +198,9 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    without a call. The model returns short, self-contained facts (events, facts, preferences,
    plans), each with the rounds it came from. A fact about an event says when in its text, as
    an absolute date worked out from the time its round was said ("on 14 July 2023", never
-   "last Friday"), and returns that date; when the time cannot be worked out ("a while ago", "recently") it returns none.
+   "last Friday"), and returns that date; when the time cannot be worked out ("a while ago", "recently") it returns none. With each date the model copies the user's words that give it, and
+   MemHouse looks for them in what the user said in the session: a date without such words does
+   not stand, and a fact whose text repeats that date is not stored (its round still is).
    The session date is what a round without a time of its own is read against: in a session
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
    speaker name other than `assistant` is not told from the user's words; such a round is

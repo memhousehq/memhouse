@@ -26,7 +26,10 @@ use uuid::Uuid;
 /// `facts-v3`: a word that names no time ("recently", "lately", "just") gives no date, where v2
 /// often made it the week before; and the time of what the user did comes from the user's words,
 /// not from the assistant's.
-pub const PROMPT_VERSION: &str = "facts-v3";
+///
+/// `facts-v4`: every date comes with the user's words that give it (`when`), and those words are
+/// looked for in what the user said ([`unsupported`]): a date nobody stated does not stand.
+pub const PROMPT_VERSION: &str = "facts-v4";
 
 const SYSTEM: &str = "You extract long-term memories from a conversation so an assistant can answer questions about it months later. Output JSON only.";
 
@@ -35,18 +38,21 @@ const INSTRUCTIONS: &str = r#"Extract every durable piece of information about t
 Rules:
 - One fact per item, self-contained and specific: keep names, titles, brands, amounts and counts. Write "the user" for the user, real names for named people.
 - One fact per event or item, so they can be counted later: three trips are three facts, not one.
-- Time: every fact about something that happened or is planned says when, in its text, as an absolute date worked out from the session date: "on 14 July 2023" for a day, "in the week of 3 July 2023" for a week, "in June 2023" for a month, "in 2021" for a year. Never leave "yesterday", "last week", "recently", "next month" or "the session date" in a fact. Something that happened during the conversation itself has the session date.
+- Time: every fact about something that happened or is planned says when, in its text, as an absolute date worked out from the session date: "on 14 July 2023" for a day, "in the week of 3 July 2023" for a week, "in June 2023" for a month, "in 2021" for a year. Never leave "yesterday", "last week", "recently", "next month" or "the session date" in a fact.
 - A line "(dates: ...)" under a round gives the dates that the relative phrases of that round stand for: use them as they are.
 - "date" is the date of the event the fact is about: YYYY-MM-DD, or YYYY-MM when only the month is known, or YYYY when only the year is known (for a week, its Monday). It is never later than the session date, except for a plan, where it is the planned date. Use null when the fact has no time of its own (a preference, a trait, a relationship) or when the time cannot be worked out ("a while ago", "when I was younger"): never guess a date.
-- "recently", "lately", "these days", "the other day", "just" and "finally" name no day and no week: a fact that has only such a word gets "date": null, and its text says "shortly before" the session date, or "as of" it for something that goes on. Do not turn them into "yesterday" or "the week before".
+- "when" is the user's own words that give that time, copied exactly from any round ("last week", "on the 3rd", "yesterday"), without anything added. A date needs these words: if you cannot copy them, "when" and "date" are both null and the text names no day, week or month for the event.
+- "recently", "lately", "these days", "the other day", "just", "finally", "a few days ago", "a few weeks ago" and "a few months ago" name no date: a fact that has only such words gets "when": null and "date": null, and its text says "shortly before", "a few weeks before" and so on with the session date, or "as of" it for something that goes on. Do not turn them into a day or a week, nor into the session date.
+- A period the user asks about ("add up what I spent in the past month") is not the time of each thing they then mention: those have no date unless the user gives one.
 - When something happened to the user is known only from the user's own words. If the assistant mentions a time the user did not give or confirm ("so that was a month ago?"), leave it out.
 - Examples, for a session dated 2023-05-16 (Tuesday):
-  "Someone scratched my car last week" -> {"text": "Someone scratched the user's car in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "date": "2023-05-08"}
-  "We got back from Rio yesterday" -> {"text": "The user got back from Rio on 15 May 2023.", "kind": "event", "date": "2023-05-15"}
-  "I just joined a rowing club" -> {"text": "The user joined a rowing club shortly before 16 May 2023.", "kind": "event", "date": null}
-  "I've been baking a lot lately" -> {"text": "The user bakes a lot, as of 16 May 2023.", "kind": "fact", "date": null}
-  "We might repaint the kitchen next month" -> {"text": "The user may repaint the kitchen in June 2023.", "kind": "plan", "date": "2023-06"}
-  "I ran a marathon a few years ago" -> {"text": "The user ran a marathon a few years before 2023.", "kind": "event", "date": null}
+  "Someone scratched my car last week" -> {"text": "Someone scratched the user's car in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "when": "last week", "date": "2023-05-08"}
+  "We got back from Rio yesterday" -> {"text": "The user got back from Rio on 15 May 2023.", "kind": "event", "when": "yesterday", "date": "2023-05-15"}
+  "The concert was last weekend" -> {"text": "The user went to the concert on the weekend of 13 May 2023.", "kind": "event", "when": "last weekend", "date": "2023-05-13"}
+  "I just joined a rowing club" -> {"text": "The user joined a rowing club shortly before 16 May 2023.", "kind": "event", "when": null, "date": null}
+  "I've been baking a lot lately" -> {"text": "The user bakes a lot, as of 16 May 2023.", "kind": "fact", "when": null, "date": null}
+  "We might repaint the kitchen next month" -> {"text": "The user may repaint the kitchen in June 2023.", "kind": "plan", "when": "next month", "date": "2023-06"}
+  "I ran a marathon a few years ago" -> {"text": "The user ran a marathon a few years before 2023.", "kind": "event", "when": null, "date": null}
 - When the user changes or updates something (a new address, job, count, record, routine), state the new value as a fact and say what it replaces: "The user's commute now takes 30 minutes (it was 45 minutes before)."
 - Include preferences and opinions as facts ("the user prefers ..."), and plans with the date they are planned for.
 - Include what the assistant recommended or provided only when the user asked for something specific about themselves.
@@ -54,7 +60,7 @@ Rules:
 - "rounds" lists the round numbers the fact comes from.
 
 Output format:
-{"facts": [{"text": "...", "kind": "event|fact|preference|plan", "date": "YYYY-MM-DD, YYYY-MM, YYYY or null", "rounds": [1]}]}"#;
+{"facts": [{"text": "...", "kind": "event|fact|preference|plan", "when": "the user's words or null", "date": "YYYY-MM-DD, YYYY-MM, YYYY or null", "rounds": [1]}]}"#;
 
 /// Added for a server with more than one language (G36): facts stay in the language they were
 /// stated in, so the statement gate and the keyword search read them with the right pack.
@@ -71,6 +77,9 @@ struct ExtractedFact {
     text: String,
     #[serde(default)]
     kind: Option<String>,
+    /// The user's words that give the date, as the model copied them.
+    #[serde(default)]
+    when: Option<String>,
     #[serde(default)]
     date: Option<String>,
     #[serde(default)]
@@ -382,6 +391,31 @@ fn event_time(date: Option<&str>, said: Option<DateTime<Utc>>, plan: bool) -> Ev
         Some(s) => EventTime::At(at.min(s), given),
         None => EventTime::Unset,
     }
+}
+
+/// Letters and digits in lower case with one space between words, for comparing a quotation.
+fn plain(s: &str) -> String {
+    s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a fact has a date that the user's words do not give (`facts-v4`): the extractor
+/// copies the words the date comes from, and they must be found in what the user said in the
+/// session, in any round of it. The assistant's words do not count. This needs no list of time
+/// words, so it holds in every language; whether the words mean that date is still the model's
+/// reading. A quotation with a gap ("on Monday ... last week") is looked for part by part.
+fn unsupported(f: &ExtractedFact, rounds: &[Memory]) -> bool {
+    if f.date.as_deref().and_then(parse_date).is_none() {
+        return false;
+    }
+    let told = plain(&rounds.iter().map(|r| crate::engine::user_words(&r.content)).collect::<Vec<_>>().join("\n"));
+    let quote = f.when.as_deref().unwrap_or_default().replace('…', "...");
+    let parts: Vec<String> = quote.split("...").map(plain).filter(|p| !p.is_empty()).collect();
+    parts.is_empty() || !parts.iter().all(|p| told.contains(p.as_str()))
+}
+
+/// Whether a fact's text names the year of its date: then the date is in the text as well.
+fn dated_in_text(f: &ExtractedFact) -> bool {
+    f.date.as_deref().and_then(parse_date).is_some_and(|(_, given)| f.text.contains(given.split('-').next().unwrap_or(&given)))
 }
 
 /// When a fact was said: the time of the round it cites, or of the latest of several (all of
@@ -788,7 +822,16 @@ impl Engine {
             // A session's rounds may be days apart: the fact is judged against its own.
             let plan = f.kind.as_deref() == Some("plan");
             let said = said_at(&src, session_time);
-            let event = match event_time(f.date.as_deref(), said, plan) {
+            // A date nobody stated is not kept, and neither is a text that repeats it: what was
+            // said is still there, in the round.
+            let guessed = unsupported(&f, rounds);
+            if guessed {
+                crate::metrics::inc("memhouse_enrich_event_dates_total", &[("outcome", "unsupported")], 1.0);
+                if dated_in_text(&f) {
+                    continue;
+                }
+            }
+            let event = match event_time(f.date.as_deref().filter(|_| !guessed), said, plan) {
                 // The date is in the fact's text too ("sold the canoe on 18 July"), which an
                 // answer would be given as a fact: dropping the field alone leaves it there.
                 EventTime::Refused => {
@@ -1066,6 +1109,43 @@ mod tests {
         assert_eq!(event_time(None, said, false), EventTime::Unset);
         assert_eq!(day("null", false), EventTime::Unset);
         assert_eq!(day("a while ago", false), EventTime::Unset);
+    }
+
+    /// `facts-v4`: a date stands only on words the user said, in any round and any language.
+    #[test]
+    fn a_date_needs_words_the_user_said() {
+        let rounds: Vec<Memory> = [
+            "user: We saw the regatta — last\nSaturday, it was great.\nassistant: So three weeks ago?",
+            "user: Am Dienstag war ich beim Zahnarzt.\nassistant: Oh.",
+            "Red Desk: moved on the 3rd",
+        ]
+        .iter()
+        .map(|text| {
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::now_v7(), "tenant": "t", "subject": "s", "kind": "episodic", "status": "committed", "content": text,
+                "valid_from": "2023-07-10T10:00:00Z", "source": "t", "confidence": 1.0, "created_at": "2023-07-10T10:00:00Z"
+            }))
+            .unwrap()
+        })
+        .collect();
+        let fact = |when: Option<&str>, date: Option<&str>| ExtractedFact {
+            text: "x on 8 July 2023".into(),
+            kind: None,
+            when: when.map(Into::into),
+            date: date.map(Into::into),
+            rounds: vec![],
+        };
+        let day = Some("2023-07-08");
+        for said in ["last Saturday", "\"Last  saturday,\"", "am Dienstag", "on the 3rd", "the regatta … last Saturday", "regatta ... great"] {
+            assert!(!unsupported(&fact(Some(said), day), &rounds), "{said}");
+        }
+        // Nothing quoted, words nobody said, words only the assistant said, half a quotation.
+        for not in [None, Some(""), Some("..."), Some("last week"), Some("three weeks ago"), Some("last Saturday ... in May")] {
+            assert!(unsupported(&fact(not, day), &rounds), "{not:?}");
+        }
+        // Without a date there is nothing to support.
+        assert!(!unsupported(&fact(None, None), &rounds) && !unsupported(&fact(None, Some("null")), &rounds));
+        assert!(dated_in_text(&fact(None, day)) && !dated_in_text(&fact(None, Some("2022-07-08"))));
     }
 
     /// A fact is said when the round it cites was, not when the session began.
