@@ -543,6 +543,8 @@ path from 0.x data other than export and import.
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
   active, leaving no trace), `Engine::eval_gate_preview`, `Store::audit_of_action`,
   `PolicyLayers::unmet`, and the configuration table `[extensions]`, which it keeps and does not read.
+- A team's or an agent's policy layer (`ee/`) may no longer set `recall.org_subjects` or hold
+  commitments: both are the tenant's policy's, as the policy guide says.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
   Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
   `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key

@@ -53,6 +53,7 @@ the agent's. Each field has one rule:
 | `types.<kind>.access.approver` | **strictest**: `admin` over `reviewer` | require an administrator. It binds the reviewers under the layer, not the records its members write |
 | `ranking.*`, `write_gate.dedup_threshold`, `write_gate.corrections`, `types.<kind>.access.partition` | **most specific**: agent, then team, then org | set its own value |
 | `retention.*`, `types.<kind>.retention_days`, `types.<kind>.ttl_secs` | **org only** | not set them: a team's or agent's spec with retention does not compile. Retention runs for the tenant over records, not for a caller; for one team's or agent's records use [`[[retention.scopes]]`](../../docs/policy.md#retention-per-type-and-scope) in the tenant's policy |
+| `recall.org_subjects`, `types.commitment.hold_until_fulfilled` (with `default_due_days` and `manual_fulfilment`) | **org only** | not set them: which subjects are the organisation's, and whether commitments wait for their connector, is one answer for the tenant |
 
 The first eight rows are governance settings: the strictest value wins whatever the layers say,
 so a team or an agent can never loosen the tenant's policy, the same guarantee the compiler
