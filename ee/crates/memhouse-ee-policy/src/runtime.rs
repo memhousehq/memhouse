@@ -303,17 +303,20 @@ impl PolicyLayers for LayeredPolicies {
 
     /// A caller under its team's layer manages the principals of that team, itself included; one
     /// under a layer of its own manages itself alone, since the layer would hold no other.
-    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, team: Option<&str>) -> anyhow::Result<()> {
+    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, teams: &[Option<&str>]) -> anyhow::Result<Option<String>> {
         let active = self.layer_snapshot(engine, &me.tenant).await?;
         if id != me.id && find(&active.layers, &Layer::Agent(me.id.clone())).is_some() {
             return Err(error::forbidden(format!("{} is under a policy layer of its own, which would not hold {id}: it does not manage other principals", me.id)));
         }
         // As stored now, not as the caller's key was read.
-        let Some(own) = principal_team(engine, &me.tenant, &me.id).await? else { return Ok(()) };
-        if team_id(team) != Some(own.as_str()) && find(&active.layers, &Layer::Team(own.clone())).is_some() {
+        let Some(own) = principal_team(engine, &me.tenant, &me.id).await? else { return Ok(None) };
+        if find(&active.layers, &Layer::Team(own.clone())).is_none() {
+            return Ok(None);
+        }
+        if teams.iter().any(|t| team_id(*t) != Some(own.as_str())) {
             return Err(error::forbidden(format!("this principal is under the policy layer of the team {own}, so the principals it manages are in that team, itself included")));
         }
-        Ok(())
+        Ok(Some(own))
     }
 
     fn reconfigured(&self) -> Arc<dyn PolicyLayers> {

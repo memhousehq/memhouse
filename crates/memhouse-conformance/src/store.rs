@@ -119,7 +119,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "find_by_hash_prefers_the_live_record",
-        "of several records with one content hash, the lookup by hash gives the committed one, else the candidate, else one rejected for more than its length, whatever order they were written and updated in",
+        "of several records with one content hash, the lookup by hash gives the committed one, else the candidate, else a rejected one unless the worker rejected it for a policy that changed, whatever order they were written and updated in",
         async {
             let hash = memhouse_core::engine::content_hash(&format!("kit-{}", Uuid::new_v4().simple()));
             let base = store.get(t, first.id).await?.ok_or_else(|| anyhow::anyhow!("the first record is gone"))?;
@@ -130,22 +130,23 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 m.created_at += chrono::Duration::milliseconds(n);
                 NewMemory::new(m, hash.clone())
             };
-            // A record rejected for its length alone, which the engine writes again once the
-            // limit allows it, answers only where there is no other.
+            // What the worker rejected for a policy that changed meanwhile, which its own audit
+            // event says, answers nowhere: the engine writes such content again.
+            let mark = |r: &mut NewMemory| r.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): memhouse_core::intake::REJECTED_FOR_SIZE });
+            let hashes = std::slice::from_ref(&hash);
             let mut long = copy(MemoryStatus::Rejected, -1);
-            long.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): memhouse_core::intake::REJECTED_FOR_SIZE });
+            mark(&mut long);
             store.insert(std::slice::from_ref(&long)).await?;
-            let alone = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(long.memory.id);
-            // Nor is it for a record that is not rejected at all, such as an imported one.
-            let mut review = copy(MemoryStatus::Quarantined, 0);
-            review.memory.metadata = long.memory.metadata.clone();
-            store.insert(std::slice::from_ref(&review)).await?;
-            let reviewed = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(review.memory.id);
-            store.delete(t, review.memory.id, "conformance").await?;
+            // An event that only quotes the field is not that event.
+            store.audit("kit", "memory.reject", t, Some("kit:same-hash"), Some(long.memory.id), serde_json::json!({ "reason": "\"rejected_for\":\"x\"" })).await?;
+            let marked = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(long.memory.id) && store.existing_hashes(t, "kit:same-hash", hashes).await?.contains(&hash);
+            let detail = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): memhouse_core::intake::REJECTED_FOR_SIZE });
+            store.audit("kit", "memory.reject", t, Some("kit:same-hash"), Some(long.memory.id), detail).await?;
+            let gone = store.find_by_hash(t, "kit:same-hash", &hash).await?.is_none() && store.existing_hashes(t, "kit:same-hash", hashes).await?.is_empty();
             // A rejected repeat written first, then the candidate it repeats, then a later repeat.
-            // Another value under the engine's key is no rejection for length.
+            // The mark alone, as an import can bring it, does not make a record one of the above.
             let (mut early, held, late) = (copy(MemoryStatus::Rejected, 0), copy(MemoryStatus::Candidate, 1), copy(MemoryStatus::Rejected, 2));
-            early.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): "other" });
+            mark(&mut early);
             store.insert(std::slice::from_ref(&early)).await?;
             let judged = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(early.memory.id);
             store.insert(std::slice::from_ref(&held)).await?;
@@ -163,9 +164,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             for id in [long.memory.id, early.memory.id, held.memory.id, late.memory.id, committed.memory.id] {
                 store.delete(t, id, "conformance").await?;
             }
-            Ok(unless(alone && reviewed && judged && picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
+            Ok(unless(marked && gone && judged && picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
                 format!(
-                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}; a record rejected for its length was found alone: {alone}, came after a quarantined one: {reviewed}, and after another rejected one: {judged}",
+                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}; a record with only the mark of a changed policy was found: {marked}, one whose rejection says so was not: {gone}, nor hid another rejected one: {judged}",
                     picks.iter().filter(|p| **p == Some(held.memory.id)).count(),
                     picks.len(),
                     now == Some(committed.memory.id)
@@ -2229,7 +2230,25 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let before = snap().await?;
             let stale_team = store.policy_commit(&reset("kit")).await;
             let moved = conflict(&stale_team) && stale_team.as_ref().err().is_some_and(|e| e.to_string().contains(&bot)) && snap().await? == before && store.policy_commit(&reset("other")).await?;
-            let team_kept = team_held.is_empty() && team_right && moved;
+            // The same for an update of a principal (`principal_put_if`), where an id that is no
+            // principal is told from one without a team.
+            let read = |id: &str, team: Option<Option<&str>>| memhouse_core::policy::HeldTeam { principal: id.to_string(), team: team.map(|t| t.map(str::to_string)) };
+            let renamed = memhouse_core::identity::Principal { name: Some("Renamed".into()), ..principal.clone() };
+            let nobody = format!("agent:{p}-nobody");
+            for (what, wrong) in [
+                ("an update held to another team", vec![read(&bot, Some(Some("kit")))]),
+                ("an update held to no team", vec![read(&bot, Some(None))]),
+                ("an update held to the principal being new", vec![read(&bot, None)]),
+                ("an update held to a principal that is not there", vec![read(&bot, Some(Some("other"))), read(&nobody, Some(None))]),
+            ] {
+                let r = store.principal_put_if(&renamed, &wrong).await;
+                if !matches!(&r, Err(e) if memhouse_core::error::code_of(e) == memhouse_core::error::ErrorCode::Conflict) || store.principal_get(&bot).await?.is_none_or(|b| b.name.is_some()) {
+                    team_held.push(what);
+                }
+            }
+            store.principal_put_if(&renamed, &[read(&bot, Some(Some(" other "))), read(&nobody, None)]).await?;
+            let updated = store.principal_get(&bot).await?.is_some_and(|b| b.name.as_deref() == Some("Renamed"));
+            let team_kept = team_held.is_empty() && team_right && moved && updated;
 
             // 6. A version that is not approved is not activated (POL-03), and its audit
             // events are not written either: the refusal comes after the conditions held.

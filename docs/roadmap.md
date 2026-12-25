@@ -3893,7 +3893,7 @@ hosted checks; what changed:
     anything from `ee/`.
   - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
     limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
-    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 60 tests; those of
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 62 tests; those of
     what a policy must hold run on SQLite and on Postgres.
   - **Not done, not verified.** The benchmark guard's quality runs were not run for this entry. The
     release workflow with its new steps has not run on GitHub. The console shows no layers, and

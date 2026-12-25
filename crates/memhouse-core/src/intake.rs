@@ -116,16 +116,20 @@ pub struct PendingRecord {
 
 /// The metadata key of a record the worker rejected because a policy in force when it was
 /// processed refused what the policy it was queued under had admitted, with the setting as
-/// its value ([`REJECTED_FOR_SIZE`]). Such a rejection is of the moment, not of the
-/// content: the same content submitted again is a new write, held to the policy in force
+/// its value ([`REJECTED_FOR_SIZE`], [`REJECTED_FOR_LABEL`]). Such a rejection is of the
+/// moment, not of the content: the same content submitted again is a new write, held to the policy in force
 /// then, and not answered with this record as its duplicate.
+///
+/// The `memory.reject` audit event of such a record has the same field with the same value. The
+/// mark on the record alone proves nothing: before it had a meaning a caller could write the same
+/// metadata, and an import keeps what the file says. Only the worker writes the event, so a store
+/// leaves a rejected record out of the lookups by hash only when it has both
+/// ([`crate::Store::find_by_hash`]).
 pub const REJECTED_FOR: &str = "rejected_for";
 /// [`REJECTED_FOR`] of a record over `write_gate.max_content_chars`.
 pub const REJECTED_FOR_SIZE: &str = "write_gate.max_content_chars";
-/// The field of the `memory.reject` audit event of such a record that holds the record's id. The
-/// mark on the record alone proves nothing: before it had a meaning a caller could write the same
-/// metadata, and an import keeps what the file says. Only the worker writes this event.
-pub(crate) const REJECTED_FOR_SIZE_EVENT: &str = "rejected_for_size";
+/// [`REJECTED_FOR`] of a record with a label its writer's policy denies.
+pub const REJECTED_FOR_LABEL: &str = "recall.denied_labels";
 
 /// The metadata keys that are the engine's own at admission: each is written by the engine
 /// and read back by it to decide something, so a value a caller supplied would decide it
@@ -138,7 +142,7 @@ pub(crate) const ENGINE_METADATA: &[(&str, Option<Op>)] = &[
     ("promoted_from", Some(Op::Promote)),
     ("promoted_from_kinds", Some(Op::Promote)),
     ("promotion_reason", Some(Op::Promote)),
-    // The worker's mark of a record it rejected for its size: exact deduplication does not
+    // The worker's mark of a record it rejected for its size or a label: exact deduplication does not
     // answer with such a record, so a caller's own copy of the mark would undo
     // deduplication against a record a reviewer rejected.
     (REJECTED_FOR, None),
@@ -468,8 +472,8 @@ pub(crate) struct Item {
     /// Queued under another policy than the one in force now: what its writer was allowed to
     /// commit then says nothing about a gate that has since been raised.
     pub policy_changed: bool,
-    /// Rejected by this worker for its length alone ([`REJECTED_FOR_SIZE`]).
-    pub over_size: bool,
+    /// The setting this worker rejected it for, of the policy in force now ([`REJECTED_FOR`]).
+    pub rejected_for: Option<&'static str>,
     /// The new wording of a commitment that was held until fulfilled: held too, whatever the
     /// policy in force says of new commitments.
     pub stays_held: bool,
@@ -495,7 +499,7 @@ impl Item {
             confirms: vec![],
             signal: None,
             policy_changed: false,
-            over_size: false,
+            rejected_for: None,
             stays_held: false,
             promised_at: None,
         }
@@ -763,8 +767,9 @@ impl Engine {
         let start = Instant::now();
         // Boxed: the pipeline is a large future, and this one would hold two of them.
         let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
-        // Also when the claim has run out meanwhile and another worker has taken it over: both
-        // judge the same proposal under the same policy, and the first to write it decides
+        // Also when the claim has run out meanwhile and another worker has taken it over: each
+        // judges the proposal under the policy in force when it began, which is another one if a
+        // policy was activated between the two, and the first to write it decides
         // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
         // there: a proposal whose models take longer than the lease would never be written.
         if r.is_err() {
@@ -934,7 +939,8 @@ impl Engine {
         // ([`REJECTED_FOR`]) so the same content can be written again under a limit that
         // allows it. A round of a conversation carries no count: it is not refused for its
         // length at admission either, but cut to it, and cutting it here would change the
-        // content its hash is of.
+        // content its hash is of. A label the policy has denied since then rejects a record of any
+        // operation in the same way: admission refuses it, whatever the content is.
         let max = policy.policy.write_gate.max_content_chars;
         for (it, queued) in items.iter_mut().zip(&p.records) {
             let m = &mut it.rec.memory;
@@ -943,10 +949,20 @@ impl Engine {
                 it.note = Some(format!("rejected: policy {} no longer allows {} memories", policy.version, m.kind.as_str()));
                 continue;
             }
-            let Some(chars) = queued.chars.filter(|chars| it.policy_changed && p.op != Op::Ingest && *chars > max && m.status != MemoryStatus::Rejected) else { continue };
+            if m.status == MemoryStatus::Rejected {
+                continue;
+            }
+            if let Some(label) = m.labels.iter().find(|l| it.policy_changed && policy.policy.recall.denied_labels.contains(l)) {
+                it.note = Some(format!("rejected: label {label} is denied by policy {}", policy.version));
+                m.status = MemoryStatus::Rejected;
+                m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_LABEL);
+                it.rejected_for = Some(REJECTED_FOR_LABEL);
+                continue;
+            }
+            let Some(chars) = queued.chars.filter(|chars| it.policy_changed && p.op != Op::Ingest && *chars > max) else { continue };
             m.status = MemoryStatus::Rejected;
             m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_SIZE);
-            it.over_size = true;
+            it.rejected_for = Some(REJECTED_FOR_SIZE);
             it.note = Some(format!("rejected: content is {chars} characters; the limit is now {max} (write_gate.max_content_chars of policy {})", policy.version));
         }
         // A promotion whose source was erased while it was queued is not written (MEM-05, GOV-07):
@@ -1004,6 +1020,17 @@ impl Engine {
                 memory_id: None,
                 detail: json!({ "session": p.session_id, "records": items.len(), "quarantined": quarantined }),
             });
+            // A round the policy in force now refuses has its own event, as a single write has.
+            for it in &items {
+                let Some(setting) = it.rejected_for else { continue };
+                audit.push(AuditEntry {
+                    actor: "engine".into(),
+                    action: "memory.reject".into(),
+                    subject: Some(p.subject.clone()),
+                    memory_id: Some(it.rec.memory.id),
+                    detail: json!({ "reason": it.note, (REJECTED_FOR): setting }),
+                });
+            }
             if self.cfg.enrich.enabled && !committed.is_empty() {
                 enrich = Some((p.subject.clone(), p.session_id.clone().unwrap_or_else(|| p.id.to_string()), committed));
             }
@@ -1590,8 +1617,8 @@ impl Engine {
                 }
                 if *action == "memory.reject" {
                     detail["reason"] = json!(it.note.clone().unwrap_or_default());
-                    if it.over_size {
-                        detail[REJECTED_FOR_SIZE_EVENT] = json!(m.id);
+                    if let Some(setting) = it.rejected_for {
+                        detail[REJECTED_FOR] = json!(setting);
                     }
                     if let Some(d) = it.duplicate_of {
                         detail["duplicate_of"] = json!(d);

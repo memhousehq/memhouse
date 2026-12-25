@@ -374,6 +374,17 @@ pub(crate) fn suite_hash_in(c: &Connection, tenant: &str, name: &str) -> anyhow:
     first(c, "SELECT hash FROM mh_eval_suite WHERE tenant = ?1 AND name = ?2", [tenant, name], |r| Ok(r.get(0)?))
 }
 
+/// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
+/// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
+/// same field in its own audit event, looked up in the subject's events. `detail` is compact JSON
+/// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
+macro_rules! not_for_now {
+    () => {
+        "NOT (status = 'rejected' AND json_extract(metadata, '$.rejected_for') IS NOT NULL AND EXISTS (\
+               SELECT 1 FROM mh_audit a WHERE a.tenant = m.tenant AND a.subject = m.subject AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
+    };
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -768,8 +779,12 @@ impl Store for SqliteStore {
         // Ordered, as in the Postgres store: the live record, not whichever row comes first.
         first(
             &self.read(),
-            "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' \
-             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN status = 'rejected' AND json_extract(metadata, '$.rejected_for') = 'write_gate.max_content_chars' THEN 3 ELSE 2 END, created_at, id LIMIT 1",
+            concat!(
+                "SELECT id FROM mh_memory m WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' AND ",
+                not_for_now!(),
+                " \
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1"
+            ),
             [tenant, subject, hash],
             |r| uuid_of(&r.get::<_, String>(0)?),
         )
@@ -782,7 +797,7 @@ impl Store for SqliteStore {
         }
         Ok(rows(
             &self.read(),
-            "SELECT content_hash FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash IN (SELECT value FROM json_each(?3))",
+            concat!("SELECT content_hash FROM mh_memory m WHERE tenant = ?1 AND subject = ?2 AND content_hash IN (SELECT value FROM json_each(?3)) AND ", not_for_now!()),
             params![tenant, subject, json(hashes)?],
             |r| Ok(r.get::<_, String>(0)?),
         )?
@@ -2089,10 +2104,23 @@ impl Store for SqliteStore {
     }
 
     async fn principal_put(&self, p: &Principal) -> anyhow::Result<()> {
+        self.principal_put_if(p, &[]).await
+    }
+
+    async fn principal_put_if(&self, p: &Principal, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+        // One write transaction, so no other update lands between the teams read and the write.
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for h in if_teams {
+            let stored = first(&tx, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [&h.principal, &p.tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?;
+            if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+                return Err(memhouse_core::policy::team_changed(&h.principal));
+            }
+        }
         let kinds: Vec<&str> = p.kinds.iter().map(|k| k.as_str()).collect();
         // An existing principal keeps its tenant and kind: a put for another changes nothing.
         exec(
-            &self.conn(),
+            &tx,
             "INSERT INTO mh_principal (id, tenant, kind, name, subjects, kinds, denied_labels, org, team, can_commit, act_as, disabled_at, created_at, created_by) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
              ON CONFLICT (id) DO UPDATE SET name = ?4, subjects = ?5, kinds = ?6, denied_labels = ?7, org = ?8, team = ?9, can_commit = ?10, act_as = ?11, disabled_at = ?12 \
@@ -2114,7 +2142,7 @@ impl Store for SqliteStore {
                 p.created_by
             ],
         )?;
-        Ok(())
+        Ok(tx.commit()?)
     }
 
     async fn principals(&self, tenant: Option<&str>) -> anyhow::Result<Vec<Principal>> {

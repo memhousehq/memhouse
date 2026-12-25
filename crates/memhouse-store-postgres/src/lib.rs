@@ -2187,6 +2187,18 @@ pub(crate) async fn suite_hash_on(tx: &mut sqlx::PgConnection, tenant: &str, nam
     Ok(sqlx::query_scalar("SELECT hash FROM mh_eval_suite WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).fetch_optional(&mut *tx).await?)
 }
 
+/// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
+/// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
+/// same field in its own audit event, looked up in the subject's events. `detail` is compact JSON
+/// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
+/// Not an EXISTS: the planner may answer one by hashing the action's events of every tenant.
+macro_rules! not_for_now {
+    () => {
+        "NOT (status = 'rejected' AND metadata->>'rejected_for' IS NOT NULL AND (\
+               SELECT a.id FROM mh_audit a WHERE a.tenant = m.tenant AND a.subject = m.subject AND a.action = 'memory.reject' AND a.memory_id = m.id AND strpos(a.detail, '\"rejected_for\":') > 0 LIMIT 1) IS NOT NULL)"
+    };
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -2659,10 +2671,12 @@ impl Store for PgStore {
     async fn find_by_hash(&self, tenant: &str, subject: &str, hash: &str) -> anyhow::Result<Option<Uuid>> {
         // Ordered: without it the row returned is whichever the scan meets first, and an
         // update of the held record (a counted repeat) moves it behind its rejected repeats.
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' \
-             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN status = 'rejected' AND metadata->>'rejected_for' = 'write_gate.max_content_chars' THEN 3 ELSE 2 END, created_at, id LIMIT 1",
-        )
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT id FROM mh_memory m WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' AND ",
+            not_for_now!(),
+            " \
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1"
+        ))
         .bind(tenant)
         .bind(subject)
         .bind(hash)
@@ -2675,7 +2689,7 @@ impl Store for PgStore {
         if hashes.is_empty() {
             return Ok(Default::default());
         }
-        let v: Vec<String> = sqlx::query_scalar("SELECT content_hash FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = ANY($3)")
+        let v: Vec<String> = sqlx::query_scalar(concat!("SELECT content_hash FROM mh_memory m WHERE tenant = $1 AND subject = $2 AND content_hash = ANY($3) AND ", not_for_now!()))
             .bind(tenant)
             .bind(subject)
             .bind(hashes)
@@ -3452,6 +3466,10 @@ impl Store for PgStore {
     }
 
     async fn principal_put(&self, p: &memhouse_core::identity::Principal) -> anyhow::Result<()> {
+        self.principal_put_if(p, &[]).await
+    }
+
+    async fn principal_put_if(&self, p: &memhouse_core::identity::Principal, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
         // Under the tenant's lock, which a policy commit holds while it reads an agent's team
         // again and writes (`PolicyCommit::if_teams`): a change of team is whole before that
         // read or after that commit, never between the two. The lock is the first thing this
@@ -3459,6 +3477,13 @@ impl Store for PgStore {
         // the one every other holder uses (`template::tenant_lock`).
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, &p.tenant).await?;
+        for h in if_teams {
+            let stored: Option<Option<String>> =
+                sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(&h.principal).bind(&p.tenant).fetch_optional(&mut *tx).await?;
+            if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+                return Err(memhouse_core::policy::team_changed(&h.principal));
+            }
+        }
         sqlx::query(
             "INSERT INTO mh_principal (id, tenant, kind, name, subjects, kinds, denied_labels, org, team, can_commit, act_as, disabled_at, created_at, created_by) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \

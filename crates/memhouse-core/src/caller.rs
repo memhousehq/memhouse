@@ -14,7 +14,7 @@ use crate::config::Admission;
 use crate::engine::{Engine, Entry, Page};
 use crate::error;
 use crate::identity::{perm, Identity, PrincipalKind, TokenResponse, Via};
-use crate::policy::{Approver, Partition, TypeGate};
+use crate::policy::{Approver, HeldTeam, Partition, TypeGate};
 use crate::policy::{
     CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget, PolicyValidation, RollbackRequest,
 };
@@ -897,7 +897,7 @@ impl Caller {
     async fn target_within_own(&self, principal: &str) -> anyhow::Result<()> {
         match self.engine.store.principal_get(principal).await? {
             Some(p) if p.tenant == self.tenant() => {
-                self.under_own_layers(principal, p.team.as_deref()).await?;
+                self.under_own_layers(principal, &[p.team.as_deref()]).await?;
                 self.within_own(&PrincipalRequest { subjects: p.subjects, kinds: p.kinds, denied_labels: p.denied_labels, ..Default::default() })
             }
             // Not this tenant's, or none: the engine answers `not_found` for both.
@@ -909,18 +909,34 @@ impl Caller {
     /// the layer that holds it now is the one that says who may change it.
     async fn stored_under_own_layers(&self, id: &str) -> anyhow::Result<()> {
         match self.engine.store.principal_get(id).await? {
-            Some(p) if p.tenant == self.tenant() => self.under_own_layers(id, p.team.as_deref()).await,
+            Some(p) if p.tenant == self.tenant() => self.under_own_layers(id, &[p.team.as_deref()]).await.map(|_| ()),
             // Not this tenant's, or none: for the engine to answer.
             _ => Ok(()),
         }
     }
 
-    /// The same for a principal that is, or is to be, in `team`.
-    async fn under_own_layers(&self, id: &str, team: Option<&str>) -> anyhow::Result<()> {
+    /// The same for a principal that is, or is to be, in each of `teams`; the team whose layer
+    /// holds the caller, if one does.
+    async fn under_own_layers(&self, id: &str, teams: &[Option<&str>]) -> anyhow::Result<Option<String>> {
         match &self.engine.policy_layers {
-            Some(l) => l.may_manage(&self.engine, &self.who.principal, id, team).await,
-            None => Ok(()),
+            Some(l) => l.may_manage(&self.engine, &self.who.principal, id, teams).await,
+            None => Ok(None),
         }
+    }
+
+    /// The same for a write of the principal's attributes, which is to leave it in the team
+    /// `asked` (none: in the one it is in). What it answers is what the write is held to: a move
+    /// of the caller or of the principal after this check refuses the write, instead of being
+    /// undone by it or adding a permission the caller never had together with the others.
+    async fn held_to_own_layers(&self, id: &str, asked: Option<Option<&str>>) -> anyhow::Result<Vec<HeldTeam>> {
+        // Another tenant's is for the engine to answer.
+        let stored = self.engine.store.principal_get(id).await?.filter(|p| p.tenant == self.tenant()).map(|p| p.team);
+        let teams: Vec<Option<&str>> = stored.iter().map(|t| t.as_deref()).chain(asked).collect();
+        if teams.is_empty() {
+            return Ok(vec![]);
+        }
+        let Some(own) = self.under_own_layers(id, &teams).await? else { return Ok(vec![]) };
+        Ok(vec![HeldTeam { principal: self.who.id().to_string(), team: Some(Some(own)) }, HeldTeam { principal: id.to_string(), team: stored }])
     }
 
     /// A caller gives a principal no more than it has itself: subjects within its own, at
@@ -948,9 +964,8 @@ impl Caller {
     pub async fn principal_put(&self, id: &str, req: &PrincipalRequest) -> anyhow::Result<PrincipalInfo> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
         self.within_own(req)?;
-        self.stored_under_own_layers(id).await?;
-        self.under_own_layers(id, req.team.as_deref()).await?;
-        Ok(self.engine.principal_put(self.tenant(), id, req, self.who.id()).await?.into())
+        let held = self.held_to_own_layers(id, Some(req.team.as_deref())).await?;
+        Ok(self.engine.principal_put_held(self.tenant(), id, req, self.who.id(), &held).await?.into())
     }
 
     /// Disable or enable a principal. Audited as `principal.disable` or `principal.enable`.
@@ -959,8 +974,8 @@ impl Caller {
         if disabled && id == self.who.id() {
             return Err(error::invalid("a principal does not disable itself; expected another principal"));
         }
-        self.stored_under_own_layers(id).await?;
-        Ok(self.engine.principal_set_disabled(self.tenant(), id, disabled, self.who.id()).await?.into())
+        let held = self.held_to_own_layers(id, None).await?;
+        Ok(self.engine.principal_set_disabled_held(self.tenant(), id, disabled, self.who.id(), &held).await?.into())
     }
 
     /// The keys of the tenant's principals, without secrets.
@@ -1078,7 +1093,7 @@ impl Caller {
         // A token acts as its agent, under that agent's layers: as with a key, a caller held by a
         // layer gets one only for an agent the layer holds too.
         if agent.id != p.id {
-            self.under_own_layers(&agent.id, agent.team.as_deref()).await?;
+            self.under_own_layers(&agent.id, &[agent.team.as_deref()]).await?;
         }
         let user = match (p.kind, &req.user) {
             (PrincipalKind::User, Some(u)) if Some(u) != self.who.user.as_ref() => return Err(error::forbidden("a user's token acts for that user only")),

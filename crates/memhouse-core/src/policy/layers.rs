@@ -38,6 +38,25 @@ pub fn team_is(stored: Option<&str>, expected: Option<&str>) -> bool {
     team_id(stored) == team_id(expected)
 }
 
+/// A principal's team as a command read it: `team` is `None` for an id that was no principal of
+/// the tenant ([`crate::Store::principal_put_if`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldTeam {
+    pub principal: String,
+    pub team: Option<Option<String>>,
+}
+
+impl HeldTeam {
+    /// Whether it is still so, for the row of the principal as the store reads it now.
+    pub fn holds(&self, stored: Option<Option<&str>>) -> bool {
+        match (&self.team, stored) {
+            (None, None) => true,
+            (Some(then), Some(now)) => team_is(now, then.as_deref()),
+            _ => false,
+        }
+    }
+}
+
 /// How the version of a policy merged from several layers starts (`layers-<hash>`): what tells a
 /// replay under such a policy from one under the tenant-wide policy.
 pub const LAYERED_PREFIX: &str = "layers-";
@@ -207,10 +226,12 @@ pub trait PolicyLayers: Send + Sync {
     async fn policy_for(&self, engine: &Engine, tenant: &str, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>>;
     /// A tenant-wide policy that is about to be activated, compared with the layers under it.
     async fn check_under(&self, engine: &Engine, tenant: &str, spec: &PolicySpec) -> anyhow::Result<UnderCheck>;
-    /// Whether `me` may manage the principal `id` of its tenant, which is or is to be in `team`
-    /// (its attributes, its keys). A caller held by a layer does not make itself a principal, or a
-    /// key of one, that the layer does not hold.
-    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, team: Option<&str>) -> anyhow::Result<()>;
+    /// Whether `me` may manage the principal `id` of its tenant (its attributes, its keys) while
+    /// that is in each of `teams`: the team it is in, the one it is to be in. All are judged by
+    /// one read of the layers and of the team of `me`; the answer is that team when its layer
+    /// holds `me`, for the write to be held to. A caller held by a layer does not make itself a
+    /// principal, or a key of one, that the layer does not hold.
+    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, teams: &[Option<&str>]) -> anyhow::Result<Option<String>>;
     /// The same layers for an engine with another configuration: nothing merged under the
     /// configuration before is kept.
     fn reconfigured(&self) -> Arc<dyn PolicyLayers>;
@@ -288,15 +309,25 @@ impl Engine {
     /// [`PolicyLayers`] on a database that has layers.
     pub async fn policy_drop_layers(&self, tenant: &str, by: &str) -> anyhow::Result<Vec<String>> {
         let by = approver_name(by)?;
+        let dropped = self.drop_layers(tenant, by).await;
+        // Whatever came of it: some may be turned off when a later step fails.
+        self.policy_activated(tenant);
+        dropped
+    }
+
+    async fn drop_layers(&self, tenant: &str, by: &str) -> anyhow::Result<Vec<String>> {
+        const ROUNDS: usize = 5;
         let mut dropped = vec![];
         // Read again until none is left: another process may activate one meanwhile, and the
-        // answer is that the tenant has none.
-        for _ in 0..5 {
+        // answer is that the tenant has none. The last read follows the last round.
+        for round in 0..=ROUNDS {
             let active = self.policy_source.active_layers_at(tenant).await?;
             let under: Vec<_> = active.into_iter().map(|(a, r)| (a, layer_key_of(&r.spec), r)).filter(|(_, l, _)| !l.is_empty()).collect();
             if under.is_empty() {
-                self.policy_activated(tenant);
                 return Ok(dropped);
+            }
+            if round == ROUNDS {
+                break;
             }
             for (activation, layer, rec) in under {
                 let compiled = self.policy_for(tenant).await?.version.clone();
@@ -313,7 +344,6 @@ impl Engine {
                 }
             }
         }
-        self.policy_activated(tenant);
         Err(error::conflict(format!(
             "layers of tenant {tenant} are being activated while this command turns them off ({} turned off so far), and some are still active: stop whoever approves them, then run it again",
             dropped.join(", ")

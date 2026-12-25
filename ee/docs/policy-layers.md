@@ -50,7 +50,7 @@ the agent's. Each field has one rule:
 | `recall.audit_reads`, `types.<kind>.access.agent_private`, `write_gate.quarantine_injection` | **strictest**: `true` over `false` | turn it on |
 | `redaction.actions.<category>` | **strictest**: `mask` < `redact` < `reject`, per category | choose a stricter action |
 | `types.<kind>.gate` | **strictest**: the gate order of [per-type sections](../../docs/policy.md#per-type-sections) (`explicit` is not replaced by `full`) | choose a stricter gate |
-| `types.<kind>.access.approver` | **strictest**: `admin` over `reviewer` | require an administrator |
+| `types.<kind>.access.approver` | **strictest**: `admin` over `reviewer` | require an administrator. It binds the reviewers under the layer, not the records its members write |
 | `ranking.*`, `write_gate.dedup_threshold`, `write_gate.corrections`, `types.<kind>.access.partition` | **most specific**: agent, then team, then org | set its own value |
 | `retention.*`, `types.<kind>.retention_days`, `types.<kind>.ttl_secs` | **org only** | not set them: a team's or agent's spec with retention does not compile. Retention runs for the tenant over records, not for a caller; for one team's or agent's records use [`[[retention.scopes]]`](../../docs/policy.md#retention-per-type-and-scope) in the tenant's policy |
 
@@ -81,12 +81,14 @@ is longer than the limit a layer has set since it was queued is rejected by the 
 one admission measured, of the content before redaction (the count is queued with the
 record, the unredacted text is not), so a record that admission accepted is never rejected
 because a redaction marker is longer than what it replaced; a record queued before the count
-was kept is not checked again. The rejected record is marked (`rejected_for` in its
-metadata; the key is the engine's own, and one a caller sends is dropped at admission), and does not answer a later write of the same content as its duplicate: once the
-limit allows the content, it is written as a new record. Records rejected for another reason
+was kept is not checked again. A queued record, or a round of a conversation, with a label that a
+layer has denied since is rejected in the same way. The rejected record is marked (`rejected_for`
+in its metadata, with the setting; the key is the engine's own, and one a caller sends is dropped
+at admission), and does not answer a later write of the same content as its duplicate: once the
+policy allows the write, it is written as a new record. Records rejected for another reason
 (what they hold, where they come from) are still returned as the duplicate, since the same
 content would be rejected again. A queued round of a conversation (`ingest`) is **not**
-checked again by the worker: admission cuts a round to the limit in force then instead of
+checked again by the worker for its length: admission cuts a round to the limit in force then instead of
 refusing it, and cutting it again later would change the content its hash is of, so a round
 queued under a higher limit is stored at the length it was admitted with. A layer follows the
 authenticated principal. If the principal's
@@ -95,8 +97,12 @@ running under the tenant's policy without the team's layer, and the failure is n
 the next operation asks again. The tenant's policy and the layers over it are read together, so
 an operation never runs under one from before an activation and the other from after it. A write
 that a worker has already begun to process when a layer is activated is finished under the policy
-it began with, like a request that is being answered at that moment; a write processed after that
-is checked against the new one.
+it began with, like a request that is being answered at that moment. That holds also when the
+worker takes so long that another one takes the write over: the first of the two to store it
+decides, and that can be the one that began under the older policy. A write processed after the
+activation is checked against the new policy: at once on the server that activated it, and on
+another server within the policy cache's refresh interval, two seconds, during which a worker
+there can still finish a write under the policy it has in its cache.
 Background work that has no caller (enrichment, retention, staleness) runs under the tenant's policy.
 
 **A caller can't manage its way out of its layer.** A caller that may manage principals and API keys
@@ -107,7 +113,10 @@ Background work that has no caller (enrichment, retention, staleness) runs under
 - under a layer of its own, itself alone.
 
 Managing is: changing or disabling the principal, creating, rotating and revoking its keys, and
-issuing a token for it. Anything else is `403 forbidden`. A caller under no layer, and the operator's own commands
+issuing a token for it. A user that may only issue tokens (`token:issue`) is held to the same rule
+for the agents it names. Anything else is `403 forbidden`. If the caller or the principal is moved
+to another team while an update is being made, the update is refused with a conflict and changes
+nothing. A caller under no layer, and the operator's own commands
 (`memhouse principal`, `memhouse key`), are not limited.
 
 ## Conflicts

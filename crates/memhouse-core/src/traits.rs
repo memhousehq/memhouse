@@ -280,9 +280,12 @@ pub trait Store: Send + Sync {
     /// aside. Several records can share a hash: a held candidate and the rejected repeats that
     /// were counted on it. The answer must not depend on how the store happens to lay rows
     /// out: a committed record first, then a candidate, then any other; the oldest of those
-    /// (`created_at`, then id).
+    /// (`created_at`, then id). A record the worker rejected for a policy that changed while it was
+    /// queued is no answer: rejected, with [`crate::intake::REJECTED_FOR`] in its metadata and in
+    /// its own `memory.reject` audit event. A record with the mark and no such event is.
     async fn find_by_hash(&self, tenant: &str, subject: &str, hash: &str) -> anyhow::Result<Option<Uuid>>;
-    /// Which of these content hashes the subject already has (batch dedup for ingest).
+    /// Which of these content hashes the subject already has (batch dedup for ingest), without the
+    /// records [`Store::find_by_hash`] does not answer with.
     async fn existing_hashes(&self, tenant: &str, subject: &str, hashes: &[String]) -> anyhow::Result<std::collections::HashSet<String>>;
     /// Most similar committed record of the same kind (near-dup check).
     async fn nearest(&self, tenant: &str, subject: &str, kind: MemoryKind, embedding: &[f32]) -> anyhow::Result<Option<(Uuid, f32)>>;
@@ -599,6 +602,13 @@ pub trait Store: Send + Sync {
     /// Create or replace a principal.
     async fn principal_put(&self, _p: &crate::identity::Principal) -> anyhow::Result<()> {
         anyhow::bail!("this store has no principals")
+    }
+    /// [`Store::principal_put`] on condition that the teams are still as the caller read them, read
+    /// again inside the write's transaction; otherwise nothing is written and the answer is
+    /// [`crate::policy::team_changed`] (POL-06).
+    async fn principal_put_if(&self, p: &crate::identity::Principal, if_teams: &[crate::policy::HeldTeam]) -> anyhow::Result<()> {
+        anyhow::ensure!(if_teams.is_empty(), "this store can't hold a principal's update to the teams it was checked against");
+        self.principal_put(p).await
     }
     async fn principals(&self, _tenant: Option<&str>) -> anyhow::Result<Vec<crate::identity::Principal>> {
         anyhow::bail!("this store has no principals")

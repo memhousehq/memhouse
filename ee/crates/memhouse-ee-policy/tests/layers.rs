@@ -7,8 +7,9 @@
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::eval::SCORING;
 use memhouse_core::identity::{Principal, PrincipalKind};
-use memhouse_core::policy::PolicyLayers;
-use memhouse_core::policy::{LayerChange, PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord, PolicyTarget, StorePolicies};
+use memhouse_core::policy::{
+    CompiledPolicy, LayerChange, PolicyActivation, PolicyCommit, PolicyLayers, PolicyProposal, PolicySource, PolicySpec, PolicySpecRecord, PolicyTarget, StorePolicies, UnderCheck,
+};
 use memhouse_core::types::{MemoryKind, RememberRequest};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_ee_policy::{ConflictRule, Layer, LayerDiffRequest, LayerSpec, LayeredPolicies, PolicyConflict};
@@ -1403,6 +1404,129 @@ async fn a_caller_under_a_layer_manages_nobody_outside_it() {
     says(caller.key_create(&key("agent:helper")).await, "a policy layer of its own");
     says(caller.principal_set_disabled("agent:helper", true).await, "a policy layer of its own");
     caller.principal_put(BOT, &attributes(Some("support"))).await.unwrap();
+}
+
+/// The layers, with a principal moved to the sales team by someone else just before or just after
+/// they are asked who may manage whom.
+struct MovedMeanwhile {
+    inner: LayeredPolicies,
+    who: &'static str,
+    before: bool,
+}
+
+impl MovedMeanwhile {
+    async fn go(&self, e: &Engine) {
+        let mut p = e.store.principal_get(self.who).await.unwrap().unwrap();
+        p.team = Some("sales".into());
+        e.store.principal_put(&p).await.unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl PolicyLayers for MovedMeanwhile {
+    async fn policy_for(&self, engine: &Engine, tenant: &str, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
+        self.inner.policy_for(engine, tenant, actor).await
+    }
+    async fn check_under(&self, engine: &Engine, tenant: &str, spec: &PolicySpec) -> anyhow::Result<UnderCheck> {
+        self.inner.check_under(engine, tenant, spec).await
+    }
+    async fn may_manage(&self, engine: &Engine, me: &Principal, id: &str, teams: &[Option<&str>]) -> anyhow::Result<Option<String>> {
+        if self.before {
+            self.go(engine).await;
+        }
+        let r = self.inner.may_manage(engine, me, id, teams).await;
+        if !self.before {
+            self.go(engine).await;
+        }
+        r
+    }
+    fn reconfigured(&self) -> Arc<dyn PolicyLayers> {
+        self.inner.reconfigured()
+    }
+    fn activated(&self, tenant: &str) {
+        self.inner.activated(tenant)
+    }
+    fn principal_changed(&self, tenant: &str, principal: &str) {
+        self.inner.principal_changed(tenant, principal)
+    }
+}
+
+/// Both teams of an update are judged by one read of the caller's team, and the judgement holds
+/// until the update is written: the caller or the principal moved to another team in between
+/// refuses it, and the move is not undone.
+#[tokio::test]
+async fn an_update_judged_before_a_move_is_refused() {
+    const HELPER: &str = "agent:helper";
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    for team in [TEAM, "team = \"sales\""] {
+        activate(&e, &spec(team, "[recall]\ndenied_labels = [\"finance\"]")).await;
+    }
+    let me = e.store.principal_get(BOT).await.unwrap().unwrap();
+    for (who, before, disable, to, says_what) in [
+        (HELPER, false, false, "support", "the team of agent:helper changed"),
+        (HELPER, false, true, "support", "the team of agent:helper changed"),
+        (BOT, false, false, "support", "the team of agent:support-bot changed"),
+        (BOT, false, true, "support", "the team of agent:support-bot changed"),
+        // Neither of the caller's teams allows a move of the helper from the one to the other.
+        (BOT, true, false, "sales", "under the policy layer of the team sales"),
+    ] {
+        for id in [BOT, HELPER] {
+            e.principal_put(T, id, &attributes(Some("support")), "ops").await.unwrap();
+        }
+        let moving = Engine::clone(&e).with_policy_layers(Arc::new(MovedMeanwhile { inner: LayeredPolicies::default(), who, before }));
+        let caller = moving.caller(as_admin(&e, me.clone()).who);
+        let refused = if disable { caller.principal_set_disabled(HELPER, true).await } else { caller.principal_put(HELPER, &attributes(Some(to))).await };
+        says(refused, says_what);
+        let helper = e.store.principal_get(HELPER).await.unwrap().unwrap();
+        assert_eq!((helper.team.as_deref(), helper.disabled_at), (Some(if who == HELPER { "sales" } else { "support" }), None));
+    }
+}
+
+/// A label the writer's layer has denied since the write was queued rejects it, as admission
+/// refuses it now, for a single write and for a round of a conversation; the same content without
+/// the label is a new write.
+#[tokio::test]
+async fn a_label_denied_while_a_write_waits_rejects_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let drain = async || loop {
+        let claimed = e.intake.claim(10, 60, None).await.unwrap();
+        if claimed.is_empty() {
+            break;
+        }
+        for job in claimed {
+            assert!(e.process_job(job, std::time::Instant::now()).await.unwrap());
+        }
+    };
+    let note = "The customer's lawyer asked for the contract of last year";
+    let labelled = |label: &str| RememberRequest { wait: false, labels: vec![label.into()], ..write(BOT, MemoryKind::Working, note) };
+    let talk = |label: &str| memhouse_core::types::IngestRequest {
+        tenant: Some(T.into()),
+        subject: Some("customer:1".into()),
+        actor: Some(BOT.into()),
+        labels: vec![label.into()],
+        messages: vec![serde_json::from_value(serde_json::json!({ "role": "user", "content": "My lawyer wants a copy of the contract" })).unwrap()],
+        ..Default::default()
+    };
+    let id = e.remember(labelled("legal")).await.unwrap().id;
+    let round = e.ingest(talk("legal")).await.unwrap().ids[0];
+    activate(&e, &spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]")).await;
+    drain().await;
+    for id in [id, round] {
+        let m = e.store.get(T, id).await.unwrap().unwrap();
+        assert_eq!((m.status.as_str(), &m.metadata["rejected_for"]), ("rejected", &serde_json::json!("recall.denied_labels")), "{}", m.content);
+        let events = e.store.audit_log(T, 100).await.unwrap();
+        assert!(events.iter().any(|a| a.action == "memory.reject" && a.memory_id == Some(id) && a.detail["reason"].as_str().is_some_and(|r| r.contains("label legal is denied"))));
+    }
+    // The layer allows another label: what was rejected is no duplicate.
+    let again = e.remember(labelled("contracts")).await.unwrap();
+    let talked = e.ingest(talk("contracts")).await.unwrap();
+    assert_eq!((again.deduplicated, talked.deduplicated), (false, 0));
+    drain().await;
+    for id in [again.id, talked.ids[0]] {
+        assert_eq!(e.store.get(T, id).await.unwrap().unwrap().status.as_str(), "committed");
+    }
 }
 
 /// The tenant's policy and the layers come from one read: a policy this engine still remembers

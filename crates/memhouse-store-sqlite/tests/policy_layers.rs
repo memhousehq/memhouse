@@ -81,6 +81,15 @@ async fn a_tenant_with_layers_is_refused_until_they_are_off() {
 struct LayerBeforeCommit {
     inner: StorePolicies,
     store: Arc<dyn Store>,
+    /// Set: it happens just after this many commits instead, one by one.
+    after_commits: Option<std::sync::Mutex<usize>>,
+}
+
+impl LayerBeforeCommit {
+    async fn activate(&self) {
+        let version = self.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": T, "team": "support" } }), "h", "eve", None).await.unwrap().version;
+        assert!(self.store.policy_commit(&PolicyCommit::new(T, "team:support", LayerChange::Approve { version }, "Eve", "layers-elsewhere")).await.unwrap());
+    }
 }
 
 #[async_trait::async_trait]
@@ -95,9 +104,17 @@ impl PolicySource for LayerBeforeCommit {
         self.inner.specs(tenant).await
     }
     async fn commit(&self, c: &PolicyCommit) -> anyhow::Result<bool> {
-        let version = self.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": T, "team": "support" } }), "h", "eve", None).await?.version;
-        assert!(self.store.policy_commit(&PolicyCommit::new(T, "team:support", LayerChange::Approve { version }, "Eve", "layers-elsewhere")).await?);
-        self.inner.commit(c).await
+        let Some(left) = &self.after_commits else {
+            self.activate().await;
+            return self.inner.commit(c).await;
+        };
+        let done = self.inner.commit(c).await?;
+        let again = std::mem::replace(&mut *left.lock().unwrap(), 0);
+        if again > 0 {
+            *left.lock().unwrap() = again - 1;
+            self.activate().await;
+        }
+        Ok(done)
     }
     async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
         self.inner.active(tenant).await
@@ -128,7 +145,7 @@ async fn a_first_layer_activated_meanwhile_refuses_the_commit() {
     e.policy_approve(T, versions[0], "Dana").await.unwrap();
     e.policy_approve(T, versions[1], "Dana").await.unwrap();
     let plain = e.policy_source.clone();
-    let racing = Arc::new(LayerBeforeCommit { inner: StorePolicies(e.store.clone()), store: e.store.clone() });
+    let racing = Arc::new(LayerBeforeCommit { inner: StorePolicies(e.store.clone()), store: e.store.clone(), after_commits: None });
     for back in [None, Some(PolicyTarget::Version(versions[0])), Some(PolicyTarget::Default)] {
         e.policy_source = racing.clone();
         let refused = match back {
@@ -141,4 +158,27 @@ async fn a_first_layer_activated_meanwhile_refuses_the_commit() {
         assert_eq!(e.policy_status(T).await.unwrap().active, Some(versions[1]));
         e.policy_drop_layers(T, "Dana").await.unwrap();
     }
+}
+
+/// Turning the layers off reads them once more after its last round: it reports a conflict only
+/// when one is active then.
+#[tokio::test]
+async fn dropping_layers_succeeds_when_the_last_round_left_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(16));
+    store.migrate(16, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.embedding.dim = 16;
+    let mut e = Engine::new(Arc::new(store), embedder, None, cfg);
+    let mut drop_while = async |activations: usize| {
+        let racing = LayerBeforeCommit { inner: StorePolicies(e.store.clone()), store: e.store.clone(), after_commits: Some(activations.into()) };
+        racing.activate().await;
+        e.policy_source = Arc::new(racing);
+        (e.policy_drop_layers(T, "Dana").await, e.store.policy_active_layers_at(T).await.unwrap().len())
+    };
+    let (dropped, active) = drop_while(4).await;
+    assert_eq!((dropped.unwrap(), active), (vec!["team:support".to_string()], 0));
+    let (refused, active) = drop_while(5).await;
+    assert_eq!((code_of(&refused.unwrap_err()), active), (ErrorCode::Conflict, 1));
 }

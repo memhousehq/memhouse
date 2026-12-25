@@ -12,6 +12,7 @@ use crate::engine::Engine;
 use crate::error;
 use crate::eval::{EvalMetrics, EvalRun, EvalTrigger};
 use crate::identity::{self, ApiKey, Principal, PrincipalKind, BOOTSTRAP};
+use crate::policy::HeldTeam;
 use crate::types::*;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -428,6 +429,11 @@ impl Engine {
     /// Create a principal, or replace the attributes of an existing one of the same tenant
     /// (PROF-09). Audited as `principal.put`.
     pub async fn principal_put(&self, tenant: &str, id: &str, req: &PrincipalRequest, by: &str) -> anyhow::Result<Principal> {
+        self.principal_put_held(tenant, id, req, by, &[]).await
+    }
+
+    /// [`Engine::principal_put`] while the teams the caller was judged by are as they were.
+    pub(crate) async fn principal_put_held(&self, tenant: &str, id: &str, req: &PrincipalRequest, by: &str, held: &[HeldTeam]) -> anyhow::Result<Principal> {
         let kind = id.split(':').next().and_then(PrincipalKind::parse).ok_or_else(|| error::invalid(format!("principal ids start with agent:, user: or admin: ('{id}')")))?;
         Principal::check_id(id, kind)?;
         if id == BOOTSTRAP {
@@ -454,7 +460,7 @@ impl Engine {
         p.can_commit = req.can_commit;
         p.act_as = req.act_as;
         p.name = req.name.clone().filter(|v| !v.is_empty()).or(p.name);
-        self.store.principal_put(&p).await?;
+        self.store.principal_put_if(&p, held).await?;
         // The policy layers above its own follow from its team (POL-06).
         if let Some(l) = &self.policy_layers {
             l.principal_changed(tenant, &p.id);
@@ -475,9 +481,14 @@ impl Engine {
     /// Disable or enable a principal. A disabled one's keys, tokens and sessions are refused
     /// (within the 5 seconds a verified credential is cached). Audited.
     pub async fn principal_set_disabled(&self, tenant: &str, id: &str, disabled: bool, by: &str) -> anyhow::Result<Principal> {
+        self.principal_set_disabled_held(tenant, id, disabled, by, &[]).await
+    }
+
+    /// [`Engine::principal_set_disabled`] while the teams the caller was judged by are as they were.
+    pub(crate) async fn principal_set_disabled_held(&self, tenant: &str, id: &str, disabled: bool, by: &str, held: &[HeldTeam]) -> anyhow::Result<Principal> {
         let mut p = self.tenant_principal(tenant, id).await?;
         p.disabled_at = disabled.then(Utc::now);
-        self.store.principal_put(&p).await?;
+        self.store.principal_put_if(&p, held).await?;
         self.store.audit(by, if disabled { "principal.disable" } else { "principal.enable" }, tenant, None, None, json!({ "principal": id })).await?;
         Ok(p)
     }
