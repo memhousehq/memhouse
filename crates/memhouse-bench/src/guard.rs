@@ -185,7 +185,7 @@ fn judges_one_model(g: &GuardArgs, runs: &[RunBase]) -> anyhow::Result<()> {
 fn full_set(judged: &str, next: bool) -> String {
     let run = "bench run --dataset longmemeval-s";
     if next {
-        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]` and no `MEMHOUSE_EMBEDDING_*` variable set (it would replace them)")
+        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]` and none of `MEMHOUSE_EMBEDDING_PROVIDER`, `_MODEL`, `_DIM`, `_BASE_URL` and `_API_KEY_ENV` set (they would replace them; keep the variable that holds the key)")
     } else {
         format!("`memhouse {run} --embedding-model {judged}`")
     }
