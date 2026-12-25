@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: LicenseRef-MemHouse-Commercial
+# How `memhouse-ee layers draft` reads a policy written in plain English without a model
+# (POL-02): when none is configured, or with --no-llm. Each pattern is matched, whatever its
+# case, against one whole sentence of the text and names what it is about with groups; `kinds`
+# and `categories` say what the words in those groups mean. Only unambiguous phrasings belong
+# here: a sentence no pattern matches is reported as not addressed, which is the honest answer.
+# A sentence that names who it is about ("support agents may not ...") is left to the model on
+# purpose.
+forbid_kind = [
+  "(?:never|do not|don't|must not|may not) (?:store|keep|write|save|remember|accept) (?:any )?(?P<kind>[a-z ]+?)",
+  "(?:forbid|disallow|refuse|block) (?:all )?(?P<kind>[a-z ]+?)",
+  "no (?P<kind>[a-z ]+?) (?:may|must|can|should) be (?:stored|kept|written|saved)",
+]
+review = [
+  "(?:all |every )?(?:agents?' |agent )?(?:writes?|proposals?|memor(?:y|ies)) (?:must |should |need to |needs to |have to |has to )?(?:waits? for|go(?:es)? through|be held for|requires?|be reviewed by) (?:a |an |human )?review(?:er)?",
+  "(?:require|enforce) (?:a |human )?review (?:for|of|on) (?:all |every )?(?:agents?' |agent )?(?:writes?|proposals?|memor(?:y|ies))",
+  "(?:a )?(?:reviewer|human) (?:must|has to|should) (?:approve|review|confirm) (?:all |every |each )?(?:agents?' |agent )?(?:writes?|proposals?|memor(?:y|ies))",
+  "set admission to review",
+]
+redact = [
+  "(?:never|do not|don't|must not|may not) (?:store|keep|write|save|record|remember) (?:any )?(?P<category>[a-z ]+?)",
+  "(?:always )?(?:redact|remove|strip|scrub) (?:all |any )?(?P<category>[a-z ]+?)(?: (?:before (?:storing|anything is stored)|from (?:all |every )?(?:memor(?:y|ies)|records?|writes?)))?",
+]
+retention = [
+  "(?:keep|retain|store) (?P<kind>[a-z ]+?) (?:for )?(?:only |at most |no (?:more|longer) than )?(?P<days>\\d+) days",
+  "(?:delete|purge|remove|drop|forget) (?P<kind>[a-z ]+?) (?:after|older than) (?P<days>\\d+) days",
+]
+deny_label = [
+  "(?:nobody|no one|no agent|agents) (?:may|can|must|should|is allowed to|are allowed to)(?: not| never)? (?:see|read|recall|access) (?P<label>[\\w-]+)(?:[- ]labell?ed)? (?:notes|records|memor(?:y|ies)|data)",
+  "(?:never|do not|don't) (?:recall|return|show|read|reveal) (?:any )?(?:notes|records|memor(?:y|ies)|data) (?:labell?ed|tagged|marked)(?: as)? (?P<label>[\\w-]+)",
+  "deny (?:the )?label (?P<label>[\\w-]+)",
+]
+max_chars = [
+  "(?:limit|cap|restrict) (?:each |every |a |all )?(?:memor(?:y|ies)|records?|writes?|content)(?: length)? (?:to|at) (?:at most )?(?P<chars>\\d[\\d,]*) characters",
+  "(?:each |every |a |all )?(?:memor(?:y|ies)|records?|writes?) (?:may|must|can|should) (?:not exceed|be at most|not be longer than|be no longer than) (?P<chars>\\d[\\d,]*) characters",
+]
+
+[kinds]
+"episodes" = "episodic"
+"chat episodes" = "episodic"
+"conversations" = "episodic"
+"chats" = "episodic"
+"episodic memory" = "episodic"
+"episodic memories" = "episodic"
+"facts" = "semantic"
+"semantic memory" = "semantic"
+"semantic memories" = "semantic"
+"preferences" = "preference"
+"procedures" = "procedural"
+"procedural memory" = "procedural"
+"commitments" = "commitment"
+"documents" = "document"
+"taxonomy terms" = "taxonomic"
+"working memory" = "working"
+"scratchpads" = "working"
+
+[categories]
+"secrets" = "secret"
+"passwords" = "secret"
+"api keys" = "secret"
+"card numbers" = "card"
+"credit card numbers" = "card"
+"payment card numbers" = "card"
+"cards" = "card"
+"social security numbers" = "ssn"
+"ssns" = "ssn"
+"ibans" = "iban"
+"bank account numbers" = "iban"
+"email addresses" = "email"
+"emails" = "email"
+"phone numbers" = "phone"
+"telephone numbers" = "phone"
+"ip addresses" = "ip"

@@ -19,7 +19,7 @@ use memhouse_core::policy::*;
 use memhouse_core::template_install::PolicyBase;
 use memhouse_core::{error, Engine};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -161,7 +161,7 @@ fn other_layer(what: &str, of: &Layer, within: &Layer) -> anyhow::Error {
     ))
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(crate) fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -185,7 +185,7 @@ impl<'e> Layers<'e> {
     }
 
     /// Audit and count a refused change of a layer, with the violations and conflicts found.
-    async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
+    pub(crate) async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
         let mut more = json!({ "layer": layer.label() });
         if !conflicts.is_empty() {
             more["conflicts"] = audit_conflicts(conflicts);
@@ -196,6 +196,12 @@ impl<'e> Layers<'e> {
     /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
     /// approved. The conflicts with other layers found now are named in its audit event.
     pub async fn propose(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>) -> anyhow::Result<LayerVersion> {
+        self.propose_from(tenant, spec, by, note, None).await
+    }
+
+    /// [`Layers::propose`], with where the spec came from for the audit event: a spec drafted from
+    /// plain language says so (`drafted_from`, POL-02).
+    pub(crate) async fn propose_from(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>, drafted_from: Option<Value>) -> anyhow::Result<LayerVersion> {
         let layer = spec.layer();
         let check = self.layer_check(tenant, spec, None).await?;
         if !check.violations.is_empty() {
@@ -208,6 +214,9 @@ impl<'e> Layers<'e> {
         let mut detail = json!({ "version": null, "name": spec.spec.name, "spec_hash": hash, "layer": layer.label() });
         if !check.conflicts.is_empty() {
             detail["conflicts"] = audit_conflicts(&check.conflicts);
+        }
+        if let Some(origin) = drafted_from {
+            detail["drafted_from"] = origin;
         }
         let proposal = PolicyProposal {
             tenant: tenant.to_string(),
@@ -619,7 +628,7 @@ impl<'e> Layers<'e> {
 
     /// What a team's or agent's callers run under now, and a warning when the layer is not
     /// applied as written.
-    async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
+    pub(crate) async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
         let active = layers_now(self.engine, tenant, None).await?;
         let (team, agent) = match layer {
             Layer::Org => (None, None),

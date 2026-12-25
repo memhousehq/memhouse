@@ -106,11 +106,14 @@ pub struct Settings {
     /// How old that dry run may be, in seconds: traffic and the other layers move on, so an old
     /// report says little about an approval made now. A day by default.
     pub dry_run_max_age_secs: u64,
+    /// The longest text a draft reads, in characters (POL-02). It bounds what one draft costs:
+    /// the text is sent to the model once, and once more if the first answer has to be repaired.
+    pub draft_max_text_chars: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { require_dry_run: false, dry_run_max_age_secs: 86_400 }
+        Settings { require_dry_run: false, dry_run_max_age_secs: 86_400, draft_max_text_chars: 4_000 }
     }
 }
 

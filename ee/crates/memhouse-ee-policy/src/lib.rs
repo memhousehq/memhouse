@@ -9,17 +9,23 @@
 //!, so a caller under a layer is never allowed more than the tenant's policy allows.
 //!
 //! - [`LayeredPolicies`] is the engine's `PolicyLayers`: what a caller runs, on every request.
-//! - [`Layers`] holds the commands: validate, dry run, propose, approve, roll back, and the reports.
+//! - [`Layers`] holds the commands: draft, validate, dry run, propose, approve, roll back, and the reports.
 //! - [`http`] and [`cli`] put them on the API (`/v1/policy-layers`) and the command line.
 
+mod author;
 pub mod cli;
 mod commands;
 mod dry_run;
 pub mod http;
 mod merge;
+mod phrases;
 mod runtime;
 mod spec;
 
+pub use author::{
+    schema_description, sentences as draft_sentences, DraftField, DraftOutcome, DraftReader, DraftRejected, DraftSentence, DraftStatus, DraftUsage, PolicyDraft,
+    PolicyDraftRequest, SpecField, SPEC_FIELDS,
+};
 pub use commands::{LayerDiffRequest, LayerValidation, LayerVersion, LayeredStatus, Layers};
 pub use dry_run::{
     DryRunCoverage, DryRunGate, DryRunOutcome, DryRunProbe, DryRunRecall, DryRunSample, DryRunWriteChange, DryRunWrites, PolicyDryRun, PolicyDryRunRequest, PolicyDryRunSummary,

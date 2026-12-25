@@ -313,8 +313,9 @@ policy. `--tenant` names another tenant than the configured one. A spec may name
 | `memhouse-ee layers status` | What runs in the layer, its versions and its activations; for the tenant's policy, also every layer under it |
 | `memhouse-ee layers validate FILE` | Compiles a spec over the other layers, stores nothing |
 | `memhouse-ee layers diff --to v3` | Lists the settings that differ from what runs in the layer. Also `diff FILE`, and `--from`. `default` is the layer removed; a version of another layer is refused |
+| `memhouse-ee layers draft --text TEXT` | Drafts a spec from a policy in [plain language](policy-authoring.md), for review. Also `--file`; stores and activates nothing |
 | `memhouse-ee layers dry-run FILE` | What the spec would have done with recent writes and recalls, and whether the regression gate would pass it ([policy dry run](policy-dry-run.md)) |
-| `memhouse-ee layers propose FILE [--note TEXT]` | Stores the spec as the tenant's next version, `proposed` |
+| `memhouse-ee layers propose FILE [--note TEXT]` | Stores the spec as the tenant's next version, `proposed`. Also `--from-draft draft.json` |
 | `memhouse-ee layers approve 3 --approver "Dana Reviewer" [--accept-conflicts]` | Approves the version and activates it in its layer |
 | `memhouse-ee layers rollback --approver "Dana Reviewer" [--to v2\|default]` | Activates the version that was active before, or the named one; `default` removes the layer |
 | `memhouse-ee layers show 3` | Prints a stored version, its newest dry run, and its conflicts with the layers active now |
@@ -349,6 +350,7 @@ These routes are in addition to the [open source API](../../docs/api.md), and no
 | `GET /v1/policy-layers/effective?principal=…` | `policy:read` |
 | `POST /v1/policy-layers/validate` `{"spec": {...}}` | `policy:read` |
 | `POST /v1/policy-layers/diff` | `policy:read` |
+| `POST /v1/policy-layers/draft` `{"text": "...", "team": "support"}`: a [draft](policy-authoring.md) from plain language | `policy:propose` |
 | `POST /v1/policy-layers/dry-run` `{"spec": {...}, "since_secs": 604800, "queries": [...]}`: the [dry run](policy-dry-run.md) | `policy:propose`, and `memory:read` with `show_content` |
 | `POST /v1/policy-layers` `{"spec": {...}, "note": "..."}`: propose | `policy:propose` |
 | `POST /v1/policy-layers/{version}/approve[?accept_conflicts=true]` | `policy:approve` |

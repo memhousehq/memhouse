@@ -543,6 +543,11 @@ path from 0.x data other than export and import.
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
   active, leaving no trace), `Engine::eval_gate_preview`, `Store::audit_of_action`,
   `PolicyLayers::unmet`, and the configuration table `[extensions]`, which it keeps and does not read.
+- Policies in plain language (POL-02), a commercial feature in [`ee/`](ee/docs/policy-authoring.md): a text
+  drafted into a policy spec, with each sentence beside what it became, for a person to review. The open
+  source build has the seams for it: model calls of an extension within the tenant's budget
+  (`Work::Extension`), and the error code `budget_exceeded` (`429`, API 1.18.0), which none of its own
+  routes answers.
 - A team's or an agent's policy layer (`ee/`) may no longer set `recall.org_subjects` or hold
   commitments: both are the tenant's policy's, as the policy guide says.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,

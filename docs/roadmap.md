@@ -3472,7 +3472,8 @@ hosted checks; what changed:
   - [x] added: sales 2.0.0 and success 2.0.0: guidance for the deal's stage, for plan, usage, renewal and health, and for commitments; `email` and `phone` redacted; conversations kept 730 days; commitments not held (no connector settles them); upgrade from 1.0.0 and rollback. Support 2.1.0 is 2.0.0 with its starter suite (13 December 2026)
   - [x] added: the 500-conversation bound (TPL-08): `bench/samples/<template>-500.yaml`, `memhouse bench run --template <name>` (a built-in template's policy for a suite run), three tier 1 guard runs with a budget on the replay's time per conversation (`max` in `bench/baselines.json`); measured, not yet run through `bench guard` (13 December 2026)
   - [x] added: `memhouse eval sample` (TPL-08, "a sample of the user's own data"): a suite built from a tenant's stored records and recorded recalls, one audit event `eval.sample`; and the scoring rule that open commitments listed first are not the ranking's first hit (13 December 2026)
-  - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
+  - [x] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff — in [`ee/`](../ee/README.md) as
+    `memhouse-ee layers dry-run` and `layers draft` (25 December 2026; no real model's draft has been read)
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
 - **Result (2026-12-13):** part 1 of the goal: templates as signed, versioned packages that
@@ -3922,6 +3923,26 @@ hosted checks; what changed:
     quality metrics and 127 of 127 governance checks were the same in both. The console has no page
     for it.
     **Done** stays open: plain-language authoring (POL-02) remains.
+- **Result (2026-12-25), part 6:** policies in plain language (POL-02), a commercial feature in `ee/`
+  ([policy-authoring.md](../ee/docs/policy-authoring.md)), in no release.
+  - **Built in `ee/`.** `memhouse-ee layers draft` and `POST /v1/policy-layers/draft`: a text becomes a
+    candidate spec for the tenant or for one layer, compiled like any spec, with each sentence beside
+    the fields it became. A sentence nothing accounts for and a change no sentence explains are found
+    without the model. A draft stores and activates nothing; `layers propose --from-draft` keeps its
+    origin, and refuses gaps nobody accepted and a draft of a version that is no longer active. Without
+    a model, a short list of English phrasings reads the text.
+  - **Built in the open source part.** Seams only: a model call of an extension goes through the budget
+    and the usage meter as every other (`Work::Extension`), and a request can be refused with
+    `budget_exceeded` (`429`; API 1.18.0, additive). No change of the schema or of the language packs.
+  - **Corrected in the layers, with part 5.** A team's or an agent's layer could set `recall.org_subjects` and
+    `types.commitment.hold_until_fulfilled`, which the guide keeps to the tenant's policy. It is now
+    refused.
+  - **Verified.** With scripted answers in place of a model, hostile ones included; on SQLite and on
+    Postgres: a draft changes no version, activation or record whatever the answer is, and an
+    instruction the model drops is found.
+  - **Not done, not verified.** **No real model was asked**, so the quality of its drafts is not known.
+    The benchmark guard was not run for this entry. The console has no page for drafts. **Done** stays
+    open until the guard has passed.
 
 #### G25 — Economics, consolidation and re-embedding
 
