@@ -517,7 +517,9 @@ path from 0.x data other than export and import.
   question. `memhouse recall` without `-k` now takes the policy's `default_k` too, where it
   always asked for 10.
 - A language pack whose patterns are valid one by one but not joined (two groups of one name) is
-  refused with the name of the list; the rule was silently off before.
+  refused with the name of the list; the rule was silently off before. The service does not start
+  with a refused pack, so run `memhouse lang check` of this version on packs of your own before
+  you upgrade.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

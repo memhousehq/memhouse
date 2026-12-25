@@ -77,3 +77,4 @@ conversations:
           - {q: "Naštej restavracije, ki sem jih preizkusil.", list: true}
           - {q: "Katere restavracije sem preizkusil?", list: true}
           - {q: "Katere barve je moj avto?", list: false}
+          - {q: "Katere znamke je moj avto?", list: false}

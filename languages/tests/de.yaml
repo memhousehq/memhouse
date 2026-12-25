@@ -78,4 +78,8 @@ conversations:
           - {q: "Mit wie vielen Personen habe ich gesprochen?", list: true}
           - {q: "Welche Restaurants habe ich besucht?", list: true}
           - {q: "Nenne alle Restaurants, die ich besucht habe.", list: true}
+          - {q: "Welche Bücher habe ich gelesen?", list: true}
+          - {q: "Mit welchen Personen habe ich gesprochen?", list: true}
           - {q: "Welche Farbe hat mein Auto?", list: false}
+          - {q: "Welche Nummer hat mein Zimmer?", list: false}
+          - {q: "Welchen Namen hat mein Hund?", list: false}

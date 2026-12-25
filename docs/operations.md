@@ -1001,9 +1001,21 @@ policy, the `list` label in a registered suite or `[query] list` in a language p
 A process that does not know the key refuses the whole document: a policy then falls back to the
 configuration's default (an error in the log says so; governance still applies), a tenant's
 suites can't be replayed, so the gate approves no policy there, and a pack stops the start.
-Approve, register or deploy such a document after the last old process has stopped, and before
-going back to an older version put the earlier document back: `memhouse policy rollback`,
-`memhouse eval add` with the earlier suite, the earlier pack file.
+Approve, register or deploy such a document after the last old process has stopped. Before going
+back to an older version, put documents back that it can read:
+
+- **Policy:** `memhouse policy rollback --approver <name> --to v<n>`, naming an approved version
+  without the new key, or `--to default`. Without `--to` it goes to the activation before this
+  one, which may have the key too. Check with `memhouse policy status` what is active, for every
+  tenant.
+- **Suites:** `memhouse eval add` with the earlier suite.
+- **Language packs:** the earlier file.
+
+A newer version can also refuse a pack that an older one took: patterns that are valid one by one
+and not joined switched their rule off without a word, and now stop the start. Before you replace
+the binary, run the new version's `memhouse lang check <file>` on every pack of your own, also of
+a language that is not enabled, and repair or remove what it refuses.
+
 Changing the embedding model is different: see [Changing the embedding model](#changing-the-embedding-model).
 
 ## Changing the embedding model

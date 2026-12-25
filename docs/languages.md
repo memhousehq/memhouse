@@ -225,7 +225,7 @@ Two kinds of list appear:
 | | `identifier` | words | words before an identifier ("invoice 1004") |
 | | `quantity` | words | words that state a quantity |
 | | `numbers` | table | number words and their value |
-| | `dates` | patterns, whole | dates written with words |
+| | `dates` | patterns, whole | dates written with words. No named groups: the dates of all packs are joined |
 | `[time]` | `numbers` | table | number words in time phrases ("a couple of" = 2) |
 | | `units.day`, `.week`, `.month`, `.year` | patterns | every form of each unit |
 | | `weekdays` | 7 lists of patterns | Monday first |

@@ -76,4 +76,11 @@ conversations:
           - {q: "¿Cuántos conciertos he visto este año?", list: true}
           - {q: "¿Cuáles son los restaurantes que he probado?", list: true}
           - {q: "¿Qué restaurantes he probado?", list: true}
+          - {q: "¿Qué canciones he aprendido?", list: true}
+          - {q: "¿Qué hoteles y qué ciudades he visitado?", list: true}
+          - {q: "¿Qué lunes nació Eva?", list: false}
+          - {q: "¿Qué martes nació Luis?", list: false}
+          - {q: "¿Qué miércoles nació Rosa?", list: false}
+          - {q: "¿Qué jueves nació Ana?", list: false}
+          - {q: "¿Qué viernes nació Juan?", list: false}
           - {q: "¿Qué es lo que más me gusta?", list: false}
