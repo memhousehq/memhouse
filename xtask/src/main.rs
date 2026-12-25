@@ -30,6 +30,7 @@ tasks:
     --skip-build    stop before clippy, the first step that compiles the workspace
     --skip-e2e      skip scripts/e2e.sh (no Docker needed)
     --skip-guard    skip the benchmark guard (no benchmark database needed)
+    --only-ee       only the steps of the commercial directory ee/ (without it, they run with the others)
     --skip-latency  report the guard's timings without failing on them (a machine known to be busy);
                     MEMHOUSE_CI_SKIP_LATENCY=1 does the same where no option can be passed (the pre-push hook)
   spdx [--fix]    check (or add) SPDX licence identifiers
@@ -92,7 +93,7 @@ fn workspace_root() -> PathBuf {
 
 fn ci(root: &Path, args: &[String]) -> Result<(), String> {
     let mut tier = "1".to_string();
-    let (mut skip_sources, mut skip_build) = (false, false);
+    let (mut skip_sources, mut skip_build, mut only_ee) = (false, false, false);
     let (mut fix, mut skip_e2e, mut skip_guard, mut skip_latency) = (false, false, false, false);
     // The pre-push hook passes no options: on a machine known to be busy, the environment says so.
     // Only timings stop gating; every quality metric and every other step still does.
@@ -109,10 +110,22 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
             "--skip-e2e" => skip_e2e = true,
             "--skip-guard" => skip_guard = true,
             "--skip-latency" => skip_latency = true,
+            "--only-ee" => only_ee = true,
             other => return Err(format!("unknown option '{other}'\n{USAGE}")),
         }
     }
     let bin = root.join("target/release/memhouse");
+    // ee/ is a workspace of its own (ADR 0009); hosted CI deletes it before the open source steps.
+    let has_ee = root.join(boundary::DIR).join("Cargo.toml").is_file();
+    if only_ee && !has_ee {
+        return Err(format!("--only-ee: there is no {}Cargo.toml", boundary::DIR));
+    }
+    let ee = |args: &[&str]| {
+        let mut c = cargo(args);
+        // One build directory for both workspaces: the crates they share are compiled once.
+        c.env("CARGO_TARGET_DIR", root.join("target"));
+        c
+    };
     let mut steps: Vec<Step> = vec![];
     let mut record = |name: &'static str, t: Instant, ok: bool| -> Result<(), String> {
         steps.push(Step { name, secs: t.elapsed().as_secs_f64(), ok });
@@ -125,13 +138,19 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
     let run = |name: &'static str, mut cmd: Command, record: &mut dyn FnMut(&'static str, Instant, bool) -> Result<(), String>| -> Result<(), String> {
         eprintln!("\n== {name}");
         let t = Instant::now();
-        let ok = cmd.current_dir(root).status().map_err(|e| format!("{name}: {e}"))?.success();
+        let dir = if name.starts_with(EE_STEP) { root.join(boundary::DIR) } else { root.to_path_buf() };
+        let ok = cmd.current_dir(dir).status().map_err(|e| format!("{name}: {e}"))?.success();
         record(name, t, ok)
     };
 
     let started = Instant::now();
     let result = (|| {
-        if !skip_sources {
+        if !skip_sources && has_ee {
+            run("ee: fmt", ee(if fix { &["fmt", "--all"] } else { &["fmt", "--all", "--", "--check"] }), &mut record)?;
+            // The root policy, and the commercial licence for the crates of ee/ (both in deny.toml).
+            run("ee: dependency policy", ee(&["deny", "--all-features", "check", "-D", "unmatched-wrapper"]), &mut record)?;
+        }
+        if !skip_sources && !only_ee {
             run("fmt", cargo(if fix { &["fmt", "--all"] } else { &["fmt", "--all", "--", "--check"] }), &mut record)?;
             eprintln!("\n== spdx headers");
             let t = Instant::now();
@@ -169,6 +188,13 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
         if skip_build {
             return Ok(());
         }
+        if has_ee {
+            run("ee: clippy", ee(&["clippy", "--workspace", "--all-targets", "--release", "--locked", "--", "-D", "warnings"]), &mut record)?;
+            run("ee: tests", ee(&["test", "--workspace", "--release", "--locked"]), &mut record)?;
+        }
+        if only_ee {
+            return Ok(());
+        }
         // Release profile throughout, so clippy, tests and the binary share one build.
         run("clippy", cargo(&["clippy", "--workspace", "--all-targets", "--release", "--", "-D", "warnings"]), &mut record)?;
         run("unit tests", cargo(&["test", "--workspace", "--release"]), &mut record)?;
@@ -202,10 +228,13 @@ fn ci(root: &Path, args: &[String]) -> Result<(), String> {
 
     eprintln!("\n== summary ({:.0} s)", started.elapsed().as_secs_f64());
     for s in &steps {
-        eprintln!("  {} {:<18} {:>6.1} s", if s.ok { "✓" } else { "✗" }, s.name, s.secs);
+        eprintln!("  {} {:<21} {:>6.1} s", if s.ok { "✓" } else { "✗" }, s.name, s.secs);
     }
     result
 }
+
+/// How the name of a step that runs in the commercial workspace starts.
+const EE_STEP: &str = "ee: ";
 
 fn cargo(args: &[&str]) -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));

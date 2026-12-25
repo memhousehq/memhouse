@@ -2,7 +2,7 @@
 //! Template installs on Postgres (G24, schema v14). Every value from a caller is bound.
 
 use crate::PgStore;
-use crate::{gate_passed_on, policy_activate_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
+use crate::{gate_passed_on, policy_activate_on, policy_active_bases_on, policy_approve_on, policy_base_on, policy_propose_on, suite_delete_on, suite_hash_on, suite_put_on};
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
 use sqlx::Row;
 use uuid::Uuid;
@@ -92,10 +92,16 @@ impl PgStore {
         if active != c.if_active {
             return Err(changed("the tenant's active template install"));
         }
-        // The last activation itself, not only its version: a version that was left and
-        // activated again since is not what the command's policy was compared with.
+        // The tenant-wide policy: the last activation itself, not only its version (a
+        // version that was left and activated again since is not what the command's policy
+        // was compared with). Then every active layer, each by its last activation too.
         if policy_base_on(&mut tx, tenant).await? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
+        }
+        if let Some(expected) = &c.if_layers {
+            if !memhouse_core::policy::same_layers(expected, &policy_active_bases_on(&mut tx, tenant).await?) {
+                return Err(changed("the tenant's policy layers"));
+            }
         }
         for (name, expected) in &c.if_suites {
             if suite_hash_on(&mut tx, tenant, name).await? != *expected {
@@ -115,11 +121,11 @@ impl PgStore {
             Some(PolicyWrite::Propose { version, name, spec, spec_hash, note, compiled }) => {
                 let stored = policy_propose_on(&mut tx, tenant, name, spec, spec_hash, &c.by, note.as_deref()).await?;
                 // The policy was compiled, and passed by the regression gate, as this version.
-                if stored.version != *version || !policy_approve_on(&mut tx, tenant, *version, &c.by, compiled).await? {
+                if stored.version != *version || !policy_approve_on(&mut tx, tenant, "", *version, &c.by, compiled).await? {
                     return Err(changed("the tenant's policy versions"));
                 }
             }
-            Some(PolicyWrite::Activate { version, compiled }) => policy_activate_on(&mut tx, tenant, *version, compiled, "rollback", &c.by).await?,
+            Some(PolicyWrite::Activate { version, compiled }) => policy_activate_on(&mut tx, tenant, "", *version, compiled, "rollback", &c.by).await?,
             None => {}
         }
         gate_passed_on(&mut tx, tenant, &c.gate_replays).await?;

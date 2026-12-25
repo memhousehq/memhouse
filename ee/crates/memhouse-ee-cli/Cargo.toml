@@ -1,0 +1,22 @@
+[package]
+name = "memhouse-ee-cli"
+description = "The memhouse program with the commercial features"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "memhouse-ee"
+path = "src/main.rs"
+
+[dependencies]
+memhouse-cli.workspace = true
+memhouse-server.workspace = true
+memhouse-ee-policy.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS mh_audit (
   hash      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mh_audit_subject_idx ON mh_audit (tenant, subject);
+-- Whether a rejected record was rejected for a policy that changed (version 17), by its id.
+CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
 
 -- Every deletion is recorded so it can be re-applied after a restore from backup (TR-WF-03).
 CREATE TABLE IF NOT EXISTS mh_deletion_ledger (
@@ -299,9 +301,13 @@ CREATE TABLE IF NOT EXISTS mh_policy_activation (
   action   TEXT NOT NULL,
   by_whom  TEXT NOT NULL,
   at       INTEGER NOT NULL,
+  -- The layer the activation is of (POL-06, schema v17): '' the tenant-wide policy,
+  -- 'team:<id>', 'agent:<id>'.
+  layer    TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (tenant, version) REFERENCES mh_policy_spec (tenant, version)
 );
 CREATE INDEX IF NOT EXISTS mh_policy_activation_tenant_idx ON mh_policy_activation (tenant, id DESC);
+CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
 -- Only approved policies execute (POL-03), whoever writes the row.
 CREATE TRIGGER IF NOT EXISTS mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation
 WHEN NEW.version IS NOT NULL AND NOT EXISTS (
