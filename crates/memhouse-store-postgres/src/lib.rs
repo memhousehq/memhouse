@@ -565,12 +565,13 @@ END $$;
 CREATE OR REPLACE TRIGGER mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation FOR EACH ROW EXECUTE FUNCTION mh_policy_activation_guard();
 "#;
 
-/// Schema v17 (G24, POL-06). Expand-only: a column and an index. An activation says which layer
+/// Schema v17 (G24, POL-06). Expand-only: a column and two indexes. An activation says which layer
 /// of the tenant it is of; rows from before are the tenant-wide policy's (the empty key), which
-/// is what every earlier statement meant.
+/// is what every earlier statement meant. The second index finds the rejection of one record.
 const SCHEMA_V17_DDL: &str = r#"
 ALTER TABLE mh_policy_activation ADD COLUMN IF NOT EXISTS layer text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
+CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
 "#;
 
 impl PgStore {
@@ -2189,13 +2190,13 @@ pub(crate) async fn suite_hash_on(tx: &mut sqlx::PgConnection, tenant: &str, nam
 
 /// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
 /// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
-/// same field in its own audit event, looked up in the subject's events. `detail` is compact JSON
+/// same field in its own audit event, which `mh_audit_reject_idx` finds by the record. `detail` is compact JSON
 /// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
 /// Not an EXISTS: the planner may answer one by hashing the action's events of every tenant.
 macro_rules! not_for_now {
     () => {
         "NOT (status = 'rejected' AND metadata->>'rejected_for' IS NOT NULL AND (\
-               SELECT a.id FROM mh_audit a WHERE a.tenant = m.tenant AND a.subject = m.subject AND a.action = 'memory.reject' AND a.memory_id = m.id AND strpos(a.detail, '\"rejected_for\":') > 0 LIMIT 1) IS NOT NULL)"
+               SELECT a.id FROM mh_audit a WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND strpos(a.detail, '\"rejected_for\":') > 0 LIMIT 1) IS NOT NULL)"
     };
 }
 

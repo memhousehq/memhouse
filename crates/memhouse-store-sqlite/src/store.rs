@@ -376,12 +376,12 @@ pub(crate) fn suite_hash_in(c: &Connection, tenant: &str, name: &str) -> anyhow:
 
 /// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
 /// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
-/// same field in its own audit event, looked up in the subject's events. `detail` is compact JSON
+/// same field in its own audit event, which `mh_audit_reject_idx` finds by the record. `detail` is compact JSON
 /// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
 macro_rules! not_for_now {
     () => {
         "NOT (status = 'rejected' AND json_extract(metadata, '$.rejected_for') IS NOT NULL AND EXISTS (\
-               SELECT 1 FROM mh_audit a WHERE a.tenant = m.tenant AND a.subject = m.subject AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
+               SELECT 1 FROM mh_audit a WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
     };
 }
 
@@ -2589,4 +2589,20 @@ fn restale(c: &Connection, tenant: &str, id: Uuid) -> anyhow::Result<bool> {
     let ids = id.to_string();
     exec(c, "UPDATE mh_memory SET stale_since = (SELECT min(c.stale_since) FROM mh_code_ref c WHERE c.memory_id = ?2) WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
     Ok(first(c, "SELECT stale_since FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()], |r| Ok(r.get::<_, Option<i64>>(0)?))?.flatten().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rejected record's audit event is found by the record, whatever the subject or the tenant
+    /// has in its history.
+    #[tokio::test]
+    async fn the_rejection_of_a_record_is_found_by_an_index() {
+        let store = SqliteStore::in_memory("").unwrap();
+        store.migrate(4, "test:embedder").await.unwrap();
+        let sql = concat!("EXPLAIN QUERY PLAN SELECT id FROM mh_memory m WHERE tenant = 'acme' AND ", not_for_now!());
+        let plan = rows(&store.conn(), sql, [], |r| Ok(r.get::<_, String>(3)?)).unwrap().join("\n");
+        assert!(plan.contains("SEARCH a USING INDEX mh_audit_reject_idx (tenant=? AND memory_id=?)"), "{plan}");
+    }
 }

@@ -117,7 +117,8 @@ fn add_consolidation(_c: &Connection) -> anyhow::Result<()> {
 }
 
 /// Version 17 (G24, POL-06): the layer an activation is of, empty for the tenant-wide policy,
-/// which is what every activation written before was.
+/// which is what every activation written before was. `schema::DDL`, run after the steps, creates
+/// its index and the one that finds the rejection of one record.
 fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
     if !has_column(c, "mh_policy_activation", "layer")? {
         exec(c, "ALTER TABLE mh_policy_activation ADD COLUMN layer TEXT NOT NULL DEFAULT ''", [])?;
@@ -343,7 +344,7 @@ mod tests {
         Connection::open(&path)
             .unwrap()
             .execute_batch(
-                "DROP INDEX mh_policy_activation_layer_idx; ALTER TABLE mh_policy_activation DROP COLUMN layer; \
+                "DROP INDEX mh_audit_reject_idx; DROP INDEX mh_policy_activation_layer_idx; ALTER TABLE mh_policy_activation DROP COLUMN layer; \
                  UPDATE mh_meta SET value = '16' WHERE key = 'schema_version';",
             )
             .unwrap();
