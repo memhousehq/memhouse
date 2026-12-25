@@ -618,9 +618,11 @@ fn spec_of<'a>(tenant: &str, fields: impl Iterator<Item = (&'a String, &'a Value
     serde_json::from_value(Value::Object(root)).map_err(|e| bad(format!("the merged layers can't be read as a spec: {e}")))
 }
 
-/// `fields` compiled alone as the layer of `of` (its team or agent).
+/// `fields` compiled alone as the layer of `of`: its team or agent, its tenant and its format,
+/// which no retry makes valid.
 fn compile_fields(cfg: &Config, tenant: &str, of: &LayerSpec, fields: &BTreeMap<String, Value>) -> Result<CompiledPolicy, Vec<Violation>> {
-    let spec = spec_of(tenant, fields.iter())?;
+    let mut spec = spec_of(tenant, fields.iter())?;
+    (spec.format, spec.scope) = (of.spec.format, of.spec.scope.clone());
     LayerSpec { team: of.team.clone(), agent: of.agent.clone(), spec }.compile(cfg, tenant, None)
 }
 
@@ -1094,6 +1096,21 @@ mod tests {
         // A candidate is refused as it always was: nothing of it is brought to the configuration.
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Candidate)]);
         assert!(e.problems.len() == 1 && e.problems[0].lost());
+    }
+
+    /// What is wrong with a stored layer beside its settings is not repaired: its callers are refused.
+    #[test]
+    fn a_layer_of_another_tenant_or_format_is_lost_not_retried() {
+        let cfg = Config::default();
+        let mut other = spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]");
+        other.spec.scope.tenant = "other".into();
+        let mut newer = spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]");
+        newer.spec.format += 1;
+        for (s, path) in [(other, "scope.tenant"), (newer, "format")] {
+            let e = effective(&cfg, "acme", None, &[link("team:support", &s, Mode::Active)]);
+            assert!(e.problems.len() == 1 && e.problems[0].lost(), "{path}");
+            assert_eq!(e.problems[0].violations[0].path, path);
+        }
     }
 
     /// A category a lower layer lists without an action is redacted in full, also where a layer
