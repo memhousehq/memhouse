@@ -29,6 +29,12 @@ pub struct RunConfig {
     pub answer_model: Option<String>,
     pub judge_model: Option<String>,
     pub answer_k: Option<usize>,
+    /// `--evidence`: how many of the best-ranked excerpts the comparison starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_k: Option<usize>,
+    /// `--evidence`: `[memory] context_whole_rounds`, how many excerpts count whole (0 = all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_whole: Option<usize>,
     #[serde(default)]
     pub answer_prompt: Option<u8>,
     /// Turns in which the answer model could search again; absent when it answered from one recall.
@@ -169,6 +175,28 @@ pub fn markdown(s: &Summary) -> String {
                 let _ = writeln!(o, "## Answer accuracy (LLM judge)\n");
                 let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
             }
+        }
+        if let Some(base) = a.retrieval.get("evidence/share/base") {
+            let _ = writeln!(o, "## Evidence for count and list questions\n");
+            let _ = writeln!(
+                o,
+                "{} questions. The labelled evidence messages that the {}best-ranked excerpts hold (`base`), and what each way of adding excerpts within the same extra tokens makes of it.{}\n",
+                base.n,
+                c.evidence_k.map(|k| format!("{k} ")).unwrap_or_default(),
+                match c.evidence_whole {
+                    None => String::new(),
+                    Some(0) => " Every excerpt is read and counted whole.".into(),
+                    Some(n) => format!(" The first {n} excerpts are read and counted whole, the others up to the end of their vector's text."),
+                }
+            );
+            let _ = writeln!(o, "| | evidence held | all of it held |\n|---|---|---|");
+            for (k, share) in a.retrieval.iter() {
+                if let Some(way) = k.strip_prefix("evidence/share/") {
+                    let all = a.retrieval.get(&format!("evidence/all/{way}")).map(pct).unwrap_or_else(|| "–".into());
+                    let _ = writeln!(o, "| {way} | {} | {all} |", pct(share));
+                }
+            }
+            let _ = writeln!(o);
         }
         if let Some(c) = &a.consolidation {
             let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");

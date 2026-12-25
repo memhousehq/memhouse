@@ -71,5 +71,9 @@ conversations:
           - {q: "Ko es esmu pabeidzis šajā nedēļā?", covers: ["2026-06-29"]}
           - {q: "Kur es biju pagājušajā nedēļas nogalē?", covers: ["2026-06-27"]}
           - {q: "Kas notika 3. jūnijā?", covers: ["2026-06-03"]}
-          - {q: "Kāds ir pasūtījuma A-1001 statuss?", ids: ["a-1001"]}
+          - {q: "Kāds ir pasūtījuma A-1001 statuss?", ids: ["a-1001"], list: false}
           - {q: "Kas notika ar pieteikumu #4521 un rēķinu INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Cik koncertu es šogad apmeklēju?", list: true}
+          - {q: "Kurus restorānus esmu izmēģinājis?", list: true}
+          - {q: "Cik man ir bērnu?", list: true}
+          - {q: "Kāda ir manas automašīnas krāsa?", list: false}

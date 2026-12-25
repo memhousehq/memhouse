@@ -1047,6 +1047,10 @@ class PolicyRanking(_PolicyRankingRequired, total=False):
     dedup_cosine: float
     dedup_overlap: float
 
+    # Memories returned beyond `default_k` for a question that asks for a count or a list.
+    # Left out of the body at 0, so bodies compiled before it existed stay the same.
+    list_extra: int
+
     # Weights of the final score's features (HYB-05): relevance, confidence and validity next
     # to `recency_weight`. Bodies compiled before they existed rank by relevance and recency.
     relevance_weight: float
@@ -1150,6 +1154,9 @@ class PolicySpecRanking(TypedDict, total=False):
     dedup_overlap: Optional[float]
     default_k: Optional[int]
     keyword_weight: Optional[float]
+
+    # Memories returned beyond `default_k` for a question that asks for a count or a list.
+    list_extra: Optional[int]
     query_analysis: Optional[bool]
     recency_half_life_days: Optional[float]
     recency_weight: Optional[float]
@@ -1769,7 +1776,8 @@ class RecallRequest(_RecallRequestRequired, total=False):
     # by its `stale_since`. Default recall leaves them out until they are revalidated.
     include_stale: bool
 
-    # Number of memories to return (default `memory.default_k`, at most 200).
+    # Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`
+    # more for a question that asks for a count or a list, where the policy sets it.
     k: Optional[int]
 
     # Only these kinds.

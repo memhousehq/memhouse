@@ -71,5 +71,9 @@ conversations:
           - {q: "Ką užbaigiau šią savaitę?", covers: ["2026-06-29"]}
           - {q: "Kur buvau praėjusį savaitgalį?", covers: ["2026-06-27"]}
           - {q: "Kas nutiko birželio 3 dieną?", covers: ["2026-06-03"]}
-          - {q: "Kokia užsakymo A-1001 būsena?", ids: ["a-1001"]}
+          - {q: "Kokia užsakymo A-1001 būsena?", ids: ["a-1001"], list: false}
           - {q: "Kas nutiko kreipiniui #4521 ir sąskaitai INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Kiek koncertų šiemet aplankiau?", list: true}
+          - {q: "Kuriuos restoranus išbandžiau?", list: true}
+          - {q: "Kokius restoranus išbandžiau?", list: true}
+          - {q: "Kokia mano automobilio spalva?", list: false}

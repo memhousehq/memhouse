@@ -501,6 +501,8 @@ path from 0.x data other than export and import.
     before that of re-embedded ones, so the two did not compare as they should. The default
     model has no passage prefix and is not affected. A database that uses one should be
     re-embedded once: without the prefix, then with it.
+  - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
+    model's baselines. A plain guard always runs the default model.
   - A queued write, a session or old events that are erased while they are being processed are in
     no later request to a remote embedder, or to the model of the write gate, of extraction or of
     consolidation. A call given up before its first request is counted as refused, not as failed.
@@ -510,7 +512,33 @@ path from 0.x data other than export and import.
     nowhere. Set `base_url` to the final address if yours redirects.
   - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
     `reembed_gate` are new.
+- Language packs have a new optional list, `query.list`: what makes a question ask for a count or
+  a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
+  question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
+  off by default) a recall that names no `k` returns that many more memories for such a
+  question. `memhouse recall` without `-k` now takes the policy's `default_k` too, where it
+  always asked for 10.
+- A language pack whose patterns are valid one by one but not joined (two groups of one name) is
+  refused with the name of the list; the rule was silently off before. The service does not start
+  with a refused pack, so run `memhouse lang check` of this version on packs of your own before
+  you upgrade.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's
   categories and loses none, also when the template changes.
+- `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
+  Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
+  `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key
+  of its own, so connecting a second repository does not end the first one's. An earlier key ends only once
+  a new configuration took its place: `--print` and a failed `connect` end none. A `--project`
+  connection has a key of its own too; the one an earlier version made for it stays valid until
+  `memhouse key revoke`. Files that get a key are made readable by the user alone. `codex --project`
+  writes the project's `.codex/config.toml`; it wrote the user's before.
+- `memhouse connect claude-code|codex --local --conversations` installs two hooks that send what
+  the user writes and what the agent answers to `ingest` after every turn, so that enrichment has
+  conversations to work on. Off unless asked for.
+- `memhouse up` and `init` print the address the configuration binds instead of always port 7077,
+  and `connect http` prints one a client can reach when the server binds a wildcard address.
+  `connect codex --print` and `connect goose` include the environment (configuration and key)
+  without which the printed server could not start. Every connection names `MEMHOUSE_HOME` when
+  it is set, so that an agent started elsewhere reaches the same installation.

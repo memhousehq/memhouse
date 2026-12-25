@@ -346,6 +346,14 @@ year = ["jahr(?:e|en|es)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "wie\\s*viel(?:e[nr]?)?", "wie oft", "insgesamt", "alle[nr]?\\s+\\p{L}{3,}", "sämtliche[nr]?",
+  # "welche" stands before a feminine singular too ("welche Nummer hat"), and "welchen" before a
+  # masculine one ("welchen Namen hat"): there the verb or the preposition tells the plural.
+  "welche\\s+\\p{L}+(?:en|s)", "welche\\s+\\p{L}+(?:e|er)\\s+(?:habe|haben|hatten|sind|waren)",
+  "(?:mit|von|aus|bei|zu|nach)\\s+welchen\\s+\\p{L}+[ns]",
+]
 or = ["oder"]
 or_not = ["oder nicht"]
 between = ["zwischen\\s+(.+?)\\s+und\\s+(.+?)"]

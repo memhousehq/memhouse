@@ -23,7 +23,7 @@ pub struct Session {
     pub turns: Vec<Turn>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Question {
     pub id: String,
     pub qtype: String,

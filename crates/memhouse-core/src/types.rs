@@ -784,7 +784,7 @@ pub struct ReembedEstimate {
 }
 
 /// One message of a conversation handed to `ingest`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     /// `user`, `assistant`, or a participant's name in a multi-party conversation.
     pub role: String,
@@ -1127,7 +1127,8 @@ pub struct RecallRequest {
     pub subject: Option<String>,
     /// What you need to know, in natural language.
     pub query: String,
-    /// Number of memories to return (default `memory.default_k`, at most 200).
+    /// Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`
+    /// more for a question that asks for a count or a list, where the policy sets it.
     #[serde(default)]
     pub k: Option<usize>,
     /// Only these kinds.

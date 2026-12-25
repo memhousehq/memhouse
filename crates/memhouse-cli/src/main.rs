@@ -40,7 +40,7 @@ use memhouse_core::types::*;
 use memhouse_core::{templates, Config};
 use rand::RngExt;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "memhouse", version, about = "Governed long-term memory for AI agents. Rust + Postgres.", long_about = None)]
@@ -120,15 +120,26 @@ enum Cmd {
         /// Print the configuration instead of writing it
         #[arg(long)]
         print: bool,
-        /// Write project-level config (in the current directory) where the agent supports it
+        /// Write project-level config (in the current directory) where the agent supports it. It holds
+        /// the agent's key: don't commit it
         #[arg(long)]
         project: bool,
+        /// Connect this git repository only, for you alone (claude-code, codex, cursor, vscode,
+        /// gemini): nothing is committed, and other projects do not get MemHouse. The subject
+        /// is repo:<name> unless --subject names another
+        #[arg(long, conflicts_with = "project")]
+        local: bool,
         #[arg(long)]
         no_verify: bool,
         /// Also install the file hooks (claude-code, gemini): memories linked to a file are
         /// shown to the agent when it reads or edits the file
         #[arg(long)]
         hooks: bool,
+        /// Also send this repository's conversations to MemHouse (claude-code, codex; with
+        /// --local): what you write and what the agent answers, after every turn. No tool
+        /// output and no files
+        #[arg(long, requires = "local")]
+        conversations: bool,
     },
     /// Harness and git hooks of the coding template: file-opened, file-edited, post-commit
     Hook {
@@ -234,8 +245,10 @@ enum Cmd {
         /// Recall inside this session: its working memory comes first
         #[arg(long)]
         session: Option<String>,
-        #[arg(short, default_value_t = 10)]
-        k: usize,
+        /// How many memories to return, at most 200 [default: the policy's `default_k`, or
+        /// `memory.default_k`; more for a count or list question with `list_extra`]
+        #[arg(short)]
+        k: Option<usize>,
         #[arg(long)]
         rerank: bool,
         #[arg(long)]
@@ -460,13 +473,13 @@ enum Cmd {
 
 /// `memhouse connect <agent> --hooks`: the harness's hook configuration for file-opened and
 /// file-edited (TR-TPL-03), merged into its settings file, and the key file the hooks read.
-fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subject: Option<&str>, project: bool, print: bool) -> anyhow::Result<()> {
+fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subject: Option<&str>, project: bool, place: Option<&Path>, print: bool) -> anyhow::Result<()> {
     let home = memhouse_core::config::user_home().unwrap_or_else(|| PathBuf::from("."));
     // A project file that is committed must not carry this machine's paths: Claude Code has a
     // local one beside it; Gemini CLI has only the project's settings file.
-    let (file, format) = match agent {
-        "claude-code" => (if project { PathBuf::from(".claude/settings.local.json") } else { home.join(".claude/settings.json") }, "claude-code"),
-        "gemini" => (if project { PathBuf::from(".gemini/settings.json") } else { home.join(".gemini/settings.json") }, "gemini"),
+    let (in_project, users, format) = match agent {
+        "claude-code" => (CLAUDE_LOCAL_SETTINGS, home.join(".claude/settings.json"), "claude-code"),
+        "gemini" => (".gemini/settings.json", home.join(".gemini/settings.json"), "gemini"),
         other => {
             println!(
                 "  {other}: no hook installer (file hooks are installed for claude-code and gemini; any harness can run `memhouse hook file-opened --path <file> --format text`)"
@@ -474,13 +487,49 @@ fn install_file_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subjec
             return Ok(());
         }
     };
-    let key_file = if print { hook::key_file_of(cfg_path, agent) } else { hook::write_key_file(cfg_path, agent, key)? };
+    let file = match place {
+        _ if project => PathBuf::from(in_project),
+        Some(root) => root.join(in_project),
+        None => users,
+    };
+    let key_file = if print { hook::key_file_of(cfg_path, agent, place) } else { hook::write_key_file(cfg_path, agent, place, key)? };
     let line = |which: &str| hook::command_line(cfg_path, which, Some(format), &key_file, subject);
     let (opened, edited) = (line("file-opened")?, line("file-edited")?);
     let entries = if agent == "gemini" { hook::gemini_entries(&opened, &edited) } else { hook::claude_code_entries(&opened, &edited) };
     if hook::install_hooks(&file, &entries, print)? {
         println!("✓ {agent}: file hooks written to {} (key file {})", file.display(), key_file.display());
         println!("  for commits too: memhouse hook install-git --agent {agent}");
+    }
+    Ok(())
+}
+
+/// Claude Code's settings of one project that are the user's own.
+const CLAUDE_LOCAL_SETTINGS: &str = ".claude/settings.local.json";
+
+/// The file `memhouse connect <agent> --local --conversations` adds its hooks to.
+fn conversation_file(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude-code" => Some(CLAUDE_LOCAL_SETTINGS),
+        "codex" => Some(".codex/hooks.json"),
+        _ => None,
+    }
+}
+
+/// `--conversations`: the two hooks that send a repository's conversations to `ingest`.
+fn install_conversation_hooks(cfg_path: &Option<PathBuf>, agent: &str, key: &str, subject: &str, root: &Path, print: bool) -> anyhow::Result<()> {
+    let Some(file) = conversation_file(agent) else {
+        println!("  {agent}: no conversation hooks (they are installed for claude-code and codex; an agent can call the MCP tool `ingest`)");
+        return Ok(());
+    };
+    let file = root.join(file);
+    let key_file = if print { hook::key_file_of(cfg_path, agent, Some(root)) } else { hook::write_key_file(cfg_path, agent, Some(root), key)? };
+    let line = |which: &str| hook::command_line(cfg_path, which, Some(agent), &key_file, Some(subject));
+    if hook::install_hooks(&file, &hook::conversation_entries(&line("prompt-sent")?, &line("turn-ended")?), print)? {
+        println!("✓ {agent}: conversations of {} go to {subject}, after every turn ({})", root.display(), file.display());
+        println!("  Sent: what you write and what the agent answers, never tool output or files. To stop, remove the two hooks from that file.");
+        if agent == "codex" {
+            println!("  Codex runs them once you have reviewed them: type /hooks in Codex");
+        }
     }
     Ok(())
 }
@@ -508,6 +557,11 @@ fn self_launch(cfg_path: &Option<PathBuf>, subject: &Option<String>) -> anyhow::
         args.push(s.clone());
     }
     let mut env = vec![];
+    // An agent starts the server from its own environment, not from this shell's: an
+    // installation outside the default directory has to be named, or another one answers.
+    if let Some(home) = std::env::var_os("MEMHOUSE_HOME").filter(|h| !h.is_empty()) {
+        env.push(("MEMHOUSE_HOME".to_string(), std::path::absolute(&home).unwrap_or(home.into()).display().to_string()));
+    }
     if let Some(p) = cfg_path {
         env.push(("MEMHOUSE_CONFIG".to_string(), std::fs::canonicalize(p).unwrap_or(p.clone()).display().to_string()));
     }
@@ -566,7 +620,7 @@ fn health_url(bind: &str) -> String {
     format!("http://{host}:{port}")
 }
 
-fn print_next_steps(path: &std::path::Path) {
+fn print_next_steps(path: &Path, bind: &str) {
     println!("\nMemHouse is ready. Config: {}\n", path.display());
     println!("Connect an agent (writes its MCP config and checks a recall):");
     println!("  memhouse connect claude-code      # or: cursor, claude-desktop, vscode, windsurf, codex, gemini, all");
@@ -574,7 +628,7 @@ fn print_next_steps(path: &std::path::Path) {
     println!("  memhouse remember \"Alice prefers email over phone\" --subject user:alice");
     println!("  memhouse recall \"how should I contact Alice?\" --subject user:alice");
     println!("Run the HTTP API and the admin console:");
-    println!("  memhouse serve                     # http://127.0.0.1:7077");
+    println!("  memhouse serve                     # {}", health_url(bind));
     println!("Benchmark it:");
     println!("  memhouse bench run --suite governance && memhouse bench run --dataset longmemeval-s --limit 50");
 }
@@ -664,7 +718,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let st = eng.store.stats(&eng.cfg.memory.tenant).await?;
             let which = if memhouse_server::sqlite_path(&eng.cfg.database.url).is_some() { "SQLite file" } else { "Postgres" };
             println!("✓ {which} ready, schema migrated, {} memories stored", st.committed);
-            print_next_steps(&path);
+            print_next_steps(&path, &eng.cfg.server.bind);
         }
         Cmd::Down => {
             let cfg = Config::load(cfg_path.as_deref())?;
@@ -705,7 +759,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let eng = engine(Config::load(Some(&path))?).await?;
             let _ = eng.store.stats(&eng.cfg.memory.tenant).await?;
             println!("✓ Connected and migrated");
-            print_next_steps(&path);
+            print_next_steps(&path, &eng.cfg.server.bind);
         }
         Cmd::Serve { bind } => {
             let mut cfg = Config::load(cfg_path.as_deref())?;
@@ -741,35 +795,116 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             drop(workers);
         }
         Cmd::Hook { cmd } => hook::run(&cfg_path, cmd).await?,
-        Cmd::Connect { agent, subject, print, project, no_verify, hooks } => {
+        Cmd::Connect { agent, subject, print, project, local, no_verify, hooks, conversations } => {
             let cfg = Config::load(cfg_path.as_deref())?;
             if !path_or_default.exists() && !print {
                 anyhow::bail!("no config at {}; run `memhouse up` first", path_or_default.display());
             }
-            let agents: Vec<String> = if agent == "all" { detected_agents() } else { vec![agent] };
+            let all = agent == "all";
+            let mut agents: Vec<String> = if all { detected_agents() } else { vec![agent] };
             if agents.is_empty() {
                 println!("No supported agents detected. Use e.g. `memhouse connect cursor --print`.");
             }
+            // One connect at a time: each ends the keys before its own, and two at once could end
+            // the one the other has just written.
+            let _alone = if print { None } else { Some(connect::one_at_a_time()?) };
+            let (mut subject, named) = (subject.clone(), subject.is_some());
+            let root = if local {
+                let here = std::env::current_dir()?;
+                let repo = memhouse_server::hook::find_repo(&here).ok_or_else(|| anyhow::anyhow!("--local connects a git repository, and {} is not in one", here.display()))?;
+                subject = subject.or_else(|| Some(repo.subject()));
+                if all {
+                    agents.retain(|a| connect::local_file(a).map_err(|e| println!("  {e}: left out")).is_ok());
+                }
+                // All of it before a key is made: a refusal leaves the connection there was.
+                for a in &agents {
+                    let mut files: Vec<&str> = connect::local_file(a)?.into_iter().collect();
+                    if hooks && a == "claude-code" {
+                        files.push(CLAUDE_LOCAL_SETTINGS);
+                    }
+                    if conversations {
+                        files.extend(conversation_file(a).filter(|f| !files.contains(f)));
+                    }
+                    for f in files.iter().filter(|_| !print) {
+                        connect::keep_out_of_git(&repo.root, f)?;
+                    }
+                }
+                Some(repo.root)
+            } else {
+                None
+            };
             // Each agent gets its own propose-only principal and key (GOV-01, GOV-08).
             let eng = engine(cfg.clone()).await?;
             let mut verify_with = None;
+            // The directory this connection is for, when it is not the user's own.
+            let place = match &root {
+                Some(root) => Some(root.clone()),
+                None if project => Some(std::env::current_dir()?.canonicalize()?),
+                None => None,
+            };
+            // Which connection a key is for: a new key takes the place of the same one's only.
+            let made_for = match &place {
+                _ if print => "memhouse connect --print".to_string(),
+                Some(dir) => format!("memhouse connect {} {}", if local { "--local" } else { "--project" }, dir.display()),
+                None => "memhouse connect".to_string(),
+            };
+            // Two configurations can name one database: the hooks of each read their own key
+            // file, so connecting through one must not end the key of the other.
+            let made_for = match hook::other_config(&cfg_path) {
+                Some(other) if !print => format!("{made_for} --config {}", other.display()),
+                _ => made_for,
+            };
             for a in &agents {
-                let key = principals::agent_key(&eng, a).await?;
+                let made = principals::agent_key(&eng, a, &made_for).await?;
+                let key = made.key.clone();
                 let mut launch = self_launch(&cfg_path, &subject)?;
                 launch.env.push(("MEMHOUSE_MCP_KEY".into(), key.clone()));
                 if a != "http" && a != "zed" && a != "goose" {
                     verify_with = Some(self_launch_with_key(&cfg_path, &subject, &key)?);
                 }
-                connect::connect(&connect::ConnectOpts {
+                let opts = connect::ConnectOpts {
                     agent: a.clone(),
                     launch,
                     print_only: print,
-                    project,
-                    http_url: format!("http://{}", cfg.server.bind),
+                    place: match &root {
+                        Some(root) => connect::Place::Local(root.clone()),
+                        None if project => connect::Place::Project,
+                        None => connect::Place::User,
+                    },
+                    http_url: health_url(&cfg.server.bind),
                     api_key: Some(key.clone()),
-                })?;
+                };
+                let written = match connect::connect(&opts) {
+                    Ok(written) => written,
+                    Err(e) => {
+                        made.abandoned(&eng).await?;
+                        return Err(e);
+                    }
+                };
+                // From here the new key can be in use: a failure ends neither it nor the ones
+                // before it, which the hooks may still have.
                 if hooks {
-                    install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, print)?;
+                    install_file_hooks(&cfg_path, a, &key, subject.as_deref(), project, place.as_deref(), print)?;
+                }
+                if let (true, Some(root), Some(subject)) = (conversations, &root, &subject) {
+                    install_conversation_hooks(&cfg_path, a, &key, subject, root, print)?;
+                }
+                // Hooks installed earlier read their key from this file: without the flags
+                // that install them they are left as they are, with the key they need now.
+                if !print && hook::key_file_of(&cfg_path, a, place.as_deref()).exists() {
+                    hook::write_key_file(&cfg_path, a, place.as_deref(), &key)?;
+                    if named && !(hooks || conversations) {
+                        println!("  Hooks installed earlier keep the subject they were installed with; give --hooks or --conversations again to change it");
+                    }
+                }
+                if written {
+                    made.replaced(&eng).await?;
+                } else if made.has_earlier() {
+                    // On stderr: what is printed above may be read by a program.
+                    eprintln!("  This made a new key, and the earlier ones of agent:{a} keep working. To end those you no longer use: `memhouse key list agent:{a}`, `memhouse key revoke <id>`");
+                }
+                if project && !print && a != "claude-desktop" && a != "windsurf" {
+                    println!("  This project's configuration holds {a}'s key: don't commit it (`--local` instead of `--project` keeps it out of git)");
                 }
                 println!("  {a} acts as agent:{a} (propose-only; `memhouse principal add agent:{a} --commit` grants direct commits)");
             }
@@ -853,7 +988,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             let eng = engine(cfg).await?;
             let scope = session.map(|s| Scope { session: Some(s), ..Default::default() });
-            let r = eng.recall(RecallRequest { subject, query, k: Some(k), scope, actor: Some("cli".into()), ..Default::default() }).await?;
+            let r = eng.recall(RecallRequest { subject, query, k, scope, actor: Some("cli".into()), ..Default::default() }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {

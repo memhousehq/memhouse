@@ -71,5 +71,16 @@ conversations:
           - {q: "¿Qué he terminado esta semana?", covers: ["2026-06-29"]}
           - {q: "¿Adónde fui el fin de semana pasado?", covers: ["2026-06-27"]}
           - {q: "¿Qué pasó el 3 de junio?", covers: ["2026-06-03"]}
-          - {q: "¿Cuál es el estado del pedido A-1001?", ids: ["a-1001"]}
+          - {q: "¿Cuál es el estado del pedido A-1001?", ids: ["a-1001"], list: false}
           - {q: "¿Qué pasó con el ticket #4521 y la factura INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "¿Cuántos conciertos he visto este año?", list: true}
+          - {q: "¿Cuáles son los restaurantes que he probado?", list: true}
+          - {q: "¿Qué restaurantes he probado?", list: true}
+          - {q: "¿Qué canciones he aprendido?", list: true}
+          - {q: "¿Qué hoteles y qué ciudades he visitado?", list: true}
+          - {q: "¿Qué lunes nació Eva?", list: false}
+          - {q: "¿Qué martes nació Luis?", list: false}
+          - {q: "¿Qué miércoles nació Rosa?", list: false}
+          - {q: "¿Qué jueves nació Ana?", list: false}
+          - {q: "¿Qué viernes nació Juan?", list: false}
+          - {q: "¿Qué es lo que más me gusta?", list: false}

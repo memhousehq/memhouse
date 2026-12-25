@@ -71,5 +71,7 @@ conversations:
           - {q: "Mitä olen saanut valmiiksi tällä viikolla?", covers: ["2026-06-29"]}
           - {q: "Missä kävin viime viikonloppuna?", covers: ["2026-06-27"]}
           - {q: "Mitä tapahtui 3. kesäkuuta?", covers: ["2026-06-03"]}
-          - {q: "Mikä on tilauksen A-1001 tila?", ids: ["a-1001"]}
+          - {q: "Mikä on tilauksen A-1001 tila?", ids: ["a-1001"], list: false}
           - {q: "Mitä tapahtui tiketille #4521 ja laskulle INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Kuinka monta konserttia kävin katsomassa tänä vuonna?", list: true}
+          - {q: "Mitkä ravintolat olen kokeillut?", list: true}

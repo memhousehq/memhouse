@@ -392,6 +392,19 @@ year = ["jaar", "jaren"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "hoeveel", "hoe vaak", "in totaal", "alle", 
+  "welke\\s+\\p{L}+(?:ën|[ei]a|['’]s)",
+  # Plurals in -en, but not the singular "reden", "keuken", "deken", "haven", "oven", "toren",
+  # "molen", "wagen", "regen", "jongen", "schoen" and "steen".
+  "welke\\s+\\p{L}*[^\\Waeioudgklrv]en",
+  "welke\\s+\\p{L}*(?:[^\\We]d|[lt]ed|[^\\Weu]k|(?:[iorw]|th)ek|[^\\Wao]v)en",
+  "welke\\s+\\p{L}*(?:[^\\Wo]r|[^\\Wt]or|[cno]tor|[^\\Wo]l|[^\\Wm]ol)en",
+  "welke\\s+\\p{L}*(?:[^\\Waen]g|[^\\Wo]ng|[dlr]ag|[iow]eg)en",
+  # Plurals in -s, but not "prijs", "reis", "fiets", "les", "grens" or "koers".
+  "welke\\s+\\p{L}+(?:\\p{L}{2}e[lmnr]|\\p{L}[^\\Wrs]e|\\p{L}eur|or|[aeio]nt|[ckr]et|ert|lm|[bdpw])s",
+]
 or = ["of"]
 or_not = ["of niet"]
 between = ["tussen\\s+(.+?)\\s+en\\s+(.+?)"]
