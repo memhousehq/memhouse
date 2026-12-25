@@ -174,6 +174,21 @@ pub struct ApiKey {
     pub created_by: String,
 }
 
+/// A change of a tenant's credentials with its audit events: one store transaction
+/// ([`crate::Store::credential_commit`]). A token is signed, not stored, so issuing one is its
+/// audit event alone, held to `if_teams` like the rest.
+#[derive(Debug, Clone, Default)]
+pub struct CredentialCommit<'a> {
+    pub tenant: &'a str,
+    /// The teams the change was judged by (POL-06), read again inside the transaction.
+    pub if_teams: &'a [crate::policy::HeldTeam],
+    /// A new key.
+    pub put: Option<&'a ApiKey>,
+    /// A key to revoke now (`None`), or to let expire at a time (the grace period of a rotation).
+    pub end: Option<(&'a str, Option<DateTime<Utc>>)>,
+    pub audit: Vec<crate::intake::AuditEntry>,
+}
+
 /// A console session as stored: who it acts as and until when. A session row exists only
 /// while the session can be used: logging out, expiry and the retention pass delete it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

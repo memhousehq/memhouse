@@ -2200,6 +2200,44 @@ macro_rules! not_for_now {
     };
 }
 
+/// Refuse a write whose caller was judged by other teams than the ones stored now. The write's
+/// transaction holds the tenant's lock, as `PgStore::principal_put_if` says.
+async fn teams_hold_on(tx: &mut sqlx::PgConnection, tenant: &str, held: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+    for h in held {
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(&h.principal).bind(tenant).fetch_optional(&mut *tx).await?;
+        if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+            return Err(memhouse_core::policy::team_changed(&h.principal));
+        }
+    }
+    Ok(())
+}
+
+async fn key_put_on(c: &mut sqlx::PgConnection, k: &memhouse_core::identity::ApiKey) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+        .bind(&k.id)
+        .bind(&k.principal_id)
+        .bind(&k.hash)
+        .bind(&k.scopes)
+        .bind(k.expires_at)
+        .bind(k.revoked_at)
+        .bind(k.created_at)
+        .bind(&k.created_by)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+async fn key_end_on(c: &mut sqlx::PgConnection, id: &str, expire_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<bool> {
+    let r = match expire_at {
+        None => sqlx::query("UPDATE mh_api_key SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL").bind(id).execute(c).await?,
+        Some(at) => {
+            sqlx::query("UPDATE mh_api_key SET expires_at = least(COALESCE(expires_at, 'infinity'), $2) WHERE id = $1 AND revoked_at IS NULL").bind(id).bind(at).execute(c).await?
+        }
+    };
+    Ok(r.rows_affected() > 0)
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -3478,13 +3516,7 @@ impl Store for PgStore {
         // the one every other holder uses (`template::tenant_lock`).
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, &p.tenant).await?;
-        for h in if_teams {
-            let stored: Option<Option<String>> =
-                sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(&h.principal).bind(&p.tenant).fetch_optional(&mut *tx).await?;
-            if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
-                return Err(memhouse_core::policy::team_changed(&h.principal));
-            }
-        }
+        teams_hold_on(&mut tx, &p.tenant, if_teams).await?;
         sqlx::query(
             "INSERT INTO mh_principal (id, tenant, kind, name, subjects, kinds, denied_labels, org, team, can_commit, act_as, disabled_at, created_at, created_by) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
@@ -3511,6 +3543,21 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn principal_disable_if(
+        &self,
+        tenant: &str,
+        id: &str,
+        disabled_at: Option<chrono::DateTime<chrono::Utc>>,
+        if_teams: &[memhouse_core::policy::HeldTeam],
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, tenant).await?;
+        teams_hold_on(&mut tx, tenant, if_teams).await?;
+        let r = sqlx::query("UPDATE mh_principal SET disabled_at = $3 WHERE id = $1 AND tenant = $2").bind(id).bind(tenant).bind(disabled_at).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(r.rows_affected() > 0)
+    }
+
     async fn principals(&self, tenant: Option<&str>) -> anyhow::Result<Vec<memhouse_core::identity::Principal>> {
         sqlx::query("SELECT * FROM mh_principal WHERE $1::text IS NULL OR tenant = $1 ORDER BY id").bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_principal).collect()
     }
@@ -3520,32 +3567,30 @@ impl Store for PgStore {
     }
 
     async fn api_key_put(&self, k: &memhouse_core::identity::ApiKey) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-            .bind(&k.id)
-            .bind(&k.principal_id)
-            .bind(&k.hash)
-            .bind(&k.scopes)
-            .bind(k.expires_at)
-            .bind(k.revoked_at)
-            .bind(k.created_at)
-            .bind(&k.created_by)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        key_put_on(&mut *self.pool.acquire().await?, k).await
     }
 
     async fn api_key_end(&self, id: &str, expire_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<bool> {
-        let r = match expire_at {
-            None => sqlx::query("UPDATE mh_api_key SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL").bind(id).execute(&self.pool).await?,
-            Some(at) => {
-                sqlx::query("UPDATE mh_api_key SET expires_at = least(COALESCE(expires_at, 'infinity'), $2) WHERE id = $1 AND revoked_at IS NULL")
-                    .bind(id)
-                    .bind(at)
-                    .execute(&self.pool)
-                    .await?
+        key_end_on(&mut *self.pool.acquire().await?, id, expire_at).await
+    }
+
+    async fn credential_commit(&self, c: &memhouse_core::identity::CredentialCommit<'_>) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, c.tenant).await?;
+        teams_hold_on(&mut tx, c.tenant, c.if_teams).await?;
+        if let Some((id, expire_at)) = c.end {
+            if !key_end_on(&mut tx, id, expire_at).await? {
+                return Ok(false);
             }
-        };
-        Ok(r.rows_affected() > 0)
+        }
+        if let Some(key) = c.put {
+            key_put_on(&mut tx, key).await?;
+        }
+        for a in &c.audit {
+            self.audit_in(&mut tx, c.tenant, a).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn api_keys(&self, principal: Option<&str>) -> anyhow::Result<Vec<memhouse_core::identity::ApiKey>> {

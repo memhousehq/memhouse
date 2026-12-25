@@ -1483,6 +1483,62 @@ async fn an_update_judged_before_a_move_is_refused() {
     }
 }
 
+/// A credential is made, replaced or ended for a principal of the team it was judged in: moved
+/// meanwhile, it gets no key and no token, and keeps the ones it has.
+#[tokio::test]
+async fn a_credential_judged_before_a_move_is_refused() {
+    const HELPER: &str = "agent:helper";
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    activate(&e, &spec(TEAM, "[recall]\ndenied_labels = [\"finance\"]")).await;
+    for id in [BOT, HELPER] {
+        e.principal_put(T, id, &attributes(Some("support")), "ops").await.unwrap();
+    }
+    let (theirs, _) = e.key_create(T, HELPER, None, None, "ops", None).await.unwrap();
+    let mut lead = Principal::new("user:lead", T, PrincipalKind::User, "test");
+    lead.team = Some("support".into());
+    e.store.principal_put(&lead).await.unwrap();
+    let me = e.store.principal_get(BOT).await.unwrap().unwrap();
+    let key = serde_json::from_value(serde_json::json!({ "principal": HELPER })).unwrap();
+    let token = |agent: &str| memhouse_core::types::TokenRequest { agent: Some(agent.into()), ..serde_json::from_value(serde_json::json!({})).unwrap() };
+    let events = async |action: &str| e.store.audit_log(T, 200).await.unwrap().iter().filter(|a| a.action == action).count();
+    for (who, leads) in [(HELPER, false), (BOT, false), (HELPER, true), ("user:lead", true)] {
+        let moving = Engine::clone(&e).with_policy_layers(Arc::new(MovedMeanwhile { inner: LayeredPolicies::default(), who, before: false }));
+        let back = async || {
+            let mut p = e.store.principal_get(who).await.unwrap().unwrap();
+            assert_eq!(p.team.as_deref(), Some("sales"));
+            p.team = Some("support".into());
+            e.store.principal_put(&p).await.unwrap();
+        };
+        let changed = format!("the team of {who} changed");
+        if leads {
+            let mut who = as_admin(&e, lead.clone()).who;
+            who.key_id = Some("k-lead".into());
+            says(moving.caller(who).issue_token(token(HELPER)).await, &changed);
+            back().await;
+        } else {
+            let caller = moving.caller(as_admin(&e, me.clone()).who);
+            says(caller.key_create(&key).await, &changed);
+            back().await;
+            says(caller.key_rotate(&theirs.id, &serde_json::from_value(serde_json::json!({})).unwrap()).await, &changed);
+            back().await;
+            says(caller.key_revoke(&theirs.id).await, &changed);
+            back().await;
+        }
+    }
+    let keys = e.store.api_keys(Some(HELPER)).await.unwrap();
+    assert_eq!(keys.iter().map(|k| (&k.id, k.expires_at, k.revoked_at)).collect::<Vec<_>>(), [(&theirs.id, None, None)]);
+    assert_eq!((events("key.create").await, events("key.rotate").await, events("key.revoke").await, events("token.issue").await), (1, 0, 0, 0));
+    // With nobody moving, the same calls go through.
+    let caller = as_admin(&e, me);
+    let rotated = caller.key_rotate(&theirs.id, &serde_json::from_value(serde_json::json!({})).unwrap()).await.unwrap();
+    caller.key_revoke(&rotated.info.id).await.unwrap();
+    let mut who = as_admin(&e, lead).who;
+    who.key_id = Some("k-lead".into());
+    e.caller(who).issue_token(token(HELPER)).await.unwrap();
+    assert_eq!((events("key.create").await, events("key.rotate").await, events("key.revoke").await, events("token.issue").await), (2, 1, 1, 1));
+}
+
 /// A label the writer's layer has denied since the write was queued rejects it, as admission
 /// refuses it now, for a single write and for a round of a conversation; the same content without
 /// the label is a new write.

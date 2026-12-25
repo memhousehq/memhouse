@@ -13,7 +13,7 @@ use crate::admin::{
 use crate::config::Admission;
 use crate::engine::{Engine, Entry, Page};
 use crate::error;
-use crate::identity::{perm, Identity, PrincipalKind, TokenResponse, Via};
+use crate::identity::{perm, CredentialCommit, Identity, PrincipalKind, TokenResponse, Via};
 use crate::policy::{Approver, HeldTeam, Partition, TypeGate};
 use crate::policy::{
     CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget, PolicyValidation, RollbackRequest,
@@ -894,28 +894,18 @@ impl Caller {
     /// permissions it carries: a caller gets (or hands out) one only for a principal that has
     /// no more access than the caller itself, by the rule of [`Self::within_own`]. Otherwise a
     /// restricted administrator would mint itself a key of an unrestricted one.
-    async fn target_within_own(&self, principal: &str) -> anyhow::Result<()> {
-        match self.engine.store.principal_get(principal).await? {
-            Some(p) if p.tenant == self.tenant() => {
-                self.under_own_layers(principal, &[p.team.as_deref()]).await?;
-                self.within_own(&PrincipalRequest { subjects: p.subjects, kinds: p.kinds, denied_labels: p.denied_labels, ..Default::default() })
-            }
-            // Not this tenant's, or none: the engine answers `not_found` for both.
-            _ => Ok(()),
+    /// What it answers is what the key's write is held to ([`Self::held_to_own_layers`]).
+    async fn target_within_own(&self, principal: &str) -> anyhow::Result<Vec<HeldTeam>> {
+        let stored = self.engine.store.principal_get(principal).await?.filter(|p| p.tenant == self.tenant());
+        let held = self.held_as_read(principal, stored.as_ref().map(|p| p.team.as_deref()), None).await?;
+        // Not this tenant's, or none: the engine answers `not_found` for both.
+        if let Some(p) = stored {
+            self.within_own(&PrincipalRequest { subjects: p.subjects, kinds: p.kinds, denied_labels: p.denied_labels, ..Default::default() })?;
         }
+        Ok(held)
     }
 
-    /// The same for the policy layers a caller is under (POL-06), for a principal as it is stored:
-    /// the layer that holds it now is the one that says who may change it.
-    async fn stored_under_own_layers(&self, id: &str) -> anyhow::Result<()> {
-        match self.engine.store.principal_get(id).await? {
-            Some(p) if p.tenant == self.tenant() => self.under_own_layers(id, &[p.team.as_deref()]).await.map(|_| ()),
-            // Not this tenant's, or none: for the engine to answer.
-            _ => Ok(()),
-        }
-    }
-
-    /// The same for a principal that is, or is to be, in each of `teams`; the team whose layer
+    /// The same for the policy layers a caller is under (POL-06), for a principal that is, or is to be, in each of `teams`; the team whose layer
     /// holds the caller, if one does.
     async fn under_own_layers(&self, id: &str, teams: &[Option<&str>]) -> anyhow::Result<Option<String>> {
         match &self.engine.policy_layers {
@@ -924,19 +914,28 @@ impl Caller {
         }
     }
 
-    /// The same for a write of the principal's attributes, which is to leave it in the team
-    /// `asked` (none: in the one it is in). What it answers is what the write is held to: a move
+    /// The same for a write to the principal as it is stored, which is to leave it in the team
+    /// `asked` (none: in the one it is in): the layer that holds it now is the one that says who
+    /// may change it. What it answers is what the write is held to: a move
     /// of the caller or of the principal after this check refuses the write, instead of being
-    /// undone by it or adding a permission the caller never had together with the others.
+    /// undone by it or adding a permission the caller never had together with the others. The teams
+    /// may have been read at two moments; the write finds both as they were read, or is refused.
     async fn held_to_own_layers(&self, id: &str, asked: Option<Option<&str>>) -> anyhow::Result<Vec<HeldTeam>> {
         // Another tenant's is for the engine to answer.
-        let stored = self.engine.store.principal_get(id).await?.filter(|p| p.tenant == self.tenant()).map(|p| p.team);
-        let teams: Vec<Option<&str>> = stored.iter().map(|t| t.as_deref()).chain(asked).collect();
+        let stored = self.engine.store.principal_get(id).await?.filter(|p| p.tenant == self.tenant());
+        self.held_as_read(id, stored.as_ref().map(|p| p.team.as_deref()), asked).await
+    }
+
+    /// [`Self::held_to_own_layers`] for a principal read already: `stored` is its team, or `None`
+    /// for an id that is no principal of the tenant.
+    async fn held_as_read(&self, id: &str, stored: Option<Option<&str>>, asked: Option<Option<&str>>) -> anyhow::Result<Vec<HeldTeam>> {
+        let target = HeldTeam { principal: id.to_string(), team: stored.map(|t| t.map(str::to_string)) };
+        let teams: Vec<Option<&str>> = stored.into_iter().chain(asked).collect();
         if teams.is_empty() {
-            return Ok(vec![]);
+            return Ok(vec![target]);
         }
         let Some(own) = self.under_own_layers(id, &teams).await? else { return Ok(vec![]) };
-        Ok(vec![HeldTeam { principal: self.who.id().to_string(), team: Some(Some(own)) }, HeldTeam { principal: id.to_string(), team: stored }])
+        Ok(vec![HeldTeam { principal: self.who.id().to_string(), team: Some(Some(own)) }, target])
     }
 
     /// A caller gives a principal no more than it has itself: subjects within its own, at
@@ -988,29 +987,31 @@ impl Caller {
     /// Create a key; it carries at most the caller's own permissions.
     pub async fn key_create(&self, req: &KeyRequest) -> anyhow::Result<KeyCreated> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
-        self.target_within_own(&req.principal).await?;
+        let held = self.target_within_own(&req.principal).await?;
         let expires = req.expires_in_secs.map(|s| chrono::Duration::seconds(s.min(10 * 365 * 86_400) as i64));
-        let (k, key) = self.engine.key_create(self.tenant(), &req.principal, req.scopes.clone(), expires, self.who.id(), Some(&self.who.scopes)).await?;
+        let (k, key) = self.engine.key_create_held(self.tenant(), &req.principal, req.scopes.clone(), expires, self.who.id(), Some(&self.who.scopes), &held).await?;
         Ok(KeyCreated { key, info: KeyInfo::of(&k, chrono::Utc::now()), replaces: None, old_expires_at: None })
     }
 
     pub async fn key_revoke(&self, id: &str) -> anyhow::Result<KeyRevoked> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
-        if let Some(k) = self.engine.store.api_key_get(id).await? {
-            self.stored_under_own_layers(&k.principal_id).await?;
-        }
-        self.engine.key_revoke(self.tenant(), id, self.who.id()).await?;
+        let held = match self.engine.store.api_key_get(id).await? {
+            Some(k) => self.held_to_own_layers(&k.principal_id, None).await?,
+            None => vec![],
+        };
+        self.engine.key_revoke_held(self.tenant(), id, self.who.id(), &held).await?;
         Ok(KeyRevoked { revoked: id.to_string() })
     }
 
     /// Replace a key; the caller must carry every permission of it, since it gets the new one.
     pub async fn key_rotate(&self, id: &str, req: &KeyRotateRequest) -> anyhow::Result<KeyCreated> {
         self.decide(&AccessRequest::new(Operation::PrincipalManage)).await?;
-        if let Some(k) = self.engine.store.api_key_get(id).await? {
-            self.target_within_own(&k.principal_id).await?;
-        }
+        let held = match self.engine.store.api_key_get(id).await? {
+            Some(k) => self.target_within_own(&k.principal_id).await?,
+            None => vec![],
+        };
         let grace = chrono::Duration::seconds(req.grace_secs.unwrap_or(86_400).min(30 * 86_400) as i64);
-        let (k, key, until) = self.engine.key_rotate(self.tenant(), id, grace, self.who.id(), Some(&self.who.scopes)).await?;
+        let (k, key, until) = self.engine.key_rotate_held(self.tenant(), id, grace, self.who.id(), Some(&self.who.scopes), &held).await?;
         Ok(KeyCreated { key, info: KeyInfo::of(&k, chrono::Utc::now()), replaces: Some(id.to_string()), old_expires_at: Some(until) })
     }
 
@@ -1091,10 +1092,9 @@ impl Caller {
             },
         };
         // A token acts as its agent, under that agent's layers: as with a key, a caller held by a
-        // layer gets one only for an agent the layer holds too.
-        if agent.id != p.id {
-            self.under_own_layers(&agent.id, &[agent.team.as_deref()]).await?;
-        }
+        // layer gets one only for an agent the layer holds too, and still does when the token's
+        // audit event is written.
+        let held = if agent.id == p.id { vec![] } else { self.held_as_read(&agent.id, Some(agent.team.as_deref()), None).await? };
         let user = match (p.kind, &req.user) {
             (PrincipalKind::User, Some(u)) if Some(u) != self.who.user.as_ref() => return Err(error::forbidden("a user's token acts for that user only")),
             (PrincipalKind::User, _) => self.who.user.clone(),
@@ -1118,17 +1118,10 @@ impl Caller {
         let issuing = self.who.key_id.clone().ok_or_else(|| error::forbidden("this credential can't issue tokens"))?;
         let ttl = req.ttl_secs.unwrap_or(self.engine.cfg.access.token_ttl_secs);
         let t = self.engine.auth.sign(&agent, user, scopes, &issuing, ttl).await?;
-        self.engine
-            .store
-            .audit(
-                self.who.id(),
-                "token.issue",
-                self.tenant(),
-                None,
-                None,
-                json!({ "agent": t.agent, "user": t.user, "scopes": t.scopes, "expires_at": t.expires_at, "key": issuing }),
-            )
-            .await?;
+        let event =
+            crate::policy::policy_event(self.who.id(), "token.issue", json!({ "agent": t.agent, "user": t.user, "scopes": t.scopes, "expires_at": t.expires_at, "key": issuing }));
+        // Not answered before it is audited: a token whose event is refused was never handed out.
+        self.engine.store.credential_commit(&CredentialCommit { tenant: self.tenant(), if_teams: &held, put: None, end: None, audit: vec![event] }).await?;
         Ok(t)
     }
 

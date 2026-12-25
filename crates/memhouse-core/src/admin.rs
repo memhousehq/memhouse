@@ -11,8 +11,9 @@
 use crate::engine::Engine;
 use crate::error;
 use crate::eval::{EvalMetrics, EvalRun, EvalTrigger};
-use crate::identity::{self, ApiKey, Principal, PrincipalKind, BOOTSTRAP};
-use crate::policy::HeldTeam;
+use crate::identity::{self, ApiKey, CredentialCommit, Principal, PrincipalKind, BOOTSTRAP};
+use crate::intake::AuditEntry;
+use crate::policy::{policy_event, HeldTeam};
 use crate::types::*;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -486,9 +487,12 @@ impl Engine {
 
     /// [`Engine::principal_set_disabled`] while the teams the caller was judged by are as they were.
     pub(crate) async fn principal_set_disabled_held(&self, tenant: &str, id: &str, disabled: bool, by: &str, held: &[HeldTeam]) -> anyhow::Result<Principal> {
-        let mut p = self.tenant_principal(tenant, id).await?;
-        p.disabled_at = disabled.then(Utc::now);
-        self.store.principal_put_if(&p, held).await?;
+        // Nothing else of the principal is written: what was read of it here may be out of date by
+        // the time of the write.
+        if !self.store.principal_disable_if(tenant, id, disabled.then(Utc::now), held).await? {
+            return Err(error::not_found(format!("no principal {id}")));
+        }
+        let p = self.tenant_principal(tenant, id).await?;
         self.store.audit(by, if disabled { "principal.disable" } else { "principal.enable" }, tenant, None, None, json!({ "principal": id })).await?;
         Ok(p)
     }
@@ -518,6 +522,36 @@ impl Engine {
         by: &str,
         cap: Option<&[String]>,
     ) -> anyhow::Result<(ApiKey, String)> {
+        self.key_create_held(tenant, principal, scopes, expires, by, cap, &[]).await
+    }
+
+    /// [`Engine::key_create`] while the teams the caller was judged by are as they were.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn key_create_held(
+        &self,
+        tenant: &str,
+        principal: &str,
+        scopes: Option<Vec<String>>,
+        expires: Option<chrono::Duration>,
+        by: &str,
+        cap: Option<&[String]>,
+        held: &[HeldTeam],
+    ) -> anyhow::Result<(ApiKey, String)> {
+        let (key, full, event) = self.key_make(tenant, principal, scopes, expires, by, cap).await?;
+        self.store.credential_commit(&CredentialCommit { tenant, if_teams: held, put: Some(&key), end: None, audit: vec![event] }).await?;
+        Ok((key, full))
+    }
+
+    /// A new key of a principal of the tenant with its audit event, not stored yet.
+    async fn key_make(
+        &self,
+        tenant: &str,
+        principal: &str,
+        scopes: Option<Vec<String>>,
+        expires: Option<chrono::Duration>,
+        by: &str,
+        cap: Option<&[String]>,
+    ) -> anyhow::Result<(ApiKey, String, AuditEntry)> {
         let p = match self.store.principal_get(principal).await? {
             Some(p) if p.tenant == tenant => p,
             _ => return Err(error::not_found(format!("no principal {principal}; add it with `memhouse principal add {principal}`"))),
@@ -540,9 +574,8 @@ impl Engine {
             }
         };
         let (key, full) = identity::new_key(&p.id, scopes, expires.map(|d| Utc::now() + d), by);
-        self.store.api_key_put(&key).await?;
-        self.store.audit(by, "key.create", tenant, None, None, json!({ "key": key.id, "principal": p.id, "scopes": key.scopes, "expires_at": key.expires_at })).await?;
-        Ok((key, full))
+        let event = policy_event(by, "key.create", json!({ "key": key.id, "principal": p.id, "scopes": key.scopes, "expires_at": key.expires_at }));
+        Ok((key, full, event))
     }
 
     async fn tenant_key(&self, tenant: &str, id: &str) -> anyhow::Result<ApiKey> {
@@ -556,26 +589,48 @@ impl Engine {
 
     /// Revoke a key now: it, its tokens and its sessions stop working. Audited as `key.revoke`.
     pub async fn key_revoke(&self, tenant: &str, id: &str, by: &str) -> anyhow::Result<()> {
+        self.key_revoke_held(tenant, id, by, &[]).await
+    }
+
+    /// [`Engine::key_revoke`] while the teams the caller was judged by are as they were.
+    pub(crate) async fn key_revoke_held(&self, tenant: &str, id: &str, by: &str, held: &[HeldTeam]) -> anyhow::Result<()> {
         let k = self.tenant_key(tenant, id).await?;
-        if !self.store.api_key_end(id, None).await? {
+        let audit = vec![policy_event(by, "key.revoke", json!({ "key": id, "principal": k.principal_id }))];
+        if !self.store.credential_commit(&CredentialCommit { tenant, if_teams: held, put: None, end: Some((id, None)), audit }).await? {
             return Err(error::conflict(format!("key {id} was already revoked")));
         }
-        self.store.audit(by, "key.revoke", tenant, None, None, json!({ "key": id, "principal": k.principal_id })).await?;
         Ok(())
     }
 
     /// Replace a key by a new one with the same permissions; the old one works until the
     /// grace period ends. Audited as `key.rotate`.
     pub async fn key_rotate(&self, tenant: &str, id: &str, grace: chrono::Duration, by: &str, cap: Option<&[String]>) -> anyhow::Result<(ApiKey, String, DateTime<Utc>)> {
+        self.key_rotate_held(tenant, id, grace, by, cap, &[]).await
+    }
+
+    /// [`Engine::key_rotate`] while the teams the caller was judged by are as they were.
+    pub(crate) async fn key_rotate_held(
+        &self,
+        tenant: &str,
+        id: &str,
+        grace: chrono::Duration,
+        by: &str,
+        cap: Option<&[String]>,
+        held: &[HeldTeam],
+    ) -> anyhow::Result<(ApiKey, String, DateTime<Utc>)> {
         let old = self.tenant_key(tenant, id).await?;
+        let revoked = || error::conflict(format!("key {id} is revoked"));
         if old.revoked_at.is_some() {
-            return Err(error::conflict(format!("key {id} is revoked")));
+            return Err(revoked());
         }
         let lifetime = old.expires_at.map(|e| e - old.created_at);
-        let (k, full) = self.key_create(tenant, &old.principal_id, Some(old.scopes.clone()), lifetime, by, cap).await?;
+        let (k, full, created) = self.key_make(tenant, &old.principal_id, Some(old.scopes.clone()), lifetime, by, cap).await?;
         let until = Utc::now() + grace;
-        self.store.api_key_end(id, Some(until)).await?;
-        self.store.audit(by, "key.rotate", tenant, None, None, json!({ "old": id, "new": k.id, "old_expires_at": until })).await?;
+        let audit = vec![created, policy_event(by, "key.rotate", json!({ "old": id, "new": k.id, "old_expires_at": until }))];
+        // In one write, so a key revoked meanwhile gets no successor.
+        if !self.store.credential_commit(&CredentialCommit { tenant, if_teams: held, put: Some(&k), end: Some((id, Some(until))), audit }).await? {
+            return Err(revoked());
+        }
         Ok((k, full, until))
     }
 

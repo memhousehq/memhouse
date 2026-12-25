@@ -462,7 +462,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: token_res,
             params: vec![],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -587,7 +587,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: principal.clone(),
             params: vec![principal_param()],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -602,7 +602,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: principal,
             params: vec![principal_param()],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -632,7 +632,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: key_created.clone(),
             params: vec![],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {

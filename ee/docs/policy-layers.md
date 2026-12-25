@@ -115,8 +115,10 @@ Background work that has no caller (enrichment, retention, staleness) runs under
 Managing is: changing or disabling the principal, creating, rotating and revoking its keys, and
 issuing a token for it. A user that may only issue tokens (`token:issue`) is held to the same rule
 for the agents it names. Anything else is `403 forbidden`. If the caller or the principal is moved
-to another team while an update is being made, the update is refused with a conflict and changes
-nothing. A caller under no layer, and the operator's own commands
+to another team while any of these is being done, it is refused with a conflict and changes
+nothing: no key or token is handed out. A move ends no credential the principal has already: a
+key or a token acts as its principal, under the layers the principal is under at the time of each
+request, so whoever moves a principal revokes the keys the old team should not keep. A caller under no layer, and the operator's own commands
 (`memhouse principal`, `memhouse key`), are not limited.
 
 ## Conflicts

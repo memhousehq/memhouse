@@ -2248,7 +2248,32 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             store.principal_put_if(&renamed, &[read(&bot, Some(Some(" other "))), read(&nobody, None)]).await?;
             let updated = store.principal_get(&bot).await?.is_some_and(|b| b.name.as_deref() == Some("Renamed"));
-            let team_kept = team_held.is_empty() && team_right && moved && updated;
+            // Disabling writes that alone, and a change of credentials is written whole or not at
+            // all, under the same condition (`principal_disable_if`, `credential_commit`).
+            let (wrong, right) = ([read(&bot, Some(Some("kit")))], [read(&bot, Some(Some("other")))]);
+            let at = Some(chrono::Utc::now());
+            let was = store.principal_get(&bot).await?;
+            let mut disabled = conflict(&store.principal_disable_if(p, &bot, at, &wrong).await)
+                && store.principal_get(&bot).await? == was
+                && store.principal_disable_if(p, &bot, at, &right).await?
+                && !store.principal_disable_if(p, &nobody, at, &[]).await?
+                && !store.principal_disable_if("kit-another-tenant", &bot, None, &[]).await?;
+            let is = store.principal_get(&bot).await?;
+            disabled &= is.as_ref().is_some_and(|b| b.disabled_at.is_some()) && is.map(|b| memhouse_core::identity::Principal { disabled_at: None, ..b }) == was;
+            use memhouse_core::identity::{new_key, CredentialCommit};
+            let (key, next) = (new_key(&bot, vec!["read".into()], None, "kit").0, new_key(&bot, vec!["read".into()], None, "kit").0);
+            let create = |held| CredentialCommit { tenant: p, if_teams: held, put: Some(&key), end: None, audit: vec![event("kit.key.create")] };
+            let rotate = |held| CredentialCommit { tenant: p, if_teams: held, put: Some(&next), end: Some((&key.id, at)), audit: vec![event("kit.key.rotate")] };
+            let revoke = |held| CredentialCommit { tenant: p, if_teams: held, put: None, end: Some((&key.id, None)), audit: vec![event("kit.key.revoke")] };
+            let mut credentials = conflict(&store.credential_commit(&create(&wrong)).await) && store.api_key_get(&key.id).await?.is_none();
+            credentials &= store.credential_commit(&create(&right)).await?;
+            credentials &= conflict(&store.credential_commit(&rotate(&wrong)).await) && conflict(&store.credential_commit(&revoke(&wrong)).await);
+            credentials &= store.api_key_get(&key.id).await?.is_some_and(|k| k.expires_at.is_none() && k.revoked_at.is_none());
+            credentials &= store.credential_commit(&revoke(&right)).await? && !store.credential_commit(&revoke(&right)).await?;
+            // A key revoked meanwhile gets no successor.
+            credentials &= !store.credential_commit(&rotate(&right)).await? && store.api_key_get(&next.id).await?.is_none();
+            credentials &= events_of("kit.key.create").await?.len() == 1 && events_of("kit.key.revoke").await?.len() == 1 && events_of("kit.key.rotate").await?.is_empty();
+            let team_kept = team_held.is_empty() && team_right && moved && updated && disabled && credentials;
 
             // 6. A version that is not approved is not activated (POL-03), and its audit
             // events are not written either: the refusal comes after the conditions held.
@@ -2276,7 +2301,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let _ = e.forget_by(ForgetRequest { tenant: Some(pol.clone()), all: true, confirm: Some(pol.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
             Ok(unless(proposed && approved && held.is_empty() && placed && team_done && team_kept && atomic && once, || {
                 format!(
-                    "a proposal stored with its audit events, numbered: {proposed}; an approval written whole under its conditions, and not twice: {approved}; conditions that did not refuse the commit by themselves, or let it write: {held:?}; versions written in a layer their spec is not for: {misplaced:?} (nothing written: {placed}); the team's version approved in its own layer only, and read with its activation: {team_done}; an agent's team that did not refuse the commit, or let it write: {team_held:?} (written under the team as it is: {team_right}; refused after a move, then written under the new team: {moved}); a version that is not approved refused with nothing written: {atomic}; a rollback written once over the activation it read, and refused over any other: {once} (rolled {rolled}, told what is active {told})"
+                    "a proposal stored with its audit events, numbered: {proposed}; an approval written whole under its conditions, and not twice: {approved}; conditions that did not refuse the commit by themselves, or let it write: {held:?}; versions written in a layer their spec is not for: {misplaced:?} (nothing written: {placed}); the team's version approved in its own layer only, and read with its activation: {team_done}; an agent's team that did not refuse the commit, or let it write: {team_held:?} (written under the team as it is: {team_right}; refused after a move, then written under the new team: {moved}; a principal disabled, and nothing else of it written: {disabled}; keys changed whole with their audit events under the teams as they are: {credentials}); a version that is not approved refused with nothing written: {atomic}; a rollback written once over the activation it read, and refused over any other: {once} (rolled {rolled}, told what is active {told})"
                 )
             }))
         }

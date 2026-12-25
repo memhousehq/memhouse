@@ -610,6 +610,17 @@ pub trait Store: Send + Sync {
         anyhow::ensure!(if_teams.is_empty(), "this store can't hold a principal's update to the teams it was checked against");
         self.principal_put(p).await
     }
+    /// Set or clear when a principal of the tenant was disabled, and nothing else of it, under the
+    /// conditions of [`Store::principal_put_if`]. False when the tenant has no such principal.
+    async fn principal_disable_if(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _disabled_at: Option<chrono::DateTime<chrono::Utc>>,
+        _if_teams: &[crate::policy::HeldTeam],
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("this store has no principals")
+    }
     async fn principals(&self, _tenant: Option<&str>) -> anyhow::Result<Vec<crate::identity::Principal>> {
         anyhow::bail!("this store has no principals")
     }
@@ -621,6 +632,11 @@ pub trait Store: Send + Sync {
     }
     /// Revoke now (`expire_at` = None) or let the key expire at a time (rotation grace).
     async fn api_key_end(&self, _id: &str, _expire_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<bool> {
+        anyhow::bail!("this store has no API keys")
+    }
+    /// Write a change of credentials whole, under the conditions of [`Store::principal_put_if`].
+    /// False, with nothing written, when the key to end is revoked already or is none.
+    async fn credential_commit(&self, _c: &crate::identity::CredentialCommit<'_>) -> anyhow::Result<bool> {
         anyhow::bail!("this store has no API keys")
     }
     async fn api_keys(&self, _principal: Option<&str>) -> anyhow::Result<Vec<crate::identity::ApiKey>> {

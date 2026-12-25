@@ -331,6 +331,35 @@ pub(crate) fn principal_team_in(c: &Connection, tenant: &str, id: &str) -> anyho
     Ok(first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [id, tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?.flatten())
 }
 
+/// Refuse a write whose caller was judged by other teams than the ones stored now, read in the
+/// write's own transaction.
+fn teams_hold_in(c: &Connection, tenant: &str, held: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+    for h in held {
+        let stored = first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [h.principal.as_str(), tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?;
+        if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+            return Err(memhouse_core::policy::team_changed(&h.principal));
+        }
+    }
+    Ok(())
+}
+
+fn key_put_in(c: &Connection, k: &ApiKey) -> anyhow::Result<()> {
+    exec(
+        c,
+        "INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![k.id, k.principal_id, k.hash, json(&k.scopes)?, k.expires_at.map(us), k.revoked_at.map(us), us(k.created_at), k.created_by],
+    )?;
+    Ok(())
+}
+
+fn key_end_in(c: &Connection, id: &str, expire_at: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
+    let n = match expire_at {
+        None => exec(c, "UPDATE mh_api_key SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![id, now()])?,
+        Some(t) => exec(c, "UPDATE mh_api_key SET expires_at = min(COALESCE(expires_at, ?3), ?2) WHERE id = ?1 AND revoked_at IS NULL", params![id, us(t), FOREVER])?,
+    };
+    Ok(n > 0)
+}
+
 /// The last activation of the tenant-wide policy (the org layer), its id and the version
 /// it activated (`None` for the default policy); `None` for a tenant with no such
 /// activation. (A stored number that is no version is an error of the read, not another
@@ -2111,12 +2140,7 @@ impl Store for SqliteStore {
         // One write transaction, so no other update lands between the teams read and the write.
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for h in if_teams {
-            let stored = first(&tx, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [&h.principal, &p.tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?;
-            if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
-                return Err(memhouse_core::policy::team_changed(&h.principal));
-            }
-        }
+        teams_hold_in(&tx, &p.tenant, if_teams)?;
         let kinds: Vec<&str> = p.kinds.iter().map(|k| k.as_str()).collect();
         // An existing principal keeps its tenant and kind: a put for another changes nothing.
         exec(
@@ -2145,6 +2169,15 @@ impl Store for SqliteStore {
         Ok(tx.commit()?)
     }
 
+    async fn principal_disable_if(&self, tenant: &str, id: &str, disabled_at: Option<DateTime<Utc>>, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        teams_hold_in(&tx, tenant, if_teams)?;
+        let n = exec(&tx, "UPDATE mh_principal SET disabled_at = ?3 WHERE id = ?1 AND tenant = ?2", params![id, tenant, disabled_at.map(us)])?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     async fn principals(&self, tenant: Option<&str>) -> anyhow::Result<Vec<Principal>> {
         rows(&self.conn(), "SELECT * FROM mh_principal WHERE ?1 IS NULL OR tenant = ?1 ORDER BY id", [tenant], principal_of)
     }
@@ -2154,21 +2187,30 @@ impl Store for SqliteStore {
     }
 
     async fn api_key_put(&self, k: &ApiKey) -> anyhow::Result<()> {
-        exec(
-            &self.conn(),
-            "INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![k.id, k.principal_id, k.hash, json(&k.scopes)?, k.expires_at.map(us), k.revoked_at.map(us), us(k.created_at), k.created_by],
-        )?;
-        Ok(())
+        key_put_in(&self.conn(), k)
     }
 
     async fn api_key_end(&self, id: &str, expire_at: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
-        let c = self.conn();
-        let n = match expire_at {
-            None => exec(&c, "UPDATE mh_api_key SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![id, now()])?,
-            Some(t) => exec(&c, "UPDATE mh_api_key SET expires_at = min(COALESCE(expires_at, ?3), ?2) WHERE id = ?1 AND revoked_at IS NULL", params![id, us(t), FOREVER])?,
-        };
-        Ok(n > 0)
+        key_end_in(&self.conn(), id, expire_at)
+    }
+
+    async fn credential_commit(&self, k: &memhouse_core::identity::CredentialCommit<'_>) -> anyhow::Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        teams_hold_in(&tx, k.tenant, k.if_teams)?;
+        if let Some((id, expire_at)) = k.end {
+            if !key_end_in(&tx, id, expire_at)? {
+                return Ok(false);
+            }
+        }
+        if let Some(key) = k.put {
+            key_put_in(&tx, key)?;
+        }
+        for a in &k.audit {
+            audit_in(&tx, &a.actor, &a.action, k.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     async fn api_keys(&self, principal: Option<&str>) -> anyhow::Result<Vec<ApiKey>> {

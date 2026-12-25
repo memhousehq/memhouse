@@ -8621,6 +8621,16 @@
             },
             "description": "Not found (`not_found`)."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -10557,6 +10567,16 @@
             },
             "description": "Not found (`not_found`)."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -10665,6 +10685,16 @@
               }
             },
             "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
           },
           "500": {
             "content": {
@@ -13049,6 +13079,16 @@
               }
             },
             "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
           },
           "500": {
             "content": {
