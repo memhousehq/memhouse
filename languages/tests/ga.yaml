@@ -71,5 +71,7 @@ conversations:
           - {q: "Cad atá críochnaithe agam an tseachtain seo?", covers: ["2026-06-29"]}
           - {q: "Cá ndeachaigh mé an deireadh seachtaine seo caite?", covers: ["2026-06-27"]}
           - {q: "Cad a tharla ar an 3 Meitheamh?", covers: ["2026-06-03"]}
-          - {q: "Cén stádas atá ag ordú A-1001?", ids: ["a-1001"]}
+          - {q: "Cén stádas atá ag ordú A-1001?", ids: ["a-1001"], list: false}
           - {q: "Cad a tharla do thicéad #4521 agus do shonrasc INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Cé mhéad ceolchoirm a d'fhreastail mé uirthi i mbliana?", list: true}
+          - {q: "Cé na bialanna a bhain mé triail astu?", list: true}

@@ -1226,6 +1226,11 @@ export interface PolicyRanking {
   dedup_overlap?: number;
   default_k: number;
   keyword_weight: number;
+  /**
+   * Memories returned beyond `default_k` for a question that asks for a count or a list.
+   * Left out of the body at 0, so bodies compiled before it existed stay the same.
+   */
+  list_extra?: number;
   query_analysis: boolean;
   recency_half_life_days: number;
   recency_weight: number;
@@ -1353,6 +1358,10 @@ export interface PolicySpecRanking {
   dedup_overlap?: number | null;
   default_k?: number | null;
   keyword_weight?: number | null;
+  /**
+   * Memories returned beyond `default_k` for a question that asks for a count or a list.
+   */
+  list_extra?: number | null;
   query_analysis?: boolean | null;
   recency_half_life_days?: number | null;
   recency_weight?: number | null;
@@ -2065,7 +2074,8 @@ export interface RecallRequest {
    */
   include_stale?: boolean;
   /**
-   * Number of memories to return (default `memory.default_k`, at most 200).
+   * Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`
+   * more for a question that asks for a count or a list, where the policy sets it.
    */
   k?: number | null;
   /**

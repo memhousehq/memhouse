@@ -95,8 +95,8 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   real provider's cost reporting was exercised ([economics.md](economics.md));
 - consolidation of old events (G25 part 2, schema v16; off by default): a scheduled, batched job
   that writes summaries linked to their sources, with their access, which go when a source goes or
-  changes and can be rolled back (`memhouse consolidate`). Tested with a stand-in summariser only:
-  no real model's summaries were judged ([consolidation.md](consolidation.md));
+  changes and can be rolled back (`memhouse consolidate`). What a real model's
+  summaries do to the accuracy of answers is not measured yet ([benchmarks.md](benchmarks.md));
 - taxonomic memory in use (G25 part 3): a term an administrator approved is matched by name in
   questions, in the subject and the org partition, and given to fact extraction for the sessions
   that name it, without labelled or scoped ones. What a glossary does to a real model's
@@ -3893,7 +3893,7 @@ hosted checks; what changed:
     anything from `ee/`.
   - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
     limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
-    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 50 tests; those of
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 51 tests; those of
     what a policy must hold run on SQLite and on Postgres.
   - **Not done, not verified.** The benchmark guard's quality runs were not run for this entry. The
     release workflow with its new steps has not run on GitHub. The console shows no layers, and
@@ -3917,11 +3917,13 @@ hosted checks; what changed:
   - [x] added: `memhouse usage`; model prices in configuration (`input_usd_per_mtok`, `output_usd_per_mtok`); `[usage]` and `[budgets]`; six Prometheus series without a tenant label; four governance checks (`usage_meter_accurate`, `budget_spend_stops_at_cap`, `budget_never_skips_governance`, `quota_refuses_writes_only`) and six cases in the store conformance kit (19 December 2026)
   - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
   - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
+  - [x] added: what a real model's summaries do to answers: `memhouse bench run --consolidate`, which asks every question with and without them (built 22 December 2026, corrected 24 December 2026)
+  - [ ] added: that benchmark run with a real model on LoCoMo (the run of 24 December 2026 did not give the summaries to the answer model, so its answers do not count)
   - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
   - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
   - [x] re-embedding under synthetic load with zero recall errors, with the tenant's evaluation suites gated before the cut-over (22 December 2026, part 4; INT-08, TR-MS-04)
-  - [ ] ~~and~~ the T1 guard on the new model before cut-over (split from the line above on 22 December 2026: documented as a step of the operator's, never run with a second model)
+  - [ ] ~~and~~ the T1 guard on the new model before cut-over (split from the line above on 22 December 2026: documented as a step of the operator's, never run with a second model; `memhouse bench guard --next-model` built 23 December 2026: the documented step had judged the default model whatever was configured; run the same day with two other models, and neither passes; LongMemEval_S could not be scored, so a complete run is still open)
   - [x] added: `[embedding.next]`, with which a process takes over with the next model by itself; `memhouse reembed --force`; the audit event `embedding.gate`; `memhouse_embedding_handover_total`; two governance checks (`reembed_under_load`, `reembed_gate`) (22 December 2026)
   - [ ] shadow mode and holdout configuration; value report
 - **Done when:** a re-embedding under synthetic load has zero recall errors and passes the guard before cut-over.
@@ -4174,6 +4176,26 @@ hosted checks; what changed:
     six readers and two writers. The time the swap itself takes on a large Postgres table was not
     measured. An import that runs across the switch fails.
     Shadow mode, the holdout and the value report are the later parts.
+  - **Added 23 December 2026: the guard with two real models**, on a laptop
+    ([results](benchmarks.md#two-other-embedding-models)). It refuses both. `bge-base-en-v1.5` passes
+    all governance checks and returns more replaced facts in two suites; `multilingual-e5-small`
+    fails four governance checks and is past a limit in four suites. Recalls that ran out of time left
+    LongMemEval_S without a score for both. Open: whether thresholds chosen for a model let it pass.
+- **Result (2026-12-24): a real model's summaries on LoCoMo (MEM-06, QUAL-05).** The goal is not
+  done.
+  - **Measured.** One paid run of `memhouse bench run --consolidate` on the maintainer's Mac: all 1,540
+    questions, asked before and after the rounds had summaries. Session recall@5 went from 79.9% to
+    80.9%, round recall@10 from 65.5% to 63.3% (a summary takes a place there and counts as a miss). 317 summaries of 5,573
+    rounds, 22 not usable, no failed call. $1.47 in all: $0.02 for the summaries, $0.04 for the
+    extraction, $1.41 for the answers and the judging.
+  - **Not measured: the answers.** The benchmark dropped the summaries together with the extracted
+    facts before it called the answer model, so both rounds were answered without them. That both
+    gave 83.1% says nothing of the 2 points QUAL-05 allows. Found in the review of the pull
+    request and corrected there: a test now reads the prompts, and the report counts the questions
+    whose answer model was given a summary. The run has to be repeated.
+  - **Not shown.** The build was of 22 December, before the review changed how summaries are marked,
+    stored and withdrawn (the prompt is the same). Other datasets and models; the recall of what
+    only a summary still holds, because the summarised rounds stay searchable.
 
 #### G26 — Quality iteration II
 
@@ -4184,13 +4206,34 @@ hosted checks; what changed:
 - **Scope:** benchmark parity (a project goal); QUAL-11 reporting on public and private suites.
 - **Deliverables:**
   - [ ] each change measured on a sample (T2), then confirmed on the full set
-  - [ ] storage and retrieval F1 reported on the synthetic and template suites
+  - [x] storage and retrieval F1 reported on the synthetic and template suites ([results](benchmarks.md#synthetic-timeline-suites), 23 December 2026)
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
   - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
   - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
+- **Progress (2026-12-23):** started while G25's last pull requests are in review. The
+  question-shape rule is built (`[query] list` in all 24 language packs, with labelled questions in
+  each test set), and `memhouse bench run --evidence` compares, without a model, which extra
+  excerpts bring such a question the evidence it lacks. The comparison was run on LongMemEval_S
+  (multi-session) and LoCoMo ([results](benchmarks.md#counts-and-lists)): more of the best-ranked
+  excerpts do about as well as the next from the sessions already found, and better than
+  neighbouring rounds on LongMemEval_S, so recall takes the simplest, a larger `k` for such a
+  question (`[memory] list_extra`, `ranking.list_extra` in a policy; off by default). With 15
+  excerpts instead of 10 the share of the labelled evidence held rises from 80.5% to 90.1% on
+  LongMemEval_S and from 46.6% to 53.1% on LoCoMo (159 questions,
+  measured again on 25 December after the English pack learnt questions about another person). It stays off: with 20
+  excerpts `gpt-6-luna` answered no more of these questions right than with 10 (two runs each,
+  −5.4 points, 95% interval −11.3 to 0.0). Still open for this deliverable: session facts as
+  evidence, and the multi-session answer accuracy with 15 excerpts and with the published answer
+  model, which needs a paid run.
+  Storage and retrieval F1 were measured on the five synthetic starters, the 500-conversation
+  reference and the three template suites, on Postgres and SQLite. They equal the numbers from
+  before consolidation and the templates, except two small differences: the `success` starter on
+  SQLite (retrieval F1 91.7, on Postgres 92.3), and the success template's suite (93.3 on both,
+  against 93.5 in its guard baseline, which was set on another machine; its cause was not looked
+  into). Contamination is 0 everywhere.
 
 #### G39 — Erasure that survives holds, restores and migration
 

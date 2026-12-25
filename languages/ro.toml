@@ -411,6 +411,11 @@ year = ["an", "ani", "anul", "anii"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "c[âa][țţt]i", "c[âa]te", "[îi]n\\s+total", "to[țţt]i", "toate", "enumer[ăa]",
+  "care\\s+(?:sunt|erau|au\\s+fost)",
+]
 or = ["sau", "ori"]
 or_not = ["sau nu"]
 between = ["[îi]ntre\\s+(.+?)\\s+[șşs]i\\s+(.+?)"]

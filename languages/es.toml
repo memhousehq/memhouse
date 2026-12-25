@@ -346,6 +346,13 @@ year = ["años?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "cu[aá]nt[oa]s", "en total", "cu[aá]les", "tod[oa]s\\s+(?:los|las|mis|nuestr[oa]s)", "enumera",
+  "qué\\s+\\p{L}{2,}[ao]s",
+  # Plurals in -es, but not the days of the week from "lunes" to "viernes".
+  "qué\\s+\\p{L}+(?:[^\\Wlntv]|[^\\Wo]l|[^\\Wc]ol|[^\\Wur]n|[^\\Wr]t|[^\\Wa]rt|[^\\We]v)es",
+]
 or = ["o", "u"]
 or_not = ["o no"]
 between = ["entre\\s+(.+?)\\s+[ye]\\s+(.+?)"]

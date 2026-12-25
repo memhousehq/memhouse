@@ -71,5 +71,9 @@ conversations:
           - {q: "X'lestejt din il-ġimgħa?", covers: ["2026-06-29"]}
           - {q: "Fejn mort fi tmiem il-ġimgħa li għadda?", covers: ["2026-06-27"]}
           - {q: "X'ġara fit-3 ta' Ġunju?", covers: ["2026-06-03"]}
-          - {q: "X'inhu l-istatus tal-ordni A-1001?", ids: ["a-1001"]}
+          - {q: "X'inhu l-istatus tal-ordni A-1001?", ids: ["a-1001"], list: false}
           - {q: "X'ġara bit-tikit #4521 u bil-fattura INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Kemm-il kunċert attendejt din is-sena?", list: true}
+          - {q: "Elenka r-ristoranti kollha li ppruvajt.", list: true}
+          - {q: "Liema ristoranti ppruvajt?", list: true}
+          - {q: "Liema kulur hija l-karozza tiegħi?", list: false}

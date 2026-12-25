@@ -891,6 +891,22 @@ mod tests {
         assert_ne!(e.policy.version, compile(&org, &cfg, "acme", Some(1)).unwrap().version);
     }
 
+    /// `ranking.list_extra` is left out of a compiled body at 0: a layer that sets it to 0 over
+    /// another's value still wins and is still reported with what runs.
+    #[test]
+    fn a_layer_can_turn_the_extra_memories_of_a_list_question_off() {
+        let cfg = Config::default();
+        let org = spec("", "[ranking]\nlist_extra = 5");
+        for (n, runs) in [(0, 0), (9, 9)] {
+            let team = spec(TEAM, &format!("[ranking]\nlist_extra = {n}"));
+            let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active)]);
+            assert_eq!(e.policy.policy.ranking.list_extra, runs);
+            let c = rule_of(&e.conflicts, "ranking.list_extra");
+            assert_eq!((c.rule, c.winner.as_str(), &c.effective), (ConflictRule::MostSpecific, "team:support", &json!(runs)));
+            assert_eq!(e.origins.get("ranking.list_extra").map(String::as_str), Some("team:support"));
+        }
+    }
+
     /// The effective policy is what the report says: every conflict's `effective` value is the
     /// value of that field in the merged spec.
     #[test]

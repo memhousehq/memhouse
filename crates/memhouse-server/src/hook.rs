@@ -42,6 +42,8 @@ pub enum Format {
     /// Gemini CLI: the same object; `{}` when there is nothing to add (its stdout is always
     /// one JSON object).
     Gemini,
+    /// Codex: as Gemini CLI, `{}` when there is nothing to add (its `Stop` hook must print JSON).
+    Codex,
     /// The text block alone.
     Text,
     /// The API's response as it came.
@@ -53,6 +55,7 @@ impl Format {
         Some(match s {
             "claude-code" | "claude" => Format::ClaudeCode,
             "gemini" | "gemini-cli" => Format::Gemini,
+            "codex" => Format::Codex,
             "text" => Format::Text,
             "json" => Format::Json,
             _ => return None,
@@ -67,10 +70,20 @@ impl Format {
         }
     }
 
+    /// The harness's name, as `memhouse connect` takes it: the source of the conversations it sends.
+    pub fn harness(&self) -> &'static str {
+        match self {
+            Format::ClaudeCode => "claude-code",
+            Format::Gemini => "gemini",
+            Format::Codex => "codex",
+            Format::Text | Format::Json => "hook",
+        }
+    }
+
     /// What is printed when there is nothing to say (also after a failure).
     pub fn nothing(&self) -> &'static str {
         match self {
-            Format::Gemini => "{}",
+            Format::Gemini | Format::Codex => "{}",
             _ => "",
         }
     }

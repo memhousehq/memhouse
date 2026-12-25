@@ -678,6 +678,8 @@ impl<'e> Layers<'e> {
         }
         let mut leaves = BTreeMap::new();
         flatten("", &body, &mut leaves);
+        // A compiled body leaves this one out at 0; a layer may be what set it to 0.
+        leaves.entry("ranking.list_extra".into()).or_insert_with(|| json!(0));
         let fields = leaves.into_iter().map(|(path, value)| EffectiveField { layer: eff.origins.get(&path).cloned().unwrap_or_else(|| "config".into()), path, value }).collect();
         let mut conflicts = eff.conflicts;
         dedup(&mut conflicts);

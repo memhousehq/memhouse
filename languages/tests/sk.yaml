@@ -71,5 +71,9 @@ conversations:
           - {q: "Čo som tento týždeň dokončil?", covers: ["2026-06-29"]}
           - {q: "Kam som išiel minulý víkend?", covers: ["2026-06-27"]}
           - {q: "Čo sa stalo 3. júna?", covers: ["2026-06-03"]}
-          - {q: "Aký je stav objednávky A-1001?", ids: ["a-1001"]}
+          - {q: "Aký je stav objednávky A-1001?", ids: ["a-1001"], list: false}
           - {q: "Čo sa stalo s tiketom #4521 a faktúrou INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Koľko koncertov som tento rok navštívil?", list: true}
+          - {q: "Vymenuj reštaurácie, ktoré som vyskúšal.", list: true}
+          - {q: "Ktoré reštaurácie som vyskúšal?", list: true}
+          - {q: "Ktoré mesto mám najradšej?", list: false}

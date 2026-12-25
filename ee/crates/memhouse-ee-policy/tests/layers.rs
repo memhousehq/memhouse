@@ -235,6 +235,8 @@ async fn a_team_layer_applies_to_its_members() {
     assert_eq!(from("ranking.recency_weight"), (serde_json::json!(0.4), "agent:agent:support-bot".to_string()));
     assert_eq!(from("recall.denied_labels").1, "team:support");
     assert_eq!(from("ranking.vector_weight").1, "config");
+    // Left out of the stored body at 0, and listed all the same.
+    assert_eq!(from("ranking.list_extra"), (serde_json::json!(0), "config".to_string()));
     let report = e.conflicts(T, None).await.unwrap();
     let pairs =
         |c: &[PolicyConflict]| c.iter().map(|c| (c.path.clone(), c.upper.clone(), c.lower.clone(), c.rule, c.upper_value.clone(), c.lower_value.clone())).collect::<Vec<_>>();

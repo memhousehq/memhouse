@@ -253,19 +253,49 @@ async fn tenant_of(eng: &Engine, principal: &str) -> anyhow::Result<String> {
 }
 
 /// The key `memhouse connect` gives an agent: its own principal `agent:<name>` (created if
-/// missing), propose-only, with a fresh key; earlier keys made by connect for it are revoked.
-pub async fn agent_key(eng: &Engine, agent: &str) -> anyhow::Result<String> {
+/// missing), propose-only, with a fresh key. The keys an earlier connect made for the same
+/// connection stay valid until [`Connection::replaced`]: a command that fails halfway leaves
+/// the agent with the key it has.
+///
+/// `made_for` names the connection (the user's own, one directory, a printed one). Each has a key
+/// of its own, so connecting another repository ends no other's.
+pub async fn agent_key(eng: &Engine, agent: &str, made_for: &str) -> anyhow::Result<Connection> {
     let id = format!("agent:{agent}");
     if eng.store.principal_get(&id).await?.is_none() {
         let p = Principal::new(&id, &eng.cfg.memory.tenant, PrincipalKind::Agent, "memhouse connect");
         eng.store.principal_put(&p).await?;
         eng.store.audit("cli", "principal.put", &p.tenant, None, None, json!({ "principal": id, "kind": "agent" })).await?;
     }
-    for k in eng.store.api_keys(Some(&id)).await? {
-        if k.created_by == "memhouse connect" && k.revoked_at.is_none() {
-            eng.store.api_key_end(&k.id, None).await?;
-        }
-    }
+    let earlier = eng.store.api_keys(Some(&id)).await?.into_iter().filter(|k| k.created_by == made_for && k.revoked_at.is_none()).map(|k| k.id).collect();
     let scopes = vec![perm::READ.to_string(), perm::WRITE.to_string(), perm::FORGET.to_string()];
-    Ok(create_key(eng, &id, Some(scopes), None, "memhouse connect").await?.1)
+    let (made, key) = create_key(eng, &id, Some(scopes), None, made_for).await?;
+    Ok(Connection { key, id: made.id, earlier })
+}
+
+/// A key made for a connection that is being written.
+pub struct Connection {
+    pub key: String,
+    id: String,
+    earlier: Vec<String>,
+}
+
+impl Connection {
+    /// Whether keys made for the same connection before are still in use.
+    pub fn has_earlier(&self) -> bool {
+        !self.earlier.is_empty()
+    }
+
+    /// The new key is where the agent reads it: the ones before it end.
+    pub async fn replaced(self, eng: &Engine) -> anyhow::Result<()> {
+        for k in &self.earlier {
+            eng.store.api_key_end(k, None).await?;
+        }
+        Ok(())
+    }
+
+    /// The connection was not written: the new key ends, unused.
+    pub async fn abandoned(self, eng: &Engine) -> anyhow::Result<()> {
+        eng.store.api_key_end(&self.id, None).await?;
+        Ok(())
+    }
 }

@@ -193,6 +193,7 @@ another repository.
 ```bash
 memhouse bench guard              # tier 1: free, a few minutes
 memhouse bench guard --tier 2     # adds cached enrichment
+memhouse bench guard --next-model # the model in [embedding.next], by the default model's baselines
 ```
 
 It runs the governance suite (every check must pass, and there must be at least as many checks as
@@ -219,6 +220,12 @@ report is also written to `bench-results/guard/`.
   guard fails on a run with degraded recalls either way, in a row of its own.
 - **Check that the guard can fail** by passing a bad setting to every run:
   `memhouse bench guard -- --vector-weight 0` fails on nDCG and round recall.
+- **Before a change of embedding model**, `memhouse bench guard --next-model` runs everything with
+  the model of `[embedding.next]` (without that table, of `[embedding]`) and its own prefixes,
+  in a benchmark database of its own (for a model behind an endpoint, one for each endpoint).
+  A plain guard always uses the model the baselines were measured with, whatever is configured.
+  Quality and governance are gated by the default model's baselines, timings are only reported, and `--update` is refused, as is an `--embedding-model`
+  among the extra arguments or in a run of the baselines file.
 - **After a deliberate improvement**, record the new values with `memhouse bench guard --update`
   (thresholds are kept) and commit `bench/baselines.json` with the change.
 

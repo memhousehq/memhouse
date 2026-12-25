@@ -1087,6 +1087,11 @@ pub struct MemoryConfig {
     /// demoting everything outside the window.
     pub window_top: usize,
     pub window_top_weight: f32,
+    /// Memories returned beyond `default_k` when the question asks for a count or a list ("how
+    /// many weddings did I attend"): its answer needs every instance, not the best match. Applies
+    /// only when the caller names no `k`, needs `query_analysis`, and never passes 200 in all.
+    /// 0 = off.
+    pub list_extra: usize,
     /// Lifetime of working memory when the write gives no `expires_at` (MEM-01).
     pub working_ttl_secs: u64,
     /// RRF weight of each sub-query probe (0 = off: on LongMemEval they added noise).
@@ -1136,6 +1141,7 @@ impl Default for MemoryConfig {
             window_weight: 0.15,
             window_top: 3,
             window_top_weight: 1.0,
+            list_extra: 0,
             working_ttl_secs: 86_400,
             subquery_weight: 0.0,
             template: None,

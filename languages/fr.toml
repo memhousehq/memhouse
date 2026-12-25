@@ -317,6 +317,11 @@ year = ["ans?", "années?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "combien", "au total", "en tout", "tou(?:s|tes)\\s+(?:les|mes|nos)", "quel(?:s|les)",
+  "lesquel(?:le)?s", "énumère",
+]
 or = ["ou"]
 or_not = ["ou non", "ou pas"]
 between = ["entre\\s+(.+?)\\s+et\\s+(.+?)"]

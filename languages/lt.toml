@@ -387,6 +387,12 @@ year = ["met(?:ai|us|ų|ais)"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "kiek", "iš\\s+viso", "vis(?:i|os|us|as|ų)",
+  "kur(?:ie|ios|iuos|iuose|iose|iais|iomis|ių|iems|ioms)", "kok(?:ie|ius|ias|iuos|iuose|iose|iais|iomis|ių|iems|ioms)",
+  "išvardy?[ik]\\p{L}*",
+]
 or = ["ar", "arba"]
 or_not = ["ar ne"]
 between = ["tarp\\s+(.+?)\\s+ir\\s+(.+?)"]

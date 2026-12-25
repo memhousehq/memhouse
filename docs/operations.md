@@ -996,6 +996,32 @@ laptop, verification included ([benchmarks.md](benchmarks.md#migration-at-size))
 Rolling restarts work: old and new processes can share the database while the changes are additive.
 A budget or a storage quota binds only processes of a version that has them (schema 15 and later):
 set the first limits after the last old process has stopped.
+The same holds for a new key in what MemHouse reads strictly, such as `ranking.list_extra` in a
+policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.
+A process that does not know the key refuses the whole document: a policy then falls back to the
+configuration's default (an error in the log says so; governance still applies), a tenant's
+suites can't be replayed, so the gate approves no policy there, and a pack stops the start.
+Approve, register or deploy such a document after the last old process has stopped. Before going
+back to an older version, put documents back that it can read:
+
+- **Policy:** `memhouse policy rollback --approver <name> --to v<n>`, naming an approved version
+  without the new key, or `--to default`. Without `--to` it goes to the activation before this
+  one, which may have the key too. Check with `memhouse policy status` what is active, for every
+  tenant.
+- **Suites:** `memhouse eval add` with the earlier suite.
+- **Language packs:** the earlier file.
+
+A newer version can also refuse a pack that an older one took: patterns that are valid one by one
+and not joined switched their rule off without a word, and now stop the start. Before you replace
+the binary, run the new version's `memhouse lang check <file>` on every pack of your own, also of
+a language that is not enabled, and repair or remove what it refuses.
+
+Prefer to repair a pack that replaces a built-in language. Without your file the built-in pack takes
+over, and the service starts and looks healthy, but your own `[injection]` rules are gone: text that
+only they caught is stored and not quarantined, and restoring the rules later does not go back over
+it. So before clients write again, check with a text that only your rules catch that it is still
+quarantined.
+
 Changing the embedding model is different: see [Changing the embedding model](#changing-the-embedding-model).
 
 ## Changing the embedding model
@@ -1036,8 +1062,12 @@ What happens:
    address and asks before it replays them, and it replays the suites it counted and no others.
    `--dry-run` only counts the suites and names the address.
    Tenants without suites are not compared: before a change that matters, also run
-   `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
-   ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.
+   `memhouse bench guard --next-model` from a checkout of the repository with the same
+   configuration and a benchmark database ([development.md](development.md#the-benchmark-guard)).
+   It runs the free tier with the model of `[embedding.next]`; a model behind an API is paid for
+   its embeddings. Its baselines belong to the default model, and so do the similarity thresholds
+   of the configuration: the [two other models tried](benchmarks.md#two-other-embedding-models)
+   did not pass without changes.
 2. New vectors are written into staging columns next to the current ones, in batches
    (`--batch`, default 256). Recall and writes keep using the old model meanwhile.
 3. Records written during the run by processes still on the old model are picked up by another

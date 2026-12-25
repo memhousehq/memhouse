@@ -423,6 +423,89 @@ memhouse bench run --dataset locomo --qa --enrich --llm-base-url https://openrou
   --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.3 --max-cost-usd 2
 ```
 
+**Do summaries of old memories hurt?** With `--consolidate` a run asks every question twice: as
+usual, and again once every stored round counts as old and
+[consolidation](consolidation.md) has summarised it. The report puts both side by side, with the
+questions that were answered right only without, and only with, summaries. The answers are paid
+for twice, and the summaries count against `--max-cost-usd` too. For LoCoMo that is about $1.60:
+
+```bash
+memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url https://openrouter.ai/api/v1 \
+  --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.2 \
+  --consolidate-price 0.03,0.13 --max-cost-usd 2.8
+```
+
+The summaries are ranked with the rounds and take a place among the `--answer-k` that the answer
+model is given; the report says for how many questions it was given one. `--max-cost-usd` needs
+the price of the summary model (`--consolidate-price`, in the command its list price of December
+2026). Each conversation is summarised in a tenant of its own, under the default policy, budget and
+storage quota, which therefore hold for one conversation and not for the run: a policy or budget of
+the benchmark tenant refuses the run at its start, and one set while it runs does not reach it
+(stop the run instead). Rounds that are too few for a summary, or whose summary
+was refused, stay without one as in the product, and the report counts them. The limit is checked
+after every answer, judgement and summary, so each worker can go past it by the call it was at. An
+answer or judgement counts as nothing when its provider reports no cost and its model has no known
+price: `--answer-price` and `--judge-price` set one, for a provider that reports tokens. A run that
+ends with an error first lets the other conversations stop at their next step and removes
+all of them, unless `--keep` is given; it names any that the store failed to remove.
+
+**What summaries do to answers is not measured yet.** The one paid run (LoCoMo, 24 December 2026,
+all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the summaries
+together with the extracted facts before the answer model was called, so both of its rounds were
+answered without them. None of its figures are given here, and it has no directory in
+`bench-results/`. The run that replaces it will have both.
+
+**Which extra excerpts help a count or a list?** A question such as "how many weddings did I
+attend" goes wrong when one instance is missing from the context. With `--evidence` a run
+compares, for the questions the [language pack](languages.md#the-pack-format) reads as a
+count or a list, the ways to add excerpts to the `--answer-k` best-ranked ones: the next in rank
+order, those of the sessions already found, those of other sessions, and the rounds beside the
+excerpts. The report gives the share of the labelled evidence messages each holds within the
+same extra tokens. No model but the embedder is called:
+
+```bash
+memhouse bench run --dataset longmemeval-s --types multi-session --evidence
+```
+
+### Counts and lists
+
+LongMemEval_S 23 December, LoCoMo 25 December 2026, `bge-small-en-v1.5-onnx-Q`, SQLite, no reranker and
+no enrichment. The share of the labelled evidence messages held by the excerpts, in percent with
+95% bootstrap confidence intervals, and in brackets the share of the questions with all of theirs
+held. LongMemEval_S: the 78 questions of its multi-session type that the English pack reads as a
+count or a list; LoCoMo: 159 such questions of all types.
+
+| Excerpts returned | LongMemEval_S | LoCoMo |
+|---|---|---|
+| 10 (the default) | 80.5 [74.1–86.3] (60.3) | 46.6 [40.4–52.7] (28.9) |
+| 15 (`list_extra = 5`) | 90.1 [85.2–94.3] (76.9) | 53.1 [47.0–59.2] (34.6) |
+| 20 (`list_extra = 10`) | 92.7 [88.4–96.5] (83.3) | 57.7 [51.4–63.8] (38.4) |
+
+The other ways to spend the same tokens, added to the 10 best-ranked excerpts:
+
+| Added | LongMemEval_S, +50% / +100% tokens | LoCoMo, +50% / +100% tokens |
+|---|---|---|
+| the next in rank order | 89.6 / 93.5 | 52.8 / 56.7 |
+| the next from the sessions already found | 91.0 / 93.3 | 54.2 / 56.5 |
+| the rounds beside the excerpts | 84.0 / 85.0 | 53.2 / 54.5 |
+| the best of other sessions | 81.9 / 81.9 | 48.6 / 50.2 |
+
+LoCoMo was measured again after the English pack learnt questions about another person ("what
+books has Melanie read"): it read 56 of its questions as a count or a list before. The pack also
+stopped reading questions about one thing ("what time did I go to bed") as lists: the figures of
+LongMemEval_S are those of the same runs without five such questions. Two LoCoMo runs of one
+version differed by up to a point: near ties in the ranking do not always fall the same way.
+
+The next in rank order and the next from the sessions already found are within each other's
+intervals, so recall takes the simpler one: [`[memory] list_extra`](configuration.md#memory)
+returns that many more memories for a question read as a count or a list. It is off by default,
+because these numbers say what the context holds, not whether answers get better, and the one
+answer model tried so far did not do better: on the 111 questions of half of
+LongMemEval_S that the pack read as a count or a list at the time, `gpt-6-luna` had 79 and 84 right in two runs with 20 excerpts, and 87 and 88 with
+10 (−5.4 points, 95% interval −11.3 to 0.0). 15 excerpts and other answer models were not tried.
+Turn it on only if your own answers get better with it; the share of evidence held is no reason
+by itself.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed
@@ -458,6 +541,21 @@ policy, 20 conversations, 335 turns:
 
 It is a tier 1 run of the [benchmark guard](roadmap.md#3-the-benchmark-guard) beside
 `personal-starter`.
+
+**With consolidation, budgets and templates in place** (G26, 23 December 2026, 2.0.0-rc.3, same
+model, x86-64, nothing paid). The suites above were replayed under the default policy on Postgres
+and on SQLite. Every F1, the share of stale facts and the contamination are those of the tables
+above, but for one: the retrieval F1 of `success-starter` is 92.3 on Postgres, as before, and 91.7
+on SQLite, where 237 instead of 240 of its 280 questions have the current fact as the first hit.
+The suites the template packages ship, replayed under each template's own policy
+(`memhouse bench run --template <name>`), give the same on both databases (F1 with 95% bootstrap
+intervals over conversations):
+
+| Template suite | Conversations | Questions | Storage | Retrieval (top 5) | Stale facts returned | Contamination |
+|---|---|---|---|---|---|---|
+| `support` | 23 | 282 | 91.4 / 100.0 / **95.5** [93.3–97.5] | 89.4 / 99.6 / **94.2** [90.7–97.2] | 21.5 [12.2–33.1] | 0.0 (0 of 175) |
+| `sales` | 22 | 291 | 89.9 / 98.6 / **94.0** [91.6–96.4] | 87.3 / 99.3 / **92.9** [90.2–95.7] | 28.3 [15.8–41.8] | 0.0 (0 of 180) |
+| `success` | 22 | 293 | 90.1 / 100.0 / **94.8** [93.2–96.2] | 87.4 / 100.0 / **93.3** [91.1–95.5] | 24.0 [17.0–32.5] | 0.0 (0 of 164) |
 
 Before the correction rule was changed (13 November 2026, the same suites):
 
@@ -558,6 +656,30 @@ The three starter suites are tier 1 runs of the [benchmark guard](roadmap.md#3-t
 storage F1 and retrieval F1 may fall by 2.0 points, the stale-free share and the share of
 plans not committed by 1.0, and the replay may take at most 1.8 s a conversation
 (`eval/conversation_ms`, a budget: 30 minutes for 500 conversations are 3.6 s).
+
+### Two other embedding models
+
+23 December 2026, the same laptop, Postgres in Docker: `memhouse bench guard --next-model`, tier 1,
+one run each, against the baselines of the default model. **Neither passes**, so neither can
+replace the default with the settings as they are. Retrieval F1 on the starter suites, in percent:
+
+| Model | personal | coding | support | sales | success | Governance |
+|---|---|---|---|---|---|---|
+| `bge-small-en-v1.5-onnx-Q` (default) | 97.5 | 97.6 | 94.2 | 92.9 | 93.5 | all pass |
+| `bge-base-en-v1.5` | 98.2 | 97.2 | 93.0 | 93.9 | 93.8 | 126 of 126 |
+| `multilingual-e5-small` | 94.1 | 96.4 | 87.5 | 91.1 | 90.2 | 122 of 126 |
+
+- `bge-base-en-v1.5` finds about as much, but returns more replaced facts in two suites
+  (stale-free share: support 75.0 against 78.5, success 74.0 against 76.0; the limit is 1.0 point).
+- `multilingual-e5-small` fails four governance checks: invariants, statement gate, corrections and
+  current value. A correction retired a separate fact, and a new value was refused as if it were
+  known. A likely cause, not tested: the similarity thresholds
+  ([configuration](configuration.md#memory)) were chosen for the default model, and this one may
+  rate unrelated texts as more alike.
+- **LongMemEval_S has no score for either model, and LoCoMo none for `bge-base-en-v1.5`:** 42 and 41
+  of 50 recalls, and 162 of 1,540, passed the 450 ms deadline. The laptop was busy, and the runs
+  used the default `max_length` 512 and `batch_size` 1. `multilingual-e5-small` is within the limits
+  on LoCoMo (round recall@10 58.8 against 59.2).
 
 ```bash
 memhouse bench run --template sales --embedding-model bge-small-en-v1.5-onnx-Q
