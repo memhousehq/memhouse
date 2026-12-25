@@ -1036,8 +1036,12 @@ What happens:
    address and asks before it replays them, and it replays the suites it counted and no others.
    `--dry-run` only counts the suites and names the address.
    Tenants without suites are not compared: before a change that matters, also run
-   `memhouse bench guard` with the new model in `[embedding]`, on a benchmark database
-   ([benchmarks.md](benchmarks.md)). Its baselines belong to the default model.
+   `memhouse bench guard --next-model` from a checkout of the repository with the same
+   configuration and a benchmark database ([development.md](development.md#the-benchmark-guard)).
+   It runs the free tier with the model of `[embedding.next]`; a model behind an API is paid for
+   its embeddings. Its baselines belong to the default model, and so do the similarity thresholds
+   of the configuration: the [two other models tried](benchmarks.md#two-other-embedding-models)
+   did not pass without changes.
 2. New vectors are written into staging columns next to the current ones, in batches
    (`--batch`, default 256). Recall and writes keep using the old model meanwhile.
 3. Records written during the run by processes still on the old model are picked up by another

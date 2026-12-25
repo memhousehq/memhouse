@@ -499,6 +499,8 @@ path from 0.x data other than export and import.
     before that of re-embedded ones, so the two did not compare as they should. The default
     model has no passage prefix and is not affected. A database that uses one should be
     re-embedded once: without the prefix, then with it.
+  - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
+    model's baselines. A plain guard always runs the default model.
   - A queued write, a session or old events that are erased while they are being processed are in
     no later request to a remote embedder, or to the model of the write gate, of extraction or of
     consolidation. A call given up before its first request is counted as refused, not as failed.

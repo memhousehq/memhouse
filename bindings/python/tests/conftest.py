@@ -28,12 +28,15 @@ def embed(text: str) -> list:
 
 
 class Hold:
-    """For a test that needs a pipeline worker to be busy: the stand-in fails the first request
-    (the attempt made right after the answer, outside the workers), then takes `seconds` for
-    the next one (the retry, which a worker makes)."""
+    """For a test that needs a pipeline worker to be busy: the stand-in fails every request until
+    `FAILING` seconds after the first, then takes `seconds` for the next one. The write's own
+    task, which `close()` does not wait for, tries for `wait_timeout_ms` (1 s in that test), and which
+    attempts are its and which a worker's is a race. After that time only a worker is left to
+    make one."""
 
+    FAILING = 1.2
     seconds = 0.0
-    failed = False
+    failing = None
     arrived = threading.Event()
     finished = threading.Event()
 
@@ -42,8 +45,9 @@ class Embeddings(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802 (the name http.server calls)
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         held = Hold.seconds
-        if held and not Hold.failed:
-            Hold.failed = True
+        if held and Hold.failing is None:
+            Hold.failing = time.monotonic() + Hold.FAILING
+        if held and time.monotonic() < Hold.failing:
             self.send_response(500)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -75,11 +79,11 @@ def embeddings_url():
 
 @pytest.fixture
 def slow_embeddings(embeddings_url):
-    """While the test runs, the first embedding request fails and the next takes 0.7 s;
+    """While the test runs, the first embedding requests fail and the next takes 0.7 s;
     `Hold` says when that one arrived and when it was answered."""
     Hold.arrived.clear()
     Hold.finished.clear()
-    Hold.failed = False
+    Hold.failing = None
     Hold.seconds = 0.7
     yield Hold
     Hold.seconds = 0.0
@@ -93,6 +97,15 @@ def clean_environment(monkeypatch):
     for name in list(os.environ):
         if name.startswith("MEMHOUSE_") and name != "MEMHOUSE_LITE_TEST_LOCAL_MODEL" or name == "DATABASE_URL":
             monkeypatch.delenv(name)
+
+
+@pytest.fixture
+def short_wait_config(config):
+    """`config`, with a write's own task giving up after 1 s: before `Hold`'s requests stop
+    failing, so the one that is held is a worker's. Every other test keeps the default time."""
+    with open(config, "a") as f:
+        f.write("\n[intake]\nwait_timeout_ms = 1000\n")
+    return config
 
 
 @pytest.fixture

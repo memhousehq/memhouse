@@ -27,6 +27,11 @@ pub struct GuardArgs {
     /// Report latency but don't fail on it, for a machine known to be busy. Quality and governance still gate.
     #[arg(long)]
     pub skip_latency: bool,
+    /// Judge the embedding model the configuration changes to, `[embedding.next]` (without it,
+    /// the one in `[embedding]`), by the baselines of the default model. Before a cut-over.
+    /// Timings are reported and not gated: another model takes another time
+    #[arg(long, conflicts_with = "update")]
+    pub next_model: bool,
     /// Extra `bench run` arguments applied to every run, e.g. `-- --vector-weight 0` to check the guard trips
     #[arg(last = true)]
     pub extra: Vec<String>,
@@ -138,24 +143,76 @@ fn fmt(metric: &str, v: f64) -> String {
     }
 }
 
-pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
+/// The configuration a guard with `--next-model` runs under: the model a re-embedding would
+/// change to. The baselines' own model has nothing to be judged for.
+fn candidate(cfg: &Config, baseline: &str) -> anyhow::Result<Config> {
+    let c = cfg.next_embedding().unwrap_or_else(|| cfg.clone());
+    // A local model has more than one name: with its organisation, or in part.
+    let repository = |name: &str| memhouse_models::local::resolve_embedding(name).map_or_else(|_| name.to_string(), |(_, _, code)| code);
+    anyhow::ensure!(
+        c.embedding.provider != "local" || repository(&c.embedding.model) != repository(baseline),
+        "--next-model: {baseline} is the model of the baselines; name the model to judge in [embedding.next]"
+    );
+    Ok(c)
+}
+
+/// The arguments every run of the guard gets. Without a `model` a run takes the configuration's.
+fn common_args(g: &GuardArgs, model: Option<&str>, label: &str) -> Vec<String> {
+    let mut v = vec!["run".into(), "--out".into(), g.out.display().to_string(), "--label".into(), format!("guard-{label}")];
+    v.extend(model.into_iter().flat_map(|m| ["--embedding-model".into(), m.into()]));
+    v.extend(g.extra.iter().cloned());
+    v
+}
+
+/// The extra arguments go to every run as they are, and a baselines file adds each run's own:
+/// none may put another model in the place of the one the report names.
+fn judges_one_model(g: &GuardArgs, runs: &[RunBase]) -> anyhow::Result<()> {
+    let names_a_model = |own: &[String]| -> anyhow::Result<bool> {
+        let argv = [common_args(g, None, "arguments").as_slice(), own].concat();
+        Ok(RunArgv::try_parse_from(argv)?.args.embedding_model.is_some())
+    };
+    anyhow::ensure!(!names_a_model(&[])?, "--next-model judges the configured model: name it in [embedding.next], not with --embedding-model among the extra arguments");
+    for r in runs {
+        let named = names_a_model(&r.args).with_context(|| format!("arguments of guard run '{}'", r.name))?;
+        anyhow::ensure!(!named, "--next-model judges the configured model, but the baselines file gives the run '{}' an --embedding-model of its own", r.name);
+    }
+    Ok(())
+}
+
+/// How to repeat the LongMemEval sample on the full set, with the model that was judged. An
+/// `--embedding-model` names a local model and drops prefixes: a configured one is repeated from
+/// the configuration.
+fn full_set(judged: &str, next: bool) -> String {
+    let run = "bench run --dataset longmemeval-s";
+    if next {
+        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]` and none of `MEMHOUSE_EMBEDDING_PROVIDER`, `_MODEL`, `_DIM`, `_BASE_URL` and `_API_KEY_ENV` set (they would replace them; keep the variable that holds the key)")
+    } else {
+        format!("`memhouse {run} --embedding-model {judged}`")
+    }
+}
+
+pub async fn run(mut g: GuardArgs, mut cfg: Config) -> anyhow::Result<()> {
     if g.update && !g.extra.is_empty() {
         anyhow::bail!("--update can't be combined with extra run arguments");
     }
     let text = std::fs::read_to_string(&g.baselines).with_context(|| format!("reading {}", g.baselines.display()))?;
     let mut base: Baselines = serde_json::from_str(&text).with_context(|| format!("parsing {}", g.baselines.display()))?;
+    let judged = if g.next_model {
+        judges_one_model(&g, &base.runs)?;
+        cfg = candidate(&cfg, &base.embedding_model)?;
+        g.skip_latency = true;
+        eprintln!("guard: judging {} ({}, {} dimensions) by the baselines of {}", cfg.embedding.model, cfg.embedding.provider, cfg.embedding.dim, base.embedding_model);
+        cfg.embedding.model.clone()
+    } else {
+        base.embedding_model.clone()
+    };
+    let model = (!g.next_model).then_some(judged.as_str());
     let started = std::time::Instant::now();
     let mut rows: Vec<Row> = vec![];
     let mut degraded_runs = 0;
-    let common = |label: &str| -> Vec<String> {
-        let mut v =
-            vec!["run".into(), "--embedding-model".into(), base.embedding_model.clone(), "--out".into(), g.out.display().to_string(), "--label".into(), format!("guard-{label}")];
-        v.extend(g.extra.iter().cloned());
-        v
-    };
 
     // Governance: every check passes, and none has gone missing.
-    let mut argv = common("governance");
+    let mut argv = common_args(&g, model, "governance");
     argv.extend(["--suite".into(), "governance".into()]);
     let a = RunArgv::try_parse_from(&argv)?.args;
     eprintln!("guard: governance suite");
@@ -168,7 +225,7 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     }
 
     for rb in base.runs.iter_mut().filter(|r| r.tier <= g.tier) {
-        let mut argv = common(&slug(&rb.name));
+        let mut argv = common_args(&g, model, &slug(&rb.name));
         argv.extend(rb.args.iter().cloned());
         let a = RunArgv::try_parse_from(&argv).with_context(|| format!("arguments of guard run '{}'", rb.name))?.args;
         eprintln!("guard: {} (tier {})", rb.name, rb.tier);
@@ -226,11 +283,12 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     let failed = rows.iter().filter(|r| !r.pass).count();
     let latency_failed = rows.iter().filter(|r| !r.pass && is_latency(&r.metric)).count();
     let mut md = format!(
-        "# Benchmark guard\n\nTier {} · baselines {} (measured {}) · {:.0} s{}\n\n| | Run | Metric | Baseline | Now | Limit |\n|---|---|---|---|---|---|\n",
+        "# Benchmark guard\n\nTier {} · baselines {} (measured {}) · {:.0} s{}{}\n\n| | Run | Metric | Baseline | Now | Limit |\n|---|---|---|---|---|---|\n",
         g.tier,
         g.baselines.display(),
         base.measured_at,
         started.elapsed().as_secs_f64(),
+        if g.next_model { format!(" · judged model `{judged}`, baselines of `{}`", base.embedding_model) } else { String::new() },
         if g.extra.is_empty() { String::new() } else { format!(" · extra args: `{}`", g.extra.join(" ")) }
     );
     for r in &rows {
@@ -246,8 +304,8 @@ pub async fn run(g: GuardArgs, cfg: Config) -> anyhow::Result<()> {
     } else {
         format!(
             "\n**Guard failed: {failed} metric(s) past their threshold.** If only the LongMemEval 50-question sample tripped, confirm on the full set \
-             (`memhouse bench run --dataset longmemeval-s --embedding-model {}`) before calling it a regression.{}\n",
-            base.embedding_model,
+             ({}) before calling it a regression.{}\n",
+            full_set(&judged, g.next_model),
             if latency_failed == failed { " Only timings failed: check the machine's load (`uptime`) and rerun; on a busy machine use `--skip-latency`." } else { "" }
         )
     });
@@ -324,6 +382,54 @@ fn slug(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::governance::{Check, GovernanceReport};
+
+    /// INT-08, TR-MS-04: the model of a coming cut-over is judged, not the baselines' own.
+    #[test]
+    fn next_model_judges_the_configured_model() {
+        #[derive(Parser)]
+        struct Argv {
+            #[command(flatten)]
+            g: GuardArgs,
+        }
+        let baseline = "bge-small-en-v1.5-onnx-Q";
+        let mut cfg = Config::default();
+        cfg.embedding.model = baseline.into();
+        let next = memhouse_core::config::EmbeddingConfig { model: "multilingual-e5-small".into(), query_prefix: Some("query: ".into()), ..Default::default() };
+        cfg.embedding.next = Some(Box::new(next));
+        let c = candidate(&cfg, baseline).unwrap();
+        assert_eq!((c.embedding.model.as_str(), c.embedding.query_prefix.as_deref()), ("multilingual-e5-small", Some("query: ")));
+        assert!(c.embedding.next.is_none());
+        // Without a next model, the configured one; never the one the baselines were measured with.
+        assert_eq!(candidate(&c, baseline).unwrap().embedding.model, "multilingual-e5-small");
+        let mut own = cfg.clone();
+        own.embedding.next = None;
+        assert!(candidate(&own, baseline).is_err());
+        // Nor under its full name.
+        own.embedding.model = format!("Qdrant/{baseline}");
+        assert!(candidate(&own, baseline).is_err());
+        own.embedding.provider = "openai".into();
+        assert!(candidate(&own, baseline).is_ok());
+
+        // Its runs take the model from the configuration, prefixes included; a plain guard names
+        // the baselines' model whatever is configured. The arguments of both are valid.
+        let g = Argv::try_parse_from(["guard", "--next-model"]).unwrap().g;
+        let next = RunArgv::try_parse_from(common_args(&g, None, "x")).unwrap().args;
+        assert_eq!(next.embedding_model, None);
+        let plain = RunArgv::try_parse_from(common_args(&g, Some(baseline), "x")).unwrap().args;
+        assert_eq!(plain.embedding_model.as_deref(), Some(baseline));
+        assert!(Argv::try_parse_from(["guard", "--next-model", "--update"]).is_err());
+
+        // No extra argument puts another model in its place, and the others stay allowed.
+        let extra = |args: &[&str]| judges_one_model(&Argv::try_parse_from([&["guard", "--next-model", "--"], args].concat()).unwrap().g, &[]);
+        assert!(extra(&["--embedding-model", "other"]).is_err() && extra(&["--embedding-model=other"]).is_err());
+        assert!(extra(&["--vector-weight", "0"]).is_ok() && extra(&[]).is_ok());
+        // Nor does a run of the baselines file.
+        let run = |args: &[&str]| RunBase { name: "own".into(), tier: 1, args: args.iter().map(|a| a.to_string()).collect(), source: None, checks: vec![] };
+        assert!(judges_one_model(&g, &[run(&["--limit", "5"])]).is_ok());
+        let e = judges_one_model(&g, &[run(&["--limit", "5"]), run(&["--embedding-model=other"])]).unwrap_err();
+        assert!(e.to_string().contains("'own'"), "{e}");
+        assert!(!full_set("text-embedding-3-small", true).contains("--embedding-model") && full_set(baseline, false).ends_with("--embedding-model bge-small-en-v1.5-onnx-Q`"));
+    }
 
     fn a_check(id: &str, passed: bool, not_applicable: Option<&str>) -> Check {
         Check {
