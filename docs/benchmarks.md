@@ -493,8 +493,12 @@ The other ways to spend the same tokens, added to the 10 best-ranked excerpts:
 The next in rank order and the next from the sessions already found are within each other's
 intervals, so recall takes the simpler one: [`[memory] list_extra`](configuration.md#memory)
 returns that many more memories for a question read as a count or a list. It is off by default,
-because these numbers say what the context holds, not whether answers get better: that needs a
-paid run with an answer model, which has not been made.
+because these numbers say what the context holds, not whether answers get better, and the one
+answer model tried so far did not do better: on the 111 count and list questions of half of
+LongMemEval_S, `gpt-6-luna` had 79 and 84 right in two runs with 20 excerpts, and 87 and 88 with
+10 (−5.4 points, 95% interval −11.3 to 0.0). 15 excerpts and other answer models were not tried.
+Turn it on only if your own answers get better with it; the share of evidence held is no reason
+by itself.
 
 ## Synthetic timeline suites
 
