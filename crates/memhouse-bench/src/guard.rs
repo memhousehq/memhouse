@@ -164,11 +164,18 @@ fn common_args(g: &GuardArgs, model: Option<&str>, label: &str) -> Vec<String> {
     v
 }
 
-/// The extra arguments go to every run as they are, so none may put another model in the place
-/// of the one the report names.
-fn judges_one_model(g: &GuardArgs) -> anyhow::Result<()> {
-    let a = RunArgv::try_parse_from(common_args(g, None, "arguments"))?.args;
-    anyhow::ensure!(a.embedding_model.is_none(), "--next-model judges the configured model: name it in [embedding.next], not with --embedding-model among the extra arguments");
+/// The extra arguments go to every run as they are, and a baselines file adds each run's own:
+/// none may put another model in the place of the one the report names.
+fn judges_one_model(g: &GuardArgs, runs: &[RunBase]) -> anyhow::Result<()> {
+    let names_a_model = |own: &[String]| -> anyhow::Result<bool> {
+        let argv = [common_args(g, None, "arguments").as_slice(), own].concat();
+        Ok(RunArgv::try_parse_from(argv)?.args.embedding_model.is_some())
+    };
+    anyhow::ensure!(!names_a_model(&[])?, "--next-model judges the configured model: name it in [embedding.next], not with --embedding-model among the extra arguments");
+    for r in runs {
+        let named = names_a_model(&r.args).with_context(|| format!("arguments of guard run '{}'", r.name))?;
+        anyhow::ensure!(!named, "--next-model judges the configured model, but the baselines file gives the run '{}' an --embedding-model of its own", r.name);
+    }
     Ok(())
 }
 
@@ -178,7 +185,7 @@ fn judges_one_model(g: &GuardArgs) -> anyhow::Result<()> {
 fn full_set(judged: &str, next: bool) -> String {
     let run = "bench run --dataset longmemeval-s";
     if next {
-        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]`")
+        format!("`memhouse --config <file> {run}`, with a configuration that has `{judged}` and its settings in `[embedding]` instead of `[embedding.next]` and no `MEMHOUSE_EMBEDDING_*` variable set (it would replace them)")
     } else {
         format!("`memhouse {run} --embedding-model {judged}`")
     }
@@ -191,7 +198,7 @@ pub async fn run(mut g: GuardArgs, mut cfg: Config) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&g.baselines).with_context(|| format!("reading {}", g.baselines.display()))?;
     let mut base: Baselines = serde_json::from_str(&text).with_context(|| format!("parsing {}", g.baselines.display()))?;
     let judged = if g.next_model {
-        judges_one_model(&g)?;
+        judges_one_model(&g, &base.runs)?;
         cfg = candidate(&cfg, &base.embedding_model)?;
         g.skip_latency = true;
         eprintln!("guard: judging {} ({}, {} dimensions) by the baselines of {}", cfg.embedding.model, cfg.embedding.provider, cfg.embedding.dim, base.embedding_model);
@@ -413,9 +420,14 @@ mod tests {
         assert!(Argv::try_parse_from(["guard", "--next-model", "--update"]).is_err());
 
         // No extra argument puts another model in its place, and the others stay allowed.
-        let extra = |args: &[&str]| judges_one_model(&Argv::try_parse_from([&["guard", "--next-model", "--"], args].concat()).unwrap().g);
+        let extra = |args: &[&str]| judges_one_model(&Argv::try_parse_from([&["guard", "--next-model", "--"], args].concat()).unwrap().g, &[]);
         assert!(extra(&["--embedding-model", "other"]).is_err() && extra(&["--embedding-model=other"]).is_err());
         assert!(extra(&["--vector-weight", "0"]).is_ok() && extra(&[]).is_ok());
+        // Nor does a run of the baselines file.
+        let run = |args: &[&str]| RunBase { name: "own".into(), tier: 1, args: args.iter().map(|a| a.to_string()).collect(), source: None, checks: vec![] };
+        assert!(judges_one_model(&g, &[run(&["--limit", "5"])]).is_ok());
+        let e = judges_one_model(&g, &[run(&["--limit", "5"]), run(&["--embedding-model=other"])]).unwrap_err();
+        assert!(e.to_string().contains("'own'"), "{e}");
         assert!(!full_set("text-embedding-3-small", true).contains("--embedding-model") && full_set(baseline, false).ends_with("--embedding-model bge-small-en-v1.5-onnx-Q`"));
     }
 
