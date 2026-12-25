@@ -86,12 +86,12 @@ Docker is needed only for `memhouse up`. With your own Postgres, use `memhouse i
 
 | Agent | Command | What it writes |
 |---|---|---|
-| Claude Code | `memhouse connect claude-code` | `claude mcp add --scope user memhouse ...` (`--project` writes `.mcp.json` scope) |
+| Claude Code | `memhouse connect claude-code` | `claude mcp add --scope user memhouse ...` (`--project` writes `.mcp.json` scope, `--local` this repository for you alone) |
 | Claude Desktop | `memhouse connect claude-desktop` | `claude_desktop_config.json` |
 | Cursor | `memhouse connect cursor` | `~/.cursor/mcp.json` (`--project`: `.cursor/mcp.json`) |
 | VS Code (Copilot agent mode) | `memhouse connect vscode` | `.vscode/mcp.json` |
 | Windsurf | `memhouse connect windsurf` | `~/.codeium/windsurf/mcp_config.json` |
-| OpenAI Codex CLI | `memhouse connect codex` | `~/.codex/config.toml` |
+| OpenAI Codex CLI | `memhouse connect codex` | `~/.codex/config.toml` (`--project` and `--local`: `.codex/config.toml`) |
 | Gemini CLI | `memhouse connect gemini` | `~/.gemini/settings.json` |
 | Zed, Goose | `memhouse connect zed` / `goose` | prints the snippet |
 | Any HTTP MCP client (OpenAI Agents SDK, LangGraph, n8n…) | `memhouse connect http` | prints URL + bearer key for `memhouse serve` |
@@ -115,6 +115,10 @@ For a coding agent, `memhouse connect claude-code --hooks` (or `gemini --hooks`)
 file hooks: when the agent reads or edits a file, the memories linked to it are put in front of
 it, and a memory whose file changed is held back until it is checked
 ([docs/coding.md](docs/coding.md)).
+
+To use MemHouse in one repository only, for you alone, run `memhouse connect claude-code --local`
+(or `codex`) in it. With `--conversations` what you write and what the agent answers there is
+stored after every turn ([docs/coding.md](docs/coding.md#one-repository-for-you-alone)).
 
 The pre-v1 names (`memory_recall`, …) still work until 2027-11-02 ([deprecations](docs/api.md#deprecated-routes-and-tool-names)).
 

@@ -31,9 +31,12 @@ function embed(text) {
 
 let embeddings
 const directories = []
-// Set by a test that needs a pipeline worker to be busy: the stand-in fails the first request
-// (the attempt made right after the answer, outside the workers), then takes `ms` for the
-// next one (the retry, which a worker makes): `{ ms, arrived(), finished() }`.
+// Set by a test that needs a pipeline worker to be busy: the stand-in fails every request until
+// FAILING ms after the first, then takes `ms` for the next one: `{ ms, arrived(), finished() }`.
+// The write's own task, which close() does not wait for, tries for `wait_timeout_ms` (1 s
+// in that test), and which attempts are its and which a worker's is a race. After that time only a
+// worker is left to make one.
+const FAILING = 1200
 let hold = null
 
 before(async () => {
@@ -46,8 +49,8 @@ before(async () => {
     req.on('data', (chunk) => (text += chunk))
     req.on('end', async () => {
       const held = hold
-      if (held && !held.failed) {
-        held.failed = true
+      if (held) held.failing ??= Date.now() + FAILING
+      if (held && Date.now() < held.failing) {
         res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":"not this time"}')
         return
       }
@@ -76,8 +79,8 @@ function directory() {
   return dir
 }
 
-/** A config.toml for a Lite deployment in a new temporary directory. */
-function config() {
+/** A config.toml for a Lite deployment in a new temporary directory, with `more` at its end. */
+function config(more = '') {
   const dir = directory()
   const path = join(dir, 'config.toml')
   writeFileSync(
@@ -95,7 +98,7 @@ max_retries = 0
 
 [server]
 api_keys = ["${KEY}"]
-`,
+${more}`,
   )
   return path
 }
@@ -186,12 +189,12 @@ test('close', async () => {
 })
 
 test('closes made at the same time all wait for the workers', async () => {
-  const lite = await Lite.open({ config: config() })
+  const lite = await Lite.open({ config: config('\n[intake]\nwait_timeout_ms = 1000\n') })
   let finished = false
   const busy = new Promise((arrived) => (hold = { ms: 700, arrived, finished: () => (finished = true) }))
   try {
-    // Not waited for: the answer comes at once, the first attempt fails, and a worker makes
-    // the next one.
+    // Not waited for: the answer comes at once, the first attempts fail, and a worker makes
+    // the one that is busy when close() is called.
     const [status] = await call(lite, 'POST', '/v1/remember', { subject: 'user:ada', content: 'Ada prefers tea over coffee' })
     assert.equal(status, 200)
     await busy

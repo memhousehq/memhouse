@@ -504,6 +504,8 @@ path from 0.x data other than export and import.
     before that of re-embedded ones, so the two did not compare as they should. The default
     model has no passage prefix and is not affected. A database that uses one should be
     re-embedded once: without the prefix, then with it.
+  - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
+    model's baselines. A plain guard always runs the default model.
   - A queued write, a session or old events that are erased while they are being processed are in
     no later request to a remote embedder, or to the model of the write gate, of extraction or of
     consolidation. A call given up before its first request is counted as refused, not as failed.
@@ -517,3 +519,19 @@ path from 0.x data other than export and import.
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's
   categories and loses none, also when the template changes.
+- `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
+  Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
+  `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key
+  of its own, so connecting a second repository does not end the first one's. An earlier key ends only once
+  a new configuration took its place: `--print` and a failed `connect` end none. A `--project`
+  connection has a key of its own too; the one an earlier version made for it stays valid until
+  `memhouse key revoke`. Files that get a key are made readable by the user alone. `codex --project`
+  writes the project's `.codex/config.toml`; it wrote the user's before.
+- `memhouse connect claude-code|codex --local --conversations` installs two hooks that send what
+  the user writes and what the agent answers to `ingest` after every turn, so that enrichment has
+  conversations to work on. Off unless asked for.
+- `memhouse up` and `init` print the address the configuration binds instead of always port 7077,
+  and `connect http` prints one a client can reach when the server binds a wildcard address.
+  `connect codex --print` and `connect goose` include the environment (configuration and key)
+  without which the printed server could not start. Every connection names `MEMHOUSE_HOME` when
+  it is set, so that an agent started elsewhere reaches the same installation.

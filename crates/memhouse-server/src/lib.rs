@@ -10,6 +10,7 @@ pub mod migrate;
 pub mod openapi;
 pub mod siem;
 pub mod telemetry;
+pub mod turns;
 
 use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};

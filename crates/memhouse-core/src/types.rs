@@ -784,7 +784,7 @@ pub struct ReembedEstimate {
 }
 
 /// One message of a conversation handed to `ingest`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     /// `user`, `assistant`, or a participant's name in a multi-party conversation.
     pub role: String,
