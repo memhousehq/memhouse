@@ -29,7 +29,10 @@ use uuid::Uuid;
 ///
 /// `facts-v4`: every date comes with the user's words that give it (`when`), and those words are
 /// looked for in what the user said ([`unsupported`]): a date nobody stated does not stand.
-pub const PROMPT_VERSION: &str = "facts-v4";
+///
+/// `facts-v5`: a day or month said without a year is the latest one before the session (for a
+/// plan the next one), where v4 often left it out because "the year was not specified".
+pub const PROMPT_VERSION: &str = "facts-v5";
 
 const SYSTEM: &str = "You extract long-term memories from a conversation so an assistant can answer questions about it months later. Output JSON only.";
 
@@ -41,6 +44,7 @@ Rules:
 - Time: every fact about something that happened or is planned says when, in its text, as an absolute date worked out from the session date: "on 14 July 2023" for a day, "in the week of 3 July 2023" for a week, "in June 2023" for a month, "in 2021" for a year. Never leave "yesterday", "last week", "recently", "next month" or "the session date" in a fact.
 - A line "(dates: ...)" under a round gives the dates that the relative phrases of that round stand for: use them as they are.
 - "date" is the date of the event the fact is about: YYYY-MM-DD, or YYYY-MM when only the month is known, or YYYY when only the year is known (for a week, its Monday). It is never later than the session date, except for a plan, where it is the planned date. Use null when the fact has no time of its own (a preference, a trait, a relationship) or when the time cannot be worked out ("a while ago", "when I was younger"): never guess a date.
+- A day or a month said without a year is the latest one before the session date, and for a plan the next one after it. A weekday said with it never changes the year. A weekday alone ("on Tuesday"), for something that happened, is the latest such day before the session date. Never write that the year is unknown or not specified.
 - "when" is the user's own words that give that time, copied exactly from any round ("last week", "on the 3rd", "yesterday"), without anything added. A date needs these words: if you cannot copy them, "when" and "date" are both null and the text names no day, week or month for the event.
 - "recently", "lately", "these days", "the other day", "just", "finally", "a few days ago", "a few weeks ago" and "a few months ago" name no date: a fact that has only such words gets "when": null and "date": null, and its text says "shortly before", "a few weeks before" and so on with the session date, or "as of" it for something that goes on. Do not turn them into a day or a week, nor into the session date.
 - A period the user asks about ("add up what I spent in the past month") is not the time of each thing they then mention: those have no date unless the user gives one.
@@ -49,6 +53,7 @@ Rules:
   "Someone scratched my car last week" -> {"text": "Someone scratched the user's car in the week of 8 May 2023 (the week before 16 May 2023).", "kind": "event", "when": "last week", "date": "2023-05-08"}
   "We got back from Rio yesterday" -> {"text": "The user got back from Rio on 15 May 2023.", "kind": "event", "when": "yesterday", "date": "2023-05-15"}
   "The concert was last weekend" -> {"text": "The user went to the concert on the weekend of 13 May 2023.", "kind": "event", "when": "last weekend", "date": "2023-05-13"}
+  "My parents stayed with us in November" -> {"text": "The user's parents stayed with the user in November 2022.", "kind": "event", "when": "in November", "date": "2022-11"}
   "I just joined a rowing club" -> {"text": "The user joined a rowing club shortly before 16 May 2023.", "kind": "event", "when": null, "date": null}
   "I've been baking a lot lately" -> {"text": "The user bakes a lot, as of 16 May 2023.", "kind": "fact", "when": null, "date": null}
   "We might repaint the kitchen next month" -> {"text": "The user may repaint the kitchen in June 2023.", "kind": "plan", "when": "next month", "date": "2023-06"}
@@ -402,15 +407,24 @@ fn plain(s: &str) -> String {
 /// copies the words the date comes from, and they must be found in what the user said in the
 /// session, in any round of it. The assistant's words do not count. This needs no list of time
 /// words, so it holds in every language; whether the words mean that date is still the model's
-/// reading. A quotation with a gap ("on Monday ... last week") is looked for part by part.
+/// reading. A quotation with a gap ("on Monday ... last week") is looked for part by part, and
+/// words left out without a mark are allowed within one sentence: "due in early April" stands on
+/// "due to give birth in early April".
 fn unsupported(f: &ExtractedFact, rounds: &[Memory]) -> bool {
     if f.date.as_deref().and_then(parse_date).is_none() {
         return false;
     }
-    let told = plain(&rounds.iter().map(|r| crate::engine::user_words(&r.content)).collect::<Vec<_>>().join("\n"));
+    let told = rounds.iter().map(|r| crate::engine::user_words(&r.content)).collect::<Vec<_>>().join("\n");
+    let whole = plain(&told);
+    let sentences: Vec<String> = told.split(['.', '!', '?', '\n']).map(plain).collect();
+    // The words of `part` in this order, with others between them.
+    let in_order = |part: &str, sentence: &str| {
+        let mut words = sentence.split(' ');
+        part.split(' ').all(|p| words.any(|w| w == p))
+    };
     let quote = f.when.as_deref().unwrap_or_default().replace('…', "...");
     let parts: Vec<String> = quote.split("...").map(plain).filter(|p| !p.is_empty()).collect();
-    parts.is_empty() || !parts.iter().all(|p| told.contains(p.as_str()))
+    parts.is_empty() || !parts.iter().all(|p| whole.contains(p.as_str()) || sentences.iter().any(|s| in_order(p, s)))
 }
 
 /// Whether a fact's text names the year of its date: then the date is in the text as well.
@@ -1136,11 +1150,12 @@ mod tests {
             rounds: vec![],
         };
         let day = Some("2023-07-08");
-        for said in ["last Saturday", "\"Last  saturday,\"", "am Dienstag", "on the 3rd", "the regatta … last Saturday", "regatta ... great"] {
+        for said in ["last Saturday", "\"Last  saturday,\"", "am Dienstag", "on the 3rd", "the regatta … last Saturday", "regatta ... great", "Dienstag beim Zahnarzt"] {
             assert!(!unsupported(&fact(Some(said), day), &rounds), "{said}");
         }
         // Nothing quoted, words nobody said, words only the assistant said, half a quotation.
-        for not in [None, Some(""), Some("..."), Some("last week"), Some("three weeks ago"), Some("last Saturday ... in May")] {
+        for not in [None, Some(""), Some("..."), Some("last week"), Some("three weeks ago"), Some("last Saturday ... in May"), Some("Zahnarzt Dienstag"), Some("regatta Dienstag")]
+        {
             assert!(unsupported(&fact(not, day), &rounds), "{not:?}");
         }
         // Without a date there is nothing to support.

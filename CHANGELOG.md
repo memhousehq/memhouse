@@ -240,7 +240,7 @@ path from 0.x data other than export and import.
   no metadata is dated by its own text, not by the text it replaces. A fact from a session
   that carries no time at all gets no event date. Relative times are resolved from the user's
   words only: a reply that says "three weeks ago" does not date what the user did.
-  Extraction prompt `facts-v4` tells the model the same, and gives no date to "recently",
+  Extraction prompt `facts-v5` tells the model the same, and gives no date to "recently",
   "lately" or "just", which it often made the week before. The model copies the user's words
   behind every date, and a date whose words the user did not say is not stored. Sessions extracted before keep their
   facts; a session extracted again is not served from the cache.
