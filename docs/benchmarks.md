@@ -484,6 +484,57 @@ together with the extracted facts before the answer model was called, so both of
 answered without them. None of its figures are given here, and it has no directory in
 `bench-results/`. The run that replaces it will have both.
 
+**Which extra excerpts help a count or a list?** A question such as "how many weddings did I
+attend" goes wrong when one instance is missing from the context. With `--evidence` a run
+compares, for the questions the [language pack](languages.md#the-pack-format) reads as a
+count or a list, the ways to add excerpts to the `--answer-k` best-ranked ones: the next in rank
+order, those of the sessions already found, those of other sessions, and the rounds beside the
+excerpts. The report gives the share of the labelled evidence messages each holds within the
+same extra tokens. No model but the embedder is called:
+
+```bash
+memhouse bench run --dataset longmemeval-s --types multi-session --evidence
+```
+
+### Counts and lists
+
+LongMemEval_S 23 December, LoCoMo 25 December 2026, `bge-small-en-v1.5-onnx-Q`, SQLite, no reranker and
+no enrichment. The share of the labelled evidence messages held by the excerpts, in percent with
+95% bootstrap confidence intervals, and in brackets the share of the questions with all of theirs
+held. LongMemEval_S: the 78 questions of its multi-session type that the English pack reads as a
+count or a list; LoCoMo: 159 such questions of all types.
+
+| Excerpts returned | LongMemEval_S | LoCoMo |
+|---|---|---|
+| 10 (the default) | 80.5 [74.1–86.3] (60.3) | 46.6 [40.4–52.7] (28.9) |
+| 15 (`list_extra = 5`) | 90.1 [85.2–94.3] (76.9) | 53.1 [47.0–59.2] (34.6) |
+| 20 (`list_extra = 10`) | 92.7 [88.4–96.5] (83.3) | 57.7 [51.4–63.8] (38.4) |
+
+The other ways to spend the same tokens, added to the 10 best-ranked excerpts:
+
+| Added | LongMemEval_S, +50% / +100% tokens | LoCoMo, +50% / +100% tokens |
+|---|---|---|
+| the next in rank order | 89.6 / 93.5 | 52.8 / 56.7 |
+| the next from the sessions already found | 91.0 / 93.3 | 54.2 / 56.5 |
+| the rounds beside the excerpts | 84.0 / 85.0 | 53.2 / 54.5 |
+| the best of other sessions | 81.9 / 81.9 | 48.6 / 50.2 |
+
+LoCoMo was measured again after the English pack learnt questions about another person ("what
+books has Melanie read"): it read 56 of its questions as a count or a list before. The pack also
+stopped reading questions about one thing ("what time did I go to bed") as lists: the figures of
+LongMemEval_S are those of the same runs without five such questions. Two LoCoMo runs of one
+version differed by up to a point: near ties in the ranking do not always fall the same way.
+
+The next in rank order and the next from the sessions already found are within each other's
+intervals, so recall takes the simpler one: [`[memory] list_extra`](configuration.md#memory)
+returns that many more memories for a question read as a count or a list. It is off by default,
+because these numbers say what the context holds, not whether answers get better, and the one
+answer model tried so far did not do better: on the 111 questions of half of
+LongMemEval_S that the pack read as a count or a list at the time, `gpt-6-luna` had 79 and 84 right in two runs with 20 excerpts, and 87 and 88 with
+10 (−5.4 points, 95% interval −11.3 to 0.0). 15 excerpts and other answer models were not tried.
+Turn it on only if your own answers get better with it; the share of evidence held is no reason
+by itself.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed
@@ -519,6 +570,21 @@ policy, 20 conversations, 335 turns:
 
 It is a tier 1 run of the [benchmark guard](roadmap.md#3-the-benchmark-guard) beside
 `personal-starter`.
+
+**With consolidation, budgets and templates in place** (G26, 23 December 2026, 2.0.0-rc.3, same
+model, x86-64, nothing paid). The suites above were replayed under the default policy on Postgres
+and on SQLite. Every F1, the share of stale facts and the contamination are those of the tables
+above, but for one: the retrieval F1 of `success-starter` is 92.3 on Postgres, as before, and 91.7
+on SQLite, where 237 instead of 240 of its 280 questions have the current fact as the first hit.
+The suites the template packages ship, replayed under each template's own policy
+(`memhouse bench run --template <name>`), give the same on both databases (F1 with 95% bootstrap
+intervals over conversations):
+
+| Template suite | Conversations | Questions | Storage | Retrieval (top 5) | Stale facts returned | Contamination |
+|---|---|---|---|---|---|---|
+| `support` | 23 | 282 | 91.4 / 100.0 / **95.5** [93.3–97.5] | 89.4 / 99.6 / **94.2** [90.7–97.2] | 21.5 [12.2–33.1] | 0.0 (0 of 175) |
+| `sales` | 22 | 291 | 89.9 / 98.6 / **94.0** [91.6–96.4] | 87.3 / 99.3 / **92.9** [90.2–95.7] | 28.3 [15.8–41.8] | 0.0 (0 of 180) |
+| `success` | 22 | 293 | 90.1 / 100.0 / **94.8** [93.2–96.2] | 87.4 / 100.0 / **93.3** [91.1–95.5] | 24.0 [17.0–32.5] | 0.0 (0 of 164) |
 
 Before the correction rule was changed (13 November 2026, the same suites):
 

@@ -234,6 +234,9 @@ pub struct SpecRanking {
     pub window_top: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_top_weight: Option<f32>,
+    /// Memories returned beyond `default_k` for a question that asks for a count or a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_extra: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subquery_weight: Option<f32>,
 }
@@ -659,10 +662,18 @@ pub struct Ranking {
     pub dedup_cosine: f32,
     #[serde(default = "one")]
     pub dedup_overlap: f32,
+    /// Memories returned beyond `default_k` for a question that asks for a count or a list.
+    /// Left out of the body at 0, so bodies compiled before it existed stay the same.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub list_extra: usize,
 }
 
 fn one() -> f32 {
     1.0
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Ranking {
@@ -686,6 +697,7 @@ impl Ranking {
             dedup: m.recall_dedup,
             dedup_cosine: m.recall_dedup_cosine,
             dedup_overlap: m.recall_dedup_overlap,
+            list_extra: m.list_extra,
         }
     }
 
@@ -1193,6 +1205,7 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
         count("ranking.default_k", r.default_k, 1, 200, &mut k.default_k);
         count("ranking.candidates", r.candidates, 1, 1000, &mut k.candidates);
         count("ranking.window_top", r.window_top, 0, 100, &mut k.window_top);
+        count("ranking.list_extra", r.list_extra, 0, 100, &mut k.list_extra);
         let mut weight = |path: &str, v: Option<f32>, lo: f32, hi: f32, open_low: bool, slot: &mut f32| {
             if let Some(v) = v {
                 if !v.is_finite() || v > hi || v < lo || (open_low && v == lo) {
@@ -1820,6 +1833,11 @@ mod tests {
         assert!(empty.version.starts_with("policy-v1-"));
         let p = compile(&spec("[ranking]\nrecency_weight = 0.2\nrrf_k = 30\n[memory_types]\nallowed = [\"semantic\", \"working\"]"), &cfg, "acme", None).unwrap();
         assert_eq!((p.policy.ranking.recency_weight, p.policy.ranking.rrf_k), (0.2, 30.0));
+        // Off, the extra memories of a list question leave the body as it was before they existed.
+        let ranking = |s: &str| serde_json::to_value(compile(&spec(s), &cfg, "acme", None).unwrap().policy.ranking).unwrap();
+        assert!(ranking("").get("list_extra").is_none());
+        assert_eq!(ranking("[ranking]\nlist_extra = 5")["list_extra"], 5);
+        assert!(compile(&spec("[ranking]\nlist_extra = 101"), &cfg, "acme", None).is_err());
         assert_eq!(p.policy.memory_types.allowed, vec![MemoryKind::Working, MemoryKind::Semantic]);
         assert!(p.version.starts_with("draft-") && !p.allows(MemoryKind::Episodic));
         // Equal policies get equal versions; the default's version names the configuration.

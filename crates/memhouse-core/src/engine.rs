@@ -1258,7 +1258,6 @@ impl Engine {
         let started_at = Utc::now();
         let tenant = self.tenant(&req.tenant);
         let subject = self.subject(&req.subject);
-        let k = req.k.unwrap_or(rank.default_k).clamp(1, 200);
         let mode = req.mode.unwrap_or_default();
         let use_rerank = req.rerank.unwrap_or(self.cfg.rerank.enabled) && self.reranker.is_some();
         let now = req.reference_time.or(req.as_of).unwrap_or_else(Utc::now);
@@ -1272,11 +1271,14 @@ impl Engine {
                 && req.kinds.as_ref().is_none_or(|k| k.contains(&MemoryKind::Working))
         });
         let working_only = session_first.is_some() && req.kinds.as_deref() == Some(&[MemoryKind::Working]) && req.exact.is_none();
-        let plan = if working_only {
-            None
-        } else if req.analyze.unwrap_or(rank.query_analysis) {
-            // The question's language, among those the tenant reads (G36).
-            let lang = self.languages.detect(&req.query, policy.policy.languages.as_deref());
+        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
+        // The question's language, among those the tenant reads (G36).
+        let lang = (!working_only && analyzed).then(|| self.languages.detect(&req.query, policy.policy.languages.as_deref()));
+        // A count or a list needs every instance, so it gets more of the best-ranked memories
+        // than another question (`ranking.list_extra`). A caller that names `k` gets that many.
+        let list_extra = lang.as_ref().filter(|l| rank.list_extra > 0 && query::asks_for_list(&l.pack, &req.query)).map_or(0, |_| rank.list_extra);
+        let k = req.k.unwrap_or(rank.default_k.saturating_add(list_extra)).clamp(1, 200);
+        let plan = if let Some(lang) = lang {
             let mut p = query::analyze_detected(&lang, &req.query, now);
             // A probe with no weight is not run at all.
             if rank.window_weight <= 0.0 {
@@ -1448,7 +1450,6 @@ impl Engine {
         // knowledge, by exact match of their names: one more probe each in the same statement.
         // Part of question analysis; attributes asked for explicitly decide alone.
         let term_places = crate::terms::places(k);
-        let analyzed = req.analyze.unwrap_or(rank.query_analysis);
         let named_terms = if term_places == 0 || working_only || !analyzed || req.exact.is_some() || policy.of(MemoryKind::Taxonomic).retrieval != crate::policy::Retrieval::Exact {
             String::new()
         } else {

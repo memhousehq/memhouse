@@ -411,6 +411,11 @@ year = ["χρ[οό]ν(?:ο|ος|ια|ου)", "χρονι[αά]ς?", "[εέ]τ(?:
 # The words that split a question about several things into sub-queries. The Greek question
 # mark is ";".
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "π[οό]σ(?:οι|ες|α|ους|ων)", "συνολικ[αά]", "[οό]λ(?:οι|ες|α|ους)\\s+(?:οι|τα|τις|τους)",
+  "ποι(?:οι|ες|ους)",
+]
 or = ["ή"]
 or_not = ["ή όχι"]
 between = ["(?:αν[αά]μεσα|μεταξ[υύ])\\s+(?:σ(?:ε|το|τη|την|τον|τους|τις|τα)\\s+)?(.+?)\\s+και\\s+(.+?);?"]

@@ -245,8 +245,10 @@ enum Cmd {
         /// Recall inside this session: its working memory comes first
         #[arg(long)]
         session: Option<String>,
-        #[arg(short, default_value_t = 10)]
-        k: usize,
+        /// How many memories to return, at most 200 [default: the policy's `default_k`, or
+        /// `memory.default_k`; more for a count or list question with `list_extra`]
+        #[arg(short)]
+        k: Option<usize>,
         #[arg(long)]
         rerank: bool,
         #[arg(long)]
@@ -986,7 +988,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
             let eng = engine(cfg).await?;
             let scope = session.map(|s| Scope { session: Some(s), ..Default::default() });
-            let r = eng.recall(RecallRequest { subject, query, k: Some(k), scope, actor: Some("cli".into()), ..Default::default() }).await?;
+            let r = eng.recall(RecallRequest { subject, query, k, scope, actor: Some("cli".into()), ..Default::default() }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
