@@ -351,7 +351,8 @@ memhouse policy drop-layers --approver "Dana Reviewer"
 
 Every layer turned off has its `policy.rollback` audit event, and the versions stay stored. The
 command ends with success only when no layer is active any more; if layers are activated while it
-runs, it says so and is run again.
+runs, it says so and is run again. It does not keep a layer from being activated after it ended, so
+let nobody approve layers from before you run it until the open source build has taken over.
 
 Until then the open source build also refuses to change the tenant's policy (an approval, a
 rollback, a template command): it can't say what the change would override.

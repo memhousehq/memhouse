@@ -136,6 +136,12 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             long.memory.metadata = serde_json::json!({ (memhouse_core::intake::REJECTED_FOR): memhouse_core::intake::REJECTED_FOR_SIZE });
             store.insert(std::slice::from_ref(&long)).await?;
             let alone = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(long.memory.id);
+            // Nor is it for a record that is not rejected at all, such as an imported one.
+            let mut review = copy(MemoryStatus::Quarantined, 0);
+            review.memory.metadata = long.memory.metadata.clone();
+            store.insert(std::slice::from_ref(&review)).await?;
+            let reviewed = store.find_by_hash(t, "kit:same-hash", &hash).await? == Some(review.memory.id);
+            store.delete(t, review.memory.id, "conformance").await?;
             // A rejected repeat written first, then the candidate it repeats, then a later repeat.
             // Another value under the engine's key is no rejection for length.
             let (mut early, held, late) = (copy(MemoryStatus::Rejected, 0), copy(MemoryStatus::Candidate, 1), copy(MemoryStatus::Rejected, 2));
@@ -157,9 +163,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             for id in [long.memory.id, early.memory.id, held.memory.id, late.memory.id, committed.memory.id] {
                 store.delete(t, id, "conformance").await?;
             }
-            Ok(unless(alone && judged && picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
+            Ok(unless(alone && reviewed && judged && picks.iter().all(|p| *p == Some(held.memory.id)) && now == Some(committed.memory.id), || {
                 format!(
-                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}; a record rejected for its length was found alone: {alone}, and came after another rejected one: {judged}",
+                    "with a candidate between two rejected repeats the lookup gave the candidate in {} of {} tries; with a committed record added it gave the committed one: {}; a record rejected for its length was found alone: {alone}, came after a quarantined one: {reviewed}, and after another rejected one: {judged}",
                     picks.iter().filter(|p| **p == Some(held.memory.id)).count(),
                     picks.len(),
                     now == Some(committed.memory.id)

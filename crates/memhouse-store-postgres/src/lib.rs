@@ -2661,7 +2661,7 @@ impl Store for PgStore {
         // update of the held record (a counted repeat) moves it behind its rejected repeats.
         Ok(sqlx::query_scalar(
             "SELECT id FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' \
-             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN metadata->>'rejected_for' = 'write_gate.max_content_chars' THEN 3 ELSE 2 END, created_at, id LIMIT 1",
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 WHEN status = 'rejected' AND metadata->>'rejected_for' = 'write_gate.max_content_chars' THEN 3 ELSE 2 END, created_at, id LIMIT 1",
         )
         .bind(tenant)
         .bind(subject)
