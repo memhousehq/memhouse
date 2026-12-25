@@ -108,6 +108,7 @@ query_analysis = true
 window_weight = 0.15
 window_top = 3
 window_top_weight = 1.0
+list_extra = 0                         # more memories for a count or list question (0 = off)
 context_whole_rounds = 3
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
@@ -369,6 +370,7 @@ restart, and can only tighten governance.
 | `query_analysis` | true | date-aware recall (time-window probe) |
 | `window_weight` | 0.15 | fusion weight of every in-window hit |
 | `window_top`, `window_top_weight` | 3, 1.0 | extra weight for the top N in-window hits |
+| `list_extra` | 0 | memories returned beyond `default_k` when the question asks for a count or a list ("how many weddings did I attend"), as the question's [language pack](languages.md#the-pack-format) reads it. Applies only when the request names no `k` and the question is analysed (`query_analysis`, which `analyze` on the request overrides either way), and stops at 200 in all; a `token_budget` still caps the answer. 5 or 10 with `default_k = 10` bring more of the evidence, but answers did not get better with the one model tried: [the numbers](benchmarks.md#counts-and-lists) |
 | `working_ttl_secs` | 86400 | lifetime of `working` memory written without `expires_at`; in a session, counted from the session's last working-memory write ([memory types](memory-types.md#working-memory-and-sessions)) |
 | `working_cache_secs` | 5 | seconds a session's working memory is served from the process's cache before it is read from the database again (PERF-05). Changes made through the same process show at once, through another process within this time; 0 turns the cache off |
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |

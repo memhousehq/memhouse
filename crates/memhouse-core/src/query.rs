@@ -83,6 +83,13 @@ pub fn identifiers(pack: &Pack, text: &str) -> Vec<String> {
     out
 }
 
+/// Whether a question asks for a count or a list ("how many concerts", "which restaurants have
+/// I tried"): its answer needs every instance, not the best match. Read generously: a question
+/// read so by mistake costs context, one that is missed costs an instance.
+pub fn asks_for_list(pack: &Pack, text: &str) -> bool {
+    pack.query.list.as_ref().is_some_and(|re| re.is_match(text))
+}
+
 fn day_start(d: NaiveDate) -> DateTime<Utc> {
     Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
 }
@@ -569,6 +576,18 @@ mod tests {
                 let said = Utc.with_ymd_and_hms(2024, 1, day, 0, 30, 0).unwrap();
                 assert!(event_dates(&en(), text, said).iter().all(|e| e.start <= e.end && e.end <= said.date_naive()), "{text} said on {said}");
             }
+        }
+    }
+
+    #[test]
+    fn count_and_list_questions_are_recognised() {
+        for q in
+            ["How many weddings have I attended this year?", "What is the total amount I spent on bikes?", "Which books have I finished?", "What are the names of all my cousins?"]
+        {
+            assert!(asks_for_list(&en(), q), "{q}");
+        }
+        for q in ["When did I adopt my cat?", "What is my dog's name?", "How long is my commute?", "Who lent me the ladder?"] {
+            assert!(!asks_for_list(&en(), q), "{q}");
         }
     }
 

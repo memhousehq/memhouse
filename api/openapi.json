@@ -2617,6 +2617,12 @@
             "format": "float",
             "type": "number"
           },
+          "list_extra": {
+            "description": "Memories returned beyond `default_k` for a question that asks for a count or a list.\nLeft out of the body at 0, so bodies compiled before it existed stay the same.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "query_analysis": {
             "type": "boolean"
           },
@@ -2978,6 +2984,15 @@
             "format": "float",
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "list_extra": {
+            "description": "Memories returned beyond `default_k` for a question that asks for a count or a list.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -4595,7 +4610,7 @@
           },
           "k": {
             "default": null,
-            "description": "Number of memories to return (default `memory.default_k`, at most 200).",
+            "description": "Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`\nmore for a question that asks for a count or a list, where the policy sets it.",
             "format": "uint",
             "minimum": 0,
             "type": [

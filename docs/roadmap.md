@@ -4179,13 +4179,34 @@ hosted checks; what changed:
 - **Scope:** benchmark parity (a project goal); QUAL-11 reporting on public and private suites.
 - **Deliverables:**
   - [ ] each change measured on a sample (T2), then confirmed on the full set
-  - [ ] storage and retrieval F1 reported on the synthetic and template suites
+  - [x] storage and retrieval F1 reported on the synthetic and template suites ([results](benchmarks.md#synthetic-timeline-suites), 23 December 2026)
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
   - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
   - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
+- **Progress (2026-12-23):** started while G25's last pull requests are in review. The
+  question-shape rule is built (`[query] list` in all 24 language packs, with labelled questions in
+  each test set), and `memhouse bench run --evidence` compares, without a model, which extra
+  excerpts bring such a question the evidence it lacks. The comparison was run on LongMemEval_S
+  (multi-session) and LoCoMo ([results](benchmarks.md#counts-and-lists)): more of the best-ranked
+  excerpts do about as well as the next from the sessions already found, and better than
+  neighbouring rounds on LongMemEval_S, so recall takes the simplest, a larger `k` for such a
+  question (`[memory] list_extra`, `ranking.list_extra` in a policy; off by default). With 15
+  excerpts instead of 10 the share of the labelled evidence held rises from 80.5% to 90.1% on
+  LongMemEval_S and from 46.6% to 53.1% on LoCoMo (159 questions,
+  measured again on 25 December after the English pack learnt questions about another person). It stays off: with 20
+  excerpts `gpt-6-luna` answered no more of these questions right than with 10 (two runs each,
+  −5.4 points, 95% interval −11.3 to 0.0). Still open for this deliverable: session facts as
+  evidence, and the multi-session answer accuracy with 15 excerpts and with the published answer
+  model, which needs a paid run.
+  Storage and retrieval F1 were measured on the five synthetic starters, the 500-conversation
+  reference and the three template suites, on Postgres and SQLite. They equal the numbers from
+  before consolidation and the templates, except two small differences: the `success` starter on
+  SQLite (retrieval F1 91.7, on Postgres 92.3), and the success template's suite (93.3 on both,
+  against 93.5 in its guard baseline, which was set on another machine; its cause was not looked
+  into). Contamination is 0 everywhere.
 
 #### G39 — Erasure that survives holds, restores and migration
 

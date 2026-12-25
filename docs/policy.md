@@ -113,7 +113,7 @@ partition = "author"          # a user's own preferences are stored with the use
 | `recall.denied_labels` | labels never read, and refused on writes through the API | must include every `[governance] denied_labels` label |
 | `recall.audit_reads` | `true`, `false` | can't be `false` where governance audits reads |
 | `recall.org_subjects` | at most 4 subjects, named exactly (no `*`): [the org partition](#the-org-partition), searched by a recall of any other subject for a caller who may recall them | in the tenant's policy only; who may read a subject stays the authorizer's decision |
-| `ranking.*` | `default_k` (1–200), `candidates` (1–1000), `rrf_k` (above 0), `keyword_weight`, `vector_weight`, `recency_weight`, `relevance_weight`, `confidence_weight`, `validity_weight`, `window_weight`, `window_top_weight`, `subquery_weight` (0–100), `recency_half_life_days` (above 0), `window_top` (0–100), `query_analysis`, `dedup`, `dedup_cosine`, `dedup_overlap` (above 0, at most 1) | `keyword_weight` and `vector_weight` can't both be 0 |
+| `ranking.*` | `default_k` (1–200), `candidates` (1–1000), `rrf_k` (above 0), `keyword_weight`, `vector_weight`, `recency_weight`, `relevance_weight`, `confidence_weight`, `validity_weight`, `window_weight`, `window_top_weight`, `subquery_weight` (0–100), `recency_half_life_days` (above 0), `window_top`, `list_extra` (0–100), `query_analysis`, `dedup`, `dedup_cosine`, `dedup_overlap` (above 0, at most 1) | `keyword_weight` and `vector_weight` can't both be 0 |
 
 The meaning of each ranking weight is in the [configuration reference](configuration.md); how
 relevance, recency, confidence and validity combine into the score, and how `dedup` packs a

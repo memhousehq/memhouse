@@ -11,7 +11,7 @@ use memhouse_core::types::*;
 use memhouse_core::Engine;
 use memhouse_models::{Llm, LlmUsage};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -187,6 +187,8 @@ pub struct RunSpec {
     pub enrich: bool,
     /// Summarise each item's rounds after its questions, and ask them again.
     pub consolidate: Option<Spending>,
+    /// `--evidence`: how many excerpts the comparison of ways to add evidence starts from.
+    pub evidence: Option<usize>,
     /// Score a degraded recall as a miss (`--allow-degraded`) instead of leaving it unscored.
     pub allow_degraded: bool,
     /// Degraded recalls so far, shared by all workers.
@@ -524,6 +526,21 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
     // hits' vectors: its recalls ask for the context format, so the vectors come with the
     // hits whatever `memory.recall_dedup` says. A retrieval-only run asks as before.
     let context = spec.qa.as_ref().filter(|s| s.prompt_version >= 3).map(|_| RenderFormat::Context);
+    let pack = engine.languages.default_pack();
+    let compared = |q: &Question| spec.evidence.filter(|_| !q.abstention && memhouse_core::query::asks_for_list(pack, &q.question));
+    let said: HashMap<&str, &str> = item.sessions.iter().flat_map(|s| &s.turns).map(|t| (t.ref_id.as_str(), t.content.as_str())).collect();
+    let rounds = if item.questions.iter().any(|q| compared(q).is_some()) {
+        let all = ListQuery {
+            tenant: engine.cfg.memory.tenant.clone(),
+            subject: Some(subject.to_string()),
+            kinds: Some(vec![MemoryKind::Episodic]),
+            limit: 100_000,
+            ..Default::default()
+        };
+        engine.store.list(&all).await?
+    } else {
+        vec![]
+    };
     for q in &item.questions {
         spec.stop.check()?;
         let r = engine
@@ -551,7 +568,10 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
         // A degraded recall did not finish. Unless the run allows it, it is not scored, and
         // once one is seen the run will be refused: no more is spent on answers for it.
         let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
-        let metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
+        let mut metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
+        if let Some(k) = compared(q).filter(|_| !metrics.is_empty()) {
+            metrics.extend(crate::evidence::coverage(q, &r.hits, &crate::evidence::Stored { rounds: &rounds, said: &said }, k, engine.cfg.memory.context_whole_rounds));
+        }
         let mut summaries_shown = 0;
         let qa = match &spec.qa {
             None => None,
@@ -1203,6 +1223,7 @@ mod tests {
             run_id: "r".into(),
             qa,
             enrich: false,
+            evidence: None,
             consolidate: Some(Spending::new(max_cost_usd)),
             allow_degraded: false,
             degraded: Default::default(),

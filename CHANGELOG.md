@@ -510,6 +510,16 @@ path from 0.x data other than export and import.
     nowhere. Set `base_url` to the final address if yours redirects.
   - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
     `reembed_gate` are new.
+- Language packs have a new optional list, `query.list`: what makes a question ask for a count or
+  a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
+  question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
+  off by default) a recall that names no `k` returns that many more memories for such a
+  question. `memhouse recall` without `-k` now takes the policy's `default_k` too, where it
+  always asked for 10.
+- A language pack whose patterns are valid one by one but not joined (two groups of one name) is
+  refused with the name of the list; the rule was silently off before. The service does not start
+  with a refused pack, so run `memhouse lang check` of this version on packs of your own before
+  you upgrade.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

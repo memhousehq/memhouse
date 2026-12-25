@@ -295,6 +295,10 @@ year = ["(?:m?b|bh)lia(?:in|na|nta)"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "cé\\s+mhéad", "cá\\s+mhéad", "san\\s+iomlán", "cé\\s+na", "gach\\s+(?:aon|uile)", "liostaigh",
+]
 or = ["nó"]
 or_not = ["nó nach", "nó ná"]
 between = ["idir\\s+(.+?)\\s+agus\\s+(.+?)"]
