@@ -520,6 +520,10 @@ that extracts them was not available).
   `notes-1` 199 in one run (−4.0, −8.2 to 0.0), for more than three times the output tokens and
   twice the time. The model found more items, then argued some of them away. An earlier run of
   `notes-2` (209) does not count: only 65 of its 250 replies had notes, and the judge read them.
+- **More excerpts don't help counts and lists either.** On the 111 of these questions that ask for a
+  count or a list, the two runs with 20 excerpts had 79 and 84 right, the plain runs 87 and 88 (−5.4
+  points, 95% interval −11.3 to 0.0). On the other 139 there was no difference (−0.7, −4.0 to
+  +2.5). Holding more of the evidence is not enough: the model has to pick it out of more text.
 - **No further wordings are tried on these 250 questions** (decided 25 December). Five changes have
   not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
   questions whose context it changes, with more repeats and a rule for keeping it that is fixed
