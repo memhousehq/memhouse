@@ -558,6 +558,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         if args.enrich_provider == memhouse_core::harness::CHATGPT {
             anyhow::ensure!(args.enrich_large_model.is_none(), "--enrich-provider chatgpt goes without --enrich-large-model, which asks an API");
             cfg.enrich.llm.provider = args.enrich_provider.clone();
+            // The default body addition is OpenRouter's, and the plan's route refuses a field it does not know.
+            cfg.enrich.llm.extra = None;
             cfg.enrich.llm.subscription.max_calls_per_hour = args.plan_calls_per_hour;
         }
         cfg.enrich.workers = args.enrich_workers;
