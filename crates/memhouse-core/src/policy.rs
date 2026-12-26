@@ -1288,8 +1288,9 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
     };
     let all = spec.as_object()?;
     const FIXED: [&str; 3] = ["format", "name", "scope"];
-    let mut kept = Value::Object(all.iter().filter(|(k, _)| FIXED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
-    let mut running = try_spec(&kept)?;
+    let fixed = Value::Object(all.iter().filter(|(k, _)| FIXED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
+    let mut running = try_spec(&fixed)?;
+    let mut kept = fixed.clone();
 
     let mut rest: Vec<(Vec<String>, Value)> = all.iter().filter(|(k, _)| !FIXED.contains(&k.as_str())).map(|(k, v)| (vec![k.clone()], v.clone())).collect();
     let gov = governance(cfg, tenant);
@@ -1327,11 +1328,28 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
             }
             match &value {
                 Value::Object(m) if !m.is_empty() => rest.extend(m.iter().map(|(k, v)| ([path.clone(), vec![k.clone()]].concat(), v.clone()))),
-                // In halves, so that one unknown entry does not cost the others and a long list
-                // with few of them takes few tries. Governance's own entries come first (`rest`
-                // is a stack): no list without them compiles.
+                // One unknown entry must not cost the others. The entries that do not compile even
+                // without the rest of the spec go first: found on their own, a long list of them
+                // does not compile what is kept over and over. What is then left can only fail
+                // together (more entries than a list may have), so it is added in halves.
+                // Governance's own entries come first (`rest` is a stack): no list without them
+                // compiles.
                 Value::Array(a) if a.len() > 1 => {
                     let first = governed.iter().find(|(s, k, _)| path[..] == [s.to_string(), k.to_string()]).and_then(|(_, _, v)| v.as_array());
+                    let mut alone = fixed.clone();
+                    put_at(&mut alone, &path, json!(first.cloned().unwrap_or_default()));
+                    let (good, bad) = split_entries(a, |part| {
+                        let mut trial = alone.clone();
+                        put_at(&mut trial, &path, json!(part));
+                        try_spec(&trial).is_some()
+                    });
+                    if !bad.is_empty() {
+                        failed.push((path.clone(), json!(bad)));
+                        if !good.is_empty() {
+                            rest.push((path, json!(good)));
+                        }
+                        continue;
+                    }
                     let (own, others): (Vec<_>, Vec<_>) = a.iter().cloned().partition(|v| first.is_some_and(|f| f.contains(v)));
                     let (later, sooner) = if own.is_empty() || others.is_empty() { (a[a.len() / 2..].to_vec(), a[..a.len() / 2].to_vec()) } else { (others, own) };
                     rest.push((path.clone(), json!(later)));
@@ -1344,11 +1362,33 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
             names.extend(failed.iter().map(|(p, _)| p.join(".")));
             names.sort();
             names.dedup();
-            running.left_out = names;
-            return Some(running);
+            // The reference names the approved version, so its hash is of the spec as approved (the
+            // record's `spec_hash`), not of the part that runs; the version's hash is of that part.
+            if let Some(s) = running.policy.spec.as_mut() {
+                s.spec_hash = content_hash(&spec.to_string());
+            }
+            return Some(CompiledPolicy { left_out: names, ..CompiledPolicy::new(running.policy) });
         }
         rest = failed;
     }
+}
+
+/// The entries that `compiles` accepts and those it does not, each in their order. Asked for halves
+/// of what fails, so a few bad entries in a long list take few questions.
+fn split_entries(entries: &[Value], compiles: impl Fn(&[Value]) -> bool) -> (Vec<Value>, Vec<Value>) {
+    let (mut good, mut bad) = (vec![], vec![]);
+    let mut parts = vec![entries];
+    while let Some(part) = parts.pop() {
+        if compiles(part) {
+            good.extend_from_slice(part);
+        } else if part.len() > 1 {
+            let (sooner, later) = part.split_at(part.len() / 2);
+            parts.extend([later, sooner]);
+        } else {
+            bad.extend_from_slice(part);
+        }
+    }
+    (good, bad)
 }
 
 /// Set `value` at `path`, making the objects on the way. A list adds to the list that is there.
@@ -2160,6 +2200,17 @@ mod tests {
             (0..300).map(|i| json!({ "level": "user", "value": format!("u{i}"), "kind": "semantic", "days": if i == 170 { json!("x") } else { json!(30) } })).collect();
         let p = kept(base(json!({ "retention": { "scopes": scopes } })), &cfg).unwrap();
         assert_eq!((p.policy.retention.scopes.len(), p.left_out), (299, vec!["retention.scopes".to_string()]));
+
+        // The same when every other entry fails; entries that only fail together are kept as far as
+        // they fit.
+        let labels: Vec<Value> = (0..300).map(|i| if i % 2 == 0 { json!(i) } else { json!(format!("l{i:03}")) }).collect();
+        let subjects: Vec<Value> = (0..6).map(|i| json!(format!("s{i}"))).collect();
+        let v = base(json!({ "recall": { "denied_labels": labels, "org_subjects": subjects } }));
+        let p = kept(v.clone(), &strict).unwrap();
+        assert_eq!((p.policy.recall.denied_labels.len(), p.policy.recall.org_subjects.len()), (151, 4));
+        // The reference to the approved spec has the hash of that spec, as its record does.
+        assert_eq!(p.policy.spec.as_ref().unwrap().spec_hash, content_hash(&v.to_string()));
+        assert_eq!(p.version, CompiledPolicy::new(p.policy.clone()).version);
 
         // A spec for another tenant or of another format is no policy of this tenant.
         assert!(kept(json!({ "format": 1, "name": "t", "scope": { "tenant": "other" } }), &cfg).is_none());

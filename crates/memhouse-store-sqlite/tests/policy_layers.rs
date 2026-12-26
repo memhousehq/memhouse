@@ -5,7 +5,10 @@
 
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::error::{code_of, ErrorCode};
-use memhouse_core::policy::{LayerChange, PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord, PolicyTarget, StorePolicies};
+use memhouse_core::identity::Principal;
+use memhouse_core::policy::{
+    CompiledPolicy, LayerChange, PolicyActivation, PolicyCommit, PolicyLayers, PolicyProposal, PolicySource, PolicySpec, PolicySpecRecord, PolicyTarget, StorePolicies, UnderCheck,
+};
 use memhouse_core::types::{RecallRequest, RememberRequest};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
@@ -181,4 +184,60 @@ async fn dropping_layers_succeeds_when_the_last_round_left_none() {
     assert_eq!((dropped.unwrap(), active), (vec!["team:support".to_string()], 0));
     let (refused, active) = drop_while(5).await;
     assert_eq!((code_of(&refused.unwrap_err()), active), (ErrorCode::Conflict, 1));
+}
+
+/// Layers that merge nothing: a caller runs the tenant's policy as the engine has it.
+struct NoLayers;
+
+#[async_trait::async_trait]
+impl PolicyLayers for NoLayers {
+    async fn policy_for(&self, engine: &Engine, tenant: &str, _: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
+        engine.policy_for(tenant).await
+    }
+
+    async fn check_under(&self, _: &Engine, _: &str, _: &PolicySpec) -> anyhow::Result<UnderCheck> {
+        Ok(UnderCheck::default())
+    }
+
+    async fn may_manage(&self, _: &Engine, _: &Principal, _: &str, _: &[Option<&str>]) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn reconfigured(&self) -> Arc<dyn PolicyLayers> {
+        Arc::new(NoLayers)
+    }
+
+    fn activated(&self, _: &str) {}
+
+    fn principal_changed(&self, _: &str, _: &str) {}
+}
+
+/// Governance got stricter than the active policy. An engine without layers runs what still
+/// compiles of it, one with layers the default policy, and neither runs what the other cached.
+#[tokio::test]
+async fn an_engine_with_layers_does_not_run_what_one_without_them_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(16));
+    store.migrate(16, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.embedding.dim = 16;
+    let e = Engine::new(Arc::new(store), embedder, None, cfg.clone());
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "format": 1, "name": "t", "scope": { "tenant": T }, "retention": { "episodic_days": 300 }, "write_gate": { "max_content_chars": 100 },
+    }))
+    .unwrap();
+    let approved = e.policy_propose(T, &spec, "ada", None).await.unwrap();
+    e.policy_approve(T, approved.version, "Dana").await.unwrap();
+
+    cfg.governance.episodic_retention_days = 90;
+    let plain = e.reconfigure(cfg);
+    let part = plain.policy_for(T).await.unwrap();
+    assert_eq!((part.policy.write_gate.max_content_chars, part.policy.retention.episodic_days), (100, 90));
+    // The reference to the approved version has the hash of its record.
+    assert_eq!(part.policy.spec.as_ref().unwrap().spec_hash, approved.spec_hash);
+
+    let layered = plain.clone().with_policy_layers(Arc::new(NoLayers));
+    assert!(layered.policy_for(T).await.unwrap().version.starts_with("gov-"));
+    assert_eq!(plain.policy_for(T).await.unwrap().version, part.version);
 }

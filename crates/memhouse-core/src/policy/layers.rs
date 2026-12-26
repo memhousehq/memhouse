@@ -253,6 +253,9 @@ impl Engine {
     /// Merge policy layers with `layers` (POL-06).
     pub fn with_policy_layers(mut self, layers: Arc<dyn PolicyLayers>) -> Engine {
         self.policy_layers = Some(layers);
+        // What an active spec compiles to depends on it ([`Engine::policy_running`]), so what an
+        // engine without layers has cached is not this one's, nor the other way round.
+        self.policies = Default::default();
         self
     }
 
