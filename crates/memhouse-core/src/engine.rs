@@ -1620,7 +1620,9 @@ impl Engine {
                 other => {
                     let (e, why) = other.map(|s| (anyhow::anyhow!("the reranker scored {} of {n} documents", s.len()), "failed")).unwrap_or_else(|e| e);
                     tracing::warn!("rerank skipped ({why}), fused results returned: {e:#}");
-                    metrics::inc("memhouse_rerank_skipped_total", &[("reason", why)], 1.0);
+                    if !self.preview {
+                        metrics::inc("memhouse_rerank_skipped_total", &[("reason", why)], 1.0);
+                    }
                     tracing::Span::current().record("memhouse.rerank_skipped", why);
                     rerank_skipped = Some(why);
                 }
@@ -2524,11 +2526,13 @@ impl Engine {
         let now = Utc::now();
         let generation = self.working.generation();
         if more.is_none() {
-            if let Some((items, full)) = self.working.get(tenant, subject, session, now) {
-                metrics::inc("memhouse_working_cache_total", &[("outcome", "hit")], 1.0);
+            let cached = self.working.get(tenant, subject, session, now);
+            if !self.preview {
+                metrics::inc("memhouse_working_cache_total", &[("outcome", if cached.is_some() { "hit" } else { "miss" })], 1.0);
+            }
+            if let Some((items, full)) = cached {
                 return Ok((items, false, full));
             }
-            metrics::inc("memhouse_working_cache_total", &[("outcome", "miss")], 1.0);
         }
         let q = ListQuery {
             tenant: tenant.to_string(),

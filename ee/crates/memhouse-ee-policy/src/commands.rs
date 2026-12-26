@@ -212,8 +212,10 @@ impl<'e> Layers<'e> {
             note: note.map(str::to_string),
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
+        // Read before the proposal is stored: a failed read then stores nothing, and a retry does
+        // not make a second version.
+        let dry_run = self.dry_run_of(tenant, &proposal.spec_hash).await?;
         let record = self.engine.policy_source.propose(&proposal).await?;
-        let dry_run = self.dry_run_of(tenant, &record.spec_hash).await?;
         Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts, dry_run })
     }
 
@@ -465,17 +467,15 @@ impl<'e> Layers<'e> {
     /// What runs for a layer's callers, its versions and its activations; for the tenant's policy
     /// also the layers under it.
     pub async fn status(&self, tenant: &str, layer: &Layer) -> anyhow::Result<LayeredStatus> {
-        let found = self.dry_runs(tenant).await?;
-        let of = |specs: &[PolicySpecRecord]| -> BTreeMap<u32, PolicyDryRunSummary> { specs.iter().filter_map(|r| Some((r.version, found.get(&r.spec_hash)?.clone()))).collect() };
         if *layer == Layer::Org {
             let status = self.engine.policy_status(tenant).await?;
-            return Ok(LayeredStatus { layer: layer.label(), dry_runs: of(&status.specs), status, layers: self.layer_statuses(tenant).await? });
+            return Ok(LayeredStatus { layer: layer.label(), dry_runs: self.dry_runs_of(tenant, &status.specs).await?, status, layers: self.layer_statuses(tenant).await? });
         }
         let history = self.engine.policy_source.history_in(tenant, &layer.key(), 50).await?;
         let active = history.first().and_then(|a| a.version);
         let specs: Vec<PolicySpecRecord> = self.engine.policy_source.specs(tenant).await?.into_iter().filter(|r| Layer::of_stored(&r.spec) == *layer).collect();
         let (running, warning) = self.layer_running(tenant, layer).await?;
-        let dry_runs = of(&specs);
+        let dry_runs = self.dry_runs_of(tenant, &specs).await?;
         Ok(LayeredStatus { layer: layer.label(), status: PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history }, layers: vec![], dry_runs })
     }
 

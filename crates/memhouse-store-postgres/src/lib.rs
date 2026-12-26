@@ -565,13 +565,15 @@ END $$;
 CREATE OR REPLACE TRIGGER mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation FOR EACH ROW EXECUTE FUNCTION mh_policy_activation_guard();
 "#;
 
-/// Schema v17 (G24, POL-06). Expand-only: a column and two indexes. An activation says which layer
+/// Schema v17 (G24, POL-06). Expand-only: a column and three indexes. An activation says which layer
 /// of the tenant it is of; rows from before are the tenant-wide policy's (the empty key), which
-/// is what every earlier statement meant. The second index finds the rejection of one record.
+/// is what every earlier statement meant. The second index finds the rejection of one record, the
+/// third the events of one action.
 const SCHEMA_V17_DDL: &str = r#"
 ALTER TABLE mh_policy_activation ADD COLUMN IF NOT EXISTS layer text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
 CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
+CREATE INDEX IF NOT EXISTS mh_audit_action_idx ON mh_audit (tenant, action, id DESC);
 "#;
 
 impl PgStore {
@@ -3163,10 +3165,11 @@ impl Store for PgStore {
         rows.iter().map(row_to_audit).collect()
     }
 
-    async fn audit_of_action(&self, tenant: &str, action: &str, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
-        let rows = sqlx::query("SELECT * FROM mh_audit WHERE tenant = $1 AND action = $2 ORDER BY id DESC LIMIT $3")
+    async fn audit_of_action(&self, tenant: &str, action: &str, before: Option<i64>, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        let rows = sqlx::query("SELECT * FROM mh_audit WHERE tenant = $1 AND action = $2 AND id < $3 ORDER BY id DESC LIMIT $4")
             .bind(tenant)
             .bind(action)
+            .bind(before.unwrap_or(i64::MAX))
             .bind(limit as i64)
             .fetch_all(&self.pool)
             .await?;

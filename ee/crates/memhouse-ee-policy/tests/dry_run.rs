@@ -10,7 +10,7 @@ use memhouse_core::caller::Caller;
 use memhouse_core::config::ClassifierKind;
 use memhouse_core::eval::Suite;
 use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
-use memhouse_core::types::{MemoryKind, MemoryStatus, RecallRequest, RememberRequest};
+use memhouse_core::types::{MemoryKind, MemoryStatus, RecallRequest, RememberRequest, Scope};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_ee_policy::{layered, DryRunOutcome, LayerSpec, Layers, PolicyDryRun, PolicyDryRunRequest};
 use memhouse_store_sqlite::SqliteStore;
@@ -320,8 +320,9 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
     }
     let by_source = |s: &str| r.recall.differences.iter().find(|d| d.source == s).unwrap();
     assert_eq!(by_source("operator").query.as_deref(), Some(operator));
-    assert_eq!(by_source("suite").query.as_deref(), Some("Where is the registered office of Ana?"));
-    // A recorded query is someone's words: named by its recall, shown only when asked.
+    // A recorded query is someone's words, named by its recall, and so may a suite's question
+    // be: shown only when asked.
+    assert!(by_source("suite").query.is_none());
     assert!(by_source("recorded").query.is_none() && by_source("recorded").recall_id.is_some());
     // The probes left no explanation, no usage, no read audit and no record behind.
     quiet().await;
@@ -331,12 +332,50 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
     assert!(recalled(&e, operator).await.contains(&office.id));
 
     let shown = Layers::of(&e).dry_run(T, &PolicyDryRunRequest { show_content: true, ..request(candidate.clone()) }, "cli:ada").await.unwrap();
-    assert!(shown.recall.differences.iter().any(|d| d.source == "recorded" && d.query.as_deref() == Some(recorded)));
+    for (source, query) in [("recorded", recorded), ("suite", "Where is the registered office of Ana?")] {
+        assert!(shown.recall.differences.iter().any(|d| d.source == source && d.query.as_deref() == Some(query)), "{source}");
+    }
     assert_eq!(audits(&e, "policy.dry_run").await.pop().unwrap()["queries_shown"], true);
+    // An authenticated caller is shown its own query alone, with `memory:read` and all.
+    let who = Identity {
+        scopes: [perm::POLICY_PROPOSE, perm::READ].iter().map(|s| s.to_string()).collect(),
+        principal: Principal::new("admin:proposer", T, PrincipalKind::Admin, "test"),
+        user: None,
+        key_id: None,
+        expires_at: None,
+        via: Via::Key,
+    };
+    let asked = PolicyDryRunRequest { queries: vec![operator.into()], show_content: true, ..request(candidate.clone()) };
+    let r = Layers::dry_run_for(&e.caller(who), &asked).await.unwrap();
+    assert_eq!(r.recall.differences.len(), 3 + usize::from(r.recall.sources["recorded"] > 1), "{:?}", r.recall);
+    for d in &r.recall.differences {
+        assert_eq!(d.query.is_some(), d.source == "operator", "{d:?}");
+    }
 
     // A candidate that only tunes ranking drops nothing; the same records come back.
     let tuned = Layers::of(&e).dry_run(T, &PolicyDryRunRequest { queries: vec![operator.into()], ..request(spec("", "[ranking]\ndefault_k = 1")) }, "cli:ada").await.unwrap();
     assert!(tuned.recall.dropped >= 1 && tuned.recall.added == 0, "k = 1 returns fewer: {:?}", tuned.recall);
+}
+
+/// The recalls a dry run asks leave the live counters as they are, those inside the recall
+/// path too: a recorded recall of a session reads that session's working memory.
+#[tokio::test]
+async fn a_dry_run_counts_no_recall_of_its_own() {
+    use memhouse_core::metrics::counter;
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let bot = caller(&e, BOT).await;
+    bot.remember(write(MemoryKind::Semantic, "Ana keeps her registered office in Lisbon.", &[])).await.unwrap();
+    let session = Scope { session: Some("s-1".into()), ..Default::default() };
+    let reads = || counter("memhouse_working_cache_total", &[("outcome", "hit")]) + counter("memhouse_working_cache_total", &[("outcome", "miss")]);
+    let before = reads();
+    bot.recall(RecallRequest { subject: Some(SUBJECT.into()), query: "Where is the office?".into(), scope: Some(session), ..Default::default() }).await.unwrap();
+    let live = reads();
+    assert!(live > before, "the live recall is counted");
+    quiet().await;
+    let r = Layers::of(&e).dry_run(T, &request(spec("", "[ranking]\nrecency_weight = 0.2")), "cli:ada").await.unwrap();
+    assert_eq!((r.recall.sources.get("recorded"), r.recall.errors), (Some(&1), 0));
+    assert_eq!(reads(), live);
 }
 
 /// A team's candidate is evaluated on its own traffic: the records its principals wrote, as
@@ -515,6 +554,12 @@ async fn a_proposal_carries_its_dry_run_and_an_approval_may_require_one() {
         assert_eq!((shown.by.as_str(), shown.records_examined, shown.records_changed), ("cli:ada", 1, 1 - n), "{shown:?}");
         let status = layers.status(T, &s.layer()).await.unwrap();
         assert_eq!(status.dry_runs.get(&version), Some(&shown));
+        // Dry runs of other specs since, more than are read at a time, do not hide it.
+        for i in 0..501 {
+            e.store.audit("cli:ada", "policy.dry_run", T, None, None, serde_json::json!({ "spec_hash": format!("other-{i}") })).await.unwrap();
+        }
+        assert_eq!(layers.version(T, version).await.unwrap().dry_run.as_ref(), Some(&shown));
+        assert_eq!(layers.status(T, &s.layer()).await.unwrap().dry_runs.get(&version), Some(&shown));
         layers.approve(T, version, "Dana", false).await.unwrap();
     }
 

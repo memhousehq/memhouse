@@ -63,7 +63,7 @@ difference is the policy's:
 | `gate` | `write_gate.admission`, `types.<kind>.gate`, `types.<kind>.access.approver`, `write_gate.untrusted_sources`: how the write enters and what the gate stage decides | `committed` → `candidate (review)`, `committed` → `candidate (untrusted source)`, `committed` → `candidate (plan)` |
 | `ttl` | `types.working.ttl_secs` | the two expiries |
 | `retention` | `types.<kind>.retention_days` and `retention.scopes`: the rule that matches the record | `kept` → `90 days` |
-| `agent_private`, `partition` | `types.<kind>.access` | `shared in its scope` → `private to its agent` |
+| `agent_private`, `partition` | `types.<kind>.access` | `shared in its scope` → `private to its agent` (not for a record that already names its agent) |
 
 A record that either policy refuses is reported once, under the first refusal on the write
 path, and not compared further. Each kind of change is counted, with up to five record ids
@@ -81,7 +81,9 @@ more. The questions come from three sources:
    to most (at most three), or of the subjects you name;
 3. the **queries you pass** (`--query`, `--queries FILE`), asked of the same subjects.
 
-Your own queries always run; the other two share what `--max-probes` leaves.
+Your own queries are asked first, and the other two share what they leave of `--max-probes`. They
+count toward that limit and stop at the time budget like the rest: what was left out is in
+`coverage.skipped`.
 
 **The regression gate.** The [gate](../../docs/evaluation.md#the-regression-gate) an approval runs is run
 for the candidate, on the same suites with the same limits and against the same reference
@@ -147,7 +149,7 @@ the report, as `memhouse-ee layers validate` prints them.
 | `--query`, `--queries FILE` | | 100 queries | your own questions; a file has one a line |
 | `--subject` | the three subjects written to most | 10 | whom the suites' and your questions are asked of |
 | `--no-gate` | | | leave the regression gate out |
-| `--show-content` | | | show the first 200 characters of each sampled record, and the text of recorded queries |
+| `--show-content` | | | show the first 200 characters of each sampled record, and the text of recorded and suite queries |
 | `--json` | | | the whole report as JSON |
 
 Records are read 200 at a time and the task yields between batches. Whatever a bound cut short
@@ -186,7 +188,8 @@ pass. `outcome` is `gate_failed` when the gate would refuse the candidate, else 
 **Content.** The report holds ids and kinds, not text. `--show-content` adds the start of each
 sampled record. Over REST it needs `memory:read` beside `policy:propose`, and a record is
 shown only if the caller's own access decision lets it read that record (its labels, kinds and
-scope); the text of a recorded query is shown only to the operator on the command line. The
+scope); the text of a recorded query or a suite's question is shown only to the operator on the
+command line. The
 audit event lists the records whose content was shown (`content_shown`).
 
 ## With the proposal

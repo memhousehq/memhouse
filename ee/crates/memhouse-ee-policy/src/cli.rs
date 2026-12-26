@@ -91,7 +91,7 @@ enum LayersCmd {
         /// Leave the regression gate out: no suite is replayed
         #[arg(long)]
         no_gate: bool,
-        /// Show the start of each sampled record and the text of recorded queries
+        /// Show the start of each sampled record and the text of recorded and suite queries
         #[arg(long)]
         show_content: bool,
         /// The whole report as JSON

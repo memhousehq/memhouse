@@ -388,8 +388,16 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let has = |action: &str| log.iter().any(|a| a.action == action);
             // One action's events, newest first, and no more than asked for.
             let ids = |l: &[memhouse_core::types::AuditEvent]| l.iter().filter(|a| a.action == "memory.write").map(|a| a.id).collect::<Vec<_>>();
-            let (writes, two) = (ids(&log), store.audit_of_action(t, "memory.write", 2).await?);
-            let by_action = two.len() == writes.len().min(2) && ids(&two) == writes[..two.len()] && store.audit_of_action("kit-someone-else", "memory.write", 2).await?.is_empty();
+            let (writes, two) = (ids(&log), store.audit_of_action(t, "memory.write", None, 2).await?);
+            // The next page is what is older than the last event of this one.
+            let next = match two.last() {
+                Some(last) => ids(&store.audit_of_action(t, "memory.write", Some(last.id), 2).await?),
+                None => vec![],
+            };
+            let by_action = two.len() == writes.len().min(2)
+                && ids(&two) == writes[..two.len()]
+                && next == writes[two.len()..writes.len().min(two.len() + 2)]
+                && store.audit_of_action("kit-someone-else", "memory.write", None, 2).await?.is_empty();
             Ok(unless(
                 broken.is_none()
                     && by_action

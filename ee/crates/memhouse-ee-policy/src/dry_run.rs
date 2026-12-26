@@ -93,7 +93,7 @@ const AUTO_SUBJECTS: usize = 3;
 const RECALLS: usize = 1_000;
 /// Characters of a record shown with `show_content`.
 const SNIPPET: usize = 200;
-/// Dry-run events read to find the one of a spec.
+/// Dry-run events read at a time to find the ones of a spec.
 const EVENTS: usize = 500;
 
 /// `[extensions.policy_layers]` of the configuration.
@@ -152,7 +152,7 @@ pub struct PolicyDryRunRequest {
     /// `false` leaves the regression gate out: the dry run then replays no suite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<bool>,
-    /// Show the start of each sampled record and the text of recorded queries. Needs
+    /// Show the start of each sampled record and the text of recorded and suite queries. Needs
     /// `memory:read`; a record the caller may not read is still listed by id only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub show_content: bool,
@@ -210,7 +210,8 @@ pub struct DryRunWrites {
 pub struct DryRunProbe {
     /// `suite`, `recorded` (a recall explanation of the window) or `operator`.
     pub source: String,
-    /// The query; of a recorded recall only with `show_content`.
+    /// The query. That of a recorded recall or of a suite only with `show_content`, and only
+    /// for the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
     /// The recorded recall, whose explanation holds the query.
@@ -600,7 +601,12 @@ fn compare(m: &Memory, marks: &Marks, cur: (&CompiledPolicy, &Verdict), cand: (&
             if a.retention_days != b.retention_days {
                 out.changes.push(("retention", days(a.retention_days), days(b.retention_days)));
             }
-            if a.agent_private != b.agent_private {
+            // A record that names its agent stays where it is when a policy starts to make its
+            // type private: the write path fills in only an absent agent. The other way round
+            // the stored scope can't tell whether the writer or the policy named it, and what the
+            // policy does is reported.
+            let already = !a.agent_private && m.scope.agent.is_some();
+            if a.agent_private != b.agent_private && !already {
                 let side = |p: bool| if p { "private to its agent" } else { "shared in its scope" };
                 out.changes.push(("agent_private", side(a.agent_private).into(), side(b.agent_private).into()));
             }
@@ -653,7 +659,8 @@ impl Layers<'_> {
     /// [`Layers::dry_run`] for an authenticated caller. It needs what a proposal needs,
     /// `policy:propose`: the report tells what the tenant wrote and asked, in counts and record
     /// ids. `show_content` needs `memory:read` too, and shows only the records the caller's own
-    /// access decision lets it read; the text of a recorded query is never shown this way.
+    /// access decision lets it read; the text of a recorded query or of a suite's question is never shown
+    /// this way (a suite may be sampled from recorded recalls, and its listing withholds its text).
     pub async fn dry_run_for(c: &Caller, req: &PolicyDryRunRequest) -> anyhow::Result<PolicyDryRun> {
         c.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
         if req.show_content {
@@ -825,7 +832,7 @@ impl Layers<'_> {
             who: own.1.as_ref().and_then(|a| principals.get(a)).map(|p| identity_of(p, None)),
             recall_id: None,
         };
-        // The operator's own queries always run; the suites' questions and the recorded
+        // The operator's own queries come first; the suites' questions and the recorded
         // recalls share what the bound leaves.
         for q in &req.queries {
             probes.extend(asked_of.iter().map(|s| free("operator", q, s)));
@@ -900,8 +907,10 @@ impl Layers<'_> {
             recall.added += added.len();
             recall.reordered += usize::from(dropped.is_empty() && added.is_empty());
             if recall.differences.len() < PROBE_DETAILS {
-                // A recorded query is someone's words: shown like a record's content.
-                let own_words = p.source != "recorded";
+                // Only what the request itself asked is the caller's own words. A recorded query
+                // and a stored suite's question (which may be sampled from recorded ones) are
+                // someone else's: shown like a record's content.
+                let own_words = p.source == "operator";
                 let show = own_words || (req.show_content && reader.is_none());
                 shown_queries |= show && !own_words;
                 recall.differences.push(DryRunProbe {
@@ -1000,22 +1009,41 @@ impl Layers<'_> {
         Ok(report)
     }
 
-    /// The tenant's newest dry run of each spec, by spec hash, from its audit log: the dry
-    /// run's event is its only row, so this is where a proposal's dry run is found (POL-05).
-    pub async fn dry_runs(&self, tenant: &str) -> anyhow::Result<HashMap<String, PolicyDryRunSummary>> {
-        let mut out = HashMap::new();
-        for e in self.engine.store.audit_of_action(tenant, "policy.dry_run", EVENTS).await? {
-            let mut d = e.detail.clone();
-            if let Some(o) = d.as_object_mut() {
-                o.insert("at".into(), json!(e.at));
-                o.insert("by".into(), json!(e.actor));
+    /// The newest dry run of each of these specs that has one, by spec hash, from the tenant's
+    /// audit log: the dry run's event is its only row, so this is where a proposal's dry run is
+    /// found (POL-05). Read page by page until each is found or the log ends: dry runs of other
+    /// specs, however many, do not hide one.
+    async fn dry_runs(&self, tenant: &str, mut wanted: BTreeSet<&str>) -> anyhow::Result<HashMap<String, PolicyDryRunSummary>> {
+        let (mut out, mut before) = (HashMap::new(), None);
+        while !wanted.is_empty() {
+            let page = self.engine.store.audit_of_action(tenant, "policy.dry_run", before, EVENTS).await?;
+            for e in &page {
+                // Newest first: the first of a hash is the one that counts.
+                if !e.detail.get("spec_hash").and_then(Value::as_str).is_some_and(|h| wanted.contains(h)) {
+                    continue;
+                }
+                let mut d = e.detail.clone();
+                if let Some(o) = d.as_object_mut() {
+                    o.insert("at".into(), json!(e.at));
+                    o.insert("by".into(), json!(e.actor));
+                }
+                if let Ok(s) = serde_json::from_value::<PolicyDryRunSummary>(d) {
+                    wanted.remove(s.spec_hash.as_str());
+                    out.insert(s.spec_hash.clone(), s);
+                }
             }
-            // Newest first: the first of a hash is the one that counts.
-            if let Ok(s) = serde_json::from_value::<PolicyDryRunSummary>(d) {
-                out.entry(s.spec_hash.clone()).or_insert(s);
+            match page.last() {
+                Some(last) if page.len() == EVENTS => before = Some(last.id),
+                _ => break,
             }
         }
         Ok(out)
+    }
+
+    /// The newest dry run of each stored version whose spec has one.
+    pub(crate) async fn dry_runs_of(&self, tenant: &str, specs: &[memhouse_core::policy::PolicySpecRecord]) -> anyhow::Result<BTreeMap<u32, PolicyDryRunSummary>> {
+        let found = self.dry_runs(tenant, specs.iter().map(|r| r.spec_hash.as_str()).collect()).await?;
+        Ok(specs.iter().filter_map(|r| Some((r.version, found.get(&r.spec_hash)?.clone()))).collect())
     }
 
     /// Why a spec may not be approved for want of a recent dry run, where the configuration asks
@@ -1039,7 +1067,7 @@ impl Layers<'_> {
 
     /// The newest dry run of a spec, if it has one.
     pub async fn dry_run_of(&self, tenant: &str, spec_hash: &str) -> anyhow::Result<Option<PolicyDryRunSummary>> {
-        Ok(self.dry_runs(tenant).await?.remove(spec_hash))
+        Ok(self.dry_runs(tenant, BTreeSet::from([spec_hash])).await?.remove(spec_hash))
     }
 }
 
@@ -1327,6 +1355,19 @@ mod tests {
         // The other direction reads the other way round.
         let c = compare(&m, &marks, (&p, &refused), (&p, &verdict(|_| {})));
         assert_eq!(c.changes[0].2, "stored");
+    }
+
+    /// A type made private to its agent moves only the records that name no agent: the write
+    /// path leaves an agent the writer named as it is.
+    #[test]
+    fn a_record_that_names_its_agent_is_already_private() {
+        let p = policy("");
+        let (shared, private) = (verdict(|_| {}), verdict(|v| v.agent_private = true));
+        let mut m = record(MemoryKind::Semantic, "Ana lives in Lisbon.");
+        let changes = |m: &Memory, a, b| compare(m, &Marks::default(), (&p, a), (&p, b)).changes.len();
+        assert_eq!((changes(&m, &shared, &private), changes(&m, &private, &shared)), (1, 1));
+        m.scope.agent = Some("agent:bot".into());
+        assert_eq!((changes(&m, &shared, &private), changes(&m, &private, &shared)), (0, 1));
     }
 
     /// A label is checked before the kind, the kind before the length, the length before a
