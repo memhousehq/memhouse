@@ -742,7 +742,7 @@ impl Layers<'_> {
 
         // Writes: every record of the window, newest first, a batch at a time.
         let mut groups: BTreeMap<(&'static str, String, String), (usize, Vec<DryRunSample>)> = BTreeMap::new();
-        let mut sampled: HashMap<Uuid, Memory> = HashMap::new();
+        let mut sampled: BTreeSet<Uuid> = BTreeSet::new();
         let mut writes = DryRunWrites::default();
         let mut subjects: HashMap<String, usize> = HashMap::new();
         let mut before = None;
@@ -812,7 +812,7 @@ impl Layers<'_> {
                     g.0 += 1;
                     if g.1.len() < SAMPLE {
                         g.1.push(DryRunSample { id: m.id, kind: m.kind, content: None });
-                        sampled.insert(m.id, m.clone());
+                        sampled.insert(m.id);
                     }
                 }
             }
@@ -893,6 +893,15 @@ impl Layers<'_> {
         probes.truncate(max_probes);
         probes.extend(from_suites.into_iter().take(take_suite));
         probes.extend(recorded.into_iter().take(take_recorded));
+        // A probe reads as its own caller, which may be the operator, and a reranker is sent the
+        // text of what it finds. An authenticated caller does not set that off for records that it
+        // may not read itself: its probes keep the order of the search, under both policies.
+        if reader.is_some() && engine.cfg.rerank.enabled && engine.reranker.is_some() {
+            for p in &mut probes {
+                p.request.rerank = Some(false);
+            }
+            coverage.notes.push("the probes of a dry run asked for over the API are not reranked, as live recalls are; `memhouse-ee layers dry-run` reranks them".into());
+        }
         let (mut shown_queries, mut erased) = (false, 0usize);
         for (i, p) in probes.iter().enumerate() {
             if Instant::now() > deadline {
@@ -992,33 +1001,28 @@ impl Layers<'_> {
             self.gate_within(tenant, running.clone(), Arc::new(compiled.clone()), &suites, deadline, budget, quoted).await
         };
 
-        // A record is named to a caller that may read it; the counts are of all.
-        if reader.is_some() {
-            for change in writes.changes.iter_mut() {
-                let mut named = vec![];
-                for s in std::mem::take(&mut change.sample) {
-                    if let Some(m) = sampled.get(&s.id) {
-                        if may_show(tenant, reader, m).await? {
-                            named.push(s);
-                        }
-                    }
-                }
-                change.sample = named;
-            }
-        }
-        // Content, for a reader who may see it; listed in the audit event, which stands for
-        // the read (no `memory.get` event is written for each record).
+        // The sampled records as they are now: the probes and the gate took their time, and one
+        // that was erased meanwhile is neither named nor shown. A record is named to a caller
+        // that may read it; the counts are of all. Content is for a reader who may see it, and
+        // listed in the audit event, which stands for the read (no `memory.get` event is written
+        // for each record).
+        let ids: Vec<Uuid> = sampled.into_iter().collect();
+        let sampled: HashMap<Uuid, Memory> = engine.store.get_many(tenant, &ids).await?.into_iter().map(|m| (m.id, m)).collect();
         let mut shown: Vec<Uuid> = vec![];
-        if req.show_content {
-            for change in writes.changes.iter_mut() {
-                for s in change.sample.iter_mut() {
-                    let Some(m) = sampled.get(&s.id) else { continue };
-                    if may_show(tenant, reader, m).await? {
-                        s.content = Some(m.content.chars().take(SNIPPET).collect());
-                        shown.push(m.id);
-                    }
+        for change in writes.changes.iter_mut() {
+            let mut named = vec![];
+            for mut s in std::mem::take(&mut change.sample) {
+                let Some(m) = sampled.get(&s.id) else { continue };
+                if !may_show(tenant, reader, m).await? {
+                    continue;
                 }
+                if req.show_content {
+                    s.content = Some(m.content.chars().take(SNIPPET).collect());
+                    shown.push(m.id);
+                }
+                named.push(s);
             }
+            change.sample = named;
         }
         let outcome = match gate.status.as_str() {
             "failed" => DryRunOutcome::GateFailed,
@@ -1146,10 +1150,17 @@ impl Layers<'_> {
         Ok(out)
     }
 
-    /// The newest dry run of each stored version whose spec has one.
-    pub(crate) async fn dry_runs_of(&self, tenant: &str, specs: &[memhouse_core::policy::PolicySpecRecord]) -> anyhow::Result<BTreeMap<u32, PolicyDryRunSummary>> {
-        let found = self.dry_runs(tenant, specs.iter().map(|r| r.spec_hash.as_str()).collect()).await?;
-        Ok(specs.iter().filter_map(|r| Some((r.version, found.get(&r.spec_hash)?.clone()))).collect())
+    /// The newest dry run of each of these specs that has one, by spec hash, to be shown beside
+    /// them; and whether they could not be read. They only inform there, so a failed read is
+    /// logged and said, and does not fail what they are shown with.
+    pub(crate) async fn dry_runs_shown(&self, tenant: &str, specs: &[memhouse_core::policy::PolicySpecRecord]) -> (HashMap<String, PolicyDryRunSummary>, bool) {
+        match self.dry_runs(tenant, specs.iter().map(|r| r.spec_hash.as_str()).collect()).await {
+            Ok(found) => (found, false),
+            Err(e) => {
+                tracing::warn!("tenant {tenant}: the dry runs of its policy versions were not read: {e:#}");
+                (HashMap::new(), true)
+            }
+        }
     }
 
     /// Why a spec may not be approved for want of a recent dry run, where the configuration asks

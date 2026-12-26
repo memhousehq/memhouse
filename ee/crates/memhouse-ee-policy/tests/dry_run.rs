@@ -10,7 +10,7 @@ use memhouse_core::caller::Caller;
 use memhouse_core::config::ClassifierKind;
 use memhouse_core::eval::Suite;
 use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
-use memhouse_core::traits::{EmbedKind, Embedder};
+use memhouse_core::traits::{EmbedKind, Embedder, Reranker};
 use memhouse_core::types::{ForgetRequest, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, Scope};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_ee_policy::{layered, DryRunOutcome, LayerSpec, Layers, PolicyDryRun, PolicyDryRunRequest};
@@ -421,6 +421,93 @@ async fn a_recall_erased_meanwhile_is_not_asked_again() {
     assert_eq!((r.recall.sources.get("recorded"), r.recall.probes), (None, 1));
     assert!(r.coverage.skipped.iter().any(|s| s.contains("1 recorded recalls were erased")), "{:?}", r.coverage.skipped);
     assert!(!embedder.sent.lock().unwrap().iter().any(|t| t.contains(recorded)));
+}
+
+/// A sampled record that is erased while the dry run asks its probes is neither named nor shown.
+#[tokio::test]
+async fn a_record_erased_meanwhile_is_not_in_the_report() {
+    let operator = "Who signs for the harbour office?";
+    let dir = tempfile::tempdir().unwrap();
+    let embedder = Arc::new(Interrupted { inner: HashEmbedder::new(DIM), at: operator, engine: Mutex::new(None), sent: Mutex::new(vec![]) });
+    let e = engine_on(dir.path(), embedder.clone(), |_| {}).await;
+    let id = caller(&e, BOT).await.remember(write(MemoryKind::Document, "Ana keeps the lease of her office in the vault.", &[])).await.unwrap().id;
+    let candidate = spec("", "[memory_types]\nallowed = [\"semantic\", \"episodic\", \"working\"]");
+    let ask = |q: &str| PolicyDryRunRequest { queries: vec![q.into()], show_content: true, ..request(candidate.clone()) };
+    let r = Layers::of(&e).dry_run(T, &ask(operator), "cli:ada").await.unwrap();
+    assert_eq!((r.writes.changes[0].sample[0].id, r.writes.changes[0].sample[0].content.is_some()), (id, true));
+    *embedder.engine.lock().unwrap() = Some(e.clone());
+    // Another text, so that it is embedded and not taken from the cache.
+    let r = Layers::of(&e).dry_run(T, &ask(&format!("{operator} And since when?")), "cli:ada").await.unwrap();
+    assert!(embedder.engine.lock().unwrap().is_none(), "the erasure ran");
+    assert_eq!((r.writes.changes[0].count, r.writes.changes[0].sample.len()), (1, 0), "counted, as it was read");
+    assert!(audits(&e, "policy.dry_run").await.pop().unwrap().get("content_shown").is_none());
+}
+
+/// A reranker that keeps the order and notes the texts it was sent.
+#[derive(Default)]
+struct Noting(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl Reranker for Noting {
+    fn id(&self) -> &str {
+        "fake:noting"
+    }
+    async fn rerank(&self, _query: &str, docs: &[String]) -> anyhow::Result<Vec<f32>> {
+        self.0.lock().unwrap().extend(docs.iter().cloned());
+        Ok((0..docs.len()).map(|i| -(i as f32)).collect())
+    }
+}
+
+/// The probes of an authenticated caller's dry run send no record to a reranker, which the
+/// caller may not be able to read; the operator's do, as a live recall does.
+#[tokio::test]
+async fn a_callers_dry_run_sends_no_record_to_a_reranker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine_with(dir.path(), |cfg| cfg.rerank.enabled = true).await;
+    let reranker = Arc::new(Noting::default());
+    e.reranker = Some(reranker.clone());
+    let bot = caller(&e, BOT).await;
+    for text in ["The harbour office opens at nine.", "The harbour office closes at five."] {
+        bot.remember(write(MemoryKind::Semantic, text, &["hr"])).await.unwrap();
+    }
+    // Recorded, so that a probe of each source is asked.
+    recalled(&e, "When is the harbour office open?").await;
+    quiet().await;
+    let ask = PolicyDryRunRequest { queries: vec!["harbour office hours".into()], ..request(spec("", "[ranking]\ndefault_k = 1")) };
+    let sent = || std::mem::take(&mut *reranker.0.lock().unwrap()).len();
+    sent();
+    let mut p = Principal::new("admin:proposer", T, PrincipalKind::Admin, "test");
+    p.denied_labels = vec!["hr".into()];
+    let who = Identity { scopes: vec![perm::POLICY_PROPOSE.to_string()], principal: p, user: None, key_id: None, expires_at: None, via: Via::Key };
+    let r = Layers::dry_run_for(&e.caller(who), &ask).await.unwrap();
+    assert_eq!((r.recall.probes, r.recall.errors, sent()), (2, 0, 0));
+    assert!(r.recall.dropped > 0, "both records were found");
+    assert!(r.coverage.notes.iter().any(|n| n.contains("not reranked")));
+    let r = Layers::of(&e).dry_run(T, &ask, "cli:ada").await.unwrap();
+    assert!(sent() > 0 && !r.coverage.notes.iter().any(|n| n.contains("not reranked")));
+}
+
+/// The dry runs only inform where a version or a layer's status is read or proposed: an audit
+/// log that cannot be read is said there, and refuses only an approval that requires one.
+#[tokio::test]
+async fn unread_dry_runs_hide_no_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_with(dir.path(), |cfg| asks_for_one(cfg, "require_dry_run = true")).await;
+    let layers = Layers::of(&e);
+    layers.dry_run(T, &request(spec("", "[ranking]\nrecency_weight = 0.2")), "cli:ada").await.unwrap();
+    let raw = rusqlite::Connection::open(dir.path().join("memhouse.db")).unwrap();
+    raw.execute("UPDATE mh_audit SET at = 'broken' WHERE action = 'policy.dry_run'", []).unwrap();
+    assert!(layers.dry_run_of(T, "any").await.is_err(), "the log cannot be read");
+    for scope in ["", "team = \"support\""] {
+        let s = spec(scope, "[ranking]\nrecency_weight = 0.2");
+        let v = layers.propose(T, &s, "cli:ada", None).await.unwrap();
+        assert!(v.dry_run.is_none() && v.dry_runs_unread);
+        let version = v.record.version;
+        assert!(layers.version(T, version).await.unwrap().dry_runs_unread);
+        let status = layers.status(T, &s.layer()).await.unwrap();
+        assert!(status.dry_runs_unread && status.status.specs.iter().any(|r| r.version == version));
+        assert!(layers.approve(T, version, "Dana", false).await.is_err());
+    }
 }
 
 /// The recalls a dry run asks leave the live counters as they are, those inside the recall

@@ -3916,7 +3916,11 @@ hosted checks; what changed:
     what it says a layer refuses, redacts and no longer recalls is what happened once the layer was
     active. On SQLite: the decision classes, the bounds, whose content is shown, the required dry run.
   - **Not done, not verified.** Measured on no real tenant's traffic, and its cost on a large one is
-    not known. The benchmark guard was not run for this entry. The console has no page for it.
+    not known. The benchmark guard (tier 1) passed on 26 December on its second run: the first, on a
+    machine under heavy load, failed on the median SQL search times alone (18.3 and 15.9 ms). In the
+    second they were 13.5 ms on LongMemEval-S (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The
+    quality metrics and 127 of 127 governance checks were the same in both. The console has no page
+    for it.
     **Done** stays open: plain-language authoring (POL-02) remains.
 
 #### G25 — Economics, consolidation and re-embedding

@@ -49,6 +49,9 @@ pub struct LayerVersion {
     /// The newest dry run of this spec, if it has one: its window and totals (POL-05).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<PolicyDryRunSummary>,
+    /// The dry runs could not be read (the log says why): none shown here does not mean none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_runs_unread: bool,
 }
 
 /// A layer's policy: what runs for its callers, its versions and its activations.
@@ -64,6 +67,9 @@ pub struct LayeredStatus {
     /// The newest dry run of each version that has one, by version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dry_runs: BTreeMap<u32, PolicyDryRunSummary>,
+    /// The dry runs could not be read (the log says why): none shown here does not mean none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_runs_unread: bool,
 }
 
 /// Two policies of one layer to compare.
@@ -215,11 +221,9 @@ impl<'e> Layers<'e> {
         let record = self.engine.policy_source.propose(&proposal).await?;
         // The proposal is stored, and its dry run only informs: a failed read of the audit log
         // does not make the proposal a failed request, whose retry would store it twice.
-        let dry_run = self.dry_run_of(tenant, &record.spec_hash).await.unwrap_or_else(|e| {
-            tracing::warn!("tenant {tenant}: the dry run of proposed policy v{} was not read: {e:#}", record.version);
-            None
-        });
-        Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts, dry_run })
+        let (mut dry_runs, dry_runs_unread) = self.dry_runs_shown(tenant, std::slice::from_ref(&record)).await;
+        let dry_run = dry_runs.remove(&record.spec_hash);
+        Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts, dry_run, dry_runs_unread })
     }
 
     async fn record(&self, tenant: &str, version: u32) -> anyhow::Result<PolicySpecRecord> {
@@ -232,8 +236,9 @@ impl<'e> Layers<'e> {
         let record = self.record(tenant, version).await?;
         let spec = stored(&record)?;
         let check = self.layer_check(tenant, &spec, Some(version)).await?;
-        let dry_run = self.dry_run_of(tenant, &record.spec_hash).await?;
-        Ok(LayerVersion { layer: spec.layer().label(), record, conflicts: check.conflicts, dry_run })
+        let (mut dry_runs, dry_runs_unread) = self.dry_runs_shown(tenant, std::slice::from_ref(&record)).await;
+        let dry_run = dry_runs.remove(&record.spec_hash);
+        Ok(LayerVersion { layer: spec.layer().label(), record, conflicts: check.conflicts, dry_run, dry_runs_unread })
     }
 
     /// Approve a proposed version and activate it in its layer. `accept_conflicts`: the approver
@@ -467,19 +472,31 @@ impl<'e> Layers<'e> {
         Ok(PolicyDiff { from: from.version, to: to.version, changes: diff(&from.policy, &to.policy) })
     }
 
+    async fn dry_runs_by_version(&self, tenant: &str, specs: &[PolicySpecRecord]) -> (BTreeMap<u32, PolicyDryRunSummary>, bool) {
+        let (found, unread) = self.dry_runs_shown(tenant, specs).await;
+        (specs.iter().filter_map(|r| Some((r.version, found.get(&r.spec_hash)?.clone()))).collect(), unread)
+    }
+
     /// What runs for a layer's callers, its versions and its activations; for the tenant's policy
     /// also the layers under it.
     pub async fn status(&self, tenant: &str, layer: &Layer) -> anyhow::Result<LayeredStatus> {
         if *layer == Layer::Org {
             let status = self.engine.policy_status(tenant).await?;
-            return Ok(LayeredStatus { layer: layer.label(), dry_runs: self.dry_runs_of(tenant, &status.specs).await?, status, layers: self.layer_statuses(tenant).await? });
+            let (dry_runs, dry_runs_unread) = self.dry_runs_by_version(tenant, &status.specs).await;
+            return Ok(LayeredStatus { layer: layer.label(), status, layers: self.layer_statuses(tenant).await?, dry_runs, dry_runs_unread });
         }
         let history = self.engine.policy_source.history_in(tenant, &layer.key(), 50).await?;
         let active = history.first().and_then(|a| a.version);
         let specs: Vec<PolicySpecRecord> = self.engine.policy_source.specs(tenant).await?.into_iter().filter(|r| Layer::of_stored(&r.spec) == *layer).collect();
         let (running, warning) = self.layer_running(tenant, layer).await?;
-        let dry_runs = self.dry_runs_of(tenant, &specs).await?;
-        Ok(LayeredStatus { layer: layer.label(), status: PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history }, layers: vec![], dry_runs })
+        let (dry_runs, dry_runs_unread) = self.dry_runs_by_version(tenant, &specs).await;
+        Ok(LayeredStatus {
+            layer: layer.label(),
+            status: PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history },
+            layers: vec![],
+            dry_runs,
+            dry_runs_unread,
+        })
     }
 
     /// Compile a spec for its layer against the layers as they are active now (POL-06): what

@@ -125,7 +125,9 @@ A dry run reads only what the store already holds. It records nothing to feed it
 
 The probes go through the real recall path, so they embed each query with the configured
 embedder and rerank where reranking is on: with a remote embedder a dry run makes two embedding
-requests per probe. The gate's replays call what your write path is configured to call, as
+requests per probe. A dry run asked for over the API does not rerank its probes: a probe may read
+more than the caller who asked for it, and a remote reranker would be sent the text. The
+report's `notes` say so. The gate's replays call what your write path is configured to call, as
 they do at approval. `--no-gate` leaves the replays out.
 
 ## Layers
@@ -187,7 +189,8 @@ pass. `outcome` is `gate_failed` when the gate would refuse the candidate, else 
 | `gate` | `status` (`passed`, `failed`, `not_run`, `error`), `reason`, and the gate's `report` with every metric it compared |
 
 **Content.** The report holds ids and kinds, not text. `--show-content` adds the start of each
-sampled record. Over REST it needs `memory:read` beside `policy:propose`. A record is named there,
+sampled record. The sampled records are read again when the report is written, and one that was
+erased meanwhile is neither named nor shown. Over REST it needs `memory:read` beside `policy:propose`. A record is named there,
 by its id or its text, only if the caller's own access decision lets it read that record (its
 labels, kinds and scope), and a subject only if the caller named it or may read it: the counts are
 of all records, and `withheld` says how many ids a recall's difference leaves out. A caller with
@@ -209,7 +212,9 @@ dry run 3 h ago by cli:ada: 1840 records examined (13 not re-evaluable), 131 wou
 
 The dry run is found by the spec's hash, so it counts for a proposal made before or after it,
 and not for a spec that was edited since. It is not stored with the version: it is the dry
-run's audit event, read when the version is.
+run's audit event, read when the version is. If the events cannot be read, the version is shown
+all the same, with `dry_runs_unread: true` and a line that says so; an approval that requires a dry run
+is refused then.
 
 ## Requiring a dry run
 

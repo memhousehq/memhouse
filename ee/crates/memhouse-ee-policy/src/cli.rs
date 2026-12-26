@@ -177,8 +177,10 @@ fn age(secs: u64) -> String {
 }
 
 /// What an approver reads about a version's dry run.
-fn dry_run_line(d: Option<&PolicyDryRunSummary>) -> String {
+/// `unread`: the audit log, where dry runs are kept, could not be read.
+fn dry_run_line(d: Option<&PolicyDryRunSummary>, unread: bool) -> String {
     match d {
+        _ if unread => "the dry runs of this spec could not be read; the log says why".into(),
         Some(d) => format!("dry run {} ago by {}: {}", age(d.age_secs()), d.by, d.line()),
         None => "no dry run of this spec (`memhouse-ee layers dry-run FILE`)".into(),
     }
@@ -240,7 +242,7 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             }
         }
         LayersCmd::Status => {
-            let LayeredStatus { status: s, layers: under, dry_runs, .. } = layers.status(&tenant, &layer).await?;
+            let LayeredStatus { status: s, layers: under, dry_runs, dry_runs_unread, .. } = layers.status(&tenant, &layer).await?;
             let what = match &layer {
                 Layer::Org => format!("tenant {tenant}"),
                 l => format!("tenant {tenant}, layer {}", l.label()),
@@ -252,6 +254,9 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             }
             if let Some(w) = &s.warning {
                 println!("! {w}");
+            }
+            if dry_runs_unread {
+                println!("! {}", dry_run_line(None, true));
             }
             if !s.specs.is_empty() {
                 println!("\nversions:");
@@ -344,7 +349,7 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 println!("conflicts with other layers ({}):", r.conflicts.len());
                 print_conflicts(&r.conflicts);
             }
-            println!("{}", dry_run_line(r.dry_run.as_ref()));
+            println!("{}", dry_run_line(r.dry_run.as_ref(), r.dry_runs_unread));
             println!(
                 "Review it with `memhouse-ee layers show {0} --tenant {tenant}`; activate it with `memhouse-ee layers approve {0} --tenant {tenant} --approver <name>`",
                 r.record.version
@@ -357,7 +362,8 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             let own = Layer::of_stored(&r.spec);
             anyhow::ensure!(layer == Layer::Org || layer == own, "policy v{n} is not a version of the {} layer", layer.label());
             // What the approver is approving on: said before the approval, whatever it answers.
-            println!("{}", dry_run_line(layers.dry_run_of(&tenant, &r.spec_hash).await?.as_ref()));
+            let (dry_runs, unread) = layers.dry_runs_shown(&tenant, std::slice::from_ref(&r)).await;
+            println!("{}", dry_run_line(dry_runs.get(&r.spec_hash), unread));
             let c = layers.approve(&tenant, n, &approver, accept_conflicts).await?;
             println!("✓ v{n} approved by {approver} and active for tenant {tenant}{}: {}", of_layer(&own), c.version);
         }
@@ -377,11 +383,11 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             println!("✓ rolled back to {what} for tenant {tenant}{}: {}", of_layer(&layer), c.version);
         }
         LayersCmd::Show { version: v } => {
-            let LayerVersion { record: r, conflicts, dry_run, .. } = layers.version(&tenant, version(&v)?).await?;
+            let LayerVersion { record: r, conflicts, dry_run, dry_runs_unread, .. } = layers.version(&tenant, version(&v)?).await?;
             let spec: LayerSpec = serde_json::from_value(r.spec)?;
             let state = if r.status == SpecStatus::Approved { format!("approved by {}", r.approved_by.unwrap_or_default()) } else { "proposed".into() };
             println!("# v{}, {state}; proposed by {}{}", r.version, r.proposed_by, r.note.map(|n| format!(": {n}")).unwrap_or_default());
-            println!("# {}", dry_run_line(dry_run.as_ref()));
+            println!("# {}", dry_run_line(dry_run.as_ref(), dry_runs_unread));
             for c in &conflicts {
                 println!("# conflict now: {c}");
             }
