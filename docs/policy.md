@@ -419,7 +419,7 @@ time to live run instead of all of the policy's own (`[retention]`, and `retenti
 kept some memories longer than the policy's general rule. Memory past a shorter limit of the
 policy's own is kept meanwhile, but no longer than governance's retention allows. An expiry time
 that a record already carries, as working memory does, is not recomputed: governance's time to live
-counts for new writes, and a new write in a session extends that session's working memory as usual.
+counts for new writes.
 
 The same holds where a process meets a setting it does not know, because a newer one approved the
 policy: it leaves that setting out and runs the others. It can't apply a limit it does not know, so
