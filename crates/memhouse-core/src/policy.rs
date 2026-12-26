@@ -1287,13 +1287,17 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
         compile(&s, cfg, tenant, Some(version)).ok()
     };
     let all = spec.as_object()?;
-    const FIXED: [&str; 4] = ["format", "name", "description", "scope"];
+    const FIXED: [&str; 3] = ["format", "name", "scope"];
     let mut kept = Value::Object(all.iter().filter(|(k, _)| FIXED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
     let mut running = try_spec(&kept)?;
 
     let mut rest: Vec<(Vec<String>, Value)> = all.iter().filter(|(k, _)| !FIXED.contains(&k.as_str())).map(|(k, v)| (vec![k.clone()], v.clone())).collect();
     let gov = governance(cfg, tenant);
-    let governed = [("recall", "denied_labels", json!(gov.recall.denied_labels)), ("redaction", "categories", json!(gov.redaction.categories))];
+    let governed = [
+        ("recall", "denied_labels", json!(gov.recall.denied_labels)),
+        ("redaction", "categories", json!(gov.redaction.categories)),
+        ("write_gate", "untrusted_sources", json!(gov.write_gate.untrusted_sources)),
+    ];
     let mut names: Vec<String> = vec![];
     for (section, key, values) in &governed {
         let own = rest.iter_mut().find(|(p, _)| p[0] == *section).and_then(|(_, v)| v.get_mut(*key)).and_then(Value::as_array_mut);
@@ -1323,13 +1327,15 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
             }
             match &value {
                 Value::Object(m) if !m.is_empty() => rest.extend(m.iter().map(|(k, v)| ([path.clone(), vec![k.clone()]].concat(), v.clone()))),
-                // One by one, so that one unknown entry does not cost the others. Governance's own
-                // entries come first (`rest` is a stack): no list without them compiles.
+                // In halves, so that one unknown entry does not cost the others and a long list
+                // with few of them takes few tries. Governance's own entries come first (`rest`
+                // is a stack): no list without them compiles.
                 Value::Array(a) if a.len() > 1 => {
-                    let first = governed.iter().find(|(s, k, v)| path[..] == [s.to_string(), k.to_string()] && *v != value).map(|(_, _, v)| v);
-                    let is_first = |v: &Value| first.and_then(Value::as_array).is_some_and(|f| f.contains(v));
-                    rest.extend(a.iter().filter(|v| !is_first(v)).map(|v| (path.clone(), json!([v]))));
-                    rest.extend(first.filter(|f| f.as_array().is_some_and(|f| !f.is_empty())).map(|f| (path.clone(), f.clone())));
+                    let first = governed.iter().find(|(s, k, _)| path[..] == [s.to_string(), k.to_string()]).and_then(|(_, _, v)| v.as_array());
+                    let (own, others): (Vec<_>, Vec<_>) = a.iter().cloned().partition(|v| first.is_some_and(|f| f.contains(v)));
+                    let (later, sooner) = if own.is_empty() || others.is_empty() { (a[a.len() / 2..].to_vec(), a[..a.len() / 2].to_vec()) } else { (others, own) };
+                    rest.push((path.clone(), json!(later)));
+                    rest.push((path, json!(sooner)));
                 }
                 _ => failed.push((path, value)),
             }
@@ -1758,21 +1764,23 @@ impl Engine {
     /// The policy that runs for a tenant whose active spec is `active` (`None`: no spec is
     /// active, and the default policy runs): that spec compiled under the current governance.
     /// Where it no longer compiles, the settings that do still run ([`compile_kept`]) and
-    /// governance's values stand in for the others, which are logged as an error.
+    /// governance's values stand in for the others, which are logged as an error. An engine with
+    /// [`PolicyLayers`] runs the default policy then: its callers run what the layers are merged
+    /// over, and the status and the gate must not show another policy than that.
     pub(crate) fn policy_running(&self, tenant: &str, active: Option<&PolicySpecRecord>) -> CompiledPolicy {
         match active {
             None => default_policy(&self.cfg, tenant),
             Some(r) => match self.compile_record(r) {
                 Ok(c) => c,
                 Err(e) => {
-                    let kept = if layer_key_of(&r.spec).is_empty() { compile_kept(&r.spec, &self.cfg, tenant, r.version) } else { None };
+                    let kept = if layer_key_of(&r.spec).is_empty() && self.policy_layers.is_none() { compile_kept(&r.spec, &self.cfg, tenant, r.version) } else { None };
                     match kept {
                         Some(p) => {
                             tracing::error!("tenant {tenant}: active policy v{} does not compile here, so it runs without {}: {e:#}", r.version, p.left_out.join(", "));
                             p
                         }
                         None => {
-                            tracing::error!("tenant {tenant}: active policy v{} can't be read here, so the default policy runs: {e:#}", r.version);
+                            tracing::error!("tenant {tenant}: active policy v{} does not compile here, so the default policy runs: {e:#}", r.version);
                             default_policy(&self.cfg, tenant)
                         }
                     }
@@ -2012,19 +2020,31 @@ impl Engine {
 
     /// The tenant's running policy (read from the store now, not the cache), specs and history.
     pub async fn policy_status(&self, tenant: &str) -> anyhow::Result<PolicyStatus> {
-        self.policies.invalidate(tenant);
-        let running = (*self.policy_for(tenant).await?).clone();
-        let history = self.policy_source.history(tenant, 50).await?;
-        let active = history.first().and_then(|a| a.version);
+        // The policy and the history are two reads: with an activation between them they are read
+        // again, so that a warning names the version it is about.
+        let mut tries = 0;
+        let (running, history, active, runs) = loop {
+            self.policies.invalidate(tenant);
+            let running = (*self.policy_for(tenant).await?).clone();
+            let history = self.policy_source.history(tenant, 50).await?;
+            let active = history.first().and_then(|a| a.version);
+            let runs = running.policy.spec.as_ref().and_then(|s| s.version);
+            tries += 1;
+            if runs == active || tries == 3 {
+                break (running, history, active, runs);
+            }
+        };
         let warning = active.and_then(|n| {
+            if runs.is_some_and(|r| r != n) {
+                return Some(format!("v{n} was activated while this was read; ask again"));
+            }
             if !running.left_out.is_empty() {
                 let left = running.left_out.join(", ");
                 return Some(format!(
                     "v{n} is active but no longer compiles under the current governance or this version, so it runs without {left}; roll back or propose a new version"
                 ));
             }
-            let runs = running.policy.spec.as_ref().and_then(|s| s.version) == Some(n);
-            (!runs).then(|| format!("v{n} is active but can't be read, so the default policy runs; roll back or propose a new version"))
+            runs.is_none().then(|| format!("v{n} is active but does not compile here, so the default policy runs; roll back or propose a new version"))
         });
         let specs = self.policy_source.specs(tenant).await?.into_iter().filter(|r| layer_key_of(&r.spec).is_empty()).collect();
         Ok(PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history })
@@ -2128,6 +2148,18 @@ mod tests {
         // Governance's entries alone were missing: said too, as the policy is not run as written.
         let p = kept(base(json!({ "recall": { "denied_labels": ["legal"] } })), &strict).unwrap();
         assert!(p.left_out.len() == 1 && p.left_out[0].starts_with("recall.denied_labels as written"), "{:?}", p.left_out);
+
+        // Patterns of sources that are not trusted: governance's join the spec's.
+        let mut cfg = Config::default();
+        cfg.governance.untrusted_sources = vec!["web:*".into()];
+        let p = kept(base(json!({ "description": 1, "write_gate": { "untrusted_sources": ["import:forum"] } })), &cfg).unwrap();
+        assert_eq!(p.policy.write_gate.untrusted_sources, ["import:forum", "web:*"]);
+        assert!(p.left_out.contains(&"description".to_string()), "{:?}", p.left_out);
+        // A long list loses one entry, not the others.
+        let scopes: Vec<Value> =
+            (0..300).map(|i| json!({ "level": "user", "value": format!("u{i}"), "kind": "semantic", "days": if i == 170 { json!("x") } else { json!(30) } })).collect();
+        let p = kept(base(json!({ "retention": { "scopes": scopes } })), &cfg).unwrap();
+        assert_eq!((p.policy.retention.scopes.len(), p.left_out), (299, vec!["retention.scopes".to_string()]));
 
         // A spec for another tenant or of another format is no policy of this tenant.
         assert!(kept(json!({ "format": 1, "name": "t", "scope": { "tenant": "other" } }), &cfg).is_none());

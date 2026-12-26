@@ -24,7 +24,7 @@ const CHECKS: [(&str, &str, &str); 4] = [
     (
         "policy_precedence",
         "POL-04 / PR-1",
-        "30 behaviour policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with reasons, and are refused and audited; an approved policy that governance later outranks stops running",
+        "30 behaviour policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with reasons, and are refused and audited; a setting that governance later outranks stops running and the rest of its approved policy stays",
     ),
     (
         "policy_approval",
@@ -168,8 +168,9 @@ async fn precedence(e: &Engine, db: &Db) -> anyhow::Result<Outcome> {
     if under_strict.warning.as_deref().is_none_or(|w| !w.contains("retention.episodic_days")) || runs.retention.episodic_days != 90 {
         problems.push(format!("an outranked setting kept running or no warning names it: {} days (warning {:?})", runs.retention.episodic_days, under_strict.warning));
     }
-    if runs.recall.denied_labels != ["hr", "legal"] {
-        problems.push(format!("a policy with one outranked setting lost its other limits: denied labels {:?}", runs.recall.denied_labels));
+    if runs.recall.denied_labels != ["hr", "legal"] || (runs.ranking.recency_weight - 0.4).abs() > 1e-6 {
+        problems
+            .push(format!("a policy with one outranked setting lost its others: denied labels {:?}, recency weight {}", runs.recall.denied_labels, runs.ranking.recency_weight));
     }
     if strict.policy_rollback(later, Some(PolicyTarget::Version(p.version)), "Dana Reviewer").await.is_ok() {
         problems.push("rolling back to an outranked policy was accepted".into());

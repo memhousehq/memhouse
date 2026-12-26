@@ -411,7 +411,7 @@ Governance can change after a policy was approved, for example when an operator 
 settings that loosen it stop running and governance's values run instead, because governance always
 wins. The policy's other settings go on, so it does not lose the labels it denies or the kinds it
 refuses because of one outranked value. Where a list lacks an entry governance requires
-(`denied_labels`, `categories`), the entry is added.
+(`denied_labels`, `categories`, `untrusted_sources`), the entry is added.
 
 The same holds where a process meets a setting it does not know, because a newer one approved the
 policy: it leaves that setting out and runs the others. It can't apply a limit it does not know, so
@@ -421,7 +421,8 @@ The engine logs an error, and `memhouse policy status` and `GET /v1/policies` sh
 name what is left out. Propose a new version, or roll back to one that compiles. Approving a spec
 that does not compile whole, or rolling back to one, is refused. A policy whose name, format or
 scope can't be read does not run at all, and the default policy runs. Builds from before 26 December
-2026 run the default policy in every one of these cases.
+2026, and builds with [policy layers](#limits-of-v1), run the default policy in every one of these
+cases.
 
 ## Limits of v1
 
