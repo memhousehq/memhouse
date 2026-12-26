@@ -1,0 +1,34 @@
+[package]
+name = "memhouse-ee-policy"
+description = "Layered policies for MemHouse: a tenant's policy with a layer per team and per agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+memhouse-core.workspace = true
+memhouse-server.workspace = true
+memhouse-cli.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+memhouse-store-sqlite.workspace = true
+memhouse-store-postgres.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+memhouse-conformance = { path = "../../../crates/memhouse-conformance" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres"] }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

@@ -106,7 +106,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny
       - name: one version in every place, and it is the tag's
@@ -147,6 +147,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+      # As in CI: what is built here can't reach into the commercial directory (ADR 0009).
+      - name: remove ee/
+        run: rm -rf ee
       - name: build
         run: cargo build --release --locked -p memhouse-cli
       - name: no newer glibc than 2.39 (Linux)
@@ -190,7 +193,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -199,6 +202,9 @@ jobs:
           pipx install "uv==$UV_VERSION"
           npm install --global "pnpm@$PNPM_VERSION"
           uv --version && pnpm --version
+      # As in CI: what is built here can't reach into the commercial directory (ADR 0009).
+      - name: remove ee/
+        run: rm -rf ee
       - name: Python wheel
         working-directory: bindings/python
         env:
@@ -255,7 +261,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -265,6 +271,9 @@ jobs:
           npm install --global "pnpm@$PNPM_VERSION"
           scripts/release/tools.sh "$RUNNER_TEMP/tools" helm shellcheck
           echo "$RUNNER_TEMP/tools" >>"$GITHUB_PATH"
+      # As in CI: what is built here can't reach into the commercial directory (ADR 0009).
+      - name: remove ee/
+        run: rm -rf ee
       # Packs the nine crates and builds each from its packed form, the later ones against
       # the earlier ones' packages: what `cargo publish` uploads, in its order.
       - name: crates
@@ -378,7 +387,7 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.commit }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
@@ -420,6 +429,9 @@ jobs:
           export PATH="$RUNNER_TEMP/tools:$PATH"
           scripts/release/sbom.sh source dist
           scripts/release/sbom.sh image "image/memhouse-$VERSION-image.oci.tar" dist
+      # ADR 0009: the release is the open source part alone.
+      - name: nothing from ee/ in the artefacts
+        run: scripts/release/open_source_only.py dist image
       - name: Homebrew formula, checksums, completeness
         run: |
           # The formula is written from the archives' checksums, so SHA256SUMS is made first,
@@ -660,6 +672,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+      # What is uploaded is packed here again, from the same tree as the packages the build job
+      # checked: without ee/, and read by the same check before the first upload.
+      - name: remove ee/
+        run: rm -rf ee
+      - name: the crates hold nothing from ee/
+        run: |
+          cargo package --workspace --exclude xtask --exclude memhouse-lite-python --exclude memhouse-lite-node --locked --no-verify
+          scripts/release/open_source_only.py target/package/*.crate
       - name: publish
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -721,7 +741,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -827,7 +847,7 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: tar -xzf "dist/memhouse-docs-$VERSION.tar.gz" -C "$RUNNER_TEMP"
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: ${{ runner.temp }}/site
       - id: deploy

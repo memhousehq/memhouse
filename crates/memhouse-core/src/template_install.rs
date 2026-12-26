@@ -28,7 +28,7 @@
 use crate::error;
 use crate::eval::{StoredSuite, Suite};
 use crate::intake::AuditEntry;
-use crate::policy::{compile, violations_error, PolicyActivation, PolicyTarget};
+use crate::policy::{compile, violations_error, PolicyActivation, PolicySpec, PolicyTarget};
 use crate::template_pkg::{Manifest, Package, Registry, Trust, Version};
 use crate::templates::Template;
 use crate::Engine;
@@ -163,7 +163,7 @@ impl PolicyBase {
 /// written: one store transaction ([`crate::Store::template_commit`]).
 ///
 /// Under the tenant's lock the store checks, in this order, `if_active`, `if_policy`,
-/// `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `gate_replays`, `suites_delete`, `suites_put`,
+/// `if_layers`, `if_suites` and `if_gate_suites`, and then writes, in this order: `policy`, `gate_replays`, `suites_delete`, `suites_put`,
 /// `retire`, `revive`, `insert`, `audit`. A condition that does not hold is a conflict that
 /// names it; so is a `retire` or `revive` that finds its row in another state, a policy
 /// version number that was taken meanwhile, and a second active install for the tenant,
@@ -179,6 +179,9 @@ pub struct TemplateCommit {
     /// runs): both its id and its version must still be the last one's. It is what the
     /// regression gate compared the command's policy with.
     pub if_policy: Option<PolicyBase>,
+    /// When set: the last activation of every layer of the tenant that has a version active, as
+    /// the command's policy was checked against them (POL-06, [`crate::policy::UnderCheck`]).
+    pub if_layers: Option<Vec<(String, PolicyBase)>>,
     /// What the tenant has registered under a suite name: the suite's hash, or `None` for
     /// no suite. One entry for every name of `suites_delete` and `suites_put`, and for
     /// every suite the command reports as kept.
@@ -212,6 +215,7 @@ impl TemplateCommit {
             by: by.to_string(),
             if_active: None,
             if_policy: None,
+            if_layers: None,
             if_suites: vec![],
             if_gate_suites: None,
             gate_replays: vec![],
@@ -568,6 +572,13 @@ fn suites_by_name(registered: &[StoredSuite]) -> HashMap<String, String> {
     registered.iter().map(|s| (s.name.clone(), s.hash.clone())).collect()
 }
 
+/// The stored spec of a version a rollback goes back to; none for the default policy.
+async fn spec_of(engine: &Engine, tenant: &str, target: PolicyTarget) -> anyhow::Result<Option<PolicySpec>> {
+    let PolicyTarget::Version(n) = target else { return Ok(None) };
+    let rec = engine.policy_source.spec(tenant, n).await?.ok_or_else(|| error::not_found(format!("policy v{n} not found")))?;
+    Ok(Some(serde_json::from_value(rec.spec)?))
+}
+
 impl Engine {
     /// The template installed for a tenant now, if one is.
     pub async fn template_active(&self, tenant: &str) -> anyhow::Result<Option<TemplateInstall>> {
@@ -630,7 +641,7 @@ impl Engine {
     pub async fn template_commit(&self, plan: TemplatePlan) -> anyhow::Result<TemplateResult> {
         self.store.template_commit(&plan.commit).await?;
         // Only now: the commit may have activated a policy.
-        self.policies.invalidate(&plan.commit.tenant);
+        self.policy_activated(&plan.commit.tenant);
         Ok(plan.result)
     }
 
@@ -808,6 +819,18 @@ impl Engine {
                             return Err(e);
                         }
                     };
+                    // A policy that makes settings of the layers under it void is approved only by
+                    // someone who was shown them and said so, which an install cannot be (POL-06).
+                    if let Some(under) = self.check_under(tenant, Some(spec)).await? {
+                        if !under.overridden.is_empty() {
+                            self.template_refused(tenant, by, package, "overrides_lower_layers", json!({ "conflicts": under.audit })).await;
+                            return Err(error::conflict(format!(
+                                "the policy of template package {label} is not approved: {}\nChange those layers, then install: an install cannot accept what it overrides",
+                                crate::policy::overrides_text(&under.overridden)
+                            )));
+                        }
+                        commit.if_layers = Some(under.layers);
+                    }
                     // Recorded before a replay can stamp a record with its version; a
                     // compiled body is kept by its content and is no state of the tenant.
                     self.store.policy_put(&compiled.line()).await?;
@@ -945,7 +968,17 @@ impl Engine {
                     .await
                     .map_err(|e| error::invalid(format!("the policy a rollback of {} goes back to no longer compiles under the current governance: {e:#}", current.label())))?;
                 self.store.policy_put(&compiled.line()).await?;
-                commit.audit.push(event(by, "policy.rollback", json!({ "from": running, "to": target.version(), "compiled": compiled.version })));
+                let mut detail = json!({ "from": running, "to": target.version(), "compiled": compiled.version });
+                // As any rollback (POL-06): not held up by what it overrides in the layers under
+                // the policy, which its audit event names.
+                let spec = spec_of(self, tenant, target).await?;
+                if let Some(under) = self.check_under(tenant, spec.as_ref()).await? {
+                    if !under.overridden.is_empty() {
+                        detail["overridden"] = under.audit;
+                    }
+                    commit.if_layers = Some(under.layers);
+                }
+                commit.audit.push(event(by, "policy.rollback", detail));
                 commit.policy = Some(PolicyWrite::Activate { version: target.version(), compiled: compiled.version });
                 ("rolled_back", target.version())
             }

@@ -256,9 +256,28 @@ pub(crate) fn policy_propose_in(
     spec.ok_or_else(|| anyhow::anyhow!("the proposed policy was not stored"))
 }
 
-/// Mark a `proposed` version approved and activate it; false, with nothing written, if it
-/// was not `proposed`. In the caller's transaction.
-pub(crate) fn policy_approve_in(c: &Connection, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+/// Whether a version of the tenant is stored, and an error if its spec is for another layer
+/// than `layer` (POL-06: a spec belongs to one layer, by its `scope`, and is approved and
+/// activated only there). The spec is read in the caller's transaction, by the derivation
+/// the engine uses.
+fn spec_in_layer(c: &Connection, tenant: &str, layer: &str, version: u32) -> anyhow::Result<bool> {
+    let Some(spec) = first(c, "SELECT spec FROM mh_policy_spec WHERE tenant = ?1 AND version = ?2", params![tenant, version], |r| value(&r.get::<_, String>(0)?))? else {
+        return Ok(false);
+    };
+    let own = memhouse_core::policy::layer_key_of(&spec);
+    if own != layer {
+        return Err(memhouse_core::policy::wrong_layer(version, &own, layer));
+    }
+    Ok(true)
+}
+
+/// Mark a `proposed` version approved and activate it in a layer (the empty key: the
+/// tenant-wide policy); false, with nothing written, if it was not `proposed`. A version
+/// whose spec is for another layer is an error. In the caller's transaction.
+pub(crate) fn policy_approve_in(c: &Connection, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    if !spec_in_layer(c, tenant, layer, version)? {
+        return Ok(false);
+    }
     let now = now();
     let n = exec(
         c,
@@ -270,28 +289,88 @@ pub(crate) fn policy_approve_in(c: &Connection, tenant: &str, version: u32, appr
     }
     exec(
         c,
-        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at) VALUES (?1, ?2, ?3, 'approve', ?4, ?5)",
-        params![tenant, version, compiled, approver, now],
+        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, 'approve', ?4, ?5, ?6)",
+        params![tenant, version, compiled, approver, now, layer],
     )?;
     Ok(true)
 }
 
-/// Activate an approved version, or the default policy (`None`). The error of a version that
-/// is not approved is the guard's own: the caller explains it (`SqliteStore::explain`).
-pub(crate) fn policy_activate_in(c: &Connection, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+/// Activate an approved version in a layer, or nothing (`None`: the default policy for the
+/// tenant-wide layer). The error of a version that is not approved is the guard's own: the
+/// caller explains it (`SqliteStore::explain`). A version whose spec is for another layer is
+/// an error; activating nothing names no spec.
+pub(crate) fn policy_activate_in(c: &Connection, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    if let Some(v) = version {
+        spec_in_layer(c, tenant, layer, v)?;
+    }
     exec(
         c,
-        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![tenant, version, compiled, action, by, now()],
+        "INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, at, layer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![tenant, version, compiled, action, by, now(), layer],
     )?;
     Ok(())
 }
 
-/// The tenant's last activation, its id and the version it activated (`None` for the
-/// default policy); `None` for a tenant with no activation. (A stored number that is no
-/// version is an error of the read, not another version.)
+/// Each layer's last activation, its id and the version it activated, by layer key (the
+/// empty key: the tenant-wide policy), in key order, for the layers that have a version
+/// active: a layer whose last activation activated nothing (the default policy, or no
+/// layer) is left out, as is one with no activation.
+pub(crate) fn policy_active_bases_in(c: &Connection, tenant: &str) -> anyhow::Result<Vec<(String, memhouse_core::template_install::PolicyBase)>> {
+    rows(
+        c,
+        "SELECT layer, id, version FROM mh_policy_activation WHERE tenant = ?1 AND version IS NOT NULL \
+         AND id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY layer",
+        [tenant],
+        |r| Ok((r.get(0)?, memhouse_core::template_install::PolicyBase { activation: r.get(1)?, version: Some(r.get::<_, u32>(2)?) })),
+    )
+}
+
+/// The team of a principal of the tenant as stored (`None`: no such principal of the
+/// tenant, or it has no team), for a commit's `if_teams`.
+pub(crate) fn principal_team_in(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<Option<String>> {
+    Ok(first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [id, tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?.flatten())
+}
+
+/// Refuse a write whose caller was judged by other teams than the ones stored now, read in the
+/// write's own transaction.
+fn teams_hold_in(c: &Connection, tenant: &str, held: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+    for h in held {
+        let stored = first(c, "SELECT team FROM mh_principal WHERE id = ?1 AND tenant = ?2", [h.principal.as_str(), tenant], |r| Ok(r.get::<_, Option<String>>(0)?))?;
+        if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+            return Err(memhouse_core::policy::team_changed(&h.principal));
+        }
+    }
+    Ok(())
+}
+
+fn key_put_in(c: &Connection, k: &ApiKey) -> anyhow::Result<()> {
+    exec(
+        c,
+        "INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![k.id, k.principal_id, k.hash, json(&k.scopes)?, k.expires_at.map(us), k.revoked_at.map(us), us(k.created_at), k.created_by],
+    )?;
+    Ok(())
+}
+
+fn key_end_in(c: &Connection, id: &str, expire_at: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
+    let n = match expire_at {
+        None => exec(c, "UPDATE mh_api_key SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![id, now()])?,
+        Some(t) => exec(c, "UPDATE mh_api_key SET expires_at = min(COALESCE(expires_at, ?3), ?2) WHERE id = ?1 AND revoked_at IS NULL", params![id, us(t), FOREVER])?,
+    };
+    Ok(n > 0)
+}
+
+/// The last activation of the tenant-wide policy (the org layer), its id and the version
+/// it activated (`None` for the default policy); `None` for a tenant with no such
+/// activation. (A stored number that is no version is an error of the read, not another
+/// version.)
 pub(crate) fn policy_base_in(c: &Connection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
-    first(c, "SELECT id, version FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT 1", [tenant], |r| {
+    policy_last_in(c, tenant, "")
+}
+
+/// The last activation of one layer, as [`policy_base_in`] reads the tenant-wide one's.
+pub(crate) fn policy_last_in(c: &Connection, tenant: &str, layer: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    first(c, "SELECT id, version FROM mh_policy_activation WHERE tenant = ?1 AND layer = ?2 ORDER BY id DESC LIMIT 1", [tenant, layer], |r| {
         Ok(memhouse_core::template_install::PolicyBase { activation: r.get(0)?, version: r.get::<_, Option<u32>>(1)? })
     })
 }
@@ -322,6 +401,17 @@ pub(crate) fn suite_delete_in(c: &Connection, tenant: &str, name: &str) -> anyho
 /// The hash of the suite a tenant has registered under a name, if it has one.
 pub(crate) fn suite_hash_in(c: &Connection, tenant: &str, name: &str) -> anyhow::Result<Option<String>> {
     first(c, "SELECT hash FROM mh_eval_suite WHERE tenant = ?1 AND name = ?2", [tenant, name], |r| Ok(r.get(0)?))
+}
+
+/// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
+/// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
+/// same field in its own audit event, which `mh_audit_reject_idx` finds by the record. `detail` is compact JSON
+/// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
+macro_rules! not_for_now {
+    () => {
+        "NOT (status = 'rejected' AND json_extract(metadata, '$.rejected_for') IS NOT NULL AND EXISTS (\
+               SELECT 1 FROM mh_audit a WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
+    };
 }
 
 #[async_trait]
@@ -718,8 +808,12 @@ impl Store for SqliteStore {
         // Ordered, as in the Postgres store: the live record, not whichever row comes first.
         first(
             &self.read(),
-            "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' \
-             ORDER BY CASE status WHEN 'committed' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1",
+            concat!(
+                "SELECT id FROM mh_memory m WHERE tenant = ?1 AND subject = ?2 AND content_hash = ?3 AND status <> 'superseded' AND ",
+                not_for_now!(),
+                " \
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1"
+            ),
             [tenant, subject, hash],
             |r| uuid_of(&r.get::<_, String>(0)?),
         )
@@ -732,7 +826,7 @@ impl Store for SqliteStore {
         }
         Ok(rows(
             &self.read(),
-            "SELECT content_hash FROM mh_memory WHERE tenant = ?1 AND subject = ?2 AND content_hash IN (SELECT value FROM json_each(?3))",
+            concat!("SELECT content_hash FROM mh_memory m WHERE tenant = ?1 AND subject = ?2 AND content_hash IN (SELECT value FROM json_each(?3)) AND ", not_for_now!()),
             params![tenant, subject, json(hashes)?],
             |r| Ok(r.get::<_, String>(0)?),
         )?
@@ -1179,12 +1273,14 @@ impl Store for SqliteStore {
     }
 
     async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
-        // The newest replay that did not belong to a failed gate (`gate_passed` absent or true).
+        // The newest replay that did not belong to a failed gate (`gate_passed` absent or true)
+        // and did not run under a policy merged from several layers (POL-06).
         first(
             &self.conn(),
             "SELECT run FROM mh_eval_run WHERE tenant = ?1 AND suite = ?2 AND suite_hash = ?3 AND json_extract(run, '$.gate_passed') IS NOT 0 \
-             AND coalesce(json_extract(run, '$.fingerprint.scoring'), 0) = ?4 ORDER BY created_at DESC, id DESC LIMIT 1",
-            params![tenant, suite, suite_hash, scoring],
+             AND coalesce(json_extract(run, '$.fingerprint.scoring'), 0) = ?4 \
+             AND substr(policy_version, 1, length(?5)) <> ?5 ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![tenant, suite, suite_hash, scoring, memhouse_core::policy::LAYERED_PREFIX],
             |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?),
         )
     }
@@ -1745,10 +1841,14 @@ impl Store for SqliteStore {
         first(&self.conn(), "SELECT body FROM mh_policy WHERE version = ?1", [version], |r| value(&r.get::<_, String>(0)?))
     }
 
-    async fn policy_propose(&self, tenant: &str, name: &str, spec: &serde_json::Value, spec_hash: &str, by: &str, note: Option<&str>) -> anyhow::Result<PolicySpecRecord> {
+    async fn policy_propose_commit(&self, p: &memhouse_core::policy::PolicyProposal) -> anyhow::Result<PolicySpecRecord> {
         let mut c = self.conn();
+        // The version and its audit events, or neither: an error drops the transaction.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let spec = policy_propose_in(&tx, tenant, name, spec, spec_hash, by, note)?;
+        let spec = policy_propose_in(&tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref())?;
+        for a in p.audit_for(spec.version) {
+            audit_in(&tx, &a.actor, &a.action, &p.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        }
         tx.commit()?;
         Ok(spec)
     }
@@ -1761,33 +1861,61 @@ impl Store for SqliteStore {
         rows(&self.conn(), &format!("SELECT {SPEC_COLS} FROM mh_policy_spec WHERE tenant = ?1 ORDER BY version"), [tenant], spec_of)
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
-        let mut c = self.conn();
-        // The write lock from the first statement: nothing changes between the conditions and
-        // the approval.
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(gate) = gate {
+    async fn policy_commit(&self, c: &memhouse_core::policy::PolicyCommit) -> anyhow::Result<bool> {
+        use memhouse_core::policy::LayerChange;
+        let tenant = c.tenant.as_str();
+        let mut conn = self.conn();
+        // The write lock from the first statement, as `template_commit` takes it: the
+        // conditions are read and the rows written with no other write in between, and an
+        // error (a failed audit insert included) drops the transaction with all of it.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Under the lock, which every suite and policy write takes: nothing changes between what
+        // the regression gate read and the approval.
+        if let (Some(gate), LayerChange::Approve { version }) = (&c.gate, &c.change) {
             let now: Vec<(String, String)> = rows(&tx, "SELECT name, hash FROM mh_eval_suite WHERE tenant = ?1", [tenant], |r| Ok((r.get(0)?, r.get(1)?)))?;
             if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
-                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+                return Err(memhouse_core::policy::gate_inputs_changed(*version, "the set of the tenant's registered suites"));
             }
             if let Some(base) = gate.compared_with {
                 if policy_base_in(&tx, tenant)? != base {
-                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                    return Err(memhouse_core::policy::gate_inputs_changed(*version, "the running policy"));
                 }
             }
         }
-        if !policy_approve_in(&tx, tenant, version, approver, compiled)? {
-            return Ok(false);
+        if let Some(expected) = &c.if_last {
+            let last = policy_last_in(&tx, tenant, &c.layer)?;
+            if last != *expected {
+                return Err(memhouse_core::policy::activation_changed(&c.layer, last));
+            }
         }
-        gate_passed_in(&tx, tenant, gate.map_or(&[], |g| &g.replays))?;
+        if let Some(expected) = &c.if_layers {
+            if !memhouse_core::policy::same_layers(expected, &policy_active_bases_in(&tx, tenant)?) {
+                return Err(memhouse_core::policy::layers_changed());
+            }
+        }
+        // The agents' teams, read again here. This connection holds the database's one
+        // write lock from the transaction's first statement, so no principal update can
+        // land between this read and the commit: the read is of the team the activation
+        // is written under.
+        for (principal, expected) in &c.if_teams {
+            if !memhouse_core::policy::team_is(principal_team_in(&tx, tenant, principal)?.as_deref(), expected.as_deref()) {
+                return Err(memhouse_core::policy::team_changed(principal));
+            }
+        }
+        match &c.change {
+            LayerChange::Approve { version } => {
+                if !policy_approve_in(&tx, tenant, &c.layer, *version, &c.by, &c.compiled)? {
+                    return Ok(false);
+                }
+            }
+            LayerChange::Activate { version, action } => policy_activate_in(&tx, tenant, &c.layer, *version, &c.compiled, action, &c.by).map_err(|e| self.explain(&tx, e))?,
+        }
+        for a in &c.audit {
+            audit_in(&tx, &a.actor, &a.action, tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        }
+        gate_passed_in(&tx, tenant, c.gate.as_ref().map_or(&[], |g| &g.replays))?;
         tx.commit()?;
         Ok(true)
-    }
-
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        let c = self.conn();
-        policy_activate_in(&c, tenant, version, compiled, action, by).map_err(|e| self.explain(&c, e))
     }
 
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
@@ -1795,7 +1923,7 @@ impl Store for SqliteStore {
         first(
             &self.conn(),
             &format!(
-                "SELECT {cols} FROM (SELECT version FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT 1) a \
+                "SELECT {cols} FROM (SELECT version FROM mh_policy_activation WHERE tenant = ?1 AND layer = '' ORDER BY id DESC LIMIT 1) a \
                  JOIN mh_policy_spec s ON s.tenant = ?1 AND s.version = a.version"
             ),
             [tenant],
@@ -1803,11 +1931,26 @@ impl Store for SqliteStore {
         )
     }
 
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+    async fn policy_active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        // The last activation of each layer, with its id, and the spec it activated, in one
+        // statement; one that activated nothing has no version and drops out of the join.
+        let cols = SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
         rows(
             &self.conn(),
-            "SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = ?1 ORDER BY id DESC LIMIT ?2",
-            params![tenant, lim(limit)],
+            &format!(
+                "SELECT {cols}, a.id AS activation_id FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
+                 WHERE a.tenant = ?1 AND a.id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = ?1 GROUP BY layer) ORDER BY s.version"
+            ),
+            [tenant],
+            |r| Ok((r.get("activation_id")?, spec_of(r)?)),
+        )
+    }
+
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        rows(
+            &self.conn(),
+            "SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = ?1 AND layer = ?3 ORDER BY id DESC LIMIT ?2",
+            params![tenant, lim(limit), layer],
             |r| Ok(PolicyActivation { id: r.get(0)?, tenant: r.get(1)?, version: r.get(2)?, compiled: r.get(3)?, action: r.get(4)?, by: r.get(5)?, at: at(r.get(6)?) }),
         )
     }
@@ -1990,10 +2133,18 @@ impl Store for SqliteStore {
     }
 
     async fn principal_put(&self, p: &Principal) -> anyhow::Result<()> {
+        self.principal_put_if(p, &[]).await
+    }
+
+    async fn principal_put_if(&self, p: &Principal, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+        // One write transaction, so no other update lands between the teams read and the write.
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        teams_hold_in(&tx, &p.tenant, if_teams)?;
         let kinds: Vec<&str> = p.kinds.iter().map(|k| k.as_str()).collect();
         // An existing principal keeps its tenant and kind: a put for another changes nothing.
         exec(
-            &self.conn(),
+            &tx,
             "INSERT INTO mh_principal (id, tenant, kind, name, subjects, kinds, denied_labels, org, team, can_commit, act_as, disabled_at, created_at, created_by) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
              ON CONFLICT (id) DO UPDATE SET name = ?4, subjects = ?5, kinds = ?6, denied_labels = ?7, org = ?8, team = ?9, can_commit = ?10, act_as = ?11, disabled_at = ?12 \
@@ -2015,7 +2166,16 @@ impl Store for SqliteStore {
                 p.created_by
             ],
         )?;
-        Ok(())
+        Ok(tx.commit()?)
+    }
+
+    async fn principal_disable_if(&self, tenant: &str, id: &str, disabled_at: Option<DateTime<Utc>>, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        teams_hold_in(&tx, tenant, if_teams)?;
+        let n = exec(&tx, "UPDATE mh_principal SET disabled_at = ?3 WHERE id = ?1 AND tenant = ?2", params![id, tenant, disabled_at.map(us)])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     async fn principals(&self, tenant: Option<&str>) -> anyhow::Result<Vec<Principal>> {
@@ -2027,21 +2187,30 @@ impl Store for SqliteStore {
     }
 
     async fn api_key_put(&self, k: &ApiKey) -> anyhow::Result<()> {
-        exec(
-            &self.conn(),
-            "INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![k.id, k.principal_id, k.hash, json(&k.scopes)?, k.expires_at.map(us), k.revoked_at.map(us), us(k.created_at), k.created_by],
-        )?;
-        Ok(())
+        key_put_in(&self.conn(), k)
     }
 
     async fn api_key_end(&self, id: &str, expire_at: Option<DateTime<Utc>>) -> anyhow::Result<bool> {
-        let c = self.conn();
-        let n = match expire_at {
-            None => exec(&c, "UPDATE mh_api_key SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL", params![id, now()])?,
-            Some(t) => exec(&c, "UPDATE mh_api_key SET expires_at = min(COALESCE(expires_at, ?3), ?2) WHERE id = ?1 AND revoked_at IS NULL", params![id, us(t), FOREVER])?,
-        };
-        Ok(n > 0)
+        key_end_in(&self.conn(), id, expire_at)
+    }
+
+    async fn credential_commit(&self, k: &memhouse_core::identity::CredentialCommit<'_>) -> anyhow::Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        teams_hold_in(&tx, k.tenant, k.if_teams)?;
+        if let Some((id, expire_at)) = k.end {
+            if !key_end_in(&tx, id, expire_at)? {
+                return Ok(false);
+            }
+        }
+        if let Some(key) = k.put {
+            key_put_in(&tx, key)?;
+        }
+        for a in &k.audit {
+            audit_in(&tx, &a.actor, &a.action, k.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     async fn api_keys(&self, principal: Option<&str>) -> anyhow::Result<Vec<ApiKey>> {
@@ -2462,4 +2631,20 @@ fn restale(c: &Connection, tenant: &str, id: Uuid) -> anyhow::Result<bool> {
     let ids = id.to_string();
     exec(c, "UPDATE mh_memory SET stale_since = (SELECT min(c.stale_since) FROM mh_code_ref c WHERE c.memory_id = ?2) WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
     Ok(first(c, "SELECT stale_since FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()], |r| Ok(r.get::<_, Option<i64>>(0)?))?.flatten().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rejected record's audit event is found by the record, whatever the subject or the tenant
+    /// has in its history.
+    #[tokio::test]
+    async fn the_rejection_of_a_record_is_found_by_an_index() {
+        let store = SqliteStore::in_memory("").unwrap();
+        store.migrate(4, "test:embedder").await.unwrap();
+        let sql = concat!("EXPLAIN QUERY PLAN SELECT id FROM mh_memory m WHERE tenant = 'acme' AND ", not_for_now!());
+        let plan = rows(&store.conn(), sql, [], |r| Ok(r.get::<_, String>(3)?)).unwrap().join("\n");
+        assert!(plan.contains("SEARCH a USING INDEX mh_audit_reject_idx (tenant=? AND memory_id=?)"), "{plan}");
+    }
 }

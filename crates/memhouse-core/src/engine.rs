@@ -41,6 +41,9 @@ pub struct Engine {
     /// One tenant run under a fixed policy whatever is active: the scratch tenant of an
     /// evaluation replay (QUAL-05).
     pub(crate) policy_pin: Option<Arc<(String, Arc<CompiledPolicy>)>>,
+    /// What merges policy layers for a caller (the `PolicyLayers` seam, POL-06). Without one, a
+    /// tenant that has an active layer is refused.
+    pub(crate) policy_layers: Option<Arc<dyn crate::policy::PolicyLayers>>,
     /// Record an explanation for every recall (GOV-04). Off only to measure what it costs.
     pub explain_recalls: bool,
     /// The latest recall records, so an explanation can be read before its row is written.
@@ -252,6 +255,7 @@ impl Engine {
             policies: Default::default(),
             policy_source,
             policy_pin: None,
+            policy_layers: None,
             explain_recalls: true,
             recent: Default::default(),
             intake,
@@ -371,6 +375,7 @@ impl Engine {
         let chat_large = self.chat_large.clone();
         let chat_consolidation = self.chat_consolidation.clone();
         let meter = self.meter.clone();
+        let policy_layers = self.policy_layers.as_ref().map(|l| l.reconfigured());
         // A classifier built for another `intake.classifier` setting is not kept: the rules
         // stand in until the caller sets the new one with `with_classifier`.
         let classifier: Arc<dyn crate::traits::Classifier> = if cfg.intake.classifier == self.cfg.intake.classifier {
@@ -388,6 +393,7 @@ impl Engine {
         e.chat_large = chat_large;
         e.chat_consolidation = chat_consolidation;
         e.meter = meter;
+        e.policy_layers = policy_layers;
         e
     }
 
@@ -650,7 +656,7 @@ impl Engine {
     /// A write that says where its code references come from ([`Refs`]).
     pub(crate) async fn remember_taking(&self, req: RememberRequest, entry: Entry, refs: Refs) -> anyhow::Result<RememberResult> {
         let tenant = self.tenant(&req.tenant);
-        let policy = retryable(self.policy_for(&tenant).await)?;
+        let policy = retryable(self.policy_for_actor(&tenant, req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.remember", &policy, &req.actor, &req.subject);
         let actor = req.actor.clone();
         retryable(self.traced("remember", (&tenant, &actor), span, self.remember_untraced(req, entry, refs, &policy)).await)
@@ -713,6 +719,8 @@ impl Engine {
             (None, Some((st, text))) => (text, Some(st)),
             _ => (req.content.clone(), req.structured.clone()),
         };
+        // What the limit was checked against: kept with the queued record, as a number.
+        let chars = content.chars().count();
         let (content, mut redactions) = self.redact(policy, &content).await?;
         let structured = match structured {
             Some(st) => Some(Structured { attrs: self.redact_attrs(policy, &st.attrs, &mut redactions).await?, record_type: st.record_type }),
@@ -747,14 +755,9 @@ impl Engine {
         // Code references as a writer may state them (TPL-04): repository paths in one form,
         // each once; the staleness marks are the server's.
         let code_refs = crate::staleness::written_refs(&req.code_refs)?;
-        // Provenance of a promotion is written by `promote` only, never taken from a caller.
-        if op != Op::Promote {
-            if let Some(o) = metadata.as_object_mut() {
-                for k in ["promoted_from", "promoted_from_kinds", "promotion_reason"] {
-                    o.remove(k);
-                }
-            }
-        }
+        // The engine's own keys are never taken from a caller: the provenance of a promotion
+        // is written by `promote` only, the worker's marks by the worker.
+        crate::intake::drop_engine_metadata(&mut metadata, op);
         // The size of the material a fact stands for is counted by enrichment, which does not
         // write through here: the usage report's estimate reads it (ECON-01), so a caller's is
         // not kept. Nor is one a revision inherits: its text is the writer's, not the rounds'.
@@ -784,6 +787,8 @@ impl Engine {
         let signal = type_policy.gate.holds_signals() && (flag("signal") || flag("correction"));
 
         if req.supersedes.is_none() && !signal {
+            // (A record the worker rejected only because the policy had changed while it was queued
+            // is not found: this request passed the policy in force now, so it is written.)
             let existing = self.store.find_by_hash(&tenant, &subject, &hash).await?;
             let stored = match existing {
                 Some(id) => self.store.get(&tenant, id).await?,
@@ -866,7 +871,17 @@ impl Engine {
             source,
             op,
             entry,
-            records: vec![PendingRecord { memory: mem, content_hash: hash, redactions: redactions.clone(), focus: None, structured, code_refs, refs_inherited, refs_from }],
+            records: vec![PendingRecord {
+                memory: mem,
+                content_hash: hash,
+                redactions: redactions.clone(),
+                focus: None,
+                structured,
+                code_refs,
+                refs_inherited,
+                refs_from,
+                chars: Some(chars),
+            }],
             session_id: None,
             enqueued_at: now,
         };
@@ -905,7 +920,7 @@ impl Engine {
 
     pub(crate) async fn ingest_with(&self, req: IngestRequest, entry: Entry) -> anyhow::Result<IngestResult> {
         let tenant = self.tenant(&req.tenant);
-        let policy = retryable(self.policy_for(&tenant).await)?;
+        let policy = retryable(self.policy_for_actor(&tenant, req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.ingest", &policy, &req.actor, &req.subject);
         let actor = req.actor.clone();
         retryable(self.traced("ingest", (&tenant, &actor), span, self.ingest_untraced(req, entry, &policy)).await)
@@ -1021,6 +1036,7 @@ impl Engine {
                 None => None,
             };
             records.push(PendingRecord {
+                chars: None,
                 memory: Memory {
                     id: Uuid::now_v7(),
                     tenant: tenant.clone(),
@@ -1220,7 +1236,7 @@ impl Engine {
         let (tenant, principal) = (self.tenant(&req.tenant), ctx.principal.clone());
         let done = |result, span| RecallDone { result, span, tenant: tenant.clone(), principal: principal.clone(), record: None, numbers: None, audit: None };
         // Resolved before the span opens: a refresh read is not part of the recall's statement.
-        let policy = match within(*deadline, self.policy_for(&tenant)).await {
+        let policy = match within(*deadline, self.policy_for_actor(&tenant, req.actor.as_deref())).await {
             Ok(p) => p,
             Err(e) => return done(Err(e), tracing::Span::none()),
         };
@@ -1961,7 +1977,7 @@ impl Engine {
 
     pub(crate) async fn revise_with(&self, req: ReviseRequest, entry: Entry) -> anyhow::Result<RememberResult> {
         let tenant = self.tenant(&req.tenant);
-        let policy = retryable(self.policy_for(&tenant).await)?;
+        let policy = retryable(self.policy_for_actor(&tenant, req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.revise", &policy, &req.actor, &None);
         let actor = req.actor.clone();
         retryable(self.traced("revise", (&tenant, &actor), span, self.revise_untraced(req, entry, &policy)).await)

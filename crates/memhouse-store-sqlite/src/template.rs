@@ -3,7 +3,9 @@
 //! store's.
 
 use crate::records::audit_in;
-use crate::store::{gate_passed_in, policy_activate_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in};
+use crate::store::{
+    gate_passed_in, policy_activate_in, policy_active_bases_in, policy_approve_in, policy_base_in, policy_propose_in, suite_delete_in, suite_hash_in, suite_put_in,
+};
 use crate::util::*;
 use crate::SqliteStore;
 use memhouse_core::template_install::{changed, InstallStatus, PolicyWrite, TemplateCommit, TemplateInstall};
@@ -66,10 +68,16 @@ impl SqliteStore {
         if active != c.if_active.map(|u| u.to_string()) {
             return Err(changed("the tenant's active template install"));
         }
-        // The last activation itself, not only its version: a version that was left and
-        // activated again since is not what the command's policy was compared with.
+        // The tenant-wide policy: the last activation itself, not only its version (a
+        // version that was left and activated again since is not what the command's policy
+        // was compared with). Then every active layer, each by its last activation too.
         if policy_base_in(&tx, tenant)? != c.if_policy {
             return Err(changed("the tenant's active policy version"));
+        }
+        if let Some(expected) = &c.if_layers {
+            if !memhouse_core::policy::same_layers(expected, &policy_active_bases_in(&tx, tenant)?) {
+                return Err(changed("the tenant's policy layers"));
+            }
         }
         for (name, expected) in &c.if_suites {
             if suite_hash_in(&tx, tenant, name)? != *expected {
@@ -89,11 +97,11 @@ impl SqliteStore {
             Some(PolicyWrite::Propose { version, name, spec, spec_hash, note, compiled }) => {
                 let stored = policy_propose_in(&tx, tenant, name, spec, spec_hash, &c.by, note.as_deref())?;
                 // The policy was compiled, and passed by the regression gate, as this version.
-                if stored.version != *version || !policy_approve_in(&tx, tenant, *version, &c.by, compiled)? {
+                if stored.version != *version || !policy_approve_in(&tx, tenant, "", *version, &c.by, compiled)? {
                     return Err(changed("the tenant's policy versions"));
                 }
             }
-            Some(PolicyWrite::Activate { version, compiled }) => policy_activate_in(&tx, tenant, *version, compiled, "rollback", &c.by).map_err(|e| self.explain(&tx, e))?,
+            Some(PolicyWrite::Activate { version, compiled }) => policy_activate_in(&tx, tenant, "", *version, compiled, "rollback", &c.by).map_err(|e| self.explain(&tx, e))?,
             None => {}
         }
         gate_passed_in(&tx, tenant, &c.gate_replays)?;

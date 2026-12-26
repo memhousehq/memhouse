@@ -1099,6 +1099,7 @@ pub mod evidence {
         ("policy_precedence", "POL-04 / PR-1"),
         ("policy_approval", "POL-03 / GOV-03"),
         ("policy_rollback", "POL-08 / POL-01"),
+        ("policy_layers_fail_closed", "POL-06 / PR-1 (G24)"),
         ("intake_candidates", "CORE-02 / TR-IN-04 / PERF-03"),
         ("intake_restart", "TR-LT-05 / TR-IN-03 / GOV-05"),
         ("intake_poison", "TR-IN-07"),

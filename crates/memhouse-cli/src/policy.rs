@@ -51,6 +51,12 @@ pub enum PolicyCmd {
         #[arg(long)]
         approver: String,
     },
+    /// Turn off the team and agent layers a database has from a build that supports them
+    DropLayers {
+        /// Who turns them off, recorded in the audit log
+        #[arg(long)]
+        approver: String,
+    },
     /// Print a stored spec as TOML, or the running compiled policy as JSON
     Show { version: Option<String> },
 }
@@ -144,6 +150,13 @@ pub async fn run(eng: &Engine, tenant: Option<String>, cmd: PolicyCmd) -> anyhow
             let c = eng.policy_rollback(&tenant, to, &approver).await?;
             let what = c.policy.spec.as_ref().and_then(|s| s.version).map(|v| format!("v{v}")).unwrap_or_else(|| "the default policy".into());
             println!("✓ rolled back to {what} for tenant {tenant}: {}", c.version);
+        }
+        PolicyCmd::DropLayers { approver } => {
+            let dropped = eng.policy_drop_layers(&tenant, &approver).await?;
+            match dropped.is_empty() {
+                true => println!("tenant {tenant} has no active policy layer"),
+                false => println!("✓ turned off {} for tenant {tenant}: the tenant's policy alone runs now", dropped.join(", ")),
+            }
         }
         PolicyCmd::Show { version: None } => {
             let s = eng.policy_status(&tenant).await?;

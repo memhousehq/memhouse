@@ -1219,16 +1219,8 @@ enum Change {
 
 #[async_trait::async_trait]
 impl memhouse_core::policy::PolicySource for Meanwhile {
-    async fn propose(
-        &self,
-        tenant: &str,
-        name: &str,
-        spec: &serde_json::Value,
-        spec_hash: &str,
-        by: &str,
-        note: Option<&str>,
-    ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
-        self.inner.propose(tenant, name, spec, spec_hash, by, note).await
+    async fn propose(&self, proposal: &memhouse_core::policy::PolicyProposal) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+        self.inner.propose(proposal).await
     }
     async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
         self.inner.spec(tenant, version).await
@@ -1236,23 +1228,23 @@ impl memhouse_core::policy::PolicySource for Meanwhile {
     async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::policy::PolicySpecRecord>> {
         self.inner.specs(tenant).await
     }
-    async fn approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
+    async fn commit(&self, commit: &memhouse_core::policy::PolicyCommit) -> anyhow::Result<bool> {
         let change = self.change.lock().unwrap().take();
         match change {
             Some(Change::Suite(s)) => self.inner.0.eval_suite_put(&s).await?,
-            Some(Change::Rollback) => self.inner.0.policy_activate(tenant, None, "default", "rollback", "ops:dee").await?,
+            Some(Change::Rollback) => self.inner.0.policy_activate(&commit.tenant, None, "default", "rollback", "ops:dee").await?,
             None => {}
         }
-        self.inner.approve(tenant, version, approver, compiled, gate).await
-    }
-    async fn activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        self.inner.activate(tenant, version, compiled, action, by).await
+        self.inner.commit(commit).await
     }
     async fn active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
         self.inner.active(tenant).await
     }
-    async fn history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
-        self.inner.history(tenant, limit).await
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, memhouse_core::policy::PolicySpecRecord)>> {
+        self.inner.active_layers_at(tenant).await
+    }
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
+        self.inner.history_in(tenant, layer, limit).await
     }
 }
 

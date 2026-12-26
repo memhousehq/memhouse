@@ -1469,7 +1469,8 @@ export interface PolicySpecRetention {
 }
 
 /**
- * What the policy governs. v1: one tenant (layers by org, team and agent come in G24).
+ * What the policy governs: one tenant. The scope of a team's or an agent's layer (POL-06) is read by
+ * the build that merges layers, and is an unknown field here.
  */
 export interface PolicySpecScope {
   tenant: string;
