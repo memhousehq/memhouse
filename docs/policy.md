@@ -417,7 +417,9 @@ How long memory is kept is the exception: while any setting is left out, governa
 time to live run instead of all of the policy's own (`[retention]`, and `retention_days` and
 `ttl_secs` of a type). A deletion can't be undone, and the setting left out may be the one that
 kept some memories longer than the policy's general rule. Memory past a shorter limit of the
-policy's own is kept meanwhile, but no longer than governance's retention allows.
+policy's own is kept meanwhile, but no longer than governance's retention allows. An expiry time
+that a record already carries, as working memory does, is not recomputed: governance's time to live
+counts for new writes, and a new write in a session extends that session's working memory as usual.
 
 The same holds where a process meets a setting it does not know, because a newer one approved the
 policy: it leaves that setting out and runs the others. It can't apply a limit it does not know, so
@@ -427,8 +429,8 @@ The engine logs an error, and `memhouse policy status` and `GET /v1/policies` sh
 name what is left out. Propose a new version, or roll back to one that compiles. Approving a spec
 that does not compile whole, or rolling back to one, is refused. A policy whose name, format or
 scope can't be read does not run at all, and the default policy runs. Builds from before 26 December
-2026, and builds with [policy layers](#limits-of-v1), run the default policy in every one of these
-cases.
+2026, and builds with [policy layers](#limits-of-v1), run the default policy in place of the
+tenant's in every one of these cases; the limits of a team's or an agent's layer still apply.
 
 ## Limits of v1
 

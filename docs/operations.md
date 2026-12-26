@@ -1001,8 +1001,9 @@ policy, the `list` label in a registered suite or `[query] list` in a language p
 A process that does not know the key can't apply it. A policy then runs without that setting, and
 its other settings go on (an error in the log and `memhouse policy status` name it); a build from
 before 26 December 2026, or with policy layers, falls back to the configuration's default instead, so
-it applies none of the policy's own limits, only governance's. In every build the policy's own
-retention waits meanwhile, and governance's runs ([policy.md](policy.md#when-governance-changes)).
+it applies none of that policy's own limits, only governance's and those of team and agent layers. In
+every build the policy's own retention waits meanwhile, and governance's runs; expiry times
+that records already carry are not recomputed ([policy.md](policy.md#when-governance-changes)).
 Approve no policy and install no template until every process runs the new version: the regression
 gate compares with the policy as the approving process runs it, and an older one may run another.
 The other two documents are refused whole: a tenant's
