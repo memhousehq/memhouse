@@ -576,7 +576,17 @@ that extracts them was not available).
   questions about one thing, such as "what time did I"), the two runs with 20 excerpts had 79 and 84 right, the plain runs 87 and 88 (−5.4
   points, 95% interval −11.3 to 0.0). On the other 139 there was no difference (−0.7, −4.0 to
   +2.5). Holding more of the evidence is not enough: the model has to pick it out of more text.
-- **No further wordings are tried on these 250 questions** (decided 25 December). Five changes have
+- **Cleaner facts gave no better answers, and probably worse ones** (26 December). All 11,936
+  sessions were extracted again with `gpt-6-luna` instead of `qwen3.7-flash` and with the date rules
+  of #89 (prompt `facts-v5`). On 1,188 of the sessions the facts were read: 47 wrong dates with
+  `gpt-6-luna` and the rules before (`facts-v3`), 8 now. Answers: 193 and 205 right against 209 and
+  209 (−4.0 points, 95% interval −7.8 to −0.2). Most of it is on temporal questions (−11.1, −19.0 to
+  −4.0), where wrong refusals rose from 3 and 2 to 8 and 8. Of the 10 questions lost in both runs,
+  3 had a fact whose date is now left out ("I just finished the run" is no longer dated to the day
+  of the conversation), 3 a needed fact that is no longer among the 50, 3 another wording, and 1 has
+  nothing to do with facts. The labelled evidence in the context hardly changed (98.5% before, 97.8%
+  now). Extractor and rules changed together, so this doesn't tell which of the two is the cause.
+- **No further wordings are tried on these 250 questions** (decided 25 December). Five changes had
   not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
   questions whose context it changes, with more repeats and a rule for keeping it that is fixed
   before the run.
