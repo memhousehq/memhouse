@@ -64,6 +64,43 @@ enum LayersCmd {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Evaluate a spec against recent traffic and the evaluation suites; nothing changes but one audit event
+    DryRun {
+        file: PathBuf,
+        /// How far back the traffic is read: 7d, 36h, 90m or seconds (default 7d, at most 90d)
+        #[arg(long)]
+        since: Option<String>,
+        /// The most records read, newest first (default 2000, at most 20000)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// A query to ask under both policies, besides the suites' questions and the recorded recalls (repeatable)
+        #[arg(long = "query")]
+        query: Vec<String>,
+        /// A file of such queries, one a line
+        #[arg(long)]
+        queries: Option<PathBuf>,
+        /// A subject to ask them of (repeatable; default: the subjects the window wrote to most)
+        #[arg(long = "subject")]
+        subject: Vec<String>,
+        /// The most recalls asked under each policy (default 50, at most 200)
+        #[arg(long)]
+        max_probes: Option<usize>,
+        /// Seconds the write and recall passes may take (default 120, at most 900)
+        #[arg(long)]
+        budget_secs: Option<u64>,
+        /// Leave the regression gate out: no suite is replayed
+        #[arg(long)]
+        no_gate: bool,
+        /// Show the start of each sampled record and the text of recorded and suite queries
+        #[arg(long)]
+        show_content: bool,
+        /// The whole report as JSON
+        #[arg(long)]
+        json: bool,
+        /// Who runs it, named in the audit event (default: cli:$USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
     /// Store a spec as the next version; it runs only once approved
     Propose {
         file: PathBuf,
@@ -111,6 +148,46 @@ enum LayersCmd {
 fn read_spec(file: &Path) -> anyhow::Result<LayerSpec> {
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
     LayerSpec::parse(&text)
+}
+
+/// `7d`, `36h`, `90m`, `45s` or a number of seconds.
+fn seconds(s: &str) -> anyhow::Result<u64> {
+    let s = s.trim();
+    let (n, unit) = match s.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&s[..i], c),
+        _ => (s, 's'),
+    };
+    let per = match unit {
+        'd' => 86_400,
+        'h' => 3_600,
+        'm' => 60,
+        's' => 1,
+        _ => anyhow::bail!("{s:?} is not a duration: write 7d, 36h, 90m or a number of seconds"),
+    };
+    n.parse::<u64>().ok().and_then(|n| n.checked_mul(per)).ok_or_else(|| anyhow::anyhow!("{s:?} is not a duration: write 7d, 36h, 90m or a number of seconds"))
+}
+
+fn age(secs: u64) -> String {
+    match secs {
+        s if s < 120 => format!("{s} s"),
+        s if s < 7_200 => format!("{} min", s / 60),
+        s if s < 172_800 => format!("{} h", s / 3_600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
+/// What an approver reads about a version's dry run.
+/// `unread`: the audit log, where dry runs are kept, could not be read.
+fn dry_run_line(d: Option<&PolicyDryRunSummary>, unread: bool) -> String {
+    match d {
+        _ if unread => "the dry runs of this spec could not be read; the log says why".into(),
+        Some(d) => format!("dry run {} ago by {}: {}", age(d.age_secs()), d.by, d.line()),
+        None => "no dry run of this spec (`memhouse-ee layers dry-run FILE`)".into(),
+    }
+}
+
+fn operator(by: Option<String>) -> String {
+    by.unwrap_or_else(|| format!("cli:{}", std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "operator".into())))
 }
 
 fn version(s: &str) -> anyhow::Result<u32> {
@@ -165,7 +242,7 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             }
         }
         LayersCmd::Status => {
-            let LayeredStatus { status: s, layers: under, .. } = layers.status(&tenant, &layer).await?;
+            let LayeredStatus { status: s, layers: under, dry_runs, dry_runs_unread, .. } = layers.status(&tenant, &layer).await?;
             let what = match &layer {
                 Layer::Org => format!("tenant {tenant}"),
                 l => format!("tenant {tenant}, layer {}", l.label()),
@@ -178,6 +255,9 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             if let Some(w) = &s.warning {
                 println!("! {w}");
             }
+            if dry_runs_unread {
+                println!("! {}", dry_run_line(None, true));
+            }
             if !s.specs.is_empty() {
                 println!("\nversions:");
             }
@@ -186,8 +266,16 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                     (Some(b), Some(at)) => format!(", approved by {b} {}", at.format("%Y-%m-%d %H:%M")),
                     _ => String::new(),
                 };
+                let dry_run = dry_runs.get(&r.version).map(|d| format!(", dry run {} ago (gate {})", age(d.age_secs()), d.gate.replace('_', " "))).unwrap_or_default();
                 let mark = if s.active == Some(r.version) { "*" } else { " " };
-                println!("{mark} v{:<4} {:<9} {:<24} proposed by {} {}{approved}", r.version, r.status.as_str(), r.name, r.proposed_by, r.proposed_at.format("%Y-%m-%d %H:%M"));
+                println!(
+                    "{mark} v{:<4} {:<9} {:<24} proposed by {} {}{approved}{dry_run}",
+                    r.version,
+                    r.status.as_str(),
+                    r.name,
+                    r.proposed_by,
+                    r.proposed_at.format("%Y-%m-%d %H:%M")
+                );
             }
             if !s.history.is_empty() {
                 println!("\nactivations (newest first):");
@@ -224,15 +312,44 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 println!("  {}: {} → {}", c.path, c.from, c.to);
             }
         }
+        LayersCmd::DryRun { file, since, limit, query, queries, subject, max_probes, budget_secs, no_gate, show_content, json, by } => {
+            let spec = read_spec(&file)?.in_layer(&layer)?;
+            let mut all = query;
+            if let Some(f) = queries {
+                let text = std::fs::read_to_string(&f).map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?;
+                all.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+            }
+            let req = PolicyDryRunRequest {
+                since_secs: since.as_deref().map(seconds).transpose()?,
+                limit,
+                queries: all,
+                subjects: subject,
+                max_probes,
+                budget_secs,
+                gate: no_gate.then_some(false),
+                show_content,
+                ..PolicyDryRunRequest::new(spec)
+            };
+            // Differences are the report, not a failure: the command fails only when the
+            // candidate does not compile or the dry run could not be made.
+            let r = layers.dry_run(&tenant, &req, &operator(by)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{}", r.text());
+                println!("\nNothing was changed; one audit event (policy.dry_run) records this run. Propose the spec with `memhouse-ee layers propose {}`.", file.display());
+            }
+        }
         LayersCmd::Propose { file, note, by } => {
             let spec = read_spec(&file)?.in_layer(&layer)?;
-            let by = by.unwrap_or_else(|| format!("cli:{}", std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "operator".into())));
+            let by = operator(by);
             let r = layers.propose(&tenant, &spec, &by, note.as_deref()).await?;
             println!("proposed v{} ({}) for tenant {tenant}{}", r.record.version, r.record.name, of_layer(&spec.layer()));
             if !r.conflicts.is_empty() {
                 println!("conflicts with other layers ({}):", r.conflicts.len());
                 print_conflicts(&r.conflicts);
             }
+            println!("{}", dry_run_line(r.dry_run.as_ref(), r.dry_runs_unread));
             println!(
                 "Review it with `memhouse-ee layers show {0} --tenant {tenant}`; activate it with `memhouse-ee layers approve {0} --tenant {tenant} --approver <name>`",
                 r.record.version
@@ -244,6 +361,9 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             let r = eng.policy_source.spec(&tenant, n).await?.ok_or_else(|| anyhow::anyhow!("policy v{n} not found"))?;
             let own = Layer::of_stored(&r.spec);
             anyhow::ensure!(layer == Layer::Org || layer == own, "policy v{n} is not a version of the {} layer", layer.label());
+            // What the approver is approving on: said before the approval, whatever it answers.
+            let (dry_runs, unread) = layers.dry_runs_shown(&tenant, std::slice::from_ref(&r)).await;
+            println!("{}", dry_run_line(dry_runs.get(&r.spec_hash), unread));
             let c = layers.approve(&tenant, n, &approver, accept_conflicts).await?;
             println!("✓ v{n} approved by {approver} and active for tenant {tenant}{}: {}", of_layer(&own), c.version);
         }
@@ -263,10 +383,11 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
             println!("✓ rolled back to {what} for tenant {tenant}{}: {}", of_layer(&layer), c.version);
         }
         LayersCmd::Show { version: v } => {
-            let LayerVersion { record: r, conflicts, .. } = layers.version(&tenant, version(&v)?).await?;
+            let LayerVersion { record: r, conflicts, dry_run, dry_runs_unread, .. } = layers.version(&tenant, version(&v)?).await?;
             let spec: LayerSpec = serde_json::from_value(r.spec)?;
             let state = if r.status == SpecStatus::Approved { format!("approved by {}", r.approved_by.unwrap_or_default()) } else { "proposed".into() };
             println!("# v{}, {state}; proposed by {}{}", r.version, r.proposed_by, r.note.map(|n| format!(": {n}")).unwrap_or_default());
+            println!("# {}", dry_run_line(dry_run.as_ref(), dry_runs_unread));
             for c in &conflicts {
                 println!("# conflict now: {c}");
             }

@@ -3893,12 +3893,35 @@ hosted checks; what changed:
     anything from `ee/`.
   - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
     limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
-    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). `ee/` has 63 tests; those of
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). The benchmark guard (tier 1)
+    passed on 25 December, with its median search times near their limits. `ee/` has 63 tests; those of
     what a policy must hold run on SQLite and on Postgres.
-  - **Not done, not verified.** The benchmark guard's quality runs were not run for this entry. The
-    release workflow with its new steps has not run on GitHub. The console shows no layers, and
+  - **Not done, not verified.** The release workflow with its new steps has not run on GitHub. The console shows no layers, and
     team membership comes from the caller's principal, not from a directory. **Done** stays
     open: `memhouse policy dry-run` (POL-05) and plain-language authoring (POL-02) remain.
+- **Result (2026-12-25), part 5:** the policy dry run (POL-05), a commercial feature in `ee/`
+  ([policy-dry-run.md](../ee/docs/policy-dry-run.md)), in no release.
+  - **Built in `ee/`.** `memhouse-ee layers dry-run` and `POST /v1/policy-layers/dry-run`: the records
+    and recalls of a window (seven days unless told otherwise) are evaluated under the policy each
+    caller runs under and under the candidate in its layer, with the regression gate an approval would
+    run. What stored text cannot show is counted apart, never guessed. A version shows the newest dry
+    run of its spec, and an approval can be made to need a recent one
+    (`[extensions.policy_layers] require_dry_run`, off by default).
+  - **Built in the open source part.** Seams only: `memhouse_core::preview` asks the write gate and a
+    recall what they would do under a policy that is not active, and leaves no audit event,
+    explanation, metric or usage; the regression gate without stored runs; the newest audit events of
+    one action, in both stores; what an approval still lacks (`PolicyLayers::unmet`); a configuration
+    table for other builds. No change of the REST API or the schema.
+  - **Verified.** On SQLite and on Postgres: a dry run leaves one audit event and nothing else, and
+    what it says a layer refuses, redacts and no longer recalls is what happened once the layer was
+    active. On SQLite: the decision classes, the bounds, whose content is shown, the required dry run.
+  - **Not done, not verified.** Measured on no real tenant's traffic, and its cost on a large one is
+    not known. The benchmark guard (tier 1) passed on 26 December on its second run: the first, on a
+    machine under heavy load, failed on the median SQL search times alone (18.3 and 15.9 ms). In the
+    second they were 13.5 ms on LongMemEval-S (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The
+    quality metrics and 127 of 127 governance checks were the same in both. The console has no page
+    for it.
+    **Done** stays open: plain-language authoring (POL-02) remains.
 
 #### G25 — Economics, consolidation and re-embedding
 

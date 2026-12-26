@@ -18,6 +18,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/policy-layers", get(status).post(propose))
         .route("/v1/policy-layers/validate", post(validate))
         .route("/v1/policy-layers/diff", post(diff))
+        .route("/v1/policy-layers/dry-run", post(dry_run))
         .route("/v1/policy-layers/rollback", post(rollback))
         .route("/v1/policy-layers/conflicts", get(conflicts))
         .route("/v1/policy-layers/effective", get(effective))
@@ -67,6 +68,10 @@ async fn propose(Who(c): Who, Body(req): Body<SpecBody>) -> ApiResult<LayerVersi
 
 async fn validate(Who(c): Who, Body(req): Body<SpecBody>) -> ApiResult<LayerValidation> {
     Ok(Json(allowed(&c, Operation::PolicyRead).await?.validate(c.tenant(), &req.spec).await?))
+}
+
+async fn dry_run(Who(c): Who, Body(req): Body<PolicyDryRunRequest>) -> ApiResult<PolicyDryRun> {
+    Ok(Json(Layers::dry_run_for(&c, &req).await?))
 }
 
 async fn diff(Who(c): Who, Body(req): Body<LayerDiffRequest>) -> ApiResult<PolicyDiff> {

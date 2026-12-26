@@ -1670,7 +1670,7 @@ impl crate::Engine {
     /// Whether this engine's operations on `tenant` are metered: not a replay's in its
     /// scratch tenant.
     pub(crate) fn metered(&self, tenant: &str) -> bool {
-        self.cfg.usage.enabled && !is_scratch(tenant)
+        self.cfg.usage.enabled && !is_scratch(tenant) && !self.preview
     }
 
     /// Count one operation of a principal (ECON-01), which began at `began`.

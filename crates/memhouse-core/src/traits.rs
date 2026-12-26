@@ -1076,6 +1076,11 @@ pub trait Store: Send + Sync {
     async fn audit_find(&self, _tenant: &str, _action: &str, _key: &str, _value: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// The tenant's newest events of one action, newest first; with `before`, those older than
+    /// that event, so a caller can read on page by page.
+    async fn audit_of_action(&self, _tenant: &str, _action: &str, _before: Option<i64>, _limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        Ok(vec![])
+    }
     /// Whether the store keeps the small durable state below, and with it the leases that keep
     /// two processes from doing one job at once. A store that does not has one process.
     fn keeps_state(&self) -> bool {

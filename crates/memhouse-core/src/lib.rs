@@ -28,6 +28,7 @@ pub mod migrate;
 pub mod pack;
 pub mod policy;
 pub mod preference;
+pub mod preview;
 pub mod promote;
 pub mod provider;
 pub mod query;

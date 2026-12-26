@@ -53,6 +53,7 @@ the agent's. Each field has one rule:
 | `types.<kind>.access.approver` | **strictest**: `admin` over `reviewer` | require an administrator. It binds the reviewers under the layer, not the records its members write |
 | `ranking.*`, `write_gate.dedup_threshold`, `write_gate.corrections`, `types.<kind>.access.partition` | **most specific**: agent, then team, then org | set its own value |
 | `retention.*`, `types.<kind>.retention_days`, `types.<kind>.ttl_secs` | **org only** | not set them: a team's or agent's spec with retention does not compile. Retention runs for the tenant over records, not for a caller; for one team's or agent's records use [`[[retention.scopes]]`](../../docs/policy.md#retention-per-type-and-scope) in the tenant's policy |
+| `recall.org_subjects`, `types.commitment.hold_until_fulfilled` (with `default_due_days` and `manual_fulfilment`) | **org only** | not set them: which subjects are the organisation's, and whether commitments wait for their connector, is one answer for the tenant |
 
 The first eight rows are governance settings: the strictest value wins whatever the layers say,
 so a team or an agent can never loosen the tenant's policy, the same guarantee the compiler
@@ -114,7 +115,8 @@ Background work that has no caller (enrichment, retention, staleness) runs under
 
 Managing is: changing or disabling the principal, creating, rotating and revoking its keys, and
 issuing a token for it. A user that may only issue tokens (`token:issue`) is held to the same rule
-for the agents it names. Anything else is `403 forbidden`. If the caller or the principal is moved
+for the agents it names. An agent's own token request, for itself, is not managing: the token acts
+as the agent, under the agent's layers. Anything else is `403 forbidden`. If the caller or the principal is moved
 to another team while any of these is being done, it is refused with a conflict and changes
 nothing: no key or token is handed out. A move ends no credential the principal has already: a
 key or a token acts as its principal, under the layers the principal is under at the time of each
@@ -311,10 +313,11 @@ policy. `--tenant` names another tenant than the configured one. A spec may name
 | `memhouse-ee layers status` | What runs in the layer, its versions and its activations; for the tenant's policy, also every layer under it |
 | `memhouse-ee layers validate FILE` | Compiles a spec over the other layers, stores nothing |
 | `memhouse-ee layers diff --to v3` | Lists the settings that differ from what runs in the layer. Also `diff FILE`, and `--from`. `default` is the layer removed; a version of another layer is refused |
+| `memhouse-ee layers dry-run FILE` | What the spec would have done with recent writes and recalls, and whether the regression gate would pass it ([policy dry run](policy-dry-run.md)) |
 | `memhouse-ee layers propose FILE [--note TEXT]` | Stores the spec as the tenant's next version, `proposed` |
 | `memhouse-ee layers approve 3 --approver "Dana Reviewer" [--accept-conflicts]` | Approves the version and activates it in its layer |
 | `memhouse-ee layers rollback --approver "Dana Reviewer" [--to v2\|default]` | Activates the version that was active before, or the named one; `default` removes the layer |
-| `memhouse-ee layers show 3` | Prints a stored version, and its conflicts with the layers active now |
+| `memhouse-ee layers show 3` | Prints a stored version, its newest dry run, and its conflicts with the layers active now |
 | `memhouse-ee layers conflicts` | Every pair of active layers that set a field differently |
 | `memhouse-ee layers effective --principal agent:support-bot` | The merged policy of a principal, with the layer each setting comes from. Also `--team` and `--agent`, and `--json` for the whole policy |
 
@@ -346,6 +349,7 @@ These routes are in addition to the [open source API](../../docs/api.md), and no
 | `GET /v1/policy-layers/effective?principal=…` | `policy:read` |
 | `POST /v1/policy-layers/validate` `{"spec": {...}}` | `policy:read` |
 | `POST /v1/policy-layers/diff` | `policy:read` |
+| `POST /v1/policy-layers/dry-run` `{"spec": {...}, "since_secs": 604800, "queries": [...]}`: the [dry run](policy-dry-run.md) | `policy:propose`, and `memory:read` with `show_content` |
 | `POST /v1/policy-layers` `{"spec": {...}, "note": "..."}`: propose | `policy:propose` |
 | `POST /v1/policy-layers/{version}/approve[?accept_conflicts=true]` | `policy:approve` |
 | `POST /v1/policy-layers/rollback` `{"team": "support", "to": "v2"}` | `policy:approve` |

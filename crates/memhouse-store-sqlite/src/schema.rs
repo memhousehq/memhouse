@@ -131,6 +131,8 @@ CREATE TABLE IF NOT EXISTS mh_audit (
 CREATE INDEX IF NOT EXISTS mh_audit_subject_idx ON mh_audit (tenant, subject);
 -- Whether a rejected record was rejected for a policy that changed (version 17), by its id.
 CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
+-- The events of one action, newest first (version 17).
+CREATE INDEX IF NOT EXISTS mh_audit_action_idx ON mh_audit (tenant, action, id);
 
 -- Every deletion is recorded so it can be re-applied after a restore from backup (TR-WF-03).
 CREATE TABLE IF NOT EXISTS mh_deletion_ledger (
