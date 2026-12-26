@@ -2074,10 +2074,10 @@ impl Engine {
                 break (running, history, active, runs);
             }
         };
-        let warning = active.and_then(|n| {
-            if runs.is_some_and(|r| r != n) {
-                return Some(format!("v{n} was activated while this was read; ask again"));
-            }
+        let moved = runs.is_some() && runs != active;
+        let now = active.map_or("the default policy".to_string(), |n| format!("v{n}"));
+        let warning = moved.then(|| format!("{now} was activated while this was read; ask again")).or_else(|| {
+            let n = active?;
             if !running.left_out.is_empty() {
                 let left = running.left_out.join(", ");
                 return Some(format!(
