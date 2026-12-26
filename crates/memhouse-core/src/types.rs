@@ -1146,6 +1146,15 @@ pub struct RecallRequest {
     /// Recall what was true at this time (validity and event-time filter).
     #[serde(default)]
     pub as_of: Option<DateTime<Utc>>,
+    /// Only memories whose event time (`occurred_at`) is at or after this time. A statement written
+    /// without one has the time it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_from: Option<DateTime<Utc>>,
+    /// Only memories whose event time is before this time (exclusive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_to: Option<DateTime<Utc>>,
+    /// `hybrid` (the default: meaning and words), `dense` (meaning only) or `keyword` (the words
+    /// of the query only, for names and exact phrases).
     #[serde(default)]
     pub mode: Option<RetrievalMode>,
     /// Override the configured reranker on/off.
@@ -1189,6 +1198,18 @@ pub struct RecallRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
 }
+
+impl RecallRequest {
+    /// The event-time range asked for, as the `[start, end)` window a store filters by; none
+    /// when neither end is given.
+    pub fn occurred_range(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        (self.occurred_from.is_some() || self.occurred_to.is_some()).then(|| (self.occurred_from.unwrap_or(EARLIEST), self.occurred_to.unwrap_or(LATEST)))
+    }
+}
+
+/// The open ends of an event-time range: bounds both stores can hold as microseconds.
+const EARLIEST: DateTime<Utc> = DateTime::from_timestamp(-62_135_596_800, 0).unwrap(); // 0001-01-01
+const LATEST: DateTime<Utc> = DateTime::from_timestamp(253_402_300_799, 0).unwrap(); // 9999-12-31
 
 /// An exact structured-record query inside a recall (HYB-02, HYB-03).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1760,6 +1781,11 @@ pub struct RecallRecord {
     pub rerank_skipped: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<crate::query::TimeWindow>,
+    /// The event-time range the request asked for (`occurred_from`, `occurred_to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_from: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_to: Option<DateTime<Utc>>,
     pub returned: Vec<ReturnedRecord>,
     /// Records the recall itself cut (budget, rank); the explanation adds the rest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

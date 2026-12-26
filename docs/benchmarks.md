@@ -271,8 +271,8 @@ identical LoCoMo runs differ on 65 of 1,540 verdicts but only 0.2 points in tota
 #### Why the LongMemEval_S score will be measured again
 
 Found on 23 December 2026: the premise check in the answer instructions (since answer prompt 2, so
-in the runs of 1 and 28 November) gives examples of similar things that are not the same, and they
-quote details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
+in the runs of 1 and 28 November) gave examples of similar things that are not the same, and they
+quoted details of four of the 500 LongMemEval_S questions: Harajuku and Shinjuku, a baseball and a
 football, a Senior Software Engineer and a Software Engineer Manager, a train and a bus. The
 instructions should not have seen the test, so the score is not fully clean. Those four questions
 alone account for at most 0.8 points; what the examples did for other questions is unknown until
@@ -505,6 +505,99 @@ LongMemEval_S that the pack read as a count or a list at the time, `gpt-6-luna` 
 10 (−5.4 points, 95% interval −11.3 to 0.0). 15 excerpts and other answer models were not tried.
 Turn it on only if your own answers get better with it; the share of evidence held is no reason
 by itself.
+
+### Answering with further searches (`--answer-steps`)
+
+The results above give the answer model one recall. An agent that has MemHouse as a tool can
+recall again, and memory systems that report higher scores, such as
+[Chronos](https://arxiv.org/abs/2603.16862), let the model search in a loop. `--answer-steps N`
+measures that use: the model starts from the same answer context and may call the MCP server's own
+`recall` tool in up to N turns before it answers. Some models hardly use it: `--search-first`
+makes the first turn a search, for every question alike. Results with and without it are different
+measurements and are reported apart.
+
+Rules for these runs, fixed on 23 December 2026 before the first of them:
+
+- **Same information.** The model gets the question, its date and the memories: never the question
+  type, whether the question can be answered, or the labelled evidence.
+- **Same text as the product.** The tool's description, the answer instructions and the search
+  instructions are the ones the product ships. They hold no example taken from a benchmark
+  question.
+- **Tune on one half, report the other.** Changes are chosen on the even questions
+  (`--stride 2 --offset 0`) and confirmed once on the odd ones (`--offset 1`). Earlier work on
+  this page read wrong answers from the whole dataset, so the odd half is not unseen by
+  MemHouse's design, only by the changes made from here on.
+- **Same model or no comparison.** A score is set beside a published one only if the answer model
+  is the same. The judge is GPT-4o with LongMemEval's rules by question type; MemHouse's judge
+  prompt words these rules itself. A run with another judge says so.
+- **Everything is counted.** All questions, abstention included; the number of model calls and
+  tokens is reported with the score.
+
+A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-6-luna
+--judge-model gpt-6-luna`, after `memhouse enrich use chatgpt`. It shares the plan's limits with
+your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provider chatgpt
+--enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
+not with results published for GPT-4o.
+
+**Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
+
+| 250 questions | One recall | `--answer-steps 4 --search-first` |
+|---|---|---|
+| Right answers | 209 (83.6%) | 210 (84.0%) |
+| Mean input tokens per answer | 6,120 | 16,574 |
+
+Further searches made no measurable difference: 18 questions were right only without them, 19
+only with them, 191 both ways and 22 neither (exact McNemar p = 1.0). They had little to find:
+the first recall missed part of the labelled evidence in 6 of 241 questions. They cost 2.7 times the
+input tokens, so they stay an option, not a default. Of the 40 wrong answers with searches, read
+one by one, 18 said that the information was not enough although it was there. 9 sessions had no extracted facts in either run (the model
+that extracts them was not available).
+
+- **Chance.** An exact repeat of the one-recall run also gave 209, but 22 questions changed, 11
+  each way. One pair of 250-question runs can't show a difference smaller than about 4 points.
+- **Tried and not kept: telling the model to answer when the parts of an answer are there**
+  (commit 1a2c1b1). 209 again; 15 wrong refusals against 18 and 14 in the two runs without it, so
+  nothing beyond chance, for 130 more tokens in every prompt.
+- **Tried and not kept: more of the original words** (24 December, two runs each, commit b30a35f).
+  Facts given with the sentence they were read from: 209 and 204 right (−1.0 points against the
+  two plain runs, 95% interval −3.8 to +1.6), for 24% more input tokens. `--answer-k 20`, twice the
+  excerpts: 199 and 205 (−2.8, −6.0 to +0.2), for 53% more. The model passed over items it now had
+  in the person's own words.
+- **Tried and not kept: notes before the answer** (24 December, commit e72e079). The model first
+  lists the entries that bear on the question, then works from the list, a method published as
+  Chain-of-Note. Two wordings, chosen with `--answer-instructions <file>`
+  ([`notes-1`](../bench/instructions/notes-1.txt), [`notes-2`](../bench/instructions/notes-2.txt)):
+  `notes-2` 210 and 207 right (−0.2 points against the two plain runs, 95% interval −3.6 to +3.2),
+  `notes-1` 199 in one run (−4.0, −8.2 to 0.0), for more than three times the output tokens and
+  twice the time. The model found more items, then argued some of them away. An earlier run of
+  `notes-2` (209) does not count: only 65 of its 250 replies had notes, and the judge read them.
+- **More excerpts don't help counts and lists either.** On the 111 of these questions that the
+  English pack read as a count or a list (by its pattern before #85's review, which also took in
+  questions about one thing, such as "what time did I"), the two runs with 20 excerpts had 79 and 84 right, the plain runs 87 and 88 (−5.4
+  points, 95% interval −11.3 to 0.0). On the other 139 there was no difference (−0.7, −4.0 to
+  +2.5). Holding more of the evidence is not enough: the model has to pick it out of more text.
+- **Cleaner facts gave no better answers, and probably worse ones** (26 December). All 11,936
+  sessions were extracted again with `gpt-6-luna` instead of `qwen3.7-flash` and with the date rules
+  of #89 (prompt `facts-v5`). On 1,188 of the sessions the facts were read: 47 wrong dates with
+  `gpt-6-luna` and the rules before (`facts-v3`), 8 now. Answers: 193 and 205 right against 209 and
+  209 (−4.0 points, 95% interval −7.8 to −0.2). Most of it is on temporal questions (−11.1, −19.0 to
+  −4.0), where wrong refusals rose from 3 and 2 to 8 and 8. Of the 10 questions lost in both runs,
+  3 had a fact whose date is now left out ("I just finished the run" is no longer dated to the day
+  of the conversation), 3 a needed fact that is no longer among the 50, 3 another wording, and 1 has
+  nothing to do with facts. The labelled evidence in the context hardly changed (98.5% before, 97.8%
+  now). Extractor and rules changed together, so this doesn't tell which of the two is the cause.
+- **No further wordings are tried on these 250 questions** (decided 25 December). Five changes had
+  not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
+  questions whose context it changes, with more repeats and a rule for keeping it that is fixed
+  before the run.
+- **A stronger model reads the same context better.** Of the 26 questions that `gpt-6-luna` got
+  wrong three times, `gpt-6.3-astra` got 15 right and `gpt-6-luna`, asked once more, 1. On a sample
+  of 25 questions the two were level (21, against 22 and 20). Reading the 26 (one reader's
+  judgement): in about 11 a fact or excerpt was missing, wrong or easy to overlook, 4 were plain
+  misreadings, and in 11 the answer key or the judge is doubtful. `--questions <ids>` runs chosen questions, to
+  look into errors that every run makes; its result is never a score.
+- **The judge.** `gpt-6-luna` as judge marked 4 to 6 refusals per run as right because their
+  explanation held the answer.
 
 ## Synthetic timeline suites
 

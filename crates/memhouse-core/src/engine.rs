@@ -1278,6 +1278,10 @@ impl Engine {
         let use_rerank = req.rerank.unwrap_or(self.cfg.rerank.enabled) && self.reranker.is_some();
         let now = req.reference_time.or(req.as_of).unwrap_or_else(Utc::now);
         let scope = req.scope.clone().unwrap_or_default();
+        // A range the caller gives is a filter on every probe, inside the statement; the windows
+        // read from the question are only a boost, and add nothing once the range is known.
+        let range = req.occurred_range();
+        anyhow::ensure!(range.is_none_or(|(a, b)| a < b), error::invalid("occurred_from must be before occurred_to"));
         // MEM-01: inside a session, the session's working memory comes first, from the session
         // cache. A recall of working memory alone is answered from it entirely (PERF-05).
         let session_first = scope.session.clone().filter(|s| {
@@ -1297,7 +1301,7 @@ impl Engine {
         let plan = if let Some(lang) = lang {
             let mut p = query::analyze_detected(&lang, &req.query, now);
             // A probe with no weight is not run at all.
-            if rank.window_weight <= 0.0 {
+            if rank.window_weight <= 0.0 || range.is_some() {
                 p.windows.clear();
             }
             if rank.subquery_weight <= 0.0 {
@@ -1350,6 +1354,7 @@ impl Engine {
                         && m.valid_to.is_none_or(|t| t > now_valid)
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
                         && (include_stale || m.stale_since.is_none())
+                        && range.is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b))
                 };
                 let mut mine: Vec<Memory> = items.into_iter().filter(visible).collect();
                 let mut statements = usize::from(loaded);
@@ -1409,7 +1414,7 @@ impl Engine {
             rrf_k: rank.rrf_k,
             keyword_weight: rank.keyword_weight,
             vector_weight: rank.vector_weight,
-            windows: vec![],
+            windows: range.into_iter().collect(),
             scope: scope.clone(),
             include_candidates: req.include_candidates,
             shared_agents: ctx.shared_agents.clone(),
@@ -1924,6 +1929,8 @@ impl Engine {
                 reranked,
                 rerank_skipped: rerank_skipped.map(String::from),
                 windows: plan.as_ref().map(|p| p.windows.clone()).unwrap_or_default(),
+                occurred_from: req.occurred_from,
+                occurred_to: req.occurred_to,
                 returned: hits
                     .iter()
                     .enumerate()

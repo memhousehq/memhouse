@@ -301,6 +301,7 @@ A write the intake queue can't take (the database is down) is refused with `503 
 | `tags` | string[] | any | records with at least one of them |
 | `scope` | object | none | see [Scopes](#conventions) |
 | `as_of` | time | now | "what did we know then": filters validity and event time, and finds versions superseded since |
+| `occurred_from`, `occurred_to` | time | any | only memories whose event time is at or after the first and before the second; either may be given alone. A filter, unlike a time phrase in the query, which only ranks. A statement written without `occurred_at` has the time it was written |
 | `token_budget` | int | none | a hard cap, in approximate tokens (4 bytes each), on the content of the returned memories and on the `rendered` block: a memory that doesn't fit is left out and smaller ones below it may still be returned. See [Packing](#packing-duplicates-and-the-token-budget) |
 | `render` | bool | false | also return the hits as a text block for a prompt (`rendered`) |
 | `render_format` | `plain` \| `markdown` \| `xml` \| `context` | `plain` | the form of the block; naming one also asks for it. `context` is the answer context, and comes with `instructions` |
@@ -1422,7 +1423,7 @@ also accepted. Notifications (messages without an `id`) get `202 Accepted` and n
 
 | Tool | Arguments (a subset of the REST body) | Returns (`structuredContent`) |
 |---|---|---|
-| `recall` | `query`\*, `subject`, `k` (1–50), `kinds`, `tags`, `scope`, `as_of`, `token_budget`, `render_format`, `include_candidates`, `exact`, `include_stale`, `paths` | `RecallResult` |
+| `recall` | `query`\*, `subject`, `k` (1–50), `kinds`, `tags`, `scope`, `as_of`, `occurred_from`, `occurred_to`, `mode`, `token_budget`, `render_format`, `include_candidates`, `exact`, `include_stale`, `paths` | `RecallResult` |
 | `remember` | `content`\*, `kind`, `subject`, `tags`, `occurred_at`, `valid_to`, `expires_at`, `labels`, `scope`, `request_key`, `wait`, `code_refs`, `metadata` | `RememberResult` |
 | `revise` | `id`\*, `content`\*, `kind`, `tags`, `valid_to`, `request_key`, `wait`, `code_refs` | `RememberResult` |
 | `file_memories` | `files`\*, `subject`, `event`, `query`, `scope` | `FileTouchedResult` ([Code](#code)) |

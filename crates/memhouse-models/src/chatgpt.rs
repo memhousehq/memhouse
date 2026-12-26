@@ -9,7 +9,8 @@
 //!   without it nothing is sent;
 //! - tokens come only from this flow and stay on the user's machine, in a file only they can
 //!   read. They are never logged, and no error repeats what the service answered (T13);
-//! - the plan is used for MemHouse's own enrichment, never offered to other programs;
+//! - the plan is used for MemHouse's own enrichment, and for its benchmark when the user starts
+//!   one on it, never offered to other programs;
 //! - only what is needed is kept: no name and no email address.
 
 use crate::throttle::{Throttle, PAUSE};
@@ -517,8 +518,37 @@ impl ChatGpt {
         body
     }
 
-    async fn call(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
-        let body = self.body(system, user);
+    /// One turn of a conversation in which the model may call `tools`, in the shape of
+    /// [`crate::Llm::converse`]: messages, tools and the answer are those of chat completions,
+    /// written here as the Responses API's items. For MemHouse's own benchmark, which its owner
+    /// starts by hand; the consent and the limits are those of every other call.
+    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: crate::ToolCalls) -> anyhow::Result<crate::Turn> {
+        self.throttle.admit("chatgpt")?;
+        let start = Instant::now();
+        let mut body = self.body("", "");
+        let (instructions, input) = as_items(messages);
+        body["instructions"] = instructions.into();
+        body["input"] = input.into();
+        body["tools"] = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| {
+                let f = &t["function"];
+                json!({ "type": "function", "name": f["name"], "description": f["description"], "parameters": f["parameters"], "strict": false })
+            })
+            .collect();
+        body["tool_choice"] = calls.as_str().into();
+        let a = self.call(body).await?;
+        self.throttle.succeeded();
+        let mut message = json!({ "role": "assistant", "content": a.text });
+        if !a.calls.is_empty() {
+            message["tool_calls"] = a.calls.into();
+        }
+        Ok(crate::Turn { message, usage: LlmUsage { ms: start.elapsed().as_secs_f64() * 1000.0, ..a.usage } })
+    }
+
+    async fn call(&self, body: Value) -> anyhow::Result<Answer> {
         // One deadline for the whole call: renewing the token, the request and its repetition.
         let deadline = tokio::time::Instant::now() + self.timeout;
         let mut refused: Option<Access> = None;
@@ -599,6 +629,35 @@ impl ChatGpt {
     }
 }
 
+/// What came back: text, or calls of the tools the request offered (as chat completions have them).
+struct Answer {
+    text: String,
+    calls: Vec<Value>,
+    usage: LlmUsage,
+}
+
+/// Chat-completions messages as the Responses API takes them: the system text apart, a tool call
+/// and its output as items of their own.
+fn as_items(messages: &[Value]) -> (String, Vec<Value>) {
+    let (mut system, mut items) = (String::new(), vec![]);
+    for m in messages {
+        let text = m["content"].as_str().unwrap_or_default();
+        match m["role"].as_str() {
+            Some("system") => system.push_str(text),
+            Some("tool") => items.push(json!({ "type": "function_call_output", "call_id": m["tool_call_id"], "output": text })),
+            role => {
+                if !text.is_empty() {
+                    items.push(json!({ "role": role, "content": text }));
+                }
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    items.push(json!({ "type": "function_call", "call_id": c["id"], "name": c["function"]["name"], "arguments": c["function"]["arguments"] }));
+                }
+            }
+        }
+    }
+    (system, items)
+}
+
 fn param(e: &Value) -> String {
     plain(e["param"].as_str().unwrap_or_default())
 }
@@ -614,24 +673,29 @@ fn plain(s: &str) -> String {
 }
 
 /// The answer in a stream of Responses API events. Only `response.completed` is a success.
-fn read_stream(text: &str) -> Result<(String, LlmUsage), Refusal> {
+fn read_stream(text: &str) -> Result<Answer, Refusal> {
     let mut answer = String::new();
+    let mut calls: Vec<Value> = vec![];
     let failed = |e: &Value| Refusal { code: error_code(&json!({ "error": e })).unwrap_or_default(), param: param(e), ..Refusal::default() };
     for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l.strip_prefix("data:")?.trim()).ok()) {
         match v["type"].as_str() {
             Some("response.output_text.delta") => answer.push_str(v["delta"].as_str().unwrap_or_default()),
+            Some("response.output_item.done") if v["item"]["type"] == "function_call" => {
+                let i = &v["item"];
+                calls.push(json!({ "id": i["call_id"], "type": "function", "function": { "name": i["name"], "arguments": i["arguments"] } }));
+            }
             Some("response.completed") => {
                 let r = &v["response"];
                 if answer.is_empty() {
                     let parts = r["output"].as_array().into_iter().flatten().filter_map(|o| o["content"].as_array()).flatten();
                     answer = parts.filter(|c| c["type"] == "output_text").filter_map(|c| c["text"].as_str()).collect();
                 }
-                if answer.trim().is_empty() {
+                if answer.trim().is_empty() && calls.is_empty() {
                     return Err(Refusal { code: "empty_answer".into(), ..Refusal::default() });
                 }
                 let n = |k: &str| r["usage"][k].as_u64().unwrap_or(0);
                 let usage = LlmUsage { prompt_tokens: n("input_tokens"), completion_tokens: n("output_tokens"), cost_usd: Some(0.0), cost_reported: true, ms: 0.0, attempts: 1 };
-                return Ok((answer, usage));
+                return Ok(Answer { text: answer, calls, usage });
             }
             Some("response.failed") => return Err(failed(&v["response"]["error"])),
             Some("response.incomplete") => return Err(Refusal { code: "incomplete".into(), ..Refusal::default() }),
@@ -653,7 +717,9 @@ impl ChatModel for ChatGpt {
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         self.throttle.admit("chatgpt")?;
         let start = Instant::now();
-        let (text, mut usage) = self.call(system, user).await?;
+        let Answer { text, mut usage, .. } = self.call(self.body(system, user)).await?;
+        // This request offers no tools, so nothing but text can be an answer.
+        anyhow::ensure!(!text.trim().is_empty(), "chatgpt failed (empty_answer) without an answer");
         self.throttle.succeeded();
         usage.ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok((text, usage))

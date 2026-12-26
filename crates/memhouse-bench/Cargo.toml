@@ -54,3 +54,7 @@ required-features = ["spike"]
 [[example]]
 name = "spike_lite_profile"
 required-features = ["spike"]
+
+[dev-dependencies]
+# Paused time, for the test of a plan limit that is waited out.
+tokio = { workspace = true, features = ["test-util"] }

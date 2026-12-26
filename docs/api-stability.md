@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.17.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.18.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -50,7 +50,8 @@ the [usage meter and budgets](economics.md): as preview `GET /v1/usage`, the err
 of the write routes, and `deferred` in the enrichment status (jobs counted there were counted in `pending` before; none is deferred
 unless a tenant has a budget or a quota), and `ranking.list_extra` in policy specs, with which a
 `recall` that names no `k` returns more memories for a question that asks for a count or a list
-(off unless a policy or the configuration sets it). Its contract is [`api/openapi.json`](../api/openapi.json), served at
+(off unless a policy or the configuration sets it); 1.18 added `occurred_from` and `occurred_to` on a
+recall, and those two and `mode` as arguments of the MCP `recall` tool. Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

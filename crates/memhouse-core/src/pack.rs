@@ -457,7 +457,7 @@ pub fn earlier_statements(facts: &[&Hit]) -> std::collections::HashMap<uuid::Uui
 /// ([`render_context`]), and usable with any other form.
 pub const ANSWER_INSTRUCTIONS: &str = "You answer from long-term memory of earlier conversations. The memories below are facts extracted from those conversations and excerpts of them. Each fact has the date it was said and, when it is known, the date of the event it is about; each excerpt has the date of its conversation.
 - Read every memory before answering; the answer is often in an excerpt rather than in the facts.
-- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Harajuku is not Shinjuku, a train is not a bus, a baseball is not a football, a Senior Software Engineer is not a Software Engineer Manager), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories. Things of the wider world are the exception: a public figure, author, film, city, state, country, company or holiday that the question names does not have to be in the memories; use what you know about the world to connect it with what the memories say (which state a city is in, what kind of books an author writes).
+- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Lyon is not Marseille, a ferry is not a canoe, an oboe is not a trumpet, a head nurse is not a surveyor), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories. Things of the wider world are the exception: a public figure, author, film, city, state, country, company or holiday that the question names does not have to be in the memories; use what you know about the world to connect it with what the memories say (which state a city is in, what kind of books an author writes).
 - When something changed over time, the most recent statement is current. A fact marked \"earlier statement\" was restated later: answer with the later one unless the question asks about the past.
 - For when something happened, use the date of the event, not the date of the conversation: a fact's \"event\" date, or the date an excerpt's own words resolve to (\"last week\", said on a Tuesday, is the week before). If only the conversation date is known and the words are relative, answer relative to it (\"the week before 16 May 2023\").
 - For how long, how many days ago, or which came first, find the event date of each event and compute from those dates and today's date.
@@ -466,6 +466,16 @@ pub const ANSWER_INSTRUCTIONS: &str = "You answer from long-term memory of earli
 - If the question asks what someone would likely do, think, enjoy or choose, infer it from what the memories say about them and say that it is an inference; not being told the answer outright is no reason to refuse.
 - Answer at the granularity the question implies (\"three months\", not \"3 months and 9 days\"; a place, not a sentence about it).
 - Say that you don't know only when no memory bears on the question.";
+
+/// For a model that can search again before it answers (an agent with the `recall` tool): given
+/// after [`ANSWER_INSTRUCTIONS`]. It holds no example on purpose: an example taken from a
+/// question someone may ask, or a benchmark does ask, would answer that question.
+pub const SEARCH_INSTRUCTIONS: &str = "Before you answer, decide whether the memories you have are complete for this question, and use the recall tool when they are not.
+- Take the question apart: every thing, person, event and period it names, and every step the answer needs (each date to compare, each amount to add up). Recall each part you have no memory of.
+- When the question counts, lists, adds up, orders or compares, the first memories are rarely all of them: recall again in other words the person may have used, and for each kind of thing that would count, until a recall brings nothing new that counts.
+- To look inside a period, set occurred_from and occurred_to. To find a name or an exact phrase, set mode to keyword.
+- Before you answer that something is not in the memories, recall it once by its name. If that finds only something similar, it is not there.
+- Don't repeat a recall. When the memories are complete, answer.";
 
 fn date(m: &Memory) -> String {
     m.occurred_at.unwrap_or(m.created_at).format("%Y-%m-%d").to_string()

@@ -11,6 +11,8 @@ A new implementation in Rust on Postgres + pgvector. It replaces the Elixir impl
 [memhousehq/archive-memhouse](https://github.com/memhousehq/archive-memhouse); there is no upgrade
 path from 0.x data other than export and import.
 
+- `occurred_from` and `occurred_to` on a recall look inside a period; the MCP `recall` tool takes
+  them and `mode`, and tells an agent when to recall again (API 1.18.0).
 - Write gate with redaction and injection quarantine, deduplication, supersession, validity
   windows and `as_of` recall.
 - Hybrid recall (BM25 and vectors, weighted RRF, optional cross-encoder, token budget) with a

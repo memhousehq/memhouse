@@ -5,11 +5,12 @@
 
 use crate::datasets::{self, Item, Question, Selection};
 use crate::metrics::{self, eval_ranking, unique_in_order, Estimate, Latency};
+use crate::reader::Reader;
 use futures::FutureExt;
 use memhouse_core::consolidation::is_summary;
 use memhouse_core::types::*;
 use memhouse_core::Engine;
-use memhouse_models::{Llm, LlmUsage};
+use memhouse_models::LlmUsage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +30,9 @@ pub struct QaResult {
     pub answer_usage: LlmUsage,
     #[serde(default)]
     pub judge_usage: LlmUsage,
+    /// `--answer-steps`: the searches the answer model made before it answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searches: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,14 +111,21 @@ pub struct ItemEnrich {
 
 #[derive(Clone)]
 pub struct QaSetup {
-    pub answer: Llm,
-    pub judge: Llm,
+    pub answer: Reader,
+    pub judge: Reader,
     pub answer_k: usize,
     /// Derived facts given to the answer model, besides the `answer_k` rounds.
     pub answer_facts: usize,
     /// Answer prompt: 1 = short direct answer, 2 = per-question-type guidance and an "Answer:" line,
     /// 3 = the product's answer context and recommended answer instructions.
     pub prompt_version: u8,
+    /// Turns in which the answer model may search again before it answers (0: one recall, one
+    /// answer).
+    pub answer_steps: usize,
+    /// The answer model has to search in its first turn.
+    pub search_first: bool,
+    /// Answer instructions on trial, instead of the ones the product ships.
+    pub instructions: Option<String>,
     pub spending: Spending,
     /// `--qa-dry-run`: the prompts are written here and no model is called.
     pub dry_run: Option<Arc<Mutex<std::fs::File>>>,
@@ -253,7 +264,7 @@ fn given(hits: &[Hit], k: usize, n_facts: usize) -> (Vec<&Hit>, Vec<&Hit>) {
 
 const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memory of your past conversations with the user. Answer using the retrieved memories: facts extracted from the conversations and conversation excerpts, all dated.
 - Read every memory before answering; the answer is often in a conversation excerpt rather than in the facts.
-- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Harajuku is not Shinjuku, a train is not a bus, a baseball is not a football, a Senior Software Engineer is not a Software Engineer Manager), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories.
+- Check the question against the memories: note every specific thing it names (each item, person, place, employer, job title, means of transport, event) and find each one in the memories. If any of them is never mentioned, even when something similar is (Lyon is not Marseille, a ferry is not a canoe, an oboe is not a trumpet, a head nurse is not a surveyor), do not compute or guess an answer and never answer 0 for it: reply \"Answer: The information provided is not enough\" and say which part is missing and what the memories do say. For a question about two things (A and B, A or B), both must be in the memories.
 - When something changed over time, the most recent statement is current.
 - For time questions (when, how long ago, how many days, weeks or months between, which came first), find the date of each event in the memories and compute from those dates and today's date.
 - For counting or listing questions (how many, which ones, in total), list each candidate with its date and source, keep only those that match every condition in the question (type, time period, status), merge duplicates (a fact and an excerpt often describe the same thing), then give the total.
@@ -262,15 +273,29 @@ const ANSWER_SYSTEM_V2: &str = "You are a helpful assistant with long-term memor
 - Answer at the granularity the question implies (\"three months\", not \"3 months and 9 days\"; a place, not a sentence about it).
 - Say that you don't know only when no memory bears on the question.";
 
-fn answer_prompt(
-    q: &Question,
-    hits: &[Hit],
-    k: usize,
-    n_facts: usize,
-    version: u8,
-    plan: Option<&memhouse_core::query::QueryPlan>,
-    how: &memhouse_core::pack::Rendering,
-) -> (String, String) {
+/// What the judge reads. An answer written after notes is judged without them, as a person would
+/// be given it: a right item in the notes of a wrong answer or a refusal must not make it right.
+fn judged(text: &str, notes: bool) -> &str {
+    if !notes {
+        return text;
+    }
+    // The last line that starts with the word, however it is marked up: "Answer: 3",
+    // "**Answer:** 3", "### Answer" with the answer below.
+    let mut at = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | '*' | '_' | '>' | '-'));
+        let rest = bare.strip_prefix("Answer").map(|r| r.trim_start_matches(['*', '_']));
+        if rest.is_some_and(|r| r.starts_with(':') || r.trim().is_empty()) {
+            at = Some(start);
+        }
+        start += line.len();
+    }
+    at.map_or(text, |i| &text[i..])
+}
+
+fn answer_prompt(q: &Question, hits: &[Hit], setup: &QaSetup, plan: Option<&memhouse_core::query::QueryPlan>, how: &memhouse_core::pack::Rendering) -> (String, String) {
+    let (k, n_facts, version, trial) = (setup.answer_k, setup.answer_facts, setup.prompt_version, setup.instructions.as_deref());
     let (mut ctx, mut facts) = given(hits, k, n_facts);
     // In rank order, as a recall returns them.
     let ranked: Vec<Hit> = facts.iter().chain(&ctx).map(|h| (*h).clone()).collect();
@@ -301,6 +326,11 @@ fn answer_prompt(
         let times: Vec<String> =
             plan.map(|p| p.windows.iter().filter(|w| !w.meaning.is_empty()).map(|w| format!("\"{}\" = {}", w.phrase, w.meaning)).collect()).unwrap_or_default();
         let times = if times.is_empty() { String::new() } else { format!("Time references in the question: {}\n", times.join("; ")) };
+        // A wording on trial says how the answer is worked out; the request for its three parts
+        // is repeated after the question, or a small model leaves the notes out.
+        if let Some(text) = trial {
+            return (text.to_string(), format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nReply in the three parts, each on a new line that starts with its name: \"Notes:\", \"Working:\", \"Answer:\".", q.question));
+        }
         let user = format!("{block}\n\nToday's date: {today}\n{times}Question: {}\n\nWork it out briefly, then end with a line \"Answer: <final answer>\".", q.question);
         return (memhouse_core::pack::ANSWER_INSTRUCTIONS.to_string(), user);
     }
@@ -613,9 +643,7 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                 let (sys, user) = answer_prompt(
                     q,
                     &hits,
-                    setup.answer_k,
-                    setup.answer_facts,
-                    setup.prompt_version,
+                    setup,
                     r.plan.as_ref(),
                     &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
                 );
@@ -630,12 +658,29 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                     writeln!(out.lock().unwrap(), "{line}")?;
                     None
                 } else {
-                    let a = setup.answer.complete_with_usage(&sys, &user).await?;
-                    setup.spending.charge(a.usage.cost_usd)?;
-                    let j = setup.judge.complete_with_usage("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, &a.text)).await?;
+                    let a = if setup.answer_steps == 0 {
+                        let a = setup.answer.complete(&sys, &user).await?;
+                        setup.spending.charge(a.usage.cost_usd)?;
+                        crate::agent::Asked { text: a.text, usage: a.usage, searches: vec![] }
+                    } else {
+                        // What the model was already given, so a search returns only what is new.
+                        let (rounds, facts) = given(&hits, setup.answer_k, setup.answer_facts);
+                        let shown = facts.into_iter().chain(rounds).map(|h| h.memory.id);
+                        let search = crate::agent::Search { engine, subject, reference_time: q.date, rerank: spec.rerank };
+                        let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
+                        let (a, why) =
+                            crate::agent::ask(&setup.answer, &sys, &user, shown, setup.answer_steps, setup.search_first, &search, &how, |u| setup.spending.charge(u.cost_usd))
+                                .await?;
+                        if why.is_some() && degraded.is_none() {
+                            spec.degraded.fetch_add(1, Ordering::Relaxed);
+                            degraded = why;
+                        }
+                        a
+                    };
+                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
                     setup.spending.charge(j.usage.cost_usd)?;
                     let correct = parse_judgement(&spec.dataset, &j.text);
-                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage })
+                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
                 }
             }
         };
@@ -1093,6 +1138,17 @@ mod tests {
     }
 
     #[test]
+    fn notes_are_not_judged() {
+        let reply = "Notes: 2026-03-01 bought a lamp.\nWorking: \"Answer:\" comes last.\nAnswer: 2 lamps\nin March";
+        assert_eq!(judged(reply, true), "Answer: 2 lamps\nin March");
+        assert_eq!(judged(reply, false), reply);
+        assert_eq!(judged("2 lamps", true), "2 lamps");
+        assert_eq!(judged("**Notes**\n- a lamp\n\n### Answer\n2 lamps", true), "### Answer\n2 lamps");
+        assert_eq!(judged("Notes: x\n**Answer:** 2 lamps", true), "**Answer:** 2 lamps");
+        assert_eq!(judged("Answers vary.\nAnswering later.", true), "Answers vary.\nAnswering later.");
+    }
+
+    #[test]
     fn a_run_without_degraded_recalls_is_scored() {
         let a = aggregate(&[item(vec![question("a", 1.0, None, true), question("b", 0.0, None, true)])], 1.0, 1, false);
         assert_eq!((a.degraded_recalls, a.scored, a.refused()), (0, 2, None));
@@ -1126,7 +1182,7 @@ mod tests {
     fn questions_asked_again_with_summaries_are_compared_in_pairs() {
         let llm = |cost| LlmUsage { cost_usd: Some(cost), ..Default::default() };
         let answered = |id: &str, correct| QuestionResult {
-            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25) }),
+            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25), searches: vec![] }),
             ..question(id, 1.0, None, true)
         };
         let mut it = item(vec![answered("a", true), answered("b", true), answered("c", false), answered("d", true)]);
@@ -1147,6 +1203,7 @@ mod tests {
     fn a_degraded_recall_of_the_second_round_leaves_no_comparison() {
         let answered = |id: &str, degraded: Option<&str>| QuestionResult {
             qa: degraded.is_none().then(|| QaResult {
+                searches: vec![],
                 answer: String::new(),
                 judgement: String::new(),
                 correct: id == "a",
@@ -1215,7 +1272,7 @@ mod tests {
     fn paired(qa: Option<QaSetup>, max_cost_usd: Option<f64>) -> RunSpec {
         RunSpec {
             dataset: "locomo".into(),
-            selection: Selection { limit: None, stride: 1, offset: 0, types: None, abstention_only: false },
+            selection: Selection { limit: None, stride: 1, offset: 0, types: None, abstention_only: false, questions: None },
             mode: RetrievalMode::Hybrid,
             rerank: false,
             concurrency: 1,
@@ -1239,10 +1296,13 @@ mod tests {
         for (answer_facts, prompt_version) in [(0, 1), (30, 2), (30, 3)] {
             let e = engine(memhouse_conformance::fakes::PricedChat::summariser()).await;
             let prompts = std::env::temp_dir().join(format!("memhouse-prompts-{}.jsonl", uuid::Uuid::new_v4()));
-            let llm = Llm::new(&memhouse_core::config::LlmConfig { api_key_env: None, ..Default::default() }).unwrap();
+            let llm = memhouse_models::Llm::new(&memhouse_core::config::LlmConfig { api_key_env: None, ..Default::default() }).unwrap();
             let qa = QaSetup {
-                answer: llm.clone(),
-                judge: llm,
+                answer_steps: 0,
+                search_first: false,
+                instructions: None,
+                answer: Reader::Api(Box::new(llm.clone())),
+                judge: Reader::Api(Box::new(llm)),
                 answer_k: 10,
                 answer_facts,
                 prompt_version,

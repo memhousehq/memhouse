@@ -283,6 +283,8 @@ pub struct Selection {
     pub types: Option<Vec<String>>,
     /// Only abstention questions (LongMemEval `_abs`: the answer is not in the history).
     pub abstention_only: bool,
+    /// Only the questions with these ids (LongMemEval).
+    pub questions: Option<Vec<String>>,
 }
 
 impl Selection {
@@ -313,6 +315,9 @@ pub fn stream(name: &str, path: &Path, sel: &Selection, mut sink: impl FnMut(Ite
                     return true;
                 }
             }
+            if sel.questions.as_ref().is_some_and(|ids| !ids.contains(&it.question_id)) {
+                return true;
+            }
             if sel.abstention_only && !it.question_id.ends_with("_abs") {
                 return true;
             }
@@ -330,6 +335,10 @@ pub fn stream(name: &str, path: &Path, sel: &Selection, mut sink: impl FnMut(Ite
         .deserialize(&mut de)?;
         if let Some(e) = err {
             return Err(e);
+        }
+        // A mistyped id must not shrink the run without a word.
+        if let Some(ids) = sel.questions.as_ref().filter(|_| sel.limit.is_none()) {
+            anyhow::ensure!(sent == ids.len(), "only {sent} of the {} chosen questions are in the selection", ids.len());
         }
     } else if name == "locomo" {
         let text = std::fs::read_to_string(path).with_context(|| format!("open {} (run `memhouse bench download locomo`)", path.display()))?;
@@ -423,5 +432,19 @@ mod tests {
         assert_eq!(parse_locomo_date("12:04 am on 20 January, 2023").unwrap().to_rfc3339(), "2023-01-20T00:04:00+00:00");
         assert_eq!(norm_dia("D:11:26"), Some((11, 26)));
         assert_eq!(norm_dia("D30:05"), Some((30, 5)));
+    }
+
+    #[test]
+    fn chosen_questions_are_found_or_the_run_fails() {
+        let item = |id: &str| serde_json::json!({ "question_id": id, "question_type": "multi-session", "question": "q", "answer": "a", "haystack_session_ids": [], "haystack_dates": [], "haystack_sessions": [] });
+        let path = std::env::temp_dir().join(format!("memhouse-lme-{}.json", uuid::Uuid::now_v7()));
+        std::fs::write(&path, serde_json::json!([item("q1"), item("q2"), item("q3")]).to_string()).unwrap();
+        let run = |ids: &[&str]| {
+            let sel = Selection { limit: None, stride: 1, offset: 0, types: None, abstention_only: false, questions: Some(ids.iter().map(|s| s.to_string()).collect()) };
+            stream("longmemeval-s", &path, &sel, |_| Ok(()))
+        };
+        assert_eq!(run(&["q3", "q1"]).unwrap(), 2);
+        assert!(run(&["q1", "q9"]).unwrap_err().to_string().contains("only 1 of the 2"));
+        std::fs::remove_file(&path).unwrap();
     }
 }
