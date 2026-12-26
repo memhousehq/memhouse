@@ -93,7 +93,8 @@ const AUTO_SUBJECTS: usize = 3;
 const RECALLS: usize = 1_000;
 /// Characters of a record shown with `show_content`.
 const SNIPPET: usize = 200;
-/// How long a version or a status waits for the dry runs shown with it.
+/// How long a version or a status waits for the dry runs shown with it. On the Lite store, whose
+/// reads do not wait, it is looked at between pages: one slow read can take longer.
 const SHOWN_WITHIN: Duration = Duration::from_secs(2);
 /// Dry-run events read at a time to find the ones of a spec.
 pub(crate) const EVENTS: usize = 500;
