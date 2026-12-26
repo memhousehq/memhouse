@@ -2815,7 +2815,7 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
 
 /// The metadata a revision takes from the version it replaces when it names none: all of it
 /// but what was worked out from the old text. `vector_chars` is where the old text's vector
-/// ends, and an `event_date` or a `planned_for` stored with the `observed_at` it was resolved
+/// ends, and an `event_date`, `event_around` or `planned_for` stored with the `observed_at` it was resolved
 /// against is a date the rules or the extractor read in the old words: the revision's own
 /// text is read again (the write gate dates a statement that has no `event_date`). A date the
 /// caller gave, which has no `observed_at` beside it, is kept.
@@ -2823,9 +2823,11 @@ pub fn inherited_metadata(old: &serde_json::Value) -> serde_json::Value {
     let mut m = old.clone();
     if let Some(o) = m.as_object_mut() {
         o.remove("vector_chars");
-        if o.contains_key("observed_at") && (o.contains_key("event_date") || o.contains_key("planned_for")) {
-            o.remove("event_date");
-            o.remove("planned_for");
+        const READ: [&str; 3] = ["event_date", "event_around", "planned_for"];
+        if o.contains_key("observed_at") && READ.iter().any(|k| o.contains_key(*k)) {
+            for k in READ {
+                o.remove(k);
+            }
             o.remove("observed_at");
         }
     }
@@ -2854,6 +2856,19 @@ pub fn vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> &'a st
 pub fn cut_vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> Option<&'a str> {
     let part = vector_part(content, metadata);
     (part.len() != content.len()).then_some(part)
+}
+
+/// What a round's text says in the user's own words: the part before the assistant's reply,
+/// nothing for a round that is only a reply, and all of a text with no reply marked
+/// `assistant:` in it (a statement, a message between named people).
+///
+/// Relative time phrases are resolved from this part only. A reply that says "three weeks
+/// ago" is a guess, an example or general knowledge, not when something happened to the user.
+pub fn user_words(content: &str) -> &str {
+    if content.starts_with("assistant:") {
+        return "";
+    }
+    content.split_once("\nassistant:").map_or(content, |(user, _)| user)
 }
 
 /// Weighted reciprocal rank fusion of several probes' ranked lists. The first list's hit data
@@ -2955,6 +2970,8 @@ mod tests {
         // The day an extracted plan was planned for goes the same way.
         let plan = serde_json::json!({ "derived": true, "planned_for": "2023-08-02", "observed_at": "2023-07-15T10:00:00Z" });
         assert_eq!(inherited_metadata(&plan), serde_json::json!({ "derived": true }));
+        let just = serde_json::json!({ "derived": true, "event_around": "2023-07-15", "observed_at": "2023-07-15T10:00:00Z" });
+        assert_eq!(inherited_metadata(&just), serde_json::json!({ "derived": true }));
         // A date the caller gave has no `observed_at` beside it: it stays.
         for given in [serde_json::json!({ "event_date": "2023-07-14" }), serde_json::json!({ "planned_for": "2023-08-02" })] {
             assert_eq!(inherited_metadata(&given), given);

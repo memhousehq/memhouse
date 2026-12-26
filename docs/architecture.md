@@ -198,7 +198,11 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    without a call. The model returns short, self-contained facts (events, facts, preferences,
    plans), each with the rounds it came from. A fact about an event says when in its text, as
    an absolute date worked out from the time its round was said ("on 14 July 2023", never
-   "last Friday"), and returns that date; when the time cannot be worked out it returns none.
+   "last Friday"), and returns that date; when the time cannot be worked out ("a while ago", "recently") it returns none. With each date the model copies the user's words that give it, and
+   MemHouse looks for them in what the user said in the session: a date without such words does
+   not stand. The fact is kept and the date is cut out of its text ("on 27 May 2023", "in the
+   week of 22 May 2023", the English forms the prompt asks for); when the date stands in another
+   form, or the sentence needs it, the fact is not stored (its round still is).
    The session date is what a round without a time of its own is read against: in a session
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
    speaker name other than `assistant` is not told from the user's words; such a round is
@@ -217,15 +221,22 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    date-window recall filters on) and `metadata.event_date`. It is never later than the day it
    was said, in the day or in the time of day (noon of the day it names, or the time it was
    said if that is earlier): a later date is the model's mistake, written into the fact's
-   text as well, so the fact is not stored; in a session without any time there is nothing to
+   text as well, so the event is not stored; in a session without any time there is nothing to
    judge a date against, and none is kept; a fact without a
    date is dated by when it was said and carries no `event_date` (the `event_dates` check). A
-   plan keeps the day it is planned for as `planned_for`. Its `session_id` and `turn_ref` are
+   plan keeps the day it is planned for as `planned_for`, and so does a fact about what is still
+   to come ("deadlines in the next two weeks"), unless its words name a month, a weekday or a day
+   of the month without a year, which may as well be past. An event told as just done ("shortly
+   before 10 June 2023" in the fact) has no event date; it carries the day it was said as
+   `event_around`, and the `context` block shows it as "event around 2023-06-10". Its `session_id` and `turn_ref` are
    the source rounds', so retrieval metrics and citations still point at the conversation.
    The rules resolve the same phrases without a model: a statement written directly gets
    `event_date` when exactly one relative phrase in it resolves ("last Friday", "three days
    ago", "last month"; `query::event_dates`, with the time phrases of its language pack), and
    the `context` block of a recall resolves the phrases of each excerpt as it renders it.
+   In a round, for the extractor and in the `context` block, only the user's words are read for
+   such phrases, never the assistant's reply: "I just got back" is not dated by a reply that
+   says "three weeks ago".
 5. **Recall** finds facts and rounds in the same hybrid search. Facts become searchable when
    their job finishes (p50 a few seconds); until then recall serves the raw rounds.
 

@@ -97,7 +97,7 @@ pub(crate) async fn run(engine: &Engine, run_id: &str) -> Vec<Check> {
         (
             "event_dates",
             "QUAL-01 / HYB-03 (G38)",
-            "The date of an event is never later than the day it was said, from the extractor or from the rules, and a phrase that cannot be resolved leaves the event time unset, not guessed",
+            "The date of an event is never later than the day it was said, from the extractor or from the rules, a phrase that cannot be resolved leaves the event time unset, not guessed, neither dates anything from the assistant's words, and a date the extractor cannot quote the user's words for does not stand",
         ),
         (
             "current_value",
@@ -140,11 +140,18 @@ fn extracting(base: &Engine, script: Vec<(String, serde_json::Value)>) -> Engine
 }
 
 async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) -> anyhow::Result<()> {
+    exchange(e, subject, session, day, text, None).await
+}
+
+/// Store a session of one round, with the assistant's reply when there is one, and read it.
+async fn exchange(e: &Engine, subject: &str, session: &str, day: &str, text: &str, reply: Option<&str>) -> anyhow::Result<()> {
+    let mut messages = vec![Message { role: "user".into(), content: text.into(), timestamp: None, id: Some(format!("{session}-m0")) }];
+    messages.extend(reply.map(|r| Message { role: "assistant".into(), content: r.into(), timestamp: None, id: Some(format!("{session}-m1")) }));
     e.ingest(IngestRequest {
         subject: Some(subject.into()),
         session_id: Some(session.into()),
         session_time: Some(at(day)),
-        messages: vec![Message { role: "user".into(), content: text.into(), timestamp: None, id: Some(format!("{session}-m0")) }],
+        messages,
         actor: Some("bench".into()),
         wait: true,
         ..Default::default()
@@ -215,17 +222,17 @@ fn latest_day(stamp: &str) -> Option<NaiveDate> {
 async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     let mut problems = vec![];
     let token = memhouse_core::engine::content_hash(subject)[..10].to_string();
-    let f = |text: &str, kind: &str, date: serde_json::Value| serde_json::json!({ "text": format!("{text} (note {token})"), "kind": kind, "date": date, "rounds": [1] });
+    let f = |text: &str, kind: &str, when: &str, date: serde_json::Value| serde_json::json!({ "text": format!("{text} (note {token})"), "kind": kind, "when": when, "date": date, "rounds": [1] });
     // Said on Saturday 15 July 2023. The extractor resolves one date, gets one wrong (days
     // after the conversation, in the date and in the text), cannot resolve one, and dates a
     // plan by its planned day.
     let script = vec![(
         format!("hiking {token}"),
         serde_json::json!([
-            f("The user went hiking at Taevaskoja on 14 July 2023.", "event", serde_json::json!("2023-07-14")),
-            f("The user sold the old canoe on 18 July 2023.", "event", serde_json::json!("2023-07-18")),
-            f("The user learned to juggle a while before July 2023.", "event", serde_json::Value::Null),
-            f("The user plans to visit the Saaremaa opera days in August 2023.", "plan", serde_json::json!("2023-08-02")),
+            f("The user went hiking at Taevaskoja on 14 July 2023.", "event", "last Friday", serde_json::json!("2023-07-14")),
+            f("The user sold the old canoe on 18 July 2023.", "event", "I sold the old canoe", serde_json::json!("2023-07-18")),
+            f("The user learned to juggle a while before July 2023.", "event", "", serde_json::Value::Null),
+            f("The user plans to visit the Saaremaa opera days in August 2023.", "plan", "In August", serde_json::json!("2023-08-02")),
         ]),
     )];
     let e = extracting(base, script);
@@ -258,6 +265,77 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         Some(m) if m.metadata["planned_for"] == "2023-08-02" && m.metadata.get("event_date").is_none() => {}
         other => problems.push(format!("a plan's date: {:?}", other.map(|m| &m.metadata))),
     }
+    // The assistant's reply guesses when it was. The extractor is told to use the dates it is
+    // given as they are, so it must not be given one made from the guess; nor must the reader
+    // of the answer context. This extractor dates the fact only if it is shown that date.
+    let shown = "\"three weeks ago\" = ";
+    let guess = vec![(
+        shown.to_string(),
+        serde_json::json!([f("The user visited the Hiiumaa lighthouse in the week of 19 June 2023.", "event", "just got back", serde_json::json!("2023-06-19"))]),
+    )];
+    let reply = "Lovely, I did not know you went to the lighthouse three weeks ago!";
+    exchange(&extracting(base, guess), subject, "s2", "2023-07-15", &format!("I just got back from the Hiiumaa lighthouse (note {token})."), Some(reply)).await?;
+    if let Some(m) = facts(&e, subject, true).await?.iter().find(|m| m.content.contains("Hiiumaa")) {
+        problems.push(format!("the extractor was given a date made from the assistant's reply: {:?}", m.content));
+    }
+    let r = e
+        .recall(RecallRequest {
+            subject: Some(subject.into()),
+            query: "Hiiumaa lighthouse".into(),
+            render_format: Some(RenderFormat::Context),
+            actor: Some("bench".into()),
+            ..Default::default()
+        })
+        .await?;
+    let block = r.rendered.unwrap_or_default();
+    if !block.contains(reply) || block.contains(shown) {
+        problems.push(format!("the answer context should show the reply and resolve nothing in it: {block:?}"));
+    }
+    // A date the extractor cannot show the user's words for: nothing quoted, or words only the
+    // assistant said. The fact is stored without it, in its text as well; where the sentence
+    // cannot be told without the date ("a ticket for"), it is not stored. A fact about what is
+    // still to come, in the user's words, keeps its day as a plan does.
+    let unstated = vec![(
+        format!("telescope {token}"),
+        serde_json::json!([
+            f("The user bought a telescope in the week of 8 July 2023.", "event", "", serde_json::json!("2023-07-08")),
+            f("The user cleaned the attic in June 2023.", "event", "a month ago", serde_json::json!("2023-06")),
+            f("The user found an old sextant.", "event", "last week", serde_json::json!("2023-07-03")),
+            f("The user mended the balcony door on 13 July 2023.", "event", "on Thursday", serde_json::json!("2023-07-13")),
+            f("The user finished a ropes course shortly before 15 July 2023.", "event", "", serde_json::Value::Null),
+            f("The user sorted the cellar a few weeks before 15 July 2023.", "event", "", serde_json::Value::Null),
+            f("The user holds a ticket for 20 July 2023 to the planetarium.", "fact", "", serde_json::json!("2023-07-20")),
+            f("The user has thesis deadlines in the week of 24 July 2023.", "fact", "in the next two weeks", serde_json::json!("2023-07-24")),
+        ]),
+    )];
+    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I hold a ticket to the planetarium. My thesis deadlines are in the next two weeks. I just finished a ropes course, and sorted the cellar a few weeks ago.");
+    exchange(&extracting(base, unstated), subject, "s3", "2023-07-15", &text, Some("So the attic was a month ago, and the sextant last week?")).await?;
+    let stored = facts(&e, subject, true).await?;
+    let find = |word: &str| stored.iter().find(|m| m.content.contains(word));
+    for word in ["telescope", "attic", "sextant"] {
+        match find(word) {
+            Some(m) if !m.content.contains("2023") && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+            other => problems.push(format!("a fact whose date the user did not state should be stored without it: {:?}", other.map(|m| (&m.content, &m.metadata, m.occurred_at)))),
+        }
+    }
+    if let Some(m) = find("planetarium") {
+        problems.push(format!("a date the user did not state is stored in a fact's text: {:?}", m.content));
+    }
+    // What was just done is about the day it was said, marked as approximate: no event date.
+    for (word, around) in [("ropes", Some("2023-07-15")), ("cellar", None)] {
+        match find(word) {
+            Some(m) if m.metadata.get("event_around").and_then(|d| d.as_str()) == around && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+            other => problems.push(format!("the approximate day of an event, expected {around:?}: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+        }
+    }
+    match find("deadlines") {
+        Some(m) if m.metadata["planned_for"] == "2023-07-24" && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+        other => problems.push(format!("a fact about what is still to come: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+    }
+    match find("balcony") {
+        Some(m) if m.metadata["event_date"] == "2023-07-13" => {}
+        other => problems.push(format!("a date in the user's words was lost: {:?}", other.map(|m| &m.metadata))),
+    }
     // The rules tier: a statement written directly, read with the language pack's phrases.
     let write = |text: String| {
         let e = e.clone();
@@ -285,7 +363,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         ("The plumber comes on Monday", None),
         ("My sister visits in June", None),
     ];
-    let mut resolved = 1;
+    let mut resolved = 2;
     for (text, want) in cases {
         let m = write(format!("{text} (note {token}).")).await?.ok_or_else(|| anyhow::anyhow!("a written statement is not stored"))?;
         let got = m.metadata.get("event_date").and_then(|d| d.as_str());
@@ -312,7 +390,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said",
+        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; what was just done is marked as around the day it was said",
     ))
 }
 

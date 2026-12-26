@@ -184,7 +184,7 @@ ignored.
 | `valid_from` / `valid_to` | When the memory is true. After `valid_to` it drops out of recall. A superseded version's `valid_to` is when its successor started. |
 | `supersedes` | The id of the version this one replaced. |
 | `source` | Where it came from: the actor by default, `mcp`, or `enrich:<model>` for extracted facts |
-| `metadata` | Free-form JSON. Enrichment facts carry `derived: true`, `source_ids`, `extractor`, `prompt_version`, `observed_at` (when it was said) and, when the date of the event was resolved, `event_date` (`2023-07-14`, `2023-07` or `2023`; never later than `observed_at`; a plan has `planned_for` instead). A statement written directly gets `event_date` and `observed_at` when exactly one relative time phrase in it resolves by the rules (`2023-07-03/2023-07-09` for a week). A round with a long reply carries `vector_chars`. |
+| `metadata` | Free-form JSON. Enrichment facts carry `derived: true`, `source_ids`, `extractor`, `prompt_version`, `observed_at` (when it was said) and, when the date of the event was resolved, `event_date` (`2023-07-14`, `2023-07` or `2023`; never later than `observed_at`; a plan, or a fact about what is still to come, has `planned_for` instead, and an event told as just done has `event_around`, an approximate day). A statement written directly gets `event_date` and `observed_at` when exactly one relative time phrase in it resolves by the rules (`2023-07-03/2023-07-09` for a week). A round with a long reply carries `vector_chars`. |
 | `expires_at` | After this the memory is not recalled (working memory always has one). |
 | `scope` | `{org, team, agent, user, session}`, see [Scopes](#conventions). |
 | `provenance` | `agent` (writer), `user` (acting user), `policy_version` (the policy that admitted it), `request_key`, and for extracted facts `extractor` and `extractor_config`. |
@@ -403,7 +403,8 @@ user: We went hiking last Friday and I got back yesterday.
 - **Dates.** A fact has the day it was said and, when its extraction resolved one, the day of
   the event it is about (`metadata.event_date`; a plan has `planned for`). An excerpt is dated by
   its conversation; the relative time phrases in it that can be resolved exactly are resolved
-  under it, by the language pack's rules, without a model.
+  under it, by the language pack's rules, without a model. Only the user's words are read for
+  them: a time the assistant's reply mentions is shown, but not resolved.
 - **Earlier statements.** Of extracted facts that say the same thing at different times (cosine
   0.8 or more, neither a dated event), the earlier ones are marked with the day of the latest.
   A value the write gate retired is not in the block at all; this mark covers a value that

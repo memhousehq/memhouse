@@ -322,6 +322,12 @@ pub fn event_date(m: &Memory) -> Option<String> {
     (is_derived(m) && at != said).then(|| at.format("%Y-%m-%d").to_string())
 }
 
+/// The approximate day of an event told as just done (`metadata.event_around`): never an event
+/// date, and shown as "around" that day.
+fn event_around(m: &Memory) -> Option<&str> {
+    m.metadata.get("event_around").and_then(|v| v.as_str())
+}
+
 /// The rounds a derived fact was read from (`metadata.source_ids`).
 fn sources(m: &Memory) -> Vec<uuid::Uuid> {
     m.metadata.get("source_ids").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()?.parse().ok()).collect()
@@ -332,7 +338,7 @@ fn sources(m: &Memory) -> Vec<uuid::Uuid> {
 ///
 /// - Extracted facts first, oldest first, each with the day it was said and, when it is known
 ///   and differs, the day of the event it is about ("went hiking last Friday", said on a
-///   Saturday, is an event of the Friday).
+///   Saturday, is an event of the Friday). What was told as just done is "around" that day.
 /// - Of facts that state the same thing at different times, the earlier ones are marked as
 ///   earlier, with the day of the latest statement, so a value that changed is not read as
 ///   current ([`earlier_statements`]).
@@ -372,6 +378,7 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                 let dates = match (planned, event_date(m)) {
                     (Some(p), _) => format!("planned for {p}; said {said}"),
                     (None, Some(e)) if e != said => format!("event {e}; said {said}"),
+                    (None, None) if event_around(m).is_some() => format!("event around {}; said {said}", event_around(m).unwrap_or_default()),
                     _ => format!("said {said}"),
                 };
                 let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default() + org_mark(h);
@@ -397,7 +404,9 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                 let pack = m.language.as_deref().and_then(|l| langs.pack(l)).unwrap_or(langs.default_pack());
                 // A round is dated by when it was said; what it says happened "last week" is
                 // resolved here, by the rules, so the reader does not take the one for the other.
-                let resolved: Vec<String> = crate::query::event_dates(pack, &m.content, at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
+                // Only the user's words: when the reply says "three weeks ago", nobody was told so.
+                let resolved: Vec<String> =
+                    crate::query::event_dates(pack, crate::engine::user_words(&m.content), at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
                 let resolved = if resolved.is_empty() { String::new() } else { format!("\n(said on {}: {})", at.format("%Y-%m-%d"), resolved.join("; ")) };
                 let shown = crate::engine::vector_text(m);
                 let text = if whole.contains(&m.id) || shown.len() == m.content.len() { m.content.clone() } else { format!("{shown} […]") };
@@ -430,6 +439,7 @@ pub fn earlier_statements(facts: &[&Hit]) -> std::collections::HashMap<uuid::Uui
         let m = &h.memory;
         !crate::consolidation::is_summary(m)
             && event_date(m).is_none()
+            && event_around(m).is_none()
             && m.metadata.get("planned_for").is_none()
             && m.metadata.get("statement").and_then(|s| s.as_str()) != Some("event")
     };
@@ -880,6 +890,20 @@ mod tests {
                 || block.contains("\"yesterday\" = 2023-07-14 (Fri); \"last friday\" = 2023-07-14 (Fri)"),
             "{block}"
         );
+        // An event told as just done has an approximate day, and no later one restates it.
+        let mut race = fact("The user finished a race shortly before 10 June 2023.", "2023-06-10", None, [1.0, 0.0]);
+        race.memory.metadata["event_around"] = serde_json::json!("2023-06-10");
+        let next = fact("The user finished a race.", "2023-09-10", None, [1.0, 0.0]);
+        assert!(
+            render("user:1", &[race.clone(), next.clone()], RenderFormat::Context, &Rendering::plain()).contains("- [event around 2023-06-10; said 2023-06-10] The user finished")
+        );
+        assert!(earlier_statements(&[&race, &next]).is_empty());
+        // What the reply says is not when it happened to the user: shown, but not resolved.
+        let mut guessed = hit("user: I just got back from the lake.\nassistant: So you went there three weeks ago?", 0.9);
+        guessed.memory.kind = MemoryKind::Episodic;
+        guessed.memory.occurred_at = Some(DateTime::parse_from_rfc3339("2023-07-15T09:30:00Z").unwrap().with_timezone(&Utc));
+        let guess = render("user:1", &[guessed], RenderFormat::Context, &Rendering::plain());
+        assert!(guess.contains("three weeks ago?") && !guess.contains("(said on"), "{guess}");
         // Oldest first, facts before excerpts, and no ids: the block is for a model to read.
         assert!(block.find("45 minutes").unwrap() < block.find("30 minutes").unwrap() && block.find("30 minutes").unwrap() < block.find("[excerpt 1]").unwrap());
         assert!(hits.iter().all(|h| !block.contains(&h.memory.id.to_string())));

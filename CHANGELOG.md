@@ -238,7 +238,14 @@ path from 0.x data other than export and import.
   that says a date was resolved. The rules resolve the same phrases without a model, for
   statements written directly and for the excerpts of a `context` block. A revision that names
   no metadata is dated by its own text, not by the text it replaces. A fact from a session
-  that carries no time at all gets no event date.
+  that carries no time at all gets no event date. Relative times are resolved from the user's
+  words only: a reply that says "three weeks ago" does not date what the user did.
+  Extraction prompt `facts-v5` tells the model the same, and gives no date to "recently",
+  "lately" or "just", which it often made the week before. The model copies the user's words
+  behind every date, and a date whose words the user did not say is not stored: it is cut out of
+  the fact's text, and the fact is kept. An event told as just done is shown as "around" the
+  day it was said (`event_around`), never as an exact date. Sessions extracted before keep their
+  facts; a session extracted again is not served from the cache.
 - Long replies are stored whole: an ingested round keeps every reply in full (before, the text
   past `[memory] assistant_chars` was stored nowhere), up to the policy's limit for one record
   (`write_gate.max_content_chars`: a round longer than that is still cut there, and what is
