@@ -2060,21 +2060,25 @@ impl Engine {
 
     /// The tenant's running policy (read from the store now, not the cache), specs and history.
     pub async fn policy_status(&self, tenant: &str) -> anyhow::Result<PolicyStatus> {
-        // The policy and the history are two reads: with an activation between them they are read
-        // again, so that a warning names the version it is about.
+        // The policy and the history are two reads. With the same last activation before and after
+        // it, the policy is of that activation; else it is read again, so that a warning is about
+        // the version it names.
+        let mut last = self.policy_source.history(tenant, 1).await?.first().map(|a| a.id);
         let mut tries = 0;
-        let (running, history, active, runs) = loop {
+        let (running, history, moved) = loop {
             self.policies.invalidate(tenant);
             let running = (*self.policy_for(tenant).await?).clone();
             let history = self.policy_source.history(tenant, 50).await?;
-            let active = history.first().and_then(|a| a.version);
-            let runs = running.policy.spec.as_ref().and_then(|s| s.version);
+            let now = history.first().map(|a| a.id);
             tries += 1;
-            if runs == active || tries == 3 {
-                break (running, history, active, runs);
+            if now == last || tries == 3 {
+                break (running, history, now != last);
             }
+            last = now;
         };
-        let moved = runs.is_some() && runs != active;
+        let active = history.first().and_then(|a| a.version);
+        let runs = running.policy.spec.as_ref().and_then(|s| s.version);
+        let moved = moved && runs != active;
         let now = active.map_or("the default policy".to_string(), |n| format!("v{n}"));
         let warning = moved.then(|| format!("{now} was activated while this was read; ask again")).or_else(|| {
             let n = active?;
