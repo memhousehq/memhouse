@@ -93,6 +93,8 @@ const AUTO_SUBJECTS: usize = 3;
 const RECALLS: usize = 1_000;
 /// Characters of a record shown with `show_content`.
 const SNIPPET: usize = 200;
+/// How long a version or a status waits for the dry runs shown with it.
+const SHOWN_WITHIN: Duration = Duration::from_secs(2);
 /// Dry-run events read at a time to find the ones of a spec.
 const EVENTS: usize = 500;
 
@@ -996,7 +998,7 @@ impl Layers<'_> {
         // The gate an approval would run, with nothing recorded: the candidate against what
         // the layer's callers run under now (for a team's or agent's candidate the tenant's
         // policy with the layer's active version, as its approval compares).
-        let gate = if req.gate == Some(false) {
+        let mut gate = if req.gate == Some(false) {
             DryRunGate { status: "not_run".into(), reason: Some("the request left the gate out".into()), report: None }
         } else if !engine.cfg.eval.gate {
             DryRunGate { status: "not_run".into(), reason: Some("the regression gate is turned off ([eval] gate)".into()), report: None }
@@ -1010,6 +1012,11 @@ impl Layers<'_> {
             self.gate_within(tenant, running.clone(), Arc::new(compiled.clone()), &suites, deadline, budget, quoted).await
         };
 
+        // The suites' names and metrics are read with `ops:read` elsewhere (`/v1/eval/*`), and so
+        // here; whether the candidate would pass is what a proposer has to know.
+        if gate.report.is_some() && reader.is_some_and(|c| !c.who.has(perm::OPS)) {
+            gate = DryRunGate { reason: Some("the suites' names and metrics are shown to a caller with ops:read".into()), report: None, ..gate };
+        }
         // The sampled records as they are now: the probes and the gate took their time, and one
         // that was erased meanwhile is neither named nor shown. A record is named to a caller
         // that may read it; the counts are of all. Content is for a reader who may see it, and
@@ -1161,9 +1168,12 @@ impl Layers<'_> {
 
     /// The newest dry run of each of these specs that has one, by spec hash, to be shown beside
     /// them; and whether they could not be read. They only inform there, so a failed read is
-    /// logged and said, and does not fail what they are shown with.
+    /// logged and said, and does not fail what they are shown with. Nor does it hold it up: the
+    /// search for a spec that has none reads every dry run of the tenant, and a proposal it
+    /// follows is stored already.
     pub(crate) async fn dry_runs_shown(&self, tenant: &str, specs: &[memhouse_core::policy::PolicySpecRecord]) -> (HashMap<String, PolicyDryRunSummary>, bool) {
-        match self.dry_runs(tenant, specs.iter().map(|r| r.spec_hash.as_str()).collect()).await {
+        let read = self.dry_runs(tenant, specs.iter().map(|r| r.spec_hash.as_str()).collect());
+        match tokio::time::timeout(SHOWN_WITHIN, read).await.unwrap_or_else(|_| Err(anyhow::anyhow!("not found within {} s", SHOWN_WITHIN.as_secs()))) {
             Ok(found) => (found, false),
             Err(e) => {
                 tracing::warn!("tenant {tenant}: the dry runs of its policy versions were not read: {e:#}");
