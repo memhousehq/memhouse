@@ -5,7 +5,7 @@
 
 use crate::*;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use memhouse_cli::Extra;
+use memhouse_cli::{shell_word, Extra};
 use memhouse_core::policy::{violations_error, PolicyTarget, SpecStatus};
 use memhouse_core::{Config, Engine};
 use std::path::{Path, PathBuf};
@@ -427,10 +427,20 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 match (&out, &save, d.outcome) {
                     (_, _, DraftOutcome::Failed) => {}
                     (Some(p), _, _) => {
-                        let p = p.display();
-                        println!("The spec is in {p}. Next: `memhouse-ee layers dry-run {p} --tenant {tenant}`, then `memhouse-ee layers propose {p} --tenant {tenant}` and `memhouse-ee layers approve`.");
+                        let (f, t) = (shell_word(&p.to_string_lossy()), shell_word(&tenant));
+                        println!("The spec is in {}. Next: `memhouse-ee layers dry-run {f} --tenant {t}`.", p.display());
+                        match &save {
+                            Some(d) => println!("Then `memhouse-ee layers propose --from-draft {} --tenant {t}` and `memhouse-ee layers approve`.", shell_word(&d.to_string_lossy())),
+                            None => println!(
+                                "To propose it as this draft, with its origin and its gaps on record, draft with --save too and use `memhouse-ee layers propose --from-draft`. `memhouse-ee layers propose {f} --tenant {t}` proposes it as a spec like any other."
+                            ),
+                        }
                     }
-                    (None, Some(p), _) => println!("Next: `memhouse-ee layers propose --from-draft {} --tenant {tenant}`, then `memhouse-ee layers approve`.", p.display()),
+                    (None, Some(p), _) => println!(
+                        "Next: `memhouse-ee layers propose --from-draft {} --tenant {}`, then `memhouse-ee layers approve`.",
+                        shell_word(&p.to_string_lossy()),
+                        shell_word(&tenant)
+                    ),
                     (None, None, _) => println!("Write the spec with --out spec.toml (or the whole draft with --save draft.json) to take it further."),
                 }
             }

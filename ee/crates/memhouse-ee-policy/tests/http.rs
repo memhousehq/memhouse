@@ -426,7 +426,9 @@ async fn a_draft_is_returned_over_http_and_nothing_is_stored() {
     let router = router(&engine);
 
     engine.store.principal_put(&Principal::new("admin:policy", &tenant, PrincipalKind::Admin, "test")).await.unwrap();
-    let (k, policy_only) = memhouse_core::identity::new_key("admin:policy", vec![perm::POLICY_PROPOSE.into()], None, "test");
+    let (k, policy_only) = memhouse_core::identity::new_key("admin:policy", vec![perm::POLICY_PROPOSE.into(), perm::POLICY_READ.into()], None, "test");
+    engine.store.api_key_put(&k).await.unwrap();
+    let (k, blind) = memhouse_core::identity::new_key("admin:policy", vec![perm::POLICY_PROPOSE.into()], None, "test");
     engine.store.api_key_put(&k).await.unwrap();
     engine.store.principal_put(&Principal::new("admin:reader", &tenant, PrincipalKind::Admin, "test")).await.unwrap();
     let (k, reader) = memhouse_core::identity::new_key("admin:reader", vec![perm::POLICY_READ.into(), perm::READ.into(), perm::WRITE.into()], None, "test");
@@ -459,6 +461,9 @@ async fn a_draft_is_returned_over_http_and_nothing_is_stored() {
     let (status, v) = call(&router, "POST", "/v1/policy-layers/validate", BOOTSTRAP, Some(json!({ "spec": d["spec"] }))).await;
     assert_eq!((status, &v["valid"], &v["compiled"]["version"]), (200, &json!(true), &d["candidate"]), "{v}");
 
+    // A draft shows the layer's spec, so it needs `policy:read` beside `policy:propose`.
+    let (status, e) = call(&router, "POST", "/v1/policy-layers/draft", &blind, Some(json!({ "text": text }))).await;
+    assert_eq!(status, 403, "{e}");
     // A draft needs `policy:propose`; without a model call for the refused caller.
     let (status, e) = call(&router, "POST", "/v1/policy-layers/draft", &reader, Some(json!({ "text": text }))).await;
     assert_eq!((status, &e["code"]), (403, &json!("forbidden")), "{e}");
@@ -485,6 +490,11 @@ async fn a_draft_is_returned_over_http_and_nothing_is_stored() {
     let asked = chat.calls();
     let (status, e) = call(&router, "POST", "/v1/policy-layers/draft", BOOTSTRAP, Some(json!({ "text": text }))).await;
     assert_eq!((status, &e["code"], chat.calls()), (429, &json!("budget_exceeded"), asked), "{e}");
+    // What was spent is for a caller with `ops:read`.
+    assert!(e["error"].as_str().is_some_and(|m| m.contains('$')), "{e}");
+    let (status, e) = call(&router, "POST", "/v1/policy-layers/draft", &policy_only, Some(json!({ "text": text }))).await;
+    assert_eq!((status, &e["code"], chat.calls()), (429, &json!("budget_exceeded"), asked), "{e}");
+    assert!(!e.to_string().contains('$') && e["error"].as_str().is_some_and(|m| m.contains("budget")), "{e}");
 
     // An empty text, one over the limit, two layers and an unknown field are `400`.
     for bad in [

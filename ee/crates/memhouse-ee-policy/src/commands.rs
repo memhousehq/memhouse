@@ -171,6 +171,14 @@ pub struct Layers<'e> {
     pub(crate) engine: &'e Engine,
 }
 
+/// Where a proposed spec came from, when it was drafted (POL-02).
+pub(crate) struct Origin {
+    /// For the proposal's audit event.
+    pub detail: Value,
+    /// The layer's active version that the draft changes.
+    pub base: Option<u32>,
+}
+
 impl<'e> Layers<'e> {
     pub fn of(engine: &'e Engine) -> Layers<'e> {
         Layers { engine }
@@ -200,8 +208,9 @@ impl<'e> Layers<'e> {
     }
 
     /// [`Layers::propose`], with where the spec came from for the audit event: a spec drafted from
-    /// plain language says so (`drafted_from`, POL-02).
-    pub(crate) async fn propose_from(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>, drafted_from: Option<Value>) -> anyhow::Result<LayerVersion> {
+    /// plain language says so (`drafted_from`, POL-02), and is stored only while the version it
+    /// changes is active.
+    pub(crate) async fn propose_from(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>, origin: Option<Origin>) -> anyhow::Result<LayerVersion> {
         let layer = spec.layer();
         let check = self.layer_check(tenant, spec, None).await?;
         if !check.violations.is_empty() {
@@ -215,8 +224,9 @@ impl<'e> Layers<'e> {
         if !check.conflicts.is_empty() {
             detail["conflicts"] = audit_conflicts(&check.conflicts);
         }
-        if let Some(origin) = drafted_from {
-            detail["drafted_from"] = origin;
+        let if_active = origin.as_ref().map(|o| (layer.key(), o.base));
+        if let Some(o) = origin {
+            detail["drafted_from"] = o.detail;
         }
         let proposal = PolicyProposal {
             tenant: tenant.to_string(),
@@ -225,6 +235,7 @@ impl<'e> Layers<'e> {
             spec_hash: hash,
             by: by.to_string(),
             note: note.map(str::to_string),
+            if_active,
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
         let record = self.engine.policy_source.propose(&proposal).await?;

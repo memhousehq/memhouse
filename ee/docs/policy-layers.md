@@ -350,7 +350,7 @@ These routes are in addition to the [open source API](../../docs/api.md), and no
 | `GET /v1/policy-layers/effective?principal=…` | `policy:read` |
 | `POST /v1/policy-layers/validate` `{"spec": {...}}` | `policy:read` |
 | `POST /v1/policy-layers/diff` | `policy:read` |
-| `POST /v1/policy-layers/draft` `{"text": "...", "team": "support"}`: a [draft](policy-authoring.md) from plain language | `policy:propose` |
+| `POST /v1/policy-layers/draft` `{"text": "...", "team": "support"}`: a [draft](policy-authoring.md) from plain language | `policy:propose` and `policy:read` |
 | `POST /v1/policy-layers/dry-run` `{"spec": {...}, "since_secs": 604800, "queries": [...]}`: the [dry run](policy-dry-run.md) | `policy:propose`, and `memory:read` with `show_content` |
 | `POST /v1/policy-layers` `{"spec": {...}, "note": "..."}`: propose | `policy:propose` |
 | `POST /v1/policy-layers/{version}/approve[?accept_conflicts=true]` | `policy:approve` |

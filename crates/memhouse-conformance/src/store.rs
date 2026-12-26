@@ -2028,7 +2028,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     );
     r.outcome(
         "policy_commits",
-        "a policy proposal is stored together with its audit events, each carrying the number the version was given; an approval or a rollback is one transaction (`policy_commit`) that writes the approval, the activation and every audit event together; each of its conditions refuses it by itself, as a conflict that leaves every table as it was: the layer's last activation (by its id as well as its version, so a rollback prepared before another one is not written over it), the last activation of every layer that has a version active, the tenant-wide one included (id and version too, so a layer left and activated again is not the layer a check read), and, for an agent's layer, the agent's team read again inside the transaction, in its one trimmed form; a version is approved and activated only in the layer its spec is for; an approval of a version that is not `proposed` answers false and an activation of one that is not approved is an error, each with nothing written, its audit events included",
+        "a policy proposal is stored together with its audit events, each carrying the number the version was given, and one made from an active version only while that version is active in its layer (a conflict that leaves every table as it was); an approval or a rollback is one transaction (`policy_commit`) that writes the approval, the activation and every audit event together; each of its conditions refuses it by itself, as a conflict that leaves every table as it was: the layer's last activation (by its id as well as its version, so a rollback prepared before another one is not written over it), the last activation of every layer that has a version active, the tenant-wide one included (id and version too, so a layer left and activated again is not the layer a check read), and, for an agent's layer, the agent's team read again inside the transaction, in its one trimmed form; a version is approved and activated only in the layer its spec is for; an approval of a version that is not `proposed` answers false and an activation of one that is not approved is an error, each with nothing written, its audit events included",
         async {
             use memhouse_core::error::{coded, ErrorCode};
             use memhouse_core::intake::AuditEntry;
@@ -2047,6 +2047,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 spec_hash: format!("kit-hash-{name}"),
                 by: "conformance".into(),
                 note: None,
+                if_active: None,
                 audit,
             };
             let commit = |layer: &str, change: LayerChange| PolicyCommit {
@@ -2106,7 +2107,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && snap().await? == after;
 
             // 3. Each condition refuses by itself, as a conflict, with nothing written.
-            let team1 = store.policy_propose_commit(&proposal("kit-team-1", Some("kit"), vec![])).await?;
+            // A proposal made from an active version is stored only while that one is active.
+            let made_from = |layer: &str, version: Option<u32>| PolicyProposal { if_active: Some((layer.to_string(), version)), ..proposal("kit-team-1", Some("kit"), vec![event("kit.policy.propose")]) };
+            let mut made_from_held = true;
+            for (layer, version) in [("", None), ("", Some(org1.version + 1)), ("team:kit", Some(org1.version))] {
+                let r = store.policy_propose_commit(&made_from(layer, version)).await;
+                made_from_held &= r.err().is_some_and(|e| coded(&e) == Some(ErrorCode::Conflict)) && snap().await? == after;
+            }
+            store.policy_propose_commit(&made_from("", Some(org1.version))).await?;
+            let team1 = store.policy_propose_commit(&made_from("team:kit", None)).await?;
             let org_base = last("").await?;
             let org_at = org_base.ok_or_else(|| anyhow::anyhow!("the approval's activation is not in the layer's history"))?;
             let right = PolicyCommit {
@@ -2312,9 +2321,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let once = rolled && told && snap().await? == after && last("").await?.is_some_and(|b| b.version.is_none() && from.is_some_and(|f| b.activation > f.activation));
 
             let _ = e.forget_by(ForgetRequest { tenant: Some(pol.clone()), all: true, confirm: Some(pol.clone()), actor: Some("conformance".into()), ..Default::default() }).await;
-            Ok(unless(proposed && approved && held.is_empty() && placed && team_done && team_kept && atomic && once, || {
+            Ok(unless(proposed && made_from_held && approved && held.is_empty() && placed && team_done && team_kept && atomic && once, || {
                 format!(
-                    "a proposal stored with its audit events, numbered: {proposed}; an approval written whole under its conditions, and not twice: {approved}; conditions that did not refuse the commit by themselves, or let it write: {held:?}; versions written in a layer their spec is not for: {misplaced:?} (nothing written: {placed}); the team's version approved in its own layer only, and read with its activation: {team_done}; an agent's team that did not refuse the commit, or let it write: {team_held:?} (written under the team as it is: {team_right}; refused after a move, then written under the new team: {moved}; a principal disabled, and nothing else of it written: {disabled}; keys changed whole with their audit events under the teams as they are: {credentials}); a version that is not approved refused with nothing written: {atomic}; a rollback written once over the activation it read, and refused over any other: {once} (rolled {rolled}, told what is active {told})"
+                    "a proposal stored with its audit events, numbered: {proposed}, and one made from an active version only while it is active: {made_from_held}; an approval written whole under its conditions, and not twice: {approved}; conditions that did not refuse the commit by themselves, or let it write: {held:?}; versions written in a layer their spec is not for: {misplaced:?} (nothing written: {placed}); the team's version approved in its own layer only, and read with its activation: {team_done}; an agent's team that did not refuse the commit, or let it write: {team_held:?} (written under the team as it is: {team_right}; refused after a move, then written under the new team: {moved}; a principal disabled, and nothing else of it written: {disabled}; keys changed whole with their audit events under the teams as they are: {credentials}); a version that is not approved refused with nothing written: {atomic}; a rollback written once over the activation it read, and refused over any other: {once} (rolled {rolled}, told what is active {told})"
                 )
             }))
         }

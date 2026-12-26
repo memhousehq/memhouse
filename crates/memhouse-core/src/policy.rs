@@ -1729,7 +1729,8 @@ impl Engine {
         let hash = content_hash(&value.to_string());
         let note = note.map(str::trim).filter(|n| !n.is_empty());
         let audit = vec![policy_event(by, "policy.propose", json!({ "name": spec.name, "spec_hash": hash }))];
-        let proposal = PolicyProposal { tenant: tenant.into(), name: spec.name.clone(), spec: value, spec_hash: hash, by: by.into(), note: note.map(str::to_string), audit };
+        let proposal =
+            PolicyProposal { tenant: tenant.into(), name: spec.name.clone(), spec: value, spec_hash: hash, by: by.into(), note: note.map(str::to_string), if_active: None, audit };
         self.policy_source.propose(&proposal).await
     }
 

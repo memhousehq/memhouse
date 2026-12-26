@@ -576,6 +576,18 @@ async fn proposing_a_draft_says_where_it_came_from_and_needs_its_gaps_accepted()
     let refusals = audits(&e, "policy.reject").await;
     assert!(refusals.len() == 1 && refusals[0]["reason"] == "draft_gaps", "{refusals:?}");
 
+    // The gaps are the ones its audit event counted, whatever the file says of them now.
+    let mut quieter = saved.clone();
+    quieter.unaddressed.clear();
+    quieter.side_by_side.pop();
+    let err = e.layers().propose_draft(T, &quieter, BY, None, false).await.unwrap_err();
+    assert!(format!("{err:#}").contains("1 sentence of the text unaddressed"), "{err:#}");
+    // And a document no event records is not a draft of this tenant.
+    let made_up = PolicyDraft { id: uuid::Uuid::new_v4(), ..whole.clone() };
+    let err = e.layers().propose_draft(T, &made_up, BY, None, true).await.unwrap_err();
+    assert!(coded(&err) == Some(ErrorCode::InvalidRequest) && format!("{err:#}").contains("no audit event"), "{err:#}");
+    nothing_stored(&e).await;
+
     // With the acknowledgement: a proposal like any other, whose note and audit event say so.
     let rec = e.layers().propose_draft(T, &saved, BY, Some("retention"), true).await.unwrap();
     assert_eq!((rec.record.status, rec.record.spec_hash.as_str(), rec.record.proposed_by.as_str()), (SpecStatus::Proposed, gappy.spec_hash.as_deref().unwrap(), BY));
@@ -586,6 +598,7 @@ async fn proposing_a_draft_says_where_it_came_from_and_needs_its_gaps_accepted()
     assert!(!note.contains("HR notes"));
     let proposals = audits(&e, "policy.propose").await;
     let origin = &proposals[0]["drafted_from"];
+    assert_eq!((&origin["draft"], &origin["drafted_by"], &origin["sentences"], &origin["implemented"]), (&json!(gappy.id), &json!(BY), &json!(2), &json!(1)));
     assert_eq!((&origin["text_hash"], &origin["reader"], &origin["unaddressed"], &origin["accepted_gaps"]), (&json!(gappy.text_hash), &json!("rules"), &json!(1), &json!(true)));
     // Approval is unchanged: proposed is not active.
     let s = e.status(T, &Layer::Org).await.unwrap();
@@ -601,9 +614,7 @@ async fn proposing_a_draft_says_where_it_came_from_and_needs_its_gaps_accepted()
     let mut edited = whole.clone();
     edited.spec.as_mut().unwrap().spec.retention.as_mut().unwrap().episodic_days = Some(3650);
     assert!(format!("{:#}", e.layers().propose_draft(T, &edited, BY, None, true).await.unwrap_err()).contains("not the one it was drafted with"));
-    let mut moved = whole.clone();
-    moved.tenant = "other".into();
-    assert!(e.layers().propose_draft(T, &moved, BY, None, true).await.is_err());
+    assert!(e.layers().propose_draft("other", &whole, BY, None, true).await.is_err());
     assert_eq!(e.status(T, &Layer::Org).await.unwrap().status.specs.len(), 2);
 
     // The gate an approval runs is the same: with `require_dry_run` a drafted version waits for one.

@@ -71,6 +71,10 @@ pub struct PolicyProposal {
     pub spec_hash: String,
     pub by: String,
     pub note: Option<String>,
+    /// The key of a layer (empty: the tenant-wide policy) and the version that must still be active
+    /// in it (`None`: none), for a spec made from that version: read under the tenant's lock, and
+    /// a conflict with nothing written where another one is ([`activation_changed`]).
+    pub if_active: Option<(String, Option<u32>)>,
     /// The version gets its number inside the transaction, so the store writes each event with
     /// that number as `version` in its detail ([`PolicyProposal::audit_for`]).
     pub audit: Vec<crate::intake::AuditEntry>,

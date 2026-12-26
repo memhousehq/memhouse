@@ -96,7 +96,7 @@ const SNIPPET: usize = 200;
 /// How long a version or a status waits for the dry runs shown with it.
 const SHOWN_WITHIN: Duration = Duration::from_secs(2);
 /// Dry-run events read at a time to find the ones of a spec.
-const EVENTS: usize = 500;
+pub(crate) const EVENTS: usize = 500;
 
 /// `[extensions.policy_layers]` of the configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1159,7 +1159,11 @@ impl Layers<'_> {
                 }
             }
             match page.last() {
-                Some(last) if page.len() == EVENTS => before = Some(last.id),
+                Some(last) if page.len() == EVENTS => {
+                    before = Some(last.id);
+                    // The Lite store answers without waiting; a caller's time limit is looked at here.
+                    tokio::task::yield_now().await;
+                }
                 _ => break,
             }
         }

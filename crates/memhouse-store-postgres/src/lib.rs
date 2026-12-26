@@ -4163,6 +4163,12 @@ impl Store for PgStore {
         // The version and its audit events, or neither: an error drops the transaction.
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, &p.tenant).await?;
+        if let Some((layer, version)) = &p.if_active {
+            let last = policy_last_on(&mut tx, &p.tenant, layer).await?;
+            if last.and_then(|b| b.version) != *version {
+                return Err(memhouse_core::policy::activation_changed(layer, last));
+            }
+        }
         let rec = policy_propose_on(&mut tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref()).await?;
         for a in p.audit_for(rec.version) {
             self.audit_in(&mut tx, &p.tenant, &a).await?;

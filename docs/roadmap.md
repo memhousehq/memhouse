@@ -3929,7 +3929,8 @@ hosted checks; what changed:
     candidate spec for the tenant or for one layer, compiled like any spec, with each sentence beside
     the fields it became. A sentence nothing accounts for and a change no sentence explains are found
     without the model. A draft stores and activates nothing; `layers propose --from-draft` keeps its
-    origin, and refuses gaps nobody accepted and a draft of a version that is no longer active. Without
+    origin as its audit event recorded it, and refuses gaps nobody accepted and a draft of a version
+    that is no longer active, which the store checks as it writes the proposal. Without
     a model, a short list of English phrasings reads the text.
   - **Built in the open source part.** Seams only: a model call of an extension goes through the budget
     and the usage meter as every other (`Work::Extension`), and a request can be refused with
@@ -3943,7 +3944,8 @@ hosted checks; what changed:
   - **Not done, not verified.** **No real model was asked**, so the quality of its drafts is not known.
     The console has no page for drafts. The benchmark guard (tier 1) passed on 26 December: 127 of 127
     governance checks, the quality metrics as on `main`, median SQL search 13.3 ms on LongMemEval-S
-    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). **Done** stays open: the tier the goal names, T2,
+    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The changes made after it, from the review, touch
+    drafts and the writing of a proposal, not recall. **Done** stays open: the tier the goal names, T2,
     was not run.
 
 #### G25 — Economics, consolidation and re-embedding

@@ -40,9 +40,9 @@
 //! gate, as every other model call does. A budget that allows no first call refuses the request;
 //! one that is used up before the repair round fails the draft, which then says what it spent.
 
-use crate::commands::{plural, LayerCheck, Layers};
-use crate::dry_run::Settings;
-use crate::merge::{looser, spec_fields, PolicyConflict};
+use crate::commands::{plural, LayerCheck, Layers, Origin};
+use crate::dry_run::{Settings, EVENTS};
+use crate::merge::{loosens, spec_fields, PolicyConflict};
 use crate::phrases::ENGLISH;
 use crate::runtime::layers_now;
 use crate::spec::{Layer, LayerSpec};
@@ -51,17 +51,19 @@ use chrono::{DateTime, Utc};
 use memhouse_core::access::{AccessRequest, Operation};
 use memhouse_core::caller::Caller;
 use memhouse_core::config::Admission;
-use memhouse_core::economics::{ModelCall, Spender, Work};
+use memhouse_core::economics::{ModelCall, Refusal, RefusalKind, Spender, Work};
 use memhouse_core::engine::content_hash;
 use memhouse_core::error;
+use memhouse_core::identity::perm;
 use memhouse_core::policy::{diff, flatten, violations_error, CompiledPolicy, PolicyChange, Violation};
 use memhouse_core::traits::{Always, ChatModel};
-use memhouse_core::types::MemoryKind;
+use memhouse_core::types::{AuditEvent, MemoryKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
+use uuid::Uuid;
 
 /// The longest answer of the model that is parsed at all, in bytes.
 const MAX_ANSWER_BYTES: usize = 64 * 1024;
@@ -352,6 +354,8 @@ pub struct DraftUsage {
 /// A drafted policy for review (POL-02). Nothing was stored or activated to make it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyDraft {
+    /// Names the draft in its audit event, which a proposal of it is checked against.
+    pub id: Uuid,
     pub tenant: String,
     /// `org`, `team:<id>` or `agent:<id>`.
     pub layer: String,
@@ -433,6 +437,24 @@ struct Rationale {
     because: String,
 }
 
+/// What a draft's audit event ([`PolicyDraft::audit`]) says of it, for a proposal of the draft.
+#[derive(Debug, Deserialize)]
+struct Recorded {
+    layer: String,
+    text_hash: String,
+    reader: String,
+    model: Option<String>,
+    base: Option<u32>,
+    spec_hash: Option<String>,
+    sentences: usize,
+    implemented: usize,
+    already_in_force: usize,
+    not_expressible: usize,
+    unaddressed: usize,
+    unexplained: usize,
+    loosens: usize,
+}
+
 /// Why an answer was not accepted.
 #[derive(Debug, Default)]
 struct Refused {
@@ -498,15 +520,16 @@ fn norm(s: &str) -> String {
 }
 
 /// The sentences a quote stands for: those it is, those it holds whole, and one it is at least
-/// half of. A few words lifted from a sentence do not account for the sentence.
-fn quoted(sentences: &[String], quote: &str) -> Vec<usize> {
-    let q = norm(quote);
-    if q.is_empty() {
+/// half of. A few words lifted from a sentence do not account for the sentence, and a quote with
+/// words the text does not have stands for none, whatever real sentence it also holds.
+fn quoted(text: &[String], quote: &str) -> Vec<usize> {
+    let run = |s: &[String]| s.iter().map(|s| norm(s)).collect::<Vec<_>>().join(" ");
+    let q = run(&sentences(quote));
+    if q.is_empty() || !run(text).contains(&q) {
         return vec![];
     }
     let len = |s: &str| s.chars().count();
-    sentences
-        .iter()
+    text.iter()
         .enumerate()
         .filter(|(_, s)| {
             let s = norm(s);
@@ -775,6 +798,15 @@ fn refused_sentences(answer: &Answer, refused: &Refused) -> Vec<(String, String)
     notes
 }
 
+/// A refusal by the budget without the amounts spent, reserved and allowed.
+fn without_figures(r: Refusal) -> Refusal {
+    let message = match r.kind {
+        RefusalKind::Unavailable => r.message,
+        _ => format!("the tenant's model budget allows no call for policy_draft now; it can be asked for again at {}", r.until.format("%Y-%m-%d %H:%M UTC")),
+    };
+    Refusal { message, ..r }
+}
+
 impl Layers<'_> {
     /// Draft a policy spec from an operator's plain-language text and show everything a
     /// reviewer needs (POL-02). Nothing is stored or activated: a draft writes its audit
@@ -783,6 +815,11 @@ impl Layers<'_> {
     /// asked (no text, a text over the limit, a layer that cannot exist, a used-up budget).
     /// This is the operator's call, for an authenticated caller see [`Layers::draft_for`].
     pub async fn draft(&self, tenant: &str, req: &PolicyDraftRequest, by: &str) -> anyhow::Result<PolicyDraft> {
+        self.draft_shown(tenant, req, by, true).await
+    }
+
+    /// [`Layers::draft`]; `figures`: whether a refusal by the budget says what was spent.
+    async fn draft_shown(&self, tenant: &str, req: &PolicyDraftRequest, by: &str, figures: bool) -> anyhow::Result<PolicyDraft> {
         let began = Instant::now();
         let text = req.text.trim();
         let max = Settings::of(&self.engine.cfg)?.draft_max_text_chars;
@@ -825,13 +862,13 @@ impl Layers<'_> {
                 // The operator's own text, which no erasure takes back (`Always`).
                 let who = Spender { tenant, principal: by, began, may: &Always };
                 let (system, user) = (system_prompt(), user_prompt(tenant, &layer, &current_value, &running, text, &text_hash));
-                match self.draft_ask(&who, chat, &system, &user, &mut usage).await? {
+                match self.draft_ask(&who, chat, &system, &user, &mut usage, figures).await? {
                     Err(e) => Err(e),
                     Ok(first) => match self.draft_build(tenant, &current_value, parse_answer(&first)).await? {
                         Ok(b) => Ok(b),
                         Err(refused) => {
                             repair = refused.lines();
-                            match self.draft_ask(&who, chat, &system, &repair_prompt(&user, &refused, &first), &mut usage).await? {
+                            match self.draft_ask(&who, chat, &system, &repair_prompt(&user, &refused, &first), &mut usage, figures).await? {
                                 Err(e) => Err(e),
                                 Ok(second) => self.draft_build(tenant, &current_value, parse_answer(&second)).await?,
                             }
@@ -853,6 +890,7 @@ impl Layers<'_> {
         };
 
         let mut draft = PolicyDraft {
+            id: Uuid::new_v4(),
             tenant: tenant.to_string(),
             layer: layer.label(),
             outcome: DraftOutcome::Failed,
@@ -900,11 +938,13 @@ impl Layers<'_> {
         Ok(draft)
     }
 
-    /// [`Layers::draft`] for an authenticated caller. It needs what proposing the result needs,
-    /// `policy:propose`: the draft shows the layer's current spec and what runs.
+    /// [`Layers::draft`] for an authenticated caller. It needs `policy:propose`, as proposing the
+    /// result does, and `policy:read`, because the draft shows the layer's current spec and what
+    /// runs. What the tenant has spent is shown, as elsewhere, to a caller with `ops:read` only.
     pub async fn draft_for(c: &Caller, req: &PolicyDraftRequest) -> anyhow::Result<PolicyDraft> {
         c.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
-        Layers::of(&c.engine).draft(c.tenant(), req, c.who.id()).await
+        c.decide(&AccessRequest::new(Operation::PolicyRead)).await?;
+        Layers::of(&c.engine).draft_shown(c.tenant(), req, c.who.id(), c.who.has(perm::OPS)).await
     }
 
     /// The layer's active version and its spec. One that can't be read is an error: a draft made
@@ -923,8 +963,20 @@ impl Layers<'_> {
     /// One model call of the author, within the tenant's budget. The outer error refuses the
     /// request: the budget allowed no call, and none was made for this draft before. The inner
     /// one is why the draft failed: its audit event still says what was spent.
-    async fn draft_ask(&self, who: &Spender<'_>, chat: &Arc<dyn ChatModel>, system: &str, user: &str, usage: &mut DraftUsage) -> anyhow::Result<Result<String, Refused>> {
-        match self.engine.model_gate().call(who, PURPOSE, chat, system, user).await {
+    async fn draft_ask(
+        &self,
+        who: &Spender<'_>,
+        chat: &Arc<dyn ChatModel>,
+        system: &str,
+        user: &str,
+        usage: &mut DraftUsage,
+        figures: bool,
+    ) -> anyhow::Result<Result<String, Refused>> {
+        let told = |r: Refusal| if figures { r } else { without_figures(r) };
+        match self.engine.model_gate().call(who, PURPOSE, chat, system, user).await.map(|c| match c {
+            ModelCall::Refused(r) => ModelCall::Refused(told(r)),
+            done => done,
+        }) {
             Ok(ModelCall::Refused(r)) if usage.calls == 0 => Err(r.coded()),
             Ok(ModelCall::Refused(r)) => Ok(Err(Refused::of(format!("the answer could not be repaired: {}", r.message)))),
             Ok(ModelCall::Done { answer, usage: u, priced }) => {
@@ -970,59 +1022,52 @@ impl Layers<'_> {
     /// `accept_gaps`; and a draft is proposed only while the version it changes is the active
     /// one, because its spec holds that version's other settings and would undo what was
     /// approved since. The proposal's note and audit event say where the spec came from, so an
-    /// approver sees its origin. Approval is unchanged: the compiler, the conflicts, the
+    /// approver sees its origin. They take it from the draft's own audit event, not from the
+    /// document, which came back from a file: a draft whose event is not found is not proposed as
+    /// one, and gaps are the ones counted when it was made. Approval is unchanged: the compiler, the conflicts, the
     /// regression gate and `require_dry_run` apply as to any version.
     pub async fn propose_draft(&self, tenant: &str, draft: &PolicyDraft, by: &str, note: Option<&str>, accept_gaps: bool) -> anyhow::Result<LayerVersion> {
         let spec = match (&draft.spec, draft.outcome) {
             (Some(s), DraftOutcome::Drafted | DraftOutcome::NoChange) => s,
             _ => return Err(error::invalid("the draft has no compiling spec to propose")),
         };
-        // The document came back from a file: it is read as data, and only what can be checked
-        // or counted is taken from it.
-        if draft.spec_hash.as_deref() != Some(spec.hash().as_str()) || draft.tenant != tenant {
-            return Err(error::invalid(
-                "the draft's spec is not the one it was drafted with (its hash or tenant differs); propose an edited spec with `memhouse-ee layers propose FILE`",
-            ));
-        }
-        if draft.text_hash.len() != 64 || !draft.text_hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(error::invalid("the draft's text hash is not a SHA-256 hash"));
+        // The document came back from a file: only its spec is taken from it, and that is held to
+        // the draft's audit event, as is everything said of the draft.
+        let made = self.draft_event(tenant, draft.id).await?;
+        let recorded: Recorded = made.as_ref().and_then(|e| serde_json::from_value(e.detail.clone()).ok()).ok_or_else(|| {
+            error::invalid(format!(
+                "no audit event of tenant {tenant} records the draft {}; draft the text again, or propose its spec as a file with `memhouse-ee layers propose FILE`",
+                draft.id
+            ))
+        })?;
+        if recorded.spec_hash.as_deref() != Some(spec.hash().as_str()) || recorded.layer != spec.layer().label() {
+            return Err(error::invalid("the draft's spec is not the one it was drafted with (its hash differs); propose an edited spec with `memhouse-ee layers propose FILE`"));
         }
         let layer = spec.layer();
-        let active = self.layer_active(tenant, &layer).await?.map(|(version, _)| version);
-        if active != draft.base {
-            self.refused(tenant, by, None, "draft_outdated", &layer, (&[], &[])).await;
-            let v = |v: Option<u32>| v.map_or("no policy of its own".to_string(), |v| format!("v{v}"));
-            return Err(error::conflict(format!(
-                "the draft is not proposed: it changes {} of the {} layer, and {} is active now. Draft the text again",
-                v(draft.base),
-                layer.label(),
-                v(active)
-            )));
-        }
-        let gaps = draft.gaps();
+        self.still_on(tenant, by, &layer, recorded.base).await?;
+        let gaps = recorded.unaddressed + recorded.unexplained;
         if gaps > 0 && !accept_gaps {
             self.refused(tenant, by, None, "draft_gaps", &layer, (&[], &[])).await;
             return Err(error::conflict(format!(
                 "the draft is not proposed: it leaves {} of the text unaddressed and {} unexplained. Read the draft; propose it with --accept-gaps to say so, which the proposal's note and audit event record",
-                plural(draft.unaddressed.len(), "sentence"),
-                plural(draft.unexplained.len(), "changed field"),
+                plural(recorded.unaddressed, "sentence"),
+                plural(recorded.unexplained, "changed field"),
             )));
         }
-        let by_what = match (&draft.model, draft.reader) {
-            (Some(m), DraftReader::Model) => format!("the model {}", shown(m, 80).replace('\n', " ")),
+        let by_what = match &recorded.model {
+            Some(m) => format!("the model {}", shown(m, 80).replace('\n', " ")),
             _ => "the built-in phrasings (no model)".into(),
         };
-        let count = |status: DraftStatus| draft.side_by_side.iter().filter(|s| s.status == status).count();
         let origin = format!(
             "drafted from text {} by {by_what}: {} ({} implemented, {} already in force, {} not expressible, {} unaddressed), {} unexplained{}{}",
-            &draft.text_hash[..12],
-            plural(draft.side_by_side.len(), "sentence"),
-            count(DraftStatus::Implemented),
-            count(DraftStatus::AlreadyInForce),
-            count(DraftStatus::NotExpressible),
-            draft.unaddressed.len(),
-            plural(draft.unexplained.len(), "changed field"),
-            if draft.loosens.is_empty() { String::new() } else { format!(", {} looser than what ran", plural(draft.loosens.len(), "setting")) },
+            shown(&recorded.text_hash, 12).trim_end_matches('…'),
+            plural(recorded.sentences, "sentence"),
+            recorded.implemented,
+            recorded.already_in_force,
+            recorded.not_expressible,
+            recorded.unaddressed,
+            plural(recorded.unexplained, "changed field"),
+            if recorded.loosens == 0 { String::new() } else { format!(", {} looser than what ran", plural(recorded.loosens, "setting")) },
             if gaps > 0 { "; gaps accepted by the proposer" } else { "" },
         );
         let note = match note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1030,16 +1075,53 @@ impl Layers<'_> {
             None => origin,
         };
         let detail = json!({
-            "text_hash": draft.text_hash,
-            "reader": draft.reader.as_str(),
-            "model": draft.model.as_deref().map(|m| shown(m, 80)),
-            "unaddressed": draft.unaddressed.len(),
-            "unexplained": draft.unexplained.len(),
-            "not_expressible": draft.not_expressible.len(),
-            "loosens": draft.loosens.len(),
+            "draft": draft.id,
+            "drafted_by": made.map(|e| e.actor),
+            "text_hash": recorded.text_hash,
+            "reader": recorded.reader,
+            "model": recorded.model.as_deref().map(|m| shown(m, 80)),
+            "sentences": recorded.sentences,
+            "implemented": recorded.implemented,
+            "already_in_force": recorded.already_in_force,
+            "not_expressible": recorded.not_expressible,
+            "unaddressed": recorded.unaddressed,
+            "unexplained": recorded.unexplained,
+            "loosens": recorded.loosens,
             "accepted_gaps": gaps > 0,
         });
-        self.propose_from(tenant, spec, by, Some(&note), Some(detail)).await
+        let stored = self.propose_from(tenant, spec, by, Some(&note), Some(Origin { detail, base: recorded.base })).await;
+        if stored.as_ref().is_err_and(|e| error::coded(e) == Some(error::ErrorCode::Conflict)) {
+            // The store found another version active than the check above did: the same refusal.
+            self.still_on(tenant, by, &layer, recorded.base).await?;
+        }
+        stored
+    }
+
+    /// Refuse a draft made of another version of its layer than the active one.
+    async fn still_on(&self, tenant: &str, by: &str, layer: &Layer, base: Option<u32>) -> anyhow::Result<()> {
+        let active = self.layer_active(tenant, layer).await?.map(|(version, _)| version);
+        if active == base {
+            return Ok(());
+        }
+        self.refused(tenant, by, None, "draft_outdated", layer, (&[], &[])).await;
+        let v = |v: Option<u32>| v.map_or("no policy of its own".to_string(), |v| format!("v{v}"));
+        Err(error::conflict(format!("the draft is not proposed: it changes {} of the {} layer, and {} is active now. Draft the text again", v(base), layer.label(), v(active))))
+    }
+
+    /// The audit event a draft left, searched from the newest back.
+    async fn draft_event(&self, tenant: &str, id: Uuid) -> anyhow::Result<Option<AuditEvent>> {
+        let (id, mut before) = (id.to_string(), None);
+        loop {
+            let page = self.engine.store.audit_of_action(tenant, "policy.draft", before, EVENTS).await?;
+            let (full, last) = (page.len() == EVENTS, page.last().map(|e| e.id));
+            if let Some(e) = page.into_iter().find(|e| e.detail.get("draft").and_then(Value::as_str) == Some(id.as_str())) {
+                return Ok(Some(e));
+            }
+            if !full {
+                return Ok(None);
+            }
+            before = last;
+        }
     }
 }
 
@@ -1111,7 +1193,7 @@ fn cover(draft: &mut PolicyDraft, parts: &[String], current: &LayerSpec, running
     draft.not_expressible = b.answer.not_expressible.iter().map(|s| shown(s, SHOWN_CHARS)).collect();
     draft.side_by_side = rows;
     draft.changes = diff(&running.policy, &b.compiled.policy).into_iter().filter(|c| !c.path.starts_with("spec") && !c.path.starts_with("layers")).collect();
-    draft.loosens = draft.changes.iter().filter(|c| looser(&c.path, &c.from, &c.to)).cloned().collect();
+    draft.loosens = draft.changes.iter().filter(|c| loosens(c, &running.policy, &b.compiled.policy)).cloned().collect();
     draft.conflicts = b.conflicts;
     draft.outcome = if changed.is_empty() { DraftOutcome::NoChange } else { DraftOutcome::Drafted };
     draft.candidate = Some(b.compiled.version.clone());
@@ -1130,6 +1212,7 @@ impl PolicyDraft {
     fn audit(&self) -> Value {
         let count = |status: DraftStatus| self.side_by_side.iter().filter(|s| s.status == status).count();
         json!({
+            "draft": self.id,
             "layer": self.layer,
             "text_hash": self.text_hash,
             "text_chars": self.text_chars,
@@ -1428,6 +1511,12 @@ mod tests {
         // A few words lifted from a sentence, or words that are not in the text, account for nothing.
         assert!(quoted(&s, "store").is_empty() && quoted(&s, "Never store passwords").is_empty() && quoted(&s, "").is_empty());
         assert_eq!(quoted(&s, "store card numbers"), vec![0]);
+        // A real sentence with invented words around it stands for nothing either.
+        assert!(quoted(&s, "Never store card numbers. Keep facts 30 days.").is_empty() && quoted(&s, "Never store card numbers or names").is_empty());
+        // As the text has them on lines of a list, and as a model joins them.
+        let s = sentences("- Never store card numbers\n- Keep chat episodes 90 days");
+        assert_eq!(quoted(&s, "Never store card numbers. Keep chat episodes 90 days."), vec![0, 1]);
+        assert_eq!(quoted(&s, "- never store card numbers\n- keep chat episodes 90 days"), vec![0, 1]);
     }
 
     #[test]
@@ -1520,6 +1609,8 @@ mod tests {
             ("Delete conversations after 30 days.", "retention.episodic_days", json!(30)),
             ("Retain facts for at most 365 days", "types.semantic.retention_days", json!(365)),
             ("Nobody may see HR notes.", "recall.denied_labels", json!(["hr"])),
+            ("Agents must not see HR notes.", "recall.denied_labels", json!(["hr"])),
+            ("Agents cannot read legal records.", "recall.denied_labels", json!(["legal"])),
             ("Never recall records labelled legal.", "recall.denied_labels", json!(["legal"])),
             ("Deny the label finance", "recall.denied_labels", json!(["finance"])),
             ("Limit memories to 2,000 characters.", "write_gate.max_content_chars", json!(2000)),
@@ -1541,6 +1632,9 @@ mod tests {
         for text in [
             // Who it is about is not something a tenant-wide rule can say: left to the model.
             "Support agents may not see HR notes.",
+            // What allows something denies nothing.
+            "Agents may see HR notes.",
+            "Agents can read legal records.",
             "Be careful with personal data.",
             "Keep working memory 3 days.",
             "Never store unicorns.",
@@ -1576,28 +1670,10 @@ mod tests {
     }
 
     #[test]
-    fn looser_settings_are_told_from_stricter_ones() {
-        let l = |path: &str, from: Value, to: Value| looser(path, &from, &to);
-        assert!(l("write_gate.admission", json!("review"), json!("auto")) && !l("write_gate.admission", json!("auto"), json!("review")));
-        assert!(l("redaction.categories", json!(["secret", "card"]), json!(["secret"])) && !l("redaction.categories", json!(["secret"]), json!(["secret", "card"])));
-        assert!(l("recall.denied_labels", json!(["hr"]), json!([])) && l("memory_types.allowed", json!(["semantic"]), json!(["semantic", "document"])));
-        assert!(l("write_gate.max_content_chars", json!(100), json!(200)) && !l("write_gate.max_content_chars", json!(200), json!(100)));
-        assert!(l("recall.audit_reads", json!(true), json!(false)) && l("types.semantic.gate", json!("confirmation"), json!("full")));
-        assert!(
-            l("redaction.actions.card", json!("reject"), Value::Null)
-                && l("redaction.actions.card", Value::Null, json!("mask"))
-                && !l("redaction.actions.card", Value::Null, json!("reject"))
-        );
-        assert!(
-            l("retention.episodic_days", json!(30), json!(90)) && l("types.semantic.retention_days", json!(30), json!(0)) && !l("retention.episodic_days", json!(90), json!(30))
-        );
-        assert!(!l("ranking.default_k", json!(8), json!(20)) && !l("retention.working_ttl_secs", json!(60), json!(600)));
-    }
-
-    #[test]
     fn a_draft_reads_as_what_it_is() {
         let row = |text: &str, status, fields: Vec<DraftField>| DraftSentence { text: text.into(), status, fields, note: None };
         let d = PolicyDraft {
+            id: Uuid::new_v4(),
             tenant: "acme".into(),
             layer: "org".into(),
             outcome: DraftOutcome::Drafted,

@@ -215,8 +215,9 @@ dry run 3 h ago by cli:ada: 1840 records examined (13 not re-evaluable), 131 wou
 The dry run is found by the spec's hash, so it counts for a proposal made before or after it,
 and not for a spec that was edited since. It is not stored with the version: it is the dry
 run's audit event, read when the version is. If the events cannot be read, or not within two seconds, the version is shown
-all the same, with `dry_runs_unread: true` and a line that says so; an approval that requires a dry run
-is refused then.
+all the same, with `dry_runs_unread: true` and a line that says so. The time limit is for showing only: an
+approval that requires a dry run looks for it again, without the limit, and is refused if the
+events can't be read or hold no recent one.
 
 ## Requiring a dry run
 

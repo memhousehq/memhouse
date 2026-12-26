@@ -17,7 +17,7 @@
 //! changes, it is `overridden` (reported, and the change needs the approver's word).
 
 use crate::spec::LayerSpec;
-use memhouse_core::policy::{compile, default_policy, diff, flatten, CompiledBody, CompiledPolicy, PolicySpec, TypeGate, Violation};
+use memhouse_core::policy::{compile, default_policy, diff, flatten, CompiledBody, CompiledPolicy, PolicyChange, PolicySpec, RetentionScope, TypeGate, Violation};
 use memhouse_core::types::MemoryKind;
 use memhouse_core::Config;
 use serde::{Deserialize, Serialize};
@@ -310,15 +310,15 @@ fn compare(class: Class, upper: &Value, lower: &Value) -> Cmp {
 /// order the merge uses for that field (POL-02: a drafted policy says which of its changes
 /// loosen what runs now; whether they may is the compiler's decision, not this one's). Tuning
 /// settings have no order. Retention is looser when records are kept longer.
-pub(crate) fn looser(path: &str, from: &Value, to: &Value) -> bool {
+fn looser(path: &str, from: &Value, to: &Value) -> bool {
     if from == to {
         return false;
     }
     match class(path) {
         Class::Tuning => false,
         Class::OrgOnly => match (from.as_u64(), to.as_u64()) {
-            // Days, where 0 keeps for ever; a lifetime in seconds is not a governance setting.
-            (Some(f), Some(t)) if path.ends_with("_days") => f > 0 && (t == 0 || t > f),
+            // Days; a lifetime in seconds is not a governance setting.
+            (Some(f), Some(t)) if path.ends_with("_days") => kept_longer(f, t),
             _ => false,
         },
         // A category without an action of its own is redacted.
@@ -330,6 +330,30 @@ pub(crate) fn looser(path: &str, from: &Value, to: &Value) -> bool {
         _ if from.is_null() => false,
         c => matches!(compare(c, from, to), Cmp::Looser(_)),
     }
+}
+
+/// Whether a change of a compiled policy, from `before` to `after`, loosens a setting:
+/// [`looser`], for the two settings whose order needs more than the value.
+pub(crate) fn loosens(c: &PolicyChange, before: &CompiledBody, after: &CompiledBody) -> bool {
+    if let Some(category) = c.path.strip_prefix("redaction.actions.") {
+        // Nothing was done with a category that was off, so any action is stricter.
+        return before.redaction.categories.iter().any(|x| x == category) && looser(&c.path, &c.from, &c.to);
+    }
+    if c.path == "retention.scopes" {
+        // A scope without a rule of its own keeps its records as long as their type does.
+        let days = |p: &CompiledBody, r: &RetentionScope| {
+            let own = p.retention.scopes.iter().find(|x| (x.level, &x.value, x.kind) == (r.level, &r.value, r.kind));
+            own.map_or(p.types.of(r.kind).retention_days, |x| x.days)
+        };
+        return before.retention.scopes.iter().chain(&after.retention.scopes).any(|r| kept_longer(days(before, r), days(after, r)));
+    }
+    looser(&c.path, &c.from, &c.to)
+}
+
+/// Whether records are kept longer with `to` days than with `from`; 0 keeps them for ever.
+fn kept_longer(from: impl Into<u64>, to: impl Into<u64>) -> bool {
+    let (from, to) = (from.into(), to.into());
+    from > 0 && (to == 0 || to > from)
 }
 
 /// Whether the layer being merged is the one under review (a loosening is refused) or one
@@ -870,6 +894,48 @@ mod tests {
     /// A spec for a layer compiled on its own.
     fn compile(s: &LayerSpec, cfg: &Config, tenant: &str, version: Option<u32>) -> Result<CompiledPolicy, Vec<Violation>> {
         s.compile(cfg, tenant, version)
+    }
+
+    #[test]
+    fn looser_settings_are_told_from_stricter_ones() {
+        let l = |path: &str, from: Value, to: Value| looser(path, &from, &to);
+        assert!(l("write_gate.admission", json!("review"), json!("auto")) && !l("write_gate.admission", json!("auto"), json!("review")));
+        assert!(l("redaction.categories", json!(["secret", "card"]), json!(["secret"])) && !l("redaction.categories", json!(["secret"]), json!(["secret", "card"])));
+        assert!(l("recall.denied_labels", json!(["hr"]), json!([])) && l("memory_types.allowed", json!(["semantic"]), json!(["semantic", "document"])));
+        assert!(l("write_gate.max_content_chars", json!(100), json!(200)) && !l("write_gate.max_content_chars", json!(200), json!(100)));
+        assert!(l("recall.audit_reads", json!(true), json!(false)) && l("types.semantic.gate", json!("confirmation"), json!("full")));
+        assert!(
+            l("redaction.actions.card", json!("reject"), Value::Null)
+                && l("redaction.actions.card", Value::Null, json!("mask"))
+                && !l("redaction.actions.card", Value::Null, json!("reject"))
+        );
+        assert!(
+            l("retention.episodic_days", json!(30), json!(90)) && l("types.semantic.retention_days", json!(30), json!(0)) && !l("retention.episodic_days", json!(90), json!(30))
+        );
+        assert!(!l("ranking.default_k", json!(8), json!(20)) && !l("retention.working_ttl_secs", json!(60), json!(600)));
+    }
+
+    /// Settings whose order the values alone do not tell.
+    #[test]
+    fn a_loosening_is_told_by_the_policies_around_it() {
+        let compiled = |extra: &str| compile(&spec("", extra), &Config::default(), "acme", None).unwrap().policy;
+        let loosened = |a: &str, b: &str| {
+            let (a, b) = (compiled(a), compiled(b));
+            diff(&a, &b).iter().filter(|c| loosens(c, &a, &b)).map(|c| c.path.clone()).collect::<Vec<_>>()
+        };
+        let scope = |days: u32| format!("[[retention.scopes]]\nlevel = \"user\"\nvalue = \"ada\"\nkind = \"semantic\"\ndays = {days}\n");
+        assert_eq!(loosened(&scope(7), &scope(30)), vec!["retention.scopes"]);
+        assert_eq!(loosened(&scope(7), &scope(0)), vec!["retention.scopes"]);
+        assert!(loosened(&scope(30), &scope(7)).is_empty() && loosened(&scope(0), &scope(7)).is_empty());
+        // Without its rule the scope's records are kept as long as their type's: for ever.
+        assert_eq!(loosened(&scope(7), ""), vec!["retention.scopes"]);
+        assert!(loosened("", &scope(7)).is_empty());
+
+        // A category that was off is masked from now on, which is stricter; one that was redacted is not.
+        let phone = "[redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"phone\"]\n";
+        let masked = format!("{phone}actions = {{ phone = \"mask\" }}\n");
+        assert!(loosened("", &masked).is_empty());
+        assert_eq!(loosened(phone, &masked), vec!["redaction.actions.phone"]);
     }
 
     fn link<'a>(label: &str, spec: &'a LayerSpec, mode: Mode) -> Link<'a> {

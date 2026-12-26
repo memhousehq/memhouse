@@ -17,7 +17,7 @@ tenant's [policy](../../docs/policy.md) and for the [layers](policy-layers.md) o
 - [Limits](#limits)
 
 ```text
-$ memhouse-ee layers draft --no-llm --out spec.toml \
+$ memhouse-ee layers draft --no-llm --out spec.toml --save draft.json \
     --text "Never store email addresses. Support agents may not see HR notes. Keep chat episodes 90 days."
 policy draft for tenant default, layer org, from 3 sentences (text 80dc1f81ec69), read by the built-in phrasings (no model was called)
 gov-98b6b32cf36e → draft-048a074d5c1b
@@ -39,7 +39,8 @@ settings that differ from what runs now (3):
 This draft does not implement the whole text (1 gap).
 
 Nothing was stored or activated; one audit event (policy.draft) records this draft.
-The spec is in spec.toml. Next: `memhouse-ee layers dry-run spec.toml --tenant default`, then `memhouse-ee layers propose spec.toml --tenant default` and `memhouse-ee layers approve`.
+The spec is in spec.toml. Next: `memhouse-ee layers dry-run spec.toml --tenant default`.
+Then `memhouse-ee layers propose --from-draft draft.json --tenant default` and `memhouse-ee layers approve`.
 ```
 
 The output is, in this order: the text beside what each sentence became, the settings that
@@ -123,7 +124,7 @@ or the line). This check is made by MemHouse, not by the model:
 | `not_expressible` | the reader listed the sentence as something a spec cannot say | no setting stands for it; you decide whether that matters |
 | **`unaddressed`** | nothing accounts for the sentence | **the draft does not implement it.** A gap |
 | **`unexplained`** | the draft changes a field and no accepted rationale names it | **the draft does more than the text says.** A gap |
-| `rejected_rationale` | a rationale quotes words that are not a sentence of the text (a few words lifted from a sentence do not count: the quote must be the sentence, or at least half of it), or names something that is not a field | the entry is ignored, so its field becomes unexplained and its sentence unaddressed |
+| `rejected_rationale` | a rationale quotes words that are not a sentence of the text (a real sentence with other words around it is not one; a few words lifted from a sentence do not count: the quote must be the sentence, or at least half of it), or names something that is not a field | the entry is ignored, so its field becomes unexplained and its sentence unaddressed |
 | `loosens` | a changed governance setting would be looser than what runs now, while still within governance | allowed by the compiler; shown so that a loosening is never a surprise |
 
 What this check cannot do is judge meaning. A model that pairs a sentence with the wrong
@@ -136,8 +137,8 @@ implemented the text.
 ```bash
 memhouse-ee layers draft --file policy.txt --out spec.toml --save draft.json
 memhouse-ee layers dry-run spec.toml                    # what it would change in stored and recalled memory
-memhouse-ee layers propose --from-draft draft.json      # or: memhouse-ee layers propose spec.toml
-memhouse-ee layers approve 4 --approver "Dana Reviewer"
+memhouse-ee layers propose --from-draft draft.json      # prints the version it stored, here v4
+memhouse-ee layers approve 4 --approver "Dana Reviewer" # that version
 ```
 
 `--out` writes the candidate as a spec file, headed by comments that name what the draft left
@@ -145,18 +146,26 @@ unaddressed and unexplained. `--save` (or `--json`) writes the whole draft.
 
 `propose --from-draft` is `propose` with the draft's origin: the version's note and the
 `policy.propose` event (`drafted_from`) record the hash of the text, the model or the built-in
-phrasings, and the counts of implemented, unaddressed and unexplained items. It refuses, with a
+phrasings, and the counts of implemented, unaddressed and unexplained items; the event also names
+the draft and who drafted it. All of this is read from the draft's own audit event (`policy.draft`),
+not from the file, so editing the file does not hide a gap. It refuses, with a
 `policy.reject` event where a reason is named:
 
 | Refused | Reason |
 |---|---|
 | a spec that is not the one it was drafted with: propose an edited spec as a file | |
 | a draft of another version than the layer's active one: its spec holds the settings of the version it was made from, and would undo what was approved since. Draft again | `draft_outdated` |
+| a draft no `policy.draft` event of the tenant records | |
 | a draft with gaps, unless you pass `--accept-gaps`, which the note and the event then record (`accepted_gaps`) | `draft_gaps` |
 
 The approval is what it always is: the compiler again, the conflicts, the regression gate and
 `require_dry_run`. Over the API a draft's `spec` is proposed with `POST /v1/policy-layers` like any
-spec: the three rules above are the command's, and the note is whatever the caller writes.
+spec: the rules above are the command's, and the note is whatever the caller writes.
+
+`layers propose spec.toml` stays possible, as for any spec, and is the way for a spec you edited. It
+is then not a proposal of the draft: nothing asks about the gaps, no origin is recorded, and nothing
+checks that the version the draft was made from is still active, so the file may undo what was
+approved since.
 
 ## Cost, bounds and what a draft leaves
 
@@ -173,7 +182,9 @@ spec: the three rules above are the command's, and the note is whatever the call
   cost, the outcome, the candidate's hash and the counts of each flag. A failed draft and a refused
   answer leave the same event.
 - Over the API: `POST /v1/policy-layers/draft` with `text`, and optionally `team` or `agent`, `no_llm`
-  and `name`. It needs `policy:propose`, because the draft shows the layer's current spec. A draft that
+  and `name`. It needs `policy:propose`, as proposing the result does, and `policy:read`, because the
+  draft shows the layer's current spec. A refusal by the budget names the amounts to a caller with
+  `ops:read` only. A draft that
   failed is an answer (`200`, `"outcome": "failed"`), not an error.
 
 ```toml
