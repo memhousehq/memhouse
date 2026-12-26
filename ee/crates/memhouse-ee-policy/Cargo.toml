@@ -22,6 +22,7 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -34,5 +35,4 @@ memhouse-conformance = { path = "../../../crates/memhouse-conformance" }
 schemars = "1.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres"] }
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

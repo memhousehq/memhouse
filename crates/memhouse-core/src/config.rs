@@ -146,7 +146,7 @@ pub struct BudgetsConfig {
     /// The period: `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC.
     pub period: crate::economics::PeriodKind,
     /// The share of the budget, in percent, at which a warning is audited once per period
-    /// and deferrable work (consolidation) waits for the next period.
+    /// and deferrable work (consolidation, the calls of an extension) waits for the next period.
     pub soft_pct: u32,
     /// The share of the budget, in percent, at which the large model is no longer used.
     /// Read as `soft_pct` when it is lower.

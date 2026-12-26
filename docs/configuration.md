@@ -730,7 +730,7 @@ the period are the deployment's.
 |---|---|---|
 | `spend_usd` | 0 | model spend a tenant may have per period, in USD; 0 = no limit |
 | `period` | `month` | `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC |
-| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation) waits for the next period |
+| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation, the calls of an extension) waits for the next period |
 | `lower_tier_pct` | 90 | the share at which the large model is no longer used; read as `soft_pct` when it is lower |
 | `max_records` | 0 | records a tenant may store, in every state; 0 = no limit. At it, new writes are refused with `507 quota_exceeded` |
 | `max_bytes` | 0 | bytes of record content a tenant may store; 0 = no limit |

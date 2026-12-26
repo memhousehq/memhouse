@@ -1307,6 +1307,15 @@ impl ModelGate {
                 req.period_end.format("%Y-%m-%d %H:%M UTC")
             ),
             RefusalKind::TierLowered => format!("the tenant's model budget is past {}%{state}: the large model is not used", req.lower_tier_pct),
+            // The call's own reservation is what would cross the threshold.
+            RefusalKind::Deferred if out.is_some_and(|o| o.spent_micro_usd + o.reserved_micro_usd < share(o.cap_micro_usd.unwrap_or(0), req.soft_pct.min(100))) => {
+                format!(
+                    "the tenant's model budget{state} has no room for {} under {}%, with ${:.4} set aside for the call: it waits for the next period",
+                    work.purpose(),
+                    req.soft_pct,
+                    usd(req.amount_micro_usd)
+                )
+            }
             RefusalKind::Deferred => format!("the tenant's model budget is past {}%{state}: {} waits for the next period", req.soft_pct, work.purpose()),
             RefusalKind::Unavailable => "the tenant's budget could not be read, so no model is called".to_string(),
         };

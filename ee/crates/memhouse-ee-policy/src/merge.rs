@@ -1219,7 +1219,9 @@ mod tests {
         other.spec.scope.tenant = "other".into();
         let mut newer = spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]");
         newer.spec.format += 1;
-        for (s, path) in [(other, "scope.tenant"), (newer, "format")] {
+        // A newer version knows the category. This one can read the layer and not enforce it.
+        let category = spec(TEAM, "[redaction.actions]\npassport = \"reject\"");
+        for (s, path) in [(other, "scope.tenant"), (newer, "format"), (category, "redaction.actions")] {
             let e = effective(&cfg, "acme", None, &[link("team:support", &s, Mode::Active)]);
             assert!(e.problems.len() == 1 && e.problems[0].lost(), "{path}");
             assert_eq!(e.problems[0].violations[0].path, path);

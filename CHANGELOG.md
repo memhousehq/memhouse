@@ -525,7 +525,7 @@ path from 0.x data other than export and import.
   status` and the log name them. The whole policy was set aside before, and its other limits, such
   as the labels it denies, with it. How long memory is kept is still governance's meanwhile, as a
   deletion can't be undone. (This is the tenant's policy. A team's or an agent's
-  [layer](ee/docs/policy-layers.md) with a setting this version does not know can't be read, and the
+  [layer](ee/docs/policy-layers.md) with a field this version does not have can't be read, and the
   tenant's requests are refused until every process knows it.)
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls

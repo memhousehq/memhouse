@@ -179,9 +179,9 @@ approved since.
   longer one is refused before any model is asked.
 - The calls count against the tenant's [model budget](../../docs/economics.md) and stand in its usage
   report under `policy_draft`; the draft shows them too (`usage`). Drafts stop at the budget's
-  `soft_pct` (80%), so they leave the last of it to extraction. A budget past that refuses
-  the request before the first call (`429 budget_exceeded`); one that runs out before the repair round
-  fails the draft, which says so.
+  `soft_pct` (80%), so they leave the last of it to extraction. Where the first call would
+  not fit under that, the request is refused (`429 budget_exceeded`); where only the repair round would
+  not, the draft fails and says so.
 - A draft writes one audit event, `policy.draft`: who, the layer, the SHA-256 hash of the text (never
   the text: it may itself name what must not be stored), the reader, the model, the calls, tokens and
   cost, the outcome, the candidate's hash and the counts of each flag. A failed draft and a refused

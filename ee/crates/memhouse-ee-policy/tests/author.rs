@@ -666,10 +666,12 @@ async fn a_draft_spends_the_tenants_budget() {
 
     // One call more fits under the soft threshold (80%): it is made, and its repair is not, though
     // the cap has room for half of it: that is left to extraction. The draft failed and says why.
-    cap(2_500).await;
+    cap(2_600).await;
     let d = e.layers().draft(T, &text(CLEAN), BY).await.unwrap();
     assert_eq!((d.outcome, d.usage.calls, chat.calls()), (DraftOutcome::Failed, 1, 2));
     assert!(d.errors[0].contains("could not be repaired") && d.errors[0].contains("budget"), "{:?}", d.errors);
+    // Spend is not past the threshold (2,080 micro-USD): the call would take it there.
+    assert!(d.errors[0].contains("has no room for policy_draft under 80%, with $0.0010 set aside") && !d.errors[0].contains("is past"), "{:?}", d.errors);
 
     // None fits: the request is refused, no model is asked and no draft is recorded.
     let err = e.layers().draft(T, &text(CLEAN), BY).await.unwrap_err();

@@ -561,46 +561,59 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
 }
 
 /// Write a draft for its owner only, also over a file that others could read: it holds the
-/// policy text, which may itself say what must not be stored.
+/// policy text, which may itself say what must not be stored. A file is replaced by a new one, not
+/// written into: who has the old one open goes on reading the old one.
 fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let write = || {
-        let mut file = options.open(path)?;
-        // Before the text is in it. Not of a terminal or a pipe, which hold nothing.
-        if file.metadata()?.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            file.set_len(0)?;
-        }
-        file.write_all(text.as_bytes())
+    let write = || -> std::io::Result<()> {
+        // Opened also to be refused where the file may not be written: a rename would not ask.
+        let target = match std::fs::OpenOptions::new().write(true).open(path) {
+            // A terminal or a pipe holds nothing, and nothing takes its place.
+            Ok(mut open) if !open.metadata()?.is_file() => return open.write_all(text.as_bytes()),
+            // The file a link leads to, so that the link stays.
+            Ok(_) => std::fs::canonicalize(path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(e) => return Err(e),
+        };
+        let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // Mode 0600 on Unix, from its creation.
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        new.write_all(text.as_bytes())?;
+        new.as_file().sync_all()?;
+        new.persist(&target).map(|_| ()).map_err(|e| e.error)
     };
     write().map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))
 }
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_draft_is_written_for_its_owner_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let (new, old) = (dir.path().join("draft.json"), dir.path().join("spec.toml"));
+        let [new, old, link] = ["draft.json", "spec.toml", "link.toml"].map(|n| dir.path().join(n));
         std::fs::write(&old, "a longer text than the one written over it").unwrap();
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Another user of the machine had the file open while it was readable.
+        let mut held = std::fs::File::open(&old).unwrap();
         for p in [&new, &old] {
             super::write_private(p, "text").unwrap();
             assert_eq!((mode(p), std::fs::read_to_string(p).unwrap().as_str()), (0o600, "text"));
         }
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "a longer text than the one written over it");
+        // A link stays one, and what is not a file is written to and not replaced.
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        super::write_private(&link, "through the link").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "through the link");
+        super::write_private(std::path::Path::new("/dev/null"), "text").unwrap();
+        assert!(!std::fs::metadata("/dev/null").unwrap().is_file());
+        // Nothing else is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

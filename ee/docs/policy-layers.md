@@ -297,17 +297,18 @@ that:
    gain the configuration's.
 2. If it still does not compile, because tuning settings are invalid together (such as both search
    weights at 0), its tuning is left out and its governance settings stay.
-3. If that is not enough either (it allows only languages the server no longer reads), the requests
+3. If that is not enough either (it allows only languages the server no longer reads, or names a
+   redaction category that only a newer version knows), the requests
    of the layer's callers are refused with `403 forbidden` until the layer is replaced or rolled
    back. Callers it does not apply to are not affected.
 
-A team's or an agent's layer with a setting that this version does not know, because a newer one
+A team's or an agent's layer with a field that this version does not have, because a newer one
 approved it, can't be read at all. What it forbids is then not known, so every request of the tenant
 that needs a policy is refused, not only those of the layer's callers. Upgrade every process before
 you approve such a layer.
 
-Each of the three cases logs an error, and the status and the conflict report carry a warning that says which
-one it is.
+Each of the three cases logs an error, and the status and the conflict report carry a warning that
+says which one it is.
 
 ## Commands
 
