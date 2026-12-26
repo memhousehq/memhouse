@@ -49,7 +49,7 @@ use chrono::{DateTime, Utc};
 use memhouse_core::access::{AccessRequest, Operation};
 use memhouse_core::caller::Caller;
 use memhouse_core::config::RedactAction;
-use memhouse_core::eval::GateReport;
+use memhouse_core::eval::{GateReport, StoredSuite};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
 use memhouse_core::intake::SOURCE_ERASED;
 use memhouse_core::policy::{diff, same_layers, team_id, violations_error, CompiledPolicy, Partition, PolicyChange, RetentionScope, Unmet};
@@ -205,6 +205,10 @@ pub struct DryRunWrites {
     pub changes: Vec<DryRunWriteChange>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// One recall asked under both policies whose answer differs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DryRunProbe {
@@ -217,9 +221,14 @@ pub struct DryRunProbe {
     /// The recorded recall, whose explanation holds the query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_id: Option<Uuid>,
-    pub subject: String,
+    /// Whom it was asked of; absent for a caller that named no subject and may not read this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub returned_before: usize,
     pub returned_after: usize,
+    /// Dropped and added records whose ids are left out, as the caller may not read them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withheld: usize,
     /// Returned now, not under the candidate.
     pub dropped: Vec<Uuid>,
     /// Returned under the candidate, not now.
@@ -657,9 +666,9 @@ impl Layers<'_> {
     }
 
     /// [`Layers::dry_run`] for an authenticated caller. It needs what a proposal needs,
-    /// `policy:propose`: the report tells what the tenant wrote and asked, in counts and record
-    /// ids. `show_content` needs `memory:read` too, and shows only the records the caller's own
-    /// access decision lets it read; the text of a recorded query or of a suite's question is never shown
+    /// `policy:propose`: the report tells what the tenant wrote and asked, in counts. It names the
+    /// records and subjects that the caller's own access decision lets it read, and no other.
+    /// `show_content` needs `memory:read` too, and adds the text of those records; the text of a recorded query or of a suite's question is never shown
     /// this way (a suite may be sampled from recorded recalls, and its listing withholds its text).
     pub async fn dry_run_for(c: &Caller, req: &PolicyDryRunRequest) -> anyhow::Result<PolicyDryRun> {
         c.decide(&AccessRequest::new(Operation::PolicyPropose)).await?;
@@ -884,21 +893,34 @@ impl Layers<'_> {
         probes.truncate(max_probes);
         probes.extend(from_suites.into_iter().take(take_suite));
         probes.extend(recorded.into_iter().take(take_recorded));
-        let mut shown_queries = false;
+        let (mut shown_queries, mut erased) = (false, 0usize);
         for (i, p) in probes.iter().enumerate() {
             if Instant::now() > deadline {
                 coverage.skipped.push(format!("probes: the time budget of {} s ran out after {i} of {} recalls", budget.as_secs(), probes.len()));
                 break;
             }
             let (cur, cand) = pair(p.key.0.as_deref(), p.key.1.as_deref());
-            let (x, y) = (probe(engine, tenant, cur, p).await, probe(engine, tenant, cand, p).await);
+            // The queue holds a copy of a recorded query. It is not asked again, nor sent to an
+            // embedder, once an erasure has taken the recall it came from: looked up before each
+            // of the two, as one may come between them.
+            if erased_since(engine, tenant, p).await? {
+                erased += 1;
+                continue;
+            }
+            let x = probe(engine, tenant, cur, p).await;
+            if erased_since(engine, tenant, p).await? {
+                erased += 1;
+                continue;
+            }
+            let y = probe(engine, tenant, cand, p).await;
             recall.probes += 1;
             *recall.sources.entry(p.source.to_string()).or_default() += 1;
             let (Ok(x), Ok(y)) = (x, y) else {
                 recall.errors += 1;
                 continue;
             };
-            let (dropped, added, moved) = recall_diff(&x, &y);
+            let ids = |found: &[Memory]| found.iter().map(|m| m.id).collect::<Vec<_>>();
+            let (mut dropped, mut added, moved) = recall_diff(&ids(&x), &ids(&y));
             if dropped.is_empty() && added.is_empty() && moved == 0 {
                 continue;
             }
@@ -913,19 +935,41 @@ impl Layers<'_> {
                 let own_words = p.source == "operator";
                 let show = own_words || (req.show_content && reader.is_none());
                 shown_queries |= show && !own_words;
+                // The probe was asked as its own caller; the report goes to this one.
+                let mut withheld = 0;
+                let mut subject = Some(p.subject.clone());
+                if let Some(c) = reader {
+                    let mut hidden = BTreeSet::new();
+                    for m in x.iter().chain(&y).filter(|m| dropped.contains(&m.id) || added.contains(&m.id)) {
+                        if !may_show(tenant, reader, m).await? {
+                            hidden.insert(m.id);
+                        }
+                    }
+                    withheld = hidden.len();
+                    dropped.retain(|id| !hidden.contains(id));
+                    added.retain(|id| !hidden.contains(id));
+                    let named = req.subjects.contains(&p.subject);
+                    if !named && !engine.authorizer.authorize(&c.who, &AccessRequest::new(Operation::Recall).subject(&p.subject)).await.allowed {
+                        subject = None;
+                    }
+                }
                 recall.differences.push(DryRunProbe {
                     source: p.source.into(),
                     query: show.then(|| p.request.query.clone()),
                     recall_id: p.recall_id,
-                    subject: p.subject.clone(),
+                    subject,
                     returned_before: x.len(),
                     returned_after: y.len(),
+                    withheld,
                     dropped,
                     added,
                     moved,
                 });
             }
             tokio::task::yield_now().await;
+        }
+        if erased > 0 {
+            coverage.skipped.push(format!("probes: {erased} recorded recalls were erased during the dry run and are not compared"));
         }
         if recall.errors > 0 {
             coverage.skipped.push(format!("probes: {} recalls failed or were degraded under one of the policies and are not compared", recall.errors));
@@ -943,13 +987,25 @@ impl Layers<'_> {
         } else if Instant::now() > deadline {
             DryRunGate { status: "not_run".into(), reason: Some(format!("the time budget of {} s was used up before the gate", budget.as_secs())), report: None }
         } else {
-            match engine.eval_gate_preview(tenant, running.clone(), Arc::new(compiled.clone()), &suites).await {
-                Ok(Some(r)) => DryRunGate { status: if r.passed { "passed" } else { "failed" }.into(), reason: None, report: Some(r) },
-                Ok(None) => DryRunGate { status: "not_run".into(), reason: Some("the tenant has no evaluation suite".into()), report: None },
-                Err(e) => DryRunGate { status: "error".into(), reason: Some(format!("{e:#}").chars().take(500).collect()), report: None },
-            }
+            // An error of a replay may quote a question of the suite: the operator's to read.
+            let quoted = req.show_content && reader.is_none();
+            self.gate_within(tenant, running.clone(), Arc::new(compiled.clone()), &suites, deadline, budget, quoted).await
         };
 
+        // A record is named to a caller that may read it; the counts are of all.
+        if reader.is_some() {
+            for change in writes.changes.iter_mut() {
+                let mut named = vec![];
+                for s in std::mem::take(&mut change.sample) {
+                    if let Some(m) = sampled.get(&s.id) {
+                        if may_show(tenant, reader, m).await? {
+                            named.push(s);
+                        }
+                    }
+                }
+                change.sample = named;
+            }
+        }
         // Content, for a reader who may see it; listed in the audit event, which stands for
         // the read (no `memory.get` event is written for each record).
         let mut shown: Vec<Uuid> = vec![];
@@ -1007,6 +1063,56 @@ impl Layers<'_> {
         }
         engine.store.audit(by, "policy.dry_run", tenant, None, None, detail).await?;
         Ok(report)
+    }
+
+    /// The gate an approval would run, suite by suite, so that it ends with the time budget: a
+    /// suite that has started is finished, and the next one is not begun. `quoted`: an error is
+    /// given as it is, though it may quote a question of a suite.
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_within(
+        &self,
+        tenant: &str,
+        running: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+        deadline: Instant,
+        budget: Duration,
+        quoted: bool,
+    ) -> DryRunGate {
+        let mut whole: Option<GateReport> = None;
+        for (i, suite) in suites.iter().enumerate() {
+            let failed = whole.as_ref().is_some_and(|r| !r.passed);
+            if i > 0 && Instant::now() > deadline {
+                // A suite that failed fails the gate, whatever the others would say.
+                if failed {
+                    break;
+                }
+                let reason = format!("the time budget of {} s ran out after {i} of {} suites, which passed", budget.as_secs(), suites.len());
+                return DryRunGate { status: "not_run".into(), reason: Some(reason), report: None };
+            }
+            match self.engine.eval_gate_preview(tenant, running.clone(), candidate.clone(), std::slice::from_ref(suite)).await {
+                Ok(Some(r)) => match &mut whole {
+                    Some(w) => {
+                        w.passed &= r.passed;
+                        w.findings.extend(r.findings);
+                    }
+                    None => whole = Some(r),
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    let reason = if quoted {
+                        format!("{e:#}").chars().take(500).collect()
+                    } else {
+                        "a replay failed; its error may quote a suite's question, so only `memhouse-ee layers dry-run --show-content` shows it".into()
+                    };
+                    return DryRunGate { status: "error".into(), reason: Some(reason), report: None };
+                }
+            }
+        }
+        match whole {
+            Some(r) => DryRunGate { status: if r.passed { "passed" } else { "failed" }.into(), reason: None, report: Some(r) },
+            None => DryRunGate { status: "not_run".into(), reason: Some("the tenant has no evaluation suite".into()), report: None },
+        }
     }
 
     /// The newest dry run of each of these specs that has one, by spec hash, from the tenant's
@@ -1174,11 +1280,19 @@ async fn recorded_probe(engine: &Engine, r: &RecallRecord, principal: Option<&Pr
 }
 
 /// The ids a probe's recall returns under a policy.
-async fn probe(engine: &Engine, tenant: &str, policy: Arc<CompiledPolicy>, p: &Probe) -> anyhow::Result<Vec<Uuid>> {
-    Ok(engine.recall_preview(tenant, policy, p.who.clone(), p.request.clone()).await?.into_iter().map(|h| h.memory.id).collect())
+async fn probe(engine: &Engine, tenant: &str, policy: Arc<CompiledPolicy>, p: &Probe) -> anyhow::Result<Vec<Memory>> {
+    Ok(engine.recall_preview(tenant, policy, p.who.clone(), p.request.clone()).await?.into_iter().map(|h| h.memory).collect())
 }
 
-/// Whether a report may show this record's text to its reader.
+/// Whether the recorded recall a probe repeats is gone: erased with its query since it was read.
+async fn erased_since(engine: &Engine, tenant: &str, p: &Probe) -> anyhow::Result<bool> {
+    Ok(match p.recall_id {
+        Some(id) => engine.recall_record(tenant, id).await?.is_none(),
+        None => false,
+    })
+}
+
+/// Whether a report may name this record, and show its text, to its reader.
 async fn may_show(tenant: &str, reader: Option<&Caller>, m: &Memory) -> anyhow::Result<bool> {
     let Some(c) = reader else { return Ok(true) };
     let d = c.engine.authorizer.authorize(&c.who, &AccessRequest::new(Operation::Get).record(m)).await;
@@ -1273,7 +1387,15 @@ impl PolicyDryRun {
                 (None, Some(id)) => format!("recall {id}"),
                 (None, None) => "a query".into(),
             };
-            out.push(format!("  {:<9} {} of {}: {} → {} returned, {} moved", p.source, what, p.subject, p.returned_before, p.returned_after, p.moved));
+            out.push(format!(
+                "  {:<9} {} of {}: {} → {} returned, {} moved",
+                p.source,
+                what,
+                p.subject.as_deref().unwrap_or("(subject withheld)"),
+                p.returned_before,
+                p.returned_after,
+                p.moved
+            ));
             out.extend(p.dropped.iter().map(|id| format!("      - {id}")));
             out.extend(p.added.iter().map(|id| format!("      + {id}")));
         }

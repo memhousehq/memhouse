@@ -10,13 +10,14 @@ use memhouse_core::caller::Caller;
 use memhouse_core::config::ClassifierKind;
 use memhouse_core::eval::Suite;
 use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
-use memhouse_core::types::{MemoryKind, MemoryStatus, RecallRequest, RememberRequest, Scope};
+use memhouse_core::traits::{EmbedKind, Embedder};
+use memhouse_core::types::{ForgetRequest, MemoryKind, MemoryStatus, RecallRequest, RememberRequest, Scope};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_ee_policy::{layered, DryRunOutcome, LayerSpec, Layers, PolicyDryRun, PolicyDryRunRequest};
 use memhouse_store_sqlite::SqliteStore;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const T: &str = "acme";
 const DIM: usize = 16;
@@ -29,9 +30,12 @@ const PROPOSER: &str = "agent:intern-bot";
 const SUBJECT: &str = "customer:1";
 
 async fn engine_with(dir: &Path, tweak: impl FnOnce(&mut Config)) -> Engine {
+    engine_on(dir, Arc::new(HashEmbedder::new(DIM)), tweak).await
+}
+
+async fn engine_on(dir: &Path, embedder: Arc<dyn Embedder>, tweak: impl FnOnce(&mut Config)) -> Engine {
     let store = SqliteStore::open(&dir.join("memhouse.db"), "").unwrap();
-    let embedder = Arc::new(HashEmbedder::new(DIM));
-    store.migrate(DIM, &embedder.id).await.unwrap();
+    store.migrate(DIM, embedder.id()).await.unwrap();
     let mut cfg = Config::default();
     cfg.embedding.dim = DIM;
     cfg.memory.tenant = T.into();
@@ -199,8 +203,8 @@ async fn a_stricter_candidate_is_counted_by_decision_class_and_changes_nothing()
     }
 }
 
-/// A caller needs `policy:propose` for a dry run and `memory:read` for content, and is shown
-/// only the records its own access decision lets it read.
+/// A caller needs `policy:propose` for a dry run and `memory:read` for content, and is shown,
+/// and even told the ids of, only the records its own access decision lets it read.
 #[tokio::test]
 async fn content_is_shown_only_to_a_reader_who_may_read_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,14 +225,15 @@ async fn content_is_shown_only_to_a_reader_who_may_read_it() {
         e.caller(Identity { scopes: scopes.iter().map(|s| s.to_string()).collect(), principal: p.clone(), user: None, key_id: None, expires_at: None, via: Via::Key })
     };
     let proposer = as_with(&[perm::POLICY_PROPOSE]);
-    assert_eq!(Layers::dry_run_for(&proposer, &request(candidate.clone())).await.unwrap().writes.would_refuse, 2);
+    let r = Layers::dry_run_for(&proposer, &request(candidate.clone())).await.unwrap();
+    assert_eq!((r.writes.would_refuse, r.writes.changes[0].count, r.writes.changes[0].sample.len()), (2, 2, 0), "counted, not named");
     assert!(format!("{:#}", Layers::dry_run_for(&proposer, &with_content).await.unwrap_err()).contains("memory:read"));
-    // With it, the record whose label the principal may not read stays an id.
+    // With it, the record whose label the principal may not read is counted alone.
     let r = Layers::dry_run_for(&as_with(&[perm::POLICY_PROPOSE, perm::READ]), &with_content).await.unwrap();
     let sample = &r.writes.changes[0].sample;
-    let content = |id| sample.iter().find(|s| s.id == id).unwrap().content.clone();
-    assert!(content(open.id).is_some_and(|c| c.starts_with("The framework contract")));
-    assert_eq!(content(hr.id), None);
+    assert_eq!((r.writes.changes[0].count, sample.len(), sample[0].id), (2, 1, open.id));
+    assert!(sample[0].content.as_ref().is_some_and(|c| c.starts_with("The framework contract")));
+    assert!(!serde_json::to_string(&r).unwrap().contains(&hr.id.to_string()));
     let last = audits(&e, "policy.dry_run").await.pop().unwrap();
     assert_eq!(last["content_shown"], serde_json::json!([open.id]));
 }
@@ -315,7 +320,7 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
     // Every probe returned the labelled record now, and none would under the candidate.
     assert_eq!((r.recall.changed, r.recall.dropped, r.recall.added), (3, 3, 0));
     for d in &r.recall.differences {
-        assert_eq!((d.dropped.as_slice(), d.added.len(), d.subject.as_str()), (&[vault.id][..], 0, SUBJECT), "{}", d.source);
+        assert_eq!((d.dropped.as_slice(), d.added.len(), d.subject.as_deref()), (&[vault.id][..], 0, Some(SUBJECT)), "{}", d.source);
         assert_eq!(d.returned_before, d.returned_after + 1);
     }
     let by_source = |s: &str| r.recall.differences.iter().find(|d| d.source == s).unwrap();
@@ -337,8 +342,8 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
     }
     assert_eq!(audits(&e, "policy.dry_run").await.pop().unwrap()["queries_shown"], true);
     // An authenticated caller is shown its own query alone, with `memory:read` and all.
-    let who = Identity {
-        scopes: [perm::POLICY_PROPOSE, perm::READ].iter().map(|s| s.to_string()).collect(),
+    let as_with = |scopes: &[&str]| Identity {
+        scopes: scopes.iter().map(|s| s.to_string()).collect(),
         principal: Principal::new("admin:proposer", T, PrincipalKind::Admin, "test"),
         user: None,
         key_id: None,
@@ -346,15 +351,76 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
         via: Via::Key,
     };
     let asked = PolicyDryRunRequest { queries: vec![operator.into()], show_content: true, ..request(candidate.clone()) };
-    let r = Layers::dry_run_for(&e.caller(who), &asked).await.unwrap();
+    let r = Layers::dry_run_for(&e.caller(as_with(&[perm::POLICY_PROPOSE, perm::READ])), &asked).await.unwrap();
     assert_eq!(r.recall.differences.len(), 3 + usize::from(r.recall.sources["recorded"] > 1), "{:?}", r.recall);
     for d in &r.recall.differences {
         assert_eq!(d.query.is_some(), d.source == "operator", "{d:?}");
+        assert_eq!((d.dropped.as_slice(), d.withheld, d.subject.as_deref()), (&[vault.id][..], 0, Some(SUBJECT)), "{d:?}");
+    }
+    // One that may read no memory is told how much differs, and neither which records nor of whom.
+    let r = Layers::dry_run_for(&e.caller(as_with(&[perm::POLICY_PROPOSE])), &request(candidate.clone())).await.unwrap();
+    assert!(r.recall.dropped > 0 && !r.recall.differences.is_empty(), "{:?}", r.recall);
+    for d in &r.recall.differences {
+        assert_eq!((d.dropped.len(), d.withheld, d.subject.as_deref()), (0, 1, None), "{d:?}");
     }
 
     // A candidate that only tunes ranking drops nothing; the same records come back.
     let tuned = Layers::of(&e).dry_run(T, &PolicyDryRunRequest { queries: vec![operator.into()], ..request(spec("", "[ranking]\ndefault_k = 1")) }, "cli:ada").await.unwrap();
     assert!(tuned.recall.dropped >= 1 && tuned.recall.added == 0, "k = 1 returns fewer: {:?}", tuned.recall);
+}
+
+/// An embedder that runs an erasure while it embeds one text, and notes what it was sent.
+struct Interrupted {
+    inner: HashEmbedder,
+    at: &'static str,
+    engine: Mutex<Option<Engine>>,
+    sent: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for Interrupted {
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim
+    }
+    async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.sent.lock().unwrap().extend(texts.iter().cloned());
+        if texts.iter().any(|t| t.contains(self.at)) {
+            let engine = self.engine.lock().unwrap().take();
+            if let Some(e) = engine {
+                e.forget_by(ForgetRequest { tenant: Some(T.into()), subject: Some(SUBJECT.into()), actor: Some("cli".into()), ..Default::default() }).await?;
+            }
+        }
+        self.inner.embed(texts, kind).await
+    }
+}
+
+/// A recorded query that is erased while the dry run waits to ask it is not asked, and so not
+/// sent to an embedder again.
+#[tokio::test]
+async fn a_recall_erased_meanwhile_is_not_asked_again() {
+    let (operator, recorded) = ("Who signs for the harbour office?", "Which papers of the office lease are in the vault?");
+    let dir = tempfile::tempdir().unwrap();
+    let embedder = Arc::new(Interrupted { inner: HashEmbedder::new(DIM), at: operator, engine: Mutex::new(None), sent: Mutex::new(vec![]) });
+    let e = engine_on(dir.path(), embedder.clone(), |_| {}).await;
+    caller(&e, BOT).await.remember(write(MemoryKind::Semantic, "Ana keeps the lease of her office in the vault.", &[])).await.unwrap();
+    recalled(&e, recorded).await;
+    quiet().await;
+    let ask = PolicyDryRunRequest { queries: vec![operator.into()], ..request(spec("", "[ranking]\nrecency_weight = 0.2")) };
+    // Nothing is erased: both are asked.
+    let r = Layers::of(&e).dry_run(T, &ask, "cli:ada").await.unwrap();
+    assert_eq!((r.recall.sources.get("recorded"), r.recall.probes), (Some(&1), 2));
+    // The erasure comes while the operator's query, asked first, is embedded.
+    *embedder.engine.lock().unwrap() = Some(e.clone());
+    embedder.sent.lock().unwrap().clear();
+    let ask = PolicyDryRunRequest { queries: vec![format!("{operator} And since when?")], ..ask };
+    let r = Layers::of(&e).dry_run(T, &ask, "cli:ada").await.unwrap();
+    assert!(embedder.engine.lock().unwrap().is_none(), "the erasure ran");
+    assert_eq!((r.recall.sources.get("recorded"), r.recall.probes), (None, 1));
+    assert!(r.coverage.skipped.iter().any(|s| s.contains("1 recorded recalls were erased")), "{:?}", r.coverage.skipped);
+    assert!(!embedder.sent.lock().unwrap().iter().any(|t| t.contains(recorded)));
 }
 
 /// The recalls a dry run asks leave the live counters as they are, those inside the recall
@@ -453,6 +519,36 @@ async fn the_bounds_hold_and_say_what_they_skipped() {
         PolicyDryRunRequest { queries: vec![" ".into()], ..request(candidate.clone()) },
     ] {
         assert!(Layers::of(&e).dry_run(T, &bad, "cli:ada").await.is_err());
+    }
+}
+
+/// A replay's error may quote a question of the suite: only the operator that asks for content
+/// is shown it.
+#[tokio::test]
+async fn an_error_of_the_gate_quotes_no_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let question = "What did Ana say about the harbour?";
+    let suite: Suite = serde_json::from_value(serde_json::json!({
+        "format": 2, "name": "code", "conversations": [{ "id": "a", "sessions": [{
+            "turns": [{ "say": "Ana keeps her registered office in Lisbon.", "key": "office" }],
+            "ask": [{ "q": question, "key": "office", "touch": "src/none.rs" }]
+        }] }]
+    }))
+    .unwrap();
+    e.eval_suite_put(T, &suite, "cli:ada").await.unwrap();
+    let ask = |show_content| PolicyDryRunRequest { show_content, ..PolicyDryRunRequest::new(spec("", "[ranking]\nrecency_weight = 0.2")) };
+    let mut p = Principal::new("admin:proposer", T, PrincipalKind::Admin, "test");
+    p.can_commit = true;
+    let c = e.caller(Identity { scopes: p.kind.permissions(), principal: p, user: None, key_id: None, expires_at: None, via: Via::Key });
+    for (r, quoted) in [
+        (Layers::of(&e).dry_run(T, &ask(true), "cli:ada").await.unwrap(), true),
+        (Layers::of(&e).dry_run(T, &ask(false), "cli:ada").await.unwrap(), false),
+        (Layers::dry_run_for(&c, &ask(true)).await.unwrap(), false),
+    ] {
+        let why = r.gate.reason.clone().unwrap();
+        assert_eq!((r.gate.status.as_str(), why.contains(question)), ("error", quoted), "{why}");
+        assert!(quoted || !serde_json::to_string(&r).unwrap().contains(question));
     }
 }
 

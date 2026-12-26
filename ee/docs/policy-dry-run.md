@@ -76,7 +76,8 @@ more. The questions come from three sources:
 1. the recalls **recorded in the window**: every recall keeps an
    [explanation](../../docs/operations.md#traces-metrics-and-recall-explanations) with its query, subject,
    principal and filters, and a dry run asks it again as that principal, with what it may read
-   now. The newest 1,000 are looked at, and each question of a principal is asked once;
+   now. The newest 1,000 are looked at, and each question of a principal is asked once. One
+   whose recall is erased before its turn is not asked, and counted in `coverage.skipped`;
 2. the **questions of the tenant's evaluation suites**, asked of the subjects the window wrote
    to most (at most three), or of the subjects you name;
 3. the **queries you pass** (`--query`, `--queries FILE`), asked of the same subjects.
@@ -145,7 +146,7 @@ the report, as `memhouse-ee layers validate` prints them.
 | `--since` | `7d` | 90 days | how far back the traffic is read (`7d`, `36h`, `90m` or seconds) |
 | `--limit` | 2000 | 20000 | records read, newest first |
 | `--max-probes` | 50 | 200 | recalls asked under each policy |
-| `--budget-secs` | 120 | 900 | time for the write and recall passes; the gate starts only within it |
+| `--budget-secs` | 120 | 900 | time for the write and recall passes and the gate, which begins no further suite after it; a suite that has started is finished |
 | `--query`, `--queries FILE` | | 100 queries | your own questions; a file has one a line |
 | `--subject` | the three subjects written to most | 10 | whom the suites' and your questions are asked of |
 | `--no-gate` | | | leave the regression gate out |
@@ -186,10 +187,12 @@ pass. `outcome` is `gate_failed` when the gate would refuse the candidate, else 
 | `gate` | `status` (`passed`, `failed`, `not_run`, `error`), `reason`, and the gate's `report` with every metric it compared |
 
 **Content.** The report holds ids and kinds, not text. `--show-content` adds the start of each
-sampled record. Over REST it needs `memory:read` beside `policy:propose`, and a record is
-shown only if the caller's own access decision lets it read that record (its labels, kinds and
-scope); the text of a recorded query or a suite's question is shown only to the operator on the
-command line. The
+sampled record. Over REST it needs `memory:read` beside `policy:propose`. A record is named there,
+by its id or its text, only if the caller's own access decision lets it read that record (its
+labels, kinds and scope), and a subject only if the caller named it or may read it: the counts are
+of all records, and `withheld` says how many ids a recall's difference leaves out. A caller with
+`policy:propose` alone gets counts; the text of a recorded query or a suite's question, which the error of a
+failed replay may quote too, is shown only to the operator on the command line. The
 audit event lists the records whose content was shown (`content_shown`).
 
 ## With the proposal

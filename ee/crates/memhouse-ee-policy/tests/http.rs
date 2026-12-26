@@ -362,8 +362,8 @@ async fn a_dry_run_reports_over_http_and_changes_nothing() {
     assert_eq!(status, 200, "{r}");
     assert_eq!((&r["layer"], &r["outcome"], &r["gate"]["status"]), (&json!("org"), &json!("evaluated"), &json!("not_run")), "{r}");
     assert_eq!((&r["coverage"]["records_examined"], &r["writes"]["would_refuse"], &r["writes"]["changes"][0]["class"]), (&json!(2), &json!(1), &json!("kind")), "{r}");
-    assert_eq!(r["writes"]["changes"][0]["sample"][0]["id"], doc["id"]);
-    assert!(r["writes"]["changes"][0]["sample"][0].get("content").is_none());
+    // A key that may read no memory is told how many, not which.
+    assert_eq!((&r["writes"]["changes"][0]["count"], &r["writes"]["changes"][0]["sample"]), (&json!(1), &json!([])), "{r}");
     assert_eq!((&r["recall"]["probes"], &r["recall"]["sources"]["operator"]), (&json!(1), &json!(1)), "{r}");
     // One audit event, by the caller; no version, no activation.
     let audit = engine.store.audit_log(&tenant, 1000).await.unwrap();
@@ -381,6 +381,7 @@ async fn a_dry_run_reports_over_http_and_changes_nothing() {
     assert_eq!((status, &e["code"]), (403, &json!("forbidden")), "{e}");
     let (status, r) = call(&router, "POST", "/v1/policy-layers/dry-run", BOOTSTRAP, Some(with_content)).await;
     assert_eq!(status, 200, "{r}");
+    assert_eq!(r["writes"]["changes"][0]["sample"][0]["id"], doc["id"]);
     assert!(r["writes"]["changes"][0]["sample"][0]["content"].as_str().is_some_and(|c| c.starts_with("The framework contract")), "{r}");
 
     // A spec that does not compile, a bound out of range and an unknown field are `400`.

@@ -212,10 +212,13 @@ impl<'e> Layers<'e> {
             note: note.map(str::to_string),
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
-        // Read before the proposal is stored: a failed read then stores nothing, and a retry does
-        // not make a second version.
-        let dry_run = self.dry_run_of(tenant, &proposal.spec_hash).await?;
         let record = self.engine.policy_source.propose(&proposal).await?;
+        // The proposal is stored, and its dry run only informs: a failed read of the audit log
+        // does not make the proposal a failed request, whose retry would store it twice.
+        let dry_run = self.dry_run_of(tenant, &record.spec_hash).await.unwrap_or_else(|e| {
+            tracing::warn!("tenant {tenant}: the dry run of proposed policy v{} was not read: {e:#}", record.version);
+            None
+        });
         Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts, dry_run })
     }
 
