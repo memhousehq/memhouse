@@ -1281,7 +1281,7 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
 ///
 /// Only for an activation that exists. A spec that is proposed, approved or rolled back to has to
 /// compile whole.
-fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Option<CompiledPolicy> {
+fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, version: u32) -> Option<CompiledPolicy> {
     let try_spec = |v: &Value| {
         let s: PolicySpec = serde_json::from_value(v.clone()).ok()?;
         compile(&s, cfg, tenant, Some(version)).ok()
@@ -1362,10 +1362,11 @@ fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Optio
             names.extend(failed.iter().map(|(p, _)| p.join(".")));
             names.sort();
             names.dedup();
-            // The reference names the approved version, so its hash is of the spec as approved (the
-            // record's `spec_hash`), not of the part that runs; the version's hash is of that part.
+            // The reference names the approved version, so it has that record's hash, not one of
+            // the part that runs; the version's hash is of that part. The hash is not calculated
+            // again: a store may write the numbers of a spec in another form.
             if let Some(s) = running.policy.spec.as_mut() {
-                s.spec_hash = content_hash(&spec.to_string());
+                s.spec_hash = spec_hash.to_string();
             }
             return Some(CompiledPolicy { left_out: names, ..CompiledPolicy::new(running.policy) });
         }
@@ -1813,7 +1814,8 @@ impl Engine {
             Some(r) => match self.compile_record(r) {
                 Ok(c) => c,
                 Err(e) => {
-                    let kept = if layer_key_of(&r.spec).is_empty() && self.policy_layers.is_none() { compile_kept(&r.spec, &self.cfg, tenant, r.version) } else { None };
+                    let kept =
+                        if layer_key_of(&r.spec).is_empty() && self.policy_layers.is_none() { compile_kept(&r.spec, &r.spec_hash, &self.cfg, tenant, r.version) } else { None };
                     match kept {
                         Some(p) => {
                             tracing::error!("tenant {tenant}: active policy v{} does not compile here, so it runs without {}: {e:#}", r.version, p.left_out.join(", "));
@@ -2141,7 +2143,7 @@ mod tests {
     /// newer version, an entry this version does not know, a value governance now forbids.
     #[test]
     fn an_active_spec_keeps_what_compiles() {
-        let kept = |spec: Value, cfg: &Config| compile_kept(&spec, cfg, "acme", 3);
+        let kept = |spec: Value, cfg: &Config| compile_kept(&spec, "approved", cfg, "acme", 3);
         let base = |more: Value| {
             let mut v = json!({ "format": 1, "name": "t", "scope": { "tenant": "acme" } });
             v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -2210,10 +2212,10 @@ mod tests {
         let labels: Vec<Value> = (0..300).map(|i| if i % 2 == 0 { json!(i) } else { json!(format!("l{i:03}")) }).collect();
         let subjects: Vec<Value> = (0..6).map(|i| json!(format!("s{i}"))).collect();
         let v = base(json!({ "recall": { "denied_labels": labels, "org_subjects": subjects } }));
-        let p = kept(v.clone(), &strict).unwrap();
+        let p = kept(v, &strict).unwrap();
         assert_eq!((p.policy.recall.denied_labels.len(), p.policy.recall.org_subjects.len()), (151, 4));
-        // The reference to the approved spec has the hash of that spec, as its record does.
-        assert_eq!(p.policy.spec.as_ref().unwrap().spec_hash, content_hash(&v.to_string()));
+        // The reference to the approved spec has the hash of its record.
+        assert_eq!(p.policy.spec.as_ref().unwrap().spec_hash, "approved");
         assert_eq!(p.version, CompiledPolicy::new(p.policy.clone()).version);
 
         // A spec for another tenant or of another format is no policy of this tenant.
