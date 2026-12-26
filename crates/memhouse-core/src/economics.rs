@@ -314,6 +314,9 @@ pub enum Work {
     Extraction { large: bool },
     /// The write gate's statement classifier, when a model reads statements.
     Classification { large: bool },
+    /// Work of an extension of the server, asked for by a person who waits for it; `purpose` is
+    /// what the usage report calls it. It stops at the soft threshold, as background work does.
+    Extension { purpose: &'static str },
 }
 
 impl Work {
@@ -322,6 +325,7 @@ impl Work {
             Work::Consolidation => "consolidation",
             Work::Extraction { .. } => "enrichment",
             Work::Classification { .. } => "classification",
+            Work::Extension { purpose } => purpose,
         }
     }
 
@@ -334,7 +338,9 @@ impl Work {
 
     pub fn class(&self) -> WorkClass {
         match self {
-            Work::Consolidation => WorkClass::Deferrable,
+            // An extension's work may be asked for again and again, and no memory waits for it: it
+            // leaves the last of the cap to extraction and classification.
+            Work::Consolidation | Work::Extension { .. } => WorkClass::Deferrable,
             Work::Extraction { large: true } | Work::Classification { large: true } => WorkClass::LargeTier,
             _ => WorkClass::Required,
         }
@@ -1232,6 +1238,17 @@ pub struct Refusal {
     pub budget_at: Option<DateTime<Utc>>,
 }
 
+impl Refusal {
+    /// The refusal as the error of a request that needed the call: `budget_exceeded`, or
+    /// `unavailable` when the budget could not be read.
+    pub fn coded(&self) -> anyhow::Error {
+        match self.kind {
+            RefusalKind::Unavailable => crate::error::unavailable(&self.message),
+            _ => crate::error::budget_exceeded(&self.message),
+        }
+    }
+}
+
 /// The result of asking for a model call.
 #[derive(Debug)]
 pub enum ModelCall {
@@ -1404,7 +1421,8 @@ impl ModelGate {
 /// Model spend of one purpose and tier in a usage report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ModelSpend {
-    /// `enrichment`, `classification` or `consolidation`.
+    /// `enrichment`, `classification` or `consolidation`; or the name an extension of the server
+    /// gives its own calls.
     pub purpose: String,
     /// `small` or `large`.
     pub tier: String,

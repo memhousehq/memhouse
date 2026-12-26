@@ -520,11 +520,13 @@ path from 0.x data other than export and import.
   refused with the name of the list; the rule was silently off before. The service does not start
   with a refused pack, so run `memhouse lang check` of this version on packs of your own before
   you upgrade.
-- An active policy that no longer compiles, because governance got stricter or a newer version
+- An active policy of a tenant that no longer compiles, because governance got stricter or a newer version
   added a setting this one does not know, runs without the settings concerned; `memhouse policy
   status` and the log name them. The whole policy was set aside before, and its other limits, such
   as the labels it denies, with it. How long memory is kept is still governance's meanwhile, as a
-  deletion can't be undone. (A build with policy layers still does that.)
+  deletion can't be undone. (This is the tenant's policy. A team's or an agent's
+  [layer](ee/docs/policy-layers.md) with a setting this version does not know can't be read, and the
+  tenant's requests are refused until every process knows it.)
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's
@@ -548,6 +550,11 @@ path from 0.x data other than export and import.
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
   active, leaving no trace), `Engine::eval_gate_preview`, `Store::audit_of_action`,
   `PolicyLayers::unmet`, and the configuration table `[extensions]`, which it keeps and does not read.
+- Policies in plain language (POL-02), a commercial feature in [`ee/`](ee/docs/policy-authoring.md): a text
+  drafted into a policy spec, with each sentence beside what it became, for a person to review. The open
+  source build has the seams for it: model calls of an extension within the tenant's budget
+  (`Work::Extension`), and the error code `budget_exceeded` (`429`, API 1.18.0), which none of its own
+  routes answers.
 - A team's or an agent's policy layer (`ee/`) may no longer set `recall.org_subjects` or hold
   commitments: both are the tenant's policy's, as the policy guide says.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,

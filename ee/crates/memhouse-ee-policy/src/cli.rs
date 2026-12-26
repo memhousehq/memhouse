@@ -5,7 +5,7 @@
 
 use crate::*;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-use memhouse_cli::Extra;
+use memhouse_cli::{shell_word, Extra};
 use memhouse_core::policy::{violations_error, PolicyTarget, SpecStatus};
 use memhouse_core::{Config, Engine};
 use std::path::{Path, PathBuf};
@@ -64,6 +64,33 @@ enum LayersCmd {
         #[arg(long)]
         to: Option<String>,
     },
+    /// Draft a spec from a policy written in plain language, for review; nothing is stored or activated
+    Draft {
+        /// The policy text
+        #[arg(long, conflicts_with = "file", required_unless_present = "file")]
+        text: Option<String>,
+        /// A file holding the policy text
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Write the drafted spec here as TOML, for `layers validate`, `dry-run` and `propose`
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Write the whole draft here as JSON, for `layers propose --from-draft`
+        #[arg(long)]
+        save: Option<PathBuf>,
+        /// The whole draft as JSON instead of the side-by-side view
+        #[arg(long)]
+        json: bool,
+        /// Read the text with the built-in phrasings only: no model is called
+        #[arg(long)]
+        no_llm: bool,
+        /// The name of the drafted spec where the layer has none yet (default: drafted)
+        #[arg(long)]
+        name: Option<String>,
+        /// Who drafts it, named in the audit event (default: cli:$USER)
+        #[arg(long)]
+        by: Option<String>,
+    },
     /// Evaluate a spec against recent traffic and the evaluation suites; nothing changes but one audit event
     DryRun {
         file: PathBuf,
@@ -103,7 +130,15 @@ enum LayersCmd {
     },
     /// Store a spec as the next version; it runs only once approved
     Propose {
-        file: PathBuf,
+        /// The spec file (TOML or JSON)
+        #[arg(required_unless_present = "from_draft", conflicts_with = "from_draft")]
+        file: Option<PathBuf>,
+        /// Propose the spec of a draft saved by `layers draft --save` (or `--json`); the proposal's note says where it came from
+        #[arg(long)]
+        from_draft: Option<PathBuf>,
+        /// With --from-draft: propose although the draft leaves sentences of its text unaddressed or changes fields it does not explain
+        #[arg(long)]
+        accept_gaps: bool,
         /// Why the change is proposed
         #[arg(long)]
         note: Option<String>,
@@ -148,6 +183,28 @@ enum LayersCmd {
 fn read_spec(file: &Path) -> anyhow::Result<LayerSpec> {
     let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
     LayerSpec::parse(&text)
+}
+
+/// A draft as `layers draft --save` (or `--json`) wrote it.
+fn read_draft(file: &Path) -> anyhow::Result<PolicyDraft> {
+    let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+    serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} is not a draft saved by `memhouse-ee layers draft --save`: {e}", file.display()))
+}
+
+/// A drafted spec as a file `layers validate`, `dry-run` and `propose` read, headed by where it
+/// came from and by what it leaves open: the file is read by people before it is proposed.
+fn spec_file(d: &PolicyDraft, spec: &LayerSpec) -> anyhow::Result<String> {
+    // Every line of the head is a comment, whatever the text or the model put in it.
+    let line = |s: String| format!("# {}\n", s.split(|c: char| c.is_control()).collect::<Vec<_>>().join(" "));
+    let by = d.model.as_deref().map(|m| format!("the model {m}")).unwrap_or_else(|| "the built-in phrasings (no model)".into());
+    let mut out = line(format!("Drafted by `memhouse-ee layers draft` from text {} by {by}. Review before proposing.", &d.text_hash[..12.min(d.text_hash.len())]));
+    for s in &d.unaddressed {
+        out.push_str(&line(format!("NOT IMPLEMENTED by this spec: {s}")));
+    }
+    for f in &d.unexplained {
+        out.push_str(&line(format!("NOT EXPLAINED by the text: {} = {}", f.path, f.value)));
+    }
+    Ok(format!("{out}{}", toml::to_string_pretty(spec)?))
 }
 
 /// `7d`, `36h`, `90m`, `45s` or a number of seconds.
@@ -337,14 +394,75 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {
                 println!("{}", r.text());
-                println!("\nNothing was changed; one audit event (policy.dry_run) records this run. Propose the spec with `memhouse-ee layers propose {}`.", file.display());
+                println!(
+                    "\nNothing was changed; one audit event (policy.dry_run) records this run. Propose the spec with `memhouse-ee layers propose {} --tenant {tenant}`.",
+                    file.display()
+                );
             }
         }
-        LayersCmd::Propose { file, note, by } => {
-            let spec = read_spec(&file)?.in_layer(&layer)?;
+        LayersCmd::Draft { text, file, out, save, json, no_llm, name, by } => {
+            let text = match (text, &file) {
+                (Some(t), _) => t,
+                (None, Some(f)) => std::fs::read_to_string(f).map_err(|e| anyhow::anyhow!("reading {}: {e}", f.display()))?,
+                (None, None) => anyhow::bail!("give the policy text with --text or --file"),
+            };
+            let (team, agent) = match &layer {
+                Layer::Team(t) => (Some(t.clone()), None),
+                Layer::Agent(a) => (None, Some(a.clone())),
+                Layer::Org => (None, None),
+            };
+            let d = layers.draft(&tenant, &PolicyDraftRequest { text, team, agent, no_llm, name }, &operator(by)).await?;
+            if let Some(path) = &save {
+                write_private(path, &serde_json::to_string_pretty(&d)?)?;
+            }
+            if let (Some(path), Some(spec)) = (&out, &d.spec) {
+                write_private(path, &spec_file(&d, spec)?)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d)?);
+            } else {
+                println!("{}", d.text());
+                println!("\nNothing was stored or activated; one audit event (policy.draft) records this draft.");
+                match (&out, &save, d.outcome) {
+                    (_, _, DraftOutcome::Failed) => {}
+                    (Some(p), _, _) => {
+                        let (f, t) = (shell_word(&p.to_string_lossy()), shell_word(&tenant));
+                        println!("The spec is in {}. Next: `memhouse-ee layers dry-run {f} --tenant {t}`.", p.display());
+                        match &save {
+                            Some(d) => println!("Then `memhouse-ee layers propose --from-draft {} --tenant {t}` and `memhouse-ee layers approve`.", shell_word(&d.to_string_lossy())),
+                            None => println!(
+                                "To propose it as this draft, with its origin and its gaps on record, draft with --save too and use `memhouse-ee layers propose --from-draft`. `memhouse-ee layers propose {f} --tenant {t}` proposes it as a spec like any other."
+                            ),
+                        }
+                    }
+                    (None, Some(p), _) => println!(
+                        "Next: `memhouse-ee layers propose --from-draft {} --tenant {}`, then `memhouse-ee layers approve`.",
+                        shell_word(&p.to_string_lossy()),
+                        shell_word(&tenant)
+                    ),
+                    (None, None, _) => println!("Write the spec with --out spec.toml (or the whole draft with --save draft.json) to take it further."),
+                }
+            }
+            // A draft with gaps is a result, shown as such; only no compiling spec at all is a failure.
+            anyhow::ensure!(d.outcome != DraftOutcome::Failed, "no compiling policy could be drafted from the text");
+        }
+        LayersCmd::Propose { file, from_draft, accept_gaps, note, by } => {
+            anyhow::ensure!(from_draft.is_some() || !accept_gaps, "--accept-gaps goes with --from-draft: a spec file has no draft whose gaps could be accepted");
             let by = operator(by);
-            let r = layers.propose(&tenant, &spec, &by, note.as_deref()).await?;
-            println!("proposed v{} ({}) for tenant {tenant}{}", r.record.version, r.record.name, of_layer(&spec.layer()));
+            let r = match (&file, &from_draft) {
+                (_, Some(f)) => {
+                    let d = read_draft(f)?;
+                    let of = d.spec.as_ref().map(LayerSpec::layer);
+                    anyhow::ensure!(layer == Layer::Org || of.is_none_or(|l| l == layer), "the draft is for the {} layer, not {}", d.layer, layer.label());
+                    layers.propose_draft(&tenant, &d, &by, note.as_deref(), accept_gaps).await?
+                }
+                (Some(f), None) => layers.propose(&tenant, &read_spec(f)?.in_layer(&layer)?, &by, note.as_deref()).await?,
+                (None, None) => anyhow::bail!("give a spec file or --from-draft"),
+            };
+            println!("proposed v{} ({}) for tenant {tenant}{}", r.record.version, r.record.name, of_layer(&Layer::of_stored(&r.record.spec)));
+            if let Some(note) = r.record.note.as_ref().filter(|_| from_draft.is_some()) {
+                println!("note: {note}");
+            }
             if !r.conflicts.is_empty() {
                 println!("conflicts with other layers ({}):", r.conflicts.len());
                 print_conflicts(&r.conflicts);
@@ -440,4 +558,49 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write a draft for its owner only, also over a file that others could read: it holds the
+/// policy text, which may itself say what must not be stored.
+fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write = || {
+        let mut file = options.open(path)?;
+        // Before the text is in it. Not of a terminal or a pipe, which hold nothing.
+        if file.metadata()?.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.set_len(0)?;
+        }
+        file.write_all(text.as_bytes())
+    };
+    write().map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_draft_is_written_for_its_owner_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (new, old) = (dir.path().join("draft.json"), dir.path().join("spec.toml"));
+        std::fs::write(&old, "a longer text than the one written over it").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for p in [&new, &old] {
+            super::write_private(p, "text").unwrap();
+            assert_eq!((mode(p), std::fs::read_to_string(p).unwrap().as_str()), (0o600, "text"));
+        }
+    }
 }

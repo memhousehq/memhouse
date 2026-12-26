@@ -429,8 +429,7 @@ The engine logs an error, and `memhouse policy status` and `GET /v1/policies` sh
 name what is left out. Propose a new version, or roll back to one that compiles. Approving a spec
 that does not compile whole, or rolling back to one, is refused. A policy whose name, format or
 scope can't be read does not run at all, and the default policy runs. Builds from before 26 December
-2026, and builds with [policy layers](#limits-of-v1), run the default policy in place of the
-tenant's in every one of these cases; the limits of a team's or an agent's layer still apply.
+2026 run the default policy in place of the tenant's in every one of these cases.
 
 ## Limits of v1
 
@@ -445,8 +444,8 @@ tenant's in every one of these cases; the limits of a team's or an agent's layer
   and approves the package's policy as the tenant's next version, under the operator's name
   and through the same compiler and regression gate, and a template rollback activates the
   policy that ran before.
-- Plain-language authoring (POL-02) is not available in this version. Dry runs against recent
-  traffic (POL-05) are a [commercial feature](adr/0009-commercial-directory.md).
+- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) are
+  [commercial features](adr/0009-commercial-directory.md).
 - An approver is a name: the authenticated principal over REST, `--approver` on the CLI. The
   engine doesn't require the approver to differ from the proposer. Enforce that through who holds
   `policy:approve`.

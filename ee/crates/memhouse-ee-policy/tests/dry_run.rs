@@ -701,6 +701,21 @@ async fn the_gate_runs_as_at_approval_and_records_nothing() {
     let r = Layers::of(&e).dry_run(T, &PolicyDryRunRequest::new(fine.clone()), "cli:ada").await.unwrap();
     assert_eq!((r.gate.status.as_str(), r.outcome), ("passed", DryRunOutcome::Evaluated));
     assert_eq!(Layers::of(&e).dry_run(T, &request(fine), "cli:ada").await.unwrap().gate.reason.as_deref(), Some("the request left the gate out"));
+
+    // A caller is told whether the gate passed, and the suites' metrics with `ops:read` alone.
+    for (scopes, shown) in [(vec![perm::POLICY_PROPOSE], false), (vec![perm::POLICY_PROPOSE, perm::OPS], true)] {
+        let who = Identity {
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            principal: Principal::new("admin:proposer", T, PrincipalKind::Admin, "test"),
+            user: None,
+            key_id: None,
+            expires_at: None,
+            via: Via::Key,
+        };
+        let r = Layers::dry_run_for(&e.caller(who), &PolicyDryRunRequest::new(no_facts.clone())).await.unwrap();
+        assert_eq!((r.gate.status.as_str(), r.outcome, r.gate.report.is_some()), ("failed", DryRunOutcome::GateFailed, shown));
+        assert_eq!(serde_json::to_string(&r).unwrap().contains("storage_f1"), shown);
+    }
 }
 
 /// `[extensions.policy_layers]` as the configuration file says it.

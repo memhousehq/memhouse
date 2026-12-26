@@ -30,6 +30,8 @@ uuid.workspace = true
 memhouse-store-sqlite.workspace = true
 memhouse-store-postgres.workspace = true
 memhouse-conformance = { path = "../../../crates/memhouse-conformance" }
+# As the root workspace: the JSON Schema of the open source spec, which the field table is held to.
+schemars = "1.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres"] }
 tempfile = "3"

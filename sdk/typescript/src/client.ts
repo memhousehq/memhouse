@@ -18,6 +18,7 @@ const STATUS_CODES: Record<number, string> = {
   403: "forbidden",
   404: "not_found",
   409: "conflict",
+  429: "budget_exceeded",
   500: "internal",
   503: "unavailable",
   507: "quota_exceeded",

@@ -287,7 +287,9 @@ overrides. A version that would loosen the layers above it can't be activated by
 its own layer either.
 
 **When the configuration changes under a layer** (a restart with stricter governance, or with
-another ranking), an approved layer may no longer compile. It never loses its restrictions for
+another ranking), an approved layer may no longer compile. Of the tenant's policy, the settings
+that still compile run, as [without layers](../../docs/policy.md#when-governance-changes), and the
+other layers are merged over them. A team's or an agent's layer never loses its restrictions for
 that:
 
 1. A governance setting that is now looser than the configuration runs with the configuration's
@@ -299,7 +301,12 @@ that:
    of the layer's callers are refused with `403 forbidden` until the layer is replaced or rolled
    back. Callers it does not apply to are not affected.
 
-Each case logs an error, and the status and the conflict report carry a warning that says which
+A team's or an agent's layer with a setting that this version does not know, because a newer one
+approved it, can't be read at all. What it forbids is then not known, so every request of the tenant
+that needs a policy is refused, not only those of the layer's callers. Upgrade every process before
+you approve such a layer.
+
+Each of the three cases logs an error, and the status and the conflict report carry a warning that says which
 one it is.
 
 ## Commands
@@ -313,8 +320,9 @@ policy. `--tenant` names another tenant than the configured one. A spec may name
 | `memhouse-ee layers status` | What runs in the layer, its versions and its activations; for the tenant's policy, also every layer under it |
 | `memhouse-ee layers validate FILE` | Compiles a spec over the other layers, stores nothing |
 | `memhouse-ee layers diff --to v3` | Lists the settings that differ from what runs in the layer. Also `diff FILE`, and `--from`. `default` is the layer removed; a version of another layer is refused |
+| `memhouse-ee layers draft --text TEXT` | Drafts a spec from a policy in [plain language](policy-authoring.md), for review. Also `--file`; stores and activates nothing |
 | `memhouse-ee layers dry-run FILE` | What the spec would have done with recent writes and recalls, and whether the regression gate would pass it ([policy dry run](policy-dry-run.md)) |
-| `memhouse-ee layers propose FILE [--note TEXT]` | Stores the spec as the tenant's next version, `proposed` |
+| `memhouse-ee layers propose FILE [--note TEXT]` | Stores the spec as the tenant's next version, `proposed`. Also `--from-draft draft.json` |
 | `memhouse-ee layers approve 3 --approver "Dana Reviewer" [--accept-conflicts]` | Approves the version and activates it in its layer |
 | `memhouse-ee layers rollback --approver "Dana Reviewer" [--to v2\|default]` | Activates the version that was active before, or the named one; `default` removes the layer |
 | `memhouse-ee layers show 3` | Prints a stored version, its newest dry run, and its conflicts with the layers active now |
@@ -349,6 +357,7 @@ These routes are in addition to the [open source API](../../docs/api.md), and no
 | `GET /v1/policy-layers/effective?principal=…` | `policy:read` |
 | `POST /v1/policy-layers/validate` `{"spec": {...}}` | `policy:read` |
 | `POST /v1/policy-layers/diff` | `policy:read` |
+| `POST /v1/policy-layers/draft` `{"text": "...", "team": "support"}`: a [draft](policy-authoring.md) from plain language | `policy:propose` and `policy:read` |
 | `POST /v1/policy-layers/dry-run` `{"spec": {...}, "since_secs": 604800, "queries": [...]}`: the [dry run](policy-dry-run.md) | `policy:propose`, and `memory:read` with `show_content` |
 | `POST /v1/policy-layers` `{"spec": {...}, "note": "..."}`: propose | `policy:propose` |
 | `POST /v1/policy-layers/{version}/approve[?accept_conflicts=true]` | `policy:approve` |

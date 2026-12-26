@@ -1850,6 +1850,12 @@ impl Store for SqliteStore {
         let mut c = self.conn();
         // The version and its audit events, or neither: an error drops the transaction.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((layer, version)) = &p.if_active {
+            let last = policy_last_in(&tx, &p.tenant, layer)?;
+            if last.and_then(|b| b.version) != *version {
+                return Err(memhouse_core::policy::activation_changed(layer, last));
+            }
+        }
         let spec = policy_propose_in(&tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref())?;
         for a in p.audit_for(spec.version) {
             audit_in(&tx, &a.actor, &a.action, &p.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;

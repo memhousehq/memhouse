@@ -32,6 +32,7 @@ mod policy;
 mod principals;
 mod provider;
 mod template;
+pub use template::shell_word;
 mod up;
 
 use anyhow::Context;

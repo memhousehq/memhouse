@@ -139,7 +139,7 @@ fn describe(cfg: &Config, p: &Package) -> anyhow::Result<()> {
 
 /// A word as a POSIX shell reads it back unchanged: as it is when it holds only characters
 /// no shell gives a meaning to, else in single quotes.
-fn shell_word(s: &str) -> String {
+pub fn shell_word(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:/@%+=,".contains(c)) && !s.starts_with('-') {
         s.to_string()
     } else {
