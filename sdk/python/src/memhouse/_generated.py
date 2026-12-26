@@ -1352,8 +1352,8 @@ class PolicyStatus(_PolicyStatusRequired, total=False):
     # The spec version activated last; absent while the default policy runs.
     active: Optional[int]
 
-    # Set when the active spec no longer compiles under the current governance, so the default
-    # policy runs instead.
+    # Set when the active spec no longer compiles here: it names the settings that are left out
+    # while the others run, or says that the default policy runs instead.
     warning: Optional[str]
 
 

@@ -5,7 +5,10 @@
 
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::error::{code_of, ErrorCode};
-use memhouse_core::policy::{LayerChange, PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord, PolicyTarget, StorePolicies};
+use memhouse_core::identity::Principal;
+use memhouse_core::policy::{
+    CompiledPolicy, LayerChange, PolicyActivation, PolicyCommit, PolicyLayers, PolicyProposal, PolicySource, PolicySpec, PolicySpecRecord, PolicyTarget, StorePolicies, UnderCheck,
+};
 use memhouse_core::types::{RecallRequest, RememberRequest};
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_sqlite::SqliteStore;
@@ -181,4 +184,138 @@ async fn dropping_layers_succeeds_when_the_last_round_left_none() {
     assert_eq!((dropped.unwrap(), active), (vec!["team:support".to_string()], 0));
     let (refused, active) = drop_while(5).await;
     assert_eq!((code_of(&refused.unwrap_err()), active), (ErrorCode::Conflict, 1));
+}
+
+/// Layers that merge nothing: a caller runs the tenant's policy as the engine has it.
+struct NoLayers;
+
+#[async_trait::async_trait]
+impl PolicyLayers for NoLayers {
+    async fn policy_for(&self, engine: &Engine, tenant: &str, _: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
+        engine.policy_for(tenant).await
+    }
+
+    async fn check_under(&self, _: &Engine, _: &str, _: &PolicySpec) -> anyhow::Result<UnderCheck> {
+        Ok(UnderCheck::default())
+    }
+
+    async fn may_manage(&self, _: &Engine, _: &Principal, _: &str, _: &[Option<&str>]) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn reconfigured(&self) -> Arc<dyn PolicyLayers> {
+        Arc::new(NoLayers)
+    }
+
+    fn activated(&self, _: &str) {}
+
+    fn principal_changed(&self, _: &str, _: &str) {}
+}
+
+/// Governance got stricter than the active policy. An engine without layers runs what still
+/// compiles of it, one with layers the default policy, and neither runs what the other cached.
+#[tokio::test]
+async fn an_engine_with_layers_does_not_run_what_one_without_them_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(16));
+    store.migrate(16, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.embedding.dim = 16;
+    let e = Engine::new(Arc::new(store), embedder, None, cfg.clone());
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "format": 1, "name": "t", "scope": { "tenant": T }, "retention": { "episodic_days": 300 }, "write_gate": { "max_content_chars": 100 },
+    }))
+    .unwrap();
+    let approved = e.policy_propose(T, &spec, "ada", None).await.unwrap();
+    e.policy_approve(T, approved.version, "Dana").await.unwrap();
+
+    cfg.governance.episodic_retention_days = 90;
+    let plain = e.reconfigure(cfg);
+    let part = plain.policy_for(T).await.unwrap();
+    assert_eq!((part.policy.write_gate.max_content_chars, part.policy.retention.episodic_days), (100, 90));
+    // The reference to the approved version has the hash of its record.
+    assert_eq!(part.policy.spec.as_ref().unwrap().spec_hash, approved.spec_hash);
+
+    let layered = plain.clone().with_policy_layers(Arc::new(NoLayers));
+    assert!(layered.policy_for(T).await.unwrap().version.starts_with("gov-"));
+    assert_eq!(plain.policy_for(T).await.unwrap().version, part.version);
+}
+
+/// The store's policies, with another of `turns` activated just after each read of the active one.
+struct ActivatedMeanwhile {
+    inner: StorePolicies,
+    turns: std::sync::Mutex<Vec<Option<u32>>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl PolicySource for ActivatedMeanwhile {
+    async fn propose(&self, p: &PolicyProposal) -> anyhow::Result<PolicySpecRecord> {
+        self.inner.propose(p).await
+    }
+    async fn spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
+        self.inner.spec(tenant, version).await
+    }
+    async fn specs(&self, tenant: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        self.inner.specs(tenant).await
+    }
+    async fn commit(&self, c: &PolicyCommit) -> anyhow::Result<bool> {
+        self.inner.commit(c).await
+    }
+    async fn active(&self, tenant: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
+        self.inner.active(tenant).await
+    }
+    async fn active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let read = self.inner.active_layers_at(tenant).await?;
+        let next = self.turns.lock().unwrap().pop();
+        if let Some(version) = next {
+            assert!(self.inner.commit(&PolicyCommit::new(T, "", LayerChange::Activate { version, action: "rollback".into() }, "Eve", "elsewhere")).await?);
+        }
+        Ok(read)
+    }
+    async fn history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        self.inner.history_in(tenant, layer, limit).await
+    }
+}
+
+/// The status blames a version only for what that version does: an activation while it reads is
+/// read again, and said when it does not come to rest. A version that does not compile is one read.
+#[tokio::test]
+async fn a_status_is_of_one_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
+    let embedder = Arc::new(HashEmbedder::new(16));
+    store.migrate(16, &embedder.id).await.unwrap();
+    let mut cfg = Config::default();
+    cfg.embedding.dim = 16;
+    let mut e = Engine::new(Arc::new(store), embedder, None, cfg);
+    let propose = async |tenant: &str| e.store.policy_propose(T, "t", &json!({ "name": "t", "scope": { "tenant": tenant } }), "h", "ada", None).await.unwrap().version;
+    let (good, bad) = (propose(T).await, propose("other").await);
+    e.policy_approve(T, good, "Dana").await.unwrap();
+    assert!(e.store.policy_commit(&PolicyCommit::new(T, "", LayerChange::Approve { version: bad }, "Eve", "elsewhere")).await.unwrap());
+
+    // What is active at first, what is activated after each read, the reads and the warning.
+    for (first, turns, reads, says) in [
+        (Some(bad), vec![], 1, Some("does not compile here")),
+        (Some(good), vec![], 1, None),
+        (None, vec![Some(good)], 2, None),
+        (None, vec![Some(good), None, Some(good)], 3, Some("v1 was activated while this was read")),
+        (Some(good), vec![None, Some(good), None], 3, Some("the default policy was activated while this was read")),
+    ] {
+        assert!(e.store.policy_commit(&PolicyCommit::new(T, "", LayerChange::Activate { version: first, action: "rollback".into() }, "Eve", "elsewhere")).await.unwrap());
+        let turns = turns.into_iter().rev().collect::<Vec<_>>();
+        let source = Arc::new(ActivatedMeanwhile { inner: StorePolicies(e.store.clone()), turns: turns.into(), reads: 0.into() });
+        e.policy_source = source.clone();
+        let status = e.policy_status(T).await.unwrap();
+        assert_eq!(source.reads.load(std::sync::atomic::Ordering::SeqCst), reads, "{says:?}");
+        match says {
+            None => {
+                assert_eq!(status.warning, None);
+                assert_eq!((status.active, status.running.policy.spec.and_then(|s| s.version)), (Some(good), Some(good)));
+            }
+            Some(s) => assert!(status.warning.as_deref().is_some_and(|w| w.contains(s)), "{s}: {:?}", status.warning),
+        }
+    }
 }

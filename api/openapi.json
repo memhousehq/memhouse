@@ -3584,7 +3584,7 @@
             "type": "string"
           },
           "warning": {
-            "description": "Set when the active spec no longer compiles under the current governance, so the default\npolicy runs instead.",
+            "description": "Set when the active spec no longer compiles here: it names the settings that are left out\nwhile the others run, or says that the default policy runs instead.",
             "type": [
               "string",
               "null"
