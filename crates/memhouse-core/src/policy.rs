@@ -1279,6 +1279,9 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
 /// (POL-04). A list that governance also has entries for (denied labels, redaction) keeps the
 /// spec's entries beside them. `None` when not even the name and the scope compile.
 ///
+/// How long memory is kept is governance's, whole: a deletion can't be undone, and what is left
+/// out may be the exception from a shorter rule that would stay (a scope's days over the type's).
+///
 /// Only for an activation that exists. A spec that is proposed, approved or rolled back to has to
 /// compile whole.
 fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, version: u32) -> Option<CompiledPolicy> {
@@ -1293,13 +1296,30 @@ fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, versi
     let mut kept = fixed.clone();
 
     let mut rest: Vec<(Vec<String>, Value)> = all.iter().filter(|(k, _)| !FIXED.contains(&k.as_str())).map(|(k, v)| (vec![k.clone()], v.clone())).collect();
+    let mut names: Vec<String> = vec![];
+    for (path, value) in &mut rest {
+        if let ("types", Some(types)) = (path[0].as_str(), value.as_object_mut()) {
+            for (kind, t) in types.iter_mut() {
+                for key in ["retention_days", "ttl_secs"] {
+                    if t.as_object_mut().and_then(|t| t.remove(key)).is_some() {
+                        names.push(format!("types.{kind}.{key}"));
+                    }
+                }
+            }
+        }
+    }
+    rest.retain(|(path, _)| {
+        path[0] != "retention" || {
+            names.push("retention".into());
+            false
+        }
+    });
     let gov = governance(cfg, tenant);
     let governed = [
         ("recall", "denied_labels", json!(gov.recall.denied_labels)),
         ("redaction", "categories", json!(gov.redaction.categories)),
         ("write_gate", "untrusted_sources", json!(gov.write_gate.untrusted_sources)),
     ];
-    let mut names: Vec<String> = vec![];
     for (section, key, values) in &governed {
         let own = rest.iter_mut().find(|(p, _)| p[0] == *section).and_then(|(_, v)| v.get_mut(*key)).and_then(Value::as_array_mut);
         if let Some(own) = own {
@@ -1784,13 +1804,8 @@ impl Engine {
         if let Some(p) = self.policies.fresh(tenant) {
             return Ok(p);
         }
-        let (mut active, mut under) = (None, vec![]);
-        for (_, r) in self.policy_source.active_layers_at(tenant).await? {
-            match layer_key_of(&r.spec) {
-                key if key.is_empty() => active = Some(r),
-                key => under.push(key),
-            }
-        }
+        let (active, under) = self.active_specs(tenant).await?;
+        let active = active.map(|(_, r)| r);
         let n = active.as_ref().map(|r| r.version);
         if let Some(p) = self.policies.confirm(tenant, n, &under) {
             return Ok((p, under));
@@ -1800,6 +1815,19 @@ impl Engine {
         let p = Arc::new(compiled);
         self.policies.put(tenant, n, under.clone(), p.clone());
         Ok((p, under))
+    }
+
+    /// The tenant-wide spec that is active, with its activation's id, and the keys of the layers
+    /// active under it.
+    async fn active_specs(&self, tenant: &str) -> anyhow::Result<(Option<(i64, PolicySpecRecord)>, Vec<String>)> {
+        let (mut active, mut under) = (None, vec![]);
+        for (id, r) in self.policy_source.active_layers_at(tenant).await? {
+            match layer_key_of(&r.spec) {
+                key if key.is_empty() => active = Some((id, r)),
+                key => under.push(key),
+            }
+        }
+        Ok((active, under))
     }
 
     /// The policy that runs for a tenant whose active spec is `active` (`None`: no spec is
@@ -2062,25 +2090,32 @@ impl Engine {
 
     /// The tenant's running policy (read from the store now, not the cache), specs and history.
     pub async fn policy_status(&self, tenant: &str) -> anyhow::Result<PolicyStatus> {
-        // The policy and the history are two reads. With the same last activation before and after
-        // it, the policy is of that activation; else it is read again, so that a warning is about
-        // the version it names.
-        let mut last = self.policy_source.history(tenant, 1).await?.first().map(|a| a.id);
+        served_tenant(tenant)?;
+        // The active spec and the history are two reads. When they are not of the same activation
+        // they are read again, so that a warning is about the version it names. The spec is not
+        // taken from the cache, where a slower request may just have put an older one.
         let mut tries = 0;
-        let (running, history, moved) = loop {
-            self.policies.invalidate(tenant);
-            let running = (*self.policy_for(tenant).await?).clone();
+        let (active_spec, history, moved) = loop {
+            let (org, _) = self.active_specs(tenant).await?;
             let history = self.policy_source.history(tenant, 50).await?;
-            let now = history.first().map(|a| a.id);
+            let last = history.first().filter(|a| a.version.is_some()).map(|a| a.id);
             tries += 1;
-            if now == last || tries == 3 {
-                break (running, history, now != last);
+            let moved = org.as_ref().map(|(id, _)| *id) != last;
+            if !moved || tries == 3 {
+                break (org.map(|(_, r)| r), history, moved);
             }
-            last = now;
         };
+        self.policies.invalidate(tenant);
         let active = history.first().and_then(|a| a.version);
+        let running = match self.policy_pin.as_deref() {
+            Some((t, p)) if t == tenant => (**p).clone(),
+            _ => {
+                let running = self.policy_running(tenant, active_spec.as_ref());
+                self.store.policy_put(&running.line()).await?;
+                running
+            }
+        };
         let runs = running.policy.spec.as_ref().and_then(|s| s.version);
-        let moved = moved && runs != active;
         let now = active.map_or("the default policy".to_string(), |n| format!("v{n}"));
         let warning = moved.then(|| format!("{now} was activated while this was read; ask again")).or_else(|| {
             let n = active?;
@@ -2174,7 +2209,8 @@ mod tests {
         let strict = strict();
         let p = kept(
             base(json!({
-                "retention": { "episodic_days": 365, "working_ttl_secs": 60 },
+                "retention": { "episodic_days": 30, "working_ttl_secs": 60, "scopes": [{ "level": "user", "value": "u1", "kind": "episodic", "days": 120 }] },
+                "types": { "semantic": { "retention_days": 10, "gate": "confirmation" } },
                 "write_gate": { "admission": "auto", "max_content_chars": 100 },
                 "recall": { "denied_labels": ["legal"], "audit_reads": false },
                 "redaction": { "categories": ["secret", "phone", "newer"] },
@@ -2183,12 +2219,16 @@ mod tests {
         )
         .unwrap();
         let (b, gov) = (&p.policy, default_policy(&strict, "acme").policy);
-        assert_eq!((b.retention.episodic_days, b.retention.working_ttl_secs), (90, 60));
+        assert_eq!((b.retention.clone(), &b.types.episodic.retention_days, b.types.working.ttl_secs), (gov.retention.clone(), &90, gov.types.working.ttl_secs));
+        // Not the 30 days without the 120 of one user, which would delete that user's memory: how
+        // long memory is kept is governance's.
+        assert_eq!(b.types.semantic.retention_days, gov.types.semantic.retention_days);
+        assert!(b.types.semantic.gate.needs_review());
         assert_eq!((b.write_gate.admission, b.write_gate.max_content_chars), (Admission::Review, 100));
         assert_eq!(b.recall.denied_labels, ["hr", "legal"]);
         assert!(b.recall.audit_reads);
         assert!(gov.redaction.categories.iter().chain([&"phone".to_string()]).all(|c| b.redaction.categories.contains(c)));
-        for left in ["retention.episodic_days", "write_gate.admission", "recall.audit_reads", "redaction.categories"] {
+        for left in ["retention", "types.semantic.retention_days", "write_gate.admission", "recall.audit_reads", "redaction.categories"] {
             assert!(p.left_out.iter().any(|l| l == left), "{left}: {:?}", p.left_out);
         }
         // Governance's entries alone were missing: said too, as the policy is not run as written.
@@ -2202,10 +2242,9 @@ mod tests {
         assert_eq!(p.policy.write_gate.untrusted_sources, ["import:forum", "web:*"]);
         assert!(p.left_out.contains(&"description".to_string()), "{:?}", p.left_out);
         // A long list loses one entry, not the others.
-        let scopes: Vec<Value> =
-            (0..300).map(|i| json!({ "level": "user", "value": format!("u{i}"), "kind": "semantic", "days": if i == 170 { json!("x") } else { json!(30) } })).collect();
-        let p = kept(base(json!({ "retention": { "scopes": scopes } })), &cfg).unwrap();
-        assert_eq!((p.policy.retention.scopes.len(), p.left_out), (299, vec!["retention.scopes".to_string()]));
+        let labels: Vec<Value> = (0..300).map(|i| if i == 170 { json!(i) } else { json!(format!("l{i:03}")) }).collect();
+        let p = kept(base(json!({ "recall": { "denied_labels": labels } })), &cfg).unwrap();
+        assert_eq!((p.policy.recall.denied_labels.len(), p.left_out), (299, vec!["recall.denied_labels".to_string()]));
 
         // The same when every other entry fails; entries that only fail together are kept as far as
         // they fit.

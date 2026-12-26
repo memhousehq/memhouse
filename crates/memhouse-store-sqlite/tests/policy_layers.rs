@@ -311,7 +311,10 @@ async fn a_status_is_of_one_activation() {
         let status = e.policy_status(T).await.unwrap();
         assert_eq!(source.reads.load(std::sync::atomic::Ordering::SeqCst), reads, "{says:?}");
         match says {
-            None => assert_eq!(status.warning, None),
+            None => {
+                assert_eq!(status.warning, None);
+                assert_eq!((status.active, status.running.policy.spec.and_then(|s| s.version)), (Some(good), Some(good)));
+            }
             Some(s) => assert!(status.warning.as_deref().is_some_and(|w| w.contains(s)), "{s}: {:?}", status.warning),
         }
     }

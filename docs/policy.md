@@ -413,6 +413,12 @@ wins. The policy's other settings go on, so it does not lose the labels it denie
 refuses because of one outranked value. Where a list lacks an entry governance requires
 (`denied_labels`, `categories`, `untrusted_sources`), the entry is added.
 
+How long memory is kept is the exception: while any setting is left out, governance's retention and
+time to live run instead of all of the policy's own (`[retention]`, and `retention_days` and
+`ttl_secs` of a type). A deletion can't be undone, and the setting left out may be the one that
+kept some memories longer than the policy's general rule. Memory that the policy would have deleted
+by then stays until a version that compiles is active.
+
 The same holds where a process meets a setting it does not know, because a newer one approved the
 policy: it leaves that setting out and runs the others. It can't apply a limit it does not know, so
 upgrade every process before you approve such a policy.

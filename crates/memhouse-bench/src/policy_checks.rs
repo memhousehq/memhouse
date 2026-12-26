@@ -24,7 +24,7 @@ const CHECKS: [(&str, &str, &str); 4] = [
     (
         "policy_precedence",
         "POL-04 / PR-1",
-        "30 behaviour policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with reasons, and are refused and audited; a setting that governance later outranks stops running and the rest of its approved policy stays",
+        "30 behaviour policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with reasons, and are refused and audited; a setting that governance later outranks stops running, governance's retention runs, and the rest of the approved policy stays",
     ),
     (
         "policy_approval",
@@ -165,7 +165,7 @@ async fn precedence(e: &Engine, db: &Db) -> anyhow::Result<Outcome> {
     e.policy_approve(later, p.version, "Dana Reviewer").await?;
     let under_strict = strict.policy_status(later).await?;
     let runs = &under_strict.running.policy;
-    if under_strict.warning.as_deref().is_none_or(|w| !w.contains("retention.episodic_days")) || runs.retention.episodic_days != 90 {
+    if under_strict.warning.as_deref().is_none_or(|w| !w.contains(", retention;")) || runs.retention.episodic_days != 90 {
         problems.push(format!("an outranked setting kept running or no warning names it: {} days (warning {:?})", runs.retention.episodic_days, under_strict.warning));
     }
     if runs.recall.denied_labels != ["hr", "legal"] || (runs.ranking.recency_weight - 0.4).abs() > 1e-6 {

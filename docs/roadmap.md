@@ -4236,7 +4236,8 @@ hosted checks; what changed:
   into). Contamination is 0 everywhere.
   From the review of `ranking.list_extra` (26 December 2026): an active policy with a setting that a
   process does not know, or that governance now forbids, runs without that setting and keeps its other
-  limits (POL-04), except in a build with policy layers. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
+  limits (POL-04), except its retention, for which governance's runs meanwhile, and except in a build
+  with policy layers. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
 
 #### G39 — Erasure that survives holds, restores and migration
 

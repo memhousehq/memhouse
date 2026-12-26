@@ -1000,8 +1000,10 @@ The same holds for a new key in what MemHouse reads strictly, such as `ranking.l
 policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.
 A process that does not know the key can't apply it. A policy then runs without that setting, and
 its other settings go on (an error in the log and `memhouse policy status` name it); a build from
-before 26 December 2026, or with policy layers, falls back to the configuration's default instead, so it applies none of the
-policy's own limits, only governance's. The other two documents are refused whole: a tenant's
+before 26 December 2026, or with policy layers, falls back to the configuration's default instead, so
+it applies none of the policy's own limits, only governance's. In every build the policy's own
+retention waits meanwhile, and governance's runs ([policy.md](policy.md#when-governance-changes)).
+The other two documents are refused whole: a tenant's
 suites can't be replayed, so the gate approves no policy there, and a pack stops the start.
 The same holds for policy layers (schema 17, a [commercial feature](adr/0009-commercial-directory.md)):
 a process of an older version takes the newest activation of a tenant, a layer's included, for its
