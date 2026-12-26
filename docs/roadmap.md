@@ -3941,8 +3941,10 @@ hosted checks; what changed:
     Postgres: a draft changes no version, activation or record whatever the answer is, and an
     instruction the model drops is found.
   - **Not done, not verified.** **No real model was asked**, so the quality of its drafts is not known.
-    The benchmark guard was not run for this entry. The console has no page for drafts. **Done** stays
-    open until the guard has passed.
+    The console has no page for drafts. The benchmark guard (tier 1) passed on 26 December: 127 of 127
+    governance checks, the quality metrics as on `main`, median SQL search 13.3 ms on LongMemEval-S
+    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). **Done** stays open: the tier the goal names, T2,
+    was not run.
 
 #### G25 — Economics, consolidation and re-embedding
 
