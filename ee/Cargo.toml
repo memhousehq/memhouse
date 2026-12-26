@@ -1,0 +1,36 @@
+# The commercial crates (ADR 0009): a workspace of its own, with its own lock file, so that the
+# root workspace builds without this directory.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-rc.3"
+edition = "2021"
+license = "LicenseRef-MemHouse-Commercial"
+repository = "https://github.com/memhousehq/memhouse"
+rust-version = "1.94"
+publish = false
+
+[workspace.dependencies]
+memhouse-core = { path = "../crates/memhouse-core" }
+memhouse-server = { path = "../crates/memhouse-server" }
+memhouse-cli = { path = "../crates/memhouse-cli" }
+memhouse-store-sqlite = { path = "../crates/memhouse-store-sqlite" }
+memhouse-store-postgres = { path = "../crates/memhouse-store-postgres" }
+memhouse-ee-policy = { path = "crates/memhouse-ee-policy" }
+anyhow = "1"
+async-trait = "0.1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "1.1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

@@ -36,6 +36,6 @@ and arm64, with the README, the changelog and the notice. A formula rather than 
 formula's download is not quarantined by macOS, and the binary is not notarised. There is no
 release binary for Intel Macs ([platforms](../../docs/install.md#platforms)).
 
-The template has not been installed through Homebrew yet: the tap does not exist, and no
-release has been published. `ruby -c` accepts the generated file; `brew audit --strict` and
+The template has not been installed through Homebrew yet: the tap does not exist, and only
+pre-releases have been published. `ruby -c` accepts the generated file; `brew audit --strict` and
 `brew test` on the first real formula are part of the first release.

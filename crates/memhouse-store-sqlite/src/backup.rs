@@ -12,6 +12,7 @@ use crate::records::audit_in;
 use crate::util::{at, exec, first, rows, us};
 use crate::SqliteStore;
 use chrono::{DateTime, Utc};
+use memhouse_core::consolidation::ledger_effect;
 use memhouse_core::types::EmbeddingIdentity;
 use memhouse_core::Store;
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
@@ -265,6 +266,12 @@ impl SqliteStore {
             // whatever a record's `created_at` says (an import keeps the file's times).
             let need = |v: Option<&str>, what: &str| v.map(String::from).ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a {what}", e.scope, e.at.to_rfc3339()));
             let removed = match e.scope.as_str() {
+                s if ledger_effect(s).is_some() => {
+                    let reason = ledger_effect(s).flatten();
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
+                    crate::consolidation::reapply(&tx, e, id, reason)?;
+                    0
+                }
                 "record" | "record-reset" => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
                     let removed = self.delete_exact_in(&tx, &e.tenant, id, e.scope == "record")?;
@@ -292,7 +299,7 @@ impl SqliteStore {
                 }
                 "subject" => self.erase_subject(&tx, &e.tenant, &need(e.subject.as_deref(), "subject")?, true)?,
                 "subject-reset" => self.erase_subject(&tx, &e.tenant, &need(e.subject.as_deref(), "subject")?, false)?,
-                "tenant" => self.erase_tenant(&tx, &e.tenant, None)?.0,
+                "tenant" => self.erase_tenant_in(&tx, &e.tenant, None)?.0,
                 // Refused, not skipped: an unknown kind of deletion left out would be an erasure undone.
                 other => anyhow::bail!("unknown deletion-ledger scope {other:?} (row of {}); nothing was applied", e.at.to_rfc3339()),
             };
@@ -304,7 +311,7 @@ impl SqliteStore {
             known.insert(key);
             rep.applied += 1;
             rep.records_removed += removed;
-            if e.scope == "retention" || e.scope.starts_with("record") {
+            if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.as_str(), e.scope.as_str())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

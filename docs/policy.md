@@ -113,7 +113,7 @@ partition = "author"          # a user's own preferences are stored with the use
 | `recall.denied_labels` | labels never read, and refused on writes through the API | must include every `[governance] denied_labels` label |
 | `recall.audit_reads` | `true`, `false` | can't be `false` where governance audits reads |
 | `recall.org_subjects` | at most 4 subjects, named exactly (no `*`): [the org partition](#the-org-partition), searched by a recall of any other subject for a caller who may recall them | in the tenant's policy only; who may read a subject stays the authorizer's decision |
-| `ranking.*` | `default_k` (1–200), `candidates` (1–1000), `rrf_k` (above 0), `keyword_weight`, `vector_weight`, `recency_weight`, `relevance_weight`, `confidence_weight`, `validity_weight`, `window_weight`, `window_top_weight`, `subquery_weight` (0–100), `recency_half_life_days` (above 0), `window_top` (0–100), `query_analysis`, `dedup`, `dedup_cosine`, `dedup_overlap` (above 0, at most 1) | `keyword_weight` and `vector_weight` can't both be 0 |
+| `ranking.*` | `default_k` (1–200), `candidates` (1–1000), `rrf_k` (above 0), `keyword_weight`, `vector_weight`, `recency_weight`, `relevance_weight`, `confidence_weight`, `validity_weight`, `window_weight`, `window_top_weight`, `subquery_weight` (0–100), `recency_half_life_days` (above 0), `window_top`, `list_extra` (0–100), `query_analysis`, `dedup`, `dedup_cosine`, `dedup_overlap` (above 0, at most 1) | `keyword_weight` and `vector_weight` can't both be 0 |
 
 The meaning of each ranking weight is in the [configuration reference](configuration.md); how
 relevance, recency, confidence and validity combine into the score, and how `dedup` packs a
@@ -360,6 +360,7 @@ validate ──► propose (v3, proposed) ──► approve --approver "Dana" (v
 | `memhouse policy diff --to v3` | Lists the settings that differ between the running policy and v3. Also `diff FILE` for an unstored spec, and `--from` to compare other versions. |
 | `memhouse policy approve 3 --approver "Dana Reviewer"` | Records the approver, compiles the spec again under the governance in force now, and activates it. |
 | `memhouse policy rollback --approver "Dana Reviewer" [--to v2\|default]` | Activates the policy that was active before the current one, or the named one. Only approved versions and the default can be activated. |
+| `memhouse policy drop-layers --approver "Dana Reviewer"` | Turns off every team and agent layer under the tenant's policy ([limits](#limits-of-v1)). |
 | `memhouse policy status` | Shows the running policy, every version with its proposer and approver, and the activations, newest first. |
 | `memhouse policy show [3]` | Prints a stored spec as TOML, or with no version the running compiled policy as JSON. |
 
@@ -413,12 +414,19 @@ roll back to one that compiles. Rolling back to a version that no longer compile
 
 ## Limits of v1
 
-- One policy per tenant. Layered org, team and agent policies with conflict reports (POL-06)
-  come in G24. A [template package](templates.md) can bring a policy: installing it proposes
+- One policy per tenant. A policy per team and per agent over the tenant's (POL-06) is a
+  [commercial feature](adr/0009-commercial-directory.md). This build stores such layers but can't
+  merge them, so it refuses every request of a tenant that has one active (`403 forbidden`) instead
+  of running it without the layer's restrictions, and it refuses to change that tenant's policy (an
+  approval, a rollback, a template command), since it can't say what the change would override.
+  `memhouse policy drop-layers --approver "Dana
+  Reviewer"` turns a tenant's layers off, with an audit event each; their versions stay stored.
+  A [template package](templates.md) can bring a policy: installing it proposes
   and approves the package's policy as the tenant's next version, under the operator's name
   and through the same compiler and regression gate, and a template rollback activates the
   policy that ran before.
-- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) come in G24.
+- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) are not
+  available in this version.
 - An approver is a name: the authenticated principal over REST, `--approver` on the CLI. The
   engine doesn't require the approver to differ from the proposer. Enforce that through who holds
   `policy:approve`.

@@ -20,13 +20,15 @@ const STATUS_CODES: Record<number, string> = {
   409: "conflict",
   500: "internal",
   503: "unavailable",
+  507: "quota_exceeded",
 };
 
 /**
  * An error answer from the API, or a request that never got one.
  *
  * `code` is the API's stable error code (`invalid_request`, `unauthorized`, `forbidden`,
- * `not_found`, `conflict`, `internal`, `unavailable`): branch on it, never on the message.
+ * `not_found`, `conflict`, `internal`, `unavailable`, and since API 1.17
+ * `quota_exceeded`): branch on it, never on the message.
  * `status` is the HTTP status, 0 when no answer arrived (`code` is then `transport`).
  */
 export class MemHouseError extends Error {

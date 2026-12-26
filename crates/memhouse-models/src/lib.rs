@@ -6,6 +6,7 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use memhouse_core::config::{Config, EmbeddingConfig, LlmConfig, RerankConfig};
+use memhouse_core::traits::{Always, MaySend};
 use memhouse_core::{ChatModel, EmbedKind, Embedder, Reranker};
 use serde_json::json;
 use std::sync::Arc;
@@ -324,7 +325,7 @@ pub struct OpenAiEmbedder {
 
 impl OpenAiEmbedder {
     pub fn new(cfg: &EmbeddingConfig) -> anyhow::Result<OpenAiEmbedder> {
-        let base = cfg.base_url.clone().unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let base = cfg.base_url.clone().unwrap_or_else(|| memhouse_core::config::OPENAI_BASE_URL.into());
         let key = api_key(&cfg.api_key_env);
         if let (Some(name), None) = (&cfg.api_key_env, &key) {
             anyhow::bail!("embedding.api_key_env names {name}, but that environment variable is not set");
@@ -342,14 +343,17 @@ impl OpenAiEmbedder {
             batch: cfg.batch_size.max(1),
             request_dimensions: cfg.request_dimensions,
             max_retries: cfg.max_retries,
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(cfg.timeout_secs.max(1))).build()?,
+            // Not redirected: the texts go to the configured address or nowhere, and a request
+            // sent on by the client would be one that `may` was not asked about.
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(cfg.timeout_secs.max(1))).redirect(reqwest::redirect::Policy::none()).build()?,
         })
     }
 
     /// One request, retried after rate limits, server errors and connection failures.
-    async fn call(&self, body: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    async fn call(&self, body: &serde_json::Value, may: &dyn MaySend) -> anyhow::Result<serde_json::Value> {
         let mut attempt = 0;
         loop {
+            may.check().await?;
             let mut req = self.http.post(&self.url).json(body);
             if let Some(k) = &self.key {
                 req = req.bearer_auth(k);
@@ -388,14 +392,17 @@ impl Embedder for OpenAiEmbedder {
     fn dim(&self) -> usize {
         self.dim
     }
-    async fn embed(&self, texts: &[String], _kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+    async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_while(texts, kind, &Always).await
+    }
+    async fn embed_while(&self, texts: &[String], _kind: EmbedKind, may: &dyn MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(texts.len());
         for chunk in texts.chunks(self.batch) {
             let mut body = json!({ "model": self.model, "input": chunk });
             if self.request_dimensions {
                 body["dimensions"] = json!(self.dim);
             }
-            let body = self.call(&body).await?;
+            let body = self.call(&body, may).await?;
             let mut data: Vec<(usize, Vec<f32>)> = body["data"]
                 .as_array()
                 .ok_or_else(|| anyhow::anyhow!("embedding response has no `data` array"))?
@@ -485,17 +492,22 @@ pub struct Llm {
 impl Llm {
     pub fn new(cfg: &LlmConfig) -> anyhow::Result<Llm> {
         anyhow::ensure!(!cfg.is_subscription(), "provider {:?} is a personal subscription: only [enrich.llm] and [enrich.large_llm] can use one", cfg.provider);
+        // Again here: a configuration built in code was not read from a file and checked there.
+        cfg.check_priced()?;
+        // The operator's own price for the model, when the configuration gives both parts.
+        let price = cfg.input_usd_per_mtok.zip(cfg.output_usd_per_mtok);
         Ok(Llm {
             cfg: cfg.clone(),
             key: api_key(&cfg.api_key_env),
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build()?,
-            price: None,
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).redirect(reqwest::redirect::Policy::none()).build()?,
+            price,
             throttle: Arc::new(throttle::Throttle::new(0)),
         })
     }
 
+    /// A price from a table (the benchmark's): used where the configuration gives none.
     pub fn with_price(mut self, price: Option<(f64, f64)>) -> Llm {
-        self.price = price;
+        self.price = self.price.or(price);
         self
     }
 
@@ -510,9 +522,16 @@ impl Llm {
     /// Like `complete`, plus token counts, cost and wall time. Tokens and cost cover every
     /// attempt that returned a response.
     pub async fn complete_with_usage(&self, system: &str, user: &str) -> anyhow::Result<Completion> {
+        self.complete_while(system, user, &memhouse_core::traits::Always).await
+    }
+
+    async fn complete_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<Completion> {
         let start = std::time::Instant::now();
         let mut attempt = 0;
         loop {
+            if attempt > 0 {
+                may.check().await?;
+            }
             attempt += 1;
             match self.complete_once(system, user).await {
                 Ok(mut c) => {
@@ -598,8 +617,19 @@ impl ChatModel for Llm {
         format!("{}@{host}", Llm::id(self))
     }
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
-        let c = self.complete_with_usage(system, user).await?;
+        self.chat_while(system, user, &memhouse_core::traits::Always).await
+    }
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
+        let c = self.complete_while(system, user, may).await?;
         Ok((c.text, c.usage))
+    }
+    /// The configured price and the token limit of the request as it is sent: what a tenant's
+    /// budget reserves before a call (ECON-06). Without a limit there is no largest cost, and
+    /// the call is reserved like one without a price.
+    fn pricing(&self) -> Option<memhouse_core::economics::Pricing> {
+        let ((input, output), max_output_tokens) = self.price.zip(self.cfg.answer_limit())?;
+        let added_input_bytes = self.cfg.added_input_bytes().ok()?;
+        Some(memhouse_core::economics::Pricing { input_usd_per_mtok: input, output_usd_per_mtok: output, max_output_tokens, added_input_bytes })
     }
     fn paused(&self) -> Option<std::time::Duration> {
         self.throttle.paused()
@@ -652,6 +682,29 @@ pub fn enrich_chat(cfg: &Config, price: Option<(f64, f64)>) -> anyhow::Result<Op
         return Ok(None);
     }
     Ok(Some(enrich_model(cfg, &cfg.enrich.llm, "enrich.llm", price)?))
+}
+
+/// The model that writes summaries of old episodic memory (`[consolidation] llm`). Built only
+/// when consolidation is enabled: `enrich.enabled` decides about extraction alone.
+pub fn consolidation_chat(cfg: &Config) -> anyhow::Result<Option<Arc<dyn ChatModel>>> {
+    if !cfg.consolidation.enabled {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        !cfg.consolidation.llm.base_url.trim().is_empty(),
+        "[consolidation] is enabled, and [consolidation.llm] does not say where the events are sent: set base_url, and api_key_env if the endpoint needs a key"
+    );
+    Ok(Some(Arc::new(Llm::new(&cfg.consolidation.llm)?)))
+}
+
+/// That the key named for the summaries' model is there. Asked where the job starts, not in
+/// [`consolidation_chat`]: that runs for every command, and most of them never call the model.
+pub fn consolidation_key(cfg: &Config) -> anyhow::Result<()> {
+    let (on, env) = (cfg.consolidation.enabled, &cfg.consolidation.llm.api_key_env);
+    if let Some(name) = env.as_deref().filter(|_| on && api_key(env).is_none()) {
+        anyhow::bail!("[consolidation.llm] api_key_env names {name}, which is not set: set it, or remove api_key_env if the endpoint needs no key");
+    }
+    Ok(())
 }
 
 /// The large model of the last extraction tier, when `enrich.escalate` is on.
@@ -762,6 +815,18 @@ mod api_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn a_key_named_for_the_summaries_model_must_be_set() {
+        let mut c = Config::default();
+        c.consolidation.llm.api_key_env = Some("MEMHOUSE_TEST_NEVER_SET".into());
+        consolidation_key(&c).expect("the job is off");
+        c.consolidation.enabled = true;
+        let e = consolidation_key(&c).unwrap_err().to_string();
+        assert!(e.contains("MEMHOUSE_TEST_NEVER_SET"), "{e}");
+        c.consolidation.llm.api_key_env = None;
+        consolidation_key(&c).expect("an endpoint without a key");
+    }
+
     /// A local HTTP endpoint that answers each request with the next scripted (status, body)
     /// and records the requests it saw.
     async fn scripted(replies: Vec<(u16, String)>) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -787,7 +852,11 @@ mod api_tests {
                         }
                     }
                 }
-                let resp = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                // A redirect leads back here, so that following it would be seen.
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nlocation: /v1/moved\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 sock.write_all(resp.as_bytes()).await.unwrap();
             }
         });
@@ -830,6 +899,53 @@ mod api_tests {
         assert_eq!(v, vec![vec![0.5, 0.5]]);
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert!(!seen.lock().unwrap()[0].contains("dimensions"));
+    }
+
+    /// Says yes so many times, then no: what the texts were taken from is erased meanwhile.
+    struct Erased(std::sync::atomic::AtomicI32);
+
+    #[async_trait]
+    impl MaySend for Erased {
+        async fn check(&self) -> anyhow::Result<()> {
+            anyhow::ensure!(self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0, "erased");
+            Ok(())
+        }
+    }
+
+    /// Neither the next batch nor a request sent again leaves once the texts are erased.
+    #[tokio::test]
+    async fn asks_before_every_request() {
+        let ok = || (200, json!({"data": [{"index": 0, "embedding": [0.5, 0.5]}]}).to_string());
+        for (first, batches) in [(ok(), 2), ((503, "{}".into()), 1)] {
+            let (url, seen) = scripted(vec![first, ok()]).await;
+            let mut c = cfg(&url, 2);
+            c.batch_size = 1;
+            let e = OpenAiEmbedder::new(&c).unwrap();
+            let err = e.embed_while(&texts(batches), EmbedKind::Passage, &Erased(1.into())).await.unwrap_err();
+            assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
+        }
+        // The same for a chat model that is asked again after a failure.
+        let (url, seen) = scripted(vec![(503, "{}".into()), ok()]).await;
+        let c = LlmConfig { provider: "anthropic".into(), base_url: url, model: "claude-haiku-5-5".into(), ..Default::default() };
+        let err = Llm::new(&c).unwrap().chat_while("s", "u", &Erased(0.into())).await.unwrap_err();
+        assert_eq!((err.to_string().as_str(), seen.lock().unwrap().len()), ("erased", 1));
+    }
+
+    /// The texts are not sent on to where a redirect points.
+    #[tokio::test]
+    async fn follows_no_redirect() {
+        let ok = json!({"data": [{"index": 0, "embedding": [0.5, 0.5]}]}).to_string();
+        let (url, seen) = scripted(vec![(307, "{}".into()), (200, ok)]).await;
+        let err = OpenAiEmbedder::new(&cfg(&url, 2)).unwrap().embed(&texts(1), EmbedKind::Passage).await.unwrap_err();
+        assert!(format!("{err:#}").contains("307"), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        let ok = json!({"content": [{"type": "text", "text": "{}"}]}).to_string();
+        let (url, seen) = scripted(vec![(307, "{}".into()), (200, ok)]).await;
+        let c = LlmConfig { provider: "anthropic".into(), base_url: url, model: "claude-haiku-5-5".into(), ..Default::default() };
+        // Tried again, as after any failure, and only at the configured address.
+        Llm::new(&c).unwrap().chat("s", "u").await.unwrap();
+        assert!(seen.lock().unwrap().iter().all(|r| r.starts_with("POST /v1/messages")));
     }
 
     #[tokio::test]
@@ -891,6 +1007,30 @@ mod api_tests {
         assert!(llm.chat("s", "u").await.unwrap_err().is::<memhouse_core::traits::ModelUnavailable>());
         assert!(llm.paused().is_some());
         assert_eq!(seen.lock().unwrap().len(), 2, "it is not retried");
+    }
+
+    #[test]
+    fn a_reservation_uses_the_limit_of_the_request_as_it_is_sent() {
+        let limit = |extra: serde_json::Value| LlmConfig { max_tokens: 60, extra: Some(extra), ..Default::default() }.answer_limit();
+        assert_eq!(LlmConfig { max_tokens: 60, ..Default::default() }.answer_limit(), Some(60));
+        assert_eq!(limit(json!({ "reasoning": { "enabled": false } })), Some(60));
+        assert_eq!(limit(json!({ "max_tokens": 3000 })), Some(3000));
+        assert_eq!(limit(json!({ "max_completion_tokens": 3000 })), Some(3000));
+        assert_eq!(limit(json!({ "max_tokens": null, "max_completion_tokens": 40 })), Some(40));
+        assert_eq!(limit(json!({ "max_tokens": 100, "n": 3 })), Some(300));
+        // No limit in the request: no largest cost. With prices of the operator's own that is
+        // refused; with one from a table the call is reserved like an unpriced one.
+        assert_eq!(limit(json!({ "max_tokens": null })), None);
+        let cfg = LlmConfig { extra: Some(json!({ "max_tokens": null })), ..Default::default() };
+        assert!(ChatModel::pricing(&Llm::new(&cfg).unwrap().with_price(Some((1.0, 2.0)))).is_none());
+        let cfg = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..cfg };
+        assert!(Llm::new(&cfg).err().unwrap().to_string().contains("token limit"));
+        // What `extra` adds to the request is part of its input; a prompt it replaces is unknown.
+        let priced = LlmConfig { input_usd_per_mtok: Some(1.0), output_usd_per_mtok: Some(2.0), ..Default::default() };
+        let with = |extra: serde_json::Value| ChatModel::pricing(&Llm::new(&LlmConfig { extra: Some(extra), ..priced.clone() }).unwrap());
+        let schema = json!({ "response_format": { "type": "json_schema", "json_schema": { "name": "facts", "schema": { "type": "object" } } } });
+        assert_eq!(with(schema.clone()).unwrap().added_input_bytes as usize, schema.to_string().len());
+        assert!(Llm::new(&LlmConfig { extra: Some(json!({ "messages": [] })), ..priced }).is_err());
     }
 
     #[test]

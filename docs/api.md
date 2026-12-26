@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.16.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.17.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -46,7 +46,7 @@ run to run.
 - [Code](#code): memories linked to files, staleness, file-touched recall, revalidation
 - [Identity](#identity): who am I, agent tokens, the console session, principals and keys
 - [Policies](#policies): validate, propose, diff, approve, roll back; [templates](#templates): list, install, upgrade, roll back
-- [Operations](#operations): subjects, stats, audit, enrichment status, evaluation, the profile advisor, health
+- [Operations](#operations): subjects, stats, usage and budget state, audit, enrichment status, evaluation, the profile advisor, health
 - [MCP](#mcp)
 - [Deprecated routes and tool names](#deprecated-routes-and-tool-names)
 - [Client examples](#client-examples): Python, TypeScript
@@ -220,7 +220,7 @@ Body (`RememberRequest`):
 | `structured` | `{record_type, attrs}` | | the queryable form of a record (an order, a ticket); same id as the text |
 | `code_refs` | `{path, blob_hash}[]` | | files the memory is about, each with its content hash (the git blob hash, `git hash-object <path>`). When a file changes, the memory is [stale](#code). Paths are stored relative to the repository root with `/` separators (`./src//a.rs` becomes `src/a.rs`); a path that leaves the repository (`..`) is refused. At most 200 |
 | `source` | string | | defaults to the actor |
-| `metadata` | object | | stored as given, with one exception since 1.16: of `metadata.commitment` on a `commitment` only `due_at` (RFC 3339) and `ref` (`{provider, object, id}` or `"provider:object:id"`) are the writer's; every other key of it is the server's and is dropped, and one of the two that cannot be read is a `400` |
+| `metadata` | object | | stored as given, with three exceptions. `consolidation` is the server's and is dropped (it marks a [summary](consolidation.md)). Since 1.17 `source_tokens` is the server's and is dropped (enrichment writes it on the facts it extracts, and the [usage report](economics.md)'s estimate reads it). Since 1.16, of `metadata.commitment` on a `commitment` only `due_at` (RFC 3339) and `ref` (`{provider, object, id}` or `"provider:object:id"`) are the writer's; every other key of it is the server's and is dropped, and one of the two that cannot be read is a `400` |
 | `supersedes` | uuid | | replace this memory; prefer [`revise`](#post-v1revise-supersede-a-memory) |
 | `wait` | bool | | wait for the write gate (at most `[intake] wait_timeout_ms`, 10 s) and answer with its decision; default `false` |
 | `tenant`, `actor` | string | | |
@@ -433,7 +433,7 @@ How to read a hit:
 | `reranked`, `rerank_skipped` | `reranked` is true when the cross-encoder ordered the hits. `rerank_skipped` is set when reranking was asked for and left out: `deadline` (it ran out of [`[rerank] timeout_ms`](configuration.md#rerank)) or `failed`. The hits are then the fused results in the order retrieval ranked them: a real answer, not an empty one. The recall's explanation carries the same field. |
 | `plan.windows` | time phrases the query analysis found, and the window each was read as |
 | `plan.exact` | record identifiers in the query ("A-1001", "#4521") looked up exactly |
-| `exact` | the hit is a structured record matched exactly (HYB-02), not by similarity; exact hits come first |
+| `exact` | the hit was matched exactly, not by similarity: a structured record (HYB-02), or a [term](memory-types.md#taxonomic-memory) the question names (MEM-03); exact hits come first |
 | `commitment` | since 1.16, on a [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `open` (a promise not yet confirmed; `memory.status` is `candidate`), `expired` (not confirmed by its due date) or `fulfilled` (its connector confirmed it). Under a policy that holds commitments, the subject's open commitments and those that expired as overdue in the last 30 days are listed first, soonest due first, not ranked against the query, in at most half of `k` (one place when `k` is 1) and at most 5 places. **An `open` or `expired` hit is not a fact:** it says what was promised, not what was done. Absent on every other hit |
 | `org` | since 1.16: the hit is from the [org partition](policy.md#the-org-partition) the tenant's policy names (`recall.org_subjects`), such as a help-centre article: the organisation's knowledge, not a memory of the recall's subject. `memory.subject` says where it is kept. Org hits take the last places, at most a quarter of `k` but one when `k` is 2 or 3 and none when it is 1, and only for a caller who may recall that subject. Absent otherwise |
 | `working` | the hit is working memory of the recall's session (`scope.session`): listed before everything else, newest first, not ranked against the query. With `"kinds": ["working"]` the whole answer comes from the session cache |
@@ -586,7 +586,7 @@ new version records `supersedes`.
 |---|---|---|---|
 | `id` | uuid | yes | the current (`committed`) version |
 | `content` | string | yes | the corrected memory |
-| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
+| `kind`, `tags`, `labels`, `scope`, `metadata`, `valid_to`, `expires_at`, `structured`, `code_refs` | | | taken from the current version when left out. Of its `metadata`, what was read in the old text is not taken: `vector_chars`, `source_tokens`, and an `event_date` or `planned_for` stored with its `observed_at` (a date resolved from the old words; the new text is read again). A date the caller gave stays |
 | `occurred_at` | time | | defaults to now |
 | `user`, `source`, `request_key`, `wait`, `tenant`, `actor` | | | as for `remember`; without `wait` the answer is the new version as a `candidate`, and `superseded` is set once the gate has run |
 
@@ -1223,6 +1223,62 @@ Up to 500 subjects with committed memories, with their counts:
  "by_kind":[["episodic",101],["semantic",3],["preference",1]]}
 ```
 
+### `GET /v1/usage`: the usage meter and the budget state
+
+Since 1.17. What the caller's tenant used in a window, and where its model budget and storage
+quota stand now ([economics.md](economics.md)). Needs `ops:read`. Numbers and principal ids
+only: no content, no query text.
+
+| Query parameter | | |
+|---|---|---|
+| `from` | RFC 3339 | start of the window, widened to the hour; default: the start of the current budget period |
+| `to` | RFC 3339 | end of the window; default: now |
+| `group_by` | `agent` | also give the counts per principal (`by_agent`) |
+
+```bash
+curl -H "Authorization: Bearer $KEY" "http://127.0.0.1:7077/v1/usage?group_by=agent"
+```
+
+```json
+{
+  "tenant": "default",
+  "totals": {
+    "operations": [{"op": "ingest", "outcome": "ok", "count": 3}, {"op": "recall", "outcome": "ok", "count": 4},
+                   {"op": "remember", "outcome": "ok", "count": 5}, {"op": "remember", "outcome": "quota_exceeded", "count": 1}],
+    "model": [{"purpose": "enrichment", "tier": "small", "calls": 3, "input_tokens": 3000, "output_tokens": 600,
+               "cost_usd": 0.0024, "unpriced_calls": 0, "failed_calls": 0, "refused_calls": 0}],
+    "model_cost_usd": 0.0024,
+    "unpriced_calls": 0,
+    "recalls": 4,
+    "tokens_injected": 212,
+    "estimates": {"estimate": true, "tokens_avoided": 0, "turns_avoided": 0,
+                  "inputs": {"recalls": 4, "tokens_injected": 212, "source_tokens": 212, "capped_recalls": 0,
+                             "avoided_tokens_cap": 4000, "turn_min_age_secs": 1800},
+                  "method": "tokens_avoided: per recall, max(0, source_tokens - tokens_injected), cut at avoided_tokens_cap, summed; …"}
+  },
+  "storage": {"records": 14, "bytes": 1830, "sampled_at": "2026-12-14T10:02:11Z", "source": "live"},
+  "budget": {
+    "period_start": "2026-12-01T00:00:00Z", "period_end": "2027-01-01T00:00:00Z",
+    "spend": {"limit_usd": 25.0, "limit_source": "tenant", "spent_usd": 0.0024, "reserved_usd": 0.0, "expired_usd": 0.0,
+              "used_pct": 0.01, "soft_pct": 80, "lower_tier_pct": 90, "calls": 3, "unpriced_calls": 0, "failed_calls": 0, "refused_calls": 0},
+    "stage": "normal",
+    "deferred_jobs": 0,
+    "quota": {"max_records": 2000000, "records": 14, "bytes": 1830, "exceeded": false}
+  },
+  "coverage": {"from": "2026-12-01T00:00:00Z", "to": "2026-12-14T10:02:11Z", "metered_since": "2026-12-14T09:00:00Z",
+               "flush_secs": 10, "notes": ["tokens_avoided and turns_avoided are estimates from counts, not measurements …"]}
+}
+```
+
+With `group_by=agent` the answer also has `by_agent`: one entry per principal, with `principal`
+and the fields of `totals`. `estimates` are estimates, with the inputs they are computed from. `budget` is the state now,
+whatever the window: `stage` is `normal`, `soft` (deferrable work waits), `lowered` (the large
+model is not used) or `capped` (no model is called), and `deferring_since`, `lowered_since` and
+`capped_since` say since when; each is absent when it is not so. A limit that is absent is no
+limit. Every field is explained in
+[economics.md](economics.md#reading-get-v1usage). A tenant's budget is not changed through the
+API: an operator sets it with `memhouse budget set`.
+
 ### `GET /v1/audit?limit=100`
 
 Returns the newest events first, up to 1,000. See [governance.md](governance.md#audit-log) for
@@ -1331,7 +1387,10 @@ Providers are not added, removed or synced through the API.
 
 ### `GET /v1/enrich/status`
 
-The background enrichment queue for the configured tenant: `{"pending":0,"running":0,"done":0,"failed":0}`.
+The background enrichment queue for the configured tenant:
+`{"pending":0,"running":0,"done":0,"failed":0,"deferred":0}`. `deferred` (since 1.17) counts jobs
+the tenant's [model budget or storage quota](economics.md#what-happens-as-spend-nears-the-cap)
+put back to wait; they are not in `pending` while they wait.
 
 ### `GET /metrics`
 
@@ -1529,6 +1588,7 @@ Every error is JSON with a stable `code` and a message for people:
 | 409 | `conflict` | an idempotency key reused for a different request; revising a version that is no longer current; a process still on the embedding model the database left (`memhouse reembed`) |
 | 500 | `internal` | database or model failure; the message says which |
 | 503 | `unavailable` | a write could not be queued (the database is down): nothing was stored; retry after `Retry-After` (1.4). Also any request whose credential could not be checked because the store did not answer (1.10): nothing was done, and the key, token or session is as valid as before |
+| 507 | `quota_exceeded` | since 1.17: the tenant's [storage quota](economics.md#the-storage-quota) is reached, so a write (`remember`, `ingest`, `revise`, `promote`) stored nothing. Reads and deletions work; delete records, or have the quota raised |
 
 Branch on `code`, never on the message: messages may be reworded in any release, codes only
 change in a new major version. New codes may be added in a minor release, so treat an unknown code

@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS mh_audit (
   hash      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mh_audit_subject_idx ON mh_audit (tenant, subject);
+-- Whether a rejected record was rejected for a policy that changed (version 17), by its id.
+CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
 
 -- Every deletion is recorded so it can be re-applied after a restore from backup (TR-WF-03).
 CREATE TABLE IF NOT EXISTS mh_deletion_ledger (
@@ -156,7 +158,10 @@ CREATE TABLE IF NOT EXISTS mh_enrich_job (
   finished_at  INTEGER,
   cache_key    TEXT,
   outcome      TEXT,
-  error        TEXT
+  error        TEXT,
+  -- Why the job waits (the tenant's budget or storage quota, ECON-06, schema v15): set when
+  -- it is put back, cleared when it is claimed again.
+  deferred_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS mh_enrich_job_queue_idx ON mh_enrich_job (status, run_after) WHERE status IN ('pending', 'running');
 CREATE INDEX IF NOT EXISTS mh_enrich_job_subject_idx ON mh_enrich_job (tenant, subject);
@@ -296,9 +301,13 @@ CREATE TABLE IF NOT EXISTS mh_policy_activation (
   action   TEXT NOT NULL,
   by_whom  TEXT NOT NULL,
   at       INTEGER NOT NULL,
+  -- The layer the activation is of (POL-06, schema v17): '' the tenant-wide policy,
+  -- 'team:<id>', 'agent:<id>'.
+  layer    TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (tenant, version) REFERENCES mh_policy_spec (tenant, version)
 );
 CREATE INDEX IF NOT EXISTS mh_policy_activation_tenant_idx ON mh_policy_activation (tenant, id DESC);
+CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
 -- Only approved policies execute (POL-03), whoever writes the row.
 CREATE TRIGGER IF NOT EXISTS mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation
 WHEN NEW.version IS NOT NULL AND NOT EXISTS (
@@ -497,4 +506,114 @@ CREATE TABLE IF NOT EXISTS mh_template_install (
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS mh_template_install_active_idx ON mh_template_install (tenant) WHERE status = 'active';
 CREATE INDEX IF NOT EXISTS mh_template_install_tenant_idx ON mh_template_install (tenant, installed_at DESC);
+
+-- Schema 15 (G25; ECON-01, ECON-06). The usage meter and tenant budgets: numbers only, no
+-- memory content and no query text.
+-- The meter: one row per tenant, principal, hour and counter; a flush adds to `value`. `name`
+-- and `detail` say what is counted (an operation and its outcome, a model call's purpose and
+-- tier), empty for a counter with no further dimension.
+CREATE TABLE IF NOT EXISTS mh_usage (
+  tenant    TEXT NOT NULL,
+  principal TEXT NOT NULL,
+  bucket    INTEGER NOT NULL,
+  metric    TEXT NOT NULL,
+  name      TEXT NOT NULL DEFAULT '',
+  detail    TEXT NOT NULL DEFAULT '',
+  value     INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (tenant, principal, bucket, metric, name, detail)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_usage_tenant_bucket_idx ON mh_usage (tenant, bucket);
+-- What a tenant stored when the meter was flushed: one row per hour, the latest sample.
+CREATE TABLE IF NOT EXISTS mh_usage_storage (
+  tenant     TEXT NOT NULL,
+  bucket     INTEGER NOT NULL,
+  records    INTEGER NOT NULL,
+  bytes      INTEGER NOT NULL,
+  sampled_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, bucket)
+) WITHOUT ROWID;
+-- A tenant's own limits. A limit is `default` (the deployment's), `unlimited` or `capped`
+-- with its cap; the checks keep a cap and its mode together.
+CREATE TABLE IF NOT EXISTS mh_tenant_budget (
+  tenant              TEXT PRIMARY KEY,
+  spend_mode          TEXT NOT NULL CHECK (spend_mode IN ('default', 'unlimited', 'capped')),
+  spend_cap_micro_usd INTEGER CHECK (spend_cap_micro_usd >= 0),
+  records_mode        TEXT NOT NULL CHECK (records_mode IN ('default', 'unlimited', 'capped')),
+  records_cap         INTEGER CHECK (records_cap >= 0),
+  bytes_mode          TEXT NOT NULL CHECK (bytes_mode IN ('default', 'unlimited', 'capped')),
+  bytes_cap           INTEGER CHECK (bytes_cap >= 0),
+  updated_at          INTEGER NOT NULL,
+  updated_by          TEXT NOT NULL,
+  reason              TEXT NOT NULL,
+  CHECK ((spend_mode = 'capped') = (spend_cap_micro_usd IS NOT NULL)),
+  CHECK ((records_mode = 'capped') = (records_cap IS NOT NULL)),
+  CHECK ((bytes_mode = 'capped') = (bytes_cap IS NOT NULL))
+) WITHOUT ROWID;
+-- The tenant's model spend in one period: the counter the cap is enforced against, and when
+-- each stage was first reached in it.
+CREATE TABLE IF NOT EXISTS mh_budget_period (
+  tenant            TEXT NOT NULL,
+  period_start      INTEGER NOT NULL,
+  period_end        INTEGER NOT NULL,
+  spent_micro_usd   INTEGER NOT NULL DEFAULT 0,
+  expired_micro_usd INTEGER NOT NULL DEFAULT 0,
+  calls             INTEGER NOT NULL DEFAULT 0,
+  unpriced_calls    INTEGER NOT NULL DEFAULT 0,
+  failed_calls      INTEGER NOT NULL DEFAULT 0,
+  refused_calls     INTEGER NOT NULL DEFAULT 0,
+  soft_at           INTEGER,
+  deferred_at       INTEGER,
+  lowered_at        INTEGER,
+  capped_at         INTEGER,
+  quota_at          INTEGER,
+  PRIMARY KEY (tenant, period_start)
+) WITHOUT ROWID;
+-- The largest cost of a model call in flight.
+CREATE TABLE IF NOT EXISTS mh_budget_reservation (
+  id               TEXT PRIMARY KEY,
+  tenant           TEXT NOT NULL,
+  period_start     INTEGER NOT NULL,
+  amount_micro_usd INTEGER NOT NULL CHECK (amount_micro_usd >= 0),
+  purpose          TEXT NOT NULL,
+  created_at       INTEGER NOT NULL,
+  expires_at       INTEGER NOT NULL,
+  lapsed_at        INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_budget_reservation_period_idx ON mh_budget_reservation (tenant, period_start);
+CREATE INDEX IF NOT EXISTS mh_budget_reservation_expiry_idx ON mh_budget_reservation (expires_at);
+
+-- Schema 16 (G25; MEM-06). Consolidation: one row per event, naming the summary that stands
+-- for it, or, without one, why it is kept out of later runs. The key is what makes two
+-- summaries of one event impossible. Identifiers only.
+CREATE TABLE IF NOT EXISTS mh_consolidation (
+  tenant     TEXT NOT NULL,
+  source_id  TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  summary_id TEXT,
+  reason     TEXT,
+  by_whom    TEXT,
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (tenant, source_id),
+  CHECK ((summary_id IS NULL) = (reason IS NOT NULL))
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_consolidation_summary_idx ON mh_consolidation (tenant, summary_id) WHERE summary_id IS NOT NULL;
+-- Withdrawn summaries, for the sweep that removes them.
+CREATE INDEX IF NOT EXISTS mh_memory_withdrawn_idx ON mh_memory (tenant) WHERE kind = 'episodic' AND status IN ('expired', 'rejected') AND prov_agent = 'consolidate'
+  AND json_extract(metadata, '$.consolidation.record') = 'memhouse-summary-v16' AND json_type(metadata, '$.source_ids') = 'array';
+-- The rows go with the event or with the summary, on every path that deletes either. An event
+-- that goes withdraws its summary: one that a legal hold keeps is stored, not recalled.
+CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_ad AFTER DELETE ON mh_memory WHEN OLD.kind = 'episodic' BEGIN
+  UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(OLD.updated_at, created_at)
+   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id) AND status IN ('committed', 'quarantined', 'candidate');
+  DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND source_id = OLD.id;
+  DELETE FROM mh_consolidation WHERE tenant = OLD.tenant AND summary_id = OLD.id;
+END;
+-- An event that is no longer what its summary was made from withdraws the summary with the
+-- change itself, whichever statement makes it. (No record leaves `expired` or `rejected`.)
+CREATE TRIGGER IF NOT EXISTS mh_memory_consolidation_au AFTER UPDATE OF status, labels, valid_to, expires_at, stale_since ON mh_memory
+WHEN NEW.kind = 'episodic' AND (NEW.status IS NOT OLD.status OR NEW.labels IS NOT OLD.labels OR NEW.valid_to IS NOT OLD.valid_to
+  OR NEW.expires_at IS NOT OLD.expires_at OR NEW.stale_since IS NOT OLD.stale_since) BEGIN
+  UPDATE mh_memory SET status = CASE status WHEN 'quarantined' THEN 'rejected' ELSE 'expired' END, updated_at = max(NEW.updated_at, created_at)
+   WHERE id = (SELECT summary_id FROM mh_consolidation WHERE tenant = NEW.tenant AND source_id = NEW.id) AND status IN ('committed', 'quarantined', 'candidate');
+END;
 "#;

@@ -784,7 +784,7 @@ pub struct ReembedEstimate {
 }
 
 /// One message of a conversation handed to `ingest`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Message {
     /// `user`, `assistant`, or a participant's name in a multi-party conversation.
     pub role: String,
@@ -1029,6 +1029,15 @@ pub struct ForgetResult {
     pub deletion_id: Option<Uuid>,
 }
 
+/// What erasing a tenant did (`Store::erase_tenant`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TenantErasure {
+    /// Records deleted.
+    pub deleted: u64,
+    /// Nothing of the tenant is left. False while a legal hold keeps records of it.
+    pub complete: bool,
+}
+
 /// One page of a list. Pass `next_cursor` back as `cursor` for the next page; it is absent on the
 /// last page. Cursors are opaque.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1118,7 +1127,8 @@ pub struct RecallRequest {
     pub subject: Option<String>,
     /// What you need to know, in natural language.
     pub query: String,
-    /// Number of memories to return (default `memory.default_k`, at most 200).
+    /// Number of memories to return, at most 200. Default `memory.default_k`, and `list_extra`
+    /// more for a question that asks for a count or a list, where the policy sets it.
     #[serde(default)]
     pub k: Option<usize>,
     /// Only these kinds.
@@ -1256,7 +1266,8 @@ pub struct Hit {
     pub similarity: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank_score: Option<f32>,
-    /// Found by an exact structured-record match (HYB-02), not by similarity.
+    /// Found by an exact match, not by similarity: of a structured record (HYB-02), or of a
+    /// term the question names (MEM-03).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact: bool,
     /// From the working memory of the recall's session (MEM-01): listed first, newest first, not
@@ -1357,6 +1368,15 @@ pub struct SearchQuery {
     pub with_vectors: bool,
     /// Also records with a stale code reference (TPL-04); default recall leaves them out.
     pub include_stale: bool,
+    /// Not a search: this probe returns the subject's terms that `text` names (MEM-03). `text` is
+    /// a prepared text ([`crate::terms::haystack`]), and a hit is a `taxonomic` record, never a
+    /// candidate, with a name (a string of the list `metadata.memhouse_term_names_v16`) that occurs in it between
+    /// spaces, exactly. The other filters hold as in any probe; at most `limit`, the one with the
+    /// longest such name (in bytes) first, then newest first.
+    pub terms: bool,
+    /// Superseded versions are left out also with `as_of`: what a recall shows of the
+    /// organisation's knowledge is what is in use now.
+    pub current_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1488,6 +1508,10 @@ pub struct EnrichOutcome {
     /// The session was unsure enough for the large model, but the tenant's share was used up.
     #[serde(default)]
     pub capped: bool,
+    /// Why the tenant's budget kept the large model from reading the session (ECON-06);
+    /// absent when it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1499,6 +1523,10 @@ pub struct EnrichStatus {
     /// Age of the oldest pending job, in seconds (queue lag).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_pending_secs: Option<f64>,
+    /// Jobs put back to wait by the tenant's budget or storage quota (ECON-06, since 1.17):
+    /// not counted in `pending` while they wait.
+    #[serde(default)]
+    pub deferred: i64,
 }
 
 /// Commit or reject a candidate (`POST /v1/review`, GOV-08, GOV-11).

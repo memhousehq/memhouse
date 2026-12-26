@@ -208,7 +208,7 @@ async fn restart(base: &Engine) -> Outcome {
         }
         // Two workers holding the same proposal (a lease that ran out under a slow worker).
         let dup = e.intake.claim(1, 1, None).await?.pop().ok_or_else(|| anyhow::anyhow!("nothing to claim"))?;
-        let (a, b) = tokio::join!(e.process_job(dup.clone()), e.process_job(dup));
+        let (a, b) = tokio::join!(e.process_job(dup.clone(), std::time::Instant::now()), e.process_job(dup, std::time::Instant::now()));
         let both_ok = a.is_ok() && b.is_ok();
         // A stricter policy approved while writes wait in the queue applies to them: an e-mail
         // address it now redacts is redacted, and a kind it no longer allows is rejected
@@ -268,11 +268,82 @@ async fn restart(base: &Engine) -> Outcome {
                 "policy approved while queued: address stored {leaked} time(s), redacted record under the new policy {redacted}; disallowed kind {proc_status:?}, vector {proc_vector:?}"
             ));
         }
+        problems.extend(forgotten_while_running(base).await?);
         verdict(
             problems,
             format!("30 proposals, 10 abandoned by a killed worker, 1 processed twice → {rows} records, {events} write events"),
             "resumed after the lease; exactly once in effect; a policy approved meanwhile redacts and rejects what it now forbids",
         )
+    }
+    .await;
+    db.close().await;
+    scratch.drop().await?;
+    result
+}
+
+/// A remote embedder that takes one text a request. After the first, a record of the write it
+/// belongs to is forgotten.
+struct OneByOne {
+    stub: StubEmbedder,
+    store: Arc<dyn memhouse_core::Store>,
+    tenant: String,
+    forget: std::sync::Mutex<Option<uuid::Uuid>>,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Embedder for OneByOne {
+    fn id(&self) -> &str {
+        self.stub.id()
+    }
+    fn dim(&self) -> usize {
+        self.stub.dim()
+    }
+    async fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.stub.embed(texts, kind).await
+    }
+    async fn embed_while(&self, texts: &[String], kind: EmbedKind, may: &dyn memhouse_core::traits::MaySend) -> anyhow::Result<Vec<Vec<f32>>> {
+        for t in texts {
+            may.check().await?;
+            self.sent.lock().unwrap().push(t.clone());
+            let id = self.forget.lock().unwrap().take();
+            if let (Some(id), Some(q)) = (id, self.store.intake_queue()) {
+                q.discard(&self.tenant, ForgetScope::Record, &id.to_string()).await?;
+            }
+        }
+        self.embed(texts, kind).await
+    }
+}
+
+/// GOV-07: a record forgotten while its write is being processed is in no later request to a
+/// model, and what is left of the write is stored. Returns what went wrong.
+async fn forgotten_while_running(base: &Engine) -> anyhow::Result<Vec<String>> {
+    let (scratch, mut e, db) = scratch_engine(base, "int2f", |_| {}).await?;
+    let result = async {
+        let subj = "customer:forgotten";
+        let tenant = e.cfg.memory.tenant.clone();
+        let messages = ["Call me about the invoice", "My passport is in the drawer"].map(|t| Message { role: "user".into(), content: t.into(), timestamp: None, id: None });
+        let r = e.ingest(IngestRequest { subject: Some(subj.into()), session_id: Some("s1".into()), messages: messages.into(), ..Default::default() }).await?;
+        anyhow::ensure!(r.ids.len() == 2, "{} rounds queued, 2 expected", r.ids.len());
+        let remote = Arc::new(OneByOne {
+            stub: StubEmbedder { id: "stub:intake".into(), dim: DIM },
+            store: e.store.clone(),
+            tenant: tenant.clone(),
+            forget: std::sync::Mutex::new(Some(r.ids[1])),
+            sent: Default::default(),
+        });
+        e.embedder = remote.clone();
+        let idle = e.settle_subject(None, subj, Duration::from_secs(30)).await?;
+        let sent = remote.sent.lock().unwrap().join("\n");
+        let stored = (e.store.get(&tenant, r.ids[0]).await?.is_some(), e.store.get(&tenant, r.ids[1]).await?.is_some());
+        let mut problems = vec![];
+        if !idle || !sent.contains("invoice") || sent.contains("passport") || stored != (true, false) {
+            problems.push(format!(
+                "a record forgotten while its write ran: sent to the model afterwards: {}; the other and it stored: {stored:?} ((true, false) expected); queue idle: {idle}",
+                sent.contains("passport")
+            ));
+        }
+        anyhow::Ok(problems)
     }
     .await;
     db.close().await;

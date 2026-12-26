@@ -435,21 +435,69 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
     }
     // An explanation of a recall is written after the recall returns: one that arrives after
     // its subject was erased is not stored; another subject's is.
-    let explanation = |subject: &str| -> anyhow::Result<RecallRecord> {
+    let explanation = |subject: &str, user: Option<&str>| -> anyhow::Result<RecallRecord> {
         let at = Utc::now() - chrono::Duration::seconds(1);
         Ok(serde_json::from_value(json!({
-            "recall_id": Uuid::now_v7(), "at": at, "tenant": T, "subject": subject, "principal": "agent-1", "user": null, "policy_version": "p1",
+            "recall_id": Uuid::now_v7(), "at": at, "tenant": T, "subject": subject, "principal": "agent-1", "user": user, "policy_version": "p1",
             "authorizer": "scope", "query": "what was said", "k": 5, "denied_labels": [], "valid_at": at, "mode": "hybrid", "reranked": false, "returned": [],
             "stages": RecallStages::default(),
         }))?)
     };
-    let (late, elsewhere) = (explanation(d)?, explanation("hold:elsewhere")?);
+    let (late, elsewhere) = (explanation(d, None)?, explanation("hold:elsewhere", None)?);
     e.forget_by(forget(|r| r.subject = Some(d.into()))).await?;
     e.store.recall_put(&late).await?;
     e.store.recall_put(&elsewhere).await?;
-    if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() {
+    let known = (e.store.recall_erased(&late).await?, e.store.recall_erased(&elsewhere).await?);
+    if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() || known != (true, false) {
         problems.push("an explanation written after the erasure of its subject was stored (or another subject's was not)".into());
     }
+    // The same for the user the recall was made for.
+    let (late, elsewhere) = (explanation("hold:elsewhere", Some("user-gone"))?, explanation("hold:elsewhere", Some("user-kept"))?);
+    e.forget_by(forget(|r| r.user = Some("user-gone".into()))).await?;
+    e.store.recall_put(&late).await?;
+    e.store.recall_put(&elsewhere).await?;
+    let known = (e.store.recall_erased(&late).await?, e.store.recall_erased(&elsewhere).await?);
+    if e.store.recall_get(T, late.recall_id).await?.is_some() || e.store.recall_get(T, elsewhere.recall_id).await?.is_none() || known != (true, false) {
+        problems.push("an explanation written after the erasure of its user was stored (or another user's was not)".into());
+    }
+    // And for an erasure asked for an hour ago, carried out only now, and kept open by a hold:
+    // what counts is when it was carried out, for a recall before it and for one after.
+    let kept = "hold:kept";
+    e.store
+        .insert(&[record(&t, kept, MemoryKind::Semantic, words("kept", 0), 0, |m| {
+            m.provenance.user = Some("user-held".into());
+        })])
+        .await?;
+    let h_kept = e.hold_place(T, "subject", kept, "matter 2026-23", "counsel").await?;
+    let open = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::User,
+        value: "user-held".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::hours(1),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&open).await?;
+    let before = explanation("hold:elsewhere", Some("user-held"))?;
+    e.resume_deletions_all(T).await?;
+    let after = RecallRecord { at: Utc::now() + chrono::Duration::seconds(30), ..explanation("hold:elsewhere", Some("user-held"))? };
+    e.store.recall_put(&before).await?;
+    e.store.recall_put(&after).await?;
+    let status = e.deletion(T, open.id).await?.status;
+    let stored = (e.store.recall_get(T, before.recall_id).await?.is_some(), e.store.recall_get(T, after.recall_id).await?.is_some());
+    let known = (e.store.recall_erased(&before).await?, e.store.recall_erased(&after).await?);
+    if status != DeletionStatus::Held || stored != (false, true) || known != (true, false) {
+        problems
+            .push(format!("an erasure of a user that a hold keeps open ({status:?}): explanations of a recall before and after it stored: {stored:?} ((false, true) expected), known as erased: {known:?} ((true, false) expected)"));
+    }
+    e.hold_release(T, h_kept.id, "counsel").await?;
     verdict(
         problems,
         format!(

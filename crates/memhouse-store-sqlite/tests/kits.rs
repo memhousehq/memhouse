@@ -62,6 +62,8 @@ fn dense(tenant: &str, subject: &str, embedding: Vec<f32>, limit: usize) -> Sear
         shared_agents: vec![],
         with_vectors: false,
         include_stale: false,
+        terms: false,
+        current_only: false,
     }
 }
 
@@ -182,6 +184,7 @@ async fn queued_proposal_survives_a_restart() {
             code_refs: vec![],
             refs_inherited: false,
             refs_from: None,
+            chars: None,
         }],
         session_id: None,
         enqueued_at: Utc::now(),

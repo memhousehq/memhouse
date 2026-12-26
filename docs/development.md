@@ -30,7 +30,7 @@ extend it with a new store, model, transport, governance rule, template or data 
 flowchart BT
     core[memhouse-core<br/>engine · types · config · gate · query · enrich · templates · traits]
     pg[memhouse-store-postgres<br/>Store impl · DDL · hybrid SQL · audit chain]
-    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · LLM client]
+    models[memhouse-models<br/>local ONNX embedder/reranker · OpenAI-compatible embeddings · chat models, ChatGPT sign-in, agent CLIs]
     server[memhouse-server<br/>axum REST · MCP stdio + HTTP · admin console]
     bench[memhouse-bench<br/>datasets · runner · metrics · governance suite · reports]
     cli[memhouse-cli<br/>the memhouse binary: up · init · connect · doctor · …]
@@ -63,6 +63,10 @@ replace the defaults without touching the engine.
 | `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries; `event_dates`, the rules that resolve a statement's relative time phrases to the day, week, month or year they name |
 | `core/src/pack.rs` | the last steps of a recall: scoring by policy weights, near-duplicate removal, the token budget, rendering (plain, Markdown, XML, and the `context` block with the answer instructions) |
 | `core/src/enrich.rs` | enrichment workers, prompt, robust JSON parsing, cost tracking |
+| `core/src/consolidation.rs` | consolidation of old events: the pass, the prompt, what is refused, rollback, the schedule and its job ([consolidation.md](consolidation.md)). Store side: `store-postgres/src/consolidation.rs`, `store-sqlite/src/consolidation.rs` (the links, the triggers); checks: `bench/src/consolidation_checks.rs` |
+| `core/src/reembed.rs`, `handover.rs` | changing the embedding model ([operations.md](operations.md#changing-the-embedding-model)): the gate, the backfill and the switch; the second engine a process carries for `[embedding.next]`, and when it takes over. Checks: `bench/src/reembed_checks.rs` |
+| `core/src/terms.rs` | taxonomic memory in use: the names of a term, a text in the form they are looked for in, the terms an extraction prompt names ([memory-types.md](memory-types.md#taxonomic-memory)). Store side: the `terms` probe of `search_many`; checks: `bench/src/term_checks.rs` |
+| `core/src/economics.rs` | the usage meter (counters in memory, the flush, the estimates of tokens and turns avoided), tenant budgets and quotas (limits, periods, the decision on a reservation, the stages), `ModelGate`, the one way to a chat model (reserve, call, settle, meter), and the usage report ([economics.md](economics.md)). Store side: `store-postgres/src/economics.rs`, `store-sqlite/src/economics.rs`; checks: `bench/src/economics_checks.rs` |
 | `core/src/templates.rs`, `template_pkg.rs`, `template_install.rs` | the five built-in templates as embedded packages (`core/templates/<name>/`); the package format, its digest, Ed25519 signatures and the local registry; install, upgrade and rollback for a tenant ([templates.md](templates.md)) |
 | `core/src/config.rs` | every config key, its default and its environment override |
 | `store-postgres/src/lib.rs` | schema, the single-statement hybrid search, the audit chain, cascading deletes |
@@ -71,7 +75,7 @@ replace the defaults without touching the engine.
 | `core/src/commitment.rs` | commitments held until fulfilled (TPL-02, TR-TPL-05): what a writer may state and what is the server's in `metadata.commitment`, the gate's hold, the changes (fulfil, expire, reopen, accept) each with its audit event, the engine's settle operation for a connector event and the expiry pass ([policy.md](policy.md#commitments-held-until-fulfilled)) |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (114 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (127 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -122,6 +126,7 @@ cargo xtask ci
 
 | Step | What it runs | Needs |
 |---|---|---|
+| ee: fmt, dependency policy, clippy, tests | the same four checks for the commercial workspace `ee/` ([its README](../ee/README.md)), if the checkout has it; its tests use Postgres too when `MEMHOUSE_TEST_POSTGRES_URL` names a server | — |
 | fmt | `cargo fmt --all -- --check` (settings in `rustfmt.toml`) | — |
 | spdx headers | `cargo xtask spdx`: every source and doc file carries the licence its path requires | — |
 | licence boundary | `cargo xtask boundary`: no crate outside `ee/` depends on it, no link leads into it, and its crates are not publishable ([ADR 0009](adr/0009-commercial-directory.md)); hosted CI also compiles and tests the workspace, default features on Linux, with `ee/` deleted | — |
@@ -136,20 +141,21 @@ cargo xtask ci
 | benchmark guard | `memhouse bench guard`: the governance suite plus the T1 benchmark runs, compared with `bench/baselines.json` | a benchmark database (`memhouse up` once) and the datasets (`memhouse bench download longmemeval-s`, `locomo`) |
 
 It takes about 5 minutes on a laptop. Options: `--tier 2` (adds LoCoMo with cached enrichment,
-about $0.01), `--fix` (apply rustfmt, add missing SPDX headers and regenerate the SDK clients), `--skip-build` (only the steps before clippy) or `--skip-sources` (only clippy and later), `--skip-e2e` (no Docker), `--skip-guard` (no benchmark
+about $0.01), `--fix` (apply rustfmt, add missing SPDX headers and regenerate the SDK clients), `--skip-build` (only the steps before clippy) or `--skip-sources` (only clippy and later), `--skip-e2e` (no Docker), `--only-ee` (the steps of `ee/` alone), `--skip-guard` (no benchmark
 database), `--skip-latency` (report the guard's timings without failing on them, for a machine
 known to be busy; `MEMHOUSE_CI_SKIP_LATENCY=1` does the same for the pre-push hook, which passes no
 options). `scripts/ci.sh` is the same command.
 
 Hosted CI (`.github/workflows/ci.yml`) runs every step on each pull request except the benchmark
-guard, in four jobs:
+guard, in five jobs:
 
 | Job | Runs |
 |---|---|
 | `checks` | the DCO sign-off of every commit, `cargo xtask ci --skip-build`, then with `ee/` deleted `cargo xtask ci --skip-sources --skip-e2e --skip-guard`, and the secret scan of the whole history |
 | `end-to-end and governance suite` | `scripts/e2e.sh`, which includes the governance suite; then the README's quickstart in a clean container, with a ten-minute limit (`scripts/quickstart-test.sh`) |
 | `SDKs, embedded bindings and adapters` | builds and tests the embedded bindings (`bindings/python/test.sh`; `pnpm install --frozen-lockfile && pnpm build && pnpm test` in `bindings/node`), then `scripts/sdk-conformance.sh --embedded` ([below](#the-sdks)) |
-| `packaging checks` | shellcheck and actionlint, the Helm chart (`scripts/helm-check.sh`), `install.sh` against a made-up release (`scripts/install-test.sh`), the release tag verification (`scripts/release/verify-tag-test.sh`), and the documentation site (`cargo xtask site`) |
+| `commercial features (ee/)` | `cargo xtask ci --only-ee`, with a Postgres server beside it. The other jobs delete `ee/` before they compile |
+| `packaging checks` | shellcheck and actionlint, the Helm chart (`scripts/helm-check.sh`), `install.sh` against a made-up release (`scripts/install-test.sh`), the release tag verification (`scripts/release/verify-tag-test.sh`), the check that no artefact holds anything from `ee/` (`scripts/release/open_source_only.py --self-test`), and the documentation site (`cargo xtask site`) |
 
 The packaging scripts are run apart from `cargo xtask ci`, like the SDK tests: they need Docker
 or tools `cargo xtask ci` does not ask for. `scripts/release/tools.sh <dir> helm shellcheck
@@ -185,8 +191,9 @@ another repository.
 ### The benchmark guard
 
 ```bash
-memhouse bench guard              # tier 1: free, ~2 min
+memhouse bench guard              # tier 1: free, a few minutes
 memhouse bench guard --tier 2     # adds cached enrichment
+memhouse bench guard --next-model # the model in [embedding.next], by the default model's baselines
 ```
 
 It runs the governance suite (every check must pass, and there must be at least as many checks as
@@ -213,6 +220,12 @@ report is also written to `bench-results/guard/`.
   guard fails on a run with degraded recalls either way, in a row of its own.
 - **Check that the guard can fail** by passing a bad setting to every run:
   `memhouse bench guard -- --vector-weight 0` fails on nDCG and round recall.
+- **Before a change of embedding model**, `memhouse bench guard --next-model` runs everything with
+  the model of `[embedding.next]` (without that table, of `[embedding]`) and its own prefixes,
+  in a benchmark database of its own (for a model behind an endpoint, one for each endpoint).
+  A plain guard always uses the model the baselines were measured with, whatever is configured.
+  Quality and governance are gated by the default model's baselines, timings are only reported, and `--update` is refused, as is an `--embedding-model`
+  among the extra arguments or in a run of the baselines file.
 - **After a deliberate improvement**, record the new values with `memhouse bench guard --update`
   (thresholds are kept) and commit `bench/baselines.json` with the change.
 
@@ -231,20 +244,18 @@ A recall, from the HTTP handler to Postgres and back:
 ```mermaid
 sequenceDiagram
     participant H as server::recall
+    participant C as Caller::recall
     participant E as Engine::recall
     participant Q as query::analyze
     participant M as Embedder
-    participant S as Store::search
+    participant S as Store::search_many
     participant R as Reranker
-    H->>E: RecallRequest (actor from header)
+    H->>C: RecallRequest, principal of the key
+    C->>E: authorized: tenant, scope, denied labels
     E->>Q: query, reference_time
     Q-->>E: QueryPlan {windows, subqueries}
     E->>M: embed(query, Query)
-    par main probe
-        E->>S: SearchQuery {windows: []}
-    and window probe (if windows)
-        E->>S: SearchQuery {windows}
-    end
+    E->>S: all probes in one statement (main, and one per window)
     S-->>E: fused hits per probe
     E->>E: fuse probes (window_weight, window_top)
     opt rerank enabled
@@ -255,9 +266,11 @@ sequenceDiagram
     E-->>H: RecallResult {hits, timings, plan}
 ```
 
-Writes go `server::remember` → `Engine::remember` → `gate::screen` → `Store::find_by_hash` →
-`Engine::embed_passages` (embedding cache) → `Store::nearest` → `Store::insert` →
-`Store::audit`.
+Writes go `server::remember` → `Caller::remember` (authorize) → `Engine::remember` (redact, exact
+duplicate) → `IntakeQueue`, which is when the caller gets its answer; then the pipeline in
+[`intake.rs`](../crates/memhouse-core/src/intake.rs) gates, routes and embeds the proposal, and
+`Store::apply_intake` writes the records, the supersessions and the audit events in one transaction
+([architecture.md](architecture.md#write-path)).
 
 ## Extension points
 
@@ -273,6 +286,8 @@ contract the engine relies on:
 | `delete`, `delete_subject` | remove derived data too (cached vectors, facts whose `source_ids` contain the id, enrichment jobs, cached extractions) and write a ledger row, all in one transaction; leave what an active legal hold matches (`governance::HELD_SQL` says which rows), and finish a deletion whose record is gone but whose held dependents were kept |
 | `purge` | one retention rule (`PurgeSpec`: a kind, an age or "expired", a scope and its exceptions) with the cascade of a deletion, in batches; each batch is one transaction that also adds its count to the rule's job run, so a purge that is killed and run again removes and counts every record once |
 | `legal_hold_*`, `held_count`, `deletion_*`, `canaries`, `canary_probe` | holds and deletion requests are stored with their audit event in one transaction; a completed request is never changed; a canary is looked for in every representation the store keeps |
+| `usage_*`, `tenant_storage` | a flush adds to a counter (`value = value + delta`), also when one call names a counter twice; a storage sample is replaced only by a newer one; rows are read by tenant and window |
+| `budget_*`, `enrich_defer` | a reservation is decided and written in one transaction under a lock on the tenant's period row, from the budget, spend and open reservations read inside it (`economics::decide`): of callers at once only those that fit are granted. A settlement charges the period the reservation was made in; a lapsed reservation is charged in full once, with its audit event, and a late settlement replaces that charge by the real cost; a mark is set once with its audit event; a budget change is stored with its audit event, clears the period's marks and makes the tenant's deferred jobs due, and a job put back for a refusal under an older budget is due at once. An error is returned as an error: the engine treats it as "no call", never as "no limit" |
 | `job_*` | at most one unfinished run per tenant and job; a step is marked done and its audit event written in one transaction, once |
 | `ledger_export`, `ledger_apply` | a ledger row already present is not applied twice; an unknown kind of row is refused before anything is applied; legal holds do not stop a replay |
 | `audit`, `audit_verify` | a linear hash chain (serialise inserts); the same `audit_hash` field order |
@@ -460,9 +475,9 @@ that file read every built-in package and compile its policy.
 
 ### Feed data from other systems (context providers)
 
-A plugin system for context providers (HubSpot, Salesforce, Zendesk, Shopify) is designed but not
-built yet. Until it ships, the supported pattern is a **sync job** that writes through the public
-API. That way imported records pass the same gate and audit as everything else.
+For HubSpot, Zendesk, Salesforce and Shopify, use the [context providers](providers.md) that ship.
+For another system, [add a provider](#add-a-context-provider), or run a **sync job** of your own
+that writes through the public API. That way imported records pass the same gate and audit as everything else.
 
 ```mermaid
 flowchart LR
@@ -516,9 +531,8 @@ for deal in fetch_changed_deals(since=state["cursor"]):          # your CRM clie
     STATE.write_text(json.dumps(state))
 ```
 
-The planned plugin interface will move this loop into the server: a `ContextProvider` adapter
-with cursor-based `pull`, an id map kept in Postgres, and a scheduler. The rules above are the
-contract it will follow, so sync jobs written now will port across directly.
+A context provider does the same inside the server: cursor-based `pull`, the id map in the store and
+a scheduler, under the same rules. Move a job to a provider when it needs those.
 
 ## Change the API
 

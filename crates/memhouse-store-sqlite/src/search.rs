@@ -43,7 +43,12 @@ fn filters(no_session: bool) -> String {
 }
 
 pub(crate) fn recall_filters(q: &SearchQuery) -> String {
-    filters(q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY))
+    let f = filters(q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY));
+    if q.current_only {
+        f + "    AND m.status <> 'superseded'\n"
+    } else {
+        f
+    }
 }
 
 fn text(v: &Option<String>) -> Value {
@@ -249,6 +254,43 @@ pub(crate) fn scan(rows: &mut rusqlite::Rows<'_>, probe: &Probe, alt: bool, n: u
     Ok(scored)
 }
 
+/// The terms of a subject that a prepared text names (MEM-03, `SearchQuery::terms`).
+fn terms_in(c: &Connection, filters: &str, mut values: Vec<(&'static str, Value)>, q: &SearchQuery) -> anyhow::Result<Vec<Hit>> {
+    let sql = format!(
+        "SELECT {COLS}, (SELECT max(length(CAST(n.value AS BLOB))) FROM json_each(m.metadata, '$.{key}') n \
+           WHERE n.type = 'text' AND instr(:text, ' ' || n.value || ' ') > 0) AS name_len \
+         FROM mh_memory m WHERE m.tenant = :tenant AND m.subject = :subject AND m.kind = 'taxonomic' \
+         AND m.status IN ('committed', 'superseded') {filters} \
+         AND json_type(m.metadata, '$.{key}') = 'array' \
+         AND name_len IS NOT NULL \
+         ORDER BY name_len DESC, m.created_at DESC, m.id LIMIT :limit",
+        key = memhouse_core::terms::KEY
+    );
+    let mut st = c.prepare_cached(&sql)?;
+    values.push((":text", Value::Text(q.text.clone())));
+    values.push((":limit", Value::Integer(q.limit as i64)));
+    bind(&mut st, &values)?;
+    let mut rows = st.raw_query();
+    let mut hits = vec![];
+    while let Some(r) = rows.next()? {
+        hits.push(Hit {
+            memory: memory_of(r)?,
+            score: 1.0,
+            keyword_rank: None,
+            vector_rank: None,
+            similarity: None,
+            rerank_score: None,
+            exact: false,
+            working: false,
+            commitment: None,
+            org: false,
+            embedding: None,
+            features: None,
+        });
+    }
+    Ok(hits)
+}
+
 struct Fused {
     score: f64,
     keyword_rank: Option<i32>,
@@ -262,6 +304,9 @@ impl SqliteStore {
     pub(crate) fn search_in(&self, c: &Connection, q: &SearchQuery, filtered: bool) -> anyhow::Result<Vec<Hit>> {
         let filters = if filtered { recall_filters(q) } else { String::new() };
         let params = recall_params(q)?;
+        if q.terms {
+            return terms_in(c, &filters, params, q);
+        }
         let use_kw = q.mode != RetrievalMode::Dense;
         let mut fused: HashMap<String, Fused> = HashMap::new();
 

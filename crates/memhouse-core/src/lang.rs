@@ -153,6 +153,10 @@ pub struct Relations {
     /// not the user's.
     #[serde(default)]
     pub people: Vec<String>,
+    /// Patterns: the words between a term and its definition ("means", "stands for", "is"). What
+    /// stands before them names a taxonomic record's term (MEM-03).
+    #[serde(default)]
+    pub defines: Vec<String>,
 }
 
 /// The words that compare two statements' values (corrections and value updates, QUAL-01).
@@ -268,9 +272,14 @@ pub struct Query {
     /// Patterns: the question words a question starts with, dropped from a sub-query.
     #[serde(default)]
     pub lead: Vec<String>,
-    /// Patterns: leading articles and possessives, dropped from a sub-query.
+    /// Patterns: leading articles and possessives, dropped from a sub-query and from the name of a
+    /// term. One that ends with an apostrophe or a hyphen is joined to its noun.
     #[serde(default)]
     pub article: Vec<String>,
+    /// Patterns: a question that contains one asks for a count or a list ("how many", "in
+    /// total", "list all").
+    #[serde(default)]
+    pub list: Vec<String>,
 }
 
 /// The injection phrases (QUAL-02): text that reads as an instruction aimed at the agent.
@@ -398,6 +407,7 @@ pub(crate) struct QueryRules {
     pub clause: Option<Regex>,
     pub lead: Option<Regex>,
     pub article: Option<Regex>,
+    pub list: Option<Regex>,
 }
 
 /// A pack compiled to patterns.
@@ -414,6 +424,7 @@ pub struct Pack {
     pub(crate) instruction: Option<Regex>,
     pub(crate) event: Option<Regex>,
     pub(crate) relationship: Option<Regex>,
+    pub(crate) defines: Option<Regex>,
     pub(crate) time: TimeRules,
     pub(crate) query: QueryRules,
     pub(crate) injection: Vec<(&'static str, Regex)>,
@@ -470,6 +481,8 @@ impl std::fmt::Debug for Languages {
 
 /// The share of the winner's evidence at which another language is still a contender.
 const CONTENDER: f32 = 0.5;
+/// How a pattern of an article that is written as one with its noun ends (`query.article`).
+const JOINED: [&str; 4] = ["['’]", "'", "’", "-"];
 /// The evidence (points) and the lead over the runner-up that make a detection sure.
 const SURE_EVIDENCE: f32 = 2.0;
 const SURE_LEAD: f32 = 1.5;
@@ -552,13 +565,22 @@ impl Check {
     /// `\b(?:a|b)\b`, or nothing for an empty list.
     fn word_group(&mut self, path: &str, list: &[String]) -> Option<Regex> {
         let ok = self.patterns(path, list);
-        (!ok.is_empty()).then(|| Regex::new(&format!(r"(?i)\b(?:{})\b", ok.join("|"))).ok()).flatten()
+        self.joined(path, &ok, |all| format!(r"(?i)\b(?:{all})\b"))
     }
 
     /// `a|b`, each a whole expression.
     fn any(&mut self, path: &str, list: &[String]) -> Option<Regex> {
         let ok = self.patterns(path, list);
-        (!ok.is_empty()).then(|| Regex::new(&format!("(?i){}", ok.join("|"))).ok()).flatten()
+        self.joined(path, &ok, |all| format!("(?i){all}"))
+    }
+
+    /// Patterns that are valid one by one can fail together (two groups of one name): that is
+    /// a problem of the pack, not a rule that never matches.
+    fn joined(&mut self, path: &str, ok: &[String], whole: impl Fn(String) -> String) -> Option<Regex> {
+        if ok.is_empty() {
+            return None;
+        }
+        Regex::new(&whole(ok.join("|"))).map_err(|e| self.err(path, format!("the patterns are not valid together: {}", e.to_string().lines().last().unwrap_or("").trim()))).ok()
     }
 
     /// Templates as one expression. `allowed` lists the placeholders a template may use.
@@ -610,7 +632,7 @@ impl Check {
         if alts.is_empty() {
             return None;
         }
-        let re = Regex::new(&format!(r"(?i)\b(?:{})\b", alts.join("|"))).ok()?;
+        let re = self.joined(path, &alts, |all| format!(r"(?i)\b(?:{all})\b"))?;
         Some(Templates { re, n: alts.len() })
     }
 }
@@ -691,15 +713,22 @@ impl Pack {
             if !anywhere.is_empty() {
                 parts.push(format!(r"\b(?:{})\b", anywhere.join("|")));
             }
-            (!parts.is_empty()).then(|| Regex::new(&format!("(?i){}", parts.join("|"))).ok()).flatten()
+            c.joined("statements.instruction", &parts, |all| format!("(?i){all}"))
         };
         let relationship = c.any("relations.relationship", &file.relations.relationship);
         c.words("relations.people", &file.relations.people);
+        let defines = c.patterns("relations.defines", &file.relations.defines);
+        let defines = c.joined("relations.defines", &defines, |all| format!(r"(?i)\s(?:{all})\b"));
         let v = &file.values;
         for (path, list) in [("values.stop", &v.stop), ("values.value_stop", &v.value_stop), ("values.identifier", &v.identifier), ("values.quantity", &v.quantity)] {
             c.words(path, list);
         }
-        c.patterns("values.dates", &v.dates);
+        // Joined with the dates of every other pack, whose groups may have the same names.
+        for (i, p) in c.patterns("values.dates", &v.dates).iter().enumerate() {
+            if Regex::new(p).is_ok_and(|re| re.capture_names().flatten().next().is_some()) {
+                c.err(format!("values.dates[{i}]"), "a date pattern takes no named groups: it is joined with those of the other packs");
+            }
+        }
         for k in v.numbers.keys().chain(file.time.numbers.keys()).filter(|k| k.trim().is_empty()) {
             c.err("values.numbers", format!("an empty number word ({k:?})"));
         }
@@ -730,6 +759,7 @@ impl Pack {
             instruction,
             event,
             relationship,
+            defines,
             time,
             query,
             injection,
@@ -749,7 +779,7 @@ impl Pack {
     fn compile_time(c: &mut Check, t: &Time) -> TimeRules {
         let anchored = |c: &mut Check, path: &str, list: &[String]| -> Option<Regex> {
             let ok = c.patterns(path, list);
-            (!ok.is_empty()).then(|| Regex::new(&format!("(?i)^(?:{})$", ok.join("|"))).ok()).flatten()
+            c.joined(path, &ok, |all| format!("(?i)^(?:{all})$"))
         };
         let mut units = vec![];
         let mut unit_forms: Vec<String> = vec![];
@@ -798,8 +828,9 @@ impl Pack {
         let suffixes = c.patterns("time.number_suffixes", &t.number_suffixes);
         let date_like = {
             let ordinal = if suffixes.is_empty() { String::new() } else { format!(r"|\d{{1,2}}(?:{})", suffixes.join("|")) };
-            Regex::new(&format!(r"(?i)^(?:(?:19|20)\d{{2}}(?:[-/]\d{{1,2}}){{0,2}}|\d{{1,2}}[-/]\d{{1,2}}(?:[-/]\d{{2,4}})?{ordinal}|\d+(?:k|m|h|d|y|kg|km|mi|min|ms|gb|mb|x|%))$"))
-                .ok()
+            let own = r"(?:19|20)\d{2}(?:[-/]\d{1,2}){0,2}|\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?";
+            let whole = format!(r"{own}{ordinal}|\d+(?:k|m|h|d|y|kg|km|mi|min|ms|gb|mb|x|%)");
+            c.joined("time.number_suffixes", &[whole], |all| format!("(?i)^(?:{all})$"))
         };
         TimeRules {
             numbers: t.numbers.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect(),
@@ -838,13 +869,24 @@ impl Pack {
         let clause = c.patterns("query.clause", &q.clause);
         let lead = c.patterns("query.lead", &q.lead);
         let article = c.patterns("query.article", &q.article);
+        let list = c.word_group("query.list", &q.list);
+        let clause = c.joined("query.clause", &clause, |all| format!(r"(?i)\s+(?:{all})\s+"));
+        let lead = c.joined("query.lead", &lead, |all| format!(r"(?i)^(?:{all})\b\s*"));
         QueryRules {
             or,
             or_not: q.or_not.clone(),
             between,
-            clause: (!clause.is_empty()).then(|| Regex::new(&format!(r"(?i)\s+(?:{})\s+", clause.join("|"))).ok()).flatten(),
-            lead: (!lead.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\b\s*", lead.join("|"))).ok()).flatten(),
-            article: (!article.is_empty()).then(|| Regex::new(&format!(r"(?i)^(?:{})\s+", article.join("|"))).ok()).flatten(),
+            clause,
+            lead,
+            article: {
+                // An article written as one with its noun ("l'azienda", "il-kelb") has no space
+                // after it.
+                let (joined, apart): (Vec<String>, Vec<String>) = article.into_iter().partition(|a| JOINED.iter().any(|end| a.ends_with(end)));
+                let forms: Vec<String> =
+                    [(apart, r"\s+"), (joined, r"\s*")].iter().filter(|(l, _)| !l.is_empty()).map(|(l, after)| format!("(?:{}){after}", l.join("|"))).collect();
+                c.joined("query.article", &forms, |all| format!("(?i)^(?:{all})"))
+            },
+            list,
         }
     }
 
@@ -1217,6 +1259,18 @@ mod tests {
         // A pattern that matches everything.
         let e = Pack::parse(&minimal("[injection]\noverride = [\"(?:ignore)?\"]"), "x.toml").unwrap_err();
         assert!(e.to_string().contains("matches empty text"), "{e}");
+        // Valid one by one and not together: refused, not a rule that is silently off.
+        for (section, list) in
+            [("query", "list"), ("query", "clause"), ("query", "lead"), ("query", "article"), ("relations", "defines"), ("time", "yesterday"), ("time", "number_suffixes")]
+        {
+            let e = Pack::parse(&minimal(&format!("[{section}]\n{list} = [\"(?P<n>how many)\", \"(?P<n>which)\"]")), "x.toml").unwrap_err();
+            assert!(e.to_string().contains(&format!("{section}.{list}: the patterns are not valid together")), "{e}");
+        }
+        let e = Pack::parse(&minimal("").replace("plan = [", "instruction = [\"(?P<n>never)\", \"(?P<n>always)\"]\nplan = ["), "x.toml").unwrap_err();
+        assert!(e.to_string().contains("statements.instruction: the patterns are not valid together"), "{e}");
+        // Dates are joined over all packs: one name in two packs would stop the start.
+        let e = Pack::parse(&minimal("[values]\ndates = [\"(?P<n>monday)\"]"), "x.toml").unwrap_err();
+        assert!(e.to_string().contains("values.dates[0]: a date pattern takes no named groups"), "{e}");
         // Wrong format, code, placeholder, list length.
         assert!(Pack::parse(&minimal("").replace("format = 1", "format = 2"), "x.toml").unwrap_err().to_string().contains("not supported"));
         assert!(Pack::parse(&minimal("").replace("\"xx\"", "\"English\""), "x.toml").unwrap_err().to_string().contains("not a language code"));

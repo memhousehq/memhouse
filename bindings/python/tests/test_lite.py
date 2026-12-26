@@ -84,10 +84,10 @@ def test_close(config):
         lite.request("GET", "/health")
 
 
-def test_closes_made_at_the_same_time_all_wait_for_the_workers(config, slow_embeddings):
-    lite = Lite(config=config)
-    # Not waited for: the answer comes at once, the first attempt fails, and a worker makes
-    # the next one.
+def test_closes_made_at_the_same_time_all_wait_for_the_workers(short_wait_config, slow_embeddings):
+    lite = Lite(config=short_wait_config)
+    # Not waited for: the answer comes at once, the first attempts fail, and a worker makes
+    # the one that is busy when close() is called.
     status, _ = call(lite, "POST", "/v1/remember", {"subject": "user:ada", "content": "Ada prefers tea over coffee"})
     assert status == 200
     assert slow_embeddings.arrived.wait(10)

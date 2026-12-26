@@ -46,6 +46,15 @@ const HELP: &[(&str, &str, &str)] = &[
     ("memhouse_enrich_tier_capped_total", "counter", "Extraction escalations held back by the tenant's share"),
     ("memhouse_gate_tier_total", "counter", "Statements by the classifier tier that decided them: rules, small, large"),
     ("memhouse_gate_tier_capped_total", "counter", "Large-model reads of the write gate refused by the tenant's cap"),
+    ("memhouse_usage_flush_total", "counter", "Flushes of the usage meter to the store by outcome (ok, error)"),
+    ("memhouse_usage_dropped_total", "counter", "Usage counts dropped because the meter was full while the store refused its flushes"),
+    ("memhouse_budget_tenants", "gauge", "Tenants by budget stage in the current period: soft, lowered, capped, quota (no tenant label)"),
+    ("memhouse_budget_refusals_total", "counter", "Model calls not made because a tenant's budget refused them, by purpose and tier"),
+    ("memhouse_budget_reservations_expired_total", "counter", "Budget reservations never settled and charged in full"),
+    ("memhouse_consolidation_backlog_records", "gauge", "Old episodic records due for a summary that have none (PERF-12)"),
+    ("memhouse_consolidation_lag_seconds", "gauge", "How long the oldest record of the consolidation backlog has been due"),
+    ("memhouse_consolidation_batches_total", "counter", "Consolidation batches by outcome: stored, outrun, refused, deferred, failed"),
+    ("memhouse_quota_refusals_total", "counter", "Writes refused at a tenant's storage quota"),
     ("memhouse_build_info", "gauge", "Build and API versions"),
 ];
 

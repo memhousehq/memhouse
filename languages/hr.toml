@@ -191,6 +191,7 @@ people = [
   "prijatelji", "kolega", "kolegica", "šef", "šefica", "tim", "susjed", "susjeda", "rođak", "ujak",
   "stric", "teta", "baka", "djed", "djevojka", "dečko", "pas", "psa", "mačka", "mačke", "ljubimac",
 ]
+defines = ["znači", "označava", "je", "su"]
 
 [values]
 stop = [
@@ -332,6 +333,11 @@ year = ["godin(?:a|e|u|i|ama)"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "koliko", "ukupno", "sv[ei]\\s+(?:moj[ei]|naš[ei])", "svih", "kojih", "nabroji",
+  "^koj[ei]\\s+su", "^koje\\s+(?:(?:sam|si|smo|ste)\\s+)?\\p{L}+(?:ove|eve|ane|ene|ele|ice|ige)",
+]
 or = ["ili"]
 or_not = ["ili ne"]
 between = ["između\\s+(.+?)\\s+i\\s+(.+?)"]

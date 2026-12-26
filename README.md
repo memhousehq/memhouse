@@ -23,7 +23,7 @@ That's the whole setup. There are no API keys to obtain and no cloud account. Em
 |---|---|
 | **Easy** | One binary. `memhouse up` starts a managed Postgres in Docker, writes `~/.memhouse/config.toml`, downloads a small local embedding model and migrates the schema (about 15 seconds on a laptop). `memhouse connect <agent>` writes the agent's MCP config and verifies a real recall through it. |
 | **Governed** | Every write passes a deterministic write gate: secrets, card numbers, SSNs and IBANs are redacted before storage. Prompt-injection attempts are quarantined, never recalled. Writes, updates and deletions go into a hash-chained, tamper-evident audit log. Deletion removes the record, its cached embedding and every recall path, and is recorded in a deletion ledger. |
-| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 114 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
+| **Measurable** | `memhouse bench` runs LongMemEval and LoCoMo through the same engine your agents use, plus 127 governance checks. It reports confidence intervals, latency percentiles and published reference results side by side. |
 | **Connected** | [Context providers](docs/providers.md) keep memory in step with HubSpot, Zendesk, Salesforce and Shopify: a change there supersedes the old fact, a deletion there erases the subject here, and everything they pull is written as the provider's own principal through the same write gate. [Importers](docs/importers.md) bring memory over from Mem0 and Zep exports and chat logs and report what could not be mapped. The connectors are tested against mock accounts, not yet against real ones. |
 | **Multilingual** | The rules that read statements, questions and injection attempts are data: one [language pack](docs/languages.md) per language. Packs for the 24 official EU languages are built in (English is reviewed; the others are drafts with test sets), several can be enabled at once, and you can add your own. |
 | **Yours** | Plain Postgres (16+) with pgvector. Point it at your own database with `memhouse init --database-url ...`. Export everything as JSONL at any time. |
@@ -86,12 +86,12 @@ Docker is needed only for `memhouse up`. With your own Postgres, use `memhouse i
 
 | Agent | Command | What it writes |
 |---|---|---|
-| Claude Code | `memhouse connect claude-code` | `claude mcp add --scope user memhouse ...` (`--project` writes `.mcp.json` scope) |
+| Claude Code | `memhouse connect claude-code` | `claude mcp add --scope user memhouse ...` (`--project` writes `.mcp.json` scope, `--local` this repository for you alone) |
 | Claude Desktop | `memhouse connect claude-desktop` | `claude_desktop_config.json` |
 | Cursor | `memhouse connect cursor` | `~/.cursor/mcp.json` (`--project`: `.cursor/mcp.json`) |
 | VS Code (Copilot agent mode) | `memhouse connect vscode` | `.vscode/mcp.json` |
 | Windsurf | `memhouse connect windsurf` | `~/.codeium/windsurf/mcp_config.json` |
-| OpenAI Codex CLI | `memhouse connect codex` | `~/.codex/config.toml` |
+| OpenAI Codex CLI | `memhouse connect codex` | `~/.codex/config.toml` (`--project` and `--local`: `.codex/config.toml`) |
 | Gemini CLI | `memhouse connect gemini` | `~/.gemini/settings.json` |
 | Zed, Goose | `memhouse connect zed` / `goose` | prints the snippet |
 | Any HTTP MCP client (OpenAI Agents SDK, LangGraph, n8n…) | `memhouse connect http` | prints URL + bearer key for `memhouse serve` |
@@ -115,6 +115,10 @@ For a coding agent, `memhouse connect claude-code --hooks` (or `gemini --hooks`)
 file hooks: when the agent reads or edits a file, the memories linked to it are put in front of
 it, and a memory whose file changed is held back until it is checked
 ([docs/coding.md](docs/coding.md)).
+
+To use MemHouse in one repository only, for you alone, run `memhouse connect claude-code --local`
+(or `codex`) in it. With `--conversations` what you write and what the agent answers there is
+stored after every turn ([docs/coding.md](docs/coding.md#one-repository-for-you-alone)).
 
 The pre-v1 names (`memory_recall`, …) still work until 2027-11-02 ([deprecations](docs/api.md#deprecated-routes-and-tool-names)).
 
@@ -144,6 +148,7 @@ API v1 ([reference](docs/api.md), OpenAPI 3.1 at `/v1/openapi.json`, [stability 
 | GET | `/v1/memories/{id}` | one memory and its state |
 | GET | `/v1/subjects/{subject}/memories` | list, keyset-paged |
 | GET | `/v1/subjects`, `/v1/stats`, `/v1/audit` | browse and operate (preview) |
+| GET | `/v1/usage` | what the tenant and its agents used, what their model calls cost, and where its budget and storage quota stand (preview; [usage and budgets](docs/economics.md)) |
 | POST | `/v1/promote` | promote memories to another type (a working note to a fact), linked to its sources and audited |
 | POST | `/v1/code/touched`, `/v1/code/changed`, `/v1/code/revalidate` | memories linked to files: file-touched recall, staleness when a file changes, revalidation ([coding template](docs/coding.md)) |
 | GET | `/v1/subjects/{subject}/preferences` | the preferences that apply to the caller: user over team over org |
@@ -202,7 +207,7 @@ The validation tool is part of the binary. It drives the real engine through its
 
 ```bash
 memhouse bench list
-memhouse bench run --suite governance                       # 100 deterministic safety checks
+memhouse bench run --suite governance                       # deterministic safety checks
 memhouse bench download longmemeval-s                       # also: longmemeval-m, longmemeval-oracle, locomo
 memhouse bench run --dataset longmemeval-s                  # retrieval quality + latency, all 500 questions
 memhouse bench run --dataset longmemeval-s --stride 10      # 50-question stratified sample
@@ -230,10 +235,12 @@ On the harder 500-session LongMemEval_M split (470 of its 500 questions scored) 
 
 End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 
-| Benchmark | Answer model | MemHouse | Published (same answer model) | Enrichment cost |
+| Benchmark | Answer model | MemHouse | Published (same answer model unless noted) | Enrichment cost |
 |---|---|---|---|---|
-| LongMemEval_S, 500 q | GPT-4o | **88.6** | Mastra 84.2, Supermemory 81.6, Emergence 81.3, Zep 71.2 | about $1.90 for 23,838 sessions |
-| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+| LongMemEval_S, 500 q | GPT-4o | **88.6** (to be measured again, see below) | Chronos 92.6, Redis 86.5, Emergence 86.0 (internal system), Mastra 84.2, Supermemory 81.6, Emergence 81.3 (public code), Zep 71.2 | about $1.90 for 23,838 sessions |
+| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | EverMemOS 86.8, Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+
+The LongMemEval_S score will be measured again: the answer instructions of that run quoted details of four of its 500 questions as examples ([details](docs/benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)). Retrieval results use no answer instructions and are unaffected.
 
 Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00008 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
 
@@ -283,23 +290,26 @@ memhouse down                    # stop the container; data stays in the Docker 
 |---|---|
 | `memhouse-core` | Engine: types, config, write gate, ranking, templates and template packages, adapter traits |
 | `memhouse-store-postgres` | Postgres adapter: schema, single-statement hybrid recall, audit chain, deletion ledger |
-| `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat client for the benchmark |
+| `memhouse-store-sqlite` | The Lite profile's store: one SQLite file, FTS5 and an exact vector scan, backup and restore ([Lite](docs/lite.md)) |
+| `memhouse-models` | Local ONNX embedder and reranker, OpenAI-compatible embeddings, chat models for enrichment and the benchmark (OpenAI-compatible, Anthropic, [your own subscription](docs/subscriptions.md)) |
 | `memhouse-providers` | [Context providers](docs/providers.md): the sync engine and connectors for HubSpot, Zendesk, Salesforce and Shopify; [importers](docs/importers.md) for Mem0 and Zep exports and chat logs |
 | `memhouse-server` | REST API, MCP (stdio + HTTP), the [admin console](docs/console.md) |
+| `memhouse-conformance` | [Conformance kits](docs/conformance.md) for every adapter type, and the profile suite |
 | `memhouse-bench` | Datasets, runner, metrics, governance suite, reports |
 | `memhouse-cli` | The `memhouse` binary |
 
 ## Documentation
 
-[API](docs/api.md) · [Configuration](docs/configuration.md) · [Operations](docs/operations.md) ·
-[Governance and compliance](docs/governance.md) · [Policies](docs/policy.md) · [Languages](docs/languages.md) · [The coding template](docs/coding.md) · [The Lite profile](docs/lite.md) · [SDKs](docs/sdk.md) · [Conformance kits](docs/conformance.md) · [Development](docs/development.md) ·
-[Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
+- **Start:** [Install](docs/install.md) · [The Lite profile](docs/lite.md) · [The coding template](docs/coding.md) · [Admin console](docs/console.md)
+- **Use:** [API](docs/api.md) · [SDKs and framework adapters](docs/sdk.md) · [Memory types and scopes](docs/memory-types.md) · [Languages](docs/languages.md) · [Context providers](docs/providers.md) · [Importers](docs/importers.md) · [Template packages](docs/templates.md) · [Evaluation](docs/evaluation.md)
+- **Run:** [Configuration](docs/configuration.md) · [Operations](docs/operations.md) · [Enrichment on your own subscription](docs/subscriptions.md) · [Usage and budgets](docs/economics.md) · [Policies](docs/policy.md) · [Governance and compliance](docs/governance.md) · [Threat model](docs/threat-model.md) · [Verify a release](docs/security/supply-chain.md)
+- **Understand and extend:** [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Memory Format](docs/memory-format.md) · [Development](docs/development.md) · [Conformance kits](docs/conformance.md)
 
 The plan of record is [`docs/roadmap.md`](docs/roadmap.md).
 
 ## Licence
 
-Code: Apache-2.0 ([LICENSE](LICENSE)), except `ee/`, which is set aside for commercial features and
-holds no code yet ([ee/README.md](ee/README.md)). Documentation in `docs/`: CC BY 4.0 ([docs/LICENSE](docs/LICENSE)).
+Code: Apache-2.0 ([LICENSE](LICENSE)), except `ee/`, which holds commercial features and is in no
+release ([ee/README.md](ee/README.md)). Documentation in `docs/`: CC BY 4.0 ([docs/LICENSE](docs/LICENSE)).
 Every file names its licence in an `SPDX-License-Identifier` line. Contributions are signed off
 under the DCO; see [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md).

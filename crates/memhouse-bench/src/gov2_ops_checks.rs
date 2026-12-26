@@ -189,6 +189,13 @@ async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
 
     // A direct connection: not the service's pool, so nothing has set its session settings.
     let mut c = sqlx::PgConnection::connect(url).await?;
+    // One row of the consolidation table for every event of the subjects above, as the owner writes it.
+    sqlx::raw_sql(
+        "BEGIN; SELECT set_config('memhouse.scope', 'service', true); \
+         INSERT INTO mh_consolidation (tenant, source_id, subject, reason, at) SELECT tenant, id, subject, 'forgotten', now() FROM mh_memory WHERE subject LIKE 'rls:%'; COMMIT;",
+    )
+    .execute(&mut c)
+    .await?;
     let role = format!("mh_probe_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let other_role = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {role} NOLOGIN"))).execute(&mut c).await.is_ok();
     if other_role {
@@ -206,7 +213,19 @@ async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
     }
     let outcome = async {
         let mut problems = vec![];
-        let tables = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job", "mh_embed_cache", "mh_llm_cache"];
+        let tables = [
+            "mh_memory",
+            "mh_structured",
+            "mh_code_ref",
+            "mh_link",
+            "mh_recall",
+            "mh_intake",
+            "mh_request_key",
+            "mh_enrich_job",
+            "mh_consolidation",
+            "mh_embed_cache",
+            "mh_llm_cache",
+        ];
         let mut seen = 0i64;
         for t in tables {
             seen += sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {t}"))).fetch_one(&mut c).await?;
@@ -224,6 +243,11 @@ async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
         let (in_subject, outside): (i64, i64) = sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE subject <> 'rls:a') FROM mh_memory").fetch_one(&mut c).await?;
         if in_subject != 2 || outside != 0 {
             problems.push(format!("narrowed to one subject, a statement without a filter read {in_subject} rows (2 expected), {outside} of another subject"));
+        }
+        let marks: (i64, i64) =
+            sqlx::query_as("SELECT count(*), count(*) FILTER (WHERE tenant <> 'default' OR subject <> 'rls:a') FROM mh_consolidation").fetch_one(&mut c).await?;
+        if marks != (2, 0) {
+            problems.push(format!("narrowed to one subject, a statement read {} rows of the consolidation table (2 expected), {} of another subject or tenant", marks.0, marks.1));
         }
         // Writing another tenant's row is refused by the same policy.
         let insert = sqlx::query(
@@ -341,6 +365,14 @@ async fn service_as_bound_role(base: &Engine, url: &str, options: PgOptions) -> 
     let mut c = sqlx::PgConnection::connect(url).await?;
     let unset: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory").fetch_one(&mut c).await?;
     let _ = c.close().await;
+    // The consolidation job, whose table is behind the policies too (MEM-06).
+    let summarised = crate::consolidation_checks::under_row_level_security(base, url, options).await?;
+    if summarised != (1, 0, 0) {
+        problems.push(format!(
+            "bound by the policies: {} summaries after a consolidation pass, {} of a withdrawn source, {} changes to another tenant's records and links; expected 1, 0 and 0",
+            summarised.0, summarised.1, summarised.2
+        ));
+    }
     let subject = "rls:bound";
     let mut ids = vec![];
     for i in 0..3 {

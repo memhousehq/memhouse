@@ -206,6 +206,7 @@ people = [
   "vicino", "vicina", "cugino", "cugina", "zio", "zia", "nonna", "nonno", "fidanzato", "fidanzata",
   "ragazzo", "ragazza", "cane", "gatto", "animale",
 ]
+defines = ["significa", "significano", "indica", "è", "sono"]
 
 [values]
 stop = [
@@ -335,6 +336,10 @@ year = ["ann[oi]"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "quant[ie]", "in totale", "in tutto", "tutt[ie]\\s+(?:i|le|gli)", "quali", "elenca",
+]
 or = ["o", "oppure"]
 or_not = ["o no", "o meno"]
 between = ["(?:tra|fra)\\s+(.+?)\\s+ed?\\s+(.+?)"]
@@ -346,7 +351,8 @@ lead = [
 ]
 article = [
   "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "mio", "mia", "miei", "mie", "nostro",
-  "nostra", "quel", "quello", "quella", "questo", "questa",
+  "nostra", "quel", "quello", "quella", "questo", "questa", "l['’]", "un['’]", "quell['’]",
+  "quest['’]",
 ]
 
 # Injection phrases: text that reads as an instruction aimed at the agent (the gate quarantines it).

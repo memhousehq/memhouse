@@ -294,7 +294,7 @@ async fn round_trip(e: &Engine) -> anyhow::Result<Outcome> {
     .await?;
     let writes = cap.take();
     let mut statements = vec![];
-    for (query, probes) in [("what did Globex escalate", 1), ("what did Globex escalate two weeks ago", 2)] {
+    for (query, probes) in [("what did Globex escalate", 2), ("what did Globex escalate two weeks ago", 3)] {
         e.recall(RecallRequest { subject: Some(subj.into()), query: query.into(), actor: Some("agent:tracer".into()), ..Default::default() }).with_subscriber(sub()).await?;
         let spans = cap.take();
         let Some(root) = spans.iter().find(|s| s.name == "memhouse.recall") else {
@@ -407,6 +407,9 @@ fn holds(v: &str, w: &str) -> bool {
     static UUID: once_cell::sync::Lazy<regex::Regex> =
         once_cell::sync::Lazy::new(|| regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").expect("a valid pattern"));
     let v = UUID.replace_all(&v, "<id>").into_owned();
+    // So can the digits of a measured time (6.9431e-5 s): the probes are whole numbers.
+    static FRACTION: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| regex::Regex::new(r"[0-9]+\.[0-9]+(e-?[0-9]+)?").expect("a valid pattern"));
+    let v = FRACTION.replace_all(&v, "<n>").into_owned();
     v.match_indices(&w).any(|(i, _)| {
         let before = v[..i].chars().next_back().is_some_and(|c| c.is_ascii_digit());
         let after = v[i + w.len()..].chars().next().is_some_and(|c| c.is_ascii_digit());
@@ -632,6 +635,8 @@ mod tests {
         assert!(holds("Quillfeather7 renewed", "quillfeather"));
         assert!(holds("7Quillfeather renewed", "quillfeather"));
         assert!(!holds("0.000987666", "9876"));
+        assert!(!holds("6.9876e-5", "9876"));
+        assert!(holds("6.5 renewed at 9876.", "9876"));
         assert!(!holds("elapsed 19876 ms", "9876"));
         assert!(holds("19876 or 9876", "9876"));
         assert!(!holds("ids 01a1d4c3-631d-71d9-9876-69e5b6caf129,01a1d4c3-6304-70c7-88e7-594ee926a7dd", "9876"));

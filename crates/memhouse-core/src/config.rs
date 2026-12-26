@@ -35,6 +35,143 @@ pub struct Config {
     pub providers: ProvidersConfig,
     /// Template packages: the keys whose signatures are trusted, and the registry (G24).
     pub templates: TemplatesConfig,
+    /// The cost and value meter (ECON-01).
+    pub usage: UsageConfig,
+    /// Budgets and quotas of tenants: the defaults (ECON-06).
+    pub budgets: BudgetsConfig,
+    /// Summaries of old episodic memory, written by a scheduled job (MEM-06).
+    pub consolidation: ConsolidationConfig,
+    /// Variables that hold credentials of the configuration this one was made from
+    /// ([`Config::next_embedding`]) and that it no longer names itself. Not a setting.
+    #[serde(skip)]
+    pub other_credential_env: Vec<String>,
+}
+
+/// Consolidation of old episodic memory (G25; MEM-06, ECON-05): a scheduled job summarises
+/// events in batches; the events stay, and every summary names its own
+/// (`docs/consolidation.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConsolidationConfig {
+    /// Run the scheduled job in this process (`memhouse serve`). Off by default: it sends
+    /// stored content to `llm`.
+    pub enabled: bool,
+    /// The hours the job may run in, in UTC: `01:00-05:00`, also over midnight; empty for any
+    /// time.
+    pub window: String,
+    /// Seconds between two passes while the window is open.
+    pub interval_secs: u64,
+    /// How many days after it was stored an event is summarised.
+    pub min_age_days: u32,
+    /// The fewest events one summary is written for.
+    pub min_records: usize,
+    /// The most events one summary is written for (one model call).
+    pub batch_records: usize,
+    /// The most characters of events sent in one call. When even `min_records` events are
+    /// longer than this, each is cut to its share.
+    pub max_input_chars: usize,
+    /// The length a summary is asked to stay under, in characters. An answer more than twice
+    /// as long is not stored.
+    pub max_summary_chars: usize,
+    /// The model that writes the summaries. Keys left out of the table keep its defaults,
+    /// except where the events go and with which key, which have none: `base_url` must be
+    /// named to enable the job, and no key is sent unless `api_key_env` names one.
+    #[serde(deserialize_with = "consolidation_llm")]
+    pub llm: LlmConfig,
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        ConsolidationConfig {
+            enabled: false,
+            window: String::new(),
+            interval_secs: 900,
+            min_age_days: 90,
+            min_records: 5,
+            batch_records: 20,
+            max_input_chars: 24_000,
+            max_summary_chars: 1200,
+            llm: LlmConfig {
+                base_url: String::new(),
+                model: "qwen/qwen3.7-flash".into(),
+                api_key_env: None,
+                max_tokens: 1000,
+                extra: Some(serde_json::json!({ "reasoning": { "enabled": false } })),
+                ..LlmConfig::default()
+            },
+        }
+    }
+}
+
+/// The cost and value meter (G25, ECON-01): operations, model spend, recall tokens and the
+/// estimates, per tenant and principal, counted in memory and written to the store on an
+/// interval (`docs/economics.md`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageConfig {
+    /// Count operations, recall tokens and the estimates. Model spend is always counted,
+    /// and a tenant's budget is enforced either way.
+    pub enabled: bool,
+    /// Seconds between two flushes of a process's counts to the store. A process that dies
+    /// loses at most what it counted since its last flush.
+    pub flush_secs: u64,
+    /// The most distinct counters a process holds between two flushes. Past it (a store that
+    /// refuses flushes) new counters are dropped and counted in `memhouse_usage_dropped_total`.
+    pub max_pending: usize,
+    /// The most tokens one recall is estimated to have avoided.
+    pub avoided_tokens_cap: u64,
+    /// For a recall that names no session: how old a returned memory must be to count as
+    /// one the user would otherwise have had to state again, in seconds.
+    pub turn_min_age_secs: u64,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        UsageConfig { enabled: true, flush_secs: 10, max_pending: 20_000, avoided_tokens_cap: 4000, turn_min_age_secs: 1800 }
+    }
+}
+
+/// Budgets and quotas (G25, ECON-06): what applies to a tenant that has no budget of its own
+/// (`memhouse budget set` gives it one). At a cap the service defers consolidation, then
+/// stops using the large model, then calls no model; it never skips a governance step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BudgetsConfig {
+    /// Model spend a tenant may have per period, in USD; 0 = no limit.
+    pub spend_usd: f64,
+    /// The period: `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC.
+    pub period: crate::economics::PeriodKind,
+    /// The share of the budget, in percent, at which a warning is audited once per period
+    /// and deferrable work (consolidation) waits for the next period.
+    pub soft_pct: u32,
+    /// The share of the budget, in percent, at which the large model is no longer used.
+    /// Read as `soft_pct` when it is lower.
+    pub lower_tier_pct: u32,
+    /// Records a tenant may store; 0 = no limit.
+    pub max_records: u64,
+    /// Bytes of record content a tenant may store; 0 = no limit.
+    pub max_bytes: u64,
+    /// What is reserved for a model call whose price is not configured, in USD, and what
+    /// the budget charges for a call that reports tokens and no cost.
+    pub unpriced_call_usd: f64,
+    /// Seconds after which a reservation that was never settled (its process died) is
+    /// charged in full and removed.
+    pub reservation_timeout_secs: u64,
+}
+
+impl Default for BudgetsConfig {
+    fn default() -> Self {
+        BudgetsConfig {
+            spend_usd: 0.0,
+            period: Default::default(),
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            max_records: 0,
+            max_bytes: 0,
+            unpriced_call_usd: 0.01,
+            reservation_timeout_secs: 900,
+        }
+    }
 }
 
 /// Template packages (G24; TPL-01, TR-TPL-01, PK-06): whose signatures this installation
@@ -439,7 +576,29 @@ pub struct EmbeddingConfig {
     /// Prefix added to queries (some models need one, e.g. "search_query: ").
     pub query_prefix: Option<String>,
     pub passage_prefix: Option<String>,
+    /// The model to change to (`[embedding.next]`, INT-08): `memhouse reembed` embeds every memory
+    /// with it, and a server that has both answers with this one until the database is moved to
+    /// the next and with the next from then on, without a restart. Takes the same keys. None:
+    /// the model does not change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Box<EmbeddingConfig>>,
 }
+
+impl EmbeddingConfig {
+    /// Where the text to embed is sent, as scheme, host and port: the provider's own address
+    /// unless `base_url` says another. None for a local model, which sends nothing.
+    pub fn sends_text_to(&self) -> Option<String> {
+        if self.provider == "local" {
+            return None;
+        }
+        let url = self.base_url.as_deref().unwrap_or(OPENAI_BASE_URL);
+        // Without the rest of the URL, which may hold a credential.
+        Some(url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_else(|_| "the configured base_url".into()))
+    }
+}
+
+/// Where an API embedder without a `base_url` sends its requests.
+pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 impl Default for EmbeddingConfig {
     fn default() -> Self {
@@ -461,6 +620,7 @@ impl Default for EmbeddingConfig {
             sha256: Default::default(),
             query_prefix: Some("Represent this sentence for searching relevant passages: ".into()),
             passage_prefix: None,
+            next: None,
         }
     }
 }
@@ -521,6 +681,12 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// Extra JSON merged into every request body (e.g. `{"reasoning": {"enabled": false}}`).
     pub extra: Option<serde_json::Value>,
+    /// USD per million prompt tokens: the operator's own price for this model. With both
+    /// prices set, a call's cost is known when the provider reports none, and a tenant's
+    /// budget reserves the call's largest cost before it is made (ECON-06).
+    pub input_usd_per_mtok: Option<f64>,
+    /// USD per million completion tokens.
+    pub output_usd_per_mtok: Option<f64>,
     /// How a subscription provider is used; the API providers ignore it.
     #[serde(skip_serializing_if = "SubscriptionConfig::is_default")]
     pub subscription: SubscriptionConfig,
@@ -566,6 +732,8 @@ struct LlmTable {
     max_tokens: u32,
     temperature: f32,
     extra: Option<serde_json::Value>,
+    input_usd_per_mtok: Option<f64>,
+    output_usd_per_mtok: Option<f64>,
     subscription: SubscriptionConfig,
 }
 
@@ -580,6 +748,8 @@ impl Default for LlmTable {
             max_tokens: d.max_tokens,
             temperature: d.temperature,
             extra: d.extra,
+            input_usd_per_mtok: d.input_usd_per_mtok,
+            output_usd_per_mtok: d.output_usd_per_mtok,
             subscription: d.subscription,
         }
     }
@@ -600,6 +770,8 @@ impl From<LlmTable> for LlmConfig {
             max_tokens: t.max_tokens,
             temperature: t.temperature,
             extra: t.extra,
+            input_usd_per_mtok: t.input_usd_per_mtok,
+            output_usd_per_mtok: t.output_usd_per_mtok,
             subscription: t.subscription,
         }
     }
@@ -622,8 +794,59 @@ impl Default for LlmConfig {
             max_tokens: 512,
             temperature: 0.0,
             extra: None,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
             subscription: SubscriptionConfig::default(),
         }
+    }
+}
+
+/// Fields of a request whose cost the reservation cannot know: they name another model than the
+/// one the prices are for, replace the prompt, or make the provider add input of its own to it
+/// (tool definitions with their instructions, search results).
+const UNBOUNDED_FIELDS: [&str; 10] = ["model", "models", "messages", "system", "tools", "functions", "plugins", "web_search_options", "mcp_servers", "container"];
+
+impl LlmConfig {
+    /// ECON-06: with prices, spend never passes a tenant's cap. That needs a largest cost for
+    /// each call, so `extra` may neither take the limit off the answer, nor bring input that is
+    /// not known before the call, nor name a model the prices are not for.
+    pub fn check_priced(&self) -> anyhow::Result<()> {
+        if self.input_usd_per_mtok.is_none() || self.output_usd_per_mtok.is_none() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.answer_limit().is_some(),
+            "extra takes the token limit out of the request of a model with prices, so the largest cost of a call is unknown: set max_completion_tokens (or max_tokens) in extra to a number, or remove the prices"
+        );
+        if let Err(field) = self.added_input_bytes() {
+            anyhow::bail!("extra sets {field:?} for a model with prices, so the largest cost of a call is unknown: remove it, or remove the prices");
+        }
+        Ok(())
+    }
+
+    /// Bytes `extra` adds to a request: more than the tokens it can add, since a token is at
+    /// least a byte. An error names a field whose input cannot be bounded that way.
+    pub fn added_input_bytes(&self) -> Result<u32, &'static str> {
+        let Some(extra) = self.extra.as_ref() else { return Ok(0) };
+        match UNBOUNDED_FIELDS.iter().find(|f| extra.get(**f).is_some_and(|v| !v.is_null())) {
+            Some(field) => Err(field),
+            None => Ok(u32::try_from(extra.to_string().len()).unwrap_or(u32::MAX)),
+        }
+    }
+
+    /// The most completion tokens one request may bring back, after `extra` is merged into its
+    /// body: `extra` can replace `max_tokens`, set the newer `max_completion_tokens`, and ask for
+    /// several answers (`n`). None when the request carries no limit.
+    pub fn answer_limit(&self) -> Option<u32> {
+        let extra = |k: &str| self.extra.as_ref().and_then(|e| e.get(k));
+        let first = match extra("max_tokens") {
+            Some(v) => v.as_u64(),
+            None => Some(self.max_tokens as u64),
+        };
+        // With both, which one the provider obeys is its own affair: the larger is the bound.
+        let limit = first.max(extra("max_completion_tokens").and_then(|v| v.as_u64()))?;
+        let answers = extra("n").and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+        Some(u32::try_from(limit.saturating_mul(answers)).unwrap_or(u32::MAX))
     }
 }
 
@@ -706,6 +929,10 @@ fn overlay<'de, D: serde::Deserializer<'de>>(d: D, base: LlmConfig) -> Result<Ll
 
 fn intake_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
     overlay(d, IntakeConfig::default().large_llm)
+}
+
+fn consolidation_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
+    overlay(d, ConsolidationConfig::default().llm)
 }
 
 fn enrich_large_llm<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LlmConfig, D::Error> {
@@ -860,6 +1087,11 @@ pub struct MemoryConfig {
     /// demoting everything outside the window.
     pub window_top: usize,
     pub window_top_weight: f32,
+    /// Memories returned beyond `default_k` when the question asks for a count or a list ("how
+    /// many weddings did I attend"): its answer needs every instance, not the best match. Applies
+    /// only when the caller names no `k`, needs `query_analysis`, and never passes 200 in all.
+    /// 0 = off.
+    pub list_extra: usize,
     /// Lifetime of working memory when the write gives no `expires_at` (MEM-01).
     pub working_ttl_secs: u64,
     /// RRF weight of each sub-query probe (0 = off: on LongMemEval they added noise).
@@ -909,6 +1141,7 @@ impl Default for MemoryConfig {
             window_weight: 0.15,
             window_top: 3,
             window_top_weight: 1.0,
+            list_extra: 0,
             working_ttl_secs: 86_400,
             subquery_weight: 0.0,
             template: None,
@@ -1062,9 +1295,10 @@ impl Config {
     /// The environment variables this configuration reads credentials from, whatever their
     /// names: a program started for a subscription must not inherit them.
     pub fn credential_env(&self) -> Vec<String> {
-        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm)];
+        let llms = [self.llm.as_ref(), Some(&self.enrich.llm), Some(&self.enrich.large_llm), Some(&self.intake.llm), Some(&self.intake.large_llm), Some(&self.consolidation.llm)];
         let keys = llms.into_iter().flatten().filter_map(|l| l.api_key_env.clone());
-        keys.chain(self.embedding.api_key_env.clone()).chain(self.siem.otlp_headers_env.values().cloned()).collect()
+        let embedding = [Some(&self.embedding), self.embedding.next.as_deref()].into_iter().flatten().filter_map(|e| e.api_key_env.clone());
+        keys.chain(embedding).chain(self.siem.otlp_headers_env.values().cloned()).chain(self.other_credential_env.iter().cloned()).collect()
     }
 
     /// Load from `path` (or the default location). A missing file yields defaults.
@@ -1116,6 +1350,37 @@ impl Config {
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        let b = &self.budgets;
+        anyhow::ensure!(b.spend_usd.is_finite() && b.spend_usd >= 0.0, "budgets.spend_usd is 0 (no limit) or an amount in USD, not {}", b.spend_usd);
+        anyhow::ensure!(b.unpriced_call_usd.is_finite() && b.unpriced_call_usd > 0.0, "budgets.unpriced_call_usd is more than 0: a call without a price is never free");
+        anyhow::ensure!(b.soft_pct <= 100 && b.lower_tier_pct <= 100, "budgets.soft_pct and budgets.lower_tier_pct are percentages from 0 to 100");
+        anyhow::ensure!(b.reservation_timeout_secs >= 60, "budgets.reservation_timeout_secs is at least 60: a model call may take that long");
+        anyhow::ensure!(self.usage.flush_secs >= 1 && self.usage.max_pending >= 100, "usage.flush_secs is at least 1 and usage.max_pending at least 100");
+        let k = &self.consolidation;
+        crate::consolidation::Window::parse(&k.window)?;
+        anyhow::ensure!(k.interval_secs >= 1, "consolidation.interval_secs is at least 1");
+        anyhow::ensure!(
+            (2..=k.batch_records).contains(&k.min_records) && k.batch_records <= 200,
+            "consolidation.min_records is at least 2 and at most consolidation.batch_records, which is at most 200"
+        );
+        anyhow::ensure!(
+            k.max_input_chars >= 1000 && (100..=20_000).contains(&k.max_summary_chars),
+            "consolidation.max_input_chars is at least 1000 and consolidation.max_summary_chars between 100 and 20000"
+        );
+        for (table, m) in [
+            ("llm", self.llm.as_ref()),
+            ("intake.llm", Some(&self.intake.llm)),
+            ("intake.large_llm", Some(&self.intake.large_llm)),
+            ("enrich.llm", Some(&self.enrich.llm)),
+            ("enrich.large_llm", Some(&self.enrich.large_llm)),
+            ("consolidation.llm", Some(&self.consolidation.llm)),
+        ] {
+            let Some(m) = m else { continue };
+            for (key, v) in [("input_usd_per_mtok", m.input_usd_per_mtok), ("output_usd_per_mtok", m.output_usd_per_mtok)] {
+                anyhow::ensure!(v.is_none_or(|v| v.is_finite() && v >= 0.0), "{table}.{key} is a price in USD, 0 or more, not {}", v.unwrap_or_default());
+            }
+            m.check_priced().map_err(|e| anyhow::anyhow!("{table}: {e}"))?;
+        }
         for (name, llm) in [("intake.llm", &self.intake.llm), ("intake.large_llm", &self.intake.large_llm)] {
             anyhow::ensure!(
                 self.intake.classifier == ClassifierKind::Rules || !llm.is_subscription(),
@@ -1158,9 +1423,22 @@ impl Config {
         Ok(())
     }
 
+    /// This configuration after its change of embedding model: `[embedding.next]` as `[embedding]`.
+    pub fn next_embedding(&self) -> Option<Config> {
+        let next = self.embedding.next.as_deref()?;
+        let mut c = self.clone();
+        // The old model's key is still in the environment, and still a credential.
+        c.other_credential_env = self.credential_env();
+        c.embedding = EmbeddingConfig { next: None, ..next.clone() };
+        Some(c)
+    }
+
     /// The security baseline configuration can't lower (TR-CORE-05, AP-10): `secret` is always
     /// redacted, the injection screen is always on, tokens are short-lived.
     pub fn check_floor(&self) -> anyhow::Result<()> {
+        if self.embedding.next.as_ref().is_some_and(|n| n.next.is_some()) {
+            anyhow::bail!("embedding.next.next: a database changes to one model at a time");
+        }
         if !self.governance.redact.iter().any(|r| r == "secret") {
             anyhow::bail!("governance.redact must include \"secret\": credentials are always redacted (security baseline)");
         }
@@ -1293,6 +1571,26 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// Every key of the configuration is hidden from a program started for a subscription, the
+    /// next embedding model's too.
+    #[test]
+    fn credentials_are_named_wherever_they_are_configured() {
+        let cfg: Config = toml::from_str("[embedding]\napi_key_env = \"NOW_KEY\"\n\n[embedding.next]\napi_key_env = \"NEXT_KEY\"\n").unwrap();
+        let hidden = cfg.credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+        // Also once the next model is the only one: the old one's key is still in the environment.
+        let hidden = cfg.next_embedding().unwrap().credential_env();
+        assert!(["NOW_KEY", "NEXT_KEY"].iter().all(|k| hidden.iter().any(|h| h == k)), "{hidden:?}");
+    }
+
+    #[test]
+    fn an_embedding_model_says_where_text_goes() {
+        let to = |t: &str| toml::from_str::<EmbeddingConfig>(t).unwrap().sends_text_to();
+        assert_eq!(to("model = \"bge-small-en-v1.5\""), None);
+        assert_eq!(to("provider = \"openai\"").as_deref(), Some("https://api.openai.com"));
+        assert_eq!(to("provider = \"ollama\"\nbase_url = \"http://me:secret@gpu.internal:11434/v1?key=x\"").as_deref(), Some("http://gpu.internal:11434"));
+    }
+
     /// A subscription gets its own cheap model, never the API default's name.
     #[test]
     fn a_subscription_defaults_to_its_own_cheap_model() {
@@ -1319,6 +1617,21 @@ mod tests {
     }
 
     /// GOV-10: untrusted-source patterns match whole labels, with `*` for any run of characters.
+    /// The model to change to takes the keys of `[embedding]` with their own defaults, and is
+    /// not written where there is none.
+    #[test]
+    fn the_next_embedding_model_is_a_configuration_of_its_own() {
+        let cfg: Config = toml::from_str("[embedding]\nmodel = \"a\"\nquery_prefix = \"q: \"\n[embedding.next]\nmodel = \"b\"\ndim = 768\n").unwrap();
+        let next = cfg.next_embedding().unwrap();
+        assert_eq!((next.embedding.model.as_str(), next.embedding.dim), ("b", 768));
+        assert_eq!(next.embedding.query_prefix, EmbeddingConfig::default().query_prefix);
+        assert!(next.embedding.next.is_none() && next.check_floor().is_ok());
+        assert!(Config::default().next_embedding().is_none());
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("next"));
+        let twice: Config = toml::from_str("[embedding.next.next]\nmodel = \"c\"\n").unwrap();
+        assert!(twice.check_floor().unwrap_err().to_string().contains("one model at a time"));
+    }
+
     #[test]
     fn source_patterns_match_whole_labels() {
         for (pattern, source, matches) in [
@@ -1368,6 +1681,15 @@ mod tests {
     }
 
     /// A model table that sets one key keeps its tier's other defaults.
+    /// Stored events and a key go only where the operator said both go.
+    #[test]
+    fn consolidation_has_no_default_endpoint_or_key() {
+        let c: Config = toml::from_str("[consolidation]\nenabled = true\n[consolidation.llm]\nmodel = \"m\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.base_url.as_str(), c.consolidation.llm.api_key_env), ("", None));
+        let c: Config = toml::from_str("[consolidation.llm]\nbase_url = \"http://127.0.0.1:8080/v1\"\n").unwrap();
+        assert_eq!((c.consolidation.llm.api_key_env, c.consolidation.llm.max_tokens), (None, 1000));
+    }
+
     #[test]
     fn a_partial_large_model_table_keeps_the_tiers_defaults() {
         let cfg: Config = toml::from_str("[enrich.large_llm]\napi_key_env = \"MY_KEY\"\n\n[intake.large_llm]\nmodel = \"my-large\"\n").unwrap();
@@ -1383,6 +1705,32 @@ mod tests {
         // Left out altogether: the same defaults.
         let none: Config = toml::from_str("").unwrap();
         assert_eq!(none.enrich.large_llm.base_url, d.base_url);
+        let mut wrong = Config::default();
+        wrong.enrich.llm.output_usd_per_mtok = Some(-1.0);
+        assert!(wrong.check_ranges().unwrap_err().to_string().contains("enrich.llm.output_usd_per_mtok is a price in USD"));
+    }
+
+    #[test]
+    fn a_model_with_prices_has_a_limit_on_its_answers() {
+        let mut cfg = Config::default();
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null }));
+        cfg.check_ranges().unwrap();
+        cfg.enrich.llm.input_usd_per_mtok = Some(1.0);
+        cfg.enrich.llm.output_usd_per_mtok = Some(2.0);
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra takes the token limit out of the request"), "{err}");
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "max_tokens": null, "max_completion_tokens": 500 }));
+        cfg.check_ranges().unwrap();
+        // Nor may the request bring input the reservation does not know.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "tools": [{ "type": "web_search" }] }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"tools\""), "{err}");
+        // Nor may it go to another model than the one the prices are for.
+        cfg.enrich.llm.extra = Some(serde_json::json!({ "model": "dearer" }));
+        let err = cfg.check_ranges().unwrap_err().to_string();
+        assert!(err.contains("enrich.llm: extra sets \"model\""), "{err}");
+        cfg.enrich.llm.input_usd_per_mtok = None;
+        cfg.check_ranges().unwrap();
     }
 
     /// PROF-12: an empty file starts with authentication, redaction and the injection screen on.

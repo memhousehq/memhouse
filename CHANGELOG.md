@@ -421,3 +421,136 @@ path from 0.x data other than export and import.
     write and erased by a later replay or retention pass.
   - The governance suite has 114 checks (109 apply on Lite): `template_ships_starter_suite`
     is new.
+- Usage meter and tenant budgets (API 1.17.0, schema version 15; `docs/economics.md`).
+  - **Usage meter.** Per tenant, principal and hour: memory operations by kind and outcome,
+    model calls with their tokens and cost by purpose and tier, the tokens recall injected,
+    what the tenant stores, and two estimates (tokens and turns avoided) reported with their
+    inputs. Counted in memory and added to the database every `[usage] flush_secs`; a
+    process that dies loses at most that interval. It holds no content and no query text.
+    Read with `GET /v1/usage` (preview, `ops:read`) and `memhouse usage`. A model call that
+    reports tokens and no cost is counted as unpriced, never as free.
+  - **Budgets and quotas.** A tenant can have a model budget per period and quotas on the
+    records and content bytes it stores: `[budgets]` for the defaults, `memhouse budget set`
+    for a tenant's own, audited with who and why. As spend nears the cap, consolidation is
+    deferred, then the large model is not used, then no model is called: extraction jobs wait
+    for the next period with the reason on their row, the write gate's model classifier is
+    replaced by its rules.
+    No governance step is skipped at any budget state. At a storage quota new writes answer
+    `507 quota_exceeded`; reads and deletions work.
+  - **Every chat-model call is now made within its tenant's budget**: its largest cost is
+    reserved in the database before the call and settled after it, so spend stops at the cap
+    with several workers and processes. This also holds with no budget set (the spend is
+    counted), and adds two small database writes to each model call. A database error on
+    the way means no model call. Give each chat model its price with the new
+    `input_usd_per_mtok` and `output_usd_per_mtok` keys of a model table.
+  - **Changed.** The enrichment status has `deferred`: jobs a budget or quota put back, which
+    are no longer in `pending`. Facts extracted from now on carry
+    `metadata.source_tokens`, the size of the rounds they cite.
+  - The governance suite has 118 checks (113 apply on Lite): `usage_meter_accurate`,
+    `budget_spend_stops_at_cap`, `budget_never_skips_governance` and
+    `quota_refuses_writes_only` are new.
+- Consolidation of old events (schema version 16; `docs/consolidation.md`). Off by default.
+  - A scheduled job (`[consolidation]`, with an optional nightly window) writes one summary per
+    batch of a subject's events older than 90 days. The events stay as they are; a summary names
+    them, has exactly their labels, scope, session, source and user, and passes redaction and the
+    injection screen. A recall that returns both
+    places it ahead of the events it covers.
+  - A summary goes with the first of its sources that is deleted or purged, and is withdrawn at
+    once when one is revised, quarantined or relabelled. `memhouse consolidate rollback` takes one
+    back; `run`, `status` and `allow` are the other commands. A rollback is in the deletion ledger
+    with the events it keeps out, so a restore keeps them out as well (new row scopes that begin
+    with `consolidation-`).
+  - Its model calls are metered as `consolidation` and are the first to stop as a tenant's
+    budget runs out.
+  - **Changed.** `metadata.consolidation` with the server's own `record` value is dropped from a caller's write.
+  - The governance suite has 122 checks (117 apply on Lite): `consolidation_keeps_access`,
+    `consolidation_rollback_exact`, `consolidation_follows_deletion` and `consolidation_once` are
+    new.
+- The organisation's terms are used (`docs/memory-types.md`, "Taxonomic memory").
+  - A recall whose question names an approved `taxonomic` record returns its definition ahead of
+    the ranked memories, marked `"exact": true`: matched by name as whole words, without a model,
+    in the recalled subject and in the policy's org partition. At most 3 terms, and none when `k`
+    is 1.
+  - Fact extraction is told the names of the approved terms a conversation names, never their
+    definitions, and no term with a label or a scope. A conversation that names none is extracted
+    as before.
+  - A term's names are worked out when it is written, from `term` and `aliases` of a structured
+    record or from a definition ("ARR means ..."), in every built-in language, and kept in
+    `metadata.memhouse_term_names_v16`. **Terms written before this version have none: revise them once.**
+  - Language packs have a new optional list, `relations.defines`, and an article in `query.article`
+    may be one that is joined to its noun (`l'`, `il-`).
+  - The governance suite has 124 checks (119 apply on Lite): `terms_only_when_approved` and
+    `terms_keep_access` are new. A store needs the `terms` probe of `search_many`
+    (`terms_a_text_names` in the conformance kit).
+- `memhouse bench run --consolidate` asks a dataset's questions a second time once its rounds
+  have summaries, and reports both side by side ([docs/benchmarks.md](docs/benchmarks.md)).
+- The embedding model can be changed without a restart and without refusing recalls
+  ([docs/operations.md](docs/operations.md#changing-the-embedding-model)):
+  - Name the new model in `[embedding.next]`. A process that has it takes over with it by itself
+    when `memhouse reembed` has switched the database. A recall that is running at that moment is
+    done again with the new model in the time its `recall_timeout_ms` has left; without enough of
+    it the recall answers empty, flagged `degraded`.
+  - `memhouse reembed` first replays the tenants' evaluation suites with both models and refuses
+    a model that does worse than `[eval]` allows (`--force` to go on), audited as `embedding.gate`.
+    With a remote model it names the address the suites are sent to and asks first; `--dry-run`
+    embeds and sends nothing.
+  - On Postgres a re-embedding no longer holds back recalls behind a long reader.
+  - **Fixed: `[embedding] passage_prefix` was not put before the text of new memories**, only
+    before that of re-embedded ones, so the two did not compare as they should. The default
+    model has no passage prefix and is not affected. A database that uses one should be
+    re-embedded once: without the prefix, then with it.
+  - `memhouse bench guard --next-model` judges the model in `[embedding.next]` by the default
+    model's baselines. A plain guard always runs the default model.
+  - A queued write, a session or old events that are erased while they are being processed are in
+    no later request to a remote embedder, or to the model of the write gate, of extraction or of
+    consolidation. A call given up before its first request is counted as refused, not as failed.
+  - An explanation of a recall that another process has erased is no longer given out from this
+    process's memory.
+  - Clients of remote models follow no redirect: the text goes to the configured address or
+    nowhere. Set `base_url` to the final address if yours redirects.
+  - The governance suite has 126 checks (121 apply on Lite): `reembed_under_load` and
+    `reembed_gate` are new.
+- Language packs have a new optional list, `query.list`: what makes a question ask for a count or
+  a list. `memhouse bench run --evidence` compares, without a model, the ways to give such a
+  question more excerpts. With `[memory] list_extra` (`ranking.list_extra` in a policy, 0 to 100,
+  off by default) a recall that names no `k` returns that many more memories for such a
+  question. `memhouse recall` without `-k` now takes the policy's `default_k` too, where it
+  always asked for 10.
+- A language pack whose patterns are valid one by one but not joined (two groups of one name) is
+  refused with the name of the list; the rule was silently off before. The service does not start
+  with a refused pack, so run `memhouse lang check` of this version on packs of your own before
+  you upgrade.
+- `memhouse up --template <name>` run again on an existing configuration keeps an edited
+  `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
+  without a subject then went to `repo:default`. The `redact` list gains the template's
+  categories and loses none, also when the template changes.
+- Policy layers (schema version 17): a policy per team and per agent over the tenant's (POL-06) is the
+  first commercial feature, in [`ee/`](ee/docs/policy-layers.md). It is in no release; what the open
+  source build has of it:
+  - An activation of a policy names its layer. A tenant with a team or agent layer active is refused
+    (`403 forbidden`) by a build that can't apply it, never served without it;
+    `memhouse policy drop-layers` turns the layers off. Until then that build does not change the tenant's
+    policy either. Stop processes of older versions before the first layer is approved
+    ([upgrades](docs/operations.md#upgrades)).
+  - An approval, a rollback and a proposal of a policy are one transaction with their audit events.
+  - A queued write that is longer than a limit lowered since it was queued is rejected by the worker.
+    The metadata key `rejected_for` is the engine's own: one a caller sends is dropped.
+  - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
+    let a program built on these crates add routes, a command and the merging of layers.
+  - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.
+- `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
+  Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
+  `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key
+  of its own, so connecting a second repository does not end the first one's. An earlier key ends only once
+  a new configuration took its place: `--print` and a failed `connect` end none. A `--project`
+  connection has a key of its own too; the one an earlier version made for it stays valid until
+  `memhouse key revoke`. Files that get a key are made readable by the user alone. `codex --project`
+  writes the project's `.codex/config.toml`; it wrote the user's before.
+- `memhouse connect claude-code|codex --local --conversations` installs two hooks that send what
+  the user writes and what the agent answers to `ingest` after every turn, so that enrichment has
+  conversations to work on. Off unless asked for.
+- `memhouse up` and `init` print the address the configuration binds instead of always port 7077,
+  and `connect http` prints one a client can reach when the server binds a wildcard address.
+  `connect codex --print` and `connect goose` include the environment (configuration and key)
+  without which the printed server could not start. Every connection names `MEMHOUSE_HOME` when
+  it is set, so that an agent started elsewhere reaches the same installation.

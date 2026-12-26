@@ -222,6 +222,7 @@ people = [
   "setä", "eno", "täti", "isoäiti", "mummo", "isoisä", "ukki", "tyttöystävä", "poikaystävä",
   "koira", "koiran", "kissa", "kissan", "lemmikki",
 ]
+defines = ["tarkoittaa", "tarkoittavat", "on", "ovat"]
 
 [values]
 stop = [
@@ -360,6 +361,11 @@ year = ["vuo(?:si|tta|den|nna|sien|sina|dessa)"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "kuinka\\s+mon\\p{L}+", "montako", "yhteensä", "kaik(?:ki|kia|issa|ista)", "mitkä", "ketkä",
+  "missä\\s+kaikissa", "luettele",
+]
 or = ["tai", "vai"]
 or_not = ["vai ei", "tai ei"]
 # "A:n ja B:n välillä": the postposition follows, so each side is one word.

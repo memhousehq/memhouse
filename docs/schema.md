@@ -2,10 +2,10 @@
 # Logical schema v2
 
 This is the data model every MemHouse store holds, independent of how a store lays it out
-(TR-CORE-04). The Postgres store maps it to the tables at the end; the Lite store (G16) will map
+(TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **14** (`mh_meta.schema_version`). Version 1 to 13 databases upgrade in place on
+Schema version **17** (`mh_meta.schema_version`). Version 1 to 16 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -24,7 +24,10 @@ opened by one build at a time, and an older build refuses a newer file. Version 
 three new tables, none of them memory. Version 13 added
 [context providers and their external-id map](#provider-and-external-id-map): two new tables,
 neither of them memory. Version 14 added [template installs](#template-install): one new
-table, which is not memory.
+table, which is not memory. Version 15 added the
+[usage meter and tenant budgets](#usage-meter-and-budgets): five new tables, none of them
+memory, and the reason an extraction job waits, one nullable column. Version 16 added the
+[consolidation links](#consolidation-links): one new table and two triggers.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -116,16 +119,18 @@ Not in the logical record, but kept by the store with each vector: `embedder` (m
 The engine's keys in `metadata`: `statement` and `route` (what the gate read and where it routed
 the record), `held` (`plan`, `speculation` or `signal`: why a candidate is held) and `signals`
 (how often a held signal was seen), `duplicate_of`, `supersedes_because`, `confirmed_by`,
-`derived` with `source_ids` (an extracted fact and the rounds it came from), `promoted_from`
+`derived` with `source_ids` (an extracted fact and the rounds it came from) and `source_tokens`
+(the size of those rounds), `memhouse_term_names_v16` (the names of a
+[term](memory-types.md#taxonomic-memory)), `consolidation` (`sources`, `from`, `to`: the record is a
+[summary](consolidation.md) of its `source_ids`), `promoted_from`
 with `promoted_from_kinds` and `promotion_reason` (a promoted record's sources, MEM-05),
 `pref_key` (a keyed preference's key), `ttl` (`session`: working memory that lives as long as
 its session), `quarantine_reasons`, and `commitment` on a
 [commitment held until fulfilled](policy.md#commitments-held-until-fulfilled): `held`,
 `due_at`, `ref`, and after the fact `fulfilled_at` and `fulfilled_by`, `expired_at`,
 `expired_reason` and `cancelled_by`, `reopened_at` (with `held: "commitment"` while it is
-open). A write can't set `promoted_from`, `held`, `signals` or `pref_key` itself, and of
-`commitment` only `due_at` and `ref`. No column or table was added for it (the schema stays at
-version 15): the due date is a text of one fixed form in the metadata, compared inside the
+open). A write can't set `promoted_from`, `source_tokens`, `consolidation`, `held`, `signals` or `pref_key` itself, and of
+`commitment` only `due_at` and `ref`. No column or table was added for it: the due date is a text of one fixed form in the metadata, compared inside the
 statement.
 
 ### Lifecycle (CORE-02)
@@ -223,8 +228,12 @@ The specs a compiled policy comes from, their approval and their activations are
 
 `{tenant, key, subject, operation, request_hash, response, created_at}`. A write with a key that
 was seen before returns the stored response if the request is the same, and fails if it differs
-(CORE-06). Erasing the subject removes its keys. Exactly-once under concurrent repeats of the same
-key arrives with the intake queue (G10).
+(CORE-06). Erasing the subject removes its keys. The key is recorded once the write is queued, so of
+two repeats sent at the same moment both can be queued; the second is then checked for
+duplicates like any other write, so repeats sent at the same moment are not guaranteed to have one
+effect. One case where it shows: two of the same inferred preference count as two signals, which
+is enough to commit it at the default `[intake] preference_signals = 2`. Send a repeat after the
+first request has ended.
 
 ## Session
 
@@ -363,6 +372,104 @@ and as with every version an older build refuses a database a newer one has open
 drain the older build, start the new one (it brings the schema to version 14), then the
 rest. To go back, restore the backup taken before the upgrade.
 
+## Usage meter and budgets
+
+Added in version 15 (G25; ECON-01, ECON-06). Not memory: numbers about a tenant, with no
+content and no query text. None of it is exported in the Memory Format; all of it moves with
+`memhouse migrate` and goes when its tenant is erased. How they are used is in
+[economics.md](economics.md).
+
+- **Usage row** `{tenant, principal, bucket, metric, name, detail, value}`: one counter of the
+  meter for one hour (`bucket` is the start of the hour, UTC). `metric` is what is counted
+  (`op`, `model.calls`, `model.input_tokens`, `model.output_tokens`, `model.cost_micro_usd`,
+  `model.unpriced_calls`, `model.failed_calls`, `model.refused_calls`, `recall.count`,
+  `recall.tokens_injected`, `recall.source_tokens`, `recall.tokens_avoided_est`,
+  `recall.avoided_capped`, `recall.turns_avoided_est`); `name` and `detail` are the operation
+  and its outcome, or a model call's purpose and tier, and are empty for the recall counters,
+  which have no further dimension. `principal` is who asked, or the name of the background
+  work (`enrich`). A flush **adds** to `value` (`value = value + delta`), so the rows are the
+  sum of what every process counted.
+- **Storage sample** `{tenant, bucket, records, bytes, sampled_at}`: what the tenant stored
+  when the meter was flushed (at most every five minutes), the latest sample of each hour. `bytes` is the content of its
+  records, not the size of the database.
+- **Tenant budget** `{tenant, spend_mode, spend_cap_micro_usd, records_mode, records_cap,
+  bytes_mode, bytes_cap, updated_at, updated_by, reason}`: the limits an operator gave the
+  tenant. A limit's mode is `default` (the deployment's `[budgets]`), `unlimited` or `capped`,
+  and it has a cap exactly when it is `capped` (a check constraint in both stores): "no limit"
+  is a mode of its own, never a missing or zero cap. A stored mode a build does not know is an
+  error when the row is read, not "no limit". One row per tenant; its history is the audit
+  log (`budget.set`, with the limits before and after).
+- **Budget period** `{tenant, period_start, period_end, spent_micro_usd, expired_micro_usd,
+  calls, unpriced_calls, failed_calls, refused_calls, soft_at, deferred_at, lowered_at,
+  capped_at, quota_at}`: the tenant's model spend in one period, the counter its cap is
+  enforced against. `expired_micro_usd` is the part of `spent_micro_usd` that is reservations
+  never settled. Each `*_at` is when a stage was first reached in the period (the soft
+  threshold, deferrable work refused, the large model refused, a call refused at the cap, a
+  write refused at the storage quota); each is set once, with its audit event in the same
+  transaction, and cleared by a change of the tenant's budget.
+- **Budget reservation** `{id, tenant, period_start, amount_micro_usd, purpose, created_at,
+  expires_at, lapsed_at}`: the largest cost of a model call in flight. Removed when the call
+  settles. Once `expires_at` has passed it is charged in full to its period and marked with
+  `lapsed_at`: no longer open, but kept for a day, so that a settlement that comes late can
+  replace that charge by the real cost.
+- **`deferred_reason`** on an extraction job (`mh_enrich_job`): why the tenant's budget or
+  storage quota put the job back to wait. Set when it is put back, cleared when it is claimed
+  again; a pending job that has one is counted as `deferred`, not `pending`.
+
+A reservation is one transaction: the store locks the tenant's period row (`FOR UPDATE` on
+Postgres, the file's write lock on SQLite), reads the tenant's budget, the period's spend and
+its open reservations, decides, and writes the reservation, the refusal count and any new
+mark with its audit event, or nothing. A budget change is one transaction too: the budget as
+it is, the new one, its audit event and the cleared marks.
+
+Version 15 changes no column of a record. The change is expand-only, and as with every
+version an older build refuses a database a newer one has opened: stop or drain the older
+build, start the new one (it brings the schema to version 15), then the rest. To go back,
+restore the backup taken before the upgrade.
+
+## Consolidation links
+
+Added in version 16 (G25; MEM-06). Which event has which [summary](consolidation.md).
+
+- **Consolidation row** `{tenant, source_id, subject, summary_id, reason, by_whom, at}`, one per
+  event: either `summary_id`, the summary that covers the event, or `reason`, why it is kept out
+  (`rolled_back`, `forgotten`, `refused`, `unusable`), never both (a check constraint in both
+  stores). The primary key on tenant and event is what makes a second summary impossible. The rows
+  of a summary are written with it, from its `source_ids`, also by an import. They are not
+  exported; they move with `memhouse migrate` and go with their event, subject or tenant.
+- **A partial index on the memory table** over withdrawn summaries, by the mark in their
+  metadata, for the sweep that removes them.
+- **Two triggers on the memory table**, for episodic records only. When a record is deleted, its
+  rows go. When a source's `status`, `labels`, `valid_to`, `expires_at` or `stale_since` changes,
+  the summary that covers it stops being recalled in the same transaction (`committed` and
+  `candidate` become `expired`, `quarantined` becomes `rejected`). They are triggers so that no path that changes a
+  record, present or future, can forget to.
+
+Version 16 adds no column to a record and rewrites none. What tells a summary from an ordinary
+record is `metadata.consolidation.record`, with the value `memhouse-summary-v16`, which no older
+build wrote: an older record that uses the key `consolidation` for something of its own, already in
+the database or in an archive imported later, stays an ordinary record. The change is expand-only, and as with every version an
+older build refuses a database a newer one has opened: stop or drain the older build, start the
+new one, then the rest. To go back, restore the backup taken before the upgrade.
+
+## Policy layers
+
+Added in version 17 (G24; POL-06). An activation of a policy version belongs to a **layer**:
+`mh_policy_activation.layer` is empty for the tenant-wide policy, which is every activation from
+before, and `team:<id>` or `agent:<id>` for the policy of a team or an agent. A version runs only in
+the layer its spec names in `scope`, and each layer has its own last activation. The open source build
+runs the tenant-wide policy alone, and refuses the requests of a tenant with another layer active
+([policy.md](policy.md#limits-of-v1)).
+
+Version 17 adds that one column, with its default, and an index of the `memory.reject` audit events
+by record (the lookup by content hash asks it whether a rejected record was rejected only because the
+policy had changed while the write was queued), and changes no record. The change is
+expand-only, and as with every version an older build refuses a database a newer one has opened:
+stop or drain the older build, start the new one, then the rest. A process of an older build that was
+left running reads the newest activation as the tenant's policy, whatever its layer: stop it before
+the first layer is approved. To go back, restore the backup taken
+before the upgrade.
+
 ## Postgres mapping
 
 | Logical | Postgres |
@@ -379,10 +486,13 @@ rest. To go back, restore the backup taken before the upgrade.
 | Legal holds, deletion requests, job runs (v12, not exported) | `mh_legal_hold`, `mh_deletion_request`, `mh_job_run` (a partial unique index keeps one unfinished run per tenant and job) |
 | Monthly partitions (v12, optional) | with `[database] episodic_partitions`: `mh_memory` partitioned by list on `epart`; `mh_memory_rest` (the table as it was: rows without a month) and `mh_memory_e<YYYYMM>` per month of episodic memory, each with its own primary key on `id`. The foreign keys of `mh_structured`, `mh_code_ref` and `mh_link` are replaced by the trigger `mh_memory_children`, which deletes them with their record |
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |
+| Context providers (v13, not exported) | `mh_provider` (settings, cursor, state, schedule and lease), `mh_external_id` (which record holds which fact of which outside object) |
+| Usage meter and budgets (v15, not exported) | `mh_usage` (primary key: tenant, principal, bucket, metric, name, detail; `mh_usage_tenant_bucket_idx`), `mh_usage_storage` (tenant, bucket), `mh_tenant_budget` (tenant), `mh_budget_period` (tenant, period_start), `mh_budget_reservation` (id; indexes on tenant and period, and on `expires_at`); `mh_enrich_job.deferred_reason` (`text`, nullable). Amounts are `bigint` micro-USD. Not under row-level security: they hold no content, and the service reads them across tenants for the stage counts |
+| Consolidation links (v16, not exported) | `mh_consolidation` (primary key: tenant, source_id; an index on `summary_id`); the triggers `mh_memory_consolidation_ad` (after delete) and `mh_memory_consolidation_au` (after update) on `mh_memory`. No foreign key: with monthly partitions the memory table has no key to refer to |
 | Template installs (v14, not exported) | `mh_template_install` (the partial unique index `mh_template_install_active_idx` keeps one active install per tenant; `suites` and `settings` are `jsonb`) |
 | Small durable state (v12) | `mh_meta` keys `state.*`: the installation's id, the SIEM export's cursors and lease |
 | Recall explanations (v4, not exported) | `mh_recall` (id, tenant, subject, principal, acting user, time, the recall record as JSON); erased with the subject, tenant or user, purged after `explanation_retention_days` |
-| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom; a trigger refuses a version that is not approved) |
+| Policy specs (v5, not exported) | `mh_policy_spec` (tenant, version, spec as JSON, status `proposed` or `approved`, proposer, approver), `mh_policy_activation` (which version, or the default, runs from when, by whom, and since v17 in which `layer`: empty for the tenant-wide policy; a trigger refuses a version that is not approved) |
 | Intake queue (v6, not exported) | `mh_intake` (the proposal's id, a `seq` for per-subject order, tenant, subject, record ids, writer, user, source and scope for erasure, `status` `pending`, `running`, `done` or `dead`, attempts, lease, the redacted proposal as JSON until it is stored, its outcome, error, embedder with the same guard trigger as `mh_memory`); erased with the subject or tenant, by user, agent or source, pruned after `intake.keep_done_secs` |
 | Evaluation (v8, not exported) | `mh_eval_suite` (tenant, name, hash, the suite as JSON, who added it) and `mh_eval_run` (id, tenant, suite, suite hash, policy version, trigger, the run as JSON: counts, metrics, per-conversation counts, record outcomes, engine fingerprint); erased with the tenant ([evaluation.md](evaluation.md)) |
 | Grants (v7, not exported) | `mh_grant` (id, tenant, grantor and grantee agents, subject pattern, kinds, who created it, expiry, revocation); erased with the tenant. v7 also adds two partial indexes on `mh_memory`: on `metadata -> 'promoted_from'` (what was promoted from a record) and on `(tenant, subject, scope_session)` (a session's records) |

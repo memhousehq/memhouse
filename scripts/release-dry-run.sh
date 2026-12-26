@@ -134,6 +134,9 @@ if runs sbom; then
   if [ -n "$IMAGE_TAR" ]; then scripts/release/sbom.sh image "$IMAGE_TAR" "$OUT"; fi
 fi
 
+step "nothing from ee/ in the artefacts"
+scripts/release/open_source_only.py "$OUT"
+
 step "checksums"
 scripts/release/checksums.sh "$OUT"
 (cd "$OUT" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --quiet SHA256SUMS; else shasum -a 256 -c SHA256SUMS >/dev/null; fi)

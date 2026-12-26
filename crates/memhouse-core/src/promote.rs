@@ -24,9 +24,11 @@ impl Engine {
     }
 
     pub(crate) async fn promote_with(&self, req: PromoteRequest, entry: Entry) -> anyhow::Result<RememberResult> {
-        let policy = crate::engine::retryable(self.policy_for(&self.tenant(&req.tenant)).await)?;
+        let tenant = self.tenant(&req.tenant);
+        let policy = crate::engine::retryable(self.policy_for_actor(&tenant, req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.promote", &policy, &req.actor, &None);
-        crate::engine::retryable(self.traced("promote", span, self.promote_untraced(req, entry, &policy)).await)
+        let actor = req.actor.clone();
+        crate::engine::retryable(self.traced("promote", (&tenant, &actor), span, self.promote_untraced(req, entry, &policy)).await)
     }
 
     /// The source records of a promotion, in the order named: all there, of one subject,
@@ -95,6 +97,8 @@ impl Engine {
             None if sources.len() == 1 => sources[0].content.clone(),
             None => return Err(error::invalid("a promotion of several records needs the content of the promoted memory")),
         };
+        // A promotion writes a new record: the storage quota applies as to any write (ECON-06).
+        self.quota_check(&tenant, &actor, 1, content.len() as u64).await?;
         let scope = match &req.scope {
             Some(s) => s.clone(),
             None => Self::promotion_scope(&sources)?,

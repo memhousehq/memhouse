@@ -233,6 +233,7 @@ people = [
   "szomszédja", "unokatestvér", "nagybácsi", "nagynéni", "nagymama", "nagypapa", "kutya",
   "kutyája", "macska", "macskája", "háziállat",
 ]
+defines = ["azt jelenti", "jelentése"]
 
 [values]
 stop = [
@@ -360,6 +361,10 @@ year = ["év(?:vel|ben|et|ig|ek|ekben)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "hány\\p{L}*", "mennyi", "összesen", "az\\s+összes", "mely(?:ek\\p{L}*)?", "kik", "sorold\\s+fel",
+]
 or = ["vagy"]
 or_not = ["vagy nem", "vagy sem"]
 # "A és B között": the postposition follows, so each side is one word.

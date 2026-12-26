@@ -29,6 +29,12 @@ pub struct RunConfig {
     pub answer_model: Option<String>,
     pub judge_model: Option<String>,
     pub answer_k: Option<usize>,
+    /// `--evidence`: how many of the best-ranked excerpts the comparison starts from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_k: Option<usize>,
+    /// `--evidence`: `[memory] context_whole_rounds`, how many excerpts count whole (0 = all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_whole: Option<usize>,
     #[serde(default)]
     pub answer_prompt: Option<u8>,
     #[serde(default)]
@@ -157,6 +163,66 @@ pub fn markdown(s: &Summary) -> String {
             if let Some(qa) = &a.qa_accuracy {
                 let _ = writeln!(o, "## Answer accuracy (LLM judge)\n");
                 let _ = writeln!(o, "**{}** over {} questions, judged by `{}` with the benchmark's judging protocol.\n", pct(qa), qa.n, c.judge_model.clone().unwrap_or_default());
+            }
+        }
+        if let Some(base) = a.retrieval.get("evidence/share/base") {
+            let _ = writeln!(o, "## Evidence for count and list questions\n");
+            let _ = writeln!(
+                o,
+                "{} questions. The labelled evidence messages that the {}best-ranked excerpts hold (`base`), and what each way of adding excerpts within the same extra tokens makes of it.{}\n",
+                base.n,
+                c.evidence_k.map(|k| format!("{k} ")).unwrap_or_default(),
+                match c.evidence_whole {
+                    None => String::new(),
+                    Some(0) => " Every excerpt is read and counted whole.".into(),
+                    Some(n) => format!(" The first {n} excerpts are read and counted whole, the others up to the end of their vector's text."),
+                }
+            );
+            let _ = writeln!(o, "| | evidence held | all of it held |\n|---|---|---|");
+            for (k, share) in a.retrieval.iter() {
+                if let Some(way) = k.strip_prefix("evidence/share/") {
+                    let all = a.retrieval.get(&format!("evidence/all/{way}")).map(pct).unwrap_or_else(|| "–".into());
+                    let _ = writeln!(o, "| {way} | {} | {all} |", pct(share));
+                }
+            }
+            let _ = writeln!(o);
+        }
+        if let Some(c) = &a.consolidation {
+            let _ = writeln!(o, "## With summaries of the stored rounds (consolidation)\n");
+            // An unknown cost is not a cost of nothing.
+            let without = |n: u64| if n > 0 { format!(" without {n} calls whose cost is not known") } else { String::new() };
+            let _ = writeln!(
+                o,
+                "{} summaries of {} rounds ({} not usable, {} failed calls), ${:.4}{}. {} rounds had none: too few were left for one, or theirs was not usable. The same questions, asked before and after:\n",
+                c.summaries, c.sources, c.refused, c.failed, c.cost_usd, without(c.unpriced), c.unsummarised
+            );
+            if let Some(refusal) = a.incomplete() {
+                let _ = writeln!(o, "**{refusal}.**\n");
+            } else {
+                let _ = writeln!(o, "| | without | with |\n|---|---|---|");
+                let cell = |e: Option<&crate::metrics::Estimate>| e.map(pct).unwrap_or_else(|| "–".into());
+                // Not the round level: a summary stands for rounds and is none, so its place in
+                // the ranking would count as a miss.
+                for k in ["session/recall_all@5", "session/recall_all@10", "session/ndcg@10"] {
+                    let _ = writeln!(o, "| {k} | {} | {} |", cell(a.retrieval.get(k)), cell(c.after.retrieval.get(k)));
+                }
+                let _ = writeln!(o, "| **QA accuracy** | {} | {} |\n", cell(a.qa_accuracy.as_ref()), cell(c.after.qa_accuracy.as_ref()));
+                if let Some(d) = &c.qa_change {
+                    let _ = writeln!(
+                        o,
+                        "The answer model was given a summary for {} of {} questions. Change: **{:+.1}** points [{:+.1} to {:+.1}]; {} right only without summaries, {} only with them. Two identical runs differ by themselves (docs/benchmarks.md).\n",
+                        c.shown,
+                        d.n,
+                        d.mean * 100.0,
+                        d.lo * 100.0,
+                        d.hi * 100.0,
+                        c.lost,
+                        c.gained
+                    );
+                }
+                if let Some(l) = &c.after.llm {
+                    let _ = writeln!(o, "Answers and judgements with summaries cost ${:.2}{}.\n", l.total_cost_usd, without(l.unpriced() as u64));
+                }
             }
         }
         if let Some(e) = &a.enrich {

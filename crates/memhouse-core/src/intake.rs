@@ -24,7 +24,7 @@
 //! extracts go through stages 4 to 7 like any write.
 
 use crate::classify::{self, Classification};
-use crate::engine::{content_hash, Engine};
+use crate::engine::{content_hash, Engine, Origin, StillThere};
 use crate::error;
 use crate::metrics;
 use crate::policy::CompiledPolicy;
@@ -103,6 +103,61 @@ pub struct PendingRecord {
     /// See [`NewMemory::refs_from`].
     #[serde(default)]
     pub refs_from: Option<Uuid>,
+    /// How many characters the content had when the request was admitted, before redaction:
+    /// the number `write_gate.max_content_chars` was checked against then, kept so the worker
+    /// can check it against the limit in force when the record is processed (a redaction
+    /// replaces a match with a marker of another length, so the stored text's length is not
+    /// that number). Only the count: the unredacted text is never queued (TR-IN-04). Absent
+    /// on a record queued before this was kept, and on a round of a conversation, which is
+    /// cut to the limit at admission instead of being refused for its length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<usize>,
+}
+
+/// The metadata key of a record the worker rejected because a policy in force when it was
+/// processed refused what the policy it was queued under had admitted, with the setting as
+/// its value ([`REJECTED_FOR_SIZE`], [`REJECTED_FOR_LABEL`]). Such a rejection is of the
+/// moment, not of the content: the same content submitted again is a new write, held to the policy in force
+/// then, and not answered with this record as its duplicate.
+///
+/// The `memory.reject` audit event of such a record has the same field with the same value. The
+/// mark on the record alone proves nothing: before it had a meaning a caller could write the same
+/// metadata, and an import keeps what the file says. Only the worker writes the event, so a store
+/// leaves a rejected record out of the lookups by hash only when it has both
+/// ([`crate::Store::find_by_hash`]).
+pub const REJECTED_FOR: &str = "rejected_for";
+/// [`REJECTED_FOR`] of a record over `write_gate.max_content_chars`.
+pub const REJECTED_FOR_SIZE: &str = "write_gate.max_content_chars";
+/// [`REJECTED_FOR`] of a record with a label its writer's policy denies.
+pub const REJECTED_FOR_LABEL: &str = "recall.denied_labels";
+
+/// The metadata keys that are the engine's own at admission: each is written by the engine
+/// and read back by it to decide something, so a value a caller supplied would decide it
+/// instead. With each, the one operation whose own metadata carries it (none: written only
+/// after admission, by the worker). [`drop_engine_metadata`] removes them from what a write
+/// brings. (The gate's marks on a held record, `held`, `signals`, `review`, `counted` and
+/// `pref_key`, are not here: the gate removes them itself before it decides.)
+pub(crate) const ENGINE_METADATA: &[(&str, Option<Op>)] = &[
+    // The provenance of a promotion is written by `promote` only (MEM-05).
+    ("promoted_from", Some(Op::Promote)),
+    ("promoted_from_kinds", Some(Op::Promote)),
+    ("promotion_reason", Some(Op::Promote)),
+    // The worker's mark of a record it rejected for its size or a label: exact deduplication does not
+    // answer with such a record, so a caller's own copy of the mark would undo
+    // deduplication against a record a reviewer rejected.
+    (REJECTED_FOR, None),
+];
+
+/// Remove from a write's metadata every key of [`ENGINE_METADATA`] that its operation does
+/// not carry: at admission, before the metadata is hashed, compared or queued.
+pub(crate) fn drop_engine_metadata(metadata: &mut serde_json::Value, op: Op) {
+    if let Some(o) = metadata.as_object_mut() {
+        for (key, by) in ENGINE_METADATA {
+            if *by != Some(op) {
+                o.remove(*key);
+            }
+        }
+    }
 }
 
 impl Proposal {
@@ -228,9 +283,17 @@ pub struct IntakeWrite {
     /// Records that must still be stored when this is written (a promotion's sources): checked
     /// and locked inside the insert's transaction, so an erasure can't be outrun.
     pub requires: Vec<Uuid>,
+    /// If not empty, the one record is a summary of these, which are `requires` (MEM-06):
+    /// written only if every one of them is still the version read here (committed, not expiring, the summary's own labels) and has no
+    /// summary and no mark that keeps it out. Otherwise nothing is written, and the write
+    /// answers false.
+    pub consolidates: Vec<crate::consolidation::ReadEvent>,
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
+    /// The enrichment job these facts come from, and the attempt that holds it: nothing is
+    /// written, and the write answers false, once another worker has claimed the job.
+    pub enriches: Option<(i64, i32)>,
     /// Kept on the finished proposal for `outcome`.
     pub outcome: serde_json::Value,
     /// Set aside as poison with this error, its records stored as quarantined.
@@ -315,9 +378,10 @@ impl Job for IntakeWorker {
             }
             self.engine.intake.prune(self.engine.cfg.intake.keep_done_secs).await?;
         }
-        let e = &self.engine;
+        let e = self.engine.now();
+        let began = Instant::now();
         let Some(job) = e.intake.claim(1, e.cfg.intake.lease_secs, None).await?.pop() else { return Ok(false) };
-        e.process_job(job).await?;
+        e.process_job(job, began).await?;
         Ok(true)
     }
 }
@@ -344,6 +408,9 @@ impl IntakeQueue for NoQueue {
     }
     async fn pending(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Memory>> {
         Ok(None)
+    }
+    async fn holds(&self, _p: &Proposal) -> anyhow::Result<bool> {
+        Ok(false)
     }
     async fn pending_proposal(&self, _t: &str, _id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(None)
@@ -405,6 +472,8 @@ pub(crate) struct Item {
     /// Queued under another policy than the one in force now: what its writer was allowed to
     /// commit then says nothing about a gate that has since been raised.
     pub policy_changed: bool,
+    /// The setting this worker rejected it for, of the policy in force now ([`REJECTED_FOR`]).
+    pub rejected_for: Option<&'static str>,
     /// The new wording of a commitment that was held until fulfilled: held too, whatever the
     /// policy in force says of new commitments.
     pub stays_held: bool,
@@ -430,6 +499,7 @@ impl Item {
             confirms: vec![],
             signal: None,
             policy_changed: false,
+            rejected_for: None,
             stays_held: false,
             promised_at: None,
         }
@@ -590,7 +660,13 @@ impl Engine {
     /// (PERF-07); nothing is written.
     pub(crate) async fn enqueue(&self, p: &Proposal) -> anyhow::Result<()> {
         let t = Instant::now();
-        let r = self.intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        let mut r = self.now().intake.enqueue(p).instrument(tracing::info_span!("intake.enqueue", records = p.records.len())).await;
+        // The database refuses what a process on the old model queues once it moved to the next.
+        if r.is_err() {
+            if let Some(next) = self.successor().await {
+                r = next.intake.enqueue(p).await;
+            }
+        }
         metrics::observe("memhouse_intake_ack_seconds", &[], t.elapsed().as_secs_f64());
         r.map_err(|e| {
             metrics::inc("memhouse_intake_refused_total", &[], 1.0);
@@ -626,13 +702,14 @@ impl Engine {
             if !self.intake.unfinished(id).await? {
                 return Ok(true);
             }
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((tenant, subject))).await?.pop() {
                 Some(job) => {
                     let own = job.proposal.id == id;
                     // The job runs on its own task, so a slow model can't hold the answer past
                     // the deadline: the answer is then the candidate and the job finishes here.
                     let e = self.clone();
-                    let run = tokio::spawn(async move { e.process_job(job).await });
+                    let run = tokio::spawn(async move { e.process_job(job, began).await });
                     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), run).await {
                         // This write's own attempt failed: answer now (still a candidate); the
                         // retries run in the background.
@@ -657,9 +734,10 @@ impl Engine {
         let tenant = self.tenant(&tenant);
         let deadline = Instant::now() + timeout;
         loop {
+            let began = Instant::now();
             match self.intake.claim(1, self.cfg.intake.lease_secs, Some((&tenant, subject))).await?.pop() {
                 Some(job) => {
-                    self.process_job(job).await?;
+                    self.process_job(job, began).await?;
                 }
                 // Nothing to claim: done once no proposal of this subject is unfinished (another
                 // process may be running its head).
@@ -679,12 +757,29 @@ impl Engine {
     /// Stages 4 to 7 for one claimed proposal, then its completion; a failure is retried after a
     /// backoff, and after `intake.max_attempts` the proposal is set aside as poison and its records
     /// stored as quarantined, so it never blocks its subject (TR-IN-07).
+    /// `began` is from before the claim: what the work counts and spends is dated by it, so an
+    /// erasure of the tenant at any time since is noticed.
     /// Returns whether the pipeline succeeded.
-    pub async fn process_job(&self, job: IntakeJob) -> anyhow::Result<bool> {
+    pub async fn process_job(&self, job: IntakeJob, began: Instant) -> anyhow::Result<bool> {
+        let this = self.now();
         let p = &job.proposal;
         let span = tracing::info_span!("memhouse.intake", memhouse.proposal = %p.id, memhouse.subject = %p.subject, memhouse.attempt = job.attempts, memhouse.records = p.records.len(), otel.status_code = tracing::field::Empty);
         let start = Instant::now();
-        match self.run_pipeline(p).instrument(span.clone()).await {
+        // Boxed: the pipeline is a large future, and this one would hold two of them.
+        let mut r = Box::pin(this.run_pipeline(p, began)).instrument(span.clone()).await;
+        // Also when the claim has run out meanwhile and another worker has taken it over: each
+        // judges the proposal under the policy in force when it began, which is another one if a
+        // policy was activated between the two, and the first to write it decides
+        // (`apply_intake` writes a proposal once). A claim that is not the latest is not refused
+        // there: a proposal whose models take longer than the lease would never be written.
+        if r.is_err() {
+            if let Some(next) = this.successor().await {
+                // A record that was forgotten meanwhile is not sent to the next model. What is
+                // left of the proposal is tried again as after any failure.
+                r = Box::pin(next.run_pipeline(p, began)).instrument(span.clone()).await;
+            }
+        }
+        match r {
             Ok(outcome) => {
                 self.intake.finish(p.id, &outcome).await?;
                 metrics::inc("memhouse_intake_total", &[("outcome", "ok")], 1.0);
@@ -703,7 +798,7 @@ impl Engine {
                 let rules = if !dead {
                     None
                 } else {
-                    match self.policy_for(&p.tenant).await {
+                    match self.policy_for_actor(&p.tenant, Some(&p.actor)).await {
                         Ok(policy) => Some(policy.policy.redaction.rules()),
                         Err(pe) => {
                             tracing::error!("poison proposal {} is not set aside yet: the tenant's policy could not be read ({pe:#}); it is tried again", p.id);
@@ -802,8 +897,13 @@ impl Engine {
     }
 
     /// Stages 4 to 7 for one proposal. Returns the outcome kept on the finished proposal.
-    pub(crate) async fn run_pipeline(&self, p: &Proposal) -> anyhow::Result<serde_json::Value> {
-        let policy = self.policy_for(&p.tenant).await?;
+    /// `origin` is what is asked for again before the texts are embedded.
+    pub(crate) async fn run_pipeline(&self, p: &Proposal, began: Instant) -> anyhow::Result<serde_json::Value> {
+        // What was forgotten since the claim is not sent to a model, by either attempt.
+        let origin = &Origin::Queued(p);
+        // The policy of the writer (POL-06): the gate holds a queued write to what its author's
+        // layers require, as the request was when it was accepted.
+        let policy = self.policy_for_actor(&p.tenant, Some(&p.actor)).await?;
         let mut items: Vec<Item> = p
             .records
             .iter()
@@ -828,12 +928,42 @@ impl Engine {
         }
         // The policy in force now decides, not the one the write was queued under: a kind it no
         // longer allows is rejected before any model (classifier, embedder) sees the content.
-        for it in items.iter_mut() {
+        // So is a record longer than the limit is now, when the policy changed since it was
+        // queued (a layer lowered `max_content_chars`, POL-06): what the request's admission
+        // refuses, the worker does not embed and commit. The length is the one admission
+        // measured, of the content before redaction (`PendingRecord::chars`), not of the
+        // redacted text held here: the two checks then agree on every record. A record queued
+        // without that count (before it was kept) is not checked again rather than measured
+        // in another way. Rejected, with its audit event: the outcome is final, so the
+        // proposal is not retried into the poison path; the record is marked
+        // ([`REJECTED_FOR`]) so the same content can be written again under a limit that
+        // allows it. A round of a conversation carries no count: it is not refused for its
+        // length at admission either, but cut to it, and cutting it here would change the
+        // content its hash is of. A label the policy has denied since then rejects a record of any
+        // operation in the same way: admission refuses it, whatever the content is.
+        let max = policy.policy.write_gate.max_content_chars;
+        for (it, queued) in items.iter_mut().zip(&p.records) {
             let m = &mut it.rec.memory;
             if !policy.allows(m.kind) {
                 m.status = MemoryStatus::Rejected;
                 it.note = Some(format!("rejected: policy {} no longer allows {} memories", policy.version, m.kind.as_str()));
+                continue;
             }
+            if m.status == MemoryStatus::Rejected {
+                continue;
+            }
+            if let Some(label) = m.labels.iter().find(|l| it.policy_changed && policy.policy.recall.denied_labels.contains(l)) {
+                it.note = Some(format!("rejected: label {label} is denied by policy {}", policy.version));
+                m.status = MemoryStatus::Rejected;
+                m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_LABEL);
+                it.rejected_for = Some(REJECTED_FOR_LABEL);
+                continue;
+            }
+            let Some(chars) = queued.chars.filter(|chars| it.policy_changed && p.op != Op::Ingest && *chars > max) else { continue };
+            m.status = MemoryStatus::Rejected;
+            m.metadata[REJECTED_FOR] = json!(REJECTED_FOR_SIZE);
+            it.rejected_for = Some(REJECTED_FOR_SIZE);
+            it.note = Some(format!("rejected: content is {chars} characters; the limit is now {max} (write_gate.max_content_chars of policy {})", policy.version));
         }
         // A promotion whose source was erased while it was queued is not written (MEM-05, GOV-07):
         // rejected here, before any model sees its content, and checked again inside the insert.
@@ -856,9 +986,9 @@ impl Engine {
                 it.promised_at = old.as_ref().map(crate::commitment::promised_at);
             }
         }
-        self.gate_stage(&policy, p.entry, &mut items).instrument(tracing::info_span!("intake.gate")).await?;
+        self.gate_stage(&policy, p.entry, &mut items, began, origin).instrument(tracing::info_span!("intake.gate")).await?;
         self.route_stage(&mut items);
-        self.embed_stage(&mut items).instrument(tracing::info_span!("intake.embed")).await?;
+        self.embed_stage(&mut items, origin).instrument(tracing::info_span!("intake.embed")).await?;
         let (supersede, confirm) = self.resolve_stage(&policy, &p.tenant, &p.subject, p.entry, &mut items).instrument(tracing::info_span!("intake.resolve")).await?;
         let mut audit = vec![];
         let mut enrich = None;
@@ -890,6 +1020,17 @@ impl Engine {
                 memory_id: None,
                 detail: json!({ "session": p.session_id, "records": items.len(), "quarantined": quarantined }),
             });
+            // A round the policy in force now refuses has its own event, as a single write has.
+            for it in &items {
+                let Some(setting) = it.rejected_for else { continue };
+                audit.push(AuditEntry {
+                    actor: "engine".into(),
+                    action: "memory.reject".into(),
+                    subject: Some(p.subject.clone()),
+                    memory_id: Some(it.rec.memory.id),
+                    detail: json!({ "reason": it.note, (REJECTED_FOR): setting }),
+                });
+            }
             if self.cfg.enrich.enabled && !committed.is_empty() {
                 enrich = Some((p.subject.clone(), p.session_id.clone().unwrap_or_else(|| p.id.to_string()), committed));
             }
@@ -903,11 +1044,13 @@ impl Engine {
             tenant: p.tenant.clone(),
             signals: signals_of(&items),
             requires: required_sources(items.iter().map(|i| &i.rec)),
+            consolidates: vec![],
             records: items.into_iter().map(|i| i.rec).collect(),
             supersede,
             confirm,
             audit,
             enrich,
+            enriches: None,
             outcome: outcome.clone(),
             dead: None,
         };
@@ -975,8 +1118,10 @@ impl Engine {
     /// the record takes. Working memory is committed as written and episodic memory when its
     /// source is verified: both are a record of what was noted or said, screened for injection
     /// but not judged. The other types go through the statement classifier (QUAL-02).
-    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item]) -> anyhow::Result<()> {
+    /// `began` is when the write or the extraction job began, for the usage meter.
+    pub(crate) async fn gate_stage(&self, policy: &CompiledPolicy, entry: Entry, items: &mut [Item], began: std::time::Instant, origin: &Origin<'_>) -> anyhow::Result<()> {
         use crate::policy::TypeGate;
+        let may = StillThere { engine: self, origin };
         for it in items.iter_mut() {
             let m = &mut it.rec.memory;
             if m.status == MemoryStatus::Rejected {
@@ -990,6 +1135,10 @@ impl Engine {
                 o.remove("review");
                 o.remove("counted");
                 o.remove("pref_key");
+                // The mark of a summary is the consolidation job's to set (MEM-06).
+                if !it.derived {
+                    crate::consolidation::drop_mark(o);
+                }
             }
             if m.kind == MemoryKind::Preference {
                 if let Some(k) = preference_key(it.rec.structured.as_ref()) {
@@ -1003,7 +1152,10 @@ impl Engine {
             m.language = Some(lang.pack.code().to_string());
             let reasons = self.languages.injection(&m.content);
             if type_gate.judges_statements() {
-                let mut c = self.classifier.classify_for(&m.tenant, &m.content, m.kind, &lang).await?;
+                // A model the classifier asks is asked within the tenant's budget (ECON-06);
+                // when the budget refuses, the rules read the statement: the gate is not skipped.
+                let who = crate::economics::Spender { tenant: &m.tenant, principal: m.provenance.agent.as_deref().unwrap_or("api"), began, may: &may };
+                let mut c = self.classifier.classify_within(&self.model_gate(), &who, &m.content, m.kind, &lang).await?;
                 // The extractor's reading wins over a plain "fact" or "event" from the rules.
                 if let Some(h) = it.hint.filter(|h| *h != c.statement && (matches!(c.statement, Statement::Fact | Statement::Event) || *h == Statement::Plan)) {
                     c = Classification { statement: h, confidence: c.confidence, reason: format!("extractor: {}", h.as_str()) };
@@ -1149,6 +1301,15 @@ impl Engine {
             if m.kind != MemoryKind::Episodic {
                 m.metadata["route"] = json!(it.route.as_str());
             }
+            // The names a term is found by (MEM-03): the server's to say, whatever was sent.
+            if m.kind == MemoryKind::Taxonomic {
+                let names = crate::terms::names(&m.content, it.rec.structured.as_ref(), pack, self.languages.values());
+                match (names.is_empty(), m.metadata.as_object_mut()) {
+                    (false, _) => m.metadata[crate::terms::KEY] = json!(names),
+                    (true, Some(o)) => drop(o.remove(crate::terms::KEY)),
+                    (true, None) => {}
+                }
+            }
             if it.route == Route::Code && !m.tags.iter().any(|t| t == "code") {
                 m.tags.push("code".into());
             }
@@ -1156,7 +1317,7 @@ impl Engine {
     }
 
     /// Stage 6: vectors for every record, and the user-only vector of rounds that have one.
-    pub(crate) async fn embed_stage(&self, items: &mut [Item]) -> anyhow::Result<()> {
+    pub(crate) async fn embed_stage(&self, items: &mut [Item], origin: &Origin<'_>) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1171,7 +1332,7 @@ impl Engine {
         let mut texts: Vec<String> = todo.iter().map(|i| crate::engine::vector_text(&items[*i].rec.memory).to_string()).collect();
         let focus: Vec<(usize, String)> = todo.iter().filter_map(|i| items[*i].focus.clone().map(|f| (*i, f))).collect();
         texts.extend(focus.iter().map(|(_, f)| f.clone()));
-        let mut vecs = self.embed_passages(&texts).await?;
+        let mut vecs = self.embed_passages_of(&texts, origin).await?;
         let focus_vecs = vecs.split_off(n);
         for (i, v) in todo.into_iter().zip(vecs) {
             items[i].rec.embedding = Some(v);
@@ -1456,6 +1617,9 @@ impl Engine {
                 }
                 if *action == "memory.reject" {
                     detail["reason"] = json!(it.note.clone().unwrap_or_default());
+                    if let Some(setting) = it.rejected_for {
+                        detail[REJECTED_FOR] = json!(setting);
+                    }
                     if let Some(d) = it.duplicate_of {
                         detail["duplicate_of"] = json!(d);
                     }

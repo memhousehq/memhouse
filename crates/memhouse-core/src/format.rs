@@ -18,7 +18,7 @@ pub const FORMAT: &str = "memhouse.memory";
 /// The format version this build writes. Version 1 files (before schema v2) are still read.
 pub const VERSION: u32 = 2;
 /// The logical schema version (TR-CORE-04, `docs/schema.md`), recorded by every store.
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 17;
 /// Policy version given to records written before policies were recorded.
 pub const LEGACY_POLICY: &str = "legacy-v1";
 
@@ -408,6 +408,9 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
     let mut rep = ImportReport { version, ..Default::default() };
     let mut pending: Vec<RecordLine> = vec![];
     let mut links: Vec<Link> = vec![];
+    // Summaries of events (MEM-06) go in last: a store judges one by its events when it is written,
+    // so none can be recalled before its events are there, also if the import stops halfway.
+    let mut summaries: Vec<RecordLine> = vec![];
     if version == 1 {
         let mut memories = vec![];
         for (n, l) in lines {
@@ -433,6 +436,10 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
                     rep.policies += 1;
                 }
                 Line::Record(r) => {
+                    if crate::consolidation::marks_summary(r.kind, &r.provenance, &r.metadata) {
+                        summaries.push(*r);
+                        continue;
+                    }
                     pending.push(*r);
                     if pending.len() == 256 {
                         insert_records(engine, &pending, &mut rep).await?;
@@ -443,6 +450,9 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
             }
         }
         insert_records(engine, &pending, &mut rep).await?;
+        for chunk in summaries.chunks(256) {
+            insert_records(engine, chunk, &mut rep).await?;
+        }
         for l in &links {
             engine.store.link_put(l).await?;
             rep.links += 1;

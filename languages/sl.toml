@@ -188,6 +188,7 @@ people = [
   "stric", "teta", "tete", "babica", "babice", "dedek", "dedka", "punca", "fant", "pes", "psa",
   "maček", "mačka", "mačke", "ljubljenček",
 ]
+defines = ["pomeni", "pomenijo", "označuje", "je", "so"]
 
 [values]
 stop = [
@@ -354,6 +355,13 @@ year = ["let(?:o|a|u|om|oma|i|ih)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "koliko(?:krat)?", "skupno", "vs[ei]\\s+(?:moj[ei]|naš[ei])", "vseh", "katerih", "naštej",
+  "^kater[iea]\\s+so", 
+  # "katere" is the genitive singular too ("katere znamke je"): the verb tells the plural.
+  "^katere\\s+\\p{L}+e\\s+(?:sem|si|smo|ste|so|sva|sta|imam|imamo)",
+]
 or = ["ali"]
 or_not = ["ali ne", "ali pa ne"]
 between = ["med\\s+(.+?)\\s+in\\s+(.+?)"]

@@ -71,5 +71,16 @@ conversations:
           - {q: "Wat heb ik deze week afgerond?", covers: ["2026-06-29"]}
           - {q: "Waar ben ik afgelopen weekend geweest?", covers: ["2026-06-27"]}
           - {q: "Wat is er op 3 juni gebeurd?", covers: ["2026-06-03"]}
-          - {q: "Wat is de status van bestelling A-1001?", ids: ["a-1001"]}
+          - {q: "Wat is de status van bestelling A-1001?", ids: ["a-1001"], list: false}
           - {q: "Wat is er gebeurd met ticket #4521 en factuur INV2024-77?", ids: ["4521", "inv2024-77"]}
+          - {q: "Hoeveel concerten heb ik dit jaar bezocht?", list: true}
+          - {q: "Welke restaurants heb ik geprobeerd?", list: true}
+          - {q: "Welke musea heb ik bezocht?", list: true}
+          - {q: "Welke auto's heb ik gehad?", list: true}
+          - {q: "Welke redenen heb ik opgegeven?", list: true}
+          - {q: "Welke boeken heb ik gelezen?", list: true}
+          - {q: "Welke kleur heeft mijn auto?", list: false}
+          - {q: "Welke reden heb ik opgegeven?", list: false}
+          - {q: "Welke keuken heb ik gekozen?", list: false}
+          - {q: "Welke prijs heb ik betaald?", list: false}
+          - {q: "Welke fiets heb ik gekocht?", list: false}

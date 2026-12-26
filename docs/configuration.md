@@ -42,6 +42,9 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[siem]`](#siem): export of audit events to a SIEM
 - [`[providers]`](#providers): scheduling and limits of context-provider syncs
 - [`[templates]`](#templates-template-packages): trusted signing keys and the registry of template packages
+- [`[usage]`](#usage): the usage meter
+- [`[consolidation]`](#consolidation): summaries of old events
+- [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -72,6 +75,7 @@ request_dimensions = false           # provider = openai: send dimensions = dim
 timeout_secs = 60                    # provider = openai: per request
 max_retries = 3                      # provider = openai: after 429, 5xx or connection errors
 # cache_dir = "/var/lib/memhouse/models"
+# [embedding.next]                   # the model to change to, with the same keys; none by default
 
 [rerank]
 enabled = false
@@ -104,6 +108,7 @@ query_analysis = true
 window_weight = 0.15
 window_top = 3
 window_top_weight = 1.0
+list_extra = 0                         # more memories for a count or list question (0 = off)
 context_whole_rounds = 3
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
@@ -176,6 +181,36 @@ reconcile_interval_secs = 3600
 [templates]
 trusted_keys = []                    # public keys whose signature a template package is installed on
 registry_dir = ""                    # empty: `templates` under the MemHouse home
+
+[usage]
+enabled = true                       # count operations, recall tokens and the estimates
+flush_secs = 10                      # a process writes its counts this often
+max_pending = 20000
+avoided_tokens_cap = 4000            # the most tokens one recall is estimated to have avoided
+turn_min_age_secs = 1800
+
+[budgets]
+spend_usd = 0.0                      # model spend per tenant and period; 0 = no limit
+period = "month"                     # month, week or day (UTC)
+soft_pct = 80                        # warn, and defer consolidation
+lower_tier_pct = 90                  # stop using the large model
+max_records = 0                      # 0 = no limit
+max_bytes = 0                        # 0 = no limit
+unpriced_call_usd = 0.01             # reserved for a call whose price is not configured
+reservation_timeout_secs = 900
+
+[consolidation]
+enabled = false
+window = ""                          # UTC, such as "01:00-05:00"; empty = at any time
+interval_secs = 900
+min_age_days = 90                    # an event is summarised this long after it was stored
+min_records = 5
+batch_records = 20                   # events per summary, one model call
+max_input_chars = 24000
+max_summary_chars = 1200
+
+[consolidation.llm]                  # as [enrich.llm]; base_url and api_key_env have no default
+model = "qwen/qwen3.7-flash"
 ```
 
 ---
@@ -197,7 +232,8 @@ separate migrate step. The database user needs `CREATE` rights on first start, o
 ## `[embedding]`
 
 The embedding model and dimension are **fixed per database**. MemHouse stores them in `mh_meta`
-and refuses to start with a different model. To change models, run `memhouse reembed` (in place,
+and refuses to start with a different model. To change models, name the new one in
+`[embedding.next]` and run `memhouse reembed` (in place,
 [operations](operations.md#changing-the-embedding-model)), or export and import into a new
 database, which embeds everything with the new model.
 
@@ -218,6 +254,7 @@ database, which embeds everything with the new model.
 | `sha256` | none | Local models: a table of file name to the expected SHA-256 at that revision (`"onnx/model.onnx" = "…"`). A file with a hash is checked when it is downloaded and when a process first loads it, and refused on a mismatch; a file without one is used with a warning. |
 | `cache_dir` | `$MEMHOUSE_HOME/models` | Where model files are downloaded. |
 | `query_prefix`, `passage_prefix` | BGE query instruction / none | Some models need prefixes (`nomic`: `search_query: ` and `search_document: `). |
+| `next` | none | A table with the same keys: the model to change to. `memhouse reembed` embeds every memory with it, and a process that has it takes over with it by itself, without a restart, when the database is switched; a recall the switch falls into is done again within its `recall_timeout_ms` ([operations](operations.md#changing-the-embedding-model)). It must be another model, not only another dimension or prefix. The process holds both models in memory until the table is moved to `[embedding]`. |
 
 Example: Ollama embeddings.
 
@@ -262,8 +299,9 @@ memhouse init --database-url postgres://… --embedding openai --model text-embe
 ```
 
 **Local or remote?** The local model needs no network and no account, but it is the biggest
-part of MemHouse's memory: about 160 MB per model session at load, 380–610 MB at peak while
-embedding (the store itself stays near 16 MB in the Lite spike, ADR 0002). On a small machine,
+part of MemHouse's memory: a command that loads it peaked at about 850 MB with one model session
+and 1.6 GB with four ([measured on Lite](lite.md#footprint-and-performance)); without a local
+model the Lite process stays near 53 MB. On a small machine,
 point `[embedding]` at an API (or an Ollama on another host) and MemHouse loads no model at all.
 Each text is then sent to that endpoint, so choose one your data is allowed to go to.
 
@@ -332,6 +370,7 @@ restart, and can only tighten governance.
 | `query_analysis` | true | date-aware recall (time-window probe) |
 | `window_weight` | 0.15 | fusion weight of every in-window hit |
 | `window_top`, `window_top_weight` | 3, 1.0 | extra weight for the top N in-window hits |
+| `list_extra` | 0 | memories returned beyond `default_k` when the question asks for a count or a list ("how many weddings did I attend"), as the question's [language pack](languages.md#the-pack-format) reads it. Applies only when the request names no `k` and the question is analysed (`query_analysis`, which `analyze` on the request overrides either way), and stops at 200 in all; a `token_budget` still caps the answer. 5 or 10 with `default_k = 10` bring more of the evidence, but answers did not get better with the one model tried: [the numbers](benchmarks.md#counts-and-lists) |
 | `working_ttl_secs` | 86400 | lifetime of `working` memory written without `expires_at`; in a session, counted from the session's last working-memory write ([memory types](memory-types.md#working-memory-and-sessions)) |
 | `working_cache_secs` | 5 | seconds a session's working memory is served from the process's cache before it is read from the database again (PERF-05). Changes made through the same process show at once, through another process within this time; 0 turns the cache off |
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |
@@ -467,7 +506,7 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `assistant_chars` | 300 | assistant text shown to the extractor; user text is sent in full |
 | `min_user_chars` | 40 | sessions with less user text are skipped without a call |
 | `max_attempts` | 4 | retries with backoff 2^attempt seconds, then `failed` |
-| `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit) |
+| `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit). A limit of the process, kept in memory; a tenant's durable budget is [`[budgets]`](#budgets) |
 | `escalate` | false | extract a session again with `[enrich.large_llm]` when its extraction confidence is below `escalate_below` |
 | `large_llm` | `openai/gpt-4o-mini` through OpenRouter, 3000 tokens | an `LlmConfig` table: the larger model of the last extraction tier |
 | `escalate_below` | 0.6 | extraction confidence below which a session goes to the large model |
@@ -501,6 +540,12 @@ job's outcome records its tier, confidence, rounds and calls.
 | `max_tokens` | 3000 | long sessions produce many facts; truncated output is salvaged |
 | `temperature` | 0 | |
 | `extra` | `{reasoning = {enabled = false}}` | JSON merged into every request body |
+| `input_usd_per_mtok` | none | your price for the model, in USD per million prompt tokens. With both prices set, a call's cost is known when the provider reports none (the [usage meter](economics.md#what-is-counted) then counts it as priced), and a tenant's [budget](economics.md#how-spend-is-counted-reserve-then-settle) reserves the call's largest cost before it is made. A model with both prices needs a token limit in its requests: an `extra` that removes `max_tokens` without setting `max_completion_tokens`, or that names another model (`model`, `models`), replaces the prompt or adds input of its own (`messages`, `system`, `tools`, ...), is refused |
+| `output_usd_per_mtok` | none | USD per million completion tokens |
+
+Both price keys are accepted on every model table (`[enrich.llm]`, `[enrich.large_llm]`,
+`[intake.llm]`, `[intake.large_llm]`, `[llm]`). They are your own numbers: what the provider
+charges you for the model. A cost the provider reports with an answer is used in preference.
 
 With `anthropic`, `temperature` is not sent, because current Claude models refuse it; for an older
 one, set it in `extra`. `memhouse enrich use claude` writes this table for Claude Haiku.
@@ -554,7 +599,7 @@ reverse.
 |---|---|---|
 | `redact` | `secret, card, ssn, iban` | also available: `email`, `phone`, `ip` |
 | `quarantine_injection` | true | instruction-like content is stored as `quarantined` and never recalled |
-| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels can only be set through `memhouse import` today; the write API doesn't take them yet. |
+| `denied_labels` | `[]` | records carrying these labels are never recalled. Labels are set on a write (`labels` of `remember`, `revise` and `ingest`) or later with [`POST /v1/labels`](api.md). |
 | `audit_reads` | false | write a `memory.recall` audit event for every recall |
 | `episodic_retention_days` | 0 | purge conversation rounds older than this many days, with the facts and caches derived from them (0 = keep). The built-in default is to keep: an upgrade never starts deleting stored conversations by itself ([the decision](governance.md#retention)). Retention per type and per scope is set in a [policy](policy.md#retention-per-type-and-scope). |
 | `max_content_chars` | 20000 | longer `remember` content is rejected; longer ingest rounds are truncated |
@@ -660,11 +705,63 @@ the file named to `memhouse template sign --key`, and from nowhere else.
 | `trusted_keys` | `[]` | public keys, each written `ed25519:<64 hex characters>` as `memhouse template keygen` prints it. A package signed by one of them installs without `--allow-unsigned`. Empty: only the built-in templates are trusted. A key that cannot be read is an error when the configuration is loaded; the error names the entry by its place (`templates.trusted_keys[0]`) and never repeats its value |
 | `registry_dir` | `""` | the directory of the local registry (`<registry_dir>/<name>/<version>/`). Empty: `templates` under the MemHouse home. `memhouse template publish` writes into it; `memhouse template install` and the `/v1/templates` routes of `memhouse serve` read from it |
 
+## `[usage]`
+
+The [usage meter](economics.md#the-usage-meter) (ECON-01): what each tenant and principal did,
+what its model calls cost and what recall injected, counted in memory and written to the
+database on an interval. Read with `GET /v1/usage` and `memhouse usage`.
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `true` | count operations, recall tokens and the estimates. Model spend is counted either way, and a tenant's budget is enforced either way |
+| `flush_secs` | 10 | seconds between two writes of a process's counts; at least 1. A process that is killed loses at most what it counted since its last write. Also how long a process trusts what it last read of a tenant's storage and quotas |
+| `max_pending` | 20000 | the most distinct counters a process holds between two writes; at least 100. Past it (a database that refuses the writes) new counters are dropped and counted in `memhouse_usage_dropped_total` |
+| `avoided_tokens_cap` | 4000 | the most tokens one recall is [estimated](economics.md#the-estimates) to have avoided |
+| `turn_min_age_secs` | 1800 | for a recall that names no session: how old a returned memory must be to count as a turn avoided |
+
+## `[budgets]`
+
+What applies to a tenant that has no [budget](economics.md#budgets-and-quotas) of its own
+(ECON-06). `memhouse budget set` gives a tenant its own limits at run time; the thresholds and
+the period are the deployment's.
+
+| Key | Default | Notes |
+|---|---|---|
+| `spend_usd` | 0 | model spend a tenant may have per period, in USD; 0 = no limit |
+| `period` | `month` | `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC |
+| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation) waits for the next period |
+| `lower_tier_pct` | 90 | the share at which the large model is no longer used; read as `soft_pct` when it is lower |
+| `max_records` | 0 | records a tenant may store, in every state; 0 = no limit. At it, new writes are refused with `507 quota_exceeded` |
+| `max_bytes` | 0 | bytes of record content a tenant may store; 0 = no limit |
+| `unpriced_call_usd` | 0.01 | what is reserved for a model call whose price is not configured, and what the budget charges for a call that reports no cost, or no usage at all; more than 0 |
+| `reservation_timeout_secs` | 900 | seconds after which a reservation that was never settled (its process died) is charged in full; at least 60, and longer than a model call can take |
+
+At a cap the service defers consolidation, then stops using the large model, then calls no
+model; it never skips a governance step
+([what is never affected](economics.md#what-is-never-affected)).
+
+## `[consolidation]`
+
+[Consolidation](consolidation.md) summarises old episodic memory in batches (MEM-06, ECON-05).
+Off by default: it sends stored content to a model.
+
+| Key | Default | Notes |
+|---|---|---|
+| `enabled` | `false` | run the scheduled job in `memhouse serve`, and allow `memhouse consolidate run`. Off, nothing is sent to the model |
+| `window` | `""` | the hours the job may start batches in, in UTC: `01:00-05:00`, also over midnight (`22:00-04:00`). Empty: at any time |
+| `interval_secs` | 900 | seconds between two passes while the window is open; at least 1. A pass that ended at its limit of 25 batches is followed by the next at once |
+| `min_age_days` | 90 | how many days after it was stored an event is summarised |
+| `min_records` | 5 | the fewest events one summary is written for; at least 2 |
+| `batch_records` | 20 | the most events one summary is written for (one model call); not below `min_records` |
+| `max_input_chars` | 24000 | the most characters of events sent in one call. When even `min_records` events are longer, each is cut to its share |
+| `max_summary_chars` | 1200 | the length a summary is asked to stay under. An answer more than twice as long is not stored |
+| `llm` | `qwen/qwen3.7-flash` | the model, a table with the keys of [`[enrich.llm]`](#enrich), its own defaults (`max_tokens` 1000) and prices. It is an API endpoint: the `provider` values that use a personal subscription are refused. `base_url` has no default and must be set to enable the job; `api_key_env` has none either, and without it no key is sent. With the job enabled, `memhouse serve` and `memhouse consolidate run` stop if it names a variable that isn't set |
+
 ## `[siem]`
 
 `memhouse serve` sends every audit event to a SIEM within seconds of its being written
 (GOV-15): as CEF over syslog, as OTLP logs, or both. Events hold identifiers, counts and hashes,
-never memory content. See [operations.md](operations.md#siem-export) for the formats and what
+and any reason a person typed, such as a reviewer's for a rejection; MemHouse puts no memory content in them. See [operations.md](operations.md#siem-export) for the formats and what
 happens when a receiver is down.
 
 | Key | Default | Notes |
@@ -714,17 +811,20 @@ docker run --rm -p 7077:7077 \
   -e MEMHOUSE_BIND=0.0.0.0:7077 \
   -e MEMHOUSE_API_KEY=$(openssl rand -hex 24) \
   -e MEMHOUSE_ENRICH=1 -e OPENAI_API_KEY=$OPENROUTER_KEY \
-  memhouse:latest serve
+  ghcr.io/memhousehq/memhouse:2.0.0-rc.3 serve
 ```
 
-(There is no published image yet; [operations.md](operations.md#container-image) shows a Dockerfile.)
+(2.0.0-rc.3 is a pre-release; [install.md](install.md#container-image) has the image's tags and how to verify it.)
 
 ## Templates
 
 A template sets how subjects are named, the redaction set, recency and the guidance text an agent
 receives over MCP `initialize`. Apply one with `memhouse up --template support` or
 `memhouse init --template sales …`. That writes `template`, `default_subject`, `recency_weight`
-and `redact` into the file, and you can edit them afterwards.
+and `redact` into the file, and you can edit them afterwards. Running `memhouse up --template`
+again keeps and prints a `default_subject` or `recency_weight` that is not what the file's
+template wrote. The `redact` list gains the template's categories and loses none, also when you
+change to a template with fewer: remove the ones you don't want by hand.
 
 A template can also be **installed for a tenant** as a versioned, signed package, with its
 policy, its evaluation suites and a history that can be rolled back: `memhouse template

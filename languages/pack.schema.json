@@ -88,7 +88,7 @@
       "properties": {
         "article": {
           "default": [],
-          "description": "Patterns: leading articles and possessives, dropped from a sub-query.",
+          "description": "Patterns: leading articles and possessives, dropped from a sub-query and from the name of a\nterm. One that ends with an apostrophe or a hyphen is joined to its noun.",
           "items": {
             "type": "string"
           },
@@ -118,6 +118,14 @@
           },
           "type": "array"
         },
+        "list": {
+          "default": [],
+          "description": "Patterns: a question that contains one asks for a count or a list (\"how many\", \"in\ntotal\", \"list all\").",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "or": {
           "default": [],
           "description": "Words between alternatives (\"the A or the B\").",
@@ -140,6 +148,14 @@
     "Relations": {
       "additionalProperties": false,
       "properties": {
+        "defines": {
+          "default": [],
+          "description": "Patterns: the words between a term and its definition (\"means\", \"stands for\", \"is\"). What\nstands before them names a taxonomic record's term (MEM-03).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "people": {
           "default": [],
           "description": "Words for people and animals a statement can be about: a value of the user's sister is\nnot the user's.",
@@ -492,6 +508,7 @@
         "between": [],
         "clause": [],
         "lead": [],
+        "list": [],
         "or": [],
         "or_not": []
       }
@@ -499,6 +516,7 @@
     "relations": {
       "$ref": "#/$defs/Relations",
       "default": {
+        "defines": [],
         "people": [],
         "relationship": []
       }

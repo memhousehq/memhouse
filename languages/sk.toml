@@ -193,6 +193,7 @@ people = [
   "sesternica", "strýko", "ujo", "teta", "tety", "babka", "babička", "dedko", "pes", "psa",
   "mačka", "mačky", "miláčik",
 ]
+defines = ["znamená", "znamenajú", "označuje", "je", "sú"]
 
 [values]
 stop = [
@@ -358,6 +359,11 @@ year = ["rok(?:a|u|y|ov|om|mi|och)?"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "koľko(?:krát)?", "celkovo", "dokopy", "všetk(?:y|ých|o|a)", "všetci", "ktorí", "ktorých",
+  "vymenuj", "^ktoré\\s+(?:sú|\\p{L}+[eyáéia])",
+]
 or = ["alebo", "či"]
 or_not = ["alebo nie", "či nie", "alebo ani"]
 between = ["medzi\\s+(.+?)\\s+a\\s+(.+?)"]

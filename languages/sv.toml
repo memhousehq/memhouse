@@ -265,6 +265,7 @@ people = [
   "chef", "team", "lag", "granne", "kusin", "farbror", "morbror", "faster", "moster", "mormor",
   "farmor", "morfar", "farfar", "flickvän", "pojkvän", "hund", "katt", "husdjur",
 ]
+defines = ["betyder", "står för", "är"]
 
 [values]
 stop = [
@@ -390,6 +391,11 @@ year = ["år", "året", "åren"]
 
 # The words that split a question about several things into sub-queries.
 [query]
+# Questions whose answer is a count or a list.
+list = [
+  "hur\\s+många", "hur\\s+ofta", "totalt", "sammanlagt", "alla\\s+(?:de|mina|våra)", "vilka",
+  "räkna\\s+upp",
+]
 or = ["eller"]
 or_not = ["eller inte", "eller ej"]
 between = ["mellan\\s+(.+?)\\s+och\\s+(.+?)"]

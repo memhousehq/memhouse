@@ -8,9 +8,12 @@ pub mod baselines;
 mod code_checks;
 mod conformance_checks;
 mod console_checks;
+mod consolidation_checks;
 pub mod datasets;
+mod economics_checks;
 mod embedded_checks;
 mod eval_checks;
+mod evidence;
 mod footprint;
 mod gov2_checks;
 mod gov2_ops_checks;
@@ -26,6 +29,7 @@ mod pack_checks;
 mod policy_checks;
 mod provider_checks;
 mod quality_checks;
+mod reembed_checks;
 pub mod report;
 pub mod runner;
 mod schema_checks;
@@ -36,6 +40,7 @@ mod support_checks;
 pub mod synth;
 mod telemetry_checks;
 mod template_checks;
+mod term_checks;
 mod tier_checks;
 mod type_checks;
 
@@ -243,6 +248,18 @@ pub struct RunArgs {
     pub enrich_large_model: Option<String>,
     #[arg(long, default_value_t = 0.6)]
     pub enrich_escalate_below: f32,
+    /// Ask every question twice: as usual, and again once old rounds have summaries
+    /// (`[consolidation]`, with every round counted as old), and report both side by side
+    #[arg(long)]
+    pub consolidate: bool,
+    /// The model that writes the summaries; its spend counts against --max-cost-usd
+    #[arg(long, default_value = "qwen/qwen3.7-flash")]
+    pub consolidate_model: String,
+    /// Summary-model price in USD per million tokens, "prompt,completion" ("0,0" for a model that
+    /// costs nothing). With --max-cost-usd a price has to be known: this one, or the
+    /// configured one of the same model
+    #[arg(long)]
+    pub consolidate_price: Option<String>,
     /// With --qa: build each question's answer prompt and write it to prompts.jsonl in the run
     /// directory, without calling the answer or judge model (free; to see what a reader is given)
     #[arg(long)]
@@ -258,6 +275,11 @@ pub struct RunArgs {
     /// Derived facts given to the answer model, besides --answer-k rounds
     #[arg(long, default_value_t = 50)]
     pub answer_facts: usize,
+    /// For the questions that ask for a count or a list, compare the ways to add excerpts to the
+    /// --answer-k best-ranked ones: the share of the labelled evidence messages each brings
+    /// within the same extra tokens (free; no model is called)
+    #[arg(long)]
+    pub evidence: bool,
     /// Memories given to the answer model
     #[arg(long, default_value_t = 10)]
     pub answer_k: usize,
@@ -286,11 +308,26 @@ fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>().trim_matches('_').to_string()
 }
 
+/// The name of an embedding configuration's benchmark database. A local model is known by its
+/// name. One behind an endpoint is not: another deployment may answer to the same name, and the
+/// database keeps the vectors of texts it has seen, so everything that says which vectors these
+/// are goes into the name as a digest. A long name gets one too, instead of its end: Postgres
+/// cuts a name at 63 bytes, and the governance suite appends the names of its scratch databases.
+fn bench_name(e: &memhouse_core::config::EmbeddingConfig) -> String {
+    const LONGEST: usize = 45;
+    let name = format!("memhouse_bench_{}", slug(&format!("{}_{}", e.provider, e.model)));
+    if e.provider == "local" && name.len() <= LONGEST {
+        return name;
+    }
+    let identity = format!("{:?}", (&e.provider, &e.model, &e.base_url, e.dim, &e.passage_prefix));
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes()));
+    format!("{}_{}", name[..name.len().min(LONGEST - 9)].trim_end_matches('_'), &digest[..8])
+}
+
 /// Create (if needed) a dedicated benchmark database next to the user's one, so benchmark data
 /// never mixes with real memories and each embedding model gets its own schema dimension. On
 /// the Lite profile it is another SQLite file, created when it is first opened.
-async fn bench_database(base_url: &str, model: &str) -> anyhow::Result<String> {
-    let db = format!("memhouse_bench_{}", slug(model)).chars().take(60).collect::<String>();
+async fn bench_database(base_url: &str, db: &str) -> anyhow::Result<String> {
     // Lite: a file of its own beside the user's database, in the same private directory.
     if let Some(path) = memhouse_server::sqlite_path(base_url) {
         let bench = path.with_file_name(format!("{db}.db"));
@@ -358,7 +395,7 @@ pub async fn main(cmd: BenchCmd, cfg: Config) -> anyhow::Result<()> {
                 }
             }
             // The summary and report are written, with the count and without quality values.
-            if let Some(refusal) = summary.results.as_ref().and_then(|a| a.refused()) {
+            if let Some(refusal) = summary.results.as_ref().and_then(|a| a.incomplete()) {
                 anyhow::bail!(refusal);
             }
             Ok(())
@@ -523,13 +560,22 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             }
         }
     }
+    if args.consolidate {
+        anyhow::ensure!(args.dataset.is_some(), "--consolidate goes with a --dataset");
+        anyhow::ensure!(!args.qa_dry_run, "--consolidate calls a model for the summaries, so it does not go with --qa-dry-run");
+        cfg.consolidation.enabled = true;
+        // By this run alone, on each conversation once its history is stored: all of it is old.
+        cfg.consolidation.min_age_days = 0;
+        cfg.consolidation.llm = summary_model(&cfg.consolidation.llm, &args)?;
+        memhouse_models::consolidation_key(&cfg)?;
+    }
     cfg.memory.tenant = "bench".into();
     cfg.memory.recency_weight = 0.0;
     cfg.governance.audit_reads = false;
     cfg.database.max_connections = cfg.database.max_connections.max(args.concurrency as u32 * 2 + 4);
     cfg.database.url = match &args.database_url {
         Some(u) => u.clone(),
-        None => bench_database(&cfg.database.url, &format!("{}_{}", cfg.embedding.provider, cfg.embedding.model)).await?,
+        None => bench_database(&cfg.database.url, &bench_name(&cfg.embedding)).await?,
     };
     let mode = match args.mode.as_str() {
         "hybrid" => RetrievalMode::Hybrid,
@@ -545,6 +591,19 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         // a cost still counts against --enrich-max-cost-usd.
         let large = memhouse_models::enrich_large_chat(&cfg, price(None, &cfg.enrich.large_llm.model)?)?;
         engine.with_chat(chat).with_large_chat(large)
+    } else {
+        engine
+    };
+    let engine = if args.consolidate {
+        // Each item gets a tenant of its own (see `runner::run_item`), and what was set for the
+        // run's tenant would not hold for it.
+        let tenant = &cfg.memory.tenant;
+        anyhow::ensure!(
+            engine.store.policy_active(tenant).await?.is_none() && engine.store.budget_get(tenant).await?.is_none(),
+            "--consolidate runs under the default policy and budget, and the tenant '{tenant}' of this benchmark database has its own: use another --database-url"
+        );
+        let chat = memhouse_models::Llm::new(&cfg.consolidation.llm)?;
+        engine.with_consolidation_chat(Some(std::sync::Arc::new(chat)))
     } else {
         engine
     };
@@ -575,6 +634,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             max_tokens,
             temperature: 0.0,
             extra: None,
+            input_usd_per_mtok: None,
+            output_usd_per_mtok: None,
             subscription: Default::default(),
         };
         Some(runner::QaSetup {
@@ -584,8 +645,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_k: args.answer_k,
             answer_facts: if args.enrich { args.answer_facts } else { 0 },
             prompt_version: args.answer_prompt,
-            max_cost_usd: args.max_cost_usd,
-            spent_micro_usd: Default::default(),
+            spending: runner::Spending::new(args.max_cost_usd),
             dry_run: match args.qa_dry_run {
                 true => Some(std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(out_dir.join("prompts.jsonl"))?))),
                 false => None,
@@ -626,6 +686,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_model: qa.as_ref().map(|q| q.answer.id()),
             judge_model: qa.as_ref().map(|q| q.judge.id()),
             answer_k: qa.as_ref().map(|q| q.answer_k),
+            evidence_k: args.evidence.then_some(args.answer_k),
+            evidence_whole: args.evidence.then_some(cfg.memory.context_whole_rounds),
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             enrich_model: args.enrich.then(|| args.enrich_model.clone()),
             host: host_info(),
@@ -640,6 +702,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         let g = governance::run(&engine, &run_id).await?;
         for c in &g.checks {
             eprintln!("  {} {:<22} {}", c.mark(), c.id, c.value);
+            // The report file is gone with a CI runner: its log is where the reason is read.
+            if c.applies() && !c.passed {
+                eprintln!("      {}", c.detail);
+            }
         }
         eprintln!("  {}", g.summary());
         summary.governance = Some(g);
@@ -732,6 +798,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
 
     if let Some(ds) = &args.dataset {
         datasets::info(ds)?;
+        let spending = qa.as_ref().map(|q| q.spending.clone()).unwrap_or_else(|| runner::Spending::new(args.max_cost_usd));
         let spec = runner::RunSpec {
             dataset: ds.clone(),
             selection: datasets::Selection {
@@ -748,8 +815,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             run_id: run_id.clone(),
             qa,
             enrich: args.enrich,
+            consolidate: args.consolidate.then_some(spending),
+            evidence: args.evidence.then_some(args.answer_k),
             allow_degraded: args.allow_degraded,
             degraded: Default::default(),
+            stop: Default::default(),
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let workers = if args.enrich { engine.spawn_enrichment(args.enrich_workers, stop.clone(), Default::default()) } else { vec![] };
@@ -788,12 +858,48 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     Ok((summary, out_dir))
 }
 
+/// The model that writes the summaries of `--consolidate`. `--llm-base-url` names a whole
+/// endpoint: its protocol, its address and its key. Without it the configured endpoint is used
+/// as it is, so one that needs no key is given none.
+fn summary_model(configured: &LlmConfig, args: &RunArgs) -> anyhow::Result<LlmConfig> {
+    let mut llm = configured.clone();
+    if let Some(b) = &args.llm_base_url {
+        llm.provider = args.llm_provider.clone();
+        llm.base_url = b.clone();
+        llm.api_key_env = Some(args.llm_key_env.clone());
+        // Fields for one provider's requests are not another's.
+        if llm.provider != configured.provider {
+            llm.extra = None;
+        }
+    }
+    anyhow::ensure!(!llm.base_url.is_empty(), "--consolidate sends the conversations to a model: name its endpoint with --llm-base-url");
+    // A configured price is that of the configured model at the configured endpoint.
+    let same = args.consolidate_model == configured.model && llm.base_url == configured.base_url;
+    llm.model = args.consolidate_model.clone();
+    let own = configured.input_usd_per_mtok.zip(configured.output_usd_per_mtok).filter(|_| same && args.consolidate_price.is_none());
+    let known = match own {
+        Some(p) => Some(p),
+        None => price(args.consolidate_price.as_deref(), &llm.model)?,
+    };
+    (llm.input_usd_per_mtok, llm.output_usd_per_mtok) = known.unzip();
+    // A provider that reports no cost would let the run pass its limit without a word.
+    anyhow::ensure!(
+        known.is_some() || args.max_cost_usd.is_none(),
+        "--max-cost-usd can't be held without the price of {}: give it as --consolidate-price \"prompt,completion\" (USD per million tokens)",
+        llm.model
+    );
+    Ok(llm)
+}
+
 /// USD per million (prompt, completion) tokens: the explicit flag, else list prices for common
 /// models (by model name, with or without an OpenRouter `vendor/` prefix), else unknown.
 fn price(flag: Option<&str>, model: &str) -> anyhow::Result<Option<(f64, f64)>> {
     if let Some(f) = flag {
         let (a, b) = f.split_once(',').context("price must be \"prompt,completion\" USD per 1M tokens")?;
-        return Ok(Some((a.trim().parse()?, b.trim().parse()?)));
+        let (a, b): (f64, f64) = (a.trim().parse()?, b.trim().parse()?);
+        // A negative price would take spend off the run's limit.
+        anyhow::ensure!([a, b].iter().all(|p| p.is_finite() && *p >= 0.0), "a price must be 0 or more, not \"{f}\"");
+        return Ok(Some((a, b)));
     }
     let name = model.rsplit('/').next().unwrap_or(model);
     Ok(match name {
@@ -812,11 +918,75 @@ mod tests {
 
     #[tokio::test]
     async fn the_lite_benchmark_file_is_never_the_configured_database() {
-        let beside = bench_database("sqlite:/data/memhouse.db", "local_bge-small").await.unwrap();
+        let beside = bench_database("sqlite:/data/memhouse.db", "memhouse_bench_local_bge_small").await.unwrap();
         assert_eq!(beside, "sqlite:/data/memhouse_bench_local_bge_small.db");
-        let e = bench_database(&beside, "local_bge-small").await.unwrap_err().to_string();
+        let e = bench_database(&beside, "memhouse_bench_local_bge_small").await.unwrap_err().to_string();
         assert!(e.contains("the configured database itself"), "{e}");
         // Another model's file beside it is still its own.
-        assert_eq!(bench_database(&beside, "local_other").await.unwrap(), "sqlite:/data/memhouse_bench_local_other.db");
+        assert_eq!(bench_database(&beside, "memhouse_bench_local_other").await.unwrap(), "sqlite:/data/memhouse_bench_local_other.db");
+    }
+
+    #[test]
+    fn a_benchmark_database_is_one_embedding_configurations_own() {
+        let named = |provider: &str, model: &str, base_url: Option<&str>| {
+            bench_name(&memhouse_core::config::EmbeddingConfig { provider: provider.into(), model: model.into(), base_url: base_url.map(Into::into), ..Default::default() })
+        };
+        // The databases of the local models keep the names they have.
+        assert_eq!(named("local", "bge-small-en-v1.5-onnx-Q", None), "memhouse_bench_local_bge_small_en_v1_5_onnx_q");
+        assert_eq!(named("local", "multilingual-e5-small", None), "memhouse_bench_local_multilingual_e5_small");
+        // The same model name at another endpoint, or a name that differs only in what a
+        // database name can't hold or where it would be cut, is another database.
+        let long = "an-organisation/a-very-long-embedding-model-name-v2";
+        let names = [
+            named("openai", "embed", None),
+            named("openai", "embed", Some("http://one/v1")),
+            named("openai", "embed", Some("http://two/v1")),
+            named("openai", "em-bed", None),
+            named("openai", "em_bed", None),
+            named("openai", &format!("{long}.0"), None),
+            named("openai", &format!("{long}.1"), None),
+            named("local", &format!("{long}.0"), None),
+            named("local", &format!("{long}.1"), None),
+        ];
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "{names:?}");
+        // Room for the suite's scratch databases within the 63 bytes of a Postgres name.
+        assert!(names.iter().all(|n| n.len() <= 45), "{names:?}");
+        assert_eq!(named("openai", "embed", None), named("openai", "embed", None));
+    }
+
+    /// `--consolidate`: which model gets the conversations, with which key, at which price.
+    #[test]
+    fn the_summary_model_is_the_named_endpoint_or_the_configured_one() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+        let args = |flags: &[&str]| <Cli as clap::Parser>::try_parse_from(["bench", "--consolidate"].iter().chain(flags)).unwrap().run;
+        let default = Config::default().consolidation.llm;
+        let e = summary_model(&default, &args(&[])).unwrap_err().to_string();
+        assert!(e.contains("--llm-base-url"), "{e}");
+        // A named endpoint brings its protocol and its key.
+        let there = args(&["--llm-base-url", "https://api.anthropic.com/v1", "--llm-provider", "anthropic", "--llm-key-env", "A_KEY"]);
+        let llm = summary_model(&default, &there).unwrap();
+        assert_eq!((llm.provider.as_str(), llm.base_url.as_str(), llm.api_key_env.as_deref(), llm.extra), ("anthropic", "https://api.anthropic.com/v1", Some("A_KEY"), None));
+        // The configured endpoint needs no key, and is given none.
+        let local = LlmConfig { base_url: "http://localhost:11434/v1".into(), api_key_env: None, input_usd_per_mtok: Some(0.0), output_usd_per_mtok: Some(0.0), ..default.clone() };
+        let llm = summary_model(&local, &args(&["--max-cost-usd", "1"])).unwrap();
+        assert_eq!((&llm.base_url, llm.api_key_env, llm.input_usd_per_mtok), (&local.base_url, None, Some(0.0)));
+        // A limit needs a price: not the configured one of another model or endpoint.
+        let hosted = ["--llm-base-url", "https://openrouter.ai/api/v1", "--max-cost-usd", "2"];
+        let other = ["--consolidate-model", "other", "--max-cost-usd", "2"];
+        for (configured, flags) in [(&default, &hosted[..]), (&local, &hosted[..]), (&local, &other[..])] {
+            let e = summary_model(configured, &args(flags)).unwrap_err().to_string();
+            assert!(e.contains("--consolidate-price"), "{e}");
+        }
+        let llm = summary_model(&local, &args(&[&hosted[..], &["--consolidate-price", "0.03,0.13"]].concat())).unwrap();
+        assert_eq!((llm.input_usd_per_mtok, llm.output_usd_per_mtok), (Some(0.03), Some(0.13)));
+        assert!(summary_model(&default, &args(&hosted[..2])).is_ok());
+        for bad in ["-1,-1", "0,-0.1", "NaN,1", "1,inf"] {
+            assert!(price(Some(bad), "m").is_err(), "{bad}");
+        }
+        assert_eq!(price(Some("0,0"), "m").unwrap(), Some((0.0, 0.0)));
     }
 }

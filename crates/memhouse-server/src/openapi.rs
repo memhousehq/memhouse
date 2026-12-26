@@ -10,7 +10,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.16.0";
+pub const API_VERSION: &str = "1.17.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -124,6 +124,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let health = s(g.subschema_for::<Health>());
     let subjects = s(g.subschema_for::<Vec<SubjectCount>>());
     let stats = s(g.subschema_for::<Stats>());
+    let usage = s(g.subschema_for::<memhouse_core::economics::UsageReport>());
     let audit = s(g.subschema_for::<Vec<AuditEvent>>());
     let enrich = s(g.subschema_for::<EnrichStatus>());
     let legacy_deleted = s(g.subschema_for::<LegacyDeleted>());
@@ -196,7 +197,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: remember_res.clone(),
             params: vec![],
             idempotent: true,
-            errors: &[400, 401, 409, 500, 503],
+            errors: &[400, 401, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -226,7 +227,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: remember_res.clone(),
             params: vec![],
             idempotent: true,
-            errors: &[400, 401, 404, 409, 500, 503],
+            errors: &[400, 401, 404, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -256,7 +257,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: ingest_res,
             params: vec![],
             idempotent: true,
-            errors: &[400, 401, 409, 500, 503],
+            errors: &[400, 401, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -337,7 +338,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: remember_res.clone(),
             params: vec![],
             idempotent: true,
-            errors: &[400, 401, 404, 409, 500, 503],
+            errors: &[400, 401, 404, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -461,7 +462,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: token_res,
             params: vec![],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -586,7 +587,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: principal.clone(),
             params: vec![principal_param()],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -601,7 +602,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: principal,
             params: vec![principal_param()],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -631,7 +632,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: key_created.clone(),
             params: vec![],
             idempotent: false,
-            errors: &[400, 401, 404, 500],
+            errors: &[400, 401, 404, 409, 500],
             open: false,
         },
         Op {
@@ -819,6 +820,25 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             params: vec![],
             idempotent: false,
             errors: &[401, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/usage",
+            id: "usage",
+            summary: "The tenant's usage meter and budget state",
+            description: "Preview (1.17). What the tenant used in a window, from the usage meter (ECON-01): memory operations by kind and outcome, model spend by purpose and tier with the calls that reported no cost shown apart, the tokens recall injected, what it stores, and two **estimates** (tokens and turns avoided) with the inputs they are computed from. `budget` is the tenant's model budget and storage quota now (ECON-06): the limits, what is spent and reserved, the stage (`normal`, `soft`, `lowered`, `capped`) and since when work is deferred, the tier lowered or the cap reached. `coverage` says what the report cannot: counts are per hour, and a process's counts of its last flush interval may be missing. Numbers and principal ids only, no content. Needs `ops:read`.",
+            tag: "operations",
+            stability: Preview,
+            body: None,
+            ok: usage,
+            params: vec![
+                query_param("from", "Start of the window (RFC 3339), widened to the hour. Default: the start of the current budget period.", json!({"type": "string", "format": "date-time"})),
+                query_param("to", "End of the window (RFC 3339). Default: now.", json!({"type": "string", "format": "date-time"})),
+                query_param("group_by", "`agent`: the same counts per principal as well.", json!({"type": "string", "enum": ["agent"]})),
+            ],
+            idempotent: false,
+            errors: &[400, 401, 403, 500],
             open: false,
         },
         Op {
@@ -1043,7 +1063,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: remember_res.clone(),
             params: vec![],
             idempotent: true,
-            errors: &[400, 401, 409, 500, 503],
+            errors: &[400, 401, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -1079,7 +1099,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             ok: remember_res,
             params: vec![id_param()],
             idempotent: true,
-            errors: &[400, 401, 404, 409, 500, 503],
+            errors: &[400, 401, 404, 409, 500, 503, 507],
             open: false,
         },
         Op {
@@ -1122,6 +1142,7 @@ fn error_response(code: u16) -> Value {
         403 => "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope.",
         404 => "Not found (`not_found`).",
         409 => "Conflict with the stored state (`conflict`).",
+        507 => "The tenant's storage quota is reached (`quota_exceeded`, since 1.17): nothing was written. Reads and deletions work; delete records or have the quota raised.",
         503 => {
             "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key."
         }

@@ -60,6 +60,7 @@ fn proposal(tenant: &str, subject: &str, content: &str) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: memhouse_core::engine::content_hash(content),
             memory: m,
             redactions: vec![],
@@ -278,13 +279,23 @@ pub async fn run_intake_queue_kit(q: Arc<dyn IntakeQueue>) -> Report {
     // Erasure reaches the queue.
     r.outcome(
         "erasure_drops_queued_writes",
-        "discarding a subject removes its unfinished proposals: nothing pending, nothing to claim",
+        "discarding a record or a subject reaches its unfinished proposals: no longer whole, nothing pending, nothing to claim",
         async {
             let c = "kit:queue-c";
-            let (p1, p2) = (proposal(t, c, "A queued write of subject C."), proposal(t, c, "Another queued write of subject C."));
+            let (mut p1, p2) = (proposal(t, c, "A queued write of subject C."), proposal(t, c, "Another queued write of subject C."));
+            p1.records.extend(proposal(t, c, "Its second record.").records);
             q.enqueue(&p1).await?;
             q.enqueue(&p2).await?;
+            // What a worker asks before it sends a claimed proposal to a model.
+            let whole = (q.holds(&p1).await?, q.holds(&p2).await?);
+            // Also of one that a worker has claimed.
+            anyhow::ensure!(q.claim(1, 60, Some((t, c))).await?.len() == 1 && q.holds(&p1).await?, "the first proposal is not claimed whole");
+            q.discard(t, ForgetScope::Record, &p1.records[1].memory.id.to_string()).await?;
+            let cut = (q.holds(&p1).await?, q.holds(&p2).await?);
             let n = q.discard(t, ForgetScope::Subject, c).await?;
+            if (whole, cut, q.holds(&p2).await?) != ((true, true), (false, true), false) {
+                return Ok(Some(format!("still whole: {whole:?} when queued, {cut:?} without a record of the first")));
+            }
             let left = q.claim(10, 60, Some((t, c))).await?;
             let ok = n == 2 && left.is_empty() && q.pending(t, p1.id).await?.is_none() && !q.subject_unfinished(t, c).await?;
             Ok(unless(ok, || format!("{n} proposals discarded, {} still claimable", left.len())))

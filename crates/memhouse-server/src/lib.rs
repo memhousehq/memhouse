@@ -10,6 +10,7 @@ pub mod migrate;
 pub mod openapi;
 pub mod siem;
 pub mod telemetry;
+pub mod turns;
 
 use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -52,21 +53,54 @@ pub async fn open_store(cfg: &Config, connections: u32) -> anyhow::Result<Arc<dy
 
 /// Open the store, load models, run migrations: everything a transport needs.
 pub async fn build_engine(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
+    // Boxed: a caller that builds engines in several places holds one such future for each.
+    Box::pin(engine_with_next(cfg, show_progress)).await
+}
+
+async fn engine_with_next(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
     cfg.check_floor()?;
     // Before anything is loaded or migrated: a language pack that does not validate stops the
     // start with its file and line.
     memhouse_core::lang::Languages::load(&cfg.language)?;
-    let embedder = memhouse_models::build_embedder(&cfg, show_progress)?;
+    let next = match cfg.next_embedding() {
+        None => None,
+        Some(next) => {
+            let embedder = embedder_of(&next, show_progress)?;
+            // A database that was already moved to `[embedding.next]` is served with it alone.
+            if open_store(&next, 1).await?.current_embedder().await.ok().flatten().as_deref() == Some(embedder.id()) {
+                tracing::warn!("the database is embedded with [embedding.next] ({}): it is used alone; make it [embedding] in the configuration", embedder.id());
+                return engine_on(next, embedder, show_progress).await;
+            }
+            Some((next, embedder))
+        }
+    };
+    let embedder = embedder_of(&cfg, show_progress)?;
+    let engine = engine_on(cfg, embedder, show_progress).await?;
+    let Some((next, embedder)) = next else { return Ok(engine) };
+    // INT-08: with the next model loaded too, this process takes over with it by itself once
+    // `memhouse reembed` has moved the database.
+    let store = open_store(&next, next.database.max_connections).await?;
+    engine.with_next(store, embedder, next)
+}
+
+/// The configured embedding model, with the dimension the configuration says.
+fn embedder_of(cfg: &Config, show_progress: bool) -> anyhow::Result<Arc<dyn memhouse_core::Embedder>> {
+    let embedder = memhouse_models::build_embedder(cfg, show_progress)?;
     if embedder.dim() != cfg.embedding.dim {
         anyhow::bail!("embedding model {} produces {} dimensions but embedding.dim is {}", embedder.id(), embedder.dim(), cfg.embedding.dim);
     }
+    Ok(embedder)
+}
+
+async fn engine_on(cfg: Config, embedder: Arc<dyn memhouse_core::Embedder>, show_progress: bool) -> anyhow::Result<Engine> {
     let reranker = memhouse_models::build_reranker(&cfg, show_progress)?;
     let store = open_store(&cfg, cfg.database.max_connections).await?;
     store.migrate(embedder.dim(), embedder.id()).await?;
     let chat = memhouse_models::enrich_chat(&cfg, None)?;
     let classifier = memhouse_models::build_classifier(&cfg)?;
     let large = memhouse_models::enrich_large_chat(&cfg, None)?;
-    let mut engine = Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large);
+    let consolidation = memhouse_models::consolidation_chat(&cfg)?;
+    let mut engine = extended(Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large).with_consolidation_chat(consolidation));
     if let Some(c) = classifier {
         engine = engine.with_classifier(c);
     }
@@ -84,16 +118,34 @@ pub async fn build_engine(cfg: Config, show_progress: bool) -> anyhow::Result<En
 /// `memhouse reembed`, which exists to move a database from its old embedder to this one.
 pub async fn build_reembed_engine(cfg: Config, show_progress: bool) -> anyhow::Result<Engine> {
     memhouse_core::lang::Languages::load(&cfg.language)?;
-    let embedder = memhouse_models::build_embedder(&cfg, show_progress)?;
-    if embedder.dim() != cfg.embedding.dim {
-        anyhow::bail!("embedding model {} produces {} dimensions but embedding.dim is {}", embedder.id(), embedder.dim(), cfg.embedding.dim);
-    }
+    let embedder = embedder_of(&cfg, show_progress)?;
     let store = open_store(&cfg, cfg.database.max_connections).await?;
-    Ok(Engine::new(store, embedder, None, cfg))
+    Ok(extended(Engine::new(store, embedder, None, cfg)))
+}
+
+/// The tenants' evaluation suites with the current model and with `next`, the engine of
+/// [`build_reembed_engine`], on `suites` ([`memhouse_core::reembed::suites`]): what `memhouse reembed` asks before it changes anything. Both
+/// replays run on an empty store in memory, with the configured reranker and without a language
+/// model, so they cost no model call but the embeddings.
+pub async fn reembed_trial(cfg: &Config, next: &Engine, suites: Vec<memhouse_core::reembed::TenantSuites>, show_progress: bool) -> anyhow::Result<memhouse_core::reembed::Trial> {
+    let reranker = memhouse_models::build_reranker(cfg, show_progress)?;
+    let on = |cfg: &Config, embedder: Arc<dyn memhouse_core::Embedder>| {
+        let (mut cfg, reranker) = (cfg.clone(), reranker.clone());
+        cfg.embedding.next = None;
+        cfg.enrich.enabled = false;
+        async move {
+            let store = Arc::new(memhouse_store_sqlite::SqliteStore::in_memory(cfg.embedding.passage_prefix.as_deref().unwrap_or(""))?);
+            store.migrate(embedder.dim(), embedder.id()).await?;
+            anyhow::Ok(Engine::new(store, embedder, reranker, cfg))
+        }
+    };
+    let current = on(cfg, embedder_of(cfg, show_progress)?).await?;
+    let after = on(&next.cfg, next.embedder.clone()).await?;
+    Box::pin(memhouse_core::reembed::trial(next, suites, &current, &after)).await
 }
 
 /// An error response: `{"error": <message>, "code": <stable code>}` with the code's status.
-pub struct ApiError(anyhow::Error);
+pub struct ApiError(pub anyhow::Error);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -116,7 +168,7 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiError>;
+pub type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// A JSON body whose decoding errors are API errors (`invalid_request`), not plain text.
 pub struct Body<T>(pub T);
@@ -151,9 +203,33 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequestParts<S> for Que
     }
 }
 
+/// What the handlers share.
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     engine: Engine,
+}
+
+/// What another build of MemHouse adds to this one: every engine the process builds goes through
+/// `engine`, and `routes` are served next to the API's own, behind the same authentication.
+/// Handlers reach the engine through [`Who`], so each operation is authorized.
+#[derive(Clone, Copy)]
+pub struct Extension {
+    pub engine: fn(Engine) -> Engine,
+    pub routes: fn() -> Router<AppState>,
+}
+
+static EXTENSION: std::sync::OnceLock<Extension> = std::sync::OnceLock::new();
+
+/// Add `extension` to this process: once, before the first engine is built.
+pub fn extend(extension: Extension) -> anyhow::Result<()> {
+    EXTENSION.set(extension).map_err(|_| anyhow::anyhow!("this process has an extension already"))
+}
+
+fn extended(engine: Engine) -> Engine {
+    match EXTENSION.get() {
+        Some(x) => (x.engine)(engine),
+        None => engine,
+    }
 }
 
 /// The verified caller of a request. Handlers reach the engine only through it, so every
@@ -324,6 +400,7 @@ pub fn router(engine: Engine) -> Router {
         // Preview (may change in a minor release)
         .route("/v1/subjects", get(subjects))
         .route("/v1/stats", get(stats))
+        .route("/v1/usage", get(usage))
         .route("/v1/enrich/status", get(enrich_status))
         .route("/v1/audit", get(audit))
         .route("/v1/policies", get(policies).post(policy_propose))
@@ -340,6 +417,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/memories", post(remember_legacy).get(list))
         .route("/v1/subjects/{subject}", axum::routing::delete(erase_subject))
         .route("/mcp", post(mcp_http))
+        .merge(EXTENSION.get().map(|x| (x.routes)()).unwrap_or_default())
         .layer(middleware::from_fn(deprecation))
         .layer(middleware::from_fn_with_state(st.clone(), auth));
     Router::new()
@@ -400,61 +478,6 @@ async fn local_requests_only(req: Request, next: Next) -> Response {
         .into_response()
 }
 
-#[cfg(test)]
-mod subscription_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn requests_that_came_through_a_proxy_are_refused() {
-        use tower::ServiceExt;
-        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(local_requests_only));
-        let status = |headers: &[(&str, &str)]| {
-            let mut r = Request::builder().uri("/");
-            for (k, v) in headers {
-                r = r.header(*k, *v);
-            }
-            let app = app.clone();
-            async move { app.oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
-        };
-        assert_eq!(status(&[("host", "127.0.0.1:7077")]).await, 200);
-        assert_eq!(status(&[("host", "localhost:7077")]).await, 200);
-        assert_eq!(status(&[("host", "memhouse.example.com")]).await, 403);
-        assert_eq!(status(&[("host", "127.0.0.1:7077"), ("x-forwarded-for", "203.0.113.9")]).await, 403);
-        assert_eq!(status(&[]).await, 403);
-    }
-
-    #[test]
-    fn a_subscription_serves_this_machine_only() {
-        let ok = |provider: &str, bind: &str, public: Option<&str>| {
-            let mut c = Config::default();
-            c.enrich.enabled = true;
-            c.enrich.llm.provider = provider.into();
-            c.server.bind = bind.into();
-            c.server.public_url = public.map(String::from);
-            check_subscription_is_local(&c).is_ok()
-        };
-        for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
-            assert!(ok("claude-code", bind, None) && ok("chatgpt", bind, None), "{bind}");
-        }
-        for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
-            assert!(!ok("codex", bind, None) && !ok("chatgpt", bind, None), "{bind}");
-            assert!(ok("openai", bind, None), "{bind}");
-        }
-        assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
-        assert!(check_subscription_is_local(&Config::default()).is_ok());
-        // The large model counts once it can be called, for the workers too.
-        let mut c = Config::default();
-        (c.enrich.enabled, c.enrich.workers) = (true, 4);
-        c.enrich.large_llm.provider = "codex".into();
-        c.server.bind = "0.0.0.0:7077".into();
-        assert!(c.enrich.escalate || (check_subscription_is_local(&c).is_ok() && c.enrich.effective_workers() == 4));
-        c.enrich.escalate = true;
-        assert!(check_subscription_is_local(&c).is_err() && c.enrich.effective_workers() == 1);
-        c.enrich.workers = 0;
-        assert_eq!(c.enrich.effective_workers(), 0);
-    }
-}
-
 /// Serve the API on `[server] bind` with the background workers ([`embedded::Background`]:
 /// enrichment, the write pipeline, retention) until Ctrl-C or, on Unix, SIGTERM.
 pub async fn serve(engine: Engine) -> anyhow::Result<()> {
@@ -464,6 +487,7 @@ pub async fn serve(engine: Engine) -> anyhow::Result<()> {
     // write nothing under MEMHOUSE_HOME for it.
     governance::check_before_serving(&engine).await?;
     check_subscription_is_local(&engine.cfg)?;
+    memhouse_models::consolidation_key(&engine.cfg)?;
     let bind = engine.cfg.server.bind.clone();
     let listener = tokio::net::TcpListener::bind(&bind).await.map_err(|e| anyhow::anyhow!("cannot listen on {bind}: {e}"))?;
     tracing::info!("MemHouse listening on http://{bind}");
@@ -568,7 +592,7 @@ async fn metrics(Who(c): Who) -> Result<Response, ApiError> {
     c.decide(&memhouse_core::access::AccessRequest::new(memhouse_core::access::Operation::Metrics)).await?;
     use memhouse_core::metrics::set;
     let q = c.engine.store.enrich_status(&c.who.principal.tenant, None).await?;
-    for (state, n) in [("pending", q.pending), ("running", q.running), ("done", q.done), ("failed", q.failed)] {
+    for (state, n) in [("pending", q.pending), ("running", q.running), ("done", q.done), ("failed", q.failed), ("deferred", q.deferred)] {
         set("memhouse_enrich_jobs", &[("state", state)], n as f64);
     }
     set("memhouse_enrich_queue_lag_seconds", &[], q.oldest_pending_secs.unwrap_or(0.0));
@@ -805,6 +829,11 @@ async fn erase_subject(Who(c): Who, PathParam(subject): PathParam<String>) -> Ap
     Ok(Json(json!({ "subject": subject, "deleted": r.deleted })))
 }
 
+/// The usage meter and the budget state of the caller's tenant (ECON-01, ECON-06).
+async fn usage(Who(c): Who, QueryParams(q): QueryParams<memhouse_core::economics::UsageQuery>) -> ApiResult<memhouse_core::economics::UsageReport> {
+    Ok(Json(c.usage(&q).await?))
+}
+
 async fn subjects(Who(c): Who) -> ApiResult<Vec<openapi::SubjectCount>> {
     Ok(Json(c.subjects().await?.into_iter().map(|(subject, memories)| openapi::SubjectCount { subject, memories }).collect()))
 }
@@ -954,3 +983,58 @@ async fn provider_ids(Who(c): Who, PathParam(name): PathParam<String>, QueryPara
 pub type DynStore = Arc<dyn Store>;
 
 pub use embedded::{embedded_config, lite_defaults, Embedded};
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn requests_that_came_through_a_proxy_are_refused() {
+        use tower::ServiceExt;
+        let app = Router::new().route("/", get(|| async { "ok" })).layer(middleware::from_fn(local_requests_only));
+        let status = |headers: &[(&str, &str)]| {
+            let mut r = Request::builder().uri("/");
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            let app = app.clone();
+            async move { app.oneshot(r.body(axum::body::Body::empty()).unwrap()).await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(&[("host", "127.0.0.1:7077")]).await, 200);
+        assert_eq!(status(&[("host", "localhost:7077")]).await, 200);
+        assert_eq!(status(&[("host", "memhouse.example.com")]).await, 403);
+        assert_eq!(status(&[("host", "127.0.0.1:7077"), ("x-forwarded-for", "203.0.113.9")]).await, 403);
+        assert_eq!(status(&[]).await, 403);
+    }
+
+    #[test]
+    fn a_subscription_serves_this_machine_only() {
+        let ok = |provider: &str, bind: &str, public: Option<&str>| {
+            let mut c = Config::default();
+            c.enrich.enabled = true;
+            c.enrich.llm.provider = provider.into();
+            c.server.bind = bind.into();
+            c.server.public_url = public.map(String::from);
+            check_subscription_is_local(&c).is_ok()
+        };
+        for bind in ["127.0.0.1:7077", "[::1]:7077", "localhost:7077"] {
+            assert!(ok("claude-code", bind, None) && ok("chatgpt", bind, None), "{bind}");
+        }
+        for bind in ["0.0.0.0:7077", "[::]:7077", "192.168.1.5:7077", "memhouse.example:7077"] {
+            assert!(!ok("codex", bind, None) && !ok("chatgpt", bind, None), "{bind}");
+            assert!(ok("openai", bind, None), "{bind}");
+        }
+        assert!(!ok("claude-code", "127.0.0.1:7077", Some("https://memhouse.example.com")));
+        assert!(check_subscription_is_local(&Config::default()).is_ok());
+        // The large model counts once it can be called, for the workers too.
+        let mut c = Config::default();
+        (c.enrich.enabled, c.enrich.workers) = (true, 4);
+        c.enrich.large_llm.provider = "codex".into();
+        c.server.bind = "0.0.0.0:7077".into();
+        assert!(c.enrich.escalate || (check_subscription_is_local(&c).is_ok() && c.enrich.effective_workers() == 4));
+        c.enrich.escalate = true;
+        assert!(check_subscription_is_local(&c).is_err() && c.enrich.effective_workers() == 1);
+        c.enrich.workers = 0;
+        assert_eq!(c.enrich.effective_workers(), 0);
+    }
+}

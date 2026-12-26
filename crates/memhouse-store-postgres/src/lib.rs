@@ -4,6 +4,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
+use memhouse_core::engine::recalls_erased_key;
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::types::*;
 use memhouse_core::Store;
@@ -12,6 +13,8 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::Row;
 use uuid::Uuid;
 
+mod consolidation;
+mod economics;
 mod governance;
 mod provider;
 mod template;
@@ -562,6 +565,15 @@ END $$;
 CREATE OR REPLACE TRIGGER mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation FOR EACH ROW EXECUTE FUNCTION mh_policy_activation_guard();
 "#;
 
+/// Schema v17 (G24, POL-06). Expand-only: a column and two indexes. An activation says which layer
+/// of the tenant it is of; rows from before are the tenant-wide policy's (the empty key), which
+/// is what every earlier statement meant. The second index finds the rejection of one record.
+const SCHEMA_V17_DDL: &str = r#"
+ALTER TABLE mh_policy_activation ADD COLUMN IF NOT EXISTS layer text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
+CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
+"#;
+
 impl PgStore {
     /// One probe's recall statement (the `db.search` span is the caller's).
     async fn search_one(&self, q: &SearchQuery) -> anyhow::Result<Vec<Hit>> {
@@ -719,6 +731,88 @@ impl PgStore {
         self
     }
 
+    /// A transaction that has the memory table for itself, to add or drop columns.
+    async fn alone(&self) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        for wait in lock_waits() {
+            let mut tx = self.pool.begin().await?;
+            if lock_readers_out(&mut tx).await? {
+                return Ok(tx);
+            }
+            drop(tx);
+            tokio::time::sleep(wait).await;
+        }
+        Err(kept_busy())
+    }
+
+    /// One attempt at the switch of a re-embedding.
+    async fn try_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Cutover> {
+        let mut tx = self.pool.begin().await?;
+        // Blocks writers (and other re-embedders) but not readers, until commit.
+        sqlx::query("LOCK TABLE mh_memory IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
+        let recorded: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'reembed_target_embedder'").fetch_optional(&mut *tx).await?;
+        anyhow::ensure!(recorded.as_deref() == Some(target.embedder.as_str()), "no re-embedding to {} is in progress", target.embedder);
+        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL").fetch_one(&mut *tx).await?;
+        if pending > 0 {
+            tx.rollback().await?;
+            return Ok(Cutover::Pending(pending as u64));
+        }
+        let old: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&mut *tx).await?;
+        // The old model's cached vectors are copies of content under a model no longer used; they
+        // go, so deletions never have to chase them (TR-WF-01).
+        if let Some(old) = old {
+            sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
+        }
+        // Whoever else switches the database needs the lock above, so this stands until the end.
+        if let Some(from) = &terms.from {
+            let held: std::collections::HashMap<String, String> =
+                sqlx::query_as("SELECT key, value FROM mh_meta WHERE key IN ('embedder', 'embedding_dim', 'passage_prefix')").fetch_all(&mut *tx).await?.into_iter().collect();
+            let value = |k: &str| held.get(k).cloned().unwrap_or_default();
+            let held = EmbeddingIdentity { embedder: value("embedder"), dim: value("embedding_dim").parse()?, passage_prefix: value("passage_prefix") };
+            if held != *from {
+                return Err(memhouse_core::reembed::baseline_changed(from, Some(&held)));
+            }
+        }
+        // What the switch waits for from here on it gives up after a moment, and starts over: the
+        // others may wait for the memory table, which this transaction holds.
+        sqlx::query(GIVE_UP_SOON).execute(&mut *tx).await?;
+        if let Some(gate) = &terms.gate {
+            // Nobody registers a suite or activates a policy between this look and the switch.
+            if !got(sqlx::query("LOCK TABLE mh_eval_suite, mh_policy_activation IN SHARE MODE").execute(&mut *tx).await)? {
+                return Ok(Cutover::Busy);
+            }
+            let suites: Vec<(String, String, String)> = sqlx::query_as("SELECT tenant, name, hash FROM mh_eval_suite").fetch_all(&mut *tx).await?;
+            let mut base = vec![];
+            for (tenant, _) in gate {
+                base.push(policy_base_on(&mut tx, tenant).await?);
+            }
+            if let Some(tenant) = memhouse_core::reembed::gate_moved(gate, &suites, &base) {
+                return Err(memhouse_core::reembed::gate_changed(&tenant));
+            }
+        }
+        if let Some((tenant, event)) = &terms.audit {
+            if !got(sqlx::query("SELECT pg_advisory_xact_lock(7270001)").execute(&mut *tx).await)? {
+                return Ok(Cutover::Busy);
+            }
+            self.audit_in(&mut tx, tenant, event).await?;
+        }
+        // From here on readers wait too, for as long as changing the catalog takes; what can take
+        // longer is done above.
+        if !lock_readers_out(&mut tx).await? {
+            return Ok(Cutover::Busy);
+        }
+        let drops: Vec<String> = NEXT_COLS.iter().map(|(_, cur)| format!("DROP COLUMN {cur}")).collect();
+        sqlx::query(trusted_sql!("ALTER TABLE mh_memory {}", drops.join(", "))).execute(&mut *tx).await?;
+        for (next, cur) in NEXT_COLS {
+            sqlx::query(trusted_sql!("ALTER TABLE mh_memory RENAME COLUMN {next} TO {cur}")).execute(&mut *tx).await?;
+        }
+        for (k, v) in [("embedder", target.embedder.clone()), ("embedding_dim", target.dim.to_string()), ("passage_prefix", target.passage_prefix.clone())] {
+            sqlx::query("INSERT INTO mh_meta(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(k).bind(v).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Cutover::Done)
+    }
+
     /// Fail recall in a process whose model is no longer the database's (after `memhouse reembed`).
     /// Writes are refused by the database itself; this covers reads, checked every `recheck`.
     async fn ensure_current(&self) -> anyhow::Result<()> {
@@ -754,6 +848,53 @@ impl PgStore {
         let passage_prefix = self.meta(&format!("{prefix}passage_prefix")).await?.unwrap_or_default();
         Ok(Some(EmbeddingIdentity { embedder, dim: dim.parse()?, passage_prefix }))
     }
+}
+
+/// Lock everybody out of the memory table until the transaction ends, or say that somebody
+/// is in it. The lock is not waited for in the queue, where a long reader (an export, a backup)
+/// would hold back every recall behind this transaction: it is given up well within a recall's
+/// time, and the caller rolls back and tries again.
+async fn lock_readers_out(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> anyhow::Result<bool> {
+    sqlx::query(GIVE_UP_SOON).execute(&mut **tx).await?;
+    if !got(sqlx::query("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut **tx).await)? {
+        return Ok(false);
+    }
+    sqlx::query("SET LOCAL lock_timeout = 0").execute(&mut **tx).await?;
+    Ok(true)
+}
+
+const GIVE_UP_SOON: &str = "SET LOCAL lock_timeout = '150ms'";
+
+/// Whether a lock was got: not if it was given up, and the transaction is then over.
+fn got<T>(lock: Result<T, sqlx::Error>) -> anyhow::Result<bool> {
+    match lock {
+        Ok(_) => Ok(true),
+        // lock_not_available, deadlock_detected
+        Err(e) if matches!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("55P03" | "40P01")) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How long to wait between two attempts at that lock: a little over a minute in all. Shortly at
+/// first: under steady writes it is mostly a writer that had read the table and now waits for
+/// this very transaction, and each moment more brings records without a vector of the next model.
+fn lock_waits() -> impl Iterator<Item = std::time::Duration> {
+    std::iter::repeat_n(25, 8).chain(std::iter::repeat_n(200, 25)).chain(std::iter::repeat_n(1000, 60)).map(std::time::Duration::from_millis)
+}
+
+fn kept_busy() -> anyhow::Error {
+    anyhow::anyhow!(
+        "another session has been reading the memories for over a minute (an export or a backup, or an idle transaction): run the command again when it has ended (progress is kept)"
+    )
+}
+
+/// What came of one attempt at the switch of a re-embedding.
+enum Cutover {
+    Done,
+    /// This many records have no vector of the new model yet.
+    Pending(u64),
+    /// Another session holds the table; nothing was changed.
+    Busy,
 }
 
 /// A database URL without its credentials: the user and password before the host, and the
@@ -808,20 +949,35 @@ struct Variant {
     no_session: bool,
     /// The statement also returns each row's vector (near-duplicate removal, ECON-03).
     vectors: bool,
+    /// Not a search: the terms a prepared text names (MEM-03).
+    terms: bool,
+    /// No superseded version, also with `as_of`.
+    current: bool,
 }
 
 impl Variant {
     fn of(q: &SearchQuery) -> Variant {
-        Variant { shared: !q.shared_agents.is_empty(), no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY), vectors: q.with_vectors }
+        Variant {
+            terms: q.terms,
+            current: q.current_only,
+            shared: !q.shared_agents.is_empty(),
+            no_session: q.scope.session.as_deref() == Some(memhouse_core::access::NOBODY),
+            vectors: q.with_vectors,
+        }
     }
 }
 
 /// The filters of a recall. The default variant is the statement the guard's baselines were
 /// measured with.
 fn search_filters(v: Variant) -> String {
-    SEARCH_FILTERS
+    let f = SEARCH_FILTERS
         .replace("{AGENT}\n", if v.shared { AGENT_FILTER_SHARED } else { AGENT_FILTER })
-        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER })
+        .replace("{SESSION}\n", if v.no_session { SESSION_FILTER_NONE } else { SESSION_FILTER });
+    if v.current {
+        f + "    AND m.status <> 'superseded'\n"
+    } else {
+        f
+    }
 }
 
 /// The single-statement hybrid recall (keyword + vector candidates fused by RRF, section 4.5).
@@ -854,6 +1010,9 @@ fn search_sql_with(filtered: bool, v: Variant, ts: &[String]) -> String {
     // sides handle it element by element. With the 120 vectors of a recall of 100 and its
     // reserve that was a fifth of the statement's time on the benchmark machine (G38).
     let emb = if v.vectors { "vector_send(m.embedding)" } else { "NULL::bytea" };
+    if v.terms {
+        return terms_sql(&filters, emb);
+    }
     let sql = format!(
         r#"
 WITH q AS (
@@ -924,6 +1083,28 @@ ORDER BY f.score DESC, f.sim DESC NULLS LAST
 "#
     );
     localize(sql, ts)
+}
+
+/// The terms of a subject that a prepared text names (MEM-03), with the parameters and the
+/// columns of the recall statement: it is one more probe under the recall's `UNION ALL`, so a
+/// recall stays one round trip. It reads the subject's taxonomic records alone, which
+/// `mh_memory_subject_idx` finds by status and kind.
+fn terms_sql(filters: &str, emb: &str) -> String {
+    format!(
+        r#"
+SELECT {COLS}, 1.0::float8 AS score, NULL::int AS krk, NULL::int AS vrk, NULL::float8 AS sim, {emb} AS emb, 0 AS probe
+FROM mh_memory m CROSS JOIN LATERAL (
+  SELECT max(octet_length(n #>> '{{}}')) AS len
+  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(m.metadata -> '{key}') = 'array' THEN m.metadata -> '{key}' ELSE '[]' END) n
+  WHERE jsonb_typeof(n) = 'string' AND strpos($17, ' ' || (n #>> '{{}}') || ' ') > 0
+) name
+WHERE m.tenant = $1 AND m.subject = $2 AND m.kind = 'taxonomic' AND m.status IN ('committed', 'superseded')
+{filters}
+    AND name.len IS NOT NULL
+ORDER BY name.len DESC, m.created_at DESC, m.id LIMIT $15
+"#,
+        key = memhouse_core::terms::KEY
+    )
 }
 
 /// The recall statement for the text-search configurations of the enabled languages. With
@@ -1019,7 +1200,7 @@ struct Probe {
 
 impl Probe {
     fn of(q: &SearchQuery) -> Probe {
-        let use_kw = q.mode != RetrievalMode::Dense;
+        let use_kw = q.mode != RetrievalMode::Dense && !q.terms;
         Probe {
             tsq: if use_kw { or_query(&q.text) } else { String::new() },
             kinds: q.kinds.as_ref().map(|ks| ks.iter().map(|k| k.as_str().to_string()).collect()),
@@ -1473,6 +1654,7 @@ impl PgStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            consolidation::link(tx, r).await?;
         }
         Ok(inserted)
     }
@@ -1704,6 +1886,14 @@ impl memhouse_core::IntakeQueue for PgStore {
         }))
     }
 
+    async fn holds(&self, p: &memhouse_core::intake::Proposal) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_intake WHERE id = $1 AND status IN ('pending', 'running') AND payload IS NOT NULL AND record_ids @> $2)")
+            .bind(p.id)
+            .bind(p.record_ids())
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     async fn pending_proposal(&self, tenant: &str, record_id: Uuid) -> anyhow::Result<Option<Uuid>> {
         Ok(sqlx::query_scalar("SELECT id FROM mh_intake WHERE tenant = $1 AND record_ids @> ARRAY[$2]::uuid[] AND status IN ('pending', 'running') LIMIT 1")
             .bind(tenant)
@@ -1859,9 +2049,28 @@ pub(crate) async fn policy_propose_on(
     row_to_spec(&r)
 }
 
-/// Mark a `proposed` version approved and activate it; false, with nothing written, if it
-/// was not `proposed`.
-pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+/// Whether a version of the tenant is stored, and an error if its spec is for another layer
+/// than `layer` (POL-06: a spec belongs to one layer, by its `scope`, and is approved and
+/// activated only there). The spec is read in the caller's transaction, by the derivation
+/// the engine uses.
+async fn spec_in_layer_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: u32) -> anyhow::Result<bool> {
+    let spec: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT spec FROM mh_policy_spec WHERE tenant = $1 AND version = $2").bind(tenant).bind(version as i32).fetch_optional(&mut *tx).await?;
+    let Some(spec) = spec else { return Ok(false) };
+    let own = memhouse_core::policy::layer_key_of(&spec);
+    if own != layer {
+        return Err(memhouse_core::policy::wrong_layer(version, &own, layer));
+    }
+    Ok(true)
+}
+
+/// Mark a `proposed` version approved and activate it in a layer (the empty key: the
+/// tenant-wide policy); false, with nothing written, if it was not `proposed`. A version
+/// whose spec is for another layer is an error.
+pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: u32, approver: &str, compiled: &str) -> anyhow::Result<bool> {
+    if !spec_in_layer_on(tx, tenant, layer, version).await? {
+        return Ok(false);
+    }
     let n = sqlx::query("UPDATE mh_policy_spec SET status = 'approved', approved_by = $3, approved_at = now() WHERE tenant = $1 AND version = $2 AND status = 'proposed'")
         .bind(tenant)
         .bind(version as i32)
@@ -1872,34 +2081,71 @@ pub(crate) async fn policy_approve_on(tx: &mut sqlx::PgConnection, tenant: &str,
     if n == 0 {
         return Ok(false);
     }
-    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom) VALUES ($1, $2, $3, 'approve', $4)")
+    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, 'approve', $4, $5)")
         .bind(tenant)
         .bind(version as i32)
         .bind(compiled)
         .bind(approver)
+        .bind(layer)
         .execute(&mut *tx)
         .await?;
     Ok(true)
 }
 
-/// Activate an approved version, or the default policy (`None`); the guard refuses any other.
-pub(crate) async fn policy_activate_on(tx: &mut sqlx::PgConnection, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom) VALUES ($1, $2, $3, $4, $5)")
+/// Activate an approved version in a layer, or nothing (`None`: the default policy for the
+/// tenant-wide layer); the guard refuses any other. A version whose spec is for another
+/// layer is an error; activating nothing names no spec.
+pub(crate) async fn policy_activate_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
+    if let Some(v) = version {
+        spec_in_layer_on(tx, tenant, layer, v).await?;
+    }
+    sqlx::query("INSERT INTO mh_policy_activation (tenant, version, compiled, action, by_whom, layer) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(tenant)
         .bind(version.map(|v| v as i32))
         .bind(compiled)
         .bind(action)
         .bind(by)
+        .bind(layer)
         .execute(&mut *tx)
         .await?;
     Ok(())
 }
 
-/// The tenant's last activation, its id and the version it activated (`None` for the
-/// default policy); `None` for a tenant with no activation.
+/// The version each layer's last activation activated, by layer key (the empty key: the
+/// tenant-wide policy), for the layers that have one: a layer whose last activation
+/// activated nothing (the default policy, or no layer) is left out, as is one with no
+/// activation.
+pub(crate) async fn policy_active_bases_on(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<Vec<(String, memhouse_core::template_install::PolicyBase)>> {
+    let rows: Vec<(String, i64, i32)> = sqlx::query_as(
+        "SELECT layer, id, version FROM mh_policy_activation WHERE tenant = $1 AND version IS NOT NULL \
+         AND id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = $1 GROUP BY layer) ORDER BY layer",
+    )
+    .bind(tenant)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Checked, as the tenant-wide base below: a stored number that is no version is an error
+    // of the read, not another version.
+    rows.into_iter()
+        .map(|(layer, activation, v)| match u32::try_from(v) {
+            Ok(version) if version > 0 => Ok((layer, memhouse_core::template_install::PolicyBase { activation, version: Some(version) })),
+            _ => Err(anyhow::anyhow!("a policy activation of tenant {tenant} in layer {layer:?} names version {v}, which is not a policy version")),
+        })
+        .collect()
+}
+
+/// The last activation of the tenant-wide policy (the org layer), its id and the version
+/// it activated (`None` for the default policy); `None` for a tenant with no such activation.
 pub(crate) async fn policy_base_on(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
-    let last: Option<(i64, Option<i32>)> =
-        sqlx::query_as("SELECT id, version FROM mh_policy_activation WHERE tenant = $1 ORDER BY id DESC LIMIT 1").bind(tenant).fetch_optional(&mut *tx).await?;
+    policy_last_on(tx, tenant, "").await
+}
+
+/// The last activation of one layer, as [`policy_base_on`] reads the tenant-wide one's.
+pub(crate) async fn policy_last_on(tx: &mut sqlx::PgConnection, tenant: &str, layer: &str) -> anyhow::Result<Option<memhouse_core::template_install::PolicyBase>> {
+    let last: Option<(i64, Option<i32>)> = sqlx::query_as("SELECT id, version FROM mh_policy_activation WHERE tenant = $1 AND layer = $2 ORDER BY id DESC LIMIT 1")
+        .bind(tenant)
+        .bind(layer)
+        .fetch_optional(&mut *tx)
+        .await?;
     last.map(|(activation, version)| {
         let version =
             version.map(|v| u32::try_from(v).map_err(|_| anyhow::anyhow!("policy activation {activation} names version {v}, which is not a policy version"))).transpose()?;
@@ -1942,6 +2188,56 @@ pub(crate) async fn suite_hash_on(tx: &mut sqlx::PgConnection, tenant: &str, nam
     Ok(sqlx::query_scalar("SELECT hash FROM mh_eval_suite WHERE tenant = $1 AND name = $2").bind(tenant).bind(name).fetch_optional(&mut *tx).await?)
 }
 
+/// The condition on `mh_memory m` that leaves out what the worker rejected for a policy that
+/// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
+/// same field in its own audit event, which `mh_audit_reject_idx` finds by the record. `detail` is compact JSON
+/// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
+/// Not an EXISTS: the planner may answer one by hashing the action's events of every tenant.
+macro_rules! not_for_now {
+    () => {
+        "NOT (status = 'rejected' AND metadata->>'rejected_for' IS NOT NULL AND (\
+               SELECT a.id FROM mh_audit a WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND strpos(a.detail, '\"rejected_for\":') > 0 LIMIT 1) IS NOT NULL)"
+    };
+}
+
+/// Refuse a write whose caller was judged by other teams than the ones stored now. The write's
+/// transaction holds the tenant's lock, as `PgStore::principal_put_if` says.
+async fn teams_hold_on(tx: &mut sqlx::PgConnection, tenant: &str, held: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+    for h in held {
+        let stored: Option<Option<String>> =
+            sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(&h.principal).bind(tenant).fetch_optional(&mut *tx).await?;
+        if !h.holds(stored.as_ref().map(|t| t.as_deref())) {
+            return Err(memhouse_core::policy::team_changed(&h.principal));
+        }
+    }
+    Ok(())
+}
+
+async fn key_put_on(c: &mut sqlx::PgConnection, k: &memhouse_core::identity::ApiKey) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+        .bind(&k.id)
+        .bind(&k.principal_id)
+        .bind(&k.hash)
+        .bind(&k.scopes)
+        .bind(k.expires_at)
+        .bind(k.revoked_at)
+        .bind(k.created_at)
+        .bind(&k.created_by)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+async fn key_end_on(c: &mut sqlx::PgConnection, id: &str, expire_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<bool> {
+    let r = match expire_at {
+        None => sqlx::query("UPDATE mh_api_key SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL").bind(id).execute(c).await?,
+        Some(at) => {
+            sqlx::query("UPDATE mh_api_key SET expires_at = least(COALESCE(expires_at, 'infinity'), $2) WHERE id = $1 AND revoked_at IS NULL").bind(id).bind(at).execute(c).await?
+        }
+    };
+    Ok(r.rows_affected() > 0)
+}
+
 #[async_trait]
 impl Store for PgStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
@@ -1979,12 +2275,20 @@ impl Store for PgStore {
         sqlx::raw_sql(SCHEMA_V10_DDL).execute(&self.pool).await?;
         sqlx::raw_sql(SCHEMA_V11_DDL).execute(&self.pool).await?;
         // v12 (G22): legal holds, deletion requests and job runs; then, where the configuration
-        // asks for them, monthly episodic partitions and row-level security.
+        // asks for them, monthly episodic partitions.
         self.migrate_v12().await?;
         // v13 (G23): context providers and the external-id map.
         sqlx::raw_sql(provider::SCHEMA_V13_DDL).execute(&self.pool).await?;
         // v14 (G24): template installs.
         sqlx::raw_sql(template::SCHEMA_V14_DDL).execute(&self.pool).await?;
+        // v15 (G25): the usage meter and tenant budgets.
+        sqlx::raw_sql(economics::SCHEMA_V15_DDL).execute(&self.pool).await?;
+        // v16 (G25): which event has which summary.
+        sqlx::raw_sql(consolidation::SCHEMA_V16_DDL).execute(&self.pool).await?;
+        // v17 (G24): policy layers.
+        sqlx::raw_sql(SCHEMA_V17_DDL).execute(&self.pool).await?;
+        // Row-level security, where the configuration asks for it (G22).
+        self.rls_install().await?;
         for (k, v) in [
             ("schema_version", SCHEMA_VERSION.to_string()),
             ("embedding_dim", dim.to_string()),
@@ -2069,6 +2373,20 @@ impl Store for PgStore {
             }
             // A record forgotten while this attempt ran left the proposal: retry with what is left.
             anyhow::ensure!(w.records.iter().all(|r| queued.contains(&r.memory.id)), "a record of proposal {pid} was forgotten while it was being written");
+        }
+        if let Some((job, attempt)) = w.enriches {
+            // Locks the job: it is not claimed again before these facts are committed.
+            let held: Option<i64> = sqlx::query_scalar("SELECT id FROM mh_enrich_job WHERE id = $1 AND status = 'running' AND attempts = $2 FOR UPDATE")
+                .bind(job)
+                .bind(attempt)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if held.is_none() {
+                return Ok(false);
+            }
+        }
+        if !w.consolidates.is_empty() && !self.sources_unchanged(&mut tx, w).await? {
+            return Ok(false);
         }
         if !w.records.is_empty() {
             // Exactly once in effect (TR-IN-03): the record ids are the proposal's idempotency key.
@@ -2392,10 +2710,12 @@ impl Store for PgStore {
     async fn find_by_hash(&self, tenant: &str, subject: &str, hash: &str) -> anyhow::Result<Option<Uuid>> {
         // Ordered: without it the row returned is whichever the scan meets first, and an
         // update of the held record (a counted repeat) moves it behind its rejected repeats.
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' \
-             ORDER BY CASE status WHEN 'committed' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1",
-        )
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT id FROM mh_memory m WHERE tenant = $1 AND subject = $2 AND content_hash = $3 AND status <> 'superseded' AND ",
+            not_for_now!(),
+            " \
+             ORDER BY CASE WHEN status = 'committed' THEN 0 WHEN status = 'candidate' THEN 1 ELSE 2 END, created_at, id LIMIT 1"
+        ))
         .bind(tenant)
         .bind(subject)
         .bind(hash)
@@ -2408,7 +2728,7 @@ impl Store for PgStore {
         if hashes.is_empty() {
             return Ok(Default::default());
         }
-        let v: Vec<String> = sqlx::query_scalar("SELECT content_hash FROM mh_memory WHERE tenant = $1 AND subject = $2 AND content_hash = ANY($3)")
+        let v: Vec<String> = sqlx::query_scalar(concat!("SELECT content_hash FROM mh_memory m WHERE tenant = $1 AND subject = $2 AND content_hash = ANY($3) AND ", not_for_now!()))
             .bind(tenant)
             .bind(subject)
             .bind(hashes)
@@ -3067,6 +3387,16 @@ impl Store for PgStore {
         let mut tx = self.pool.begin().await?;
         sqlx::query(governance::TENANT_ERASE_SHARED).bind(&r.tenant).execute(&mut *tx).await?;
         sqlx::query(SUBJECT_LOCK_SQL).bind(&r.tenant).bind(&r.subject).execute(&mut *tx).await?;
+        // The same for the user it was made for, whose erasure has no ledger row of its own:
+        // `recalls_delete` leaves a mark. What is written before that, it removes.
+        if let Some(user) = &r.user {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(7270009, hashtext($1 || chr(31) || $2))").bind(&r.tenant).bind(user).execute(&mut *tx).await?;
+            let erased: Option<String> =
+                sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = $1").bind(format!("state.{}", recalls_erased_key(&r.tenant, user))).fetch_optional(&mut *tx).await?;
+            if erased.map(|at| at.parse::<i64>()).transpose()?.is_some_and(|at| at + 5_000_000 >= r.at.timestamp_micros()) {
+                return Ok(());
+            }
+        }
         sqlx::query(
             "INSERT INTO mh_recall (id, tenant, subject, principal, acting_user, at, body) SELECT $1, $2, $3, $4, $5, $6, $7 \
              WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $2 AND ((l.scope = 'subject' AND l.subject = $3) OR l.scope = 'tenant') \
@@ -3092,6 +3422,24 @@ impl Store for PgStore {
         Ok(body.map(serde_json::from_value).transpose()?)
     }
 
+    async fn recall_erased(&self, r: &RecallRecord) -> anyhow::Result<bool> {
+        // What `recall_put` compares with.
+        let user = r.user.as_deref().map(|u| format!("state.{}", recalls_erased_key(&r.tenant, u)));
+        let mark: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = $1").bind(user).fetch_optional(&self.pool).await?;
+        if mark.map(|at| at.parse::<i64>()).transpose()?.is_some_and(|at| at + 5_000_000 >= r.at.timestamp_micros()) {
+            return Ok(true);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $1 AND ((l.scope = 'subject' AND l.subject = $2) OR l.scope = 'tenant') \
+                            AND l.at + interval '5 seconds' >= $3)",
+        )
+        .bind(&r.tenant)
+        .bind(&r.subject)
+        .bind(r.at)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn recalls_recent(&self, tenant: &str, since: chrono::DateTime<chrono::Utc>, limit: usize) -> anyhow::Result<Vec<RecallRecord>> {
         let bodies: Vec<serde_json::Value> = sqlx::query_scalar("SELECT body FROM mh_recall WHERE tenant = $1 AND at >= $2 ORDER BY at DESC, id DESC LIMIT $3")
             .bind(tenant)
@@ -3103,12 +3451,30 @@ impl Store for PgStore {
     }
 
     async fn recalls_delete(&self, tenant: &str, user: Option<&str>, older_than_days: Option<u32>) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        // Waits for an explanation of the user's recall that is being written, so that it is
+        // removed here; one written afterwards finds the mark (`recall_put`). The mark is the
+        // moment of the erasure itself: a request can be carried out long after it was made, and
+        // stays open while a legal hold keeps some of what it matches.
+        if let Some(user) = user {
+            sqlx::query("SELECT pg_advisory_xact_lock(7270009, hashtext($1 || chr(31) || $2))").bind(tenant).bind(user).execute(&mut *tx).await?;
+            if older_than_days.is_none() {
+                sqlx::query(
+                    "INSERT INTO mh_meta (key, value) VALUES ($1, (extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text) \
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                )
+                .bind(format!("state.{}", recalls_erased_key(tenant, user)))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         let r = sqlx::query("DELETE FROM mh_recall WHERE tenant = $1 AND ($2::text IS NULL OR acting_user = $2) AND ($3::int IS NULL OR at < now() - make_interval(days => $3))")
             .bind(tenant)
             .bind(user)
             .bind(older_than_days.map(|d| d as i32))
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(r.rows_affected())
     }
 
@@ -3139,6 +3505,18 @@ impl Store for PgStore {
     }
 
     async fn principal_put(&self, p: &memhouse_core::identity::Principal) -> anyhow::Result<()> {
+        self.principal_put_if(p, &[]).await
+    }
+
+    async fn principal_put_if(&self, p: &memhouse_core::identity::Principal, if_teams: &[memhouse_core::policy::HeldTeam]) -> anyhow::Result<()> {
+        // Under the tenant's lock, which a policy commit holds while it reads an agent's team
+        // again and writes (`PolicyCommit::if_teams`): a change of team is whole before that
+        // read or after that commit, never between the two. The lock is the first thing this
+        // transaction takes and the statement below takes no other, so the order of locks is
+        // the one every other holder uses (`template::tenant_lock`).
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, &p.tenant).await?;
+        teams_hold_on(&mut tx, &p.tenant, if_teams).await?;
         sqlx::query(
             "INSERT INTO mh_principal (id, tenant, kind, name, subjects, kinds, denied_labels, org, team, can_commit, act_as, disabled_at, created_at, created_by) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
@@ -3159,9 +3537,25 @@ impl Store for PgStore {
         .bind(p.disabled_at)
         .bind(p.created_at)
         .bind(&p.created_by)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
+    }
+
+    async fn principal_disable_if(
+        &self,
+        tenant: &str,
+        id: &str,
+        disabled_at: Option<chrono::DateTime<chrono::Utc>>,
+        if_teams: &[memhouse_core::policy::HeldTeam],
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, tenant).await?;
+        teams_hold_on(&mut tx, tenant, if_teams).await?;
+        let r = sqlx::query("UPDATE mh_principal SET disabled_at = $3 WHERE id = $1 AND tenant = $2").bind(id).bind(tenant).bind(disabled_at).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(r.rows_affected() > 0)
     }
 
     async fn principals(&self, tenant: Option<&str>) -> anyhow::Result<Vec<memhouse_core::identity::Principal>> {
@@ -3173,32 +3567,30 @@ impl Store for PgStore {
     }
 
     async fn api_key_put(&self, k: &memhouse_core::identity::ApiKey) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO mh_api_key (id, principal_id, hash, scopes, expires_at, revoked_at, created_at, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-            .bind(&k.id)
-            .bind(&k.principal_id)
-            .bind(&k.hash)
-            .bind(&k.scopes)
-            .bind(k.expires_at)
-            .bind(k.revoked_at)
-            .bind(k.created_at)
-            .bind(&k.created_by)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        key_put_on(&mut *self.pool.acquire().await?, k).await
     }
 
     async fn api_key_end(&self, id: &str, expire_at: Option<chrono::DateTime<chrono::Utc>>) -> anyhow::Result<bool> {
-        let r = match expire_at {
-            None => sqlx::query("UPDATE mh_api_key SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL").bind(id).execute(&self.pool).await?,
-            Some(at) => {
-                sqlx::query("UPDATE mh_api_key SET expires_at = least(COALESCE(expires_at, 'infinity'), $2) WHERE id = $1 AND revoked_at IS NULL")
-                    .bind(id)
-                    .bind(at)
-                    .execute(&self.pool)
-                    .await?
+        key_end_on(&mut *self.pool.acquire().await?, id, expire_at).await
+    }
+
+    async fn credential_commit(&self, c: &memhouse_core::identity::CredentialCommit<'_>) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        template::tenant_lock(&mut tx, c.tenant).await?;
+        teams_hold_on(&mut tx, c.tenant, c.if_teams).await?;
+        if let Some((id, expire_at)) = c.end {
+            if !key_end_on(&mut tx, id, expire_at).await? {
+                return Ok(false);
             }
-        };
-        Ok(r.rows_affected() > 0)
+        }
+        if let Some(key) = c.put {
+            key_put_on(&mut tx, key).await?;
+        }
+        for a in &c.audit {
+            self.audit_in(&mut tx, c.tenant, a).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn api_keys(&self, principal: Option<&str>) -> anyhow::Result<Vec<memhouse_core::identity::ApiKey>> {
@@ -3323,6 +3715,10 @@ impl Store for PgStore {
     }
 
     async fn delete_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<u64> {
+        Ok(self.erase_tenant(tenant, actor).await?.deleted)
+    }
+
+    async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
         let mut total = 0;
         // Under a legal hold the tenant's held records stay, and with them its queue, links and
         // the rest: the erasure is finished when the hold is released (GOV-09).
@@ -3354,7 +3750,7 @@ impl Store for PgStore {
         // Whatever was read before the loop: a hold placed while it ran keeps its records, and
         // with them the tenant's queue, links and the rest.
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         // What is left without a record: links, remembered responses, queued jobs and writes.
         let mut tx = self.pool.begin().await?;
@@ -3365,12 +3761,12 @@ impl Store for PgStore {
         // there (one written since the count above). The next pass finishes it.
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&mut *tx).await?;
         if left > 0 {
-            return Ok(total);
+            return Ok(TenantErasure { deleted: total, complete: false });
         }
         self.erase_tenant_rest(&mut tx, tenant).await?;
         sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (clock_timestamp(), $1, 'tenant', $2)").bind(tenant).bind(actor).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(total)
+        Ok(TenantErasure { deleted: total, complete: true })
     }
 
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>> {
@@ -3394,7 +3790,7 @@ impl Store for PgStore {
 
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
-            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, \
+            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
@@ -3427,7 +3823,7 @@ impl Store for PgStore {
 
     async fn enrich_claim_for(&self, tenant: &str, subject: &str, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
-            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, \
+            "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
@@ -3457,16 +3853,18 @@ impl Store for PgStore {
             .collect()
     }
 
-    async fn enrich_finish(&self, id: i64, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
+    async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
         // The lag is measured in the database so it is not skewed by the worker's clock.
         sqlx::query(
             // The keys recorded when the answers were cached stand (there may be more than this one).
             "UPDATE mh_enrich_job SET status = 'done', finished_at = now(), locked_until = NULL, cache_key = coalesce(cache_key, $2), \
-             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) WHERE id = $1",
+             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) \
+             WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
         .bind(cache_key)
         .bind(serde_json::to_value(outcome)?)
+        .bind(attempt)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -3504,13 +3902,17 @@ impl Store for PgStore {
     }
 
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus> {
-        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT status, count(*) FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) GROUP BY status")
-            .bind(tenant)
-            .bind(subject)
-            .fetch_all(&self.pool)
-            .await?;
+        // A job the budget or the quota put back waits under a name of its own (ECON-06).
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT CASE WHEN status = 'pending' AND deferred_reason IS NOT NULL THEN 'deferred' ELSE status END, count(*) FROM mh_enrich_job \
+             WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) GROUP BY 1",
+        )
+        .bind(tenant)
+        .bind(subject)
+        .fetch_all(&self.pool)
+        .await?;
         let oldest: Option<f64> = sqlx::query_scalar(
-            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running')",
+            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
         )
         .bind(tenant)
         .bind(subject)
@@ -3520,12 +3922,127 @@ impl Store for PgStore {
         for (s, n) in rows {
             match s.as_str() {
                 "pending" => st.pending = n,
+                "deferred" => st.deferred = n,
                 "running" => st.running = n,
                 "done" => st.done = n,
                 _ => st.failed += n,
             }
         }
         Ok(st)
+    }
+
+    async fn enrich_defer(&self, id: i64, attempt: i32, until: DateTime<Utc>, reason: &str, budget_at: Option<DateTime<Utc>>) -> anyhow::Result<()> {
+        self.enrich_put_back(id, attempt, until, reason, budget_at).await
+    }
+
+    async fn usage_add(&self, rows: &[memhouse_core::economics::UsageDelta], storage: &[memhouse_core::economics::StorageSample]) -> anyhow::Result<()> {
+        self.usage_add_rows(rows, storage).await
+    }
+
+    async fn usage_rows(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_read(tenant, from, to).await
+    }
+
+    async fn usage_sums(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::UsageDelta>> {
+        self.usage_sum_read(tenant, from, to).await
+    }
+
+    async fn usage_storage(&self, tenant: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::StorageSample>> {
+        self.usage_storage_read(tenant, from, to).await
+    }
+
+    async fn usage_since(&self, tenant: &str) -> anyhow::Result<Option<DateTime<Utc>>> {
+        self.usage_first(tenant).await
+    }
+
+    async fn tenant_storage(&self, tenant: &str) -> anyhow::Result<(i64, i64)> {
+        self.storage_of(tenant).await
+    }
+
+    async fn budget_get(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::economics::TenantBudget>> {
+        self.budget_one(tenant).await
+    }
+
+    async fn budgets(&self) -> anyhow::Result<Vec<memhouse_core::economics::TenantBudget>> {
+        self.budget_all().await
+    }
+
+    async fn budget_set(&self, change: &memhouse_core::economics::BudgetChange) -> anyhow::Result<memhouse_core::economics::TenantBudget> {
+        self.budget_change(change).await
+    }
+
+    async fn budget_period(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<Option<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_one(tenant, period_start).await
+    }
+
+    async fn budget_periods(&self, period_start: DateTime<Utc>) -> anyhow::Result<Vec<memhouse_core::economics::BudgetPeriod>> {
+        self.budget_period_all(period_start).await
+    }
+
+    async fn budget_reserved(&self, tenant: &str, period_start: DateTime<Utc>) -> anyhow::Result<i64> {
+        self.budget_reserved_sum(tenant, period_start).await
+    }
+
+    async fn budget_reserve(&self, req: &memhouse_core::economics::ReserveRequest) -> anyhow::Result<memhouse_core::economics::ReserveOutcome> {
+        self.budget_take(req).await
+    }
+
+    async fn budget_settle(&self, id: Uuid, how: memhouse_core::economics::Settlement) -> anyhow::Result<bool> {
+        self.budget_end(id, how).await
+    }
+
+    async fn budget_expire(&self, now: DateTime<Utc>) -> anyhow::Result<u64> {
+        self.budget_lapse(now).await
+    }
+
+    async fn consolidation_groups(&self, tenant: &str, before: DateTime<Utc>, min: usize, limit: usize) -> anyhow::Result<Vec<memhouse_core::consolidation::DueGroup>> {
+        self.due_groups(tenant, before, min, limit).await
+    }
+
+    async fn consolidation_sources(&self, tenant: &str, key: &memhouse_core::consolidation::GroupKey, before: DateTime<Utc>, limit: usize) -> anyhow::Result<Vec<Memory>> {
+        self.due_sources(tenant, key, before, limit).await
+    }
+
+    async fn consolidation_backlog(&self, tenant: &str, before: DateTime<Utc>, min: usize) -> anyhow::Result<memhouse_core::consolidation::Backlog> {
+        self.due_backlog(tenant, before, min).await
+    }
+
+    async fn consolidation_counts(&self, tenant: &str) -> anyhow::Result<memhouse_core::consolidation::Counts> {
+        self.summary_counts(tenant).await
+    }
+
+    async fn consolidation_keep_out(
+        &self,
+        tenant: &str,
+        key: &memhouse_core::consolidation::GroupKey,
+        events: &[memhouse_core::consolidation::ReadEvent],
+        why: memhouse_core::consolidation::KeepOut,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        self.keep_out(tenant, key, events, why, audit).await
+    }
+
+    async fn consolidation_drop_withdrawn(&self, tenant: &str, limit: usize) -> anyhow::Result<u64> {
+        self.drop_withdrawn(tenant, limit).await
+    }
+
+    async fn consolidation_rollback(&self, tenant: &str, id: Uuid, by: &str, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<memhouse_core::consolidation::Rollback> {
+        self.roll_back(tenant, id, by, audit).await
+    }
+
+    async fn consolidation_allow(&self, tenant: &str, subject: Option<&str>, by: &str) -> anyhow::Result<u64> {
+        self.allow_again(tenant, subject, by).await
+    }
+
+    async fn budget_mark(
+        &self,
+        tenant: &str,
+        period_start: DateTime<Utc>,
+        period_end: DateTime<Utc>,
+        mark: memhouse_core::economics::Mark,
+        audit: &memhouse_core::intake::AuditEntry,
+    ) -> anyhow::Result<bool> {
+        self.budget_mark_once(tenant, period_start, period_end, mark, audit).await
     }
 
     async fn enrich_outcomes(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<EnrichOutcome>> {
@@ -3629,18 +4146,14 @@ impl Store for PgStore {
         Ok(sqlx::query_scalar("SELECT body FROM mh_policy WHERE version = $1").bind(version).fetch_optional(&self.pool).await?)
     }
 
-    async fn policy_propose(
-        &self,
-        tenant: &str,
-        name: &str,
-        spec: &serde_json::Value,
-        spec_hash: &str,
-        by: &str,
-        note: Option<&str>,
-    ) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+    async fn policy_propose_commit(&self, p: &memhouse_core::policy::PolicyProposal) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
+        // The version and its audit events, or neither: an error drops the transaction.
         let mut tx = self.pool.begin().await?;
-        template::tenant_lock(&mut tx, tenant).await?;
-        let rec = policy_propose_on(&mut tx, tenant, name, spec, spec_hash, by, note).await?;
+        template::tenant_lock(&mut tx, &p.tenant).await?;
+        let rec = policy_propose_on(&mut tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref()).await?;
+        for a in p.audit_for(rec.version) {
+            self.audit_in(&mut tx, &p.tenant, &a).await?;
+        }
         tx.commit().await?;
         Ok(rec)
     }
@@ -3656,41 +4169,67 @@ impl Store for PgStore {
         sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(row_to_spec).collect()
     }
 
-    async fn policy_approve(&self, tenant: &str, version: u32, approver: &str, compiled: &str, gate: Option<&memhouse_core::policy::GateInputs>) -> anyhow::Result<bool> {
+    async fn policy_commit(&self, c: &memhouse_core::policy::PolicyCommit) -> anyhow::Result<bool> {
+        use memhouse_core::policy::LayerChange;
+        let tenant = c.tenant.as_str();
+        // Under the tenant's lock, as `template_commit`: the conditions are read and the rows
+        // written with no other policy write of the tenant in between, and an error (a
+        // failed audit insert included) drops the transaction with all of it.
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, tenant).await?;
-        // Under the tenant's lock, which every suite and policy write takes: nothing changes
-        // between these conditions and the approval.
-        if let Some(gate) = gate {
+        // Under the lock, which every suite and policy write takes: nothing changes between what
+        // the regression gate read and the approval.
+        if let (Some(gate), LayerChange::Approve { version }) = (&c.gate, &c.change) {
             let now: Vec<(String, String)> = sqlx::query_as("SELECT name, hash FROM mh_eval_suite WHERE tenant = $1").bind(tenant).fetch_all(&mut *tx).await?;
             if !memhouse_core::template_install::same_suites(&gate.suites, &now) {
-                return Err(memhouse_core::policy::gate_inputs_changed(version, "the set of the tenant's registered suites"));
+                return Err(memhouse_core::policy::gate_inputs_changed(*version, "the set of the tenant's registered suites"));
             }
             if let Some(base) = gate.compared_with {
                 if policy_base_on(&mut tx, tenant).await? != base {
-                    return Err(memhouse_core::policy::gate_inputs_changed(version, "the running policy"));
+                    return Err(memhouse_core::policy::gate_inputs_changed(*version, "the running policy"));
                 }
             }
         }
-        if !policy_approve_on(&mut tx, tenant, version, approver, compiled).await? {
-            return Ok(false);
+        if let Some(expected) = &c.if_last {
+            let last = policy_last_on(&mut tx, tenant, &c.layer).await?;
+            if last != *expected {
+                return Err(memhouse_core::policy::activation_changed(&c.layer, last));
+            }
         }
-        gate_passed_on(&mut tx, tenant, gate.map_or(&[], |g| &g.replays)).await?;
+        if let Some(expected) = &c.if_layers {
+            if !memhouse_core::policy::same_layers(expected, &policy_active_bases_on(&mut tx, tenant).await?) {
+                return Err(memhouse_core::policy::layers_changed());
+            }
+        }
+        // The agents' teams, read again here, under the tenant's lock: `principal_put` takes
+        // the same lock, so an update of the principal is whole before this read or waits
+        // until this transaction ends, and the activation is written under the team read.
+        for (principal, expected) in &c.if_teams {
+            let stored: Option<Option<String>> =
+                sqlx::query_scalar("SELECT team FROM mh_principal WHERE id = $1 AND tenant = $2").bind(principal).bind(tenant).fetch_optional(&mut *tx).await?;
+            if !memhouse_core::policy::team_is(stored.flatten().as_deref(), expected.as_deref()) {
+                return Err(memhouse_core::policy::team_changed(principal));
+            }
+        }
+        match &c.change {
+            LayerChange::Approve { version } => {
+                if !policy_approve_on(&mut tx, tenant, &c.layer, *version, &c.by, &c.compiled).await? {
+                    return Ok(false);
+                }
+            }
+            LayerChange::Activate { version, action } => policy_activate_on(&mut tx, tenant, &c.layer, *version, &c.compiled, action, &c.by).await?,
+        }
+        for a in &c.audit {
+            self.audit_in(&mut tx, tenant, a).await?;
+        }
+        gate_passed_on(&mut tx, tenant, c.gate.as_ref().map_or(&[], |g| &g.replays)).await?;
         tx.commit().await?;
         Ok(true)
     }
 
-    async fn policy_activate(&self, tenant: &str, version: Option<u32>, compiled: &str, action: &str, by: &str) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        template::tenant_lock(&mut tx, tenant).await?;
-        policy_activate_on(&mut tx, tenant, version, compiled, action, by).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     async fn policy_active(&self, tenant: &str) -> anyhow::Result<Option<memhouse_core::policy::PolicySpecRecord>> {
         let sql = trusted_sql!(
-            "SELECT {} FROM (SELECT version FROM mh_policy_activation WHERE tenant = $1 ORDER BY id DESC LIMIT 1) a \
+            "SELECT {} FROM (SELECT version FROM mh_policy_activation WHERE tenant = $1 AND layer = '' ORDER BY id DESC LIMIT 1) a \
              JOIN mh_policy_spec s ON s.tenant = $1 AND s.version = a.version",
             SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ")
         );
@@ -3698,10 +4237,23 @@ impl Store for PgStore {
         r.as_ref().map(row_to_spec).transpose()
     }
 
-    async fn policy_history(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
-        let rows = sqlx::query("SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = $1 ORDER BY id DESC LIMIT $2")
+    async fn policy_active_layers_at(&self, tenant: &str) -> anyhow::Result<Vec<(i64, memhouse_core::policy::PolicySpecRecord)>> {
+        // The last activation of each layer, with its id, and the spec it activated, in one
+        // statement; one that activated nothing (a rollback to the default) has no version
+        // and drops out of the join.
+        let sql = trusted_sql!(
+            "SELECT {}, a.id AS activation_id FROM mh_policy_activation a JOIN mh_policy_spec s ON s.tenant = a.tenant AND s.version = a.version \
+             WHERE a.tenant = $1 AND a.id IN (SELECT max(id) FROM mh_policy_activation WHERE tenant = $1 GROUP BY layer) ORDER BY s.version",
+            SPEC_COLS.split(", ").map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ")
+        );
+        sqlx::query(sql).bind(tenant).fetch_all(&self.pool).await?.iter().map(|r| Ok((r.try_get("activation_id")?, row_to_spec(r)?))).collect()
+    }
+
+    async fn policy_history_in(&self, tenant: &str, layer: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::policy::PolicyActivation>> {
+        let rows = sqlx::query("SELECT id, tenant, version, compiled, action, by_whom, at FROM mh_policy_activation WHERE tenant = $1 AND layer = $3 ORDER BY id DESC LIMIT $2")
             .bind(tenant)
             .bind(limit as i64)
+            .bind(layer)
             .fetch_all(&self.pool)
             .await?;
         rows.iter()
@@ -3785,6 +4337,10 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn eval_tenants(&self) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT DISTINCT tenant FROM mh_eval_suite ORDER BY tenant").fetch_all(&self.pool).await?)
+    }
+
     async fn eval_suites(&self, tenant: &str) -> anyhow::Result<Vec<memhouse_core::eval::StoredSuite>> {
         let rows =
             sqlx::query("SELECT tenant, name, hash, suite, created_by, created_at FROM mh_eval_suite WHERE tenant = $1 ORDER BY name").bind(tenant).fetch_all(&self.pool).await?;
@@ -3828,12 +4384,14 @@ impl Store for PgStore {
     async fn eval_reference(&self, tenant: &str, suite: &str, suite_hash: &str, scoring: u32) -> anyhow::Result<Option<memhouse_core::eval::EvalRun>> {
         let row = sqlx::query(
             "SELECT run FROM mh_eval_run WHERE tenant = $1 AND suite = $2 AND suite_hash = $3 AND (run ->> 'gate_passed') IS DISTINCT FROM 'false' \
-             AND coalesce((run -> 'fingerprint' ->> 'scoring')::bigint, 0) = $4 ORDER BY created_at DESC, id DESC LIMIT 1",
+             AND coalesce((run -> 'fingerprint' ->> 'scoring')::bigint, 0) = $4 AND NOT starts_with(policy_version, $5) ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(tenant)
         .bind(suite)
         .bind(suite_hash)
         .bind(i64::from(scoring))
+        // Not a replay under a policy merged from several layers (POL-06).
+        .bind(memhouse_core::policy::LAYERED_PREFIX)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| Ok(serde_json::from_value(r.try_get("run")?)?)).transpose()
@@ -4174,6 +4732,10 @@ impl Store for PgStore {
         Ok((self.identity_of("").await?, self.identity_of("reembed_target_").await?))
     }
 
+    async fn current_embedder(&self) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&self.pool).await?)
+    }
+
     async fn reembed_estimate(&self) -> anyhow::Result<ReembedEstimate> {
         let (records, second_vectors, characters): (i64, i64, i64) =
             sqlx::query_as("SELECT count(*), count(alt_hash), coalesce(sum(length(content)), 0)::bigint FROM mh_memory WHERE embedding IS NOT NULL").fetch_one(&self.pool).await?;
@@ -4196,7 +4758,7 @@ impl Store for PgStore {
             Some(t) => anyhow::bail!("an unfinished re-embedding to {t} exists; abort it first"),
             None => {}
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.alone().await?;
         // Leftovers of a run that crashed before recording its target.
         sqlx::query(sqlx::AssertSqlSafe(drop_next_columns())).execute(&mut *tx).await?;
         let dim = target.dim;
@@ -4263,38 +4825,30 @@ impl Store for PgStore {
         Ok(())
     }
 
-    async fn reembed_cutover(&self, target: &EmbeddingIdentity) -> anyhow::Result<Option<u64>> {
-        let mut tx = self.pool.begin().await?;
-        // Blocks writers (and other re-embedders) but not readers, until commit.
-        sqlx::query("LOCK TABLE mh_memory IN SHARE ROW EXCLUSIVE MODE").execute(&mut *tx).await?;
-        let recorded: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'reembed_target_embedder'").fetch_optional(&mut *tx).await?;
-        anyhow::ensure!(recorded.as_deref() == Some(target.embedder.as_str()), "no re-embedding to {} is in progress", target.embedder);
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE embedding IS NOT NULL AND embedding_next IS NULL").fetch_one(&mut *tx).await?;
-        if pending > 0 {
-            tx.rollback().await?;
-            return Ok(Some(pending as u64));
+    async fn reembed_cutover(&self, target: &EmbeddingIdentity, terms: &memhouse_core::reembed::SwitchTerms) -> anyhow::Result<Option<u64>> {
+        for wait in lock_waits() {
+            match self.try_cutover(target, terms).await? {
+                Cutover::Done => return Ok(None),
+                Cutover::Pending(n) => return Ok(Some(n)),
+                Cutover::Busy => tokio::time::sleep(wait).await,
+            }
         }
-        let old: Option<String> = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'embedder'").fetch_optional(&mut *tx).await?;
-        let drops: Vec<String> = NEXT_COLS.iter().map(|(_, cur)| format!("DROP COLUMN {cur}")).collect();
-        sqlx::query(trusted_sql!("ALTER TABLE mh_memory {}", drops.join(", "))).execute(&mut *tx).await?;
-        for (next, cur) in NEXT_COLS {
-            sqlx::query(trusted_sql!("ALTER TABLE mh_memory RENAME COLUMN {next} TO {cur}")).execute(&mut *tx).await?;
-        }
-        for (k, v) in [("embedder", target.embedder.clone()), ("embedding_dim", target.dim.to_string()), ("passage_prefix", target.passage_prefix.clone())] {
-            sqlx::query("INSERT INTO mh_meta(key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value").bind(k).bind(v).execute(&mut *tx).await?;
-        }
-        sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?;
-        // The old model's cached vectors are copies of content under a model no longer used; they
-        // go, so deletions never have to chase them (TR-WF-01).
-        if let Some(old) = old {
-            sqlx::query("DELETE FROM mh_embed_cache WHERE model = $1").bind(old).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        Ok(None)
+        Err(kept_busy())
+    }
+
+    async fn adopt(&self, to: &EmbeddingIdentity) -> anyhow::Result<()> {
+        let held = self.identity_of("").await?;
+        anyhow::ensure!(held.as_ref() == Some(to), "this database's memories are embedded with {}, not {to}", held.map(|h| h.to_string()).unwrap_or_else(|| "no model".into()));
+        // `migrate` never ran on this connection: what it reads of the schema is read here, or
+        // episodic records would miss their month's partition (TR-DB-04).
+        self.partitioned.store(self.memory_is_partitioned().await?, std::sync::atomic::Ordering::Relaxed);
+        *self.embedder.lock().unwrap() = Some(to.embedder.clone());
+        *self.embedder_config.lock().unwrap() = Some(to.config_hash());
+        Ok(())
     }
 
     async fn reembed_abort(&self) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.alone().await?;
         sqlx::query(sqlx::AssertSqlSafe(drop_next_columns())).execute(&mut *tx).await?;
         let removed = sqlx::query("DELETE FROM mh_meta WHERE key LIKE 'reembed_target_%'").execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;

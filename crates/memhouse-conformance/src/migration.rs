@@ -8,8 +8,9 @@ use chrono::{DateTime, Duration, SubsecRound, Utc};
 use memhouse_core::eval::{EvalRun, EvalTrigger, StoredSuite};
 use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind};
-use memhouse_core::intake::{AuditEntry, Entry, Op, PendingRecord, Proposal};
+use memhouse_core::intake::{AuditEntry, Entry, IntakeWrite, Op, PendingRecord, Proposal};
 use memhouse_core::migrate::{record_hash, RecordVectors, AUDIT_ACTION, TABLES};
+use memhouse_core::policy::{LayerChange, PolicyCommit};
 use memhouse_core::types::*;
 use memhouse_core::Store;
 use serde_json::json;
@@ -35,6 +36,8 @@ pub struct Seeded {
     /// A record of each state, to look up on the other side.
     pub superseded: Uuid,
     pub successor: Uuid,
+    /// The start of the budget period the spend was seeded in.
+    pub period_start: DateTime<Utc>,
 }
 
 /// A vector that survives half precision exactly: every component is a small multiple of 1/64.
@@ -100,6 +103,7 @@ fn proposal(subject: &str, content: &str, at: DateTime<Utc>) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: l.content_hash,
             memory,
             redactions: vec!["email".into()],
@@ -138,6 +142,11 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.policy_propose(TENANT, "stricter", &json!({ "name": "stricter" }), &hash_of("stricter"), "ada", None).await?;
     anyhow::ensure!(store.policy_approve(TENANT, v1.version, "dpo", "compiled-1", None).await?, "the first policy spec was not approved");
     store.policy_activate(TENANT, None, "compiled-default", "rollback", "dpo").await?;
+    // A team's layer (schema v17, POL-06): the layer of its activation moves with it.
+    let layer = json!({ "name": "support", "scope": { "tenant": TENANT, "team": "support" }, "ranking": { "default_k": 12 } });
+    let v3 = store.policy_propose(TENANT, "support", &layer, &hash_of(&layer.to_string()), "ada", None).await?;
+    let approve = PolicyCommit::new(TENANT, "team:support", LayerChange::Approve { version: v3.version }, "dpo", "compiled-3");
+    anyhow::ensure!(store.policy_commit(&approve).await?, "the team's policy spec was not approved");
 
     let mut rows = vec![];
     // Every optional field at once.
@@ -539,14 +548,151 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.enrich_enqueue(TENANT, "user:ada", "s-1", &[superseded, successor]).await?;
     let jobs = store.enrich_claim_for(TENANT, "repo:app", 1, 60).await?;
     anyhow::ensure!(jobs.len() == 1, "the enrichment job was not claimed");
-    store.enrich_finish(jobs[0].id, Some("cache-key-1"), &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() }).await?;
+    store
+        .enrich_finish(
+            jobs[0].id,
+            jobs[0].attempts,
+            Some("cache-key-1"),
+            &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() },
+        )
+        .await?;
+
+    // Economics (G25, schema v15): a tenant's budget, set and then changed; its period with a
+    // settled call, a lapsed reservation and one still open; meter rows and a storage sample;
+    // and an extraction job the budget put back to wait.
+    {
+        use memhouse_core::economics::*;
+        let (start, end) = PeriodKind::Month.bounds(now);
+        let change = |spend: Option<Limit>, records: Option<Limit>, reason: &str| BudgetChange {
+            tenant: TENANT.into(),
+            spend,
+            records,
+            bytes: None,
+            by: "ops".into(),
+            reason: reason.into(),
+            at: t(9),
+            period_start: start,
+        };
+        store.budget_set(&change(Some(Limit::Capped(5_000_000)), None, "trial ☂")).await?;
+        store.budget_set(&change(None, Some(Limit::Capped(1_000_000)), "contract")).await?;
+        let reserve = |amount: i64, expires: DateTime<Utc>| ReserveRequest {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            period_start: start,
+            period_end: end,
+            amount_micro_usd: amount,
+            purpose: "enrichment".into(),
+            class: WorkClass::Required,
+            now: t(8),
+            began: t(8),
+            expires_at: expires,
+            default_cap_micro_usd: 0,
+            soft_pct: 80,
+            lower_tier_pct: 90,
+            hold: true,
+        };
+        let settled = reserve(2_000, now + Duration::hours(1));
+        anyhow::ensure!(store.budget_reserve(&settled).await?.granted, "the first reservation was refused");
+        store.budget_settle(settled.id, Settlement::Spent { micro_usd: 1_250, priced: true }).await?;
+        anyhow::ensure!(store.budget_reserve(&reserve(700, t(7))).await?.granted, "the second reservation was refused");
+        anyhow::ensure!(store.budget_expire(now).await? == 1, "the lapsed reservation was not charged");
+        anyhow::ensure!(store.budget_reserve(&reserve(900, now + Duration::hours(1))).await?.granted, "the third reservation was refused");
+        let bucket = bucket_of(t(60));
+        let row = |principal: &str, metric: &str, name: &str, detail: &str, value: i64| UsageDelta {
+            tenant: TENANT.into(),
+            principal: principal.into(),
+            bucket,
+            metric: metric.into(),
+            name: name.into(),
+            detail: detail.into(),
+            value,
+        };
+        store
+            .usage_add(
+                &[
+                    row("agent-1", metric::OP, "remember", "ok", 7),
+                    row("agent-1", metric::RECALLS, "", "", 3),
+                    row("agent-1", metric::TOKENS_INJECTED, "", "", 420),
+                    row("enrich", metric::MODEL_CALLS, "enrichment", "small", 2),
+                    row("enrich", metric::MODEL_COST, "enrichment", "small", 1_250),
+                ],
+                &[StorageSample { tenant: TENANT.into(), bucket, records: 12, bytes: 3_400, sampled_at: t(55) }],
+            )
+            .await?;
+        store.enrich_enqueue(TENANT, "user:waits", "s-3", &[successor]).await?;
+        let waiting = store.enrich_claim_for(TENANT, "user:waits", 1, 60).await?;
+        anyhow::ensure!(waiting.len() == 1, "the third enrichment job was not claimed");
+        let budget_at = store.budget_get(TENANT).await?.map(|b| b.updated_at);
+        store.enrich_defer(waiting[0].id, waiting[0].attempts, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
+    }
+
+    // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
+    {
+        use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
+        let round = |content: &str, at: DateTime<Utc>| Memory {
+            kind: MemoryKind::Episodic,
+            status: MemoryStatus::Committed,
+            created_at: at,
+            valid_from: at,
+            provenance: Provenance { agent: Some("agent:notes".into()), ..Default::default() },
+            ..crate::queue::memory(TENANT, "user:notes", content)
+        };
+        let event = |n: i64| {
+            let m = round(&format!("The boiler was serviced, visit {n}."), t(100 - n));
+            NewMemory { embedding: Some(vector(20 + n as u64)), ..NewMemory::new(m, hash_of(&format!("visit {n}"))) }
+        };
+        let events = [event(1), event(2), event(3)];
+        store.insert(&events).await?;
+        let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
+        let mut m = round("The boiler was serviced twice.", t(6));
+        m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": 2 } });
+        m.provenance.agent = Some("consolidate".into());
+        let (summary, first) = (m.id, of[0]);
+        let w = IntakeWrite {
+            tenant: TENANT.into(),
+            records: vec![NewMemory { embedding: Some(vector(24)), ..NewMemory::new(m, hash_of("visits")) }],
+            requires: of,
+            consolidates: events[..2].iter().map(|e| (&e.memory).into()).collect(),
+            ..Default::default()
+        };
+        anyhow::ensure!(store.apply_intake(&w).await?, "the summary was not written");
+        let audit = AuditEntry { actor: "consolidate".into(), action: "consolidation.refuse".into(), subject: Some("user:notes".into()), memory_id: None, detail: json!({}) };
+        let groups = store.consolidation_groups(TENANT, now, 1, 10).await?;
+        let key = &groups.iter().find(|g| g.key.subject == "user:notes").ok_or_else(|| anyhow::anyhow!("the third event is not due"))?.key;
+        anyhow::ensure!(store.consolidation_keep_out(TENANT, key, &[(&events[2].memory).into()], KeepOut::Unusable, &audit).await?, "the third event was not kept out");
+        // A hold on the summaries' own agent keeps the summary of an event that is deleted. Its
+        // metadata still names the event; the table no longer does.
+        let hold = memhouse_core::governance::LegalHold {
+            id: Uuid::new_v4(),
+            tenant: TENANT.into(),
+            target_kind: "agent".into(),
+            target: "consolidate".into(),
+            reason: "matter 2026-18".into(),
+            placed_by: "counsel".into(),
+            placed_at: t(5),
+            released_by: None,
+            released_at: None,
+        };
+        store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
+        anyhow::ensure!(store.delete(TENANT, first, "ada").await?, "the event was not deleted");
+        let kept = store.get(TENANT, summary).await?.map(|m| m.status);
+        anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
+    }
 
     // What a migration leaves behind.
     store.embed_cache_put(EMBEDDER, &[(hash_of("cached text"), vector(20))]).await?;
     store.llm_cache_put("cache-key-1", "small", "[]").await?;
     store.request_put(TENANT, "req-77", "user:ada", "remember", &hash_of("request"), &json!({ "id": successor })).await?;
 
-    Ok(Seeded { records: rows.len() - 3, deleted, erased_subject, gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()], superseded, successor })
+    Ok(Seeded {
+        period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
+        records: rows.len() - 3 + 3,
+        deleted,
+        erased_subject,
+        gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],
+        superseded,
+        successor,
+    })
 }
 
 /// Everything two stores must agree on after a migration.
