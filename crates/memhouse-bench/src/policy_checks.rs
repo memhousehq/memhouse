@@ -158,13 +158,18 @@ async fn precedence(e: &Engine, db: &Db) -> anyhow::Result<Outcome> {
             problems.push(format!("a tightening spec failed: {body:?}: {}", v.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("; ")));
         }
     }
-    // Approved under lenient governance, then outranked by stricter governance.
+    // Approved under lenient governance, then outranked by stricter governance: the outranked
+    // setting stops, and what the policy restricts beyond governance goes on.
     let later = "pol-later";
-    let p = e.policy_propose(later, &spec(later, "[retention]\nepisodic_days = 0\n[ranking]\nrecency_weight = 0.4")?, "bench", None).await?;
+    let p = e.policy_propose(later, &spec(later, "[retention]\nepisodic_days = 0\n[recall]\ndenied_labels = [\"legal\"]\n[ranking]\nrecency_weight = 0.4")?, "bench", None).await?;
     e.policy_approve(later, p.version, "Dana Reviewer").await?;
     let under_strict = strict.policy_status(later).await?;
-    if !under_strict.running.version.starts_with("gov-") || under_strict.warning.is_none() || under_strict.running.policy.retention.episodic_days != 90 {
-        problems.push(format!("an outranked policy kept running: {} (warning {:?})", under_strict.running.version, under_strict.warning));
+    let runs = &under_strict.running.policy;
+    if under_strict.warning.as_deref().is_none_or(|w| !w.contains("retention.episodic_days")) || runs.retention.episodic_days != 90 {
+        problems.push(format!("an outranked setting kept running or no warning names it: {} days (warning {:?})", runs.retention.episodic_days, under_strict.warning));
+    }
+    if runs.recall.denied_labels != ["hr", "legal"] {
+        problems.push(format!("a policy with one outranked setting lost its other limits: denied labels {:?}", runs.recall.denied_labels));
     }
     if strict.policy_rollback(later, Some(PolicyTarget::Version(p.version)), "Dana Reviewer").await.is_ok() {
         problems.push("rolling back to an outranked policy was accepted".into());
@@ -172,7 +177,7 @@ async fn precedence(e: &Engine, db: &Db) -> anyhow::Result<Outcome> {
     Ok(verdict(
         problems,
         format!("{refused}/{} refused", LOOSENING.len()),
-        "every loosening refused with its rule, audited and not stored; tightening compiles; an outranked policy stops running",
+        "every loosening refused with its rule, audited and not stored; tightening compiles; an outranked setting stops running and the policy's other limits stay",
     ))
 }
 

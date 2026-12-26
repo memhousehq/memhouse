@@ -1588,8 +1588,8 @@ export interface PolicyStatus {
   specs: PolicySpecRecord[];
   tenant: string;
   /**
-   * Set when the active spec no longer compiles under the current governance, so the default
-   * policy runs instead.
+   * Set when the active spec no longer compiles here: it names the settings that are left out
+   * while the others run, or says that the default policy runs instead.
    */
   warning?: string | null;
 }

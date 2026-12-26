@@ -520,6 +520,10 @@ path from 0.x data other than export and import.
   refused with the name of the list; the rule was silently off before. The service does not start
   with a refused pack, so run `memhouse lang check` of this version on packs of your own before
   you upgrade.
+- An active policy that no longer compiles, because governance got stricter or a newer version
+  added a setting this one does not know, runs without the settings concerned; `memhouse policy
+  status` and the log name them. The whole policy was set aside before, and its other limits, such
+  as the labels it denies, with it.
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

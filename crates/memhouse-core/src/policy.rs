@@ -749,6 +749,12 @@ pub struct CompiledPolicy {
     /// equal versions on every node.
     pub version: String,
     pub policy: CompiledBody,
+    /// What an active spec sets and this process does not run, because it does not compile here
+    /// ([`Engine::policy_running`]); empty for a spec that compiles. In the status's warning, not
+    /// in the body.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub left_out: Vec<String>,
 }
 
 impl CompiledPolicy {
@@ -760,7 +766,7 @@ impl CompiledPolicy {
             Some(SpecRef { version: Some(n), .. }) => format!("policy-v{n}-{hash}"),
             Some(_) => format!("draft-{hash}"),
         };
-        CompiledPolicy { version, policy: body }
+        CompiledPolicy { version, policy: body, left_out: vec![] }
     }
 
     /// As kept in `mh_policy` and exported in the Memory Format.
@@ -1267,6 +1273,93 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
     Ok(CompiledPolicy::new(b))
 }
 
+/// What still runs of an active spec that does not compile here any more: every setting that
+/// compiles, and the names of those left out. An older process that meets a newer key, or a
+/// governance that got stricter since the approval, must not cost a tenant its other limits
+/// (POL-04). A list that governance also has entries for (denied labels, redaction) keeps the
+/// spec's entries beside them. `None` when not even the name and the scope compile.
+///
+/// Only for an activation that exists. A spec that is proposed, approved or rolled back to has to
+/// compile whole.
+fn compile_kept(spec: &Value, cfg: &Config, tenant: &str, version: u32) -> Option<CompiledPolicy> {
+    let try_spec = |v: &Value| {
+        let s: PolicySpec = serde_json::from_value(v.clone()).ok()?;
+        compile(&s, cfg, tenant, Some(version)).ok()
+    };
+    let all = spec.as_object()?;
+    const FIXED: [&str; 4] = ["format", "name", "description", "scope"];
+    let mut kept = Value::Object(all.iter().filter(|(k, _)| FIXED.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect());
+    let mut running = try_spec(&kept)?;
+
+    let mut rest: Vec<(Vec<String>, Value)> = all.iter().filter(|(k, _)| !FIXED.contains(&k.as_str())).map(|(k, v)| (vec![k.clone()], v.clone())).collect();
+    let gov = governance(cfg, tenant);
+    let governed = [("recall", "denied_labels", json!(gov.recall.denied_labels)), ("redaction", "categories", json!(gov.redaction.categories))];
+    let mut names: Vec<String> = vec![];
+    for (section, key, values) in &governed {
+        let own = rest.iter_mut().find(|(p, _)| p[0] == *section).and_then(|(_, v)| v.get_mut(*key)).and_then(Value::as_array_mut);
+        if let Some(own) = own {
+            let had = own.len();
+            for g in values.as_array().into_iter().flatten() {
+                if !own.contains(g) {
+                    own.push(g.clone());
+                }
+            }
+            if own.len() > had {
+                names.push(format!("{section}.{key} as written (governance's entries are added)"));
+            }
+        }
+    }
+
+    // The largest part that compiles is taken whole; one that does not is tried in smaller parts.
+    // A setting can need another one to be valid, so what failed is tried again after a gain.
+    loop {
+        let (mut failed, mut gained) = (vec![], false);
+        while let Some((path, value)) = rest.pop() {
+            let mut trial = kept.clone();
+            put_at(&mut trial, &path, value.clone());
+            if let Some(c) = try_spec(&trial) {
+                (kept, running, gained) = (trial, c, true);
+                continue;
+            }
+            match &value {
+                Value::Object(m) if !m.is_empty() => rest.extend(m.iter().map(|(k, v)| ([path.clone(), vec![k.clone()]].concat(), v.clone()))),
+                // One by one, so that one unknown entry does not cost the others. Governance's own
+                // entries come first (`rest` is a stack): no list without them compiles.
+                Value::Array(a) if a.len() > 1 => {
+                    let first = governed.iter().find(|(s, k, v)| path[..] == [s.to_string(), k.to_string()] && *v != value).map(|(_, _, v)| v);
+                    let is_first = |v: &Value| first.and_then(Value::as_array).is_some_and(|f| f.contains(v));
+                    rest.extend(a.iter().filter(|v| !is_first(v)).map(|v| (path.clone(), json!([v]))));
+                    rest.extend(first.filter(|f| f.as_array().is_some_and(|f| !f.is_empty())).map(|f| (path.clone(), f.clone())));
+                }
+                _ => failed.push((path, value)),
+            }
+        }
+        if failed.is_empty() || !gained {
+            names.extend(failed.iter().map(|(p, _)| p.join(".")));
+            names.sort();
+            names.dedup();
+            running.left_out = names;
+            return Some(running);
+        }
+        rest = failed;
+    }
+}
+
+/// Set `value` at `path`, making the objects on the way. A list adds to the list that is there.
+fn put_at(root: &mut Value, path: &[String], value: Value) {
+    let mut at = root;
+    for key in path {
+        if !at.is_object() {
+            *at = json!({});
+        }
+        at = &mut at[key.as_str()];
+    }
+    match (at.as_array_mut(), value) {
+        (Some(have), Value::Array(more)) => have.extend(more),
+        (_, value) => *at = value,
+    }
+}
+
 /// One changed setting between two compiled policies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyChange {
@@ -1374,8 +1467,8 @@ pub struct PolicyStatus {
     pub active: Option<u32>,
     /// The compiled policy that runs now.
     pub running: CompiledPolicy,
-    /// Set when the active spec no longer compiles under the current governance, so the default
-    /// policy runs instead.
+    /// Set when the active spec no longer compiles here: it names the settings that are left out
+    /// while the others run, or says that the default policy runs instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     pub specs: Vec<PolicySpecRecord>,
@@ -1624,10 +1717,10 @@ pub fn overrides_text(overridden: &[String]) -> String {
 }
 
 impl Engine {
-    /// The policy a tenant's operations run under now. Compiled from the active spec, or the
-    /// configuration when none is active or the active one no longer compiles under the current
-    /// governance (logged as an error: governance always wins). Recorded in `mh_policy` before
-    /// any record can carry its version.
+    /// The policy a tenant's operations run under now: compiled from the active spec, or the
+    /// configuration when none is active. Of an active spec that no longer compiles, the settings
+    /// that do still run ([`Engine::policy_running`]). Recorded in `mh_policy` before any record
+    /// can carry its version.
     pub async fn policy_for(&self, tenant: &str) -> anyhow::Result<Arc<CompiledPolicy>> {
         Ok(self.policy_and_layers(tenant).await?.0)
     }
@@ -1663,16 +1756,26 @@ impl Engine {
     }
 
     /// The policy that runs for a tenant whose active spec is `active` (`None`: no spec is
-    /// active): that spec compiled under the current governance, or the default policy when
-    /// there is none or it no longer compiles (logged as an error: governance always wins).
+    /// active, and the default policy runs): that spec compiled under the current governance.
+    /// Where it no longer compiles, the settings that do still run ([`compile_kept`]) and
+    /// governance's values stand in for the others, which are logged as an error.
     pub(crate) fn policy_running(&self, tenant: &str, active: Option<&PolicySpecRecord>) -> CompiledPolicy {
         match active {
             None => default_policy(&self.cfg, tenant),
             Some(r) => match self.compile_record(r) {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::error!("tenant {tenant}: active policy v{} does not compile under the current governance, so the default policy runs: {e:#}", r.version);
-                    default_policy(&self.cfg, tenant)
+                    let kept = if layer_key_of(&r.spec).is_empty() { compile_kept(&r.spec, &self.cfg, tenant, r.version) } else { None };
+                    match kept {
+                        Some(p) => {
+                            tracing::error!("tenant {tenant}: active policy v{} does not compile here, so it runs without {}: {e:#}", r.version, p.left_out.join(", "));
+                            p
+                        }
+                        None => {
+                            tracing::error!("tenant {tenant}: active policy v{} can't be read here, so the default policy runs: {e:#}", r.version);
+                            default_policy(&self.cfg, tenant)
+                        }
+                    }
                 }
             },
         }
@@ -1913,9 +2016,16 @@ impl Engine {
         let running = (*self.policy_for(tenant).await?).clone();
         let history = self.policy_source.history(tenant, 50).await?;
         let active = history.first().and_then(|a| a.version);
-        let warning = active
-            .filter(|n| running.policy.spec.as_ref().and_then(|s| s.version) != Some(*n))
-            .map(|n| format!("v{n} is active but no longer compiles under the current governance, so the default policy runs; roll back or propose a new version"));
+        let warning = active.and_then(|n| {
+            if !running.left_out.is_empty() {
+                let left = running.left_out.join(", ");
+                return Some(format!(
+                    "v{n} is active but no longer compiles under the current governance or this version, so it runs without {left}; roll back or propose a new version"
+                ));
+            }
+            let runs = running.policy.spec.as_ref().and_then(|s| s.version) == Some(n);
+            (!runs).then(|| format!("v{n} is active but can't be read, so the default policy runs; roll back or propose a new version"))
+        });
         let specs = self.policy_source.specs(tenant).await?.into_iter().filter(|r| layer_key_of(&r.spec).is_empty()).collect();
         Ok(PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history })
     }
@@ -1961,6 +2071,67 @@ mod tests {
         assert_eq!(default_policy(&cfg, "acme").version, default_policy(&cfg, "acme").version);
         assert!(default_policy(&cfg, "acme").version.starts_with("gov-"));
         assert_ne!(default_policy(&cfg, "acme").version, default_policy(&cfg, "other").version);
+    }
+
+    /// An active spec that does not compile here loses only what does not compile: a key of a
+    /// newer version, an entry this version does not know, a value governance now forbids.
+    #[test]
+    fn an_active_spec_keeps_what_compiles() {
+        let kept = |spec: Value, cfg: &Config| compile_kept(&spec, cfg, "acme", 3);
+        let base = |more: Value| {
+            let mut v = json!({ "format": 1, "name": "t", "scope": { "tenant": "acme" } });
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            v
+        };
+        let cfg = Config::default();
+
+        // Newer keys: in a section, a whole section, in a memory type.
+        let p = kept(
+            base(json!({
+                "recall": { "denied_labels": ["legal"], "newer": true },
+                "ranking": { "newer": 1, "recency_weight": 0.3 },
+                "newer": { "x": 1 },
+                "types": { "semantic": { "newer": 1, "gate": "confirmation" } },
+                "memory_types": { "allowed": ["semantic", "newer"] },
+            })),
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(p.left_out, ["memory_types.allowed", "newer.x", "ranking.newer", "recall.newer", "types.semantic.newer"]);
+        assert_eq!(p.policy.recall.denied_labels, ["legal"]);
+        assert_eq!(p.policy.ranking.recency_weight, 0.3);
+        assert_eq!(p.policy.memory_types.allowed, [MemoryKind::Semantic]);
+        assert!(p.policy.types.of(MemoryKind::Semantic).gate.needs_review());
+        assert!(p.version.starts_with("policy-v3-"));
+
+        // Governance got stricter: its values stand in, and the spec's own limits stay.
+        let strict = strict();
+        let p = kept(
+            base(json!({
+                "retention": { "episodic_days": 365, "working_ttl_secs": 60 },
+                "write_gate": { "admission": "auto", "max_content_chars": 100 },
+                "recall": { "denied_labels": ["legal"], "audit_reads": false },
+                "redaction": { "categories": ["secret", "phone", "newer"] },
+            })),
+            &strict,
+        )
+        .unwrap();
+        let (b, gov) = (&p.policy, default_policy(&strict, "acme").policy);
+        assert_eq!((b.retention.episodic_days, b.retention.working_ttl_secs), (90, 60));
+        assert_eq!((b.write_gate.admission, b.write_gate.max_content_chars), (Admission::Review, 100));
+        assert_eq!(b.recall.denied_labels, ["hr", "legal"]);
+        assert!(b.recall.audit_reads);
+        assert!(gov.redaction.categories.iter().chain([&"phone".to_string()]).all(|c| b.redaction.categories.contains(c)));
+        for left in ["retention.episodic_days", "write_gate.admission", "recall.audit_reads", "redaction.categories"] {
+            assert!(p.left_out.iter().any(|l| l == left), "{left}: {:?}", p.left_out);
+        }
+        // Governance's entries alone were missing: said too, as the policy is not run as written.
+        let p = kept(base(json!({ "recall": { "denied_labels": ["legal"] } })), &strict).unwrap();
+        assert!(p.left_out.len() == 1 && p.left_out[0].starts_with("recall.denied_labels as written"), "{:?}", p.left_out);
+
+        // A spec for another tenant or of another format is no policy of this tenant.
+        assert!(kept(json!({ "format": 1, "name": "t", "scope": { "tenant": "other" } }), &cfg).is_none());
+        assert!(kept(json!({ "format": 2, "name": "t", "scope": { "tenant": "acme" } }), &cfg).is_none());
     }
 
     /// POL-04: every attempt to loosen governance fails, each with its own message.
