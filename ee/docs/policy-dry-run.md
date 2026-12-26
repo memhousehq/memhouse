@@ -193,7 +193,8 @@ sampled record. The sampled records are read again when the report is written, a
 erased meanwhile is neither named nor shown. Over REST it needs `memory:read` beside `policy:propose`. A record is named there,
 by its id or its text, only if the caller's own access decision lets it read that record (its
 labels, kinds and scope), and a subject only if the caller named it or may read it: the counts are
-of all records, and `withheld` says how many ids a recall's difference leaves out. A caller with
+of all records, and `withheld` says how many ids a recall's difference leaves out. The id of a recorded recall is given
+to the principal that made it and to an auditor, like its explanation. A caller with
 `policy:propose` alone gets counts; the text of a recorded query or a suite's question, which the error of a
 failed replay may quote too, is shown only to the operator on the command line. The
 audit event lists the records whose content was shown (`content_shown`).

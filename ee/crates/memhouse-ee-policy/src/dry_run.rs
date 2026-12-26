@@ -50,7 +50,7 @@ use memhouse_core::access::{AccessRequest, Operation};
 use memhouse_core::caller::Caller;
 use memhouse_core::config::RedactAction;
 use memhouse_core::eval::{GateReport, StoredSuite};
-use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
+use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
 use memhouse_core::intake::SOURCE_ERASED;
 use memhouse_core::policy::{diff, same_layers, team_id, violations_error, CompiledPolicy, Partition, PolicyChange, RetentionScope, Unmet};
 use memhouse_core::types::{ListQuery, Memory, MemoryKind, MemoryStatus, RecallRecord, RecallRequest, Scope};
@@ -218,7 +218,8 @@ pub struct DryRunProbe {
     /// for the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
-    /// The recorded recall, whose explanation holds the query.
+    /// The recorded recall, whose explanation holds the query; absent for a caller that may not
+    /// read that explanation (someone else's recall, without `audit:read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recall_id: Option<Uuid>,
     /// Whom it was asked of; absent for a caller that named no subject and may not read this one.
@@ -947,7 +948,12 @@ impl Layers<'_> {
                 // The probe was asked as its own caller; the report goes to this one.
                 let mut withheld = 0;
                 let mut subject = Some(p.subject.clone());
+                let mut recall_id = p.recall_id;
                 if let Some(c) = reader {
+                    // As `Caller::explain` has it: for who recalled, and for an auditor.
+                    if p.request.actor.as_deref() != Some(c.who.id()) && !c.who.has(perm::AUDIT) {
+                        recall_id = None;
+                    }
                     let mut hidden = BTreeSet::new();
                     for m in x.iter().chain(&y).filter(|m| dropped.contains(&m.id) || added.contains(&m.id)) {
                         if !may_show(tenant, reader, m).await? {
@@ -965,7 +971,7 @@ impl Layers<'_> {
                 recall.differences.push(DryRunProbe {
                     source: p.source.into(),
                     query: show.then(|| p.request.query.clone()),
-                    recall_id: p.recall_id,
+                    recall_id,
                     subject,
                     returned_before: x.len(),
                     returned_after: y.len(),

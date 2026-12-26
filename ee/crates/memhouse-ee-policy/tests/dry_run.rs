@@ -354,9 +354,12 @@ async fn the_recall_difference_names_what_a_candidate_would_drop() {
     let r = Layers::dry_run_for(&e.caller(as_with(&[perm::POLICY_PROPOSE, perm::READ])), &asked).await.unwrap();
     assert_eq!(r.recall.differences.len(), 3 + usize::from(r.recall.sources["recorded"] > 1), "{:?}", r.recall);
     for d in &r.recall.differences {
-        assert_eq!(d.query.is_some(), d.source == "operator", "{d:?}");
+        assert_eq!((d.query.is_some(), d.recall_id), (d.source == "operator", None), "{d:?}");
         assert_eq!((d.dropped.as_slice(), d.withheld, d.subject.as_deref()), (&[vault.id][..], 0, Some(SUBJECT)), "{d:?}");
     }
+    // An auditor may read the explanation of any recall, so it is told which recall it is.
+    let r = Layers::dry_run_for(&e.caller(as_with(&[perm::POLICY_PROPOSE, perm::AUDIT])), &request(candidate.clone())).await.unwrap();
+    assert!(r.recall.differences.iter().filter(|d| d.source == "recorded").all(|d| d.recall_id.is_some() && d.query.is_none()), "{:?}", r.recall);
     // One that may read no memory is told how much differs, and neither which records nor of whom.
     let r = Layers::dry_run_for(&e.caller(as_with(&[perm::POLICY_PROPOSE])), &request(candidate.clone())).await.unwrap();
     assert!(r.recall.dropped > 0 && !r.recall.differences.is_empty(), "{:?}", r.recall);
