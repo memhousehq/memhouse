@@ -287,7 +287,9 @@ overrides. A version that would loosen the layers above it can't be activated by
 its own layer either.
 
 **When the configuration changes under a layer** (a restart with stricter governance, or with
-another ranking), an approved layer may no longer compile. It never loses its restrictions for
+another ranking), an approved layer may no longer compile. Of the tenant's policy, the settings
+that still compile run, as [without layers](../../docs/policy.md#when-governance-changes), and the
+other layers are merged over them. A team's or an agent's layer never loses its restrictions for
 that:
 
 1. A governance setting that is now looser than the configuration runs with the configuration's

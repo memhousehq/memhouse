@@ -1273,6 +1273,15 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
     Ok(CompiledPolicy::new(b))
 }
 
+/// What [`compile_kept`] keeps of an active spec.
+#[derive(Debug, Clone)]
+pub struct KeptPolicy {
+    /// What runs. `left_out` names what the spec sets and this does not.
+    pub policy: CompiledPolicy,
+    /// The settings kept, as a spec: what [`PolicyLayers`] are merged over.
+    pub spec: PolicySpec,
+}
+
 /// What still runs of an active spec that does not compile here any more: every setting that
 /// compiles, and the names of those left out. An older process that meets a newer key, or a
 /// governance that got stricter since the approval, must not cost a tenant its other limits
@@ -1284,7 +1293,7 @@ pub fn compile(spec: &PolicySpec, cfg: &Config, tenant: &str, version: Option<u3
 ///
 /// Only for an activation that exists. A spec that is proposed, approved or rolled back to has to
 /// compile whole.
-fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, version: u32) -> Option<CompiledPolicy> {
+pub fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, version: u32) -> Option<KeptPolicy> {
     let try_spec = |v: &Value| {
         let s: PolicySpec = serde_json::from_value(v.clone()).ok()?;
         compile(&s, cfg, tenant, Some(version)).ok()
@@ -1388,7 +1397,8 @@ fn compile_kept(spec: &Value, spec_hash: &str, cfg: &Config, tenant: &str, versi
             if let Some(s) = running.policy.spec.as_mut() {
                 s.spec_hash = spec_hash.to_string();
             }
-            return Some(CompiledPolicy { left_out: names, ..CompiledPolicy::new(running.policy) });
+            let spec = serde_json::from_value(kept).ok()?;
+            return Some(KeptPolicy { policy: CompiledPolicy { left_out: names, ..CompiledPolicy::new(running.policy) }, spec });
         }
         rest = failed;
     }
@@ -1834,16 +1844,14 @@ impl Engine {
     /// active, and the default policy runs): that spec compiled under the current governance.
     /// Where it no longer compiles, the settings that do still run ([`compile_kept`]) and
     /// governance's values stand in for the others, which are logged as an error. An engine with
-    /// [`PolicyLayers`] runs the default policy then: its callers run what the layers are merged
-    /// over, and the status and the gate must not show another policy than that.
+    /// [`PolicyLayers`] merges the layers over the same.
     pub(crate) fn policy_running(&self, tenant: &str, active: Option<&PolicySpecRecord>) -> CompiledPolicy {
         match active {
             None => default_policy(&self.cfg, tenant),
             Some(r) => match self.compile_record(r) {
                 Ok(c) => c,
                 Err(e) => {
-                    let kept =
-                        if layer_key_of(&r.spec).is_empty() && self.policy_layers.is_none() { compile_kept(&r.spec, &r.spec_hash, &self.cfg, tenant, r.version) } else { None };
+                    let kept = if layer_key_of(&r.spec).is_empty() { compile_kept(&r.spec, &r.spec_hash, &self.cfg, tenant, r.version).map(|k| k.policy) } else { None };
                     match kept {
                         Some(p) => {
                             tracing::error!("tenant {tenant}: active policy v{} does not compile here, so it runs without {}: {e:#}", r.version, p.left_out.join(", "));
@@ -2183,7 +2191,7 @@ mod tests {
     /// newer version, an entry this version does not know, a value governance now forbids.
     #[test]
     fn an_active_spec_keeps_what_compiles() {
-        let kept = |spec: Value, cfg: &Config| compile_kept(&spec, "approved", cfg, "acme", 3);
+        let kept = |spec: Value, cfg: &Config| compile_kept(&spec, "approved", cfg, "acme", 3).map(|k| k.policy);
         let base = |more: Value| {
             let mut v = json!({ "format": 1, "name": "t", "scope": { "tenant": "acme" } });
             v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());

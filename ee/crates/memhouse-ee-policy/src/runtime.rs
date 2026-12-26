@@ -12,12 +12,12 @@
 //! ([`team_id`]), so two stored teams that differ only in the spaces around them are one team to
 //! the policy layers and two to record access.
 
-use crate::merge::{effective, Effective, Link, Mode};
+use crate::merge::{effective, Effective, Link, Mode, Org};
 use crate::spec::{Layer, LayerSpec};
 use crate::Layers;
 use memhouse_core::error;
 use memhouse_core::identity::Principal;
-use memhouse_core::policy::{team_id, CompiledPolicy, PolicyLayers, PolicySpec, PolicySpecRecord, UnderCheck, Unmet, REFRESH};
+use memhouse_core::policy::{compile_kept, team_id, CompiledPolicy, PolicyLayers, PolicySpec, PolicySpecRecord, UnderCheck, Unmet, REFRESH};
 use memhouse_core::template_install::PolicyBase;
 use memhouse_core::{Config, Engine};
 use std::collections::HashMap;
@@ -31,7 +31,10 @@ const MAX_CALLERS: usize = 4096;
 pub(crate) struct Active {
     pub layer: Layer,
     pub rec: PolicySpecRecord,
+    /// The spec; of a tenant's policy that no longer compiles here, the settings kept.
     pub spec: LayerSpec,
+    /// What runs of a tenant's policy that no longer compiles here.
+    pub kept: Option<CompiledPolicy>,
 }
 
 /// One read of a tenant's active layers.
@@ -45,15 +48,22 @@ pub(crate) struct ActiveLayers {
 
 /// The active spec of every layer of a tenant, read now. A team's or agent's layer that can't be
 /// read is an error: its callers would run without its restrictions. `leaving`: the layer a
-/// command turns off, whose spec is not needed. The tenant's own policy, if it can't be read, is
-/// the default policy, as the open source engine has it.
+/// command turns off, whose spec is not needed. Of the tenant's own policy, what still compiles is
+/// kept, or the default policy runs if nothing does, as the open source engine has it.
 pub(crate) async fn layers_now(engine: &Engine, tenant: &str, leaving: Option<&Layer>) -> anyhow::Result<ActiveLayers> {
     let mut out = ActiveLayers::default();
     for (activation, rec) in engine.policy_source.active_layers_at(tenant).await? {
         let layer = Layer::of_stored(&rec.spec);
         out.bases.push((layer.key(), PolicyBase { activation, version: Some(rec.version) }));
-        match serde_json::from_value::<LayerSpec>(rec.spec.clone()) {
-            Ok(spec) => out.layers.push(Active { layer, rec, spec }),
+        let spec = serde_json::from_value::<LayerSpec>(rec.spec.clone());
+        if layer == Layer::Org && !spec.as_ref().is_ok_and(|s| s.compile(&engine.cfg, tenant, Some(rec.version)).is_ok()) {
+            if let Some(k) = compile_kept(&rec.spec, &rec.spec_hash, &engine.cfg, tenant, rec.version) {
+                out.layers.push(Active { layer, rec, spec: LayerSpec { team: None, agent: None, spec: k.spec }, kept: Some(k.policy) });
+                continue;
+            }
+        }
+        match spec {
+            Ok(spec) => out.layers.push(Active { layer, rec, spec, kept: None }),
             Err(e) if layer == Layer::Org || Some(&layer) == leaving => {
                 tracing::error!("tenant {tenant}: active policy v{} of the {} layer can't be read, so it is not applied: {e}", rec.version, layer.label())
             }
@@ -70,13 +80,18 @@ impl Active {
     }
 }
 
+/// The tenant's own policy among the active layers, to merge the others over.
+pub(crate) fn org_of(active: &[Active]) -> Option<Org<'_>> {
+    find(active, &Layer::Org).map(|a| Org { spec: &a.spec, version: Some(a.rec.version), kept: a.kept.as_ref() })
+}
+
 pub(crate) fn find<'a>(active: &'a [Active], layer: &Layer) -> Option<&'a Active> {
     active.iter().find(|a| a.layer == *layer)
 }
 
 /// What a caller in `team` with the id `agent` runs under, from the active layers.
 pub(crate) fn chain(cfg: &Config, tenant: &str, active: &[Active], team: Option<&str>, agent: Option<&str>) -> Effective {
-    let org = find(active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
+    let org = org_of(active);
     let team = team.and_then(|t| find(active, &Layer::Team(t.to_string())));
     let agent = agent.and_then(|a| find(active, &Layer::Agent(a.to_string())));
     let links: Vec<Link<'_>> = team.into_iter().chain(agent).map(|a| a.link(Mode::Active)).collect();

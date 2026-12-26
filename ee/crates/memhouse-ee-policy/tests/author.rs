@@ -684,3 +684,21 @@ async fn an_unreadable_layer_is_not_drafted_over() {
     let err = e.layers().draft(T, &text("Deny the label legal."), BY).await.unwrap_err();
     assert!(coded(&err) == Some(ErrorCode::Conflict) && format!("{err:#}").contains("can't be read"), "{err:#}");
 }
+
+/// The configuration outgrew the tenant's policy, so part of it runs. A draft starts from the
+/// policy as approved: a setting left out is refused, not dropped unseen.
+#[tokio::test]
+async fn a_draft_of_a_policy_that_runs_in_part_drops_none_of_its_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine_with(dir.path(), None, |_| {}).await;
+    activate(&e, &spec("", "[retention]\nepisodic_days = 300\n[ranking]\ndefault_k = 5\n")).await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.governance.episodic_retention_days = 90;
+    let e = Layered::new(e.engine.clone().reconfigure(cfg));
+    let d = e.layers().draft(T, &text("Deny the label legal."), BY).await.unwrap();
+    assert_eq!(d.outcome, DraftOutcome::Failed, "{}", d.text());
+    let d = e.layers().draft(T, &text("Deny the label legal. Keep chat episodes 60 days."), BY).await.unwrap();
+    assert_eq!(d.outcome, DraftOutcome::Drafted, "{}", d.text());
+    let s = d.spec.unwrap().spec;
+    assert_eq!((s.retention.unwrap().episodic_days, s.ranking.unwrap().default_k), (Some(60), Some(5)));
+}

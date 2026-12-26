@@ -1663,6 +1663,33 @@ async fn a_layer_the_configuration_outgrew_never_loses_its_restrictions() {
     nothing_shared.policy_for_actor(T, Some(OTHER)).await.unwrap();
 }
 
+/// The configuration changed under the tenant's own policy. Its settings that still compile run,
+/// as in the open source engine, for callers without a layer and under the layers alike.
+#[tokio::test]
+async fn a_tenants_policy_the_configuration_outgrew_keeps_its_other_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let org = "[retention]\nepisodic_days = 300\n[write_gate]\nmax_content_chars = 1000\n[memory_types]\nallowed = [\"semantic\", \"episodic\"]\n[ranking]\ndefault_k = 7";
+    activate(&e, &spec("", org)).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 800")).await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.governance.episodic_retention_days = 90;
+    let plain = e.engine.clone().reconfigure(cfg);
+    let stricter = Layered::new(plain.clone());
+
+    let alone = plain.policy_for(T).await.unwrap();
+    let theirs = stricter.policy_for_actor(T, Some(OTHER)).await.unwrap();
+    assert_eq!((&theirs.version, &theirs.policy.spec), (&alone.version, &alone.policy.spec), "another policy than without layers");
+    let p = stricter.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!((p.policy.write_gate.max_content_chars, p.policy.ranking.default_k, p.policy.retention.episodic_days), (800, 7, 90));
+    assert_eq!(p.policy.memory_types.allowed.len(), 2);
+
+    let eff = stricter.effective(T, Some("support"), None).await.unwrap();
+    assert!(eff.warnings.iter().any(|w| w.contains("the org layer no longer compiles") && w.contains("runs without retention")), "{:?}", eff.warnings);
+    let k = eff.fields.iter().find(|f| f.path == "ranking.default_k").unwrap();
+    assert_eq!(k.layer, "org");
+}
+
 /// A team's approval asks for the approver's word by who is in the team; an agent that joins
 /// between that check and the commit makes the approval run again.
 #[tokio::test]

@@ -13,7 +13,7 @@
 
 use crate::dry_run::PolicyDryRunSummary;
 use crate::merge::*;
-use crate::runtime::{chain, find, layers_now, principal_team, ActiveLayers};
+use crate::runtime::{chain, find, layers_now, org_of, principal_team, ActiveLayers};
 use crate::spec::{selector, Layer, LayerSpec};
 use memhouse_core::policy::*;
 use memhouse_core::template_install::PolicyBase;
@@ -530,7 +530,7 @@ impl<'e> Layers<'e> {
         };
         let cfg = &self.engine.cfg;
         let ActiveLayers { layers: active, bases: layers } = layers_now(self.engine, tenant, None).await?;
-        let org = find(&active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
+        let org = org_of(&active);
         let me = Link { label: layer.label(), spec, version, mode: Mode::Candidate };
         let (mut conflicts, mut violations): (Vec<PolicyConflict>, Vec<Violation>) = (vec![], vec![]);
         let mut teams = vec![];
@@ -550,7 +550,8 @@ impl<'e> Layers<'e> {
                 for a in active.iter().filter(|a| a.layer != Layer::Org) {
                     let label = a.layer.label();
                     let links = [a.link(Mode::Active)];
-                    conflicts.extend(effective(cfg, tenant, Some((spec, version)), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
+                    conflicts
+                        .extend(effective(cfg, tenant, Some(Org { spec, version, kept: None }), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
                 }
                 (alone, chain(cfg, tenant, &active, None, None).policy)
             }

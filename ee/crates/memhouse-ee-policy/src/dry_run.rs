@@ -41,8 +41,8 @@
 //! of each scratch tenant in the deletion ledger, embeddings in the embedding cache) and nothing
 //! about the tenant. No replay made here is recorded as a run.
 
-use crate::merge::{effective, Link, Mode, PolicyConflict};
-use crate::runtime::{chain, find, layers_now, ActiveLayers};
+use crate::merge::{effective, Link, Mode, Org, PolicyConflict};
+use crate::runtime::{chain, find, layers_now, org_of, ActiveLayers};
 use crate::spec::{Layer, LayerSpec};
 use crate::Layers;
 use chrono::{DateTime, Utc};
@@ -435,8 +435,8 @@ impl Sides {
             false => find(&self.active.layers, &l).map(|a| a.link(Mode::Active)),
         };
         let org = match &self.layer {
-            Layer::Org => Some((&self.spec, None)),
-            _ => find(&self.active.layers, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version))),
+            Layer::Org => Some(Org { spec: &self.spec, version: None, kept: None }),
+            _ => org_of(&self.active.layers),
         };
         let team = team.and_then(|t| link(Layer::Team(t.to_string())));
         let agent = agent.and_then(|a| link(Layer::Agent(a.to_string())));

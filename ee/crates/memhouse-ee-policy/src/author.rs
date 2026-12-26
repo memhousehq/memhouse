@@ -951,11 +951,14 @@ impl Layers<'_> {
     /// from an empty spec instead would drop every setting the layer has.
     async fn layer_active(&self, tenant: &str, layer: &Layer) -> anyhow::Result<Option<(u32, LayerSpec)>> {
         let active = layers_now(self.engine, tenant, None).await?;
+        let unread = || error::conflict(format!("the active policy of the {} layer can't be read, so there is nothing to draft a change of", layer.label()));
         match active.layers.into_iter().find(|a| a.layer == *layer) {
-            Some(a) => Ok(Some((a.rec.version, a.spec))),
-            None if active.bases.iter().any(|(key, base)| *key == layer.key() && base.version.is_some()) => {
-                Err(error::conflict(format!("the active policy of the {} layer can't be read, so there is nothing to draft a change of", layer.label())))
-            }
+            // The whole spec as approved, not the settings still kept of one that no longer compiles.
+            Some(a) => match serde_json::from_value(a.rec.spec) {
+                Ok(spec) => Ok(Some((a.rec.version, spec))),
+                Err(_) => Err(unread()),
+            },
+            None if active.bases.iter().any(|(key, base)| *key == layer.key() && base.version.is_some()) => Err(unread()),
             None => Ok(None),
         }
     }

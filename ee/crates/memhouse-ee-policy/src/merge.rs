@@ -732,8 +732,10 @@ pub(crate) struct Link<'a> {
 }
 
 /// What of a layer is not in the merged policy as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Left {
+    /// These settings of the tenant's policy, which do not compile here any more.
+    Settings(Vec<String>),
     /// Its tuning settings.
     Tuning,
     /// What is looser than the configuration is now: the configuration's value runs.
@@ -751,19 +753,22 @@ pub(crate) struct Problem {
 
 impl Problem {
     pub(crate) fn text(&self) -> String {
+        if let Left::Settings(names) = &self.left {
+            return format!("the {} layer no longer compiles under the current governance or this version, so it runs without {}", self.label, names.join(", "));
+        }
         let why: Vec<String> = self.violations.iter().map(|v| v.to_string()).collect();
-        let what = match (self.left, self.lost()) {
+        let what = match (&self.left, self.lost()) {
             (Left::Tuning, _) => "its tuning settings are not applied, its governance settings are",
             (Left::Looser, _) => "where it is looser than the configuration, the configuration's value runs",
             (Left::Whole, true) => "the requests of its callers are refused rather than run without its restrictions",
-            (Left::Whole, false) => "it is not applied",
+            (Left::Whole | Left::Settings(_), _) => "it is not applied",
         };
         format!("the {} layer does not compile over the layers above it, so {what}: {}", self.label, why.join("; "))
     }
 
     /// Whether restrictions of a team or an agent are missing from the merged policy. (The tenant's
-    /// own policy, where it no longer compiles, is replaced by the configuration, as in the open
-    /// source engine.)
+    /// own policy, where it no longer compiles, runs without the settings that do not, as in the
+    /// open source engine.)
     pub(crate) fn lost(&self) -> bool {
         self.left == Left::Whole && self.label != "org"
     }
@@ -788,14 +793,26 @@ fn note_origins(origins: &mut BTreeMap<String, String>, before: &CompiledBody, a
     }
 }
 
+/// The tenant's policy that the layers are merged over.
+#[derive(Clone, Copy)]
+pub(crate) struct Org<'a> {
+    pub spec: &'a LayerSpec,
+    pub version: Option<u32>,
+    /// What runs of an active version that no longer compiles whole; `spec` holds the settings kept.
+    pub kept: Option<&'a CompiledPolicy>,
+}
+
 /// Merge the org spec (absent: the configuration) and the given layers, top down, and compile
-/// the result under governance. A layer that does not compile is left out, as an active org spec
-/// that no longer compiles is: the rest still runs, and the problem is returned.
-pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Option<u32>)>, links: &[Link<'_>]) -> Effective {
+/// the result under governance. A layer that does not compile is left out: the rest still runs,
+/// and the problem is returned.
+pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<Org<'_>>, links: &[Link<'_>]) -> Effective {
     let mut base = default_policy(cfg, tenant);
     let (mut stack, mut origins, mut problems) = (Stack::default(), BTreeMap::new(), vec![]);
-    if let Some((spec, version)) = org {
-        match spec.compile(cfg, tenant, version) {
+    if let Some(Org { spec, version, kept }) = org {
+        if let Some(k) = kept {
+            problems.push(Problem { label: "org".into(), left: Left::Settings(k.left_out.clone()), violations: vec![] });
+        }
+        match kept.map_or_else(|| spec.compile(cfg, tenant, version), |k| Ok(k.clone())) {
             Ok(c) => {
                 stack.apply("org", &spec_fields(spec), Mode::Active, true, true);
                 note_origins(&mut origins, &base.policy, &c.policy, "org");
@@ -936,6 +953,10 @@ mod tests {
         let masked = format!("{phone}actions = {{ phone = \"mask\" }}\n");
         assert!(loosened("", &masked).is_empty());
         assert_eq!(loosened(phone, &masked), vec!["redaction.actions.phone"]);
+    }
+
+    fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Option<u32>)>, links: &[Link<'_>]) -> Effective {
+        super::effective(cfg, tenant, org.map(|(spec, version)| Org { spec, version, kept: None }), links)
     }
 
     fn link<'a>(label: &str, spec: &'a LayerSpec, mode: Mode) -> Link<'a> {
@@ -1170,7 +1191,7 @@ mod tests {
         let team = spec(TEAM, "[ranking]\nvector_weight = 0\n[recall]\ndenied_labels = [\"legal\"]");
         let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active)]);
         assert_eq!(e.problems.len(), 1);
-        assert!(e.problems[0].left == Left::Tuning && e.problems[0].text().contains("team:support"));
+        assert!(e.problems[0].left.clone() == Left::Tuning && e.problems[0].text().contains("team:support"));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["legal"]);
         assert_eq!((e.policy.policy.ranking.keyword_weight, e.policy.policy.ranking.vector_weight), (0.0, cfg.memory.vector_weight));
         // The configuration changed after the layer was approved, and the layer no longer compiles on
@@ -1178,12 +1199,12 @@ mod tests {
         let mut strict = Config::default();
         strict.governance.denied_labels = vec!["hr".into()];
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
-        assert_eq!((e.problems.len(), e.problems[0].left, e.problems[0].lost()), (1, Left::Looser, false));
+        assert_eq!((e.problems.len(), e.problems[0].left.clone(), e.problems[0].lost()), (1, Left::Looser, false));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
         // Its tuning is what does not compile now: only that is left out.
         strict.memory.keyword_weight = 0.0;
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
-        assert_eq!((e.problems.len(), e.problems[0].left), (1, Left::Tuning));
+        assert_eq!((e.problems.len(), e.problems[0].left.clone()), (1, Left::Tuning));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
         // A candidate is refused as it always was: nothing of it is brought to the configuration.
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Candidate)]);

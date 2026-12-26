@@ -3937,15 +3937,16 @@ hosted checks; what changed:
     `budget_exceeded` (`429`; API 1.18.0, additive). No change of the schema or of the language packs.
   - **Corrected in the layers, with part 5.** A team's or an agent's layer could set `recall.org_subjects` and
     `types.commitment.hold_until_fulfilled`, which the guide keeps to the tenant's policy. It is now
-    refused.
+    refused. And a tenant's policy that no longer compiles whole keeps its other settings under the
+    layers too, as it does without them.
   - **Verified.** With scripted answers in place of a model, hostile ones included; on SQLite and on
     Postgres: a draft changes no version, activation or record whatever the answer is, and an
     instruction the model drops is found.
   - **Not done, not verified.** **No real model was asked**, so the quality of its drafts is not known.
     The console has no page for drafts. The benchmark guard (tier 1) passed on 26 December: 127 of 127
     governance checks, the quality metrics as on `main`, median SQL search 13.3 ms on LongMemEval-S
-    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The changes made after it, from the review, touch
-    drafts and the writing of a proposal, not recall. **Done** stays open: the tier the goal names, T2,
+    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The changes made after it touch
+    drafts, the writing of a proposal and what the layers are merged over, not the search. **Done** stays open: the tier the goal names, T2,
     was not run.
 
 #### G25 — Economics, consolidation and re-embedding
@@ -4284,8 +4285,8 @@ hosted checks; what changed:
   into). Contamination is 0 everywhere.
   From the review of `ranking.list_extra` (26 December 2026): an active policy with a setting that a
   process does not know, or that governance now forbids, runs without that setting and keeps its other
-  limits (POL-04), except its retention, for which governance's runs meanwhile, and except in a build
-  with policy layers. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
+  limits (POL-04), except its retention, for which governance's runs meanwhile. A team's or an agent's layer
+  is merged over what is kept. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
 
 #### G39 — Erasure that survives holds, restores and migration
 
