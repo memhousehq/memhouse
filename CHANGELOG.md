@@ -520,11 +520,13 @@ path from 0.x data other than export and import.
   refused with the name of the list; the rule was silently off before. The service does not start
   with a refused pack, so run `memhouse lang check` of this version on packs of your own before
   you upgrade.
-- An active policy that no longer compiles, because governance got stricter or a newer version
+- An active policy of a tenant that no longer compiles, because governance got stricter or a newer version
   added a setting this one does not know, runs without the settings concerned; `memhouse policy
   status` and the log name them. The whole policy was set aside before, and its other limits, such
   as the labels it denies, with it. How long memory is kept is still governance's meanwhile, as a
-  deletion can't be undone.
+  deletion can't be undone. (This is the tenant's policy. A team's or an agent's
+  [layer](ee/docs/policy-layers.md) with a setting this version does not know can't be read, and the
+  tenant's requests are refused until every process knows it.)
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's

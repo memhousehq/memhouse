@@ -26,7 +26,7 @@ retention = [
   "(?:delete|purge|remove|drop|forget) (?P<kind>[a-z ]+?) (?:after|older than) (?P<days>\\d+) days",
 ]
 deny_label = [
-  "(?:(?:nobody|no one|no agent) (?:may|can|must|should|is allowed to)|agents (?:(?:may|can|must|should) (?:not|never)|cannot|can't|are not allowed to)) (?:see|read|recall|access) (?P<label>[\\w-]+)(?:[- ]labell?ed)? (?:notes|records|memor(?:y|ies)|data)",
+  "(?:(?:nobody|no one|no agent) (?:may|can|must|should|is allowed to)|agents (?:(?:may|can|must|should) (?:not|never)|cannot|can't|are not allowed to)) (?:see|read|recall|access) (?P<label>[\\w-]+?)(?:[- ]labell?ed)? (?:notes|records|memor(?:y|ies)|data)",
   "(?:never|do not|don't) (?:recall|return|show|read|reveal) (?:any )?(?:notes|records|memor(?:y|ies)|data) (?:labell?ed|tagged|marked)(?: as)? (?P<label>[\\w-]+)",
   "deny (?:the )?label (?P<label>[\\w-]+)",
 ]

@@ -112,11 +112,15 @@ pub struct Settings {
     /// The longest text a draft reads, in characters (POL-02). It bounds what one draft costs:
     /// the text is sent to the model once, and once more if the first answer has to be repaired.
     pub draft_max_text_chars: usize,
+    /// Whether a draft may ask the chat model of `[enrich]`, which is then sent the text and the
+    /// layer's current spec (POL-02). Off: every draft is read by the built-in phrasings, whatever
+    /// its request says, and no policy text leaves the server.
+    pub draft_with_model: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { require_dry_run: false, dry_run_max_age_secs: 86_400, draft_max_text_chars: 4_000 }
+        Settings { require_dry_run: false, dry_run_max_age_secs: 86_400, draft_max_text_chars: 4_000, draft_with_model: true }
     }
 }
 

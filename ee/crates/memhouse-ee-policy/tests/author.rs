@@ -429,6 +429,12 @@ async fn the_bounds_hold_before_any_model_is_asked() {
     assert!(audits(&e, "policy.draft").await.is_empty());
     // The default limit is a few thousand characters.
     assert_eq!(memhouse_ee_policy::Settings::default().draft_max_text_chars, 4_000);
+    // A deployment can keep every draft from the model, whatever the request says.
+    let dir = tempfile::tempdir().unwrap();
+    let chat = ScriptedChat::new([clean_answer()]);
+    let e = engine_with(dir.path(), Some(chat.clone()), |c| settings(c, json!({ "draft_with_model": false }))).await;
+    let d = e.layers().draft(T, &text("Keep chat episodes 90 days."), BY).await.unwrap();
+    assert_eq!((d.outcome, d.reader, d.model, chat.calls()), (DraftOutcome::Drafted, DraftReader::Rules, None, 0));
     // One draft is at most two calls, whatever the model answers.
     let dir = tempfile::tempdir().unwrap();
     let chat = ScriptedChat::new(["no", "no", "no", "no"]);
@@ -658,8 +664,9 @@ async fn a_draft_spends_the_tenants_budget() {
     let spend = e.usage_report(T, &UsageQuery::default()).await.unwrap().totals.model.into_iter().find(|m| m.purpose == "policy_draft").unwrap();
     assert_eq!((spend.calls, spend.input_tokens, spend.output_tokens), (1, 100, 20));
 
-    // One call more fits: it is made, and its repair is not. The draft failed and says why.
-    cap(2_000).await;
+    // One call more fits under the soft threshold (80%): it is made, and its repair is not, though
+    // the cap has room for half of it: that is left to extraction. The draft failed and says why.
+    cap(2_500).await;
     let d = e.layers().draft(T, &text(CLEAN), BY).await.unwrap();
     assert_eq!((d.outcome, d.usage.calls, chat.calls()), (DraftOutcome::Failed, 1, 2));
     assert!(d.errors[0].contains("could not be repaired") && d.errors[0].contains("budget"), "{:?}", d.errors);

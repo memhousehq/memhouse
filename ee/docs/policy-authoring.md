@@ -78,7 +78,9 @@ It is asked for the fields to change and nothing else, in one fixed JSON form:
 
 It may not set `format`, `name`, `description` or `scope`: the layer and the name are yours.
 
-**The built-in phrasings**, where no model is configured, or with `--no-llm` (`"no_llm": true`).
+**The built-in phrasings**, where no model is configured, with `--no-llm` (`"no_llm": true`), or for
+every draft with `draft_with_model = false` ([below](#cost-bounds-and-what-a-draft-leaves)), which keeps
+policy texts and specs from the model's provider whoever asks.
 They are English patterns ([`phrases/en.toml`](../crates/memhouse-ee-policy/phrases/en.toml)),
 each matched against one whole sentence:
 
@@ -142,7 +144,9 @@ memhouse-ee layers approve 4 --approver "Dana Reviewer" # that version
 ```
 
 `--out` writes the candidate as a spec file, headed by comments that name what the draft left
-unaddressed and unexplained. `--save` (or `--json`) writes the whole draft.
+unaddressed and unexplained. `--save` (or `--json`) writes the whole draft. Both files hold words of
+the policy text, so on Unix `--out` and `--save` make them readable by you alone, a file that was
+there before included; a copy or the output of `--json` is yours to protect.
 
 `propose --from-draft` is `propose` with the draft's origin: the version's note and the
 `policy.propose` event (`drafted_from`) record the hash of the text, the model or the built-in
@@ -174,7 +178,8 @@ approved since.
 - The text is at most `draft_max_text_chars` characters (4,000 by default) and 200 sentences. A
   longer one is refused before any model is asked.
 - The calls count against the tenant's [model budget](../../docs/economics.md) and stand in its usage
-  report under `policy_draft`; the draft shows them too (`usage`). A budget that is used up refuses
+  report under `policy_draft`; the draft shows them too (`usage`). Drafts stop at the budget's
+  `soft_pct` (80%), so they leave the last of it to extraction. A budget past that refuses
   the request before the first call (`429 budget_exceeded`); one that runs out before the repair round
   fails the draft, which says so.
 - A draft writes one audit event, `policy.draft`: who, the layer, the SHA-256 hash of the text (never
@@ -190,6 +195,7 @@ approved since.
 ```toml
 [extensions.policy_layers]
 draft_max_text_chars = 4000
+draft_with_model = true       # false: no draft is sent to the model of [enrich]
 ```
 
 ## Limits

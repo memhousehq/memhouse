@@ -163,7 +163,7 @@ flight.
 | Stage | When | What changes |
 |---|---|---|
 | `normal` | below `soft_pct` (80%) | nothing |
-| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is [consolidation](consolidation.md), which asks `Engine::budget_allows` before each batch. No other deferrable model-spending work exists in this version |
+| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is [consolidation](consolidation.md), which asks `Engine::budget_allows` before each batch. The model calls of a [commercial extension](adr/0009-commercial-directory.md), such as a drafted policy, stop here too and are refused with `budget_exceeded`. No other deferrable model-spending work exists in this version |
 | `lowered` | at `lower_tier_pct` (90%) | **the large model is not used**: an unsure session keeps the small model's facts, and its job's record says why (`outcome.budget`); the tiered write gate stops at the small model. Audited once (`budget.tier_lowered`) |
 | `capped` | a call no longer fits under the cap | **no model is called for the tenant** until the period ends or the budget is raised. Audited once (`budget.cap_reached`) |
 

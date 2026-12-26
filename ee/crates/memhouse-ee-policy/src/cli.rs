@@ -412,12 +412,11 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
                 Layer::Org => (None, None),
             };
             let d = layers.draft(&tenant, &PolicyDraftRequest { text, team, agent, no_llm, name }, &operator(by)).await?;
-            let write = |path: &Path, content: String| std::fs::write(path, content).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()));
             if let Some(path) = &save {
-                write(path, serde_json::to_string_pretty(&d)?)?;
+                write_private(path, &serde_json::to_string_pretty(&d)?)?;
             }
             if let (Some(path), Some(spec)) = (&out, &d.spec) {
-                write(path, spec_file(&d, spec)?)?;
+                write_private(path, &spec_file(&d, spec)?)?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&d)?);
@@ -559,4 +558,49 @@ async fn run(eng: &Engine, cli: Cli) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write a draft for its owner only, also over a file that others could read: it holds the
+/// policy text, which may itself say what must not be stored.
+fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write = || {
+        let mut file = options.open(path)?;
+        // Before the text is in it. Not of a terminal or a pipe, which hold nothing.
+        if file.metadata()?.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.set_len(0)?;
+        }
+        file.write_all(text.as_bytes())
+    };
+    write().map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_draft_is_written_for_its_owner_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (new, old) = (dir.path().join("draft.json"), dir.path().join("spec.toml"));
+        std::fs::write(&old, "a longer text than the one written over it").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for p in [&new, &old] {
+            super::write_private(p, "text").unwrap();
+            assert_eq!((mode(p), std::fs::read_to_string(p).unwrap().as_str()), (0o600, "text"));
+        }
+    }
 }

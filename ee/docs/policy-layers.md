@@ -301,7 +301,12 @@ that:
    of the layer's callers are refused with `403 forbidden` until the layer is replaced or rolled
    back. Callers it does not apply to are not affected.
 
-Each case logs an error, and the status and the conflict report carry a warning that says which
+A team's or an agent's layer with a setting that this version does not know, because a newer one
+approved it, can't be read at all. What it forbids is then not known, so every request of the tenant
+that needs a policy is refused, not only those of the layer's callers. Upgrade every process before
+you approve such a layer.
+
+Each of the three cases logs an error, and the status and the conflict report carry a warning that says which
 one it is.
 
 ## Commands

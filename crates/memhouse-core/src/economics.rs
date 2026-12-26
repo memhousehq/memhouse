@@ -315,7 +315,7 @@ pub enum Work {
     /// The write gate's statement classifier, when a model reads statements.
     Classification { large: bool },
     /// Work of an extension of the server, asked for by a person who waits for it; `purpose` is
-    /// what the usage report calls it.
+    /// what the usage report calls it. It stops at the soft threshold, as background work does.
     Extension { purpose: &'static str },
 }
 
@@ -338,7 +338,9 @@ impl Work {
 
     pub fn class(&self) -> WorkClass {
         match self {
-            Work::Consolidation => WorkClass::Deferrable,
+            // An extension's work may be asked for again and again, and no memory waits for it: it
+            // leaves the last of the cap to extraction and classification.
+            Work::Consolidation | Work::Extension { .. } => WorkClass::Deferrable,
             Work::Extraction { large: true } | Work::Classification { large: true } => WorkClass::LargeTier,
             _ => WorkClass::Required,
         }

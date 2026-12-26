@@ -822,7 +822,8 @@ impl Layers<'_> {
     async fn draft_shown(&self, tenant: &str, req: &PolicyDraftRequest, by: &str, figures: bool) -> anyhow::Result<PolicyDraft> {
         let began = Instant::now();
         let text = req.text.trim();
-        let max = Settings::of(&self.engine.cfg)?.draft_max_text_chars;
+        let settings = Settings::of(&self.engine.cfg)?;
+        let max = settings.draft_max_text_chars;
         let text_chars = text.chars().count();
         if text.is_empty() || text_chars > max {
             return Err(error::invalid(format!("a policy text is 1 to {max} characters ([extensions.policy_layers] draft_max_text_chars); this one has {text_chars}")));
@@ -849,7 +850,7 @@ impl Layers<'_> {
         let current_value = serde_json::to_value(&current)?;
         let running = self.layer_running(tenant, &layer).await?.0;
 
-        let model: Option<Arc<dyn ChatModel>> = if req.no_llm { None } else { self.engine.chat.clone() };
+        let model: Option<Arc<dyn ChatModel>> = if req.no_llm || !settings.draft_with_model { None } else { self.engine.chat.clone() };
         let reader = if model.is_some() { DraftReader::Model } else { DraftReader::Rules };
         let mut usage = DraftUsage::default();
         let mut repair: Vec<String> = vec![];
@@ -1613,6 +1614,8 @@ mod tests {
             ("Retain facts for at most 365 days", "types.semantic.retention_days", json!(365)),
             ("Nobody may see HR notes.", "recall.denied_labels", json!(["hr"])),
             ("Agents must not see HR notes.", "recall.denied_labels", json!(["hr"])),
+            ("Agents cannot see hr-labelled notes.", "recall.denied_labels", json!(["hr"])),
+            ("Nobody may read top-secret labeled records.", "recall.denied_labels", json!(["top-secret"])),
             ("Agents cannot read legal records.", "recall.denied_labels", json!(["legal"])),
             ("Never recall records labelled legal.", "recall.denied_labels", json!(["legal"])),
             ("Deny the label finance", "recall.denied_labels", json!(["finance"])),
