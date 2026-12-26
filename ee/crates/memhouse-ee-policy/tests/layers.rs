@@ -1681,6 +1681,21 @@ async fn a_teams_layer_is_written_only_while_the_agents_are_in_the_teams_it_read
     e.approve_accepting(T, rec.record.version, "Dana").await.unwrap();
 }
 
+/// An install approves the package's policy, so it is held to a dry run where one is asked for.
+#[tokio::test]
+async fn a_template_install_is_held_to_a_required_dry_run() {
+    use memhouse_core::template_install::InstallOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.extensions.insert("policy_layers".into(), serde_json::json!({ "require_dry_run": true }));
+    e.cfg = Arc::new(cfg);
+    let package = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
+    let refused = format!("{:#}", e.template_install(T, &package, "ops:ada", InstallOptions::default()).await.unwrap_err());
+    assert!(refused.contains("it has no dry run"), "{refused}");
+    assert!(e.policy_source.specs(T).await.unwrap().is_empty(), "nothing was installed");
+}
+
 /// A template's rollback names what the policy it brings back overrides, as any rollback does.
 #[tokio::test]
 async fn a_template_rollback_audits_what_it_overrides() {

@@ -216,6 +216,15 @@ pub struct UnderCheck {
     pub advice: String,
 }
 
+/// Why a policy may not be approved yet ([`PolicyLayers::unmet`]).
+#[derive(Debug, Clone)]
+pub struct Unmet {
+    /// For the audit event and the metric, e.g. `no_dry_run`.
+    pub reason: &'static str,
+    /// For the approver: what is missing and how to get it.
+    pub why: String,
+}
+
 /// The seam for policy layers: what merges a tenant's layers for a caller. The engine calls it
 /// for every request of a tenant, so it answers from memory while nothing changed
 /// ([`REFRESH`]). An answer that can't be given is an error, never the tenant's policy alone.
@@ -226,6 +235,11 @@ pub trait PolicyLayers: Send + Sync {
     async fn policy_for(&self, engine: &Engine, tenant: &str, actor: &str) -> anyhow::Result<Arc<CompiledPolicy>>;
     /// A tenant-wide policy that is about to be activated, compared with the layers under it.
     async fn check_under(&self, engine: &Engine, tenant: &str, spec: &PolicySpec) -> anyhow::Result<UnderCheck>;
+    /// What a spec still lacks to be approved as the tenant-wide policy, besides what the engine
+    /// itself asks for. Asked by an approval and by an install that approves a policy.
+    async fn unmet(&self, _engine: &Engine, _tenant: &str, _spec_hash: &str) -> anyhow::Result<Option<Unmet>> {
+        Ok(None)
+    }
     /// Whether `me` may manage the principal `id` of its tenant (its attributes, its keys) while
     /// that is in each of `teams`: the team it is in, the one it is to be in. All are judged by
     /// one read of the layers and of the team of `me`; the answer is that team when its layer
@@ -278,6 +292,14 @@ impl Engine {
                 (org, under) if under.is_empty() => Ok(org),
                 (_, under) => Err(cant_apply(tenant, &under)),
             },
+        }
+    }
+
+    /// [`PolicyLayers::unmet`], if there are any.
+    pub(crate) async fn policy_unmet(&self, tenant: &str, spec_hash: &str) -> anyhow::Result<Option<Unmet>> {
+        match &self.policy_layers {
+            Some(l) => l.unmet(self, tenant, spec_hash).await,
+            None => Ok(None),
         }
     }
 

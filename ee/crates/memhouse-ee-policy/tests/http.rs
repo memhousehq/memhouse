@@ -322,3 +322,82 @@ async fn a_team_with_spaces_keeps_its_records_and_runs_under_the_trimmed_layer()
     let (status, ok) = call(&router, "POST", "/v1/remember", other, Some(json!({ "subject": "customer:1", "content": long, "wait": true }))).await;
     assert_eq!(status, 200, "{ok}");
 }
+
+/// `POST /v1/policy-layers/dry-run` (POL-05) reports what a candidate would change without changing
+/// it, needs `policy:propose` (and `memory:read` for content), and answers `400` for a spec that does
+/// not compile; a proposal of the same spec then shows the dry run.
+#[tokio::test]
+async fn a_dry_run_reports_over_http_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    memhouse_server::lite_defaults(&mut cfg, &dir.path().join("memhouse.db"));
+    cfg.server.api_keys = vec![BOOTSTRAP.into()];
+    cfg.embedding.dim = 64;
+    let embedder = Arc::new(HashEmbedder::new(64));
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap());
+    store.migrate(64, &embedder.id).await.unwrap();
+    let engine = memhouse_ee_policy::layered(Engine::new(store, embedder, None, cfg));
+    let tenant = engine.cfg.memory.tenant.clone();
+    let router = router(&engine);
+
+    // Two administrators' keys: one that may propose policies and read nothing, one that may
+    // only read and write memory.
+    engine.store.principal_put(&Principal::new("admin:policy", &tenant, PrincipalKind::Admin, "test")).await.unwrap();
+    let (k, policy_only) = memhouse_core::identity::new_key("admin:policy", vec![perm::POLICY_PROPOSE.into(), perm::POLICY_READ.into()], None, "test");
+    engine.store.api_key_put(&k).await.unwrap();
+    engine.store.principal_put(&Principal::new("admin:memory", &tenant, PrincipalKind::Admin, "test")).await.unwrap();
+    let (k, memory_only) = memhouse_core::identity::new_key("admin:memory", vec![perm::READ.into(), perm::WRITE.into()], None, "test");
+    engine.store.api_key_put(&k).await.unwrap();
+
+    let write = |content: &str, kind: &str| json!({ "subject": "customer:1", "content": content, "kind": kind, "wait": true });
+    let (status, doc) = call(&router, "POST", "/v1/memories", BOOTSTRAP, Some(write("The framework contract runs to the end of the decade.", "document"))).await;
+    assert_eq!((status, &doc["status"]), (200, &json!("committed")), "{doc}");
+    let (status, _) = call(&router, "POST", "/v1/memories", BOOTSTRAP, Some(write("Ana keeps her registered office in Lisbon.", "semantic"))).await;
+    assert_eq!(status, 200);
+
+    let spec = json!({ "name": "no-documents", "scope": { "tenant": tenant }, "memory_types": { "allowed": ["semantic", "preference", "episodic", "working"] } });
+    let audit_before = engine.store.audit_log(&tenant, 1000).await.unwrap().len();
+    let (status, r) =
+        call(&router, "POST", "/v1/policy-layers/dry-run", &policy_only, Some(json!({ "spec": spec, "queries": ["Until when does the framework contract run?"] }))).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!((&r["layer"], &r["outcome"], &r["gate"]["status"]), (&json!("org"), &json!("evaluated"), &json!("not_run")), "{r}");
+    assert_eq!((&r["coverage"]["records_examined"], &r["writes"]["would_refuse"], &r["writes"]["changes"][0]["class"]), (&json!(2), &json!(1), &json!("kind")), "{r}");
+    // A key that may read no memory is told how many, not which.
+    assert_eq!((&r["writes"]["changes"][0]["count"], &r["writes"]["changes"][0]["sample"]), (&json!(1), &json!([])), "{r}");
+    assert_eq!((&r["recall"]["probes"], &r["recall"]["sources"]["operator"]), (&json!(1), &json!(1)), "{r}");
+    // One audit event, by the caller; no version, no activation.
+    let audit = engine.store.audit_log(&tenant, 1000).await.unwrap();
+    assert_eq!(audit.len(), audit_before + 1);
+    assert_eq!((audit[0].action.as_str(), audit[0].actor.as_str()), ("policy.dry_run", "admin:policy"));
+    let (_, status_body) = call(&router, "GET", "/v1/policy-layers", BOOTSTRAP, None).await;
+    assert_eq!(status_body["specs"], json!([]));
+    assert!(status_body.get("active").is_none());
+
+    // Content needs `memory:read`; a dry run needs `policy:propose`.
+    let with_content = json!({ "spec": spec, "show_content": true });
+    let (status, e) = call(&router, "POST", "/v1/policy-layers/dry-run", &policy_only, Some(with_content.clone())).await;
+    assert_eq!((status, &e["code"]), (403, &json!("forbidden")), "{e}");
+    let (status, e) = call(&router, "POST", "/v1/policy-layers/dry-run", &memory_only, Some(json!({ "spec": spec }))).await;
+    assert_eq!((status, &e["code"]), (403, &json!("forbidden")), "{e}");
+    let (status, r) = call(&router, "POST", "/v1/policy-layers/dry-run", BOOTSTRAP, Some(with_content)).await;
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["writes"]["changes"][0]["sample"][0]["id"], doc["id"]);
+    assert!(r["writes"]["changes"][0]["sample"][0]["content"].as_str().is_some_and(|c| c.starts_with("The framework contract")), "{r}");
+
+    // A spec that does not compile, a bound out of range and an unknown field are `400`.
+    let loose = json!({ "spec": { "name": "loose", "scope": { "tenant": tenant }, "write_gate": { "quarantine_injection": false } } });
+    let (status, e) = call(&router, "POST", "/v1/policy-layers/dry-run", BOOTSTRAP, Some(loose)).await;
+    assert_eq!((status, &e["code"]), (400, &json!("invalid_request")), "{e}");
+    assert!(e["error"].as_str().is_some_and(|m| m.contains("does not compile")), "{e}");
+    for bad in [json!({ "spec": spec, "limit": 0 }), json!({ "spec": spec, "since": "7d" })] {
+        let (status, _) = call(&router, "POST", "/v1/policy-layers/dry-run", BOOTSTRAP, Some(bad)).await;
+        assert_eq!(status, 400);
+    }
+
+    // The proposal of the same spec shows its dry run, as the status does.
+    let (status, rec) = call(&router, "POST", "/v1/policy-layers", BOOTSTRAP, Some(json!({ "spec": spec }))).await;
+    assert_eq!(status, 200, "{rec}");
+    assert_eq!((&rec["dry_run"]["would_refuse"], &rec["dry_run"]["gate"], &rec["dry_run"]["spec_hash"]), (&json!(1), &json!("not_run"), &rec["spec_hash"]), "{rec}");
+    let (_, status_body) = call(&router, "GET", "/v1/policy-layers", BOOTSTRAP, None).await;
+    assert_eq!(status_body["dry_runs"][rec["version"].to_string()]["records_examined"], 2);
+}

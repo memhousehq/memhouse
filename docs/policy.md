@@ -443,8 +443,8 @@ cases.
   and approves the package's policy as the tenant's next version, under the operator's name
   and through the same compiler and regression gate, and a template rollback activates the
   policy that ran before.
-- Plain-language authoring (POL-02) and dry runs against recent traffic (POL-05) are not
-  available in this version.
+- Plain-language authoring (POL-02) is not available in this version. Dry runs against recent
+  traffic (POL-05) are a [commercial feature](adr/0009-commercial-directory.md).
 - An approver is a name: the authenticated principal over REST, `--approver` on the CLI. The
   engine doesn't require the approver to differ from the proposer. Enforce that through who holds
   `policy:approve`.

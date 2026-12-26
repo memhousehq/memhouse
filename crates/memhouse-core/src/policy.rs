@@ -1948,6 +1948,10 @@ impl Engine {
             self.policy_refused_with(tenant, approver, Some(version), "overrides_lower_layers", &[], json!({ "conflicts": conflicts })).await;
             return Err(error::conflict(format!("policy v{version} is not approved: {}\n{}", overrides_text(overridden), under.map(|u| u.advice).unwrap_or_default())));
         }
+        if let Some(u) = self.policy_unmet(tenant, &rec.spec_hash).await? {
+            self.policy_refused(tenant, approver, Some(version), u.reason, &[]).await;
+            return Err(error::conflict(format!("policy v{version} is not approved: {}", u.why)));
+        }
         self.store.policy_put(&compiled.line()).await?;
         // QUAL-05: a policy that degrades the tenant's suites is not promoted.
         let (gate, report) = self.policy_gate(tenant, version, &compiled).await?;

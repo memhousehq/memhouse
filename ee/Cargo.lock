@@ -1578,6 +1578,8 @@ dependencies = [
  "memhouse-server",
  "memhouse-store-postgres",
  "memhouse-store-sqlite",
+ "once_cell",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -60,11 +60,16 @@ fn a_layer_from_a_file_to_active_and_off_again() {
     refused(&["layers", "status", "--team", ""], "is empty");
 
     ok(&["layers", "validate", &team, "--team", "support"], "team:support wins (strictest): 2000");
+    ok(&["layers", "dry-run", &team, "--team", "support", "--since", "36h"], "says nothing about the candidate and is not a pass");
+    refused(&["layers", "dry-run", &loose, "--team", "support"], "does not compile");
+    refused(&["layers", "dry-run", &team, "--team", "support", "--since", "a week"], "is not a duration");
     let out = ok(&["layers", "propose", &team, "--team", "support"], "proposed v2");
+    assert!(out.contains("dry run ") && out.contains(" ago by "), "{out}");
     // The commands it suggests name the tenant: pasted as they are, they are about this one.
     assert!(["`memhouse-ee layers show 2 --tenant default`", "`memhouse-ee layers approve 2 --tenant default --approver <name>`"].iter().all(|c| out.contains(c)), "{out}");
     // The tenant's own command does not take a team's spec for the tenant's.
     refused(&["policy", "approve", "2", "--approver", "Dana"], "is a spec of the team:support layer");
+    ok(&["layers", "show", "2"], "# dry run");
     ok(&["layers", "approve", "2", "--approver", "Dana"], "layer team:support");
     ok(&["layers", "status"], "team:support");
     ok(&["layers", "effective", "--team", "support"], "ranking.default_k");

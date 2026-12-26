@@ -41,6 +41,10 @@ pub struct Config {
     pub budgets: BudgetsConfig,
     /// Summaries of old episodic memory, written by a scheduled job (MEM-06).
     pub consolidation: ConsolidationConfig,
+    /// Settings of features another build adds, a table for each: `[extensions.<name>]`. This
+    /// build reads none of them.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extensions: serde_json::Map<String, serde_json::Value>,
     /// Variables that hold credentials of the configuration this one was made from
     /// ([`Config::next_embedding`]) and that it no longer names itself. Not a setting.
     #[serde(skip)]
@@ -1780,5 +1784,15 @@ mod tests {
         }
         let stricter: Config = toml::from_str("[governance]\nredact = [\"secret\", \"email\"]\n[access]\nadmission = \"review\"").unwrap();
         stricter.check_floor().unwrap();
+    }
+
+    /// What another build adds is kept as it is written, and is not in a file that has none.
+    #[test]
+    fn extensions_are_kept_and_not_read() {
+        let cfg: Config = toml::from_str("[memory]\ntenant = \"acme\"\n[extensions.other]\non = true").unwrap();
+        assert_eq!(cfg.extensions["other"]["on"], true);
+        let back: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!((back.extensions, back.memory.tenant.as_str()), (cfg.extensions, "acme"));
+        assert!(!toml::to_string(&Config::default()).unwrap().contains("extensions"));
     }
 }

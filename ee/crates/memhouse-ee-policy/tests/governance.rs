@@ -12,7 +12,13 @@
 //!   is what the report says;
 //! - `policy_override_acknowledged` (POL-06): a change of the tenant's policy that makes a
 //!   setting of a lower layer void is reported with its proposal and not approved without the
-//!   approver's acknowledgement, which the audit event then carries; the stricter value runs.
+//!   approver's acknowledgement, which the audit event then carries; the stricter value runs;
+//! - `policy_dry_run_changes_nothing` (POL-05): a dry run of a stricter layer over its callers'
+//!   writes and recalls finds what it changes and leaves one audit event, without content, and
+//!   nothing else;
+//! - `policy_dry_run_foretells` (POL-05, QUAL-05): what the report says a layer would refuse,
+//!   hold, redact and no longer recall is what happens once it is active, and its gate is the
+//!   approval's.
 
 use memhouse_conformance::fakes::HashEmbedder;
 use memhouse_core::caller::Caller;
@@ -20,7 +26,7 @@ use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
 use memhouse_core::policy::PolicyTarget;
 use memhouse_core::types::{MemoryKind, RecallRequest, RememberRequest};
 use memhouse_core::{Config, Engine, Store};
-use memhouse_ee_policy::{ConflictRule, Layer, LayerSpec};
+use memhouse_ee_policy::{ConflictRule, DryRunOutcome, Layer, LayerSpec, PolicyDryRun, PolicyDryRunRequest};
 use memhouse_store_postgres::PgStore;
 use memhouse_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -76,6 +82,16 @@ async fn policy_conflicts_reported() {
 #[tokio::test]
 async fn policy_override_acknowledged() {
     on_each_store("override", override_acknowledged).await
+}
+
+#[tokio::test]
+async fn policy_dry_run_changes_nothing() {
+    on_each_store("dry_nothing", dry_run_changes_nothing).await
+}
+
+#[tokio::test]
+async fn policy_dry_run_foretells() {
+    on_each_store("dry_foretells", dry_run_foretells).await
 }
 
 /// Fails with every problem found.
@@ -335,6 +351,132 @@ async fn override_acknowledged(e: &Layered) -> anyhow::Result<()> {
     let again = e.rollback(T, &Layer::Team("support".into()), Some(PolicyTarget::Version(2)), "bench:approver").await;
     if again.is_ok() {
         problems.push("the overridden version of the team's layer was activated again under the stricter tenant policy".into());
+    }
+    verdict(problems)
+}
+
+/// Writes a stricter layer of the support team decides differently, and one of each that it does
+/// not change, all by the team's agent; the peer's are another layer's.
+const STRICTER: &str =
+    "[memory_types]\nallowed = [\"semantic\"]\n[redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"email\"]\n[recall]\ndenied_labels = [\"legal\"]";
+const PLAIN: &str = "The customer keeps a registered office in the city of Lisbon";
+const DOCUMENT: &str = "The framework contract with the customer runs to the end of the decade";
+const ADDRESS: &str = "The customer's renewal papers go to ana@example.com before the review";
+const VAULT: &str = "The customer's signed lease is kept in the vault";
+const QUESTION: &str = "What of the customer's lease is kept in the vault?";
+
+fn traffic() -> [RememberRequest; 4] {
+    [write(PLAIN, MemoryKind::Semantic, &[]), write(DOCUMENT, MemoryKind::Document, &[]), write(ADDRESS, MemoryKind::Semantic, &[]), write(VAULT, MemoryKind::Semantic, &["legal"])]
+}
+
+async fn ask(c: &Caller) -> anyhow::Result<Vec<uuid::Uuid>> {
+    let r = c.recall(RecallRequest { subject: Some("customer:gov-layers".into()), query: QUESTION.into(), k: Some(20), ..Default::default() }).await?;
+    anyhow::ensure!(r.degraded.is_none(), "the recall was degraded: {:?}", r.degraded);
+    // Its explanation is written off the request path, and is part of the window.
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    Ok(r.hits.into_iter().map(|h| h.memory.id).collect())
+}
+
+fn changed(r: &PolicyDryRun, class: &str) -> Vec<uuid::Uuid> {
+    r.writes.changes.iter().filter(|c| c.class == class).flat_map(|c| c.sample.iter().map(|s| s.id)).collect()
+}
+
+/// What a dry run could have changed, as one comparable value, without the audit log.
+async fn state(e: &Layered) -> anyhow::Result<serde_json::Value> {
+    e.usage_flush().await?;
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let all = memhouse_core::types::ListQuery { tenant: T.into(), include_inactive: true, limit: 1000, ..Default::default() };
+    let usage = e.store.usage_rows(T, since, chrono::Utc::now() + chrono::Duration::days(1)).await?;
+    Ok(json!({
+        "policies": format!("{:?}", stored(e).await?),
+        "running": e.policy_for_actor(T, Some(BOT)).await?.version,
+        "records": e.store.list(&all).await?,
+        "recalls": e.store.recalls_recent(T, since, 1000).await?.len(),
+        "runs": e.store.eval_runs(T, None, 1000).await?.len(),
+        "usage": format!("{usage:?}"),
+    }))
+}
+
+async fn dry_run_changes_nothing(e: &Layered) -> anyhow::Result<()> {
+    let mut problems = vec![];
+    let (bot, peer) = (agent(e, BOT, Some("support")).await?, agent(e, PEER, None).await?);
+    for w in traffic() {
+        bot.remember(w).await?;
+    }
+    peer.remember(write("The customer's peer note is a document", MemoryKind::Document, &[])).await?;
+    let returned = ask(&bot).await?;
+    let (before, audited) = (state(e).await?, e.store.audit_log(T, 20_000).await?.len());
+
+    let r = e.layers().dry_run(T, &PolicyDryRunRequest { queries: vec![QUESTION.into()], ..PolicyDryRunRequest::new(spec(TEAM, STRICTER)?) }, "bench:proposer").await?;
+    if r.outcome != DryRunOutcome::Evaluated || (r.coverage.records_examined, r.coverage.records_other_layers) != (4, 1) || r.writes.changed != 3 || r.recall.changed == 0 {
+        problems.push(format!("the dry run did not evaluate the team's traffic: {}", r.text()));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let after = state(e).await?;
+    if after != before {
+        problems.push(format!("a dry run changed something: {before} then {after}"));
+    }
+    let log = e.store.audit_log(T, 20_000).await?;
+    let event = log.iter().max_by_key(|a| a.id).filter(|a| a.action == "policy.dry_run" && a.actor == "bench:proposer" && a.detail["layer"] == "team:support");
+    if log.len() != audited + 1 || !event.is_some_and(|a| a.detail["records_changed"] == 3 && !a.detail.to_string().contains("example.com")) {
+        problems.push(format!("{} audit events were written, the newest {event:?}", log.len() - audited));
+    }
+    if ask(&bot).await? != returned {
+        problems.push("a recall answers differently after the dry run".into());
+    }
+    verdict(problems)
+}
+
+async fn dry_run_foretells(e: &Layered) -> anyhow::Result<()> {
+    let mut problems = vec![];
+    let bot = agent(e, BOT, Some("support")).await?;
+    let mut ids = vec![];
+    for w in traffic() {
+        ids.push(bot.remember(w).await?.id);
+    }
+    let suite: memhouse_core::eval::Suite = serde_json::from_value(json!({
+        "name": "gov-dry-run",
+        "conversations": [{ "id": "a", "sessions": [{
+            "turns": [{ "say": "Member one keeps a registered home address in the city of Lisbon with the family.", "key": "city" }],
+            "ask": [{ "q": "In which city is the registered home address of member one?", "key": "city" }]
+        }] }]
+    }))?;
+    e.eval_suite_put(T, &suite, "bench").await?;
+    let now = ask(&bot).await?;
+    let s = spec(TEAM, STRICTER)?;
+    let r = e.layers().dry_run(T, &PolicyDryRunRequest::new(s.clone()), "bench:proposer").await?;
+    for (class, id) in [("kind", ids[1]), ("redaction", ids[2]), ("label", ids[3])] {
+        if changed(&r, class) != [id] {
+            problems.push(format!("{class}: the report names {:?}, not {id}", changed(&r, class)));
+        }
+    }
+
+    let v = activate(e, &s).await?;
+    let then = ask(&bot).await?;
+    // The same writes again, now under the layer.
+    let mut outcomes = vec![];
+    for w in traffic() {
+        outcomes.push(match bot.remember(RememberRequest { content: format!("{} (again)", w.content), ..w }).await {
+            Ok(r) => e.store.get(T, r.id).await?.map(|m| m.content.contains("[REDACTED:email]")),
+            Err(_) => None,
+        });
+    }
+    if outcomes != [Some(false), None, Some(true), None] || (r.writes.would_refuse, r.writes.would_redact) != (2, 1) {
+        problems.push(format!("the report has {} refused and {} redacted; what happened to the same writes: {outcomes:?}", r.writes.would_refuse, r.writes.would_redact));
+    }
+    let dropped: Vec<_> = now.iter().filter(|id| !then.contains(id)).copied().collect();
+    let foretold = r.recall.differences.iter().find(|d| d.source == "recorded").map(|d| d.dropped.clone()).unwrap_or_default();
+    if dropped != [ids[3]] || foretold != dropped {
+        problems.push(format!("the recall no longer returns {dropped:?}; the report said {foretold:?}"));
+    }
+    let gates = events(e, "policy.gate").await?;
+    let same = r
+        .gate
+        .report
+        .as_ref()
+        .is_some_and(|g| gates.last().is_some_and(|a| a["version"] == v && a["passed"] == g.passed && a["findings"] == json!(g.findings) && a["against"] == g.before_policy));
+    if !same {
+        problems.push(format!("the dry run's gate ({}: {:?}) is not the approval's ({gates:?})", r.gate.status, r.gate.report));
     }
     verdict(problems)
 }

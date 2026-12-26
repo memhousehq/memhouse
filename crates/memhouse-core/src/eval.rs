@@ -1575,6 +1575,32 @@ impl Engine {
         candidate: Arc<CompiledPolicy>,
         suites: &[StoredSuite],
     ) -> anyhow::Result<Option<(GateReport, Vec<Uuid>)>> {
+        let Some((report, replays)) = self.eval_gate_over(tenant, active, candidate, suites, true).await? else { return Ok(None) };
+        let mut ids = vec![];
+        for mut run in replays {
+            run.gate_passed = Some(false);
+            self.store.eval_run_put(&run).await?;
+            ids.push(run.id);
+        }
+        Ok(Some((report, ids)))
+    }
+
+    /// What [`Engine::eval_gate_between`] would report, with no run stored: neither replay
+    /// becomes a reference, and the run history holds only what changes and operators ran.
+    pub async fn eval_gate_preview(&self, tenant: &str, active: Arc<CompiledPolicy>, candidate: Arc<CompiledPolicy>, suites: &[StoredSuite]) -> anyhow::Result<Option<GateReport>> {
+        Ok(self.eval_gate_over(tenant, active, candidate, suites, false).await?.map(|(report, _)| report))
+    }
+
+    /// The gate's comparison, and the candidate's replays, which are not stored here. With
+    /// `record`, a reference that had to be replayed is.
+    async fn eval_gate_over(
+        &self,
+        tenant: &str,
+        active: Arc<CompiledPolicy>,
+        candidate: Arc<CompiledPolicy>,
+        suites: &[StoredSuite],
+        record: bool,
+    ) -> anyhow::Result<Option<(GateReport, Vec<EvalRun>)>> {
         if !self.cfg.eval.gate || suites.is_empty() {
             return Ok(None);
         }
@@ -1587,20 +1613,15 @@ impl Engine {
             let reusable = |r: &EvalRun| r.suite_hash == s.hash && r.policy_version == active.version && r.fingerprint == fingerprint && r.gate_passed != Some(false);
             let before = match known.into_iter().find(reusable) {
                 Some(r) => r,
-                None => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None if record => self.eval_record(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
+                None => self.eval_replay(tenant, &s.suite, Some(active.clone()), EvalTrigger::PolicyChange).await?,
             };
             let after = self.eval_replay(tenant, &s.suite, Some(candidate.clone()), EvalTrigger::PolicyChange).await?;
             findings.extend(compare(&s.name, &before.metrics, &after.metrics, &limits));
             replays.push(after);
         }
-        let mut ids = vec![];
-        for mut run in replays {
-            run.gate_passed = Some(false);
-            self.store.eval_run_put(&run).await?;
-            ids.push(run.id);
-        }
         let passed = findings.iter().all(|f| f.passed);
-        Ok(Some((GateReport { passed, before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }, ids)))
+        Ok(Some((GateReport { passed, before_policy: active.version.clone(), after_policy: candidate.version.clone(), findings }, replays)))
     }
 
     /// The regression gate for an engine or model change (QUAL-05): replay every suite of the
