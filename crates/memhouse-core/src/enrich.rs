@@ -452,8 +452,7 @@ fn stated(date: &str, rounds: &[Memory]) -> bool {
 fn undated(text: &str, date: &str, said: Option<DateTime<Utc>>) -> Option<String> {
     let (at, given) = parse_date(date)?;
     let re = |p: &str| regex::Regex::new(p).expect("valid regex");
-    let named = |t: DateTime<Utc>| format!(r"(?:{0} {1},? {2}|{1} {0},? {2}|{3})", t.format("%-d"), t.format("%B"), t.format("%Y"), t.format("%Y-%m-%d"));
-    let (day, month, year) = (named(at), at.format("%B %Y"), at.format("%Y"));
+    let (day, month, year) = (day_named(at), at.format("%B %Y"), at.format("%Y"));
     let mut forms = vec![format!(r"in (?:(?:early|mid|late)[ -])?{month}\b"), format!(r"in {year}\b")];
     if given.len() == 10 {
         forms.push(format!(r"(?:in|during|on|over) the (?:week|weekend) of {day}\b(?: \((?:the week|last|this|past)[^()]*\))?"));
@@ -481,7 +480,7 @@ fn undated(text: &str, date: &str, said: Option<DateTime<Utc>>) -> Option<String
     out.push_str(&text[from..]);
     let out = out.trim();
     let left = match said {
-        Some(s) => re(&format!(r"(?i)\b(?:as of|before|by) {}", named(s))).replace_all(out, "").into_owned(),
+        Some(s) => re(&format!(r"(?i)\b(?:as of|before|by) {}", day_named(s))).replace_all(out, "").into_owned(),
         None => out.to_string(),
     };
     if left.contains(&year.to_string()) || !left.chars().any(char::is_alphanumeric) {
@@ -489,6 +488,23 @@ fn undated(text: &str, date: &str, said: Option<DateTime<Utc>>) -> Option<String
     }
     let mut chars = out.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect())
+}
+
+/// The day an undated event was about ("I just finished the race"), for one the text puts
+/// "shortly before" the day it was said: the words the prompt asks for. It is the day it was
+/// said, kept apart from event dates as an approximate one (`event_around`): without it a reader
+/// who orders events or counts days leaves the event out. "A few weeks before" gives none, and
+/// neither does another language's wording, which is not looked for.
+fn around(text: &str, kind: Option<&str>, said: Option<DateTime<Utc>>) -> Option<String> {
+    let said = said.filter(|_| kind == Some("event"))?;
+    let day = said.format("%Y-%m-%d").to_string();
+    let re = regex::Regex::new(&format!(r"(?i)\bshortly before {}\b", day_named(said))).expect("valid regex");
+    re.is_match(text).then_some(day)
+}
+
+/// A pattern for the forms a day is written in: "27 May 2023", "May 27, 2023", "2023-05-27".
+fn day_named(t: DateTime<Utc>) -> String {
+    format!(r"(?:{0} {1},? {2}|{1} {0},? {2}|{3})", t.format("%-d"), t.format("%B"), t.format("%Y"), t.format("%Y-%m-%d"))
 }
 
 /// Whether a later date can be right for something that is not a plan: a fact about what is
@@ -954,6 +970,9 @@ impl Engine {
             if let Some((_, given)) = &event {
                 metadata[if plan { "planned_for" } else { "event_date" }] = serde_json::json!(given);
             }
+            if let Some(day) = around(&text, f.kind.as_deref(), said).filter(|_| event.is_none()) {
+                metadata["event_around"] = serde_json::json!(day);
+            }
             if let Some(day) = due {
                 metadata["planned_for"] = serde_json::json!(day);
             }
@@ -1292,6 +1311,20 @@ mod tests {
         for (text, date, want) in cases {
             assert_eq!(undated(text, date, said).as_deref(), want, "{text}");
         }
+    }
+
+    /// "Shortly before" the day it was said is an approximate date, for an event only.
+    #[test]
+    fn a_just_done_event_is_about_the_day_it_was_said() {
+        let said = Some(DateTime::parse_from_rfc3339("2023-06-10T08:00:00Z").unwrap().with_timezone(&Utc));
+        let day = |text: &str, kind: &str| around(text, Some(kind), said);
+        assert_eq!(day("The user finished a 5 km race shortly before 10 June 2023.", "event").as_deref(), Some("2023-06-10"));
+        assert_eq!(day("Shortly before June 10, 2023, the user finished a race.", "event").as_deref(), Some("2023-06-10"));
+        for not in ["The user finished a race a few weeks before 10 June 2023.", "The user finished a race shortly before 1 June 2023.", "The user finished a race."] {
+            assert_eq!(day(not, "event"), None, "{not}");
+        }
+        assert_eq!(day("The user is fond of a cafe that opened shortly before 10 June 2023.", "fact"), None);
+        assert_eq!(around("The user finished a race shortly before 10 June 2023.", Some("event"), None), None);
     }
 
     /// Only a fact about what is to come may have a later date, and not by a day without a year.

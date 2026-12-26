@@ -226,7 +226,9 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    date is dated by when it was said and carries no `event_date` (the `event_dates` check). A
    plan keeps the day it is planned for as `planned_for`, and so does a fact about what is still
    to come ("deadlines in the next two weeks"), unless its words name a month, a weekday or a day
-   of the month without a year, which may as well be past. Its `session_id` and `turn_ref` are
+   of the month without a year, which may as well be past. An event told as just done ("shortly
+   before 10 June 2023" in the fact) has no event date; it carries the day it was said as
+   `event_around`, and the `context` block shows it as "event around 2023-06-10". Its `session_id` and `turn_ref` are
    the source rounds', so retrieval metrics and citations still point at the conversation.
    The rules resolve the same phrases without a model: a statement written directly gets
    `event_date` when exactly one relative phrase in it resolves ("last Friday", "three days

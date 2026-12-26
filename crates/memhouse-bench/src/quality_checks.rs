@@ -302,11 +302,13 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
             f("The user cleaned the attic in June 2023.", "event", "a month ago", serde_json::json!("2023-06")),
             f("The user found an old sextant.", "event", "last week", serde_json::json!("2023-07-03")),
             f("The user mended the balcony door on 13 July 2023.", "event", "on Thursday", serde_json::json!("2023-07-13")),
+            f("The user finished a ropes course shortly before 15 July 2023.", "event", "", serde_json::Value::Null),
+            f("The user sorted the cellar a few weeks before 15 July 2023.", "event", "", serde_json::Value::Null),
             f("The user holds a ticket for 20 July 2023 to the planetarium.", "fact", "", serde_json::json!("2023-07-20")),
             f("The user has thesis deadlines in the week of 24 July 2023.", "fact", "in the next two weeks", serde_json::json!("2023-07-24")),
         ]),
     )];
-    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I hold a ticket to the planetarium. My thesis deadlines are in the next two weeks.");
+    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I hold a ticket to the planetarium. My thesis deadlines are in the next two weeks. I just finished a ropes course, and sorted the cellar a few weeks ago.");
     exchange(&extracting(base, unstated), subject, "s3", "2023-07-15", &text, Some("So the attic was a month ago, and the sextant last week?")).await?;
     let stored = facts(&e, subject, true).await?;
     let find = |word: &str| stored.iter().find(|m| m.content.contains(word));
@@ -318,6 +320,13 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     }
     if let Some(m) = find("planetarium") {
         problems.push(format!("a date the user did not state is stored in a fact's text: {:?}", m.content));
+    }
+    // What was just done is about the day it was said, marked as approximate: no event date.
+    for (word, around) in [("ropes", Some("2023-07-15")), ("cellar", None)] {
+        match find(word) {
+            Some(m) if m.metadata.get("event_around").and_then(|d| d.as_str()) == around && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+            other => problems.push(format!("the approximate day of an event, expected {around:?}: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+        }
     }
     match find("deadlines") {
         Some(m) if m.metadata["planned_for"] == "2023-07-24" && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
@@ -381,7 +390,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it",
+        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; what was just done is marked as around the day it was said",
     ))
 }
 
