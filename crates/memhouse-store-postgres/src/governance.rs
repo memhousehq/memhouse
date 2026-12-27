@@ -258,9 +258,11 @@ fn deletion_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<DeletionRequest> {
     })
 }
 
-/// Schema v18 (G39, GOV-09). Expand-only: one new table. A record a legal hold kept while the
-/// record it was derived or promoted from was erased for a deletion request: the request is
-/// open until the row's record is gone, and the row goes with it. Identifiers only.
+/// Schema v18 (G39, GOV-09). Expand-only: two new tables. `mh_deletion_pending` has a record a
+/// legal hold kept while the record it was derived or promoted from was erased for a deletion
+/// request: the request is open until the row's record is gone, and the row goes with it.
+/// `mh_deletion_kept` leads from an erased record to what a hold kept below it, for any erasure
+/// (before v18 a list of ids in `mh_meta`, which outlived its records). Identifiers only.
 pub(crate) const SCHEMA_V18_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   tenant     text NOT NULL,
@@ -271,12 +273,30 @@ CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   PRIMARY KEY (request_id, memory_id)
 );
 CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
--- A note goes with its record, whichever way that goes: an import may bring another record under the
--- same id later, and the request must not take that one. (Dropping a partition fires no trigger:
+CREATE TABLE IF NOT EXISTS mh_deletion_kept (
+  tenant     text NOT NULL,
+  root_id    uuid NOT NULL,
+  memory_id  uuid NOT NULL,
+  PRIMARY KEY (root_id, memory_id)
+);
+CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
+-- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
+-- (Every tenant's records are looked at, also where row-level security is on.)
+SELECT set_config('memhouse.scope', 'service', true);
+INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
+  SELECT m.tenant, k.root_id, m.id
+    FROM (SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
+            FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.') k
+    JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+  ON CONFLICT (root_id, memory_id) DO NOTHING;
+DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
+-- Both go with their record, whichever way that goes: an import may bring another record under the
+-- same id later, and no deletion must take that one. (Dropping a partition fires no trigger:
 -- `drop_due_partitions` deletes them.)
 CREATE OR REPLACE FUNCTION mh_memory_pending_ad() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   DELETE FROM mh_deletion_pending WHERE memory_id = OLD.id AND tenant = OLD.tenant;
+  DELETE FROM mh_deletion_kept WHERE memory_id = OLD.id AND tenant = OLD.tenant;
   RETURN OLD;
 END $$;
 CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EACH ROW EXECUTE FUNCTION mh_memory_pending_ad();
@@ -285,11 +305,13 @@ CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EAC
 -- because a process of an earlier version that still runs during a rolling upgrade knows nothing
 -- of the notes. The update is skipped: that process then writes no certificate and no event
 -- either, and the request stays open for the next pass. (The function runs once the row is
--- locked, and sees what was committed until then.)
+-- locked, and sees what was committed until then.) The same when another execution has counted an
+-- erasure since the certificate was made up: a certificate says what its request says.
 CREATE OR REPLACE FUNCTION mh_deletion_unfinished() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id
-              WHERE p.tenant = NEW.tenant AND p.request_id = NEW.id) THEN
+              WHERE p.tenant = NEW.tenant AND p.request_id = NEW.id)
+     OR (NEW.certificate ->> 'records_deleted')::bigint < NEW.deleted OR (NEW.certificate ->> 'executions')::bigint < NEW.executions THEN
     RETURN NULL;
   END IF;
   RETURN NEW;
@@ -318,10 +340,10 @@ fn counted_condition(step: Option<&DeletionStep<'_>>, n: usize) -> String {
 fn scope_condition(scope: ForgetScope) -> &'static str {
     match scope {
         // The record, what names it as a source, and what a deletion of it left behind under
-        // a legal hold further down (kept by id in the store's state, see `delete_in`).
+        // a legal hold further down (`mh_deletion_kept`, see `delete_step`).
         ForgetScope::Record => {
             "(m.id = ($2::text)::uuid OR m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) \
-              OR m.id IN (SELECT (jsonb_array_elements_text(k.value::jsonb))::uuid FROM mh_meta k WHERE k.key = 'state.deletion.kept.' || $1 || '.' || $2))"
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
         }
         ForgetScope::Subject => "m.subject = $2",
         ForgetScope::Tenant => "$2::text IS NOT NULL",
@@ -539,16 +561,12 @@ impl PgStore {
             .await?;
         // Descendants an earlier, interrupted deletion of this record left under a legal hold.
         // Their parents went then, so no link leads from this record to them any more: they
-        // are kept by id until the deletion is finished (GOV-09).
-        let kept_key = format!("state.deletion.kept.{tenant}.{id}");
-        let kept: Vec<Uuid> = match sqlx::query_scalar::<_, String>("SELECT value FROM mh_meta WHERE key = $1").bind(&kept_key).fetch_optional(&mut *tx).await? {
-            Some(v) => serde_json::from_str(&v).unwrap_or_default(),
-            None => vec![],
-        };
+        // are in `mh_deletion_kept` as long as they are there (GOV-09).
         let dependents_of = if promotions {
-            "(m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) OR m.id = ANY($3::uuid[]))"
+            "(m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) \
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
         } else {
-            "(m.metadata -> 'source_ids' ? $2 OR m.id = ANY($3::uuid[]))"
+            "(m.metadata -> 'source_ids' ? $2 OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
         };
         let subject = match &found {
             Some((_, true)) if respect_holds => return Ok(None),
@@ -557,15 +575,11 @@ impl PgStore {
                 let of: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT m.subject FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} LIMIT 1")))
                     .bind(tenant)
                     .bind(&ids)
-                    .bind(&kept)
                     .fetch_optional(&mut *tx)
                     .await?;
                 match of {
                     Some(s) => s,
-                    None => {
-                        sqlx::query("DELETE FROM mh_meta WHERE key = $1").bind(&kept_key).execute(&mut *tx).await?;
-                        return Ok(None);
-                    }
+                    None => return Ok(None),
                 }
             }
         };
@@ -618,21 +632,19 @@ impl PgStore {
             )))
             .bind(tenant)
             .bind(&ids)
-            .bind(&kept)
             .fetch_all(&mut *tx)
             .await?
         } else {
             vec![]
         };
         let kept_held = !held_below.is_empty();
-        let counts = counted_condition(step, 4);
+        let counts = counted_condition(step, 3);
         let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
              DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata, {counts}"
         )))
         .bind(tenant)
         .bind(&ids)
-        .bind(&kept)
         .bind(step_value)
         .bind(step_request)
         .fetch_all(&mut *tx)
@@ -640,15 +652,14 @@ impl PgStore {
         removed.extend(dependents.iter().map(|(d, ..)| *d));
         counted += dependents.iter().filter(|(.., counts)| *counts).count() as u64;
         // What a hold still keeps below this record stays within reach of the next attempt,
-        // whatever went between it and the record; once nothing is kept, the note goes.
+        // whatever went between it and the record.
         if kept_held {
-            sqlx::query("INSERT INTO mh_meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
-                .bind(&kept_key)
-                .bind(serde_json::to_string(&held_below)?)
+            sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO NOTHING")
+                .bind(tenant)
+                .bind(id)
+                .bind(&held_below)
                 .execute(&mut *tx)
                 .await?;
-        } else if !kept.is_empty() {
-            sqlx::query("DELETE FROM mh_meta WHERE key = $1").bind(&kept_key).execute(&mut *tx).await?;
         }
         if removed.is_empty() {
             return Ok(None);
@@ -906,6 +917,7 @@ impl PgStore {
             "mh_consolidation",
             // Notes of what a hold kept below an erased record: none is left to reach.
             "mh_deletion_pending",
+            "mh_deletion_kept",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE tenant = $1"))).bind(tenant).execute(&mut *tx).await?;
         }
@@ -916,7 +928,6 @@ impl PgStore {
         .execute(&mut *tx)
         .await?;
         // Notes of descendants a hold kept below a deleted record: none is left to reach.
-        sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1").bind(format!("state.deletion.kept.{tenant}.")).execute(&mut *tx).await?;
         // The marks of its users' erasures: the tenant's own is in the ledger. A hash follows the
         // prefix, so that a tenant whose name goes on after a dot keeps its marks.
         sqlx::query("DELETE FROM mh_meta WHERE left(key, length($1)) = $1 AND length(key) = length($1) + 64")
@@ -1126,6 +1137,7 @@ impl PgStore {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
                 sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND memory_id = ANY($2)").bind(tenant).bind(&ids).execute(&mut *tx).await?;
+                sqlx::query("DELETE FROM mh_deletion_kept WHERE tenant = $1 AND memory_id = ANY($2)").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND (source_id = ANY($2) OR summary_id = ANY($2))").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 n += ids.len() as u64 + self.purge_cascade(&mut tx, tenant, &ids, &subjects, &contents, &alt_hashes).await?;
             }
@@ -1313,6 +1325,26 @@ impl PgStore {
         Ok(())
     }
 
+    /// Whether the record is still the one noted under the request; it then stays so until the
+    /// transaction ends. The caller read the note earlier: the record may have gone since, its note
+    /// with it, and an import may have brought another one under its id.
+    async fn still_noted(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, id: Uuid) -> anyhow::Result<bool> {
+        // The locks of `delete_step`, in its order, before the record's own.
+        sqlx::query(HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
+        let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM mh_memory WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+        let Some(subject) = subject else { return Ok(false) };
+        sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
+        // The note is looked for once the record is locked, by a statement of its own, which sees
+        // what was committed until then.
+        sqlx::query("SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).execute(&mut *tx).await?;
+        Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2 AND memory_id = $3)")
+            .bind(tenant)
+            .bind(request)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?)
+    }
+
     /// Add what an erasure removed to its request, in the erasure's transaction.
     pub(crate) async fn deletion_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, n: u64) -> anyhow::Result<()> {
         if n > 0 {
@@ -1329,9 +1361,12 @@ impl PgStore {
     /// `Store::erase_for`.
     pub(crate) async fn erase_requested(&self, tenant: &str, what: Erase<'_>, actor: &str, step: &DeletionStep<'_>) -> anyhow::Result<Erasure> {
         match what {
-            Erase::Record(id) => {
+            Erase::Record(id) | Erase::Pending(id) => {
                 let mut tx = self.pool.begin().await?;
                 self.deletion_fence(&mut tx, tenant, step.request).await?;
+                if matches!(what, Erase::Pending(_)) && !self.still_noted(&mut tx, tenant, step.request, id).await? {
+                    return Ok(Erasure { deleted: 0, complete: true });
+                }
                 let Some(deleted) = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await? else {
                     return Ok(Erasure { deleted: 0, complete: true });
                 };
@@ -1407,7 +1442,8 @@ impl PgStore {
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let written = self.deletion_write(&mut tx, d).await?;
-        // (Nothing is written, too, while a noted record is still there: `mh_deletion_unfinished`.)
+        // (Nothing is written, too, while a noted record is still there, or with a certificate that
+        // counts less than the request: `mh_deletion_unfinished`.)
         if d.status == DeletionStatus::Completed && written > 0 {
             sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2").bind(&d.tenant).bind(d.id).execute(&mut *tx).await?;
         }

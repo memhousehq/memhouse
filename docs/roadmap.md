@@ -4315,7 +4315,7 @@ hosted checks; what changed:
 - **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
 - **Progress (2026-12-27):** started early, while the rest of G26 waits for the review of the dates in
   extracted facts; nothing here depends on G26's results.
-  - Schema version 18 adds one table on both stores, `mh_deletion_pending`: a record a legal hold
+  - Schema version 18 adds a table on both stores, `mh_deletion_pending`: a record a legal hold
     kept below one that was erased for a request. It is written in the erasure's transaction, for a
     forget by record, user, agent, source and untrusted source, counted under `held`, erased by the
     hold's release or the next retention pass with its own cascade, and carried by
@@ -4330,7 +4330,10 @@ hosted checks; what changed:
     (on Postgres a trigger, which binds a process of an earlier version too); and every transaction
     that erases for a request locks its row first and stops if it is completed. So a completion and an
     erasure take turns, and an execution that lost its lease long ago can't erase what was written since.
-    The lease alone could not promise that.
+    The lease alone could not promise that. What is queued is dropped under the same lock, a noted
+    record is erased only while its note is there, and a certificate that counts less than its request
+    does not complete it. On Postgres the ids kept below any erased record move from a list in
+    `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Next: the ledger rows for held descendants and queue-only erasures, then row-level security

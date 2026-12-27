@@ -2152,7 +2152,7 @@ impl Engine {
         // Whatever of it is still queued goes first (a proposal that could not be settled, or a
         // poison one whose records could not be stored): only this record leaves the proposal,
         // and it waits for an insert in progress, so the delete below sees what that wrote.
-        let queued = self.intake.discard(&t, ForgetScope::Record, &id.to_string()).await? > 0;
+        let queued = self.discard_step(&t, ForgetScope::Record, &id.to_string(), step).await? > 0;
         let erased = self.erase_step(&t, Erase::Record(id), &actor, step).await?;
         let ok = erased.deleted > 0 || queued;
         self.working.drop_record(id);
@@ -2160,6 +2160,14 @@ impl Engine {
             self.store.audit(&actor, "memory.delete", &t, mem.as_ref().map(|m| m.subject.as_str()), Some(id), serde_json::json!({ "queued": queued })).await?;
         }
         Ok((ok, erased.counted))
+    }
+
+    /// Drop what is still queued of a forget, for its deletion request if it has one.
+    async fn discard_step(&self, tenant: &str, scope: ForgetScope, value: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<u64> {
+        match step {
+            Some(step) => self.intake.discard_for(tenant, scope, value, step.request).await,
+            None => self.intake.discard(tenant, scope, value).await,
+        }
     }
 
     /// One erasure in the store: for a deletion request where the store does that, so that its
@@ -2171,6 +2179,8 @@ impl Engine {
             }
         }
         let (deleted, complete) = match what {
+            // (A store that notes nothing has nothing pending.)
+            Erase::Pending(_) => (0, true),
             Erase::Record(id) => (self.store.delete(tenant, id, actor).await? as u64, true),
             Erase::Subject(s) => (self.store.delete_subject(tenant, s, actor, true).await?, true),
             Erase::Tenant => {
@@ -2367,12 +2377,12 @@ impl Engine {
                     ForgetScope::Untrusted => {
                         let untrusted = self.policy_for(tenant).await?.policy.write_gate.untrusted_sources.iter().any(|p| crate::config::source_matches(p, value));
                         if untrusted && value != "*" {
-                            self.intake.discard(tenant, ForgetScope::Source, value).await?
+                            self.discard_step(tenant, ForgetScope::Source, value, step).await?
                         } else {
                             0
                         }
                     }
-                    _ => self.intake.discard(tenant, scope, value).await?,
+                    _ => self.discard_step(tenant, scope, value, step).await?,
                 };
                 if queued > 0 {
                     self.store.audit(actor, "intake.discard", tenant, None, None, serde_json::json!({ "by": scope.as_str(), "value": value, "proposals": queued })).await?;

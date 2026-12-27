@@ -224,6 +224,32 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
     Ok(())
 }
 
+/// Before schema 18 Postgres kept what a hold left below an erased record as a list of ids in
+/// `mh_meta`. A start takes the lists over, without the ids whose record has gone, and a forget of the
+/// erased record still reaches what they name.
+pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let mut c = sqlx::PgConnection::connect(url).await?;
+    let below = record(t, "listed", MemoryKind::Semantic, words("listed", 0), 0, |_| {});
+    let (root, below_id) = (Uuid::new_v4(), below.memory.id);
+    e.store.insert(&[below]).await?;
+    sqlx::query("INSERT INTO mh_meta (key, value) VALUES ($1, $2)")
+        .bind(format!("state.deletion.kept.{T}.{root}"))
+        .bind(json!([below_id, Uuid::new_v4()]).to_string())
+        .execute(&mut c)
+        .await?;
+    engine_on(e, url, PgOptions::default(), |_| {}).await?;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(root).fetch_one(&mut c).await?;
+    let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
+    let reached = e.store.delete(T, root, "bench").await?;
+    let there = e.store.get(T, below_id).await?.is_some();
+    if (rows, lists, reached, there) != (1, 0, true, false) {
+        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (1), {lists} lists left (0), a forget of the root reached the record {reached}, which is still there {there}"));
+    }
+    c.close().await?;
+    Ok(())
+}
+
 /// TR-DB-03: what a connection that did not come through the service can read.
 pub(crate) async fn rls_bypass(base: &Engine) -> Outcome {
     only_postgres(base, "row-level security is a feature of the Postgres store; a Lite database is one file with one writer, opened by the service alone")?;

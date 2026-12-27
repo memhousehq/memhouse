@@ -88,6 +88,14 @@ fn deletion_of(r: &Row) -> anyhow::Result<DeletionRequest> {
     })
 }
 
+/// The first step of a transaction that erases for a request. An execution that goes on after
+/// another has completed the request would erase what was written since, which nobody asked to go.
+pub(crate) fn deletion_fence(c: &Connection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+    let status = first(c, "SELECT status FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, request.to_string().as_str()], |r| Ok(r.get::<_, String>(0)?))?;
+    anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {request} is completed: nothing more is erased for it");
+    Ok(())
+}
+
 fn audit(c: &Connection, tenant: &str, a: &AuditEntry) -> anyhow::Result<()> {
     audit_in(c, &a.actor, &a.action, tenant, a.subject.as_deref(), a.memory_id, &a.detail)
 }
@@ -299,13 +307,21 @@ impl SqliteStore {
     pub(crate) fn erase_requested(&self, tenant: &str, what: Erase<'_>, actor: &str, step: &DeletionStep<'_>) -> anyhow::Result<Erasure> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // An execution that goes on after another has completed the request would erase what was
-        // written since, which nobody asked to go.
-        let status =
-            first(&tx, "SELECT status FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, step.request.to_string().as_str()], |r| Ok(r.get::<_, String>(0)?))?;
-        anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {} is completed: nothing more is erased for it", step.request);
+        deletion_fence(&tx, tenant, step.request)?;
+        if let Erase::Pending(id) = what {
+            // The caller read the note earlier: the record may have gone since, its note with it,
+            // and an import may have brought another one under its id.
+            let noted: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = ?1 AND request_id = ?2 AND memory_id = ?3)",
+                params![tenant, step.request.to_string(), id.to_string()],
+                |r| r.get(0),
+            )?;
+            if !noted {
+                return Ok(Erasure { deleted: 0, complete: true });
+            }
+        }
         let done = match what {
-            Erase::Record(id) => {
+            Erase::Record(id) | Erase::Pending(id) => {
                 let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step))? else { return Ok(Erasure { deleted: 0, complete: true }) };
                 crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
                 Erasure { deleted: gone.counted, complete: true }
@@ -375,11 +391,13 @@ impl SqliteStore {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // No request is completed while a record noted under it is still there, whatever holds
-        // were released or placed since the caller looked.
+        // were released or placed since the caller looked; nor with a certificate that says less
+        // than the request, because another execution has counted an erasure since.
         if d.status == DeletionStatus::Completed
             && tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2)",
-                params![d.tenant, d.id.to_string()],
+                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2) \
+                   OR EXISTS (SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2 AND (deleted > ?3 OR executions > ?4))",
+                params![d.tenant, d.id.to_string(), d.deleted as i64, d.executions as i64],
                 |r| r.get(0),
             )?
         {

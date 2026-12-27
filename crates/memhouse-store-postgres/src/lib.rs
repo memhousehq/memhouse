@@ -2075,11 +2075,28 @@ impl memhouse_core::IntakeQueue for PgStore {
     }
 
     async fn discard(&self, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let n = self.discard_in(&mut tx, tenant, scope, value).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    async fn discard_for(&self, tenant: &str, scope: ForgetScope, value: &str, request: Uuid) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        self.deletion_fence(&mut tx, tenant, request).await?;
+        let n = self.discard_in(&mut tx, tenant, scope, value).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+}
+
+impl PgStore {
+    /// `IntakeQueue::discard`, on the caller's transaction.
+    async fn discard_in(&self, tx: &mut sqlx::PgConnection, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
         if scope == ForgetScope::Record {
             // One record leaves its proposal; the other records stay queued (or kept for the
             // operator). The update waits for an insert holding the row, which then has no payload.
             let id: Uuid = value.parse()?;
-            let mut tx = self.pool.begin().await?;
             let n = sqlx::query(
                 "UPDATE mh_intake SET record_ids = array_remove(record_ids, $2), \
                    payload = jsonb_set(payload, '{records}', coalesce((SELECT jsonb_agg(r) FROM jsonb_array_elements(payload -> 'records') r \
@@ -2106,7 +2123,6 @@ impl memhouse_core::IntakeQueue for PgStore {
             .execute(&mut *tx)
             .await?
             .rows_affected();
-            tx.commit().await?;
             return Ok(n + promoted);
         }
         let filter = match scope {
@@ -2122,7 +2138,7 @@ impl memhouse_core::IntakeQueue for PgStore {
         Ok(sqlx::query(trusted_sql!("DELETE FROM mh_intake WHERE tenant = $1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))"))
             .bind(tenant)
             .bind(value)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?
             .rows_affected())
     }

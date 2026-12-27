@@ -552,8 +552,8 @@ path from 0.x data other than export and import.
   records with their holds.
   - A certificate's `records_deleted` is counted in the transaction of each erasure: a process that
     dies before the certificate no longer leaves it too low.
-  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, each with a
-    default that keeps the earlier behaviour.
+  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, and
+    `IntakeQueue::discard_for`, each with a default that keeps the earlier behaviour.
   - The governance suite has 129 checks (124 apply on Lite): `held_descendant` and `deletion_count` are
     new.
 - Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would

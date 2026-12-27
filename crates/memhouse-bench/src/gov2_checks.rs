@@ -650,14 +650,14 @@ async fn completion_refused(e: &Engine, request: Uuid, noted: usize) -> anyhow::
 }
 
 /// Two held records are noted under a request. One goes by a forget of its own, and another record
-/// is written under its id: the request leaves that one alone.
+/// is written under its id: neither the request nor a second forget of the record above takes that one.
 async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     let subject = "below:reused";
     let top = record(t, subject, MemoryKind::Episodic, words("reused", 0), 0, |m| m.source = "reused:gone".into());
     let from = json!({ "promoted_from": [top.memory.id.to_string()] });
     let own = record(t, subject, MemoryKind::Semantic, words("reused", 1), 0, |m| (m.source, m.metadata) = ("reused-matter-1".into(), from.clone()));
     let other = record(t, subject, MemoryKind::Semantic, words("reused", 2), 0, |m| (m.source, m.metadata) = ("reused-matter-2".into(), from.clone()));
-    let (own_id, other_id) = (own.memory.id, other.memory.id);
+    let (top_id, own_id, other_id) = (top.memory.id, own.memory.id, other.memory.id);
     e.store.insert(&[top, own, other]).await?;
     let h_own = e.hold_place(T, "source", "reused-matter-1", "matter 2026-43", "counsel").await?;
     let h_other = e.hold_place(T, "source", "reused-matter-2", "matter 2026-44", "counsel").await?;
@@ -666,6 +666,14 @@ async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow
     e.store.legal_hold_release(T, h_own.id, "counsel", &entry).await?;
     e.store.delete(T, own_id, "bench").await?;
     e.store.insert(&[record(t, subject, MemoryKind::Semantic, words("reused", 3), 0, |m| m.id = own_id)]).await?;
+    // An execution that read the note before the record went erases by it only now.
+    let step = DeletionStep { request, scope: ForgetScope::Source, value: "reused:gone" };
+    let late = e.store.erase_for(T, Erase::Pending(own_id), "bench", &step).await?.map(|x| x.deleted);
+    // And the record above, long gone, is forgotten by its id.
+    e.store.delete(T, top_id, "bench").await?;
+    if late != Some(0) || ids_of(e, subject).await? != HashSet::from([own_id, other_id]) {
+        problems.push(format!("another record under the id of one that was noted: an erasure by the old note took {late:?} (0), or a second forget of the record above took it"));
+    }
     e.hold_release(T, h_other.id, "counsel").await?;
     let left = ids_of(e, subject).await?;
     let state = e.deletion(T, request).await?;
@@ -688,6 +696,7 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
     let t = template(&e).await?;
     let mut problems = vec![];
     let mut counts = vec![];
+    let mut last = None;
     let s = "count:subject";
     let mut rows: Vec<NewMemory> = (0..4).map(|i| record(&t, "count:source", MemoryKind::Semantic, words("counted", i), 0, |m| m.source = "count-import".into())).collect();
     let by_source: Vec<Uuid> = rows.iter().map(|r| r.memory.id).collect();
@@ -756,10 +765,50 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
         if !refused || e.store.get(T, late_id).await?.is_none() {
             problems.push(format!("by {}: a late execution of the completed request was refused: {refused}; the record written since is gone or was not refused", scope.as_str()));
         }
+        // Nor does it drop what was queued since.
+        let queue = e.store.intake_queue().ok_or_else(|| anyhow::anyhow!("the store has no queue"))?;
+        if queue.discard_for(T, scope, &value, d.id).await.is_ok() {
+            problems.push(format!("by {}: a late execution of the completed request could drop queued writes", scope.as_str()));
+        }
         e.store.delete(T, late_id, "bench").await?;
+        last = done.certificate;
+    }
+    // Another execution counts an erasure after a certificate was made up: a certificate that says
+    // less than its request does not complete it, one that says the same does.
+    let Some(cert) = last else { anyhow::bail!("no certificate was issued") };
+    let mut d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Source,
+        value: "count-late".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 2,
+        held: 0,
+        executions: 1,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    e.store.deletion_progress(T, d.id, 1).await?;
+    d.status = DeletionStatus::Completed;
+    d.completed_at = Some(Utc::now());
+    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.short".into(), subject: None, memory_id: None, detail: json!({}) };
+    for (deleted, executions, want) in [(2, 1, DeletionStatus::Running), (3, 2, DeletionStatus::Completed)] {
+        d.certificate = Some(memhouse_core::governance::DeletionCertificate { request_id: d.id, records_deleted: deleted, executions, ..cert.clone() });
+        (d.deleted, d.executions) = (deleted, executions);
+        e.store.deletion_record(&d, &entry).await?;
+        let status = e.deletion(T, d.id).await?.status;
+        let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.short");
+        if status != want || said != (want == DeletionStatus::Completed) {
+            problems.push(format!("a certificate of {deleted} records for a request that counts 3: {status:?} ({want:?} expected), its event written: {said}"));
+        }
     }
     if !e.is_lite() {
         crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;
     }
     verdict(
         problems,
