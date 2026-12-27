@@ -591,9 +591,19 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
     let reached = e.store.delete(T, root, "bench").await?;
     let left = ids_of(e, "listed").await?;
-    // The list stays until an operator has decided on the three that may be others.
+    // The list stays until an operator has decided on the three that may be others, and no request
+    // for the root is completed before.
+    let request = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES ($1, $2, 'record', $3, 'dpo', now(), 'held', 1)";
+    let complete = "UPDATE mh_deletion_request SET status = 'completed', completed_at = now() WHERE id = $1";
+    let open = Uuid::new_v4();
+    sqlx::query(request).bind(open).bind(T).bind(root.to_string()).execute(&mut c).await?;
+    let early = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
     for id in &other_ids {
         e.store.delete(T, *id, "bench").await?;
+    }
+    let done = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
+    if (early, done) != (0, 1) {
+        problems.push(format!("a request for a record with an undecided list: completed {early} times with the undecided records (0) and {done} without (1)"));
     }
     engine_on(e, url, PgOptions::default(), |_| {}).await?;
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
@@ -611,9 +621,7 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     // can't complete the request it left open.
     engine_on(e, url, PgOptions::default(), |_| {}).await?;
     let open = Uuid::new_v4();
-    let request = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES ($1, $2, 'record', $3, 'dpo', now(), 'held', 1)";
     sqlx::query(request).bind(open).bind(T).bind(late_root.to_string()).execute(&mut c).await?;
-    let complete = "UPDATE mh_deletion_request SET status = 'completed', completed_at = now() WHERE id = $1";
     let early = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
     let reached = e.store.delete(T, late_root, "bench").await? && e.store.get(T, late_id).await?.is_none();
     let done = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
