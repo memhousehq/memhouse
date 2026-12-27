@@ -253,7 +253,8 @@ reserved; work that the spend itself keeps out waits for the next period.
 - A call that **fails** is charged nothing. What a provider bills for a request it did not
   answer (a timeout) is not known to the service and not counted.
 - A reservation is for one answer. A model adapter that retries inside one call reports the
-  tokens of every attempt; the excess over the reservation is charged at settlement.
+  tokens of every attempt; the excess over the reservation is charged at settlement. The same holds
+  for the soft threshold: it bounds what deferrable work reserves, and such an excess can pass it.
 
 **A process that dies between a call and its settlement** leaves a reservation. It keeps
 counting against the cap, and after `[budgets] reservation_timeout_secs` (900) the next flush

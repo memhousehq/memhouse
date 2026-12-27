@@ -652,6 +652,29 @@ async fn a_draft_of_a_version_that_is_no_longer_active_is_not_proposed() {
     assert_eq!((running.recall.denied_labels, running.retention.episodic_days), (vec!["hr".to_string()], 90));
 }
 
+/// The layers above changed since the draft: the proposal counts what it loosens now.
+#[tokio::test]
+async fn a_proposal_counts_its_loosenings_against_the_layers_of_its_own_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = json!({
+        "changes": { "write_gate": { "max_content_chars": null } },
+        "rationale": [{ "field": "write_gate.max_content_chars", "because": "The team has no length limit of its own." }],
+        "not_expressible": [],
+    });
+    let e = engine_with(dir.path(), Some(ScriptedChat::new([answer.to_string()])), |_| {}).await;
+    let limit = |chars: u32| format!("[write_gate]\nmax_content_chars = {chars}\n");
+    activate(&e, &spec("", &limit(100))).await;
+    activate(&e, &spec("team = \"support\"", &limit(100))).await;
+    let req = PolicyDraftRequest { team: Some("support".into()), ..text("The team has no length limit of its own.") };
+    let d = e.layers().draft(T, &req, BY).await.unwrap();
+    assert_eq!((d.outcome, d.loosens.len(), d.gaps()), (DraftOutcome::Drafted, 0, 0), "{d:?}");
+    // The team's limit stays 100 meanwhile; without it the team gets the tenant's new one.
+    activate(&e, &spec("", &limit(500))).await;
+    let v = e.layers().propose_draft(T, &d, BY, None, false).await.unwrap();
+    assert!(v.record.note.as_deref().unwrap().contains("1 setting looser than what runs at the proposal"), "{:?}", v.record.note);
+    assert_eq!(audits(&e, "policy.propose").await.last().unwrap()["drafted_from"]["loosens"], 1);
+}
+
 /// ECON-06: a draft's calls are the tenant's, in its budget and in its usage report.
 #[tokio::test]
 async fn a_draft_spends_the_tenants_budget() {

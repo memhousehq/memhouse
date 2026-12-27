@@ -1101,7 +1101,7 @@ impl Layers<'_> {
             "loosens": looser,
             "accepted_gaps": gaps > 0,
         });
-        let stored = self.propose_from(tenant, spec, by, Some(&note), Some(Origin { detail, base: recorded.base })).await;
+        let stored = self.propose_checked(tenant, spec, by, Some(&note), Some(Origin { detail, base: recorded.base }), check).await;
         if stored.as_ref().is_err_and(|e| error::coded(e) == Some(error::ErrorCode::Conflict)) {
             // The store found another version active than the check above did: the same refusal.
             self.still_on(tenant, by, &layer, recorded.base).await?;

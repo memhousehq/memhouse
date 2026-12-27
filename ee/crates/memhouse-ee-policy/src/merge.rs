@@ -366,13 +366,21 @@ fn scopes_keep_longer(before: &CompiledBody, after: &CompiledBody) -> bool {
     };
     MemoryKind::ALL.into_iter().any(|kind| {
         let (old, new) = (of(before, kind), of(after, kind));
+        if old == new {
+            return false;
+        }
         let sides = |rules: &'_ [RetentionScope]| rules.iter().cloned().map(Some).chain([None]).collect::<Vec<_>>();
         let days = |r: Rule<'_>, p: &CompiledBody| r.map_or(p.types.of(kind).retention_days, |r| r.days);
         sides(&old).iter().any(|a| {
             sides(&new).iter().any(|b| {
                 let (a, b) = (a.as_ref(), b.as_ref());
-                // One record has one value at a level.
-                let together = !matches!((a, b), (Some(a), Some(b)) if a.level == b.level && a.value != b.value);
+                // One record has one value at a level. What no rule keeps on either side is a change
+                // of the type's own retention, which is a field of its own.
+                let together = match (a, b) {
+                    (Some(a), Some(b)) => a.level != b.level || a.value == b.value,
+                    (None, None) => false,
+                    _ => true,
+                };
                 together && keeps(a, &old, b) && keeps(b, &new, a) && kept_longer(days(a, before), days(b, after))
             })
         })
@@ -987,6 +995,9 @@ mod tests {
         let hidden = |days: u32| format!("{}{}", scope(3), rule("user", "bob", days));
         assert!(loosened(&hidden(30), &hidden(7)).is_empty());
         assert_eq!(loosened(&hidden(7), &hidden(30)), vec!["retention.scopes"]);
+        // A type kept longer is that field's loosening, not one of the rules, which are stricter.
+        let typed = |days: u32| format!("[types.semantic]\nretention_days = {days}\n");
+        assert_eq!(loosened(&format!("{}{legal}", typed(30)), &format!("{}{}", typed(90), rule("team", "legal", 3))), vec!["types.semantic.retention_days"]);
         // Without ada's rule the team's keeps her records there: longer, and elsewhere for ever.
         assert_eq!(loosened(&format!("{legal}{}", scope(3)), &legal), vec!["retention.scopes"]);
 

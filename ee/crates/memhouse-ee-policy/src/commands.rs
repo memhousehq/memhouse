@@ -204,15 +204,24 @@ impl<'e> Layers<'e> {
     /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
     /// approved. The conflicts with other layers found now are named in its audit event.
     pub async fn propose(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>) -> anyhow::Result<LayerVersion> {
-        self.propose_from(tenant, spec, by, note, None).await
+        let check = self.layer_check(tenant, spec, None).await?;
+        self.propose_checked(tenant, spec, by, note, None, check).await
     }
 
-    /// [`Layers::propose`], with where the spec came from for the audit event: a spec drafted from
-    /// plain language says so (`drafted_from`, POL-02), and is stored only while the version it
-    /// changes is active.
-    pub(crate) async fn propose_from(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>, origin: Option<Origin>) -> anyhow::Result<LayerVersion> {
+    /// [`Layers::propose`] with the check of the spec already made, and with where the spec came
+    /// from for the audit event: a spec drafted from plain language says so (`drafted_from`,
+    /// POL-02), and is stored only while the version it changes is active. What such a proposal
+    /// says of its loosenings is of the read of the layers that validates it.
+    pub(crate) async fn propose_checked(
+        &self,
+        tenant: &str,
+        spec: &LayerSpec,
+        by: &str,
+        note: Option<&str>,
+        origin: Option<Origin>,
+        check: LayerCheck,
+    ) -> anyhow::Result<LayerVersion> {
         let layer = spec.layer();
-        let check = self.layer_check(tenant, spec, None).await?;
         if !check.violations.is_empty() {
             self.refused(tenant, by, None, "does_not_compile", &layer, (&check.violations, &check.conflicts)).await;
             return Err(violations_error(&check.violations));
