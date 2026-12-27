@@ -36,6 +36,7 @@ pub mod report;
 pub mod runner;
 mod schema_checks;
 mod scratch;
+mod second_look;
 pub mod starter;
 pub mod suites;
 mod support_checks;
@@ -296,6 +297,14 @@ pub struct RunArgs {
     /// the product ships. They also say how the answer is written (a last line "Answer: ...")
     #[arg(long)]
     pub answer_instructions: Option<std::path::PathBuf>,
+    /// With --answer-prompt 3: an answer that says the information is not enough is checked once
+    /// more, with the same memories, before it is judged
+    #[arg(long)]
+    pub second_look: bool,
+    /// With --second-look: take the first answers from this earlier run's directory (the same
+    /// questions, options and database), so that only the second looks call the models
+    #[arg(long, requires = "second_look")]
+    pub first_answers: Option<std::path::PathBuf>,
     /// `[memory] context_whole_rounds` for this run: with --answer-prompt 3, how many of the
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
@@ -661,6 +670,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     anyhow::ensure!(args.answer_steps == 0 || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--answer-steps needs --qa with --answer-prompt 3, and calls the model");
     anyhow::ensure!(!args.search_first || args.answer_steps > 0, "--search-first needs --answer-steps");
     anyhow::ensure!(args.answer_instructions.is_none() || (args.qa && args.answer_prompt >= 3), "--answer-instructions needs --qa with --answer-prompt 3");
+    anyhow::ensure!(!args.second_look || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--second-look needs --qa with --answer-prompt 3, and calls the model");
+    let first_answers = args.first_answers.as_deref().map(second_look::first_answers).transpose()?.map(std::sync::Arc::new);
     let trial = match &args.answer_instructions {
         Some(p) => {
             let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
@@ -722,6 +733,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_steps: args.answer_steps,
             search_first: args.search_first,
             instructions: trial.clone(),
+            second_look: args.second_look,
+            first_answers,
             spending: runner::Spending::new(args.max_cost_usd),
             dry_run: match args.qa_dry_run {
                 true => Some(std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::create(out_dir.join("prompts.jsonl"))?))),
@@ -769,6 +782,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
+            second_look: args.second_look.then(|| match &args.first_answers {
+                Some(p) => format!("first answers from {}", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()),
+                None => "first answers of this run".into(),
+            }),
             answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
             enrich_model: args.enrich.then(|| if args.enrich_provider == "openai" { args.enrich_model.clone() } else { format!("{}:{}", args.enrich_provider, args.enrich_model) }),
             host: host_info(),

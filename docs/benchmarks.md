@@ -539,6 +539,12 @@ your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provide
 --enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
 not with results published for GPT-4o.
 
+**A second look at refusals (`--second-look`).** An answer that says the information is not enough
+is not final: the model gets the same memories, its own reply and one request to check it, and the
+second reply is judged. Every such answer is checked, also the right ones to questions that can't be
+answered. `--first-answers <run directory>` takes the first answers from an earlier run, so that two
+results differ in the second looks alone and chance in the first answers stays out.
+
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
 
 | 250 questions | One recall | `--answer-steps 4 --search-first` |
