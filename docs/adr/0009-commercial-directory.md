@@ -30,6 +30,19 @@ other platforms and features, such as the `spike_storage` and `spike_lite_profil
 need the `spike` feature. On a developer's machine `ee/` stays, and only
 the boundary check runs.
 
+`ee/` holds code since policy layers moved in (24 December 2026):
+
+- A separate job of hosted CI, `commercial features (ee/)`, runs the directory's formatting,
+  dependency policy, clippy and tests: `cargo xtask ci --only-ee`. No release job builds it.
+- The release pipeline deletes `ee/` before it compiles anything, and
+  `scripts/release/open_source_only.py` reads every finished artefact, through archives and image
+  layers, and stops the release if one holds a file, a crate or a dependency entry from `ee/`. That is
+  why the names of its crates start with `memhouse-ee-`.
+- A commercial feature reaches the engine through seams that are open source: traits of
+  `memhouse-core`, `memhouse_server::Extension` and `memhouse_cli::Extra`. Where the open source build
+  meets data of such a feature it can't apply, it refuses and says so
+  ([policy layers](../policy.md#limits-of-v1)).
+
 ## Why
 
 - **The open source part stays open source.** Companies can embed, change and host the engine
@@ -53,5 +66,3 @@ the boundary check runs.
 
 - The full commercial licence, which replaces the interim notice in `ee/LICENSE` before anything
   in the directory is sold.
-- With the first commercial crate: a separate build that includes it, and a release check that the
-  open source artefacts contain nothing from `ee/`.

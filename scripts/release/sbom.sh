@@ -9,7 +9,8 @@
 # `source` reads the lock files of the tree being released (Cargo.lock, the SDKs' uv.lock and
 # pnpm-lock.yaml): every dependency a release artefact can contain, at its locked version. It
 # is a superset of what one binary links (it includes build and test dependencies), which is
-# the safe direction for a vulnerability scan. `image` reads the image itself: the packages of
+# the safe direction for a vulnerability scan. The commercial directory `ee/` is left out: no
+# artefact contains it (scripts/release/open_source_only.py). `image` reads the image itself: the packages of
 # its base layers and the binary.
 set -eu
 # shellcheck source=scripts/release/lib.sh
@@ -27,7 +28,7 @@ case "${1:-}" in
     OUT="$(cd "$2" && pwd)/memhouse-$VERSION-source.cdx.json"
     # Lock files only: build outputs and installed dependency trees are not what is released.
     (cd "$ROOT" && syft scan dir:. --source-name memhouse --source-version "$VERSION" \
-      --exclude './target' --exclude './dist' --exclude './.dev-home' --exclude './bench-results' --exclude './bench-data' \
+      --exclude './target' --exclude './dist' --exclude './.dev-home' --exclude './bench-results' --exclude './bench-data' --exclude './ee' \
       --exclude '**/node_modules' --exclude '**/.venv' --exclude './.git' --exclude './.claude' \
       -q -o "cyclonedx-json=$OUT")
     ;;

@@ -51,7 +51,9 @@ of the write routes, and `deferred` in the enrichment status (jobs counted there
 unless a tenant has a budget or a quota), and `ranking.list_extra` in policy specs, with which a
 `recall` that names no `k` returns more memories for a question that asks for a count or a list
 (off unless a policy or the configuration sets it); 1.18 added `occurred_from` and `occurred_to` on a
-recall, and those two and `mode` as arguments of the MCP `recall` tool. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+recall, those two and `mode` as arguments of the MCP `recall` tool, and the error code
+`budget_exceeded` (`429`), which no route of the open source server answers: an extension of the
+server does, for a request that needs a model when the tenant's model budget is used up. Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

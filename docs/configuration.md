@@ -45,6 +45,7 @@ memhouse doctor          # shows which config file was loaded and checks every p
 - [`[usage]`](#usage): the usage meter
 - [`[consolidation]`](#consolidation): summaries of old events
 - [`[budgets]`](#budgets): the default model budget and storage quotas of a tenant
+- [`[extensions]`](#extensions): settings of features another build adds
 - [Environment variables](#environment-variables)
 - [Templates](#templates)
 - [Recipes](#recipes)
@@ -729,7 +730,7 @@ the period are the deployment's.
 |---|---|---|
 | `spend_usd` | 0 | model spend a tenant may have per period, in USD; 0 = no limit |
 | `period` | `month` | `month` (calendar month), `week` (Monday to Sunday) or `day`, in UTC |
-| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation) waits for the next period |
+| `soft_pct` | 80 | the share of the budget, in percent, at which a warning is audited once per period and deferrable work (consolidation, the calls of an extension) waits for the next period |
 | `lower_tier_pct` | 90 | the share at which the large model is no longer used; read as `soft_pct` when it is lower |
 | `max_records` | 0 | records a tenant may store, in every state; 0 = no limit. At it, new writes are refused with `507 quota_exceeded` |
 | `max_bytes` | 0 | bytes of record content a tenant may store; 0 = no limit |
@@ -771,6 +772,12 @@ happens when a receiver is down.
 | `otlp_headers_env` | `{}` | headers for the OTLP endpoint, by header name, each naming the environment variable that holds its value (`authorization = "SIEM_TOKEN"`); the values are never in the file |
 | `interval_secs` | 5 | seconds between two reads of the audit log (1 to 30); an event's delay is at most this plus the time to send a batch |
 | `batch` | 500 | events sent per batch (1 to 5000) |
+
+## `[extensions]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `extensions.<name>` | none | a table of settings for a feature that another build of the program adds, such as the [commercial features](adr/0009-commercial-directory.md). This build keeps what is there and reads none of it |
 
 ## Environment variables
 

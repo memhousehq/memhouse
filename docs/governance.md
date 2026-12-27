@@ -847,7 +847,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-126 checks pass on the current release on Postgres; on the Lite profile 121 apply and pass, and 5
+127 checks pass on the current release on Postgres; on the Lite profile 122 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -872,6 +872,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `policy_precedence` | 30 policies that loosen retention, redaction, labels, audit, admission, size or the injection screen fail to compile with their reason and are audited; a policy outranked by later governance stops running |
 | `policy_approval` | a proposed policy never runs, an unapproved activation is refused (also by the database), and records, explanations and spans carry the approved version |
 | `policy_rollback` | ranking weights changed by a policy change recall without a restart, also in a second process; rollback restores identical results |
+| `policy_layers_fail_closed` | a tenant with an active team or agent policy layer that the engine can't apply is refused on a write and a recall, and another tenant is served; turning the layers off is audited and restores it |
 | `intake_candidates` | 200 writes are each answered `candidate` at once and stored exactly once; while they are queued, no PII canary is anywhere in the queue (the stage order: redaction before anything is written) |
 | `intake_restart` | proposals a killed worker held resume after their lease; one processed by two workers at once takes effect once (30 records, 30 write events); a stricter policy approved while writes are queued redacts and rejects what it now forbids; a record forgotten while its write runs is in no later request to a remote model |
 | `intake_poison` | a proposal that always fails is set aside after `max_attempts`, its record quarantined and audited, and the subject's next write still commits |

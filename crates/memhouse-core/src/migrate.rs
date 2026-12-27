@@ -113,7 +113,7 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "policy_activation",
-        cols: &[("id", Int), ("tenant", Text), ("version", Int), ("compiled", Text), ("action", Text), ("by_whom", Text), ("at", Time)],
+        cols: &[("id", Int), ("tenant", Text), ("version", Int), ("compiled", Text), ("action", Text), ("by_whom", Text), ("at", Time), ("layer", Text)],
         key: &["id"],
         serial: true,
     },

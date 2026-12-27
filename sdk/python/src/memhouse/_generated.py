@@ -233,7 +233,7 @@ class ErrorBody(TypedDict):
 
 
 # Stable machine-readable error codes. Clients branch on these, never on the message text.
-ErrorCode = Literal["invalid_request", "unauthorized", "forbidden", "not_found", "conflict", "internal", "unavailable", "quota_exceeded"]
+ErrorCode = Literal["invalid_request", "unauthorized", "forbidden", "not_found", "conflict", "internal", "unavailable", "quota_exceeded", "budget_exceeded"]
 
 
 class EstimateInputs(TypedDict):
@@ -945,7 +945,8 @@ class ModelSpend(TypedDict):
     input_tokens: int
     output_tokens: int
 
-    # `enrichment`, `classification` or `consolidation`.
+    # `enrichment`, `classification` or `consolidation`; or the name an extension of the server
+    # gives its own calls.
     purpose: str
 
     # Calls the budget refused: not made.
@@ -1253,7 +1254,9 @@ class PolicySpecRetention(TypedDict, total=False):
 
 
 class PolicySpecScope(TypedDict):
-    """What the policy governs. v1: one tenant (layers by org, team and agent come in G24)."""
+    """What the policy governs: one tenant. The scope of a team's or an agent's layer (POL-06) is read by
+    the build that merges layers, and is an unknown field here.
+    """
     tenant: str
 
 
@@ -1349,8 +1352,8 @@ class PolicyStatus(_PolicyStatusRequired, total=False):
     # The spec version activated last; absent while the default policy runs.
     active: Optional[int]
 
-    # Set when the active spec no longer compiles under the current governance, so the default
-    # policy runs instead.
+    # Set when the active spec no longer compiles here: it names the settings that are left out
+    # while the others run, or says that the default policy runs instead.
     warning: Optional[str]
 
 

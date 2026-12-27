@@ -600,6 +600,11 @@
             "const": "quota_exceeded",
             "description": "The tenant's storage quota is reached: new writes are refused until records are\ndeleted or the quota is raised (507). Reads and deletions work (ECON-06).",
             "type": "string"
+          },
+          {
+            "const": "budget_exceeded",
+            "description": "The tenant's model budget is used up, and the request needs a model: nothing was done\n(429, ECON-06). No route of the open source server answers it; an extension's may.",
+            "type": "string"
           }
         ]
       },
@@ -2359,7 +2364,7 @@
             "type": "integer"
           },
           "purpose": {
-            "description": "`enrichment`, `classification` or `consolidation`.",
+            "description": "`enrichment`, `classification` or `consolidation`; or the name an extension of the server\ngives its own calls.",
             "type": "string"
           },
           "refused_calls": {
@@ -3274,7 +3279,7 @@
       },
       "PolicySpecScope": {
         "additionalProperties": false,
-        "description": "What the policy governs. v1: one tenant (layers by org, team and agent come in G24).",
+        "description": "What the policy governs: one tenant. The scope of a team's or an agent's layer (POL-06) is read by\nthe build that merges layers, and is an unknown field here.",
         "properties": {
           "tenant": {
             "type": "string"
@@ -3579,7 +3584,7 @@
             "type": "string"
           },
           "warning": {
-            "description": "Set when the active spec no longer compiles under the current governance, so the default\npolicy runs instead.",
+            "description": "Set when the active spec no longer compiles here: it names the settings that are left out\nwhile the others run, or says that the default policy runs instead.",
             "type": [
               "string",
               "null"
@@ -8653,6 +8658,16 @@
             },
             "description": "Not found (`not_found`)."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -10589,6 +10604,16 @@
             },
             "description": "Not found (`not_found`)."
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
           "500": {
             "content": {
               "application/json": {
@@ -10697,6 +10722,16 @@
               }
             },
             "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
           },
           "500": {
             "content": {
@@ -13081,6 +13116,16 @@
               }
             },
             "description": "Not found (`not_found`)."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
           },
           "500": {
             "content": {

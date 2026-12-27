@@ -10,6 +10,7 @@ use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind};
 use memhouse_core::intake::{AuditEntry, Entry, IntakeWrite, Op, PendingRecord, Proposal};
 use memhouse_core::migrate::{record_hash, RecordVectors, AUDIT_ACTION, TABLES};
+use memhouse_core::policy::{LayerChange, PolicyCommit};
 use memhouse_core::types::*;
 use memhouse_core::Store;
 use serde_json::json;
@@ -102,6 +103,7 @@ fn proposal(subject: &str, content: &str, at: DateTime<Utc>) -> Proposal {
         op: Op::Remember,
         entry: Entry::Commit,
         records: vec![PendingRecord {
+            chars: None,
             content_hash: l.content_hash,
             memory,
             redactions: vec!["email".into()],
@@ -140,6 +142,11 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.policy_propose(TENANT, "stricter", &json!({ "name": "stricter" }), &hash_of("stricter"), "ada", None).await?;
     anyhow::ensure!(store.policy_approve(TENANT, v1.version, "dpo", "compiled-1", None).await?, "the first policy spec was not approved");
     store.policy_activate(TENANT, None, "compiled-default", "rollback", "dpo").await?;
+    // A team's layer (schema v17, POL-06): the layer of its activation moves with it.
+    let layer = json!({ "name": "support", "scope": { "tenant": TENANT, "team": "support" }, "ranking": { "default_k": 12 } });
+    let v3 = store.policy_propose(TENANT, "support", &layer, &hash_of(&layer.to_string()), "ada", None).await?;
+    let approve = PolicyCommit::new(TENANT, "team:support", LayerChange::Approve { version: v3.version }, "dpo", "compiled-3");
+    anyhow::ensure!(store.policy_commit(&approve).await?, "the team's policy spec was not approved");
 
     let mut rows = vec![];
     // Every optional field at once.

@@ -188,12 +188,14 @@ use its own flags for that, because it reads untrusted text. Check its plan's te
 ## Known limits
 
 - **Little run against real plans.** `chatgpt` was run on one ChatGPT Plus plan: the sign-in, two
-  extractions and a recall. How much of a plan's limit a session uses has not been measured: watch
-  <https://chatgpt.com/settings/usage> at first. A Claude API key and the command lines have not been
+  extractions and a recall, then by the benchmark, where 1,000 sessions took about 4% of the plan's
+  5-hour limit and 1% of its weekly one: watch <https://chatgpt.com/settings/usage> at first. A Claude API key and the command lines have not been
   used on a real account; Claude Code 2.1.355, Codex CLI 0.179.0, Gemini CLI 0.74.1 and Copilot CLI
   1.0.129 were run against a local stand-in for their APIs. Run `memhouse enrich test` first.
-- **The quality of these models at extraction has not been measured** on the
-  [benchmarks](benchmarks.md); the published results used another model.
+- **`gpt-6-luna` extracts facts that led to fewer right answers** than those of the API default,
+  `qwen/qwen3.7-flash`: 4.4 points fewer on 250 LongMemEval_S questions (95% interval 0.8 to 8.2),
+  most of it on questions about time ([details](benchmarks.md#answering-with-further-searches---answer-steps)).
+  The other models here have not been measured; the published results used `qwen/qwen3.7-flash`.
 - **Overhead.** Codex and Copilot add their own instructions to every call (roughly 5,000 and
   4,000 tokens). `chatgpt` adds none, so it uses less of the same plan than `codex`.
 - **Erasure stops at the program.** Copilot CLI and Gemini CLI keep a history of their runs in your

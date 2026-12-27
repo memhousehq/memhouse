@@ -75,7 +75,7 @@ replace the defaults without touching the engine.
 | `core/src/commitment.rs` | commitments held until fulfilled (TPL-02, TR-TPL-05): what a writer may state and what is the server's in `metadata.commitment`, the gate's hold, the changes (fulfil, expire, reopen, accept) each with its audit event, the engine's settle operation for a connector event and the expiry pass ([policy.md](policy.md#commitments-held-until-fulfilled)) |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (126 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (127 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -126,6 +126,7 @@ cargo xtask ci
 
 | Step | What it runs | Needs |
 |---|---|---|
+| ee: fmt, dependency policy, clippy, tests | the same four checks for the commercial workspace `ee/` ([its README](../ee/README.md)), if the checkout has it; its tests use Postgres too when `MEMHOUSE_TEST_POSTGRES_URL` names a server | — |
 | fmt | `cargo fmt --all -- --check` (settings in `rustfmt.toml`) | — |
 | spdx headers | `cargo xtask spdx`: every source and doc file carries the licence its path requires | — |
 | licence boundary | `cargo xtask boundary`: no crate outside `ee/` depends on it, no link leads into it, and its crates are not publishable ([ADR 0009](adr/0009-commercial-directory.md)); hosted CI also compiles and tests the workspace, default features on Linux, with `ee/` deleted | — |
@@ -140,20 +141,21 @@ cargo xtask ci
 | benchmark guard | `memhouse bench guard`: the governance suite plus the T1 benchmark runs, compared with `bench/baselines.json` | a benchmark database (`memhouse up` once) and the datasets (`memhouse bench download longmemeval-s`, `locomo`) |
 
 It takes about 5 minutes on a laptop. Options: `--tier 2` (adds LoCoMo with cached enrichment,
-about $0.01), `--fix` (apply rustfmt, add missing SPDX headers and regenerate the SDK clients), `--skip-build` (only the steps before clippy) or `--skip-sources` (only clippy and later), `--skip-e2e` (no Docker), `--skip-guard` (no benchmark
+about $0.01), `--fix` (apply rustfmt, add missing SPDX headers and regenerate the SDK clients), `--skip-build` (only the steps before clippy) or `--skip-sources` (only clippy and later), `--skip-e2e` (no Docker), `--only-ee` (the steps of `ee/` alone), `--skip-guard` (no benchmark
 database), `--skip-latency` (report the guard's timings without failing on them, for a machine
 known to be busy; `MEMHOUSE_CI_SKIP_LATENCY=1` does the same for the pre-push hook, which passes no
 options). `scripts/ci.sh` is the same command.
 
 Hosted CI (`.github/workflows/ci.yml`) runs every step on each pull request except the benchmark
-guard, in four jobs:
+guard, in five jobs:
 
 | Job | Runs |
 |---|---|
 | `checks` | the DCO sign-off of every commit, `cargo xtask ci --skip-build`, then with `ee/` deleted `cargo xtask ci --skip-sources --skip-e2e --skip-guard`, and the secret scan of the whole history |
 | `end-to-end and governance suite` | `scripts/e2e.sh`, which includes the governance suite; then the README's quickstart in a clean container, with a ten-minute limit (`scripts/quickstart-test.sh`) |
 | `SDKs, embedded bindings and adapters` | builds and tests the embedded bindings (`bindings/python/test.sh`; `pnpm install --frozen-lockfile && pnpm build && pnpm test` in `bindings/node`), then `scripts/sdk-conformance.sh --embedded` ([below](#the-sdks)) |
-| `packaging checks` | shellcheck and actionlint, the Helm chart (`scripts/helm-check.sh`), `install.sh` against a made-up release (`scripts/install-test.sh`), the release tag verification (`scripts/release/verify-tag-test.sh`), and the documentation site (`cargo xtask site`) |
+| `commercial features (ee/)` | `cargo xtask ci --only-ee`, with a Postgres server beside it. The other jobs delete `ee/` before they compile |
+| `packaging checks` | shellcheck and actionlint, the Helm chart (`scripts/helm-check.sh`), `install.sh` against a made-up release (`scripts/install-test.sh`), the release tag verification (`scripts/release/verify-tag-test.sh`), the check that no artefact holds anything from `ee/` (`scripts/release/open_source_only.py --self-test`), and the documentation site (`cargo xtask site`) |
 
 The packaging scripts are run apart from `cargo xtask ci`, like the SDK tests: they need Docker
 or tools `cargo xtask ci` does not ask for. `scripts/release/tools.sh <dir> helm shellcheck

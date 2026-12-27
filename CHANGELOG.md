@@ -522,10 +522,43 @@ path from 0.x data other than export and import.
   refused with the name of the list; the rule was silently off before. The service does not start
   with a refused pack, so run `memhouse lang check` of this version on packs of your own before
   you upgrade.
+- An active policy of a tenant that no longer compiles, because governance got stricter or a newer version
+  added a setting this one does not know, runs without the settings concerned; `memhouse policy
+  status` and the log name them. The whole policy was set aside before, and its other limits, such
+  as the labels it denies, with it. How long memory is kept is still governance's meanwhile, as a
+  deletion can't be undone. (This is the tenant's policy. A team's or an agent's
+  [layer](ee/docs/policy-layers.md) with a field this version does not have can't be read, and the
+  tenant's requests are refused until every process knows it.)
 - `memhouse up --template <name>` run again on an existing configuration keeps an edited
   `default_subject` and `recency_weight` and prints them, where it put the template's back: calls
   without a subject then went to `repo:default`. The `redact` list gains the template's
   categories and loses none, also when the template changes.
+- Policy layers (schema version 17): a policy per team and per agent over the tenant's (POL-06) is the
+  first commercial feature, in [`ee/`](ee/docs/policy-layers.md). It is in no release; what the open
+  source build has of it:
+  - An activation of a policy names its layer. A tenant with a team or agent layer active is refused
+    (`403 forbidden`) by a build that can't apply it, never served without it;
+    `memhouse policy drop-layers` turns the layers off. Until then that build does not change the tenant's
+    policy either. Stop processes of older versions before the first layer is approved
+    ([upgrades](docs/operations.md#upgrades)).
+  - An approval, a rollback and a proposal of a policy are one transaction with their audit events.
+  - A queued write that is longer than a limit lowered since it was queued is rejected by the worker.
+    The metadata key `rejected_for` is the engine's own: one a caller sends is dropped.
+  - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
+    let a program built on these crates add routes, a command and the merging of layers.
+  - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.
+- Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
+  have done with the tenant's recent writes and recalls, before it is approved. The open source build
+  has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
+  active, leaving no trace), `Engine::eval_gate_preview`, `Store::audit_of_action`,
+  `PolicyLayers::unmet`, and the configuration table `[extensions]`, which it keeps and does not read.
+- Policies in plain language (POL-02), a commercial feature in [`ee/`](ee/docs/policy-authoring.md): a text
+  drafted into a policy spec, with each sentence beside what it became, for a person to review. The open
+  source build has the seams for it: model calls of an extension within the tenant's budget
+  (`Work::Extension`), and the error code `budget_exceeded` (`429`, API 1.18.0), which none of its own
+  routes answers.
+- A team's or an agent's policy layer (`ee/`) may no longer set `recall.org_subjects` or hold
+  commitments: both are the tenant's policy's, as the policy guide says.
 - `memhouse connect <agent> --local` connects one git repository, for its user alone (Claude Code,
   Codex, Cursor, VS Code, Gemini CLI): the files it writes are left out of commits through
   `.git/info/exclude`, a file the repository already tracks is refused, and the connection has a key

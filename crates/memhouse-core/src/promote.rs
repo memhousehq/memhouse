@@ -25,7 +25,7 @@ impl Engine {
 
     pub(crate) async fn promote_with(&self, req: PromoteRequest, entry: Entry) -> anyhow::Result<RememberResult> {
         let tenant = self.tenant(&req.tenant);
-        let policy = crate::engine::retryable(self.policy_for(&tenant).await)?;
+        let policy = crate::engine::retryable(self.policy_for_actor(&tenant, req.actor.as_deref()).await)?;
         let span = Self::write_span("memhouse.promote", &policy, &req.actor, &None);
         let actor = req.actor.clone();
         crate::engine::retryable(self.traced("promote", (&tenant, &actor), span, self.promote_untraced(req, entry, &policy)).await)

@@ -260,7 +260,7 @@ export interface ErrorBody {
 /**
  * Stable machine-readable error codes. Clients branch on these, never on the message text.
  */
-export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "internal" | "unavailable" | "quota_exceeded";
+export type ErrorCode = "invalid_request" | "unauthorized" | "forbidden" | "not_found" | "conflict" | "internal" | "unavailable" | "quota_exceeded" | "budget_exceeded";
 
 /**
  * The inputs of the estimates, so a reader can recompute them.
@@ -1099,7 +1099,8 @@ export interface ModelSpend {
   input_tokens: number;
   output_tokens: number;
   /**
-   * `enrichment`, `classification` or `consolidation`.
+   * `enrichment`, `classification` or `consolidation`; or the name an extension of the server
+   * gives its own calls.
    */
   purpose: string;
   /**
@@ -1469,7 +1470,8 @@ export interface PolicySpecRetention {
 }
 
 /**
- * What the policy governs. v1: one tenant (layers by org, team and agent come in G24).
+ * What the policy governs: one tenant. The scope of a team's or an agent's layer (POL-06) is read by
+ * the build that merges layers, and is an unknown field here.
  */
 export interface PolicySpecScope {
   tenant: string;
@@ -1587,8 +1589,8 @@ export interface PolicyStatus {
   specs: PolicySpecRecord[];
   tenant: string;
   /**
-   * Set when the active spec no longer compiles under the current governance, so the default
-   * policy runs instead.
+   * Set when the active spec no longer compiles here: it names the settings that are left out
+   * while the others run, or says that the default policy runs instead.
    */
   warning?: string | null;
 }

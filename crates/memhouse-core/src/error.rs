@@ -28,6 +28,9 @@ pub enum ErrorCode {
     /// The tenant's storage quota is reached: new writes are refused until records are
     /// deleted or the quota is raised (507). Reads and deletions work (ECON-06).
     QuotaExceeded,
+    /// The tenant's model budget is used up, and the request needs a model: nothing was done
+    /// (429, ECON-06). No route of the open source server answers it; an extension's may.
+    BudgetExceeded,
 }
 
 impl ErrorCode {
@@ -41,6 +44,7 @@ impl ErrorCode {
             ErrorCode::Internal => "internal",
             ErrorCode::Unavailable => "unavailable",
             ErrorCode::QuotaExceeded => "quota_exceeded",
+            ErrorCode::BudgetExceeded => "budget_exceeded",
         }
     }
 
@@ -54,6 +58,7 @@ impl ErrorCode {
             ErrorCode::Internal => 500,
             ErrorCode::Unavailable => 503,
             ErrorCode::QuotaExceeded => 507,
+            ErrorCode::BudgetExceeded => 429,
         }
     }
 }
@@ -100,6 +105,10 @@ pub fn unavailable(message: impl Into<String>) -> anyhow::Error {
 
 pub fn quota_exceeded(message: impl Into<String>) -> anyhow::Error {
     Coded { code: ErrorCode::QuotaExceeded, message: message.into() }.into()
+}
+
+pub fn budget_exceeded(message: impl Into<String>) -> anyhow::Error {
+    Coded { code: ErrorCode::BudgetExceeded, message: message.into() }.into()
 }
 
 /// The code of an error: its [`Coded`] when it has one, else read from validation messages that

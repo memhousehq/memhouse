@@ -100,7 +100,7 @@ async fn engine_on(cfg: Config, embedder: Arc<dyn memhouse_core::Embedder>, show
     let classifier = memhouse_models::build_classifier(&cfg)?;
     let large = memhouse_models::enrich_large_chat(&cfg, None)?;
     let consolidation = memhouse_models::consolidation_chat(&cfg)?;
-    let mut engine = Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large).with_consolidation_chat(consolidation);
+    let mut engine = extended(Engine::new(store, embedder, reranker, cfg).with_chat(chat).with_large_chat(large).with_consolidation_chat(consolidation));
     if let Some(c) = classifier {
         engine = engine.with_classifier(c);
     }
@@ -120,7 +120,7 @@ pub async fn build_reembed_engine(cfg: Config, show_progress: bool) -> anyhow::R
     memhouse_core::lang::Languages::load(&cfg.language)?;
     let embedder = embedder_of(&cfg, show_progress)?;
     let store = open_store(&cfg, cfg.database.max_connections).await?;
-    Ok(Engine::new(store, embedder, None, cfg))
+    Ok(extended(Engine::new(store, embedder, None, cfg)))
 }
 
 /// The tenants' evaluation suites with the current model and with `next`, the engine of
@@ -145,7 +145,7 @@ pub async fn reembed_trial(cfg: &Config, next: &Engine, suites: Vec<memhouse_cor
 }
 
 /// An error response: `{"error": <message>, "code": <stable code>}` with the code's status.
-pub struct ApiError(anyhow::Error);
+pub struct ApiError(pub anyhow::Error);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -168,7 +168,7 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiError>;
+pub type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// A JSON body whose decoding errors are API errors (`invalid_request`), not plain text.
 pub struct Body<T>(pub T);
@@ -203,9 +203,33 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned> FromRequestParts<S> for Que
     }
 }
 
+/// What the handlers share.
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     engine: Engine,
+}
+
+/// What another build of MemHouse adds to this one: every engine the process builds goes through
+/// `engine`, and `routes` are served next to the API's own, behind the same authentication.
+/// Handlers reach the engine through [`Who`], so each operation is authorized.
+#[derive(Clone, Copy)]
+pub struct Extension {
+    pub engine: fn(Engine) -> Engine,
+    pub routes: fn() -> Router<AppState>,
+}
+
+static EXTENSION: std::sync::OnceLock<Extension> = std::sync::OnceLock::new();
+
+/// Add `extension` to this process: once, before the first engine is built.
+pub fn extend(extension: Extension) -> anyhow::Result<()> {
+    EXTENSION.set(extension).map_err(|_| anyhow::anyhow!("this process has an extension already"))
+}
+
+fn extended(engine: Engine) -> Engine {
+    match EXTENSION.get() {
+        Some(x) => (x.engine)(engine),
+        None => engine,
+    }
 }
 
 /// The verified caller of a request. Handlers reach the engine only through it, so every
@@ -393,6 +417,7 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/memories", post(remember_legacy).get(list))
         .route("/v1/subjects/{subject}", axum::routing::delete(erase_subject))
         .route("/mcp", post(mcp_http))
+        .merge(EXTENSION.get().map(|x| (x.routes)()).unwrap_or_default())
         .layer(middleware::from_fn(deprecation))
         .layer(middleware::from_fn_with_state(st.clone(), auth));
     Router::new()

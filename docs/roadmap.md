@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 126 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 127 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -3465,12 +3465,15 @@ hosted checks; what changed:
   - [x] added: support template 2.0.0, commitments held until confirmed (TPL-02, TR-TPL-05): `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment`; a commitment is a candidate with a due date whoever writes it, fulfilled only by a connector event (settling objects in the provider seam, Zendesk tickets), marked on every recall hit; API 1.16, no schema change; governance check `commitment_not_fulfilled_before_confirmed` (13 December 2026)
   - [x] added: expiry of unconfirmed commitments by due date in the retention pass, recalled as overdue; governance check `commitment_expires_when_due` (13 December 2026)
   - [x] added: help-centre content in the org partition (TPL-02): the Zendesk object type `article` (opt-in), `recall.org_subjects`, `org` on a recall hit; governance check `help_centre_org_partition`. Built against the documented Help Center API and a mock account only (13 December 2026)
-  - [ ] added: layered policies (org, team, agent) with conflict detection (POL-06)
+  - [x] added: layered policies (org, team, agent) with conflict detection (POL-06), in
+    [`ee/`](../ee/docs/policy-layers.md) ([ADR 0009](adr/0009-commercial-directory.md)); the open
+    source part has the schema, the seam and the refusal of a tenant whose layers it can't apply
   - [x] support, sales and success suites from the synthetic generator plus provider fixtures: `suites/starter.yaml` in each of the three packages, registered as `<template>.starter` at install (20 generated conversations and two or three cases written from the fixtures), written by `memhouse bench starter --write` and held to it by a test; governance check `template_ships_starter_suite` (13 December 2026)
   - [x] added: sales 2.0.0 and success 2.0.0: guidance for the deal's stage, for plan, usage, renewal and health, and for commitments; `email` and `phone` redacted; conversations kept 730 days; commitments not held (no connector settles them); upgrade from 1.0.0 and rollback. Support 2.1.0 is 2.0.0 with its starter suite (13 December 2026)
   - [x] added: the 500-conversation bound (TPL-08): `bench/samples/<template>-500.yaml`, `memhouse bench run --template <name>` (a built-in template's policy for a suite run), three tier 1 guard runs with a budget on the replay's time per conversation (`max` in `bench/baselines.json`); measured, not yet run through `bench guard` (13 December 2026)
   - [x] added: `memhouse eval sample` (TPL-08, "a sample of the user's own data"): a suite built from a tenant's stored records and recorded recalls, one audit event `eval.sample`; and the scoring rule that open commitments listed first are not the ranking's first hit (13 December 2026)
-  - [ ] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff
+  - [x] `memhouse policy dry-run` and the LLM-assisted policy author that always produces a reviewable structured diff — in [`ee/`](../ee/README.md) as
+    `memhouse-ee layers dry-run` and `layers draft` (25 December 2026; no real model's draft has been read)
 - **Done when:** each template's starter suite runs in ≤ 30 minutes on a 500-conversation sample; no commitment is asserted as fulfilled before the connector confirms it.
 - **Guard:** T2. **Depends on:** G23.
 - **Result (2026-12-13):** part 1 of the goal: templates as signed, versioned packages that
@@ -3872,6 +3875,79 @@ hosted checks; what changed:
     template command now leaves out the suites the command removes (above). The goal's
     **Done** box, the goal tracker and the progress count are left as they are: the policy work
     (POL-02, POL-05, POL-06) is still open.
+- **Result (2026-12-24), part 4:** policies in layers (POL-06): one per team and one per agent
+  over the tenant's. The merging is a commercial feature in `ee/`
+  ([ADR 0009](adr/0009-commercial-directory.md), its first), and is in no release.
+  - **Built in the open source part.** Schema version 17: an activation names its layer
+    ([schema.md](schema.md#policy-layers)). A proposal, an approval and a rollback are one
+    transaction with their audit events. The engine takes the merging as a seam
+    (`policy::PolicyLayers`); without it, a tenant with a layer active is refused on every request,
+    and `memhouse policy drop-layers` turns the layers off. Seams for a program built on the
+    crates: `memhouse_server::Extension` (routes) and `memhouse_cli::Extra` (a command). A queued write
+    that a policy lowered since would refuse is rejected by the worker. No change of the REST API.
+  - **Built in `ee/`** ([policy-layers.md](../ee/docs/policy-layers.md)): the layers' specs, the
+    compiler that merges them (the strictest wins on governance, the most specific on tuning,
+    retention is the tenant's alone), the conflict report, versions, approval through the regression
+    gate and rollback per layer, routes under `/v1/policy-layers`, and the program `memhouse-ee`.
+  - **Built around it.** A hosted CI job for `ee/`, a release pipeline that removes `ee/` before it
+    compiles, and `scripts/release/open_source_only.py`, which stops a release whose files hold
+    anything from `ee/`.
+  - **Verified.** New in the open source tests: the refusal and `drop-layers` on SQLite, the worker's
+    limits, the store kit's layer cases, and the governance check `policy_layers_fail_closed` (127
+    checks on Postgres, 122 on Lite; `min_checks` is 127, set by hand). The benchmark guard (tier 1)
+    passed on 25 December, with its median search times near their limits. `ee/` has 63 tests; those of
+    what a policy must hold run on SQLite and on Postgres.
+  - **Not done, not verified.** The release workflow with its new steps has not run on GitHub. The console shows no layers, and
+    team membership comes from the caller's principal, not from a directory. **Done** stays
+    open: `memhouse policy dry-run` (POL-05) and plain-language authoring (POL-02) remain.
+- **Result (2026-12-25), part 5:** the policy dry run (POL-05), a commercial feature in `ee/`
+  ([policy-dry-run.md](../ee/docs/policy-dry-run.md)), in no release.
+  - **Built in `ee/`.** `memhouse-ee layers dry-run` and `POST /v1/policy-layers/dry-run`: the records
+    and recalls of a window (seven days unless told otherwise) are evaluated under the policy each
+    caller runs under and under the candidate in its layer, with the regression gate an approval would
+    run. What stored text cannot show is counted apart, never guessed. A version shows the newest dry
+    run of its spec, and an approval can be made to need a recent one
+    (`[extensions.policy_layers] require_dry_run`, off by default).
+  - **Built in the open source part.** Seams only: `memhouse_core::preview` asks the write gate and a
+    recall what they would do under a policy that is not active, and leaves no audit event,
+    explanation, metric or usage; the regression gate without stored runs; the newest audit events of
+    one action, in both stores; what an approval still lacks (`PolicyLayers::unmet`); a configuration
+    table for other builds. No change of the REST API or the schema.
+  - **Verified.** On SQLite and on Postgres: a dry run leaves one audit event and nothing else, and
+    what it says a layer refuses, redacts and no longer recalls is what happened once the layer was
+    active. On SQLite: the decision classes, the bounds, whose content is shown, the required dry run.
+  - **Not done, not verified.** Measured on no real tenant's traffic, and its cost on a large one is
+    not known. The benchmark guard (tier 1) passed on 26 December on its second run: the first, on a
+    machine under heavy load, failed on the median SQL search times alone (18.3 and 15.9 ms). In the
+    second they were 13.5 ms on LongMemEval-S (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The
+    quality metrics and 127 of 127 governance checks were the same in both. The console has no page
+    for it.
+    **Done** stays open: plain-language authoring (POL-02) remains.
+- **Result (2026-12-25), part 6:** policies in plain language (POL-02), a commercial feature in `ee/`
+  ([policy-authoring.md](../ee/docs/policy-authoring.md)), in no release.
+  - **Built in `ee/`.** `memhouse-ee layers draft` and `POST /v1/policy-layers/draft`: a text becomes a
+    candidate spec for the tenant or for one layer, compiled like any spec, with each sentence beside
+    the fields it became. A sentence nothing accounts for and a change no sentence explains are found
+    without the model. A draft stores and activates nothing; `layers propose --from-draft` keeps its
+    origin as its audit event recorded it, and refuses gaps nobody accepted and a draft of a version
+    that is no longer active, which the store checks as it writes the proposal. Without
+    a model, a short list of English phrasings reads the text.
+  - **Built in the open source part.** Seams only: a model call of an extension goes through the budget
+    and the usage meter as every other (`Work::Extension`), and a request can be refused with
+    `budget_exceeded` (`429`; API 1.18.0, additive). No change of the schema or of the language packs.
+  - **Corrected in the layers, with part 5.** A team's or an agent's layer could set `recall.org_subjects` and
+    `types.commitment.hold_until_fulfilled`, which the guide keeps to the tenant's policy. It is now
+    refused. And a tenant's policy that no longer compiles whole keeps its other settings under the
+    layers too, as it does without them.
+  - **Verified.** With scripted answers in place of a model, hostile ones included; on SQLite and on
+    Postgres: a draft changes no version, activation or record whatever the answer is, and an
+    instruction the model drops is found.
+  - **Not done, not verified.** **No real model was asked**, so the quality of its drafts is not known.
+    The console has no page for drafts. The benchmark guard (tier 1) passed on 26 December: 127 of 127
+    governance checks, the quality metrics as on `main`, median SQL search 13.3 ms on LongMemEval-S
+    (limit 14.7) and 11.5 ms on LoCoMo (limit 14.0). The changes made after it touch
+    drafts, the writing of a proposal and what the layers are merged over, not the search. **Done** stays open: the tier the goal names, T2,
+    was not run.
 
 #### G25 — Economics, consolidation and re-embedding
 
@@ -4207,6 +4283,20 @@ hosted checks; what changed:
   SQLite (retrieval F1 91.7, on Postgres 92.3), and the success template's suite (93.3 on both,
   against 93.5 in its guard baseline, which was set on another machine; its cause was not looked
   into). Contamination is 0 everywhere.
+  From the review of `ranking.list_extra` (26 December 2026): an active policy with a setting that a
+  process does not know, or that governance now forbids, runs without that setting and keeps its other
+  limits (POL-04), except its retention, for which governance's runs meanwhile. A team's or an agent's layer
+  is merged over what is kept. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
+
+- **Progress (2026-12-27): why the gap to the best published score remains so far.** Recall can look
+  inside a period of event time, and the benchmark can let the answer model search again, run on a
+  ChatGPT plan and try an answer wording. On 250 LongMemEval_S questions with `gpt-6-luna`, seven
+  changes were tried and none beat the present configuration: further searches, a softer refusal
+  rule, the person's own words beside a fact, 20 excerpts, notes before the answer, facts from
+  another extractor, approximate event dates ([results](benchmarks.md#answering-with-further-searches---answer-steps)).
+  The answer context already holds 98% of the labelled evidence; what is left is mostly how the answer
+  model reads it, and questions whose key or judgement is doubtful. The other 250 questions are
+  unused. A new score with GPT-4o and the corrected answer instructions needs a paid run.
 
 #### G39 — Erasure that survives holds, restores and migration
 

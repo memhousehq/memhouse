@@ -537,6 +537,7 @@ impl Engine {
         let tenant = self.tenant(&req.tenant);
         let subject = self.subject(&req.subject);
         let actor = req.actor.clone().unwrap_or_else(|| ctx.principal.clone());
+        let audit_reads = self.policy_for_actor(&tenant, req.actor.as_deref()).await?.policy.recall.audit_reads;
         let files = observed_files(&req.files)?;
         let all_changes =
             if mark { self.files_observed(&tenant, &subject, &files, &actor, serde_json::json!({ "event": format!("file.{}", req.event.as_str()) })).await? } else { vec![] };
@@ -617,7 +618,7 @@ impl Engine {
             let hits: Vec<Hit> = result.memories.iter().map(|l| l.memory.clone()).chain(result.related.iter().cloned()).map(unranked).collect();
             result.rendered = (!hits.is_empty()).then(|| crate::pack::render(&subject, &hits, RenderFormat::Plain, &crate::pack::Rendering::plain()));
         }
-        if self.policy_for(&tenant).await?.policy.recall.audit_reads {
+        if audit_reads {
             let returned: Vec<Uuid> = result.memories.iter().chain(&result.needs_revalidation).map(|l| l.memory.id).collect();
             self.store
                 .audit(&actor, "memory.recall", &tenant, Some(&subject), None, serde_json::json!({ "returned": returned, "via": format!("file.{}", req.event.as_str()) }))

@@ -117,6 +117,7 @@ fn proposal(records: Vec<Memory>) -> Proposal {
                 code_refs: vec![],
                 refs_inherited: false,
                 refs_from: None,
+                chars: None,
             })
             .collect(),
         session_id: None,

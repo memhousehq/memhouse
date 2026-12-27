@@ -38,7 +38,7 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cargo-deny
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -122,6 +122,47 @@ jobs:
           scripts/release/package.sh target/release/memhouse x86_64-unknown-linux-gnu "$RUNNER_TEMP/quickstart"
           QUICKSTART_IMAGE=ubuntu:24.04 scripts/quickstart-test.sh "$RUNNER_TEMP"/quickstart/memhouse-*-x86_64-unknown-linux-gnu.tar.gz
 
+  # The commercial directory (ADR 0009): a workspace of its own on top of the open source crates.
+  # The other jobs delete it; this one is its formatting, dependency policy, clippy and tests, on
+  # SQLite and Postgres. No release job builds it.
+  commercial:
+    name: commercial features (ee/)
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: commercial-${{ runner.os }}-${{ hashFiles('ee/Cargo.lock') }}
+          restore-keys: commercial-${{ runner.os }}-
+      - name: fmt, dependency policy, clippy, tests
+        env:
+          MEMHOUSE_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: cargo xtask ci --only-ee
+
   # Packaging (roadmap G21): the scripts, the workflows, the Helm chart, the install script and
   # the documentation site. The tools come at fixed versions with checked downloads
   # (scripts/release/tools.sh): the repository allows no third-party setup actions.
@@ -155,6 +196,8 @@ jobs:
         run: |
           scripts/install-test.sh sh
           scripts/install-test.sh bash
+      - name: the check that release artefacts hold nothing from ee/, on made-up archives
+        run: scripts/release/open_source_only.py --self-test
       - name: release tag verification, on a throwaway repository
         run: scripts/release/verify-tag-test.sh
       - name: documentation site
@@ -197,7 +240,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/models
           key: models-${{ hashFiles('crates/memhouse-models/src/lib.rs') }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
           package-manager-cache: false
