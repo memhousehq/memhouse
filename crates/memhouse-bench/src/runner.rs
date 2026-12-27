@@ -30,6 +30,12 @@ pub struct QaResult {
     pub answer_usage: LlmUsage,
     #[serde(default)]
     pub judge_usage: LlmUsage,
+    /// `--answer-steps`: each call of the answer model; `answer_usage` is their sum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_turns: Vec<LlmUsage>,
+    /// `--answer-steps`: the time of the searches, part of what an agent's user waits for.
+    #[serde(default)]
+    pub answer_search_ms: f64,
     /// `--answer-steps`: the searches the answer model made before it answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<serde_json::Value>,
@@ -661,13 +667,15 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                     let a = if setup.answer_steps == 0 {
                         let a = setup.answer.complete(&sys, &user).await?;
                         setup.spending.charge(a.usage.cost_usd)?;
-                        crate::agent::Asked { text: a.text, usage: a.usage, searches: vec![] }
+                        crate::agent::Asked { text: a.text, usage: a.usage, turns: vec![], searches: vec![], search_ms: 0.0 }
                     } else {
                         // What the model was already given, so a search returns only what is new.
                         let (rounds, facts) = given(&hits, setup.answer_k, setup.answer_facts);
-                        let shown = facts.into_iter().chain(rounds).map(|h| h.memory.id);
                         let search = crate::agent::Search { engine, subject, reference_time: q.date, rerank: spec.rerank };
                         let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
+                        let first: Vec<Hit> = facts.into_iter().chain(rounds).cloned().collect();
+                        let mut shown = crate::agent::Shown::new();
+                        crate::agent::note(&mut shown, &first, &how);
                         let (a, why) =
                             crate::agent::ask(&setup.answer, &sys, &user, shown, setup.answer_steps, setup.search_first, &search, &how, |u| setup.spending.charge(u.cost_usd))
                                 .await?;
@@ -677,10 +685,25 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                         }
                         a
                     };
-                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
-                    setup.spending.charge(j.usage.cost_usd)?;
-                    let correct = parse_judgement(&spec.dataset, &j.text);
-                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
+                    // As above: a search that was degraded refuses the run, and no judge is paid for it.
+                    if !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0 {
+                        None
+                    } else {
+                        let j =
+                            setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
+                        setup.spending.charge(j.usage.cost_usd)?;
+                        let correct = parse_judgement(&spec.dataset, &j.text);
+                        Some(QaResult {
+                            answer: a.text,
+                            judgement: j.text,
+                            correct,
+                            answer_usage: a.usage,
+                            judge_usage: j.usage,
+                            answer_turns: a.turns,
+                            answer_search_ms: a.search_ms,
+                            searches: a.searches,
+                        })
+                    }
                 }
             }
         };
@@ -970,10 +993,16 @@ pub struct RoleTally {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmTally {
+    /// Answered and judged questions; with `--answer-steps` an answer takes several calls.
+    #[serde(default)]
+    pub questions: usize,
+    /// Of those, the ones answered without a further search having run.
+    #[serde(default)]
+    pub unsearched: usize,
     pub answer: RoleTally,
     pub judge: RoleTally,
     pub total_cost_usd: f64,
-    /// What an agent sees: memory recall plus the answer model's call. The judge is benchmark-only.
+    /// What an agent sees: memory recall plus the answer model's calls and its searches. The judge is benchmark-only.
     pub recall_plus_answer_latency: Latency,
 }
 
@@ -1078,11 +1107,16 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, all
         }
     });
     let llm = (!qa_qs.is_empty()).then(|| {
-        let answer = role_tally(qa_qs.iter().map(|(_, a)| &a.answer_usage));
+        // Every call counts, not every answer.
+        let turns = |a: &'_ QaResult| if a.answer_turns.is_empty() { vec![a.answer_usage.clone()] } else { a.answer_turns.clone() };
+        let turns: Vec<LlmUsage> = qa_qs.iter().flat_map(|(_, a)| turns(a)).collect();
+        let answer = role_tally(turns.iter());
         let judge = role_tally(qa_qs.iter().map(|(_, a)| &a.judge_usage));
         LlmTally {
+            questions: qa_qs.len(),
+            unsearched: qa_qs.iter().filter(|(_, a)| a.searches.is_empty()).count(),
             total_cost_usd: answer.cost_usd + judge.cost_usd,
-            recall_plus_answer_latency: metrics::latency(&qa_qs.iter().map(|(q, a)| q.recall_ms + a.answer_usage.ms).collect::<Vec<_>>()),
+            recall_plus_answer_latency: metrics::latency(&qa_qs.iter().map(|(q, a)| q.recall_ms + a.answer_usage.ms + a.answer_search_ms).collect::<Vec<_>>()),
             answer,
             judge,
         }
@@ -1182,7 +1216,16 @@ mod tests {
     fn questions_asked_again_with_summaries_are_compared_in_pairs() {
         let llm = |cost| LlmUsage { cost_usd: Some(cost), ..Default::default() };
         let answered = |id: &str, correct| QuestionResult {
-            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25), searches: vec![] }),
+            qa: Some(QaResult {
+                answer: String::new(),
+                judgement: String::new(),
+                correct,
+                answer_usage: llm(0.5),
+                judge_usage: llm(0.25),
+                answer_turns: vec![],
+                answer_search_ms: 0.0,
+                searches: vec![],
+            }),
             ..question(id, 1.0, None, true)
         };
         let mut it = item(vec![answered("a", true), answered("b", true), answered("c", false), answered("d", true)]);
@@ -1197,6 +1240,26 @@ mod tests {
         assert!(aggregate(&[item(vec![question("a", 1.0, None, true)])], 1.0, 1, false).consolidation.is_none());
     }
 
+    /// `--answer-steps`: every call of the answer model counts, a retry is not a call of its own,
+    /// and the searches are part of what is waited for.
+    #[test]
+    fn an_answer_of_several_turns_is_several_calls() {
+        let turn = |ms, attempts| LlmUsage { prompt_tokens: 10, ms, attempts, ..Default::default() };
+        let qa = QaResult {
+            answer: String::new(),
+            judgement: String::new(),
+            correct: true,
+            answer_usage: LlmUsage { prompt_tokens: 30, ms: 600.0, attempts: 2, ..Default::default() },
+            judge_usage: turn(50.0, 1),
+            answer_turns: vec![turn(100.0, 1), turn(200.0, 2), turn(300.0, 1)],
+            answer_search_ms: 2000.0,
+            searches: vec![],
+        };
+        let t = aggregate(&[item(vec![QuestionResult { qa: Some(qa), ..question("a", 1.0, None, true) }])], 1.0, 1, false).llm.unwrap();
+        assert_eq!((t.questions, t.unsearched, t.answer.calls, t.answer.retries, t.answer.prompt_tokens, t.judge.calls), (1, 1, 3, 1, 30, 1));
+        assert_eq!((t.recall_plus_answer_latency.p50_ms, t.answer.latency.p50_ms), (2610.0, 200.0));
+    }
+
     /// A second round that was refused leaves no comparison and fails the command, and the first
     /// round keeps its values.
     #[test]
@@ -1204,6 +1267,8 @@ mod tests {
         let answered = |id: &str, degraded: Option<&str>| QuestionResult {
             qa: degraded.is_none().then(|| QaResult {
                 searches: vec![],
+                answer_turns: vec![],
+                answer_search_ms: 0.0,
                 answer: String::new(),
                 judgement: String::new(),
                 correct: id == "a",

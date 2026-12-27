@@ -773,6 +773,7 @@ impl Store for SqliteStore {
              AND (?18 IS NULL OR EXISTS (SELECT 1 FROM json_each(m.tags) t WHERE t.value IN (SELECT value FROM json_each(?18)))) \
              AND (?19 IS NULL OR (m.valid_from <= ?19 AND (m.valid_to IS NULL OR m.valid_to > ?19) AND (m.expires_at IS NULL OR m.expires_at > ?19))) \
              AND (NOT ?20 OR m.stale_since IS NULL) \
+             AND (?21 IS NULL OR (m.occurred_at >= ?21 AND m.occurred_at < ?22)) \
              ORDER BY m.created_at DESC, m.id DESC LIMIT ?5 OFFSET ?6"
         );
         rows(
@@ -798,7 +799,9 @@ impl Store for SqliteStore {
                 memhouse_core::access::NOBODY,
                 q.tags.as_ref().map(json).transpose()?,
                 q.live_at.map(us),
-                q.fresh_only
+                q.fresh_only,
+                q.occurred.map(|r| us(r.0)),
+                q.occurred.map(|r| us(r.1))
             ],
             memory_of,
         )

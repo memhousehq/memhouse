@@ -174,7 +174,7 @@ pub struct RunArgs {
     pub types: Option<String>,
     /// Only the questions with these ids (LongMemEval, comma separated), to look into them: a
     /// share of right answers among chosen questions says nothing about the dataset
-    #[arg(long)]
+    #[arg(long, conflicts_with = "limit")]
     pub questions: Option<String>,
     /// hybrid, dense or keyword
     #[arg(long, default_value = "hybrid")]
@@ -248,9 +248,12 @@ pub struct RunArgs {
     pub enrich_model: String,
     /// openai, or chatgpt: extract on your own ChatGPT plan, like `--llm-provider chatgpt`. Give a
     /// model of the plan with `--enrich-model`; `--plan-calls-per-hour` holds it back too. The
-    /// answers are kept, so a run that met the plan's limit goes on where it stopped
-    #[arg(long, default_value = "openai", value_parser = ["openai", "chatgpt"])]
-    pub enrich_provider: String,
+    /// answers are kept, so a run that met the plan's limit goes on where it stopped. One session
+    /// at a time, in a benchmark database of its own, so that no other run's sessions are read on
+    /// your plan (with `--database-url`: give one that no other run uses). Default: what
+    /// `[enrich.llm]` says
+    #[arg(long, value_parser = ["openai", "chatgpt"])]
+    pub enrich_provider: Option<String>,
     #[arg(long, default_value_t = 8)]
     pub enrich_workers: usize,
     /// Stop enrichment LLM calls once they have cost this much (USD)
@@ -350,6 +353,33 @@ fn bench_name(e: &memhouse_core::config::EmbeddingConfig) -> String {
     let identity = format!("{:?}", (&e.provider, &e.model, &e.base_url, e.dim, &e.passage_prefix));
     let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes()));
     format!("{}_{}", name[..name.len().min(LONGEST - 9)].trim_end_matches('_'), &digest[..8])
+}
+
+fn on_plan(llm: &LlmConfig) -> bool {
+    llm.provider == memhouse_core::harness::CHATGPT
+}
+
+/// `--enrich-provider`: the configured extraction model with another provider keeps nothing that
+/// was meant for the one before.
+fn choose_enrich_provider(llm: &mut LlmConfig, provider: &str) {
+    if llm.provider == provider && provider != memhouse_core::harness::CHATGPT {
+        return;
+    }
+    llm.provider = provider.to_string();
+    // The default body addition is OpenRouter's, and the plan's route refuses a field it does not know.
+    llm.extra = if on_plan(llm) { None } else { memhouse_core::config::EnrichConfig::default().llm.extra };
+}
+
+/// The benchmark database of a run. The queue of sessions to extract is the database's, so a run
+/// that extracts on a ChatGPT plan has one apart: its workers would send the sessions of any other
+/// run with the plan's owner's sign-in, and other workers would take this run's.
+fn run_database(cfg: &memhouse_core::Config) -> String {
+    let name = bench_name(&cfg.embedding);
+    if cfg.enrich.enabled && on_plan(&cfg.enrich.llm) {
+        format!("{name}_plan")
+    } else {
+        name
+    }
 }
 
 /// Create (if needed) a dedicated benchmark database next to the user's one, so benchmark data
@@ -576,11 +606,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         if let Some(b) = &args.llm_base_url {
             cfg.enrich.llm.base_url = b.clone();
         }
-        if args.enrich_provider == memhouse_core::harness::CHATGPT {
-            anyhow::ensure!(args.enrich_large_model.is_none(), "--enrich-provider chatgpt goes without --enrich-large-model, which asks an API");
-            cfg.enrich.llm.provider = args.enrich_provider.clone();
-            // The default body addition is OpenRouter's, and the plan's route refuses a field it does not know.
-            cfg.enrich.llm.extra = None;
+        if let Some(p) = &args.enrich_provider {
+            choose_enrich_provider(&mut cfg.enrich.llm, p);
+        }
+        if on_plan(&cfg.enrich.llm) {
+            anyhow::ensure!(args.enrich_large_model.is_none(), "extraction on a ChatGPT plan goes without --enrich-large-model, which asks an API");
             cfg.enrich.llm.subscription.max_calls_per_hour = args.plan_calls_per_hour;
         }
         cfg.enrich.workers = args.enrich_workers;
@@ -610,7 +640,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     cfg.database.max_connections = cfg.database.max_connections.max(args.concurrency as u32 * 2 + 4);
     cfg.database.url = match &args.database_url {
         Some(u) => u.clone(),
-        None => bench_database(&cfg.database.url, &bench_name(&cfg.embedding)).await?,
+        None => bench_database(&cfg.database.url, &run_database(&cfg)).await?,
     };
     let mode = match args.mode.as_str() {
         "hybrid" => RetrievalMode::Hybrid,
@@ -620,7 +650,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     };
     eprintln!("Benchmark database: {}", memhouse_store_postgres::redact_url(&cfg.database.url));
     let engine = memhouse_server::build_engine(cfg.clone(), true).await?;
-    let engine = if args.enrich {
+    // On the plan, extraction and answers of one model are one allowance and one queue.
+    let extractor = (args.enrich && on_plan(&cfg.enrich.llm)).then(|| reader::Reader::plan(&cfg.enrich.llm)).transpose()?;
+    let engine = if let Some(r) = &extractor {
+        engine.with_chat(Some(std::sync::Arc::new(r.clone())))
+    } else if args.enrich {
         let chat = memhouse_models::enrich_chat(&cfg, price(args.enrich_price.as_deref(), &args.enrich_model)?)?;
         // The large tier is priced like the small one, so a provider that reports tokens without
         // a cost still counts against --enrich-max-cost-usd.
@@ -659,6 +693,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     std::fs::create_dir_all(&out_dir)?;
 
     anyhow::ensure!(args.answer_steps == 0 || (args.qa && args.answer_prompt >= 3 && !args.qa_dry_run), "--answer-steps needs --qa with --answer-prompt 3, and calls the model");
+    anyhow::ensure!(args.answer_steps == 0 || args.llm_provider != "anthropic", "--answer-steps can't use --llm-provider anthropic: its API takes tools in another form");
     anyhow::ensure!(!args.search_first || args.answer_steps > 0, "--search-first needs --answer-steps");
     anyhow::ensure!(args.answer_instructions.is_none() || (args.qa && args.answer_prompt >= 3), "--answer-instructions needs --qa with --answer-prompt 3");
     let trial = match &args.answer_instructions {
@@ -689,7 +724,11 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
                 let mut c = mk(model, 0);
                 c.subscription.max_calls_per_hour = args.plan_calls_per_hour;
                 c.subscription.timeout_secs = 280;
-                reader::Reader::plan(&c)
+                let r = reader::Reader::plan(&c)?;
+                anyhow::Ok(match &extractor {
+                    Some(e) => r.sharing(e),
+                    None => r,
+                })
             };
             let answer = plan(&args.answer_model)?;
             // The same model is the same allowance and the same one call at a time.
@@ -770,7 +809,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
             answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
-            enrich_model: args.enrich.then(|| if args.enrich_provider == "openai" { args.enrich_model.clone() } else { format!("{}:{}", args.enrich_provider, args.enrich_model) }),
+            enrich_model: args.enrich.then(|| if on_plan(&cfg.enrich.llm) { format!("{}:{}", cfg.enrich.llm.provider, args.enrich_model) } else { args.enrich_model.clone() }),
             host: host_info(),
         },
         results: None,
@@ -905,7 +944,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             stop: Default::default(),
         };
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let workers = if args.enrich { engine.spawn_enrichment(args.enrich_workers, stop.clone(), Default::default()) } else { vec![] };
+        let workers = if args.enrich { engine.spawn_enrichment(if extractor.is_some() { 1 } else { args.enrich_workers }, stop.clone(), Default::default()) } else { vec![] };
         let mut items_file = std::io::BufWriter::new(std::fs::File::create(out_dir.join("items.jsonl"))?);
         let results = runner::run(engine.clone(), spec, |r| {
             writeln!(items_file, "{}", serde_json::to_string(r)?)?;
@@ -1035,6 +1074,22 @@ mod tests {
         // Room for the suite's scratch databases within the 63 bytes of a Postgres name.
         assert!(names.iter().all(|n| n.len() <= 45), "{names:?}");
         assert_eq!(named("openai", "embed", None), named("openai", "embed", None));
+    }
+
+    #[test]
+    fn extraction_on_a_plan_has_its_own_settings_and_database() {
+        let mut cfg = memhouse_core::Config::default();
+        cfg.enrich.enabled = true;
+        let default = cfg.enrich.llm.extra.clone();
+        let shared = run_database(&cfg);
+        choose_enrich_provider(&mut cfg.enrich.llm, "openai");
+        assert_eq!((cfg.enrich.llm.extra.clone(), run_database(&cfg)), (default.clone(), shared.clone()));
+        choose_enrich_provider(&mut cfg.enrich.llm, "chatgpt");
+        assert!(on_plan(&cfg.enrich.llm) && cfg.enrich.llm.extra.is_none());
+        assert_ne!(run_database(&cfg), shared);
+        // Asked for by name, an API endpoint is used even if the configuration names the plan.
+        choose_enrich_provider(&mut cfg.enrich.llm, "openai");
+        assert!(!on_plan(&cfg.enrich.llm) && cfg.enrich.llm.extra == default);
     }
 
     /// `--consolidate`: which model gets the conversations, with which key, at which price.

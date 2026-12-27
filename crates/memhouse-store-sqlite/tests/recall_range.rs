@@ -55,3 +55,76 @@ async fn a_range_keeps_only_what_happened_inside_it() {
     let refused = e.recall(ask(Some("2026-03-10"), Some("2026-03-01"), RetrievalMode::Hybrid)).await.unwrap_err();
     assert!(format!("{refused:#}").contains("occurred_from must be before occurred_to"), "{refused:#}");
 }
+
+async fn put(e: &Engine, kind: MemoryKind, content: &str, day: &str, more: RememberRequest) -> uuid::Uuid {
+    let r = e.remember(RememberRequest { content: content.into(), kind: Some(kind), subject: Some("user:ada".into()), occurred_at: at(day), wait: true, ..more }).await.unwrap();
+    if r.status == MemoryStatus::Candidate && kind != MemoryKind::Commitment {
+        let approve = ReviewRequest { id: r.id, action: ReviewAction::Commit, reason: None, content: None };
+        e.caller(memhouse_core::identity::Identity::operator(&e.cfg, "dana")).review(approve).await.unwrap();
+    }
+    r.id
+}
+
+/// What a recall adds beside its search keeps to the range as well: a term the question names,
+/// a preference that overrides a hit, a commitment that is still open.
+#[tokio::test]
+async fn nothing_a_recall_adds_is_outside_the_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let spec = memhouse_core::policy::parse_spec("name = \"t\"\n[scope]\ntenant = \"default\"\n[types.commitment]\nhold_until_fulfilled = true").unwrap();
+    let v = e.policy_propose("default", &spec, "cli:ada", None).await.unwrap().version;
+    e.policy_approve("default", v, "Dana").await.unwrap();
+    let none = RememberRequest::default;
+    let keyed = |scope| RememberRequest {
+        structured: Some(Structured { record_type: "preference".into(), attrs: serde_json::json!({ "key": "drink", "value": "a drink" }) }),
+        scope: Some(scope),
+        ..none()
+    };
+    let term = put(&e, MemoryKind::Taxonomic, "ARR means annual recurring revenue.", "2026-03-10", none()).await;
+    let org = put(&e, MemoryKind::Preference, "Coffee is the usual drink.", "2026-03-01", keyed(Scope { org: Some("acme".into()), ..Default::default() })).await;
+    let user = put(&e, MemoryKind::Preference, "Green tea is the usual drink.", "2026-03-10", keyed(Scope { user: Some("ada".into()), ..Default::default() })).await;
+    let promise = put(&e, MemoryKind::Commitment, "We will send the invoice.", "2026-03-10", none()).await;
+    let found = |q: &str, to: Option<&str>| {
+        let r = RecallRequest {
+            subject: Some("user:ada".into()),
+            query: q.into(),
+            occurred_to: to.and_then(at),
+            scope: Some(Scope { org: Some("acme".into()), user: Some("ada".into()), ..Default::default() }),
+            ..Default::default()
+        };
+        let e = &e;
+        async move { e.recall(r).await.unwrap().hits.iter().map(|h| h.memory.id).collect::<Vec<_>>() }
+    };
+    let all = found("What is ARR, and what is the usual drink?", None).await;
+    assert!(all.contains(&term) && all.contains(&user) && all.contains(&promise) && !all.contains(&org), "{all:?}");
+    // The narrower preference still decides: the broader one is not what applied, and is not shown.
+    let early = found("What is ARR, and what is the usual drink?", Some("2026-03-02")).await;
+    assert!(early.is_empty(), "{early:?}");
+}
+
+/// Newer notes outside the range do not hide an older one inside it.
+#[tokio::test]
+async fn an_old_working_note_inside_the_range_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let session = || Scope { session: Some("s1".into()), ..Default::default() };
+    let note = |i: usize, day| {
+        let e = &e;
+        async move { put(e, MemoryKind::Working, &format!("Note number {i} about task {i}."), day, RememberRequest { scope: Some(session()), ..Default::default() }).await }
+    };
+    let first = note(0, "2026-03-01").await;
+    for i in 1..=50 {
+        note(i, "2026-03-10").await;
+    }
+    let r = RecallRequest {
+        subject: Some("user:ada".into()),
+        query: "note".into(),
+        k: Some(1),
+        kinds: Some(vec![MemoryKind::Working]),
+        scope: Some(session()),
+        occurred_to: at("2026-03-02"),
+        ..Default::default()
+    };
+    let hits = e.recall(r).await.unwrap().hits;
+    assert_eq!(hits.iter().map(|h| h.memory.id).collect::<Vec<_>>(), [first]);
+}

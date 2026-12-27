@@ -615,6 +615,7 @@ impl Caller {
             tags: None,
             live_at: None,
             fresh_only: false,
+            occurred: None,
         };
         self.engine.store.list(&q).await
     }

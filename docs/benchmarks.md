@@ -537,7 +537,10 @@ A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-
 --judge-model gpt-6-luna`, after `memhouse enrich use chatgpt`. It shares the plan's limits with
 your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provider chatgpt
 --enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
-not with results published for GPT-4o.
+not with results published for GPT-4o. Extraction on the plan has a benchmark database of its own,
+so that no other run's sessions are sent with your sign-in, and answers of the same model share its
+hourly cap and its queue. With `--search-first` the report says how many answers were given
+without a search having run.
 
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
 
@@ -545,6 +548,9 @@ not with results published for GPT-4o.
 |---|---|---|
 | Right answers | 209 (83.6%) | 210 (84.0%) |
 | Mean input tokens per answer | 6,120 | 16,574 |
+| Mean output tokens per answer | 48 | 102 |
+| Answer model calls | 250 | 500 to 566 (316 searches; calls were not counted apart then) |
+| Judge: calls, input and output tokens | 250, 44,416 and 1,482 | 250, 45,396 and 1,509 |
 
 Further searches made no measurable difference: 18 questions were right only without them, 19
 only with them, 191 both ways and 22 neither (exact McNemar p = 1.0). They had little to find:

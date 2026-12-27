@@ -301,6 +301,37 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
         .await,
     );
 
+    r.outcome(
+        "list_by_event_time",
+        "a list of an event-time range holds what happened from its start to before its end, chosen before the limit",
+        async {
+            let subject = "kit:store-when";
+            let day = |d: u32| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, d, 0, 0, 0).unwrap();
+            let mut ids = vec![];
+            for (d, content) in [(1, "The first crane was tested."), (5, "A forklift broke down."), (10, "Two lorries left for Riga.")] {
+                let made = e
+                    .remember(RememberRequest {
+                        subject: Some(subject.into()),
+                        content: content.into(),
+                        occurred_at: Some(day(d)),
+                        actor: Some("conformance".into()),
+                        wait: true,
+                        ..Default::default()
+                    })
+                    .await?;
+                ids.push(made.id);
+            }
+            let within = |a: u32, b: u32| {
+                let q = ListQuery { tenant: tenant.clone(), subject: Some(subject.into()), limit: 1, occurred: Some((day(a), day(b))), ..Default::default() };
+                let store = &store;
+                async move { anyhow::Ok(store.list(&q).await?.iter().map(|m| m.id).collect::<Vec<_>>()) }
+            };
+            let got = [within(1, 5).await?, within(5, 10).await?, within(2, 5).await?];
+            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![]], || format!("written {ids:?}, the three ranges gave {got:?}")))
+        }
+        .await,
+    );
+
     // Derived data: facts extracted from a round go when the round goes.
     let spend = Spend::default();
     let derived = |subject: &'static str| {

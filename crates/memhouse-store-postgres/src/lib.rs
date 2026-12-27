@@ -2681,6 +2681,7 @@ impl Store for PgStore {
              AND ($18::text[] IS NULL OR m.tags && $18) \
              AND ($19::timestamptz IS NULL OR (m.valid_from <= $19 AND (m.valid_to IS NULL OR m.valid_to > $19) AND (m.expires_at IS NULL OR m.expires_at > $19))) \
              AND (NOT $20::bool OR m.stale_since IS NULL) \
+             AND ($21::timestamptz IS NULL OR (m.occurred_at >= $21 AND m.occurred_at < $22)) \
              ORDER BY m.created_at DESC, m.id DESC LIMIT $5 OFFSET $6"
         ))
         .bind(&q.tenant)
@@ -2703,6 +2704,8 @@ impl Store for PgStore {
         .bind(&q.tags)
         .bind(q.live_at)
         .bind(q.fresh_only)
+        .bind(q.occurred.map(|r| r.0))
+        .bind(q.occurred.map(|r| r.1))
         .fetch_all(&mut *self.scoped(&q.tenant, q.subject.as_deref()).await?)
         .await?;
         rows.iter().map(row_to_memory).collect()

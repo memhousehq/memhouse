@@ -2095,7 +2095,8 @@ export interface RecallRequest {
   mode?: RetrievalMode | null;
   /**
    * Only memories whose event time (`occurred_at`) is at or after this time. A statement written
-   * without one has the time it was written.
+   * without one has the time it was written; a conversation ingested without dates has none,
+   * and a range leaves it out.
    */
   occurred_from?: string | null;
   /**

@@ -4662,7 +4662,7 @@
             "description": "`hybrid` (the default: meaning and words), `dense` (meaning only) or `keyword` (the words\nof the query only, for names and exact phrases)."
           },
           "occurred_from": {
-            "description": "Only memories whose event time (`occurred_at`) is at or after this time. A statement written\nwithout one has the time it was written.",
+            "description": "Only memories whose event time (`occurred_at`) is at or after this time. A statement written\nwithout one has the time it was written; a conversation ingested without dates has none,\nand a range leaves it out.",
             "format": "date-time",
             "type": [
               "string",

@@ -301,7 +301,7 @@ A write the intake queue can't take (the database is down) is refused with `503 
 | `tags` | string[] | any | records with at least one of them |
 | `scope` | object | none | see [Scopes](#conventions) |
 | `as_of` | time | now | "what did we know then": filters validity and event time, and finds versions superseded since |
-| `occurred_from`, `occurred_to` | time | any | only memories whose event time is at or after the first and before the second; either may be given alone. A filter, unlike a time phrase in the query, which only ranks. A statement written without `occurred_at` has the time it was written |
+| `occurred_from`, `occurred_to` | time | any | only memories whose event time is at or after the first and before the second; either may be given alone. A filter, unlike a time phrase in the query, which only ranks. A statement written without `occurred_at` has the time it was written; a conversation ingested without dates has none, and a range leaves it out |
 | `token_budget` | int | none | a hard cap, in approximate tokens (4 bytes each), on the content of the returned memories and on the `rendered` block: a memory that doesn't fit is left out and smaller ones below it may still be returned. See [Packing](#packing-duplicates-and-the-token-budget) |
 | `render` | bool | false | also return the hits as a text block for a prompt (`rendered`) |
 | `render_format` | `plain` \| `markdown` \| `xml` \| `context` | `plain` | the form of the block; naming one also asks for it. `context` is the answer context, and comes with `instructions` |

@@ -1791,7 +1791,8 @@ class RecallRequest(_RecallRequestRequired, total=False):
     mode: Optional[RetrievalMode]
 
     # Only memories whose event time (`occurred_at`) is at or after this time. A statement written
-    # without one has the time it was written.
+    # without one has the time it was written; a conversation ingested without dates has none,
+    # and a range leaves it out.
     occurred_from: Optional[str]
 
     # Only memories whose event time is before this time (exclusive).

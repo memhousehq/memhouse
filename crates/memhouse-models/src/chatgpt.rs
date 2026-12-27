@@ -487,7 +487,7 @@ pub struct ChatGpt {
     extra: Option<Value>,
     timeout: Duration,
     account: Arc<SignIn>,
-    throttle: Throttle,
+    throttle: Arc<Throttle>,
 }
 
 impl ChatGpt {
@@ -502,8 +502,18 @@ impl ChatGpt {
             extra: cfg.extra.clone(),
             timeout: Duration::from_secs(cfg.subscription.timeout_secs.max(1)),
             account: Arc::new(account),
-            throttle: Throttle::new(cfg.subscription.max_calls_per_hour),
+            throttle: Arc::new(Throttle::new(cfg.subscription.max_calls_per_hour)),
         })
+    }
+
+    /// This one under the hourly cap and the pauses of `other`: two uses of one model in a
+    /// process are one allowance.
+    pub fn sharing(&self, other: &ChatGpt) -> ChatGpt {
+        ChatGpt { model: self.model.clone(), extra: self.extra.clone(), timeout: self.timeout, account: other.account.clone(), throttle: other.throttle.clone() }
+    }
+
+    pub fn shares_with(&self, other: &ChatGpt) -> bool {
+        Arc::ptr_eq(&self.throttle, &other.throttle)
     }
 
     /// `temperature` and `max_output_tokens` are left out: the plan's route refuses them.

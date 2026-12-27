@@ -319,7 +319,8 @@ pub fn markdown(s: &Summary) -> String {
                     r.latency.p99_ms
                 );
             }
-            let n = t.answer.calls.max(1) as f64;
+            // Reports from before the count of questions had one answer call each.
+            let n = if t.questions > 0 { t.questions } else { t.answer.calls.max(1) } as f64;
             let _ = writeln!(
                 o,
                 "| **total** | | {} | {} | {} | **{:.4}** | | | |\n",
@@ -335,6 +336,9 @@ pub fn markdown(s: &Summary) -> String {
                 t.answer.completion_tokens as f64 / n,
                 t.total_cost_usd / n
             );
+            if c.search_first {
+                let _ = writeln!(o, "Questions answered without a search although `--search-first` asks for one: {} of {}.\n", t.unsearched, t.questions);
+            }
             let (r, ra, al) = (&a.recall_latency, &t.recall_plus_answer_latency, &t.answer.latency);
             let _ = writeln!(o, "**Latency with and without the external LLM call** (the judge is benchmark-only and excluded):\n");
             let _ = writeln!(o, "| | p50 | p95 | p99 |\n|---|---|---|---|");

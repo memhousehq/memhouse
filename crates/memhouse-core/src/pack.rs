@@ -357,7 +357,7 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
     let when = |m: &Memory| m.occurred_at.unwrap_or(m.created_at);
     facts.sort_by_key(|h| (when(&h.memory), h.memory.id));
     // Rank order is the order of `hits`; the excerpts are then shown oldest first.
-    let whole: HashSet<uuid::Uuid> = excerpts.iter().take(if how.whole_rounds == 0 { usize::MAX } else { how.whole_rounds }).map(|h| h.memory.id).collect();
+    let whole = shown_whole(hits, how);
     excerpts.sort_by_key(|h| (when(&h.memory), h.memory.id));
     let number: std::collections::HashMap<uuid::Uuid, usize> = excerpts.iter().enumerate().map(|(i, h)| (h.memory.id, i + 1)).collect();
     let earlier = earlier_statements(&facts);
@@ -400,13 +400,23 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
                 let resolved: Vec<String> = crate::query::event_dates(pack, &m.content, at).iter().map(|d| format!("\"{}\" = {}", d.phrase, d.label())).collect();
                 let resolved = if resolved.is_empty() { String::new() } else { format!("\n(said on {}: {})", at.format("%Y-%m-%d"), resolved.join("; ")) };
                 let shown = crate::engine::vector_text(m);
-                let text = if whole.contains(&m.id) || shown.len() == m.content.len() { m.content.clone() } else { format!("{shown} […]") };
+                let text = if whole.contains(&m.id) { m.content.clone() } else { format!("{shown} […]") };
                 format!("[excerpt {}] {}{held}{session}\n{text}{resolved}", i + 1, at.format("%Y-%m-%d %H:%M (%a)"))
             })
             .collect();
         out.push(format!("Conversation excerpts (oldest first):\n\n{}", blocks.join("\n\n")));
     }
     out.join("\n\n")
+}
+
+/// The memories whose whole text [`render_context`] gives: every fact, the first `whole_rounds`
+/// excerpts, and those that have nothing beyond their vector's text.
+pub fn shown_whole(hits: &[Hit], how: &Rendering) -> HashSet<uuid::Uuid> {
+    let first = if how.whole_rounds == 0 { usize::MAX } else { how.whole_rounds };
+    let (facts, excerpts): (Vec<&Hit>, Vec<&Hit>) = hits.iter().partition(|h| is_derived(&h.memory));
+    let short = |m: &Memory| crate::engine::vector_text(m).len() == m.content.len();
+    let excerpts = excerpts.into_iter().enumerate().filter(|(i, h)| *i < first || short(&h.memory)).map(|(_, h)| h);
+    facts.into_iter().chain(excerpts).map(|h| h.memory.id).collect()
 }
 
 /// Facts are compared for [`earlier_statements`] at this cosine similarity of their vectors:

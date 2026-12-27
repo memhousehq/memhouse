@@ -337,7 +337,7 @@ pub fn stream(name: &str, path: &Path, sel: &Selection, mut sink: impl FnMut(Ite
             return Err(e);
         }
         // A mistyped id must not shrink the run without a word.
-        if let Some(ids) = sel.questions.as_ref().filter(|_| sel.limit.is_none()) {
+        if let Some(ids) = &sel.questions {
             anyhow::ensure!(sent == ids.len(), "only {sent} of the {} chosen questions are in the selection", ids.len());
         }
     } else if name == "locomo" {
