@@ -586,6 +586,10 @@ that extracts them was not available).
   of the conversation), 3 a needed fact that is no longer among the 50, 3 another wording, and 1 has
   nothing to do with facts. The labelled evidence in the context hardly changed (98.5% before, 97.8%
   now). Extractor and rules changed together, so this doesn't tell which of the two is the cause.
+- **Approximate dates did not bring the answers back** (27 December). With the same facts, 1,727 events
+  that the user reports as just or recently done were shown as "event around" the day they were
+  said: 197 and 199 right (−0.4 points against the two runs before, −2.8 to +1.8; −4.4 against the
+  plain runs, −8.0 to −0.8, and −3.2, −6.8 to +0.4, without the refusals that the judge accepted).
 - **No further wordings are tried on these 250 questions** (decided 25 December). Five changes had
   not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
   questions whose context it changes, with more repeats and a rule for keeping it that is fixed
