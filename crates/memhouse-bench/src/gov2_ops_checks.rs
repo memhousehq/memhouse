@@ -557,14 +557,27 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
         }
     }
     let mut deleting = sqlx::PgConnection::connect(url).await?;
+    let deleting_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut deleting).await?;
     let delete = sqlx::query("DELETE FROM mh_memory WHERE id = $1").bind(going_id).execute(&mut deleting);
     tokio::pin!(delete);
-    let blocked = tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await.is_err();
+    // (Seen waiting for a lock in the database: one that is only slow has not shown anything.)
+    let (mut ended, mut blocked) = (false, false);
+    for _ in 0..200 {
+        if tokio::time::timeout(std::time::Duration::from_millis(50), &mut delete).await.is_ok() {
+            ended = true;
+            break;
+        }
+        let at_a_lock = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock')";
+        blocked = sqlx::query_scalar(at_a_lock).bind(deleting_pid).fetch_one(&mut c).await?;
+        if blocked {
+            break;
+        }
+    }
     tx.commit().await?;
     if waited {
         start.await?;
     }
-    if blocked {
+    if !ended {
         delete.await?;
     }
     other.close().await?;
