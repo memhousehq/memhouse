@@ -1543,7 +1543,7 @@ impl PgStore {
     pub(crate) async fn deletion_add(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<DeletionRequest>> {
         // A sum in the database: two executions each add their own count, neither overwrites.
         let row =
-            sqlx::query("UPDATE mh_deletion_request SET deleted = deleted + $3, executions = executions + 1 WHERE tenant = $1 AND id = $2 AND status <> 'completed' RETURNING *")
+            sqlx::query("UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN greatest(deleted, $3) ELSE deleted + $3 END, executions = executions + 1 WHERE tenant = $1 AND id = $2 AND status <> 'completed' RETURNING *")
                 .bind(tenant)
                 .bind(id)
                 .bind(deleted as i64)
