@@ -205,7 +205,8 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    the model's date is another. Words that name no exact time ("a few weeks ago", "about a month
    ago", "last summer") give no date; they stand in the text where the model put one: 'The user
    got a dog ("a few weeks ago", said on 27 May 2023).' A date nobody stated is cut out of the
-   text. Dates in the text are read in the English forms the prompt asks for ("on 27 May 2023",
+   text. A plan that quotes something past ("the game I saw last month") keeps that date in its
+   text only. Dates in the text are read in the English forms the prompt asks for ("on 27 May 2023",
    "in the week of 22 May 2023"); when a refused date stands in another form or language, or the
    sentence needs it, the fact is not stored (its round still is).
    The session date is what a round without a time of its own is read against: in a session

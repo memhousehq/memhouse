@@ -419,13 +419,14 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], said: Option<DateTime<Utc>>,
     let time = |r: &Memory| r.occurred_at.unwrap_or(said);
     let quote = quoted(f, rounds);
     let mut out = Settled::default();
+    let mut about = None;
     if let Some(given) = given {
         out.outcome = Some("unsupported");
         if let Some(q) = quote {
             // The words count from the day they were said, which may not be the fact's.
             let from = rounds.iter().find(|r| plain(crate::engine::user_words(&r.content)).contains(&plain(q))).unwrap_or(&rounds[0]);
             let read = |ahead: bool| dating::resolve(pack(from), q, given, time(from), ahead);
-            let agrees = |r: &Range| r.meets(&given);
+            let agrees = |r: &Range| r.agrees(&given);
             out.outcome = Some("unresolved");
             let (here, other) = (read(plan), read(!plan));
             let found = match here {
@@ -443,6 +444,10 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], said: Option<DateTime<Utc>>,
             };
             if let Some(r) = found {
                 out.outcome = Some(if agrees(&r) { "kept" } else { "corrected" });
+            } else if plan && dating::only_past(pack(from), q, given, time(from)) {
+                // The date of what a plan speaks about: right in its text, but not when it is due.
+                out.outcome = Some("kept");
+                about = Some(given);
             }
         } else if let Some(r) = rounds.iter().find_map(|r| dating::stated(pack(r), crate::engine::user_words(&r.content), given, time(r), plan)) {
             (out.event, out.outcome) = (Some(r), Some("kept"));
@@ -454,7 +459,7 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], said: Option<DateTime<Utc>>,
         let said = dating::named_in(pack(r), words, time(r), false).into_iter().chain(dating::named_in(pack(r), &r.content[words.len()..], time(r), true));
         known.extend(said);
     }
-    known.extend(out.event.into_iter().chain(out.due).map(|r| (r, true)));
+    known.extend(out.event.into_iter().chain(out.due).chain(about).map(|r| (r, true)));
     // A date that was not confirmed stands nowhere, whatever else the user said, unless they
     // said it in full.
     let refused = given.filter(|_| out.outcome != Some("kept"));
@@ -1190,7 +1195,7 @@ mod tests {
         assert_eq!(run("I woke late on Friday this week", f).unwrap().1, "2023-05-26");
         // A day or a month with no year, against the kind of the fact, and a feast that is no
         // plain Friday: not corrected.
-        for (when, date) in [("on the 10th", "2023-04-10"), ("on Black Friday", "2022-11-25"), ("Tuesday, February 28, 2023", "2023-02-27")] {
+        for (when, date) in [("on the 10th", "2023-04-10"), ("on Black Friday", "2023-05-19"), ("Tuesday, February 28, 2023", "2023-02-27")] {
             let f = extracted("The user sold a desk.", "event", when, date);
             assert_eq!(run(&format!("I sold a desk {when}"), f), want("The user sold a desk.", "", ""), "{when}");
         }
@@ -1216,6 +1221,9 @@ mod tests {
         assert_eq!(run("I bought a ring on June 1st", f).unwrap().1, "");
         let f = extracted("The user plans a giveaway on 1 April 2023.", "plan", "on April 1st", "2023-04-01");
         assert_eq!(run("We plan a giveaway on April 1st", f), want("The user plans a giveaway (\"on April 1st\", said on 26 May 2023).", "", ""));
+        // A plan that speaks of something past: its date stands in the text, and is not when it is due.
+        let f = extracted("The user plans to buy the game seen in April 2023.", "plan", "last month", "2023-04");
+        assert_eq!(run("I plan to buy the game I saw last month", f), want("The user plans to buy the game seen in April 2023.", "", ""));
         // The sentence needs the date, and nobody gave it.
         let f = extracted("The wedding is on 27 May 2023.", "event", "", "2023-05-27");
         assert_eq!(run("There is a wedding", f), None);

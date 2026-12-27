@@ -45,6 +45,12 @@ impl Range {
     pub fn meets(&self, other: &Range) -> bool {
         self.start <= other.end && other.start <= self.end
     }
+    /// Whether the extractor's date is this time: it names a week or a weekend by the Monday
+    /// its week begins with.
+    pub fn agrees(&self, given: &Range) -> bool {
+        let by_monday = given.len() == 1 && given.start.weekday() == Weekday::Mon && (2..=7).contains(&self.len());
+        self.meets(given) || (by_monday && Range::week(given.start).holds(self))
+    }
     /// As stored in the metadata: a day, a month, a year, or "first/last".
     pub fn stamp(&self) -> String {
         EventDate { phrase: String::new(), start: self.start, end: self.end }.stamp()
@@ -113,7 +119,9 @@ static LAST_NIGHT: Lazy<Regex> = Lazy::new(|| re(r"\blast night\b"));
 static ON_WEEKDAY: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(?:(last|this past|past|this|this coming|coming|next) )?({WEEKDAY})\b")));
 static WEEKEND: Lazy<Regex> = Lazy::new(|| re(r"\b(last|this past|past|this coming|this|next|the|over the|on the) weekend\b"));
 static AGO_DAYS: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b({COUNT}) (weekend|{WEEKDAY})s? ago\b")));
-static NEXT: Lazy<Regex> = Lazy::new(|| re(r"\bnext (week|month|year)\b"));
+static NEXT: Lazy<Regex> = Lazy::new(|| re(r"\b(?:next|upcoming) (week|month|year)\b"));
+/// The day after the fourth Thursday of November; its sales run for longer.
+static BLACK_FRIDAY: Lazy<Regex> = Lazy::new(|| re(r"\bblack friday\b(?: (sales?|deals?|week|season))?"));
 static IN_UNITS: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(?:in|within) (?:(the next) )?({COUNT}) (day|week|month|year)s?\b")));
 static WITHIN: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(?:the )?(?:next|coming) ({COUNT}) (day|week|month|year)s?\b")));
 
@@ -226,6 +234,14 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         for c in FEAST.captures_iter(&t) {
             let (month, day) = [(2, 14), (12, 31), (1, 1), (12, 24), (12, 25), (10, 31), (3, 17)][(1..8).position(|i| c.get(i).is_some()).unwrap_or(0)];
             named(Some(month), Some(day), None, c.get(0).unwrap());
+        }
+        for c in BLACK_FRIDAY.captures_iter(&t) {
+            let friday = |y: i32| NaiveDate::from_weekday_of_month_opt(y, 11, Weekday::Thu, 4).map(|d| d + days(1));
+            let m = c.get(0).unwrap();
+            for ahead in [false, true] {
+                let day = (0..2).find_map(|i| friday(if ahead { today.year() + i } else { today.year() - i }).filter(|d| if ahead { *d >= today } else { *d <= today }));
+                named(Some(11), day.filter(|_| c.get(1).is_none()).map(|d| d.day()), day.map(|d| d.year()), m);
+            }
         }
         for c in DAY_MONTH.captures_iter(&t).filter(|c| !taken(&c.get(0).unwrap(), &dated)).collect::<Vec<_>>() {
             dated.push((c.get(0).unwrap().start(), c.get(0).unwrap().end()));
@@ -514,12 +530,18 @@ fn readings(pack: &Pack, quote: &str, said: DateTime<Utc>, ahead: bool) -> (Vec<
 /// beyond doubt. Nothing when the words name no exact time or leave a choice.
 pub(crate) fn resolve(pack: &Pack, quote: &str, given: Range, said: DateTime<Utc>, ahead: bool) -> Option<Range> {
     let (all, sure) = readings(pack, quote, said, ahead);
-    let fits = all.iter().filter(|r| r.meets(&given)).min_by_key(|r| r.len());
+    let fits = all.iter().filter(|r| r.agrees(&given)).min_by_key(|r| r.len());
     match (fits, all.as_slice()) {
         (Some(r), _) => Some(*r),
         (None, [only]) if sure => Some(*only),
         _ => None,
     }
+}
+
+/// Whether the words can only mean a time that is past, and it is the one the extractor gave:
+/// "since I saw it last month", quoted for something still planned.
+pub(crate) fn only_past(pack: &Pack, quote: &str, given: Range, said: DateTime<Utc>) -> bool {
+    readings(pack, quote, said, true).0.is_empty() && readings(pack, quote, said, false).0.iter().any(|r| r.agrees(&given))
 }
 
 /// Whether a quotation says something about when, so that it can stand where a date stood.
@@ -715,7 +737,8 @@ mod tests {
             ("last summer", "2022", ""),
             ("the week before last weekend", "2023-05-08", ""),
             ("a week from Friday", "2023-06-02", ""),
-            ("on Black Friday", "2022-11-25", ""),
+            ("on Black Friday", "2022-11-25", "2022-11-25"),
+            ("during the Black Friday sales", "2022-11", "2022-11"),
             ("for the past month", "2023-05-26", ""),
             ("on a Saturday", "2023-05-20", ""),
             ("just", "2023-05-26", ""),
@@ -733,9 +756,15 @@ mod tests {
             ("next month", "2023-06", "2023-06"),
             ("in June", "2023-06", "2023-06"),
             ("yesterday", "2023-05-25", ""),
+            // Named by its Monday, although that day is over.
+            ("this week", "2023-05-22", "2023-05-26/2023-05-28"),
+            ("upcoming week", "2023-05-29", "2023-05-29/2023-06-04"),
         ] {
             assert_eq!(get(quote, given, true), want, "{quote}");
         }
+        let past = |quote: &str, given: &str| only_past(en.default_pack(), quote, range(given), said);
+        assert!(past("last month", "2023-04") && past("May 6th, 2023", "2023-05-06"));
+        assert!(!past("on Thursday", "2023-05-25") && !past("last month", "2023-03"));
         // The packs carry the same rules: counts, vague counts and months.
         let de = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec!["de".into()], default: "de".into(), packs_dir: String::new() }).unwrap();
         let get = |quote: &str, given: &str| resolve(de.default_pack(), quote, range(given), said, false).map(|r| r.stamp()).unwrap_or_default();
