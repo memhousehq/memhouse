@@ -572,6 +572,16 @@ fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
             Ok(mut open) if !open.metadata()?.is_file() => return open.write_all(text.as_bytes()),
             // The file a link leads to, so that the link stays.
             Ok(_) => std::fs::canonicalize(path)?,
+            // A link to a file that is not there yet: the file is made, empty and private, so that
+            // the link leads to it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && path.is_symlink() => {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options.open(path)?;
+                std::fs::canonicalize(path)?
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
             Err(e) => return Err(e),
         };
@@ -611,6 +621,10 @@ mod tests {
         super::write_private(&link, "through the link").unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "through the link");
+        std::fs::remove_file(&old).unwrap();
+        super::write_private(&link, "to a new file").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!((mode(&old), std::fs::read_to_string(&old).unwrap().as_str()), (0o600, "to a new file"));
         super::write_private(std::path::Path::new("/dev/null"), "text").unwrap();
         assert!(!std::fs::metadata("/dev/null").unwrap().is_file());
         // Nothing else is left behind.

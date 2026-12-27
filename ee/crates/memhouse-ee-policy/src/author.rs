@@ -452,7 +452,6 @@ struct Recorded {
     not_expressible: usize,
     unaddressed: usize,
     unexplained: usize,
-    loosens: usize,
 }
 
 /// Why an answer was not accepted.
@@ -477,6 +476,8 @@ struct Built {
     answer: Answer,
     spec: LayerSpec,
     compiled: CompiledPolicy,
+    /// What runs without the candidate, from the read of the layers that it was compiled over.
+    running: CompiledPolicy,
     conflicts: Vec<PolicyConflict>,
 }
 
@@ -919,7 +920,7 @@ impl Layers<'_> {
             at: Utc::now(),
         };
         match built {
-            Ok(b) => cover(&mut draft, &parts, &current, &running, b, &notes),
+            Ok(b) => cover(&mut draft, &parts, &current, b, &notes, &self.engine.cfg.language.enabled),
             Err(refused) => {
                 // No compiling spec: nothing of the text is implemented, and the draft says so.
                 draft.errors = refused.errors.iter().map(|e| shown(e, 600)).collect();
@@ -1013,9 +1014,9 @@ impl Layers<'_> {
             Ok(s) => s,
             Err(e) => return Ok(Err(Refused::of(format!("changes do not form a policy spec: {e}")))),
         };
-        let LayerCheck { compiled, violations, conflicts, .. } = self.layer_check(tenant, &spec, None).await?;
-        Ok(match compiled {
-            Some(compiled) if violations.is_empty() => Ok(Built { answer, spec, compiled, conflicts }),
+        let LayerCheck { compiled, running, violations, conflicts, .. } = self.layer_check(tenant, &spec, None).await?;
+        Ok(match (compiled, running) {
+            (Some(compiled), Some(running)) if violations.is_empty() => Ok(Built { answer, spec, compiled, running, conflicts }),
             _ => Err(Refused { errors: vec![], violations }),
         })
     }
@@ -1058,6 +1059,13 @@ impl Layers<'_> {
                 plural(recorded.unexplained, "changed field"),
             )));
         }
+        // What it loosens is counted against what runs now: the layers above may have changed since
+        // the draft. One that no longer compiles is refused below.
+        let check = self.layer_check(tenant, spec, None).await?;
+        let looser = match (&check.compiled, &check.running) {
+            (Some(new), Some(now)) => diff(&now.policy, &new.policy).iter().filter(|c| loosens(c, &now.policy, &new.policy, &self.engine.cfg.language.enabled)).count(),
+            _ => 0,
+        };
         let by_what = match &recorded.model {
             Some(m) => format!("the model {}", shown(m, 80).replace('\n', " ")),
             _ => "the built-in phrasings (no model)".into(),
@@ -1071,7 +1079,7 @@ impl Layers<'_> {
             recorded.not_expressible,
             recorded.unaddressed,
             plural(recorded.unexplained, "changed field"),
-            if recorded.loosens == 0 { String::new() } else { format!(", {} looser than what ran", plural(recorded.loosens, "setting")) },
+            if looser == 0 { String::new() } else { format!(", {} looser than what runs at the proposal", plural(looser, "setting")) },
             if gaps > 0 { "; gaps accepted by the proposer" } else { "" },
         );
         let note = match note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -1090,7 +1098,7 @@ impl Layers<'_> {
             "not_expressible": recorded.not_expressible,
             "unaddressed": recorded.unaddressed,
             "unexplained": recorded.unexplained,
-            "loosens": recorded.loosens,
+            "loosens": looser,
             "accepted_gaps": gaps > 0,
         });
         let stored = self.propose_from(tenant, spec, by, Some(&note), Some(Origin { detail, base: recorded.base })).await;
@@ -1131,7 +1139,7 @@ impl Layers<'_> {
 
 /// Fill a draft from an accepted answer: the diff, and the coverage of the text, checked here
 /// and not taken from the reader.
-fn cover(draft: &mut PolicyDraft, parts: &[String], current: &LayerSpec, running: &CompiledPolicy, b: Built, notes: &[(String, String)]) {
+fn cover(draft: &mut PolicyDraft, parts: &[String], current: &LayerSpec, b: Built, notes: &[(String, String)], languages: &[String]) {
     let (before, after) = (spec_fields(current), spec_fields(&b.spec));
     // The spec fields the draft changes: set, changed or removed.
     let changed: Vec<DraftField> = before
@@ -1196,8 +1204,9 @@ fn cover(draft: &mut PolicyDraft, parts: &[String], current: &LayerSpec, running
     draft.unexplained = changed.iter().zip(&explained).filter(|(_, e)| !**e).map(|(c, _)| c.clone()).collect();
     draft.not_expressible = b.answer.not_expressible.iter().map(|s| shown(s, SHOWN_CHARS)).collect();
     draft.side_by_side = rows;
-    draft.changes = diff(&running.policy, &b.compiled.policy).into_iter().filter(|c| !c.path.starts_with("spec") && !c.path.starts_with("layers")).collect();
-    draft.loosens = draft.changes.iter().filter(|c| loosens(c, &running.policy, &b.compiled.policy)).cloned().collect();
+    draft.changes = diff(&b.running.policy, &b.compiled.policy).into_iter().filter(|c| !c.path.starts_with("spec") && !c.path.starts_with("layers")).collect();
+    draft.loosens = draft.changes.iter().filter(|c| loosens(c, &b.running.policy, &b.compiled.policy, languages)).cloned().collect();
+    draft.current = b.running.version;
     draft.conflicts = b.conflicts;
     draft.outcome = if changed.is_empty() { DraftOutcome::NoChange } else { DraftOutcome::Drafted };
     draft.candidate = Some(b.compiled.version.clone());

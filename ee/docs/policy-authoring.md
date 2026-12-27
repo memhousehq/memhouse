@@ -127,7 +127,7 @@ or the line). This check is made by MemHouse, not by the model:
 | **`unaddressed`** | nothing accounts for the sentence | **the draft does not implement it.** A gap |
 | **`unexplained`** | the draft changes a field and no accepted rationale names it | **the draft does more than the text says.** A gap |
 | `rejected_rationale` | a rationale quotes words that are not a sentence of the text (a real sentence with other words around it is not one; a few words lifted from a sentence do not count: the quote must be the sentence, or at least half of it), or names something that is not a field | the entry is ignored, so its field becomes unexplained and its sentence unaddressed |
-| `loosens` | a changed governance setting would be looser than what runs now, while still within governance | allowed by the compiler; shown so that a loosening is never a surprise |
+| `loosens` | a changed governance setting would be looser than what runs now, while still within governance; counted again at the proposal, against what runs then, for the proposal's note | allowed by the compiler; shown so that a loosening is never a surprise |
 
 What this check cannot do is judge meaning. A model that pairs a sentence with the wrong
 field, or with the right field and a wrong value, passes it; the side-by-side view exists so

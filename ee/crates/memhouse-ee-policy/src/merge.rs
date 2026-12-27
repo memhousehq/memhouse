@@ -333,21 +333,50 @@ fn looser(path: &str, from: &Value, to: &Value) -> bool {
 }
 
 /// Whether a change of a compiled policy, from `before` to `after`, loosens a setting:
-/// [`looser`], for the two settings whose order needs more than the value.
-pub(crate) fn loosens(c: &PolicyChange, before: &CompiledBody, after: &CompiledBody) -> bool {
+/// [`looser`], for the settings whose order needs more than the value. `languages`: the ones the
+/// server reads, which a policy that names none runs with.
+pub(crate) fn loosens(c: &PolicyChange, before: &CompiledBody, after: &CompiledBody, languages: &[String]) -> bool {
     if let Some(category) = c.path.strip_prefix("redaction.actions.") {
         // Nothing was done with a category that was off, so any action is stricter.
         return before.redaction.categories.iter().any(|x| x == category) && looser(&c.path, &c.from, &c.to);
     }
     if c.path == "retention.scopes" {
-        // A scope without a rule of its own keeps its records as long as their type does.
-        let days = |p: &CompiledBody, r: &RetentionScope| {
-            let own = p.retention.scopes.iter().find(|x| (x.level, &x.value, x.kind) == (r.level, &r.value, r.kind));
-            own.map_or(p.types.of(r.kind).retention_days, |x| x.days)
-        };
-        return before.retention.scopes.iter().chain(&after.retention.scopes).any(|r| kept_longer(days(before, r), days(after, r)));
+        return scopes_keep_longer(before, after);
+    }
+    if c.path == "languages" {
+        let side = |v: &Value| if v.is_null() { json!(languages) } else { v.clone() };
+        return looser("language.enabled", &side(&c.from), &side(&c.to));
     }
     looser(&c.path, &c.from, &c.to)
+}
+
+/// Whether some record can be kept longer under the retention rules of `after` than under those of
+/// `before` (GOV-06). A record is kept by the rule of the most specific level that matches it, or
+/// as long as its type is. So for every two rules, or type, that could be the ones that keep one
+/// record before and after: is there such a record, and is it kept longer?
+fn scopes_keep_longer(before: &CompiledBody, after: &CompiledBody) -> bool {
+    type Rule<'a> = Option<&'a RetentionScope>;
+    let of = |p: &'_ CompiledBody, kind: MemoryKind| p.retention.scopes.iter().filter(|r| r.kind == kind).cloned().collect::<Vec<_>>();
+    // `rule` keeps the record in `rules`, which `other` matches too: no more specific rule of
+    // `rules` has the value the record has at the level of `other`. At every other level the
+    // record can have a value that no rule names.
+    let keeps = |rule: Rule<'_>, rules: &[RetentionScope], other: Rule<'_>| {
+        let hidden = |o: &RetentionScope| rule.is_none_or(|r| o.level < r.level) && rules.iter().any(|x| (x.level, &x.value) == (o.level, &o.value));
+        !other.is_some_and(hidden)
+    };
+    MemoryKind::ALL.into_iter().any(|kind| {
+        let (old, new) = (of(before, kind), of(after, kind));
+        let sides = |rules: &'_ [RetentionScope]| rules.iter().cloned().map(Some).chain([None]).collect::<Vec<_>>();
+        let days = |r: Rule<'_>, p: &CompiledBody| r.map_or(p.types.of(kind).retention_days, |r| r.days);
+        sides(&old).iter().any(|a| {
+            sides(&new).iter().any(|b| {
+                let (a, b) = (a.as_ref(), b.as_ref());
+                // One record has one value at a level.
+                let together = !matches!((a, b), (Some(a), Some(b)) if a.level == b.level && a.value != b.value);
+                together && keeps(a, &old, b) && keeps(b, &new, a) && kept_longer(days(a, before), days(b, after))
+            })
+        })
+    })
 }
 
 /// Whether records are kept longer with `to` days than with `from`; 0 keeps them for ever.
@@ -935,10 +964,12 @@ mod tests {
     /// Settings whose order the values alone do not tell.
     #[test]
     fn a_loosening_is_told_by_the_policies_around_it() {
-        let compiled = |extra: &str| compile(&spec("", extra), &Config::default(), "acme", None).unwrap().policy;
+        let mut cfg = Config::default();
+        cfg.language.enabled = vec!["en".into(), "de".into()];
+        let compiled = |extra: &str| compile(&spec("", extra), &cfg, "acme", None).unwrap().policy;
         let loosened = |a: &str, b: &str| {
             let (a, b) = (compiled(a), compiled(b));
-            diff(&a, &b).iter().filter(|c| loosens(c, &a, &b)).map(|c| c.path.clone()).collect::<Vec<_>>()
+            diff(&a, &b).iter().filter(|c| loosens(c, &a, &b, &cfg.language.enabled)).map(|c| c.path.clone()).collect::<Vec<_>>()
         };
         let scope = |days: u32| format!("[[retention.scopes]]\nlevel = \"user\"\nvalue = \"ada\"\nkind = \"semantic\"\ndays = {days}\n");
         assert_eq!(loosened(&scope(7), &scope(30)), vec!["retention.scopes"]);
@@ -947,6 +978,24 @@ mod tests {
         // Without its rule the scope's records are kept as long as their type's: for ever.
         assert_eq!(loosened(&scope(7), ""), vec!["retention.scopes"]);
         assert!(loosened("", &scope(7)).is_empty());
+        // The rule that kept ada's records of the legal team was the team's, not the type's.
+        let rule = |level: &str, value: &str, days: u32| format!("[[retention.scopes]]\nlevel = \"{level}\"\nvalue = \"{value}\"\nkind = \"semantic\"\ndays = {days}\n");
+        let legal = rule("team", "legal", 7);
+        assert_eq!(loosened(&legal, &format!("{legal}{}", scope(30))), vec!["retention.scopes"]);
+        assert!(loosened(&legal, &format!("{legal}{}", scope(3))).is_empty());
+        // A rule that a more specific one hides keeps nothing that the other does not.
+        let hidden = |days: u32| format!("{}{}", scope(3), rule("user", "bob", days));
+        assert!(loosened(&hidden(30), &hidden(7)).is_empty());
+        assert_eq!(loosened(&hidden(7), &hidden(30)), vec!["retention.scopes"]);
+        // Without ada's rule the team's keeps her records there: longer, and elsewhere for ever.
+        assert_eq!(loosened(&format!("{legal}{}", scope(3)), &legal), vec!["retention.scopes"]);
+
+        // The compiled list of languages; without one, every language the server reads.
+        let all = cfg.language.enabled.clone();
+        let langs = |l: &[String]| format!("[language]\nenabled = {}\n", json!(l));
+        assert_eq!(loosened(&langs(&all[..1]), &langs(&all)), vec!["languages"]);
+        assert_eq!(loosened(&langs(&all[..1]), ""), vec!["languages"]);
+        assert!(loosened("", &langs(&all[..1])).is_empty() && loosened(&langs(&all), "").is_empty() && loosened("", &langs(&all)).is_empty());
 
         // A category that was off is masked from now on, which is stricter; one that was redacted is not.
         let phone = "[redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"phone\"]\n";
