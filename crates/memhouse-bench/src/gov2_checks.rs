@@ -420,10 +420,10 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
     if failed_chain.is_some()
         || resumed_chain.len() != 1
         || !ids_of(&e, chain).await?.is_empty()
-        || !chain_done.as_ref().is_some_and(|d| d.status == DeletionStatus::Completed && d.deleted == 2 && d.certificate.as_ref().is_some_and(|c| c.verified))
+        || !chain_done.as_ref().is_some_and(|d| d.status == DeletionStatus::Completed && d.deleted == 1 && d.certificate.as_ref().is_some_and(|c| c.verified))
     {
         problems.push(format!(
-            "after the release of a hold two promotions down: {} records left (none expected), the request is {:?} with {:?} executions counted (completed, 2)",
+            "after the release of a hold two promotions down: {} records left (none expected), the request is {:?} with {:?} counted (completed, 1: the record it names)",
             ids_of(&e, chain).await?.len(),
             chain_done.as_ref().map(|d| d.status),
             chain_done.as_ref().map(|d| d.deleted)
@@ -661,9 +661,32 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
     e.store.erase_for(T, Erase::Record(root), "dpo", &step).await?;
     let refused = completion_refused(&e, d.id, 1).await?;
     e.hold_release(T, hold.id, "counsel").await?;
-    let status = e.deletion(T, d.id).await?.status;
-    if !refused || status != DeletionStatus::Completed || e.store.get(T, below_id).await?.is_some() {
-        problems.push(format!("a request an earlier version left open: its completion before the hold ended was refused {refused}, afterwards it is {status:?}"));
+    let done = e.deletion(T, d.id).await?;
+    let (status, counts) = (done.status, done.certificate.as_ref().map(|c| c.records_deleted));
+    if !refused || status != DeletionStatus::Completed || counts != Some(1) || e.store.get(T, below_id).await?.is_some() {
+        problems.push(format!(
+            "a request an earlier version left open: its completion before the hold ended was refused {refused}, afterwards it is {status:?} with {counts:?} records certified (1)"
+        ));
+    }
+    // A forget by id counts one, also when what a hold kept below the record goes in a later pass.
+    let root = record(&t, "in:passes", MemoryKind::Semantic, words("in-passes", 0), 0, |_| {});
+    let root_id = root.memory.id;
+    let below = record(&t, "in:passes", MemoryKind::Semantic, words("in-passes", 1), 0, |m| {
+        (m.source, m.metadata) = ("passes-matter".into(), json!({ "promoted_from": [root_id.to_string()] }));
+    });
+    e.store.insert(&[root, below]).await?;
+    let hold = e.hold_place(T, "source", "passes-matter", "matter 2026-49", "counsel").await?;
+    let cut = e.forget_by(forget(|r| r.id = Some(root_id))).await?;
+    let Some(request) = cut.deletion_id else { anyhow::bail!("a forget by id answered without a deletion id") };
+    e.hold_release(T, hold.id, "counsel").await?;
+    let done = e.deletion(T, request).await?;
+    let counts = done.certificate.as_ref().map(|c| c.records_deleted);
+    let left = ids_of(&e, "in:passes").await?.len();
+    if (cut.deleted, cut.held, done.status, done.deleted, counts, left) != (1, 1, DeletionStatus::Completed, 1, Some(1), 0) {
+        problems.push(format!(
+            "a forget by id in two passes: ({}, {}) deleted and held first (1, 1), then {:?} with {} counted (1), {counts:?} certified (1) and {left} records left (0)",
+            cut.deleted, cut.held, done.status, done.deleted
+        ));
     }
     verdict(
         problems,

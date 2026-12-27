@@ -333,8 +333,9 @@ pub struct DeletionStep<'a> {
 /// What such an erasure did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Erasure {
-    /// What was added to the request's count, in the erasure's own transaction. A forget by
-    /// id counts one, whatever went with the record; one by user, agent or source counts
+    /// What was counted for the request, in the erasure's own transaction. A forget by
+    /// id counts one, whatever went with the record and in however many passes (the request's
+    /// own count stays one); one by user, agent or source counts
     /// the records it matches and those that were pending for it; the others count all.
     pub deleted: u64,
     /// Whether nothing of the tenant is left ([`TenantErasure::complete`]); true for the others.
