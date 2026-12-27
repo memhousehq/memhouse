@@ -272,9 +272,11 @@ impl SqliteStore {
                 LEDGER_KEPT => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
                     let row: KeptRow = e.detail_as()?;
+                    // (Only of a record the backup has: a note stands for one that is there.)
                     exec(
                         &tx,
-                        "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) \
+                         SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?3)",
                         params![e.tenant, row.request.to_string(), id.to_string(), row.root.to_string(), us(e.at)],
                     )?;
                     0

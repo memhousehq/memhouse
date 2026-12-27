@@ -600,13 +600,13 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         }
         // A process that saw nothing held any more (a hold was released and another placed
         // meanwhile, or it is of a version that knows no noted records) can't complete it.
-        let early = memhouse_core::governance::DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), held: 0, ..state.clone() };
-        let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.early".into(), subject: None, memory_id: None, detail: json!({}) };
-        e.store.deletion_record(&early, &entry).await?;
-        let after = e.deletion(T, request).await?;
-        let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.early");
-        if after.status != DeletionStatus::Held || said || e.deletion_pending(T, request, 10).await?.len() != 3 {
-            problems.push(format!("by {scope}: completed with 3 noted records still there, it is {:?} (held), the event written: {said}", after.status));
+        if !completion_refused(&e, request, 3).await? {
+            problems.push(format!("by {scope}: completed with 3 held records noted"));
+        }
+        // One noted record goes another way, and an import brings another record under its id: that
+        // one is nothing the request reached.
+        if scope == "source" {
+            reused_id(&e, &t, &mut problems).await?;
         }
         // One of the two holds is released: what the other keeps stays, and the request with it.
         let (_, resumed, failed) = e.hold_release(T, h_first.id, "counsel").await?;
@@ -624,6 +624,10 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         // The other is released while nobody carries deletions out: the next retention pass does.
         let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
         e.store.legal_hold_release(T, h_second.id, "counsel", &entry).await?;
+        // The noted record blocks the completion while it is there, not only while it is held.
+        if !completion_refused(&e, request, 1).await? {
+            problems.push(format!("by {scope}: completed with a noted record that no hold keeps still there"));
+        }
         let pass = e.retention_run(Default::default()).await?;
         let done = e.deletion(T, request).await?;
         let left = ids_of(&e, &subject).await?;
@@ -648,6 +652,48 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         format!("3 forgets, each with 3 held records below the one it matches → {erased} of 12 records erased and counted"),
         "each held record was noted with its hold, stayed while a hold kept it, and went with its request when the last hold was released; an unrelated record of the subject stayed",
     )
+}
+
+/// Whether the store refuses to complete a request, and says nothing of it in the audit log.
+async fn completion_refused(e: &Engine, request: Uuid, noted: usize) -> anyhow::Result<bool> {
+    let state = e.deletion(T, request).await?;
+    let early = memhouse_core::governance::DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), held: 0, ..state.clone() };
+    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.early".into(), subject: None, memory_id: None, detail: json!({}) };
+    e.store.deletion_record(&early, &entry).await?;
+    let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.early");
+    Ok(e.deletion(T, request).await?.status == state.status && !said && e.deletion_pending(T, request, 10).await?.len() == noted)
+}
+
+/// Two held records are noted under a request. One goes by a forget of its own, and another record
+/// is written under its id: the request leaves that one alone.
+async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let subject = "below:reused";
+    let top = record(t, subject, MemoryKind::Episodic, words("reused", 0), 0, |m| m.source = "reused:gone".into());
+    let from = json!({ "promoted_from": [top.memory.id.to_string()] });
+    let own = record(t, subject, MemoryKind::Semantic, words("reused", 1), 0, |m| (m.source, m.metadata) = ("reused-matter-1".into(), from.clone()));
+    let other = record(t, subject, MemoryKind::Semantic, words("reused", 2), 0, |m| (m.source, m.metadata) = ("reused-matter-2".into(), from.clone()));
+    let (own_id, other_id) = (own.memory.id, other.memory.id);
+    e.store.insert(&[top, own, other]).await?;
+    let h_own = e.hold_place(T, "source", "reused-matter-1", "matter 2026-43", "counsel").await?;
+    let h_other = e.hold_place(T, "source", "reused-matter-2", "matter 2026-44", "counsel").await?;
+    let Some(request) = e.forget_by(forget(|r| r.source = Some("reused:gone".into()))).await?.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+    e.store.legal_hold_release(T, h_own.id, "counsel", &entry).await?;
+    e.store.delete(T, own_id, "bench").await?;
+    e.store.insert(&[record(t, subject, MemoryKind::Semantic, words("reused", 3), 0, |m| m.id = own_id)]).await?;
+    e.hold_release(T, h_other.id, "counsel").await?;
+    let left = ids_of(e, subject).await?;
+    let state = e.deletion(T, request).await?;
+    if left != HashSet::from([own_id]) || (state.status, state.deleted) != (DeletionStatus::Completed, 2) || left.contains(&other_id) {
+        problems.push(format!(
+            "another record under the id of one that was noted and had gone: there {}, {} records left (1), the request {:?} with {} deleted (completed, 2)",
+            left.contains(&own_id),
+            left.len(),
+            state.status,
+            state.deleted
+        ));
+    }
+    Ok(())
 }
 
 /// TR-WF-01: the count is part of the erasure. Each request is left as a process that died
@@ -726,6 +772,9 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
             problems.push(format!("by {}: a late execution of the completed request was refused: {refused}; the record written since is gone or was not refused", scope.as_str()));
         }
         e.store.delete(T, late_id, "bench").await?;
+    }
+    if !e.is_lite() {
+        crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
     }
     verdict(
         problems,

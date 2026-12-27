@@ -1029,9 +1029,10 @@ pub trait Store: Send + Sync {
     /// Erase for a deletion request (G39): the erasure of `delete`, `delete_subject` or
     /// `erase_tenant`, which in the same transaction adds what it removed to the request's
     /// count and notes under the request what a legal hold kept below it. A forget by id takes the
-    /// record out of the store's own intake queue in that transaction too. An error, having
-    /// erased nothing, once the request is completed: what matches it now was written since, and
-    /// an execution that comes late must not take it. None, having done nothing, from a store that has no such erasure: the caller then uses the plain one.
+    /// record out of the store's own intake queue in that transaction too. An error, having erased
+    /// nothing, once the request is completed: what matches it now was written since, and an
+    /// execution that comes late must not take it. None, having done nothing, from a store that has
+    /// no such erasure: the caller then uses the plain one.
     async fn erase_for(
         &self,
         _tenant: &str,

@@ -4324,6 +4324,12 @@ hosted checks; what changed:
     (`memhouse deletion pending <id>`).
   - The certificate's count is added in the transaction of each erasure (`Store::erase_for`; a store
     without it keeps the earlier path).
+  - From the review: a note goes with its record, so another record that an import brings under the same
+    id is not taken; the store completes no request while a noted record is there, held or not
+    (on Postgres a trigger, which binds a process of an earlier version too); and every transaction
+    that erases for a request locks its row first and stops if it is completed. So a completion and an
+    erasure take turns, and an execution that lost its lease long ago can't erase what was written since.
+    The lease alone could not promise that.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete
@@ -4341,11 +4347,10 @@ hosted checks; what changed:
     without them, and made a month's partition without them. Then every row could be read through the
     table, or the month's by the partition's name. Both now follow the table, not the option. The
     check fails without the fix.
-  - Fencing: not by the lease but by the request. Every transaction that erases for a request locks its
-    row and stops if it is completed, so an execution that lost its lease long ago can't take what was
-    written since. While the request is open a late step does no harm: it erases what was asked for, and
-    counts it in the same transaction. One step is only checked just before it, not within: the removal of
-    queued writes by source, user or agent. (A tenant's clean-up already answers whether it is complete.)
+  - Lease fencing in the deletes is settled by the request's own row (see the review above): while the
+    request is open a late step does no harm, since it erases what was asked for and counts it in the
+    same transaction. One step is only checked just before it, not within: the removal of queued
+    writes by source, user or agent. (A tenant's clean-up already answers whether it is complete.)
   - Before the goal is closed: guard tier 1, on the machine with the benchmark data.
 
 ### Stage F — Regulated

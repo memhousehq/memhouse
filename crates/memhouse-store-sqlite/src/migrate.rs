@@ -546,7 +546,7 @@ mod tests {
             let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
             Connection::open(&path).unwrap().execute(held, [id.to_string()]).unwrap();
         }
-        Connection::open(&path).unwrap().execute_batch("DROP TABLE mh_deletion_pending; DROP INDEX mh_deletion_ledger_request_idx; ALTER TABLE mh_deletion_ledger DROP COLUMN detail; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';").unwrap();
+        Connection::open(&path).unwrap().execute_batch("DROP TRIGGER mh_memory_pending_ad; DROP TABLE mh_deletion_pending; DROP INDEX mh_deletion_ledger_request_idx; ALTER TABLE mh_deletion_ledger DROP COLUMN detail; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';").unwrap();
         let store = SqliteStore::open(&path, "").unwrap();
         store.migrate(4, EMBEDDER).await.unwrap();
         assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
