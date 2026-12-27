@@ -552,8 +552,8 @@ path from 0.x data other than export and import.
   records with their holds.
   - A certificate's `records_deleted` is counted in the transaction of each erasure: a process that
     dies before the certificate no longer leaves it too low.
-  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, each with a
-    default that keeps the earlier behaviour.
+  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, and
+    `IntakeQueue::discard_for`, each with a default that keeps the earlier behaviour.
   - A restore keeps such deletions too (schema version 19): the deletion ledger carries a delayed request
     with the holds it may wait for, and what they keep; and a record that was forgotten while it was only
     queued no longer comes back with a backup taken before that. An older build refuses a ledger with the
