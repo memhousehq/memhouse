@@ -271,6 +271,7 @@ BEGIN
     SELECT m.tenant, right(NEW.key, 36)::uuid, m.id
       FROM jsonb_array_elements_text(NEW.value::jsonb) AS t(id) JOIN mh_memory m ON m.id = t.id::uuid
      WHERE m.tenant = substr(NEW.key, 21, length(NEW.key) - 57)
+     FOR KEY SHARE OF m
     ON CONFLICT (root_id, memory_id) DO NOTHING;
   RETURN NULL;
 END $$;
@@ -294,7 +295,8 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- between, and leaves only the rest in the list). A record that names none of these may be another
 -- one, and an erasure can't be undone: it is not erased with the root, and the list stays as it is
 -- and is named at every start, until an operator has looked: forgotten by its id, the record is
--- gone, and so is the list at the next start.
+-- gone, and so is the list at the next start. (The records are locked: one that is being deleted
+-- meanwhile is waited for, or waits, and its trigger then finds the row written here.)
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
 WITH k AS MATERIALIZED (
@@ -311,6 +313,7 @@ INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
          OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at <= l.at
                      WHERE l.tenant = k.tenant AND l.memory_id::text = named.id AND r.memory_id = k.root_id))
      AND NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id AND l.scope <> 'kept')
+  FOR KEY SHARE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
 DO $$
 DECLARE l record; e uuid; open boolean;
@@ -320,8 +323,7 @@ BEGIN
     FOR e IN
       SELECT m.id FROM jsonb_array_elements_text(l.value::jsonb) AS t(id) JOIN mh_memory m ON m.tenant = l.tenant AND m.id = t.id::uuid
        WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_kept k WHERE k.root_id = l.root_id AND k.memory_id = m.id)
-         AND NOT EXISTS (SELECT 1 FROM mh_deletion_ledger d WHERE d.tenant = l.tenant AND d.memory_id = m.id AND d.scope <> 'kept')
-    LOOP
+     LOOP
       open := true;
       RAISE WARNING 'record % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it; forget it by its id if it should go', e, l.root_id;
     END LOOP;
@@ -376,6 +378,13 @@ BEGIN
   IF EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id
               WHERE p.tenant = NEW.tenant AND p.request_id = NEW.id)
      OR (NEW.certificate ->> 'records_deleted')::bigint < NEW.deleted OR (NEW.certificate ->> 'executions')::bigint < NEW.executions THEN
+    RETURN NULL;
+  END IF;
+  -- What an earlier version left below the record a forget by id names has no note under the request,
+  -- only its link to that record: a process of that version does not read the link once its own list
+  -- has been taken over, and must not call the request done.
+  IF NEW.scope = 'record' AND EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+                                       WHERE k.tenant = NEW.tenant AND k.root_id = NEW.value::uuid) THEN
     RETURN NULL;
   END IF;
   RETURN NEW;
@@ -1566,7 +1575,7 @@ impl PgStore {
     /// Add what an erasure removed to its request, in the erasure's transaction.
     pub(crate) async fn deletion_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, n: u64) -> anyhow::Result<()> {
         if n > 0 {
-            sqlx::query("UPDATE mh_deletion_request SET deleted = deleted + $3 WHERE tenant = $1 AND id = $2 AND status <> 'completed'")
+            sqlx::query("UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN greatest(deleted, $3) ELSE deleted + $3 END WHERE tenant = $1 AND id = $2 AND status <> 'completed'")
                 .bind(tenant)
                 .bind(request)
                 .bind(n as i64)
@@ -1691,7 +1700,7 @@ impl PgStore {
     pub(crate) async fn deletion_add(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<DeletionRequest>> {
         // A sum in the database: two executions each add their own count, neither overwrites.
         let row =
-            sqlx::query("UPDATE mh_deletion_request SET deleted = deleted + $3, executions = executions + 1 WHERE tenant = $1 AND id = $2 AND status <> 'completed' RETURNING *")
+            sqlx::query("UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN greatest(deleted, $3) ELSE deleted + $3 END, executions = executions + 1 WHERE tenant = $1 AND id = $2 AND status <> 'completed' RETURNING *")
                 .bind(tenant)
                 .bind(id)
                 .bind(deleted as i64)
