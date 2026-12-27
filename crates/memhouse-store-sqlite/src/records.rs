@@ -107,6 +107,50 @@ pub(crate) fn index_sources(c: &Connection, tenant: &str, id: &str, metadata: &s
             exec(c, "INSERT OR IGNORE INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, ?2, ?3, ?4)", params![id, tenant, source, via])?;
         }
     }
+    inherit_notes(c, tenant, id)
+}
+
+/// What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
+/// with it what names it already (an import brings records in any order). Another erasure may take the
+/// noted record while a hold keeps the new one: the note goes with its record, and the request would
+/// then be completed with the new one still there (GOV-09). Not a trigger on the links: a migration
+/// writes those of `mh_deletion_kept` as they were, and nothing is to follow from them.
+fn inherit_notes(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<()> {
+    let noted = first(
+        c,
+        "SELECT EXISTS (SELECT 1 FROM mh_source_ref r JOIN mh_deletion_pending p ON p.memory_id = r.source_id AND p.tenant = r.tenant WHERE r.memory_id = ?1 AND r.tenant = ?2) \
+             OR EXISTS (SELECT 1 FROM mh_source_ref r JOIN mh_deletion_kept k ON k.memory_id = r.source_id AND k.tenant = r.tenant WHERE r.memory_id = ?1 AND r.tenant = ?2 AND r.via = 'promoted')",
+        [id, tenant],
+        |r| Ok(r.get::<_, bool>(0)?),
+    )?;
+    if noted != Some(true) {
+        return Ok(());
+    }
+    let below = |promoted: &str| {
+        format!(
+            "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT r.memory_id FROM below b JOIN mh_source_ref r ON r.tenant = ?2 AND r.source_id = b.id {promoted}), \
+             named(id) AS (SELECT DISTINCT r.source_id FROM mh_source_ref r WHERE r.memory_id = ?1 AND r.tenant = ?2 {promoted})"
+        )
+    };
+    exec(
+        c,
+        &format!(
+            "{} INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) \
+             SELECT p.tenant, p.request_id, b.id, p.root_id, p.noted_at FROM below b JOIN named n JOIN mh_deletion_pending p ON p.memory_id = n.id AND p.tenant = ?2 WHERE p.memory_id <> b.id",
+            below("")
+        ),
+        [id, tenant],
+    )?;
+    exec(
+        c,
+        &format!(
+            "{} INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id, undecided) \
+             SELECT k.tenant, k.root_id, b.id, k.undecided FROM below b JOIN named n JOIN mh_deletion_kept k ON k.memory_id = n.id AND k.tenant = ?2 \
+              WHERE k.memory_id <> b.id AND k.root_id <> b.id ORDER BY k.undecided",
+            below("AND r.via = 'promoted'")
+        ),
+        [id, tenant],
+    )?;
     Ok(())
 }
 
@@ -449,7 +493,7 @@ impl SqliteStore {
             (level, counted) = (next, counted + n);
         }
         // Also those that name this record themselves: what is promoted from one of them later has no
-        // other way to it (`mh_source_ref_pending_ai`).
+        // other way to it (`inherit_notes`).
         for below in &kept {
             // Found by its links just now, so there is nothing left to decide.
             exec(c, "DELETE FROM mh_deletion_kept WHERE root_id = ?1 AND memory_id = ?2 AND undecided <> 0", params![ids, below.to_string()])?;

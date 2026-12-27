@@ -224,6 +224,74 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
     Ok(())
 }
 
+/// A record promoted from a noted one is being written when an erasure takes the noted one, by the
+/// subject or for the request itself: the erasure waits, so that the request is not completed between the
+/// two, before the notes of the new record can be seen.
+pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let (mut writing, mut watch) = (sqlx::PgConnection::connect(url).await?, sqlx::PgConnection::connect(url).await?);
+    for by_subject in [true, false] {
+        let name = format!("writes-{by_subject}");
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+        let first = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| m.source = format!("{name}:gone"));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let noted = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| (m.source, m.metadata) = (format!("{name}:one"), from(first.memory.id)));
+        let new = record(t, &format!("{name}-other"), MemoryKind::Semantic, words(&name, 2), 0, |m| m.source = format!("{name}:two"));
+        let (noted_id, new_id) = (noted.memory.id, new.memory.id);
+        e.store.insert(&[first, noted, new]).await?;
+        let one = e.hold_place(T, "source", &format!("{name}:one"), "matter 2026-48", "counsel").await?;
+        let two = e.hold_place(T, "source", &format!("{name}:two"), "matter 2026-49", "counsel").await?;
+        let asked = ForgetRequest { tenant: Some(T.into()), source: Some(format!("{name}:gone")), actor: Some("dpo".into()), ..Default::default() };
+        let Some(request) = e.forget_by(asked).await?.deletion_id else { anyhow::bail!("a forget by source answered without a deletion id") };
+        e.store.legal_hold_release(T, one.id, "counsel", &entry).await?;
+        let mut tx = writing.begin().await?;
+        sqlx::query("UPDATE mh_memory SET metadata = $2 WHERE id = $1").bind(new_id).bind(from(noted_id)).execute(&mut *tx).await?;
+        let erase = async {
+            if by_subject {
+                e.store.delete_subject(T, &name, "bench", true).await.map(|_| ())
+            } else {
+                e.resume_deletions_all(T).await.map(|_| ())
+            }
+        };
+        tokio::pin!(erase);
+        let (mut ended, mut blocked) = (false, false);
+        for _ in 0..200 {
+            if tokio::time::timeout(std::time::Duration::from_millis(50), &mut erase).await.is_ok() {
+                ended = true;
+                break;
+            }
+            let at_a_lock =
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%mh_memory%')";
+            blocked = sqlx::query_scalar(at_a_lock).fetch_one(&mut watch).await?;
+            if blocked {
+                break;
+            }
+        }
+        let early = sqlx::query("UPDATE mh_deletion_request SET status = 'completed' WHERE id = $1").bind(request);
+        let early = if ended { early.execute(&mut watch).await?.rows_affected() } else { 0 };
+        tx.commit().await?;
+        if !ended {
+            erase.await?;
+        }
+        let there = (e.store.get(T, noted_id).await?.is_some(), e.store.get(T, new_id).await?.is_some());
+        let pending: Vec<Uuid> = e.deletion_pending(T, request, 10).await?.iter().map(|p| p.memory_id).collect();
+        let status = e.deletion(T, request).await?.status;
+        if !blocked || early != 0 || there != (false, true) || pending != [new_id] || status == DeletionStatus::Completed {
+            problems.push(format!(
+                "a record written from a noted one while that is erased (by subject: {by_subject}): the erasure waited {blocked}, completed early {early} times (0), the two are there {there:?} ((false, true)), {} noted (the new one), the request is {status:?}",
+                pending.len()
+            ));
+        }
+        e.hold_release(T, two.id, "counsel").await?;
+        if e.deletion(T, request).await?.status != DeletionStatus::Completed || e.store.get(T, new_id).await?.is_some() {
+            problems.push(format!("the request (by subject: {by_subject}) did not reach the new record once its hold was released"));
+        }
+    }
+    writing.close().await?;
+    watch.close().await?;
+    Ok(())
+}
+
 /// A hold is not released in the middle of an erasure. A process of an earlier version does not
 /// wait for that; then the record goes, and no row stays that would lead to another with its id.
 pub(crate) async fn hold_ends_during_an_erasure(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {

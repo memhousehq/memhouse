@@ -462,6 +462,23 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
     Ok(rep)
 }
 
+/// Writes the ids a record names as its sources the way the stores write ids. A cascade looks for
+/// them as text, so one in capitals would not be found (GOV-09).
+fn canonical_links(metadata: &mut serde_json::Value) {
+    for key in ["source_ids", "promoted_from"] {
+        let Some(link) = metadata.get_mut(key) else { continue };
+        let names = match link {
+            serde_json::Value::Array(names) => names.as_mut_slice(),
+            name => std::slice::from_mut(name),
+        };
+        for name in names {
+            if let Some(id) = name.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+                *name = id.to_string().into();
+            }
+        }
+    }
+}
+
 async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportReport) -> anyhow::Result<()> {
     if recs.is_empty() {
         return Ok(());
@@ -489,6 +506,7 @@ async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportRe
         .zip(vecs)
         .map(|(mut record, v)| {
             record.alt_hash = None;
+            canonical_links(&mut record.metadata);
             ImportRow { record, embedding: Some(v), alt: None }
         })
         .collect();
@@ -505,6 +523,15 @@ async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_are_written_as_ids_are() {
+        let id = "3F2504E0-4F89-41D3-9A0C-0305E82C3301";
+        let mut m = serde_json::json!({ "promoted_from": [id, "An-Origin", 7], "source_ids": id, "note": id });
+        canonical_links(&mut m);
+        let low = id.to_lowercase();
+        assert_eq!(m, serde_json::json!({ "promoted_from": [low, "An-Origin", 7], "source_ids": low, "note": id }));
+    }
 
     fn vectors_dir() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../memory-format/vectors")

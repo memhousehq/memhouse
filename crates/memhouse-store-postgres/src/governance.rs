@@ -379,24 +379,47 @@ CREATE OR REPLACE FUNCTION mh_memory_links(link jsonb) RETURNS SETOF uuid LANGUA
       WHEN 'object' THEN (SELECT coalesce(jsonb_agg(key), '[]') FROM jsonb_object_keys(link) AS key)
       WHEN 'string' THEN jsonb_build_array(link)
       ELSE '[]' END) AS named(id)
-   WHERE named.id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+   WHERE named.id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
 $$;
--- What is derived or promoted from a noted record comes under the same notes, whoever writes it.
--- Another erasure may take the noted record while a hold keeps the new one: the note goes with its
--- record, and the request would then be completed with the new one still there (GOV-09).
+-- What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
+-- with it what names it already (an import brings records in any order). Another erasure may take the
+-- noted record while a hold keeps the new one: the note goes with its record, and the request would
+-- then be completed with the new one still there (GOV-09).
 CREATE OR REPLACE FUNCTION mh_memory_pending_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  promoted uuid[] := ARRAY(SELECT mh_memory_links(NEW.metadata -> 'promoted_from'));
+  sources uuid[] := promoted || ARRAY(SELECT mh_memory_links(NEW.metadata -> 'source_ids'));
+  scope text := coalesce(current_setting('memhouse.scope', true), '');
 BEGIN
+  IF NOT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = NEW.tenant AND memory_id = ANY(sources))
+     AND NOT EXISTS (SELECT 1 FROM mh_deletion_kept WHERE tenant = NEW.tenant AND memory_id = ANY(promoted)) THEN
+    RETURN NULL;
+  END IF;
+  -- A source may be of another subject than the one row-level security narrows this session to.
+  PERFORM set_config('memhouse.scope', 'service', true);
+  -- An erasure of a source waits until this transaction ends, and then no completion misses the new
+  -- notes. One that was first has taken the source and its notes: there is nothing left to copy.
+  PERFORM 1 FROM mh_memory WHERE tenant = NEW.tenant AND id = ANY(sources) ORDER BY id FOR KEY SHARE;
+  WITH RECURSIVE below(id) AS (
+    SELECT NEW.id
+    UNION
+    SELECT m.id FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND (m.metadata -> 'source_ids' ? b.id::text OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.id::text)))
   INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at)
-    SELECT p.tenant, p.request_id, NEW.id, p.root_id, p.noted_at FROM mh_deletion_pending p
-     WHERE p.tenant = NEW.tenant AND p.memory_id <> NEW.id
-       AND p.memory_id IN (SELECT mh_memory_links(NEW.metadata -> 'source_ids') UNION SELECT mh_memory_links(NEW.metadata -> 'promoted_from'))
+    SELECT p.tenant, p.request_id, m.id, p.root_id, p.noted_at FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
+      JOIN mh_deletion_pending p ON p.tenant = NEW.tenant AND p.memory_id = ANY(sources) AND p.memory_id <> m.id
+    FOR KEY SHARE OF m
     ON CONFLICT (request_id, memory_id) DO NOTHING;
+  WITH RECURSIVE below(id) AS (
+    SELECT NEW.id
+    UNION
+    SELECT m.id FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.id::text)
   INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
-    SELECT k.tenant, k.root_id, NEW.id, k.undecided FROM mh_deletion_kept k
-     WHERE k.tenant = NEW.tenant AND k.memory_id <> NEW.id AND k.root_id <> NEW.id
-       AND k.memory_id IN (SELECT mh_memory_links(NEW.metadata -> 'promoted_from'))
+    SELECT k.tenant, k.root_id, m.id, k.undecided FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
+      JOIN mh_deletion_kept k ON k.tenant = NEW.tenant AND k.memory_id = ANY(promoted) AND k.memory_id <> m.id AND k.root_id <> m.id
      ORDER BY k.undecided
+    FOR KEY SHARE OF m
     ON CONFLICT (root_id, memory_id) DO NOTHING;
+  PERFORM set_config('memhouse.scope', scope, true);
   RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER mh_memory_pending_ai AFTER INSERT OR UPDATE OF metadata ON mh_memory

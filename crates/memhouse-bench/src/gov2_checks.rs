@@ -632,7 +632,7 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         }
         erased += done.deleted;
     }
-    // While a hold keeps the noted record, one more is promoted from it, under a hold of its own. The
+    // While a hold keeps the noted record, one more is promoted from it, under a hold of its own, and has one below it. The
     // noted one then goes another way, with its note: the new one stays within reach of the request, or
     // of a forget by the id of the first record where no request asked.
     for by_request in [true, false] {
@@ -645,6 +645,9 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         let noted_id = noted.memory.id;
         let later = record(&t, &subject, MemoryKind::Procedural, words("later", 2), 0, |m| (m.source, m.metadata) = (new.clone(), from(noted_id)));
         let later_id = later.memory.id;
+        // And one below that, which is there first: an import brings records in any order.
+        let last = record(&t, &subject, MemoryKind::Procedural, words("later", 3), 0, |m| (m.source, m.metadata) = (new.clone(), from(later_id)));
+        let last_id = last.memory.id;
         e.store.insert(&[first, noted]).await?;
         let h_old = e.hold_place(T, "source", &old, "matter 2026-45", "counsel").await?;
         let h_new = e.hold_place(T, "source", &new, "matter 2026-46", "counsel").await?;
@@ -654,13 +657,14 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             e.store.delete(T, first_id, "bench").await?;
             None
         };
+        e.store.insert(&[last]).await?;
         e.store.insert(&[later]).await?;
         let entry = |a: &str| memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: a.into(), subject: None, memory_id: None, detail: json!({}) };
         e.store.legal_hold_release(T, h_old.id, "counsel", &entry("hold.release")).await?;
         e.store.delete(T, noted_id, "bench").await?;
         let left = ids_of(&e, &subject).await?;
         let refused = match request {
-            Some(id) => completion_refused(&e, id, 1).await?,
+            Some(id) => completion_refused(&e, id, 2).await?,
             None => true,
         };
         e.store.legal_hold_release(T, h_new.id, "counsel", &entry("hold.release")).await?;
@@ -674,9 +678,9 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             None => true,
         };
         let after = ids_of(&e, &subject).await?;
-        if by_request != request.is_some() || left != HashSet::from([later_id]) || !refused || !after.is_empty() || !done {
+        if by_request != request.is_some() || left != HashSet::from([later_id, last_id]) || !refused || !after.is_empty() || !done {
             problems.push(format!(
-                "a record promoted from a noted one that then went another way (request: {by_request}): {} left under its hold (1), completion refused {refused}; released, {} left (0), completed {done}",
+                "a record promoted from a noted one that then went another way (request: {by_request}): {} left under their hold (2), completion refused {refused}; released, {} left (0), completed {done}",
                 left.len(),
                 after.len()
             ));
@@ -958,6 +962,7 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
     }
     if !e.is_lite() {
         crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::a_new_descendant_and_an_erasure_take_turns(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::hold_ends_during_an_erasure(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;
     }
