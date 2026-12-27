@@ -551,7 +551,8 @@ path from 0.x data other than export and import.
   Before, only a forget by record came back for it. `memhouse deletion pending <id>` lists such
   records with their holds.
   - A certificate's `records_deleted` is counted in the transaction of each erasure: a process that
-    dies before the certificate no longer leaves it too low.
+    dies before the certificate no longer leaves it too low. A forget by record counts one, the record
+    it names, also when a hold delays what lies below it to a later pass (it counted one per pass).
   - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, and
     `IntakeQueue::discard_for`, each with a default that keeps the earlier behaviour.
   - A restore keeps such deletions too (schema version 19): the deletion ledger carries a delayed request

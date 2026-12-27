@@ -379,7 +379,7 @@ impl SqliteStore {
         // A sum in the database: two executions each add their own count, neither overwrites.
         exec(
             &self.conn(),
-            "UPDATE mh_deletion_request SET deleted = deleted + ?3, executions = executions + 1 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
+            "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END, executions = executions + 1 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
             params![tenant, id.to_string(), deleted as i64],
         )?;
         self.deletion_one(tenant, id)
@@ -441,7 +441,7 @@ impl SqliteStore {
         if done.deleted > 0 {
             exec(
                 &tx,
-                "UPDATE mh_deletion_request SET deleted = deleted + ?3 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
+                "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
                 params![tenant, step.request.to_string(), done.deleted as i64],
             )?;
         }

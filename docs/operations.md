@@ -1016,7 +1016,8 @@ set the first limits after the last old process has stopped.
 An old process notes no held record below one it erases (schema 18 and later), and it also carries
 open deletions on: when a hold is released through it, and in its retention pass. So while a legal
 hold is active, or a deletion request is open (`memhouse deletion list`), stop every old process
-before the first new one starts, instead of rolling.
+before the first new one starts, instead of rolling. While old and new processes run side by side,
+place no hold and forget nothing.
 On Postgres that start also takes over which records a hold kept below an erased one (kept as lists of
 ids before), in one transaction with the new schema version: an upgrade that is interrupted leaves the
 lists where the old version finds them. A list that an old process writes after that is taken over as it
