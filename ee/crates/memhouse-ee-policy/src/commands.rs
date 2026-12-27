@@ -13,13 +13,13 @@
 
 use crate::dry_run::PolicyDryRunSummary;
 use crate::merge::*;
-use crate::runtime::{chain, find, layers_now, principal_team, ActiveLayers};
+use crate::runtime::{chain, find, layers_now, org_of, principal_team, ActiveLayers};
 use crate::spec::{selector, Layer, LayerSpec};
 use memhouse_core::policy::*;
 use memhouse_core::template_install::PolicyBase;
 use memhouse_core::{error, Engine};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -161,7 +161,7 @@ fn other_layer(what: &str, of: &Layer, within: &Layer) -> anyhow::Error {
     ))
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(crate) fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
@@ -169,6 +169,14 @@ fn plural(n: usize, what: &str) -> String {
 #[derive(Clone, Copy)]
 pub struct Layers<'e> {
     pub(crate) engine: &'e Engine,
+}
+
+/// Where a proposed spec came from, when it was drafted (POL-02).
+pub(crate) struct Origin {
+    /// For the proposal's audit event.
+    pub detail: Value,
+    /// The layer's active version that the draft changes.
+    pub base: Option<u32>,
 }
 
 impl<'e> Layers<'e> {
@@ -185,7 +193,7 @@ impl<'e> Layers<'e> {
     }
 
     /// Audit and count a refused change of a layer, with the violations and conflicts found.
-    async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
+    pub(crate) async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
         let mut more = json!({ "layer": layer.label() });
         if !conflicts.is_empty() {
             more["conflicts"] = audit_conflicts(conflicts);
@@ -196,8 +204,24 @@ impl<'e> Layers<'e> {
     /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
     /// approved. The conflicts with other layers found now are named in its audit event.
     pub async fn propose(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>) -> anyhow::Result<LayerVersion> {
-        let layer = spec.layer();
         let check = self.layer_check(tenant, spec, None).await?;
+        self.propose_checked(tenant, spec, by, note, None, check).await
+    }
+
+    /// [`Layers::propose`] with the check of the spec already made, and with where the spec came
+    /// from for the audit event: a spec drafted from plain language says so (`drafted_from`,
+    /// POL-02), and is stored only while the version it changes is active. What such a proposal
+    /// says of its loosenings is of the read of the layers that validates it.
+    pub(crate) async fn propose_checked(
+        &self,
+        tenant: &str,
+        spec: &LayerSpec,
+        by: &str,
+        note: Option<&str>,
+        origin: Option<Origin>,
+        check: LayerCheck,
+    ) -> anyhow::Result<LayerVersion> {
+        let layer = spec.layer();
         if !check.violations.is_empty() {
             self.refused(tenant, by, None, "does_not_compile", &layer, (&check.violations, &check.conflicts)).await;
             return Err(violations_error(&check.violations));
@@ -209,6 +233,10 @@ impl<'e> Layers<'e> {
         if !check.conflicts.is_empty() {
             detail["conflicts"] = audit_conflicts(&check.conflicts);
         }
+        let if_active = origin.as_ref().map(|o| (layer.key(), o.base));
+        if let Some(o) = origin {
+            detail["drafted_from"] = o.detail;
+        }
         let proposal = PolicyProposal {
             tenant: tenant.to_string(),
             name: spec.spec.name.clone(),
@@ -216,6 +244,7 @@ impl<'e> Layers<'e> {
             spec_hash: hash,
             by: by.to_string(),
             note: note.map(str::to_string),
+            if_active,
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
         let record = self.engine.policy_source.propose(&proposal).await?;
@@ -510,7 +539,7 @@ impl<'e> Layers<'e> {
         };
         let cfg = &self.engine.cfg;
         let ActiveLayers { layers: active, bases: layers } = layers_now(self.engine, tenant, None).await?;
-        let org = find(&active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
+        let org = org_of(&active);
         let me = Link { label: layer.label(), spec, version, mode: Mode::Candidate };
         let (mut conflicts, mut violations): (Vec<PolicyConflict>, Vec<Violation>) = (vec![], vec![]);
         let mut teams = vec![];
@@ -530,7 +559,8 @@ impl<'e> Layers<'e> {
                 for a in active.iter().filter(|a| a.layer != Layer::Org) {
                     let label = a.layer.label();
                     let links = [a.link(Mode::Active)];
-                    conflicts.extend(effective(cfg, tenant, Some((spec, version)), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
+                    conflicts
+                        .extend(effective(cfg, tenant, Some(Org { spec, version, kept: None }), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
                 }
                 (alone, chain(cfg, tenant, &active, None, None).policy)
             }
@@ -619,7 +649,7 @@ impl<'e> Layers<'e> {
 
     /// What a team's or agent's callers run under now, and a warning when the layer is not
     /// applied as written.
-    async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
+    pub(crate) async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
         let active = layers_now(self.engine, tenant, None).await?;
         let (team, agent) = match layer {
             Layer::Org => (None, None),

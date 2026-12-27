@@ -212,10 +212,10 @@ impl PolicyLayers for NoLayers {
     fn principal_changed(&self, _: &str, _: &str) {}
 }
 
-/// Governance got stricter than the active policy. An engine without layers runs what still
-/// compiles of it, one with layers the default policy, and neither runs what the other cached.
+/// Governance got stricter than the active policy. An engine runs what still compiles of it, with
+/// layers or without them.
 #[tokio::test]
-async fn an_engine_with_layers_does_not_run_what_one_without_them_cached() {
+async fn an_engine_with_layers_keeps_what_one_without_them_keeps() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("memhouse.db"), "").unwrap();
     let embedder = Arc::new(HashEmbedder::new(16));
@@ -238,8 +238,7 @@ async fn an_engine_with_layers_does_not_run_what_one_without_them_cached() {
     assert_eq!(part.policy.spec.as_ref().unwrap().spec_hash, approved.spec_hash);
 
     let layered = plain.clone().with_policy_layers(Arc::new(NoLayers));
-    assert!(layered.policy_for(T).await.unwrap().version.starts_with("gov-"));
-    assert_eq!(plain.policy_for(T).await.unwrap().version, part.version);
+    assert_eq!(layered.policy_for(T).await.unwrap().version, part.version);
 }
 
 /// The store's policies, with another of `turns` activated just after each read of the active one.

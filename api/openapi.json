@@ -600,6 +600,11 @@
             "const": "quota_exceeded",
             "description": "The tenant's storage quota is reached: new writes are refused until records are\ndeleted or the quota is raised (507). Reads and deletions work (ECON-06).",
             "type": "string"
+          },
+          {
+            "const": "budget_exceeded",
+            "description": "The tenant's model budget is used up, and the request needs a model: nothing was done\n(429, ECON-06). No route of the open source server answers it; an extension's may.",
+            "type": "string"
           }
         ]
       },
@@ -2359,7 +2364,7 @@
             "type": "integer"
           },
           "purpose": {
-            "description": "`enrichment`, `classification` or `consolidation`.",
+            "description": "`enrichment`, `classification` or `consolidation`; or the name an extension of the server\ngives its own calls.",
             "type": "string"
           },
           "refused_calls": {
@@ -6971,7 +6976,7 @@
     },
     "summary": "Governed long-term memory for AI agents.",
     "title": "MemHouse API",
-    "version": "1.17.0"
+    "version": "1.18.0"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.0",

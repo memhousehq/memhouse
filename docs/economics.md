@@ -163,7 +163,7 @@ flight.
 | Stage | When | What changes |
 |---|---|---|
 | `normal` | below `soft_pct` (80%) | nothing |
-| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is [consolidation](consolidation.md), which asks `Engine::budget_allows` before each batch. No other deferrable model-spending work exists in this version |
+| `soft` | at `soft_pct` | one audit event (`budget.soft_threshold`) for the period. **Deferrable background work is refused**: it waits for the next period. That is [consolidation](consolidation.md), which asks `Engine::budget_allows` before each batch. The model calls of a [commercial extension](adr/0009-commercial-directory.md), such as a drafted policy, stop here too: a request whose first call is refused gets `budget_exceeded`, and a draft whose repair call is refused is returned as failed and says why. No other deferrable model-spending work exists in this version |
 | `lowered` | at `lower_tier_pct` (90%) | **the large model is not used**: an unsure session keeps the small model's facts, and its job's record says why (`outcome.budget`); the tiered write gate stops at the small model. Audited once (`budget.tier_lowered`) |
 | `capped` | a call no longer fits under the cap | **no model is called for the tenant** until the period ends or the budget is raised. Audited once (`budget.cap_reached`) |
 
@@ -253,7 +253,8 @@ reserved; work that the spend itself keeps out waits for the next period.
 - A call that **fails** is charged nothing. What a provider bills for a request it did not
   answer (a timeout) is not known to the service and not counted.
 - A reservation is for one answer. A model adapter that retries inside one call reports the
-  tokens of every attempt; the excess over the reservation is charged at settlement.
+  tokens of every attempt; the excess over the reservation is charged at settlement. The same holds
+  for the soft threshold: it bounds what deferrable work reserves, and such an excess can pass it.
 
 **A process that dies between a call and its settlement** leaves a reservation. It keeps
 counting against the cap, and after `[budgets] reservation_timeout_secs` (900) the next flush

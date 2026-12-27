@@ -195,7 +195,8 @@ by its id or its text, only if the caller's own access decision lets it read tha
 labels, kinds and scope), and a subject only if the caller named it or may read it: the counts are
 of all records, and `withheld` says how many ids a recall's difference leaves out. The id of a recorded recall is given
 to the principal that made it and to an auditor, like its explanation. A caller with
-`policy:propose` alone gets counts; the text of a recorded query or a suite's question, which the error of a
+`policy:propose` alone gets counts, and of the gate whether it passed (the suites' names and metrics
+need `ops:read`, as they do in `/v1/eval`); the text of a recorded query or a suite's question, which the error of a
 failed replay may quote too, is shown only to the operator on the command line. The
 audit event lists the records whose content was shown (`content_shown`).
 
@@ -213,9 +214,11 @@ dry run 3 h ago by cli:ada: 1840 records examined (13 not re-evaluable), 131 wou
 
 The dry run is found by the spec's hash, so it counts for a proposal made before or after it,
 and not for a spec that was edited since. It is not stored with the version: it is the dry
-run's audit event, read when the version is. If the events cannot be read, the version is shown
-all the same, with `dry_runs_unread: true` and a line that says so; an approval that requires a dry run
-is refused then.
+run's audit event, read when the version is. If the events cannot be read, or not within two seconds, the version is shown
+all the same, with `dry_runs_unread: true` and a line that says so. On the Lite store the time
+is looked at after each 500 events, so one slow read can take longer. The limit is for showing only: an
+approval that requires a dry run looks for it again, without the limit, and is refused if the
+events can't be read or hold no recent one.
 
 ## Requiring a dry run
 
