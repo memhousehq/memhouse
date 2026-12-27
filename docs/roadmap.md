@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 130 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 131 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -4309,7 +4309,7 @@ hosted checks; what changed:
   - [x] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
   - [x] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
   - [x] certificate count written in the erasure transaction
-  - [ ] row-level security and monthly partitions tested together
+  - [x] row-level security and monthly partitions tested together
   - [x] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
 - **Done when:** the new checks pass on both profiles and the limits are struck from G22's list.
 - **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
@@ -4335,7 +4335,18 @@ hosted checks; what changed:
     by id left one ledger row for the record first forgotten; a replay found no way from it to a
     record two promotions down. Each record that goes that way has a row of its own now.
   - New check `restore_keeps_erasures`, on both profiles: 130 on Postgres, 125 on Lite.
-  - Next: row-level security together with monthly partitions, and lease fencing in the deletes.
+  - Row-level security with monthly partitions, tested together (`rls_partitions`, Postgres: 131 checks
+    there, 125 on Lite). Two ways past the policies were found and closed. The option off in a process
+    leaves the policies in place, but such a process converted the memory table to a new parent
+    without them, and made a month's partition without them. Then every row could be read through the
+    table, or the month's by the partition's name. Both now follow the table, not the option. The
+    check fails without the fix.
+  - Fencing: not by the lease but by the request. Every transaction that erases for a request locks its
+    row and stops if it is completed, so an execution that lost its lease long ago can't take what was
+    written since. While the request is open a late step does no harm: it erases what was asked for, and
+    counts it in the same transaction. One step is only checked just before it, not within: the removal of
+    queued writes by source, user or agent. (A tenant's clean-up already answers whether it is complete.)
+  - Before the goal is closed: guard tier 1, on the machine with the benchmark data.
 
 ### Stage F — Regulated
 

@@ -834,11 +834,30 @@ impl Engine {
             if !self.lease_held(lease).await? {
                 return Ok(());
             }
-            let (mut n, mut counted) = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await?;
-            // Then what a hold kept of an earlier execution, and keeps no longer: the scope
-            // alone may not match it, since it went with a record that did.
-            let (more, more_counted) = self.erase_pending(d, &step).await?;
-            (n, counted) = (n + more, counted + more_counted);
+            let erased = async {
+                // Before the queue is touched, which the store's own refusal does not cover for a
+                // forget by source, user or agent.
+                let stored = self.store.deletion_get(&d.tenant, d.id).await?;
+                anyhow::ensure!(stored.is_none_or(|s| s.status != DeletionStatus::Completed), "deletion request {} is completed", d.id);
+                let (n, counted) = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await?;
+                // Then what a hold kept of an earlier execution, and keeps no longer: the scope
+                // alone may not match it, since it went with a record that did.
+                let (more, more_counted) = self.erase_pending(d, &step).await?;
+                anyhow::Ok((n + more, counted + more_counted))
+            }
+            .await;
+            let (n, counted) = match erased {
+                Ok(done) => done,
+                // Another execution has completed the request meanwhile: the store erases no more
+                // for it, and there is nothing left to do.
+                Err(e) => match self.store.deletion_get(&d.tenant, d.id).await? {
+                    Some(stored) if stored.status == DeletionStatus::Completed => {
+                        *d = stored;
+                        return Ok(());
+                    }
+                    _ => return Err(e),
+                },
+            };
             self.deleted.notify_waiters();
             // The store adds what it erases to the request in the erasure's own transaction
             // (G39), so a process that dies here loses no count. What it did not count (a
@@ -1335,6 +1354,7 @@ pub mod evidence {
         ("retention_resume", "TR-WF-02 (G22)"),
         ("restore_replay", "TR-WF-03 (G22)"),
         ("restore_keeps_erasures", "TR-WF-03 / GOV-09 (G39)"),
+        ("rls_partitions", "TR-DB-03 / TR-DB-04 (G39)"),
         ("rls_bypass", "TR-DB-03 (G22)"),
         ("episodic_partitions", "TR-DB-04 / GOV-06 (G22)"),
         ("audit_anchor", "GOV-12 (G22)"),

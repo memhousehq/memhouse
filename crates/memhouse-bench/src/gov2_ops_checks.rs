@@ -334,14 +334,114 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
 pub(crate) async fn rls_bypass(base: &Engine) -> Outcome {
     only_postgres(base, "row-level security is a feature of the Postgres store; a Lite database is one file with one writer, opened by the service alone")?;
     let scratch = Scratch::create(base, "g22rls").await?;
-    let result = rls_scenario(base, &scratch.url).await;
+    let result = rls_scenario(base, &scratch.url, PgOptions { row_level_security: true, episodic_partitions: false }).await;
     scratch.drop().await?;
     result
 }
 
-async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
+/// TR-DB-03 with TR-DB-04: the policies on a memory table that is partitioned by month.
+pub(crate) async fn rls_partitions(base: &Engine) -> Outcome {
+    only_postgres(base, "row-level security and monthly partitions are features of the Postgres store")?;
+    let order = Scratch::create(base, "g39order").await?;
+    let result = secured_partitions(base, &order.url).await;
+    crate::gov2_checks::with_cleanup(result, [order.drop().await])
+}
+
+/// Reads tables as a role that does not own them, on a connection of its own.
+async fn probe(url: &str, tenant: &str, tables: &[String]) -> anyhow::Result<Vec<(i64, i64)>> {
     use sqlx::Connection;
-    let options = PgOptions { row_level_security: true, episodic_partitions: false };
+    let mut c = sqlx::PgConnection::connect(url).await?;
+    let role = format!("mh_probe_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {role} NOLOGIN"))).execute(&mut c).await?;
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT {role} TO CURRENT_USER"))).execute(&mut c).await;
+    let read = async {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}; SET ROLE {role}"))).execute(&mut c).await?;
+        sqlx::query("SELECT set_config('memhouse.scope', 'service', false), set_config('memhouse.tenant', $1, false)").bind(tenant).execute(&mut c).await?;
+        let mut out = vec![];
+        for t in tables {
+            out.push(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*), count(*) FILTER (WHERE tenant <> $1) FROM {t}"))).bind(tenant).fetch_one(&mut c).await?);
+        }
+        anyhow::Ok(out)
+    }
+    .await;
+    // The role must not outlive the reading, whatever came of it.
+    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&mut c).await;
+    let _ = c.close().await;
+    read
+}
+
+async fn secured_partitions(base: &Engine, url: &str) -> Outcome {
+    let mut problems = vec![];
+    let e = engine_on(base, url, PgOptions { row_level_security: true, episodic_partitions: false }, |_| {}).await?;
+    let t = template(&e).await?;
+    let bypass = e.store.rls_status().await?.unwrap_or_default()["service_role_bypasses"] == true;
+    let rounds = |n: usize, tenant: &str, age: i64| -> Vec<NewMemory> {
+        (0..2).map(|i| record(&t, "rlsp:rounds", MemoryKind::Episodic, words(&format!("rlsp-{tenant}"), n + i), age, |m| m.tenant = tenant.into())).collect()
+    };
+    e.store.insert(&rounds(0, T, 0)).await?;
+    e.store.insert(&rounds(0, "other", 0)).await?;
+    drop(e);
+
+    // The table is converted, and the first partitions are made, by a process whose own option for
+    // the policies is off: they stay in place, so they must hold there too. (A login the policies
+    // bind reads nothing without the option, so there the process has it.)
+    let e = engine_on(base, url, PgOptions { row_level_security: !bypass, episodic_partitions: true }, |_| {}).await?;
+    // One month with rows of both tenants, one with this tenant's alone.
+    e.store.insert(&rounds(2, T, 70)).await?;
+    e.store.insert(&rounds(2, "other", 70)).await?;
+    e.store.insert(&rounds(4, T, 140)).await?;
+    let mut tables = vec!["mh_memory".to_string(), "mh_memory_rest".to_string()];
+    tables.extend(e.store.episodic_partitions().await?.unwrap_or_default());
+    if tables.len() != 4 {
+        problems.push(format!("rounds of two months are in {} partitions (2 expected)", tables.len() - 2));
+    }
+    // The template record is in the table too.
+    for (tenant, want) in [("", [0, 0, 0, 0]), (T, [7, 3, 2, 2]), ("other", [4, 2, 0, 2])] {
+        let got = probe(url, tenant, &tables).await?;
+        if got.iter().map(|g| g.0).ne(want) || got.iter().any(|g| g.1 != 0) {
+            problems.push(format!("a direct connection for tenant {tenant:?} read {got:?} (rows, of another tenant) of {tables:?}; {want:?} and 0 expected"));
+        }
+    }
+    drop(e);
+
+    // Both options on: nothing is missing, and retention drops the month that is this tenant's
+    // alone and leaves the other tenant's rows in the month they share.
+    let both = PgOptions { row_level_security: true, episodic_partitions: true };
+    let e = engine_on(base, url, both, |_| {}).await?;
+    let status = e.store.rls_status().await?.unwrap_or_default();
+    if status["enabled_on_every_memory_table"] != true {
+        problems.push(format!("the policies are not on every memory table and partition: {}", status["tables"]));
+    }
+    let pass = e.store.purge(T, &PurgeSpec::older_than(MemoryKind::Episodic, 30)).await?;
+    let months = e.store.episodic_partitions().await?.unwrap_or_default();
+    let left = probe(url, "other", &["mh_memory".to_string()]).await?;
+    if (pass.partitions_dropped, pass.records, months.len()) != (1, 4, 1) || left != [(4, 0)] {
+        problems.push(format!(
+            "retention under the policies: {} partitions dropped (1), {} records removed (4), {} partitions left (1), the other tenant has {left:?} (4 rows)",
+            pass.partitions_dropped,
+            pass.records,
+            months.len()
+        ));
+    }
+    drop(e);
+
+    // Everything `rls_bypass` asks of a plain table, of a partitioned one: a service the policies
+    // bind writes to partitions, makes them and drops them.
+    let whole = Scratch::create(base, "g39both").await?;
+    let result = rls_scenario(base, &whole.url, both).await;
+    let (works, summary, detail) = crate::gov2_checks::with_cleanup(result, [whole.drop().await])?;
+    if !works {
+        problems.push(format!("the scenario of rls_bypass on a partitioned table: {detail}"));
+    }
+    verdict(
+        problems,
+        format!("converted with the policies on: 0 rows read without a tenant from the table and its {} partitions, each tenant only its own; 1 month dropped, the shared one kept; on a partitioned table, {summary}", tables.len() - 1),
+        &detail,
+    )
+}
+
+async fn rls_scenario(base: &Engine, url: &str, options: PgOptions) -> Outcome {
+    use sqlx::Connection;
     let e = engine_on(base, url, options, |_| {}).await?;
     let other = engine_on(base, url, options, |c| c.memory.tenant = "other".into()).await?;
     let mut problems = vec![];

@@ -20,6 +20,7 @@
 //!   re-applied, and nothing deleted comes back;
 //! - `restore_keeps_erasures` (TR-WF-03, G39): so do deletions a hold delays and those of queued
 //!   records;
+//! - `rls_partitions` (TR-DB-03, TR-DB-04, G39): the policies hold on a partitioned memory table;
 //! - `rls_bypass` (TR-DB-03): a direct connection reads nothing outside its session settings;
 //! - `episodic_partitions` (TR-DB-04): retention drops whole monthly partitions;
 //! - `audit_anchor` (GOV-12): anchors kept outside the database expose a rewritten log;
@@ -113,6 +114,12 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "TR-DB-03 (G22)",
             "With row-level security on, a direct connection reads no memory row without the session settings, only its tenant's and subject's with them, and cannot write another tenant's row or take the service scope",
             crate::gov2_ops_checks::rls_bypass(engine).await,
+        ),
+        (
+            "rls_partitions",
+            "TR-DB-03 / TR-DB-04 (G39)",
+            "With row-level security and monthly partitions both on, no row can be read past the policies through the converted table or a partition of any month, whichever option came first and whichever process made the partition, and the service works as before",
+            crate::gov2_ops_checks::rls_partitions(engine).await,
         ),
         (
             "episodic_partitions",
@@ -699,11 +706,31 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
             problems.push(format!("by {}: {:?} with {certified:?} records certified ({want} expected), {} deletions carried on (1)", scope.as_str(), done.status, resumed.len()));
         }
         counts.push(format!("{} {}", scope.as_str(), certified.unwrap_or(0)));
+        // An execution that was stopped before the end of another goes on now. What it finds was
+        // written after the request was completed, and stays.
+        let mut late = record(&t, "count:source", MemoryKind::Semantic, words("counted-late", counts.len()), 0, |_| {});
+        match scope {
+            ForgetScope::Source => late.memory.source = value.clone(),
+            ForgetScope::Subject => late.memory.subject = value.clone(),
+            _ => {}
+        }
+        let late_id = late.memory.id;
+        e.store.insert(&[late]).await?;
+        let what = match scope {
+            ForgetScope::Subject => Erase::Subject(&value),
+            ForgetScope::Tenant => Erase::Tenant,
+            _ => Erase::Record(late_id),
+        };
+        let refused = e.store.erase_for(T, what, "dpo", &step).await.is_err();
+        if !refused || e.store.get(T, late_id).await?.is_none() {
+            problems.push(format!("by {}: a late execution of the completed request was refused: {refused}; the record written since is gone or was not refused", scope.as_str()));
+        }
+        e.store.delete(T, late_id, "bench").await?;
     }
     verdict(
         problems,
         format!("records certified after a stop between the erasure and the certificate: {}", counts.join(", ")),
-        "every certificate counts what was erased before the stop and after it, each record once",
+        "every certificate counts what was erased before the stop and after it, each record once; an execution that comes after the completion erases nothing",
     )
 }
 

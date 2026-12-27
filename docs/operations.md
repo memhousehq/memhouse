@@ -644,12 +644,17 @@ What to know before turning it on:
   tenant it asks for. To hold a reporting role to one tenant, give it a policy of its own.
 - Each narrowed statement costs one more round trip to set the session, and one when the
   connection is released.
+- **With monthly partitions** (below) the two options can be turned on in either order. The
+  policies are on the table, on every partition by its own name and on each new month's. That holds
+  also where the option is off by now, or off in the process that converts the table or makes a
+  month's partition.
 - Turning the option off again leaves the policies in place; remove them with
   `ALTER TABLE … DISABLE ROW LEVEL SECURITY` on the tables above.
 
 The governance check `rls_bypass` connects directly, as a role that does not own the tables,
 and finds no row without the settings, only the tenant's and the subject's with them, a
-refused write of another tenant's row, and no way into the service scope.
+refused write of another tenant's row, and no way into the service scope. `rls_partitions` does
+the same on a partitioned table, and reads its partitions by name.
 
 ## Monthly partitions for episodic memory
 

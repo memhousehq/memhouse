@@ -558,8 +558,13 @@ path from 0.x data other than export and import.
     with the holds it may wait for, and what they keep; and a record that was forgotten while it was only
     queued no longer comes back with a backup taken before that. An older build refuses a ledger with the
     new rows.
-  - The governance suite has 130 checks (125 apply on Lite): `held_descendant`, `deletion_count` and
-    `restore_keeps_erasures` are new.
+  - Row-level security and monthly partitions work together, in either order: a process with the
+    option off no longer converts the memory table, or makes a month's partition, without the policies
+    the database has.
+  - A deletion worker that was stopped for a long time and goes on after another has completed the
+    request erases nothing more: records written since stay.
+  - The governance suite has 131 checks (125 apply on Lite): `held_descendant`, `deletion_count`,
+    `restore_keeps_erasures` and `rls_partitions` are new.
 - Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
   have done with the tenant's recent writes and recalls, before it is approved. The open source build
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not

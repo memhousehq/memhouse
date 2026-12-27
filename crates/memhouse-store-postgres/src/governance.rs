@@ -379,7 +379,14 @@ impl PgStore {
             // One transaction: either the table is partitioned with its indexes and triggers,
             // or it is as it was.
             let mut tx = self.pool.begin().await?;
+            let secured = Self::memory_is_secured(&mut tx).await?;
             sqlx::raw_sql(PARTITION_DDL).execute(&mut *tx).await?;
+            if secured {
+                // The new parent is a table of its own: without this every row could be read
+                // through it until the policies are installed again, or for good where the option
+                // was turned off since (TR-DB-03).
+                self.rls_on(&mut tx, "mh_memory", RLS_USING).await?;
+            }
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&mut *tx).await?;
             // The triggers of v16 on the new parent, so no change is made without them.
             sqlx::raw_sql(crate::consolidation::SCHEMA_V16_DDL).execute(&mut *tx).await?;
@@ -432,6 +439,12 @@ impl PgStore {
             .execute(&mut *c)
             .await?;
         Ok(())
+    }
+
+    /// Whether the memory table has row-level security, whatever this process's own option says:
+    /// turning the option off leaves the policies in place.
+    async fn memory_is_secured(c: &mut PgConnection) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT coalesce((SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('mh_memory')), false)").fetch_one(&mut *c).await?)
     }
 
     async fn rls_on(&self, c: &mut PgConnection, table: &str, using: &str) -> anyhow::Result<()> {
@@ -490,7 +503,8 @@ impl PgStore {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TABLE {name} PARTITION OF mh_memory (PRIMARY KEY (id)) FOR VALUES IN ('{}')", m.format("%Y-%m-%d"))))
                     .execute(&mut *tx)
                     .await?;
-                if self.rls {
+                // As the parent has it: a partition can be read by its own name.
+                if Self::memory_is_secured(&mut tx).await? {
                     self.rls_on(&mut tx, &name, RLS_USING).await?;
                 }
             }
@@ -1431,6 +1445,21 @@ impl PgStore {
         Ok(())
     }
 
+    /// Refuse to erase for a request that is completed, and keep it from being completed until
+    /// this transaction ends. An execution that was stopped for longer than its lease, and goes on
+    /// after another has finished the request, would otherwise erase what was written since: a
+    /// later record of the same subject or source was never asked to go. A lease looked at before
+    /// the transaction can't tell; the request's own row, locked in it, does.
+    pub(crate) async fn deletion_fence(&self, tx: &mut PgConnection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM mh_deletion_request WHERE tenant = $1 AND id = $2 FOR NO KEY UPDATE")
+            .bind(tenant)
+            .bind(request)
+            .fetch_optional(&mut *tx)
+            .await?;
+        anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {request} is completed: nothing more is erased for it");
+        Ok(())
+    }
+
     /// Add what an erasure removed to its request, in the erasure's transaction.
     pub(crate) async fn deletion_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, n: u64) -> anyhow::Result<()> {
         if n > 0 {
@@ -1449,6 +1478,7 @@ impl PgStore {
         match what {
             Erase::Record(id) => {
                 let mut tx = self.pool.begin().await?;
+                self.deletion_fence(&mut tx, tenant, step.request).await?;
                 // The queue first: this waits for an insert of the record in progress, and the
                 // delete then sees what it wrote. (A forget by source, user or agent has taken
                 // its proposals out by then.)
