@@ -1009,6 +1009,8 @@ same id. They are taken over as undecided: a warning in the log names each at ev
 the erased record does not take them, and a deletion request for it is not completed. Decide on each:
 forget it by its id if it should go; if it is another record, remove its row,
 `DELETE FROM mh_deletion_kept WHERE undecided AND root_id = '<the erased record>' AND memory_id = '<this record>'`.
+Run no import between looking at a record and forgetting it: an import can bring another record
+under an id that has become free, and the `forget` would take that one.
 `memhouse migrate` moves undecided rows as they are.
 An old process does not see what was taken over, so after
 the first new process has started, repeat a `forget` that a hold interrupted only through a new one.

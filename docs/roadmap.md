@@ -4338,7 +4338,9 @@ hosted checks; what changed:
     The lists go in one transaction with the schema version, and a list that a process of an earlier
     version still writes is taken into the table by a trigger. A record that may be another one with the
     same id is marked `undecided` there: it is not erased with the root, and holds back the certificate. A hold's release now waits for an
-    erasure under way, as its placing did.
+    erasure under way, as its placing did. A record derived or promoted from a noted one comes under
+    the same notes when it is written: another erasure may take the noted record, and its note, while a
+    hold keeps the new one.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Next: the ledger rows for held descendants and queue-only erasures, then row-level security

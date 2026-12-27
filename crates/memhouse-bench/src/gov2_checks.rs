@@ -632,6 +632,55 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         }
         erased += done.deleted;
     }
+    // While a hold keeps the noted record, one more is promoted from it, under a hold of its own. The
+    // noted one then goes another way, with its note: the new one stays within reach of the request, or
+    // of a forget by the id of the first record where no request asked.
+    for by_request in [true, false] {
+        let subject = format!("later:{by_request}");
+        let (old, new) = (format!("{subject}:matter-1"), format!("{subject}:matter-2"));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let first = record(&t, &subject, MemoryKind::Episodic, words("later", 0), 0, |m| m.source = format!("{subject}:gone"));
+        let first_id = first.memory.id;
+        let noted = record(&t, &subject, MemoryKind::Semantic, words("later", 1), 0, |m| (m.source, m.metadata) = (old.clone(), from(first_id)));
+        let noted_id = noted.memory.id;
+        let later = record(&t, &subject, MemoryKind::Procedural, words("later", 2), 0, |m| (m.source, m.metadata) = (new.clone(), from(noted_id)));
+        let later_id = later.memory.id;
+        e.store.insert(&[first, noted]).await?;
+        let h_old = e.hold_place(T, "source", &old, "matter 2026-45", "counsel").await?;
+        let h_new = e.hold_place(T, "source", &new, "matter 2026-46", "counsel").await?;
+        let request = if by_request {
+            e.forget_by(forget(|r| r.source = Some(format!("{subject}:gone")))).await?.deletion_id
+        } else {
+            e.store.delete(T, first_id, "bench").await?;
+            None
+        };
+        e.store.insert(&[later]).await?;
+        let entry = |a: &str| memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: a.into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_old.id, "counsel", &entry("hold.release")).await?;
+        e.store.delete(T, noted_id, "bench").await?;
+        let left = ids_of(&e, &subject).await?;
+        let refused = match request {
+            Some(id) => completion_refused(&e, id, 1).await?,
+            None => true,
+        };
+        e.store.legal_hold_release(T, h_new.id, "counsel", &entry("hold.release")).await?;
+        match request {
+            Some(_) => drop(e.retention_run(Default::default()).await?),
+            None => drop(e.store.delete(T, first_id, "bench").await?),
+        }
+        let done = match request {
+            Some(id) => e.deletion(T, id).await?.status == DeletionStatus::Completed,
+            None => true,
+        };
+        let after = ids_of(&e, &subject).await?;
+        if by_request != request.is_some() || left != HashSet::from([later_id]) || !refused || !after.is_empty() || !done {
+            problems.push(format!(
+                "a record promoted from a noted one that then went another way (request: {by_request}): {} left under its hold (1), completion refused {refused}; released, {} left (0), completed {done}",
+                left.len(),
+                after.len()
+            ));
+        }
+    }
     // An earlier version erased the record and noted nothing: the request it left open notes the held
     // record below it when it goes on, though it erases nothing now, and is not completed before.
     let root = Uuid::new_v4();

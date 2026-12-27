@@ -130,7 +130,8 @@ fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
 /// Version 18 (G39, GOV-09): two new tables. `mh_deletion_pending` starts empty (`schema::DDL`, run
 /// after the steps, creates it); `mh_deletion_kept` gets the links that an interrupted deletion
 /// left before: those the metadata doesn't name. (Whether a record with the root's id is there says
-/// nothing: an import may have brought another one.)
+/// nothing: an import may have brought another one.) What was promoted from such a record since gets
+/// a link as well, as `mh_source_ref_pending_ai` gives it from now on.
 fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS mh_deletion_kept (
@@ -139,7 +140,20 @@ fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
          INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id)
            SELECT r.tenant, r.source_id, r.memory_id FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id
             WHERE r.via = 'promoted'
-              AND NOT EXISTS (SELECT 1 FROM json_each(m.metadata, '$.promoted_from') j WHERE lower(j.value) = r.source_id);",
+              AND NOT EXISTS (SELECT 1 FROM json_each(m.metadata, '$.promoted_from') j WHERE lower(j.value) = r.source_id);
+         WITH RECURSIVE below(tenant, root_id, memory_id) AS (
+           SELECT tenant, root_id, memory_id FROM mh_deletion_kept
+           UNION
+           SELECT r.tenant, r.source_id, r.memory_id FROM mh_source_ref r
+            WHERE NOT EXISTS (SELECT 1 FROM mh_memory m WHERE m.id = r.source_id AND m.tenant = r.tenant)
+           UNION
+           SELECT b.tenant, b.root_id, r.memory_id FROM below b JOIN mh_source_ref r ON r.tenant = b.tenant AND r.source_id = b.memory_id AND r.via = 'promoted')
+         INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id)
+           SELECT b.tenant, b.root_id, b.memory_id FROM below b JOIN mh_memory m ON m.id = b.memory_id AND m.tenant = b.tenant
+            WHERE b.memory_id <> b.root_id AND NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = b.memory_id AND r.source_id = b.root_id);
+         INSERT INTO mh_source_ref (memory_id, tenant, source_id, via)
+           SELECT k.memory_id, k.tenant, k.root_id, 'promoted' FROM mh_deletion_kept k
+            WHERE NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = k.memory_id AND r.source_id = k.root_id AND r.via = 'promoted');",
     )?;
     Ok(())
 }
@@ -544,12 +558,15 @@ mod tests {
         let mut kept = record("Kept by a hold below a record that is gone.");
         kept.memory.metadata = serde_json::json!({ "promoted_from": [between.to_string()] });
         let kept_id = kept.memory.id;
+        let mut after = record("Promoted from it since.");
+        after.memory.metadata = serde_json::json!({ "promoted_from": [kept_id.to_string()] });
+        let after_id = after.memory.id;
         {
             let store = SqliteStore::open(&path, "").unwrap();
             store.migrate(4, EMBEDDER).await.unwrap();
             let mut other = record("Another tenant's, imported under the id of the one that is gone.");
             (other.memory.id, other.memory.tenant) = (root, "globex".into());
-            store.insert(&[kept, other]).await.unwrap();
+            store.insert(&[kept, other, after]).await.unwrap();
             let link = "INSERT INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, 'acme', ?2, 'promoted')";
             Connection::open(&path).unwrap().execute(link, [kept_id.to_string(), root.to_string()]).unwrap();
             let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
@@ -557,7 +574,9 @@ mod tests {
         }
         Connection::open(&path)
             .unwrap()
-            .execute_batch("DROP TABLE mh_deletion_pending; DROP TABLE mh_deletion_kept; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';")
+            .execute_batch(
+                "DROP TRIGGER mh_source_ref_pending_ai; DROP TABLE mh_deletion_pending; DROP TABLE mh_deletion_kept; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';",
+            )
             .unwrap();
         let store = SqliteStore::open(&path, "").unwrap();
         store.migrate(4, EMBEDDER).await.unwrap();
@@ -567,8 +586,12 @@ mod tests {
         assert!(store.deletion_pending("acme", id, 10).await.unwrap().is_empty());
         // The root's id is another record's by now, of another tenant: the link counts all the same.
         let moved = store.migration_dump("deletion_kept", None, 10).await.unwrap();
-        assert_eq!(moved, [serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": kept_id, "undecided": false })]);
-        assert!(store.delete("acme", root, "ada").await.unwrap() && store.get("acme", kept_id).await.unwrap().is_none());
+        let row = |root: Uuid, id: Uuid| serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": id, "undecided": false });
+        let expected = [row(root, kept_id), row(root, after_id), row(between, after_id)];
+        assert!(moved.len() == 3 && expected.iter().all(|r| moved.contains(r)), "{moved:?}");
+        // The later one is reached on its own: what it was promoted from may go another way.
+        Connection::open(&path).unwrap().execute("DELETE FROM mh_memory WHERE id = ?1", [kept_id.to_string()]).unwrap();
+        assert!(store.delete("acme", root, "ada").await.unwrap() && store.get("acme", after_id).await.unwrap().is_none());
     }
 
     #[test]
