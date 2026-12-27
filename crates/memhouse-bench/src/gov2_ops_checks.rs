@@ -260,8 +260,7 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
                 ended = true;
                 break;
             }
-            let at_a_lock =
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%mh_memory%')";
+            let at_a_lock = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%mh_memory%')";
             blocked = sqlx::query_scalar(at_a_lock).fetch_one(&mut watch).await?;
             if blocked {
                 break;
@@ -286,6 +285,68 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
         if e.deletion(T, request).await?.status != DeletionStatus::Completed || e.store.get(T, new_id).await?.is_some() {
             problems.push(format!("the request (by subject: {by_subject}) did not reach the new record once its hold was released"));
         }
+    }
+    // The same with the first note of the source: whichever comes first, the new record is noted.
+    for writer_first in [true, false] {
+        let name = format!("notes-{writer_first}");
+        let first = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| m.source = format!("{name}:gone"));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let kept = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| (m.source, m.metadata) = (format!("{name}:held"), from(first.memory.id)));
+        let new = record(t, &format!("{name}-other"), MemoryKind::Semantic, words(&name, 2), 0, |m| m.source = format!("{name}:held"));
+        let (first_id, kept_id, new_id) = (first.memory.id, kept.memory.id, new.memory.id);
+        e.store.insert(&[first, kept, new]).await?;
+        let hold = e.hold_place(T, "source", &format!("{name}:held"), "matter 2026-50", "counsel").await?;
+        let link = || sqlx::query("UPDATE mh_memory SET metadata = $2 WHERE id = $1").bind(new_id).bind(from(kept_id));
+        let blocked = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%mh_memory%')";
+        let (mut waited, mut noted) = (false, vec![]);
+        if writer_first {
+            let mut tx = writing.begin().await?;
+            link().execute(&mut *tx).await?;
+            let forget = e.forget_by(ForgetRequest { tenant: Some(T.into()), source: Some(format!("{name}:gone")), actor: Some("dpo".into()), ..Default::default() });
+            tokio::pin!(forget);
+            for _ in 0..200 {
+                if tokio::time::timeout(std::time::Duration::from_millis(50), &mut forget).await.is_ok() {
+                    break;
+                }
+                waited = sqlx::query_scalar(blocked).fetch_one(&mut watch).await?;
+                if waited {
+                    break;
+                }
+            }
+            tx.commit().await?;
+            if waited {
+                if let Some(request) = forget.await?.deletion_id {
+                    noted = e.deletion_pending(T, request, 10).await?.iter().map(|p| p.memory_id).collect();
+                }
+            }
+        } else {
+            // What the erasure does, held open before it commits.
+            let request = Uuid::new_v4();
+            let mut tx = watch.begin().await?;
+            sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(kept_id).execute(&mut *tx).await?;
+            let write = link().execute(&mut writing);
+            tokio::pin!(write);
+            waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut write).await.is_err();
+            sqlx::query("INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES ($1, $2, $3, $4, now())")
+                .bind(T)
+                .bind(request)
+                .bind(kept_id)
+                .bind(first_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            if waited {
+                write.await?;
+            }
+            noted.extend(sqlx::query_scalar::<_, Uuid>("SELECT memory_id FROM mh_deletion_pending WHERE request_id = $1").bind(request).fetch_all(&mut watch).await?);
+        }
+        if !waited || noted.iter().copied().collect::<HashSet<_>>() != HashSet::from([kept_id, new_id]) {
+            problems.push(format!(
+                "a record written while its source is noted for the first time (the writer first: {writer_first}): the other waited {waited}, {} noted (2)",
+                noted.len()
+            ));
+        }
+        e.hold_release(T, hold.id, "counsel").await?;
     }
     writing.close().await?;
     watch.close().await?;
@@ -380,9 +441,9 @@ pub(crate) async fn hold_ends_during_an_erasure(e: &Engine, url: &str, t: &Memor
 pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect(url).await?;
-    // One kept record came from the root, one from a record that went with it, one was promoted from the
-    // first since. Four more may have the id of one that has gone: one names nothing, one a record erased
-    // before the root, one the record between, but the ledger has its own id as erased once, and one a
+    // Two kept records came from the root, one was promoted from the first since. Five more may have the
+    // id of one that has gone: one names nothing, one a record erased before the root, one a record erased
+    // with the root, one another id of the list, but the ledger has its own id as erased once, and one a
     // record erased later, by a forget of the root or by any other. One more is deleted while the lists are taken over.
     let (root, between_id, elsewhere_id, later_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let ledger = "INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, 'listed', i, 'record', 'bench' FROM unnest($2::uuid[]) AS t(i)";
@@ -390,8 +451,8 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
         sqlx::query(ledger).bind(T).bind(together).execute(&mut c).await?;
     }
     let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+    let dead_id = Uuid::new_v4();
     let near = record(t, "listed", MemoryKind::Semantic, words("listed", 1), 0, |m| m.metadata = from(root));
-    let far = record(t, "listed", MemoryKind::Semantic, words("listed", 2), 0, |m| m.metadata = from(between_id));
     // (A cascade also follows the keys of an object.)
     let keyed = record(t, "listed", MemoryKind::Semantic, words("listed", 9), 0, |m| m.metadata = json!({ "promoted_from": { root.to_string(): true } }));
     let keyed_id = keyed.memory.id;
@@ -400,21 +461,22 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let others = [
         record(t, "listed", MemoryKind::Semantic, words("listed", 3), 0, |_| {}),
         record(t, "listed", MemoryKind::Semantic, words("listed", 4), 0, |m| m.metadata = from(elsewhere_id)),
-        record(t, "listed", MemoryKind::Semantic, words("listed", 5), 0, |m| m.metadata = from(between_id)),
+        record(t, "listed", MemoryKind::Semantic, words("listed", 5), 0, |m| m.metadata = from(dead_id)),
+        record(t, "listed", MemoryKind::Semantic, words("listed", 2), 0, |m| m.metadata = from(between_id)),
         record(t, "listed", MemoryKind::Semantic, words("listed", 10), 0, |m| m.metadata = from(later_id)),
     ];
-    let (near_id, far_id) = (near.memory.id, far.memory.id);
+    let near_id = near.memory.id;
     let last = record(t, "listed", MemoryKind::Semantic, words("listed", 7), 0, |m| m.metadata = from(near_id));
     let other_ids: Vec<Uuid> = others.iter().map(|r| r.memory.id).collect();
     sqlx::query(ledger).bind(T).bind([other_ids[2]]).execute(&mut c).await?;
-    e.store.insert(&[near, far, last, keyed, going]).await?;
+    e.store.insert(&[near, last, keyed, going]).await?;
     e.store.insert(&others).await?;
     // Written before the upgrade: the trigger for later ones was not there.
     let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
     sqlx::query("ALTER TABLE mh_meta DISABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
     sqlx::query(list)
         .bind(format!("state.deletion.kept.{T}.{root}"))
-        .bind(json!([near_id, far_id, keyed_id, going_id, other_ids[0], other_ids[1], other_ids[2], other_ids[3], Uuid::new_v4()]).to_string())
+        .bind(json!([near_id, keyed_id, going_id, other_ids[0], other_ids[1], other_ids[2], other_ids[3], other_ids[4], dead_id]).to_string())
         .execute(&mut c)
         .await?;
     sqlx::query("ALTER TABLE mh_meta ENABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
@@ -485,10 +547,10 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
     let reached = e.store.delete(T, root, "bench").await?;
     let left = ids_of(e, "listed").await?;
-    if (rows, undecided, lists, reached) != (4, 4, 0, true) || left != other_ids.iter().copied().collect() {
-        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (4) and {undecided} undecided (4), {lists} lists left (0), a forget of the root reached them {reached}; {} records left (the 4 others)", left.len()));
+    if (rows, undecided, lists, reached) != (3, 5, 0, true) || left != other_ids.iter().copied().collect() {
+        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (3) and {undecided} undecided (5), {lists} lists left (0), a forget of the root reached them {reached}; {} records left (the 5 others)", left.len()));
     }
-    // No request for the root is completed until an operator has decided on each of the four: the first
+    // No request for the root is completed until an operator has decided on each of the five: the first
     // is another record, the others go.
     let request = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES ($1, $2, 'record', $3, 'dpo', now(), 'held', 1)";
     let complete = "UPDATE mh_deletion_request SET status = 'completed', completed_at = now() WHERE id = $1";
@@ -504,8 +566,8 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
         completed.push(sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected());
     }
     let spared = e.store.get(T, other_ids[0]).await?.is_some();
-    if completed != [0, 0, 0, 0, 1] || !spared {
-        problems.push(format!("a request for a record with four undecided ones: completed {completed:?} times with 4, 3, 2, 1 and 0 of them ([0, 0, 0, 0, 1]); the one that is another record is there {spared}"));
+    if completed != [0, 0, 0, 0, 0, 1] || !spared {
+        problems.push(format!("a request for a record with five undecided ones: completed {completed:?} times with 5, 4, 3, 2, 1 and 0 of them ([0, 0, 0, 0, 0, 1]); the one that is another record is there {spared}"));
     }
     // By a process of the earlier version that still runs.
     let late_root = Uuid::new_v4();
