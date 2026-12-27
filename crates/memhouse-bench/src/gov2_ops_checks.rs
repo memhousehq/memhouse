@@ -403,9 +403,77 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
     Ok(())
 }
 
+/// A hold is not released in the middle of an erasure. A process of an earlier version does not
+/// wait for that; then the record goes, and no row stays that would lead to another with its id.
+pub(crate) async fn hold_ends_during_an_erasure(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let mut other = sqlx::PgConnection::connect(url).await?;
+    let root_id = Uuid::new_v4();
+    let below = record(t, "ends", MemoryKind::Semantic, words("ends", 0), 0, |m| {
+        (m.source, m.metadata) = ("ends-matter".into(), json!({ "promoted_from": [root_id.to_string()] }));
+    });
+    let below_id = below.memory.id;
+    e.store.insert(&[below]).await?;
+    // Through the service: the release waits for the erasure under way.
+    let hold = e.hold_place(T, "source", "ends-matter", "matter 2026-46", "counsel").await?;
+    let mut tx = other.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).execute(&mut *tx).await?;
+    let release = e.hold_release(T, hold.id, "counsel");
+    tokio::pin!(release);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut release).await.is_err();
+    tx.commit().await?;
+    if waited {
+        release.await?;
+    } else {
+        problems.push("a hold was released while an erasure of its tenant was under way".into());
+    }
+    // By an earlier version: the hold ends after the erasure has read what it keeps, and before it
+    // deletes. (The root is gone already, so the first thing the erasure writes is that delete.)
+    let hold = e.hold_place(T, "source", "ends-matter", "matter 2026-47", "counsel").await?;
+    let d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Record,
+        value: root_id.to_string(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+    let mut tx = other.begin().await?;
+    sqlx::query("LOCK TABLE mh_memory IN SHARE MODE").execute(&mut *tx).await?;
+    let erase = e.store.erase_for(T, Erase::Record(root_id), "dpo", &step);
+    tokio::pin!(erase);
+    let waited = tokio::time::timeout(std::time::Duration::from_millis(500), &mut erase).await.is_err();
+    sqlx::query("UPDATE mh_legal_hold SET released_at = now(), released_by = 'counsel' WHERE id = $1").bind(hold.id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    if waited {
+        erase.await?;
+    }
+    let gone = e.store.get(T, below_id).await?.is_none();
+    let left: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM mh_deletion_kept WHERE memory_id = $1) + (SELECT count(*) FROM mh_deletion_pending WHERE memory_id = $1)")
+        .bind(below_id)
+        .fetch_one(&mut other)
+        .await?;
+    if !waited || !gone || left != 0 {
+        problems.push(format!("a hold that ended during an erasure: the erasure waited {waited}, the record is gone {gone}, {left} rows still name it (0)"));
+    }
+    other.close().await?;
+    Ok(())
+}
+
 /// Before schema 18 Postgres kept what a hold left below an erased record as a list of ids in
 /// `mh_meta`. A start takes the lists over, without the ids whose record has gone or that another
-/// record has by now, and a forget of the erased record still reaches what was kept.
+/// record has by now, and a forget of the erased record still reaches what was kept. An upgrade
+/// that stops half-way leaves the lists with the old version, and a list that a process of an
+/// earlier version writes afterwards is taken into the table as it is written.
 pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect(url).await?;
@@ -428,11 +496,27 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     sqlx::query(ledger).bind(T).bind([elsewhere_id, other_ids[2]]).execute(&mut c).await?;
     e.store.insert(&[near, far]).await?;
     e.store.insert(&others).await?;
-    sqlx::query("INSERT INTO mh_meta (key, value) VALUES ($1, $2)")
+    // Written before the upgrade: the trigger for later ones was not there.
+    let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
+    sqlx::query("ALTER TABLE mh_meta DISABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
+    sqlx::query(list)
         .bind(format!("state.deletion.kept.{T}.{root}"))
         .bind(json!([near_id, far_id, other_ids[0], other_ids[1], other_ids[2], Uuid::new_v4()]).to_string())
         .execute(&mut c)
         .await?;
+    sqlx::query("ALTER TABLE mh_meta ENABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
+    // An upgrade that stops where it would write the new version.
+    let stop = "CREATE FUNCTION bench_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'stopped'; END $$; \
+                UPDATE mh_meta SET value = '17' WHERE key = 'schema_version'; \
+                CREATE TRIGGER bench_stop BEFORE UPDATE ON mh_meta FOR EACH ROW WHEN (NEW.key = 'schema_version') EXECUTE FUNCTION bench_stop();";
+    sqlx::raw_sql(stop).execute(&mut c).await?;
+    let stopped = engine_on(e, url, PgOptions::default(), |_| {}).await.is_err();
+    sqlx::raw_sql("DROP TRIGGER bench_stop ON mh_meta; DROP FUNCTION bench_stop();").execute(&mut c).await?;
+    let version: String = sqlx::query_scalar("SELECT value FROM mh_meta WHERE key = 'schema_version'").fetch_one(&mut c).await?;
+    let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
+    if !stopped || version != "17" || lists != 1 {
+        problems.push(format!("an upgrade that stopped ({stopped}) left schema version {version} (17) and {lists} lists of kept ids (1)"));
+    }
     engine_on(e, url, PgOptions::default(), |_| {}).await?;
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(root).fetch_one(&mut c).await?;
     let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
@@ -440,6 +524,17 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let left = ids_of(e, "listed").await?;
     if (rows, lists, reached) != (2, 0, true) || left != other_ids.iter().copied().collect() {
         problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (2), {lists} lists left (0), a forget of the root reached them {reached}; {} records left (the 3 others)", left.len()));
+    }
+    // By a process of the earlier version that still runs.
+    let late_root = Uuid::new_v4();
+    let late = record(t, "listed-late", MemoryKind::Semantic, words("listed", 6), 0, |m| m.metadata = from(Uuid::new_v4()));
+    let late_id = late.memory.id;
+    e.store.insert(&[late]).await?;
+    sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(json!([late_id, Uuid::new_v4()]).to_string()).execute(&mut c).await?;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(late_root).fetch_one(&mut c).await?;
+    let reached = e.store.delete(T, late_root, "bench").await? && e.store.get(T, late_id).await?.is_none();
+    if rows != 1 || !reached {
+        problems.push(format!("a list of kept ids written after the upgrade: {rows} rows taken into the table (1), a forget of the root reached the record {reached}"));
     }
     c.close().await?;
     Ok(())

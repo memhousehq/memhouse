@@ -4332,7 +4332,11 @@ hosted checks; what changed:
     The lease alone could not promise that. What is queued is dropped under the same lock, a noted
     record is erased only while its note is there, and a certificate that counts less than its request
     does not complete it. On Postgres the ids kept below any erased record move from a list in
-    `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records.
+    `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records. Lite has the table too,
+    and `memhouse migrate` carries it, so a forget repeated on the target still reaches those records.
+    The lists go in one transaction with the schema version, and a list that a process of an earlier
+    version still writes is taken into the table by a trigger. A hold's release now waits for an
+    erasure under way, as its placing did.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete

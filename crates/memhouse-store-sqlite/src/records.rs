@@ -448,7 +448,7 @@ impl SqliteStore {
             // itself, so that the deletion reaches it once its hold is released (GOV-09).
             for below in &held {
                 kept.insert(*below);
-                exec(c, "INSERT OR IGNORE INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, ?2, ?3, 'promoted')", params![below.to_string(), tenant, ids])?;
+                exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", params![tenant, ids, below.to_string()])?;
             }
             let (next, n) = self.delete_dependents(c, tenant, &frontier, false, true, respect_holds, step)?;
             (level, counted) = (next, counted + n);
@@ -619,6 +619,7 @@ impl SqliteStore {
             "mh_consolidation",
             // Notes of what a hold kept below an erased record: none is left to reach.
             "mh_deletion_pending",
+            "mh_deletion_kept",
         ] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }
