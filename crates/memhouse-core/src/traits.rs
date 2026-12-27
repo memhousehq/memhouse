@@ -181,6 +181,11 @@ pub trait IntakeQueue: Send + Sync {
     /// deletion ledger, in every scope but subject and tenant, whose erasure has a row of its own:
     /// a restore must not bring the queued copy back (TR-WF-03). Returns how many proposals changed.
     async fn discard(&self, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64>;
+    /// `discard` for a deletion request: an error, having dropped nothing, once the request is
+    /// completed (as `Store::erase_for`), decided in the transaction that drops them.
+    async fn discard_for(&self, tenant: &str, scope: ForgetScope, value: &str, _request: Uuid) -> anyhow::Result<u64> {
+        self.discard(tenant, scope, value).await
+    }
 }
 
 /// Builds the audit events of an observation from the changes it made.
@@ -1029,7 +1034,8 @@ pub trait Store: Send + Sync {
     /// Erase for a deletion request (G39): the erasure of `delete`, `delete_subject` or
     /// `erase_tenant`, which in the same transaction adds what it removed to the request's
     /// count and notes under the request what a legal hold kept below it. A forget by id takes the
-    /// record out of the store's own intake queue in that transaction too. An error, having erased
+    /// record out of the store's own intake queue in that transaction too; `Erase::Pending`
+    /// erases nothing once the note is gone, decided there as well. An error, having erased
     /// nothing, once the request is completed: what matches it now was written since, and an
     /// execution that comes late must not take it. None, having done nothing, from a store that has
     /// no such erasure: the caller then uses the plain one.

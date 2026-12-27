@@ -306,37 +306,46 @@ impl memhouse_core::IntakeQueue for SqliteStore {
 
     async fn discard(&self, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
         let mut c = self.conn();
-        if scope == ForgetScope::Record {
-            // One record leaves its proposal; the other records stay queued (or kept for the operator).
-            let id: Uuid = value.parse()?;
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let n = discard_record(&tx, tenant, id)?;
-            tx.commit()?;
-            return Ok(n);
-        }
-        let filter = match scope {
-            ForgetScope::Subject => "subject = ?2",
-            ForgetScope::Tenant => "?2 = ?2",
-            ForgetScope::User => "(acting_user = ?2 OR scope_user = ?2)",
-            ForgetScope::Agent => "(agent = ?2 OR scope_agent = ?2)",
-            ForgetScope::Source => "source = ?2",
-            // A queued write has not met the gate yet: none is held as untrusted.
-            ForgetScope::Untrusted => return Ok(0),
-            ForgetScope::Record => unreachable!("handled above"),
-        };
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let condition = format!("tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))");
-        if !matches!(scope, ForgetScope::Subject | ForgetScope::Tenant) {
-            // Recorded with the removal, like one record above: whoever restores a backup taken
-            // while they were queued has no other trace of their deletion.
-            let queued =
-                rows(&tx, &format!("SELECT subject, record_ids FROM mh_intake WHERE {condition}"), [tenant, value], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for (subject, ids) in queued {
-                ledger_discarded(&tx, tenant, &subject, &uuids(&ids)?)?;
-            }
-        }
-        let n = exec(&tx, &format!("DELETE FROM mh_intake WHERE {condition}"), [tenant, value])?;
+        let n = discard_in(&tx, tenant, scope, value)?;
         tx.commit()?;
         Ok(n)
     }
+
+    async fn discard_for(&self, tenant: &str, scope: ForgetScope, value: &str, request: Uuid) -> anyhow::Result<u64> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::governance::deletion_fence(&tx, tenant, request)?;
+        let n = discard_in(&tx, tenant, scope, value)?;
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+/// `IntakeQueue::discard`, inside the caller's transaction.
+fn discard_in(c: &Connection, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
+    if scope == ForgetScope::Record {
+        // One record leaves its proposal; the other records stay queued (or kept for the operator).
+        return discard_record(c, tenant, value.parse()?);
+    }
+    let filter = match scope {
+        ForgetScope::Subject => "subject = ?2",
+        ForgetScope::Tenant => "?2 = ?2",
+        ForgetScope::User => "(acting_user = ?2 OR scope_user = ?2)",
+        ForgetScope::Agent => "(agent = ?2 OR scope_agent = ?2)",
+        ForgetScope::Source => "source = ?2",
+        // A queued write has not met the gate yet: none is held as untrusted.
+        ForgetScope::Untrusted => return Ok(0),
+        ForgetScope::Record => unreachable!("handled above"),
+    };
+    let condition = format!("tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))");
+    if !matches!(scope, ForgetScope::Subject | ForgetScope::Tenant) {
+        // Recorded with the removal, like one record above: whoever restores a backup taken
+        // while they were queued has no other trace of their deletion.
+        let queued = rows(c, &format!("SELECT subject, record_ids FROM mh_intake WHERE {condition}"), [tenant, value], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (subject, ids) in queued {
+            ledger_discarded(c, tenant, &subject, &uuids(&ids)?)?;
+        }
+    }
+    exec(c, &format!("DELETE FROM mh_intake WHERE {condition}"), [tenant, value])
 }

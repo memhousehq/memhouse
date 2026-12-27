@@ -389,6 +389,8 @@ pub struct Canary {
 pub enum Erase<'a> {
     /// One record, with everything derived or promoted from it.
     Record(Uuid),
+    /// The same, but only while the record is noted under the request.
+    Pending(Uuid),
     Subject(&'a str),
     Tenant,
 }
@@ -835,8 +837,8 @@ impl Engine {
                 return Ok(());
             }
             let erased = async {
-                // Before the queue is touched, which the store's own refusal does not cover for a
-                // forget by source, user or agent.
+                // Before anything is touched. (The queue and the store decide it again, in the
+                // transactions that erase.)
                 let stored = self.store.deletion_get(&d.tenant, d.id).await?;
                 anyhow::ensure!(stored.is_none_or(|s| s.status != DeletionStatus::Completed), "deletion request {} is completed", d.id);
                 let (n, counted) = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await?;
@@ -985,7 +987,8 @@ impl Engine {
         d.certificate = Some(cert);
         // The certificate, the completed state and the event commit together, once.
         self.store.deletion_record(d, &audit).await?;
-        // The store has the last word: it completes no request that still has a noted record.
+        // The store has the last word: it completes no request that still has a noted record, nor
+        // one whose count another execution has added to since this certificate was made up.
         if let Some(stored) = self.store.deletion_get(&d.tenant, d.id).await? {
             *d = stored;
         }
@@ -1007,7 +1010,7 @@ impl Engine {
             let freed: Vec<Uuid> = self.store.deletion_pending(&d.tenant, d.id, 500).await?.into_iter().filter(|p| p.holds.is_empty()).map(|p| p.memory_id).collect();
             let mut progress = false;
             for id in freed {
-                let done = self.erase_step(&d.tenant, Erase::Record(id), &d.actor, Some(step)).await?;
+                let done = self.erase_step(&d.tenant, Erase::Pending(id), &d.actor, Some(step)).await?;
                 self.working.drop_record(id);
                 progress |= done.deleted > 0;
                 n += done.deleted;
