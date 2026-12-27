@@ -2071,34 +2071,9 @@ impl memhouse_core::IntakeQueue for PgStore {
             // operator). The update waits for an insert holding the row, which then has no payload.
             let id: Uuid = value.parse()?;
             let mut tx = self.pool.begin().await?;
-            let n = sqlx::query(
-                "UPDATE mh_intake SET record_ids = array_remove(record_ids, $2), \
-                   payload = jsonb_set(payload, '{records}', coalesce((SELECT jsonb_agg(r) FROM jsonb_array_elements(payload -> 'records') r \
-                                                                         WHERE r -> 'memory' ->> 'id' <> $2::text), '[]'::jsonb)) \
-                 WHERE tenant = $1 AND record_ids @> ARRAY[$2] AND payload IS NOT NULL AND status IN ('pending', 'running', 'dead')",
-            )
-            .bind(tenant)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            sqlx::query("DELETE FROM mh_intake WHERE tenant = $1 AND cardinality(record_ids) = 0 AND status IN ('pending', 'running', 'dead')")
-                .bind(tenant)
-                .execute(&mut *tx)
-                .await?;
-            // A promotion of this record that is still queued (or set aside with its content)
-            // goes with it (MEM-05): it is no longer readable by its id, and never written.
-            let promoted = sqlx::query(
-                "DELETE FROM mh_intake WHERE tenant = $1 AND payload IS NOT NULL \
-                 AND jsonb_path_exists(payload, '$.records[*].memory.metadata.promoted_from[*] ? (@ == $id)', jsonb_build_object('id', $2::text))",
-            )
-            .bind(tenant)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            let n = self.discard_record(&mut tx, tenant, id).await?;
             tx.commit().await?;
-            return Ok(n + promoted);
+            return Ok(n);
         }
         let filter = match scope {
             ForgetScope::Subject => "subject = $2",
@@ -2110,12 +2085,21 @@ impl memhouse_core::IntakeQueue for PgStore {
             ForgetScope::Untrusted => return Ok(0),
             ForgetScope::Record => unreachable!("handled above"),
         };
-        Ok(sqlx::query(trusted_sql!("DELETE FROM mh_intake WHERE tenant = $1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))"))
-            .bind(tenant)
-            .bind(value)
-            .execute(&self.pool)
-            .await?
-            .rows_affected())
+        let mut tx = self.pool.begin().await?;
+        let gone: Vec<(String, Vec<Uuid>)> = sqlx::query_as(trusted_sql!(
+            "DELETE FROM mh_intake WHERE tenant = $1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running')) RETURNING subject, record_ids"
+        ))
+        .bind(tenant)
+        .bind(value)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !matches!(scope, ForgetScope::Subject | ForgetScope::Tenant) {
+            for (subject, ids) in &gone {
+                self.ledger_discarded(&mut tx, tenant, subject, ids).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(gone.len() as u64)
     }
 }
 
@@ -2383,6 +2367,8 @@ impl Store for PgStore {
         sqlx::raw_sql(SCHEMA_V17_DDL).execute(&self.pool).await?;
         // v18 (G39): what a legal hold keeps of a deletion request.
         sqlx::raw_sql(governance::SCHEMA_V18_DDL).execute(&self.pool).await?;
+        // v19 (G39): what a ledger row needs beside its ids.
+        sqlx::raw_sql(governance::SCHEMA_V19_DDL).execute(&self.pool).await?;
         // Row-level security, where the configuration asks for it (G22).
         self.rls_install().await?;
         for (k, v) in [

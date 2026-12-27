@@ -12,6 +12,7 @@ use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LegalHold, PendingErasure, PurgeAge, PurgeOutcome, PurgeSpec,
     ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
 };
+use memhouse_core::governance::{LedgerEntry, RequestRow, RequestRowWhen, LEDGER_REQUEST};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
 use rusqlite::types::Value;
@@ -94,6 +95,102 @@ fn audit(c: &Connection, tenant: &str, a: &AuditEntry) -> anyhow::Result<()> {
 
 fn active_holds(c: &Connection, tenant: &str) -> anyhow::Result<i64> {
     Ok(first(c, "SELECT count(*) FROM mh_legal_hold WHERE tenant = ?1 AND released_at IS NULL", [tenant], |r| Ok(r.get(0)?))?.unwrap_or(0))
+}
+
+/// Write the state of a deletion request, with the holds it may wait for, to the ledger.
+pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: RequestRowWhen) -> anyhow::Result<()> {
+    let key = id.to_string();
+    let Some(request) = first(c, "SELECT * FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, key.as_str()], deletion_of)? else { return Ok(()) };
+    let newest =
+        first(c, "SELECT detail FROM mh_deletion_ledger WHERE tenant = ?1 AND memory_id = ?2 AND scope = 'request' ORDER BY id DESC LIMIT 1", [tenant, key.as_str()], |r| {
+            value(&r.get::<_, String>(0)?)
+        })?;
+    if !when.due(newest.as_ref(), &request) {
+        return Ok(());
+    }
+    let holds = rows(
+        c,
+        "SELECT * FROM mh_legal_hold WHERE tenant = ?1 AND (released_at IS NULL OR released_at >= ?2) ORDER BY placed_at, id",
+        params![tenant, us(request.requested_at)],
+        hold_of,
+    )?;
+    let actor = request.actor.clone();
+    exec(
+        c,
+        "INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![now(), tenant, key, LEDGER_REQUEST, actor, json(&RequestRow { request, holds })?],
+    )?;
+    Ok(())
+}
+
+/// A hold was placed or released: the open requests of the ledger may wait for other holds now.
+fn ledger_open_requests(c: &Connection, tenant: &str) -> anyhow::Result<()> {
+    let open = rows(c, "SELECT id FROM mh_deletion_request WHERE tenant = ?1 AND status <> 'completed' ORDER BY requested_at, id", [tenant], |r| uuid_of(&r.get::<_, String>(0)?))?;
+    for id in open {
+        ledger_request(c, tenant, id, RequestRowWhen::Known)?;
+    }
+    Ok(())
+}
+
+/// Re-apply a `request` row: the request as it then was, and its holds. Returns the holds' ids.
+pub(crate) fn request_reapply(c: &Connection, e: &LedgerEntry) -> anyhow::Result<Vec<Uuid>> {
+    let RequestRow { request, holds } = e.detail_as()?;
+    for h in &holds {
+        // Placed since the backup, or released since: the later state wins, and a release is
+        // never undone.
+        exec(
+            c,
+            "INSERT INTO mh_legal_hold (id, tenant, target_kind, target, reason, placed_by, placed_at, released_by, released_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+             ON CONFLICT (id) DO UPDATE SET released_by = excluded.released_by, released_at = excluded.released_at \
+             WHERE mh_legal_hold.released_at IS NULL AND excluded.released_at IS NOT NULL",
+            params![h.id.to_string(), h.tenant, h.target_kind, h.target, h.reason, h.placed_by, us(h.placed_at), h.released_by, h.released_at.map(us)],
+        )?;
+    }
+    if deletion_write(c, &request)? > 0 && request.status == DeletionStatus::Completed {
+        if let Some(a) = e.certificate_event(&request) {
+            audit(c, &request.tenant, &a)?;
+        }
+        exec(c, "DELETE FROM mh_deletion_pending WHERE tenant = ?1 AND request_id = ?2", params![request.tenant, request.id.to_string()])?;
+    }
+    Ok(holds.iter().map(|h| h.id).collect())
+}
+
+/// Store a request; 0 if it was not written.
+fn deletion_write(c: &Connection, d: &DeletionRequest) -> anyhow::Result<u64> {
+    // No request is completed while a record noted under it is still there, whatever holds
+    // were released or placed since the caller looked.
+    if d.status == DeletionStatus::Completed
+        && c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2)",
+            params![d.tenant, d.id.to_string()],
+            |r| r.get(0),
+        )?
+    {
+        return Ok(0);
+    }
+    exec(
+        c,
+        "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+             ON CONFLICT (id) DO UPDATE SET status = excluded.status, completed_at = excluded.completed_at, held = excluded.held, certificate = excluded.certificate, \
+               deleted = max(mh_deletion_request.deleted, excluded.deleted), executions = max(mh_deletion_request.executions, excluded.executions) \
+             WHERE mh_deletion_request.status <> 'completed'",
+        params![
+            d.id.to_string(),
+            d.tenant,
+            d.scope.as_str(),
+            d.value,
+            d.actor,
+            us(d.requested_at),
+            d.status.as_str(),
+            d.completed_at.map(us),
+            d.deleted as i64,
+            d.held as i64,
+            d.executions as i64,
+            json(&d.canaries)?,
+            d.certificate.as_ref().map(json).transpose()?,
+        ],
+    )
 }
 
 /// The rule of a purge over the alias `m`: `?1` is the tenant, `?2` the kind, `?3` the time
@@ -219,6 +316,7 @@ impl SqliteStore {
             "INSERT INTO mh_legal_hold (id, tenant, target_kind, target, reason, placed_by, placed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![h.id.to_string(), h.tenant, h.target_kind, h.target, h.reason, h.placed_by, us(h.placed_at)],
         )?;
+        ledger_open_requests(&tx, &h.tenant)?;
         audit(&tx, &h.tenant, a)?;
         Ok(tx.commit()?)
     }
@@ -234,6 +332,7 @@ impl SqliteStore {
         if n == 0 {
             return Ok(false);
         }
+        ledger_open_requests(&tx, tenant)?;
         audit(&tx, tenant, a)?;
         tx.commit()?;
         Ok(true)
@@ -301,14 +400,18 @@ impl SqliteStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let done = match what {
             Erase::Record(id) => {
-                let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step))? else { return Ok(Erasure { deleted: 0, complete: true }) };
-                crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
-                Erasure { deleted: gone.counted, complete: true }
+                // (A forget by source, user or agent has taken its proposals out by then.)
+                let queued = step.scope == ForgetScope::Record && crate::intake::discard_record(&tx, tenant, id)? > 0;
+                let gone = self.delete_with(&tx, tenant, id, true, true, Some(step))?;
+                if let Some(gone) = &gone {
+                    crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
+                }
+                Erasure { deleted: gone.map_or(queued as u64, |g| g.counted), complete: true, queued }
             }
-            Erase::Subject(subject) => Erasure { deleted: self.delete_subject_in(&tx, tenant, subject, actor, true)?, complete: true },
+            Erase::Subject(subject) => Erasure { deleted: self.delete_subject_in(&tx, tenant, subject, actor, true)?, complete: true, queued: false },
             Erase::Tenant => {
                 let t = self.erase_tenant_and_note(&tx, tenant, actor)?;
-                Erasure { deleted: t.deleted, complete: t.complete }
+                Erasure { deleted: t.deleted, complete: t.complete, queued: false }
             }
         };
         if done.deleted > 0 {
@@ -369,41 +472,14 @@ impl SqliteStore {
     pub(crate) fn deletion_store(&self, d: &DeletionRequest, a: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // No request is completed while a record noted under it is still there, whatever holds
-        // were released or placed since the caller looked.
-        if d.status == DeletionStatus::Completed
-            && tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2)",
-                params![d.tenant, d.id.to_string()],
-                |r| r.get(0),
-            )?
-        {
-            return Ok(());
+        let written = deletion_write(&tx, d)?;
+        match d.status {
+            DeletionStatus::Held if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Changed)?,
+            // Only of a request a hold delayed: the ledger has it, and must not leave it open.
+            DeletionStatus::Completed if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Known)?,
+            _ => {}
         }
-        let written = exec(
-            &tx,
-            "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
-             ON CONFLICT (id) DO UPDATE SET status = excluded.status, completed_at = excluded.completed_at, held = excluded.held, certificate = excluded.certificate, \
-               deleted = max(mh_deletion_request.deleted, excluded.deleted), executions = max(mh_deletion_request.executions, excluded.executions) \
-             WHERE mh_deletion_request.status <> 'completed'",
-            params![
-                d.id.to_string(),
-                d.tenant,
-                d.scope.as_str(),
-                d.value,
-                d.actor,
-                us(d.requested_at),
-                d.status.as_str(),
-                d.completed_at.map(us),
-                d.deleted as i64,
-                d.held as i64,
-                d.executions as i64,
-                json(&d.canaries)?,
-                d.certificate.as_ref().map(json).transpose()?,
-            ],
-        )?;
-        if d.status == DeletionStatus::Completed {
+        if d.status == DeletionStatus::Completed && written > 0 {
             exec(&tx, "DELETE FROM mh_deletion_pending WHERE tenant = ?1 AND request_id = ?2", params![d.tenant, d.id.to_string()])?;
         }
         // The certificate's event is written with the completion, and only by the call that completes it.

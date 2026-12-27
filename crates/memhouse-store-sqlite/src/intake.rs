@@ -71,6 +71,35 @@ pub(crate) fn drop_queued_record(c: &Connection, tenant: &str, id: Uuid) -> anyh
     Ok((n, of))
 }
 
+/// Take one record out of the queue (`IntakeQueue::discard`), with its queued promotions.
+pub(crate) fn discard_record(c: &Connection, tenant: &str, id: Uuid) -> anyhow::Result<u64> {
+    let (n, subject) = drop_queued_record(c, tenant, id)?;
+    // A record that was only queued has no row for `Store::delete` to find, so its
+    // deletion is recorded here, with the removal: a backup taken while it was queued
+    // still holds it, and a restore re-applies the ledger (TR-WF-03). A stored record
+    // gets its ledger row from `delete`, which follows.
+    if let Some(subject) = subject {
+        ledger_discarded(c, tenant, &subject, &[id])?;
+    }
+    // A promotion of this record that is still queued (or set aside with its content)
+    // goes with it (MEM-05): it is no longer readable by its id, and never written.
+    let promoted = drop_promotions_of(c, tenant, &HashSet::from([id]))?;
+    Ok(n + promoted)
+}
+
+/// The ledger rows of queued records that were discarded and never stored.
+fn ledger_discarded(c: &Connection, tenant: &str, subject: &str, ids: &[Uuid]) -> anyhow::Result<()> {
+    for id in ids {
+        exec(
+            c,
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT ?1, ?2, ?3, ?4, 'memory', 'intake.discard' \
+             WHERE NOT EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?2 AND id = ?4)",
+            params![now(), tenant, subject, id.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl memhouse_core::IntakeQueue for SqliteStore {
     fn name(&self) -> &'static str {
@@ -281,26 +310,9 @@ impl memhouse_core::IntakeQueue for SqliteStore {
             // One record leaves its proposal; the other records stay queued (or kept for the operator).
             let id: Uuid = value.parse()?;
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (n, subject) = drop_queued_record(&tx, tenant, id)?;
-            // A record that was only queued has no row for `Store::delete` to find, so its
-            // deletion is recorded here, with the removal: a backup taken while it was queued
-            // still holds it, and a restore re-applies the ledger (TR-WF-03). A stored record
-            // gets its ledger row from `delete`, which follows.
-            if let Some(subject) = subject {
-                let stored = first(&tx, "SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2", params![tenant, id.to_string()], |_| Ok(()))?.is_some();
-                if !stored {
-                    exec(
-                        &tx,
-                        "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'memory', 'intake.discard')",
-                        params![now(), tenant, subject, id.to_string()],
-                    )?;
-                }
-            }
-            // A promotion of this record that is still queued (or set aside with its content)
-            // goes with it (MEM-05): it is no longer readable by its id, and never written.
-            let promoted = drop_promotions_of(&tx, tenant, &HashSet::from([id]))?;
+            let n = discard_record(&tx, tenant, id)?;
             tx.commit()?;
-            return Ok(n + promoted);
+            return Ok(n);
         }
         let filter = match scope {
             ForgetScope::Subject => "subject = ?2",
@@ -312,6 +324,19 @@ impl memhouse_core::IntakeQueue for SqliteStore {
             ForgetScope::Untrusted => return Ok(0),
             ForgetScope::Record => unreachable!("handled above"),
         };
-        exec(&c, &format!("DELETE FROM mh_intake WHERE tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))"), [tenant, value])
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let condition = format!("tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))");
+        if !matches!(scope, ForgetScope::Subject | ForgetScope::Tenant) {
+            // Recorded with the removal, like one record above: whoever restores a backup taken
+            // while they were queued has no other trace of their deletion.
+            let queued =
+                rows(&tx, &format!("SELECT subject, record_ids FROM mh_intake WHERE {condition}"), [tenant, value], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (subject, ids) in queued {
+                ledger_discarded(&tx, tenant, &subject, &uuids(&ids)?)?;
+            }
+        }
+        let n = exec(&tx, &format!("DELETE FROM mh_intake WHERE {condition}"), [tenant, value])?;
+        tx.commit()?;
+        Ok(n)
     }
 }

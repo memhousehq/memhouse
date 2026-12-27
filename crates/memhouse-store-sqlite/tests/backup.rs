@@ -197,7 +197,7 @@ async fn a_restore_refuses_a_changed_snapshot_and_an_unknown_deletion() {
     // A ledger row this build cannot apply stops the restore; the database stays as it was.
     store.insert(&[record("user:ada", "written after the backup")]).await.unwrap();
     drop(store);
-    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into() };
+    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into(), detail: None };
     let e = backup::restore(&from, &db, &[unknown], "cli", T, json!({})).await.unwrap_err().to_string();
     assert!(e.contains("unknown deletion-ledger scope \"galaxy\""), "{e}");
     assert_eq!(ids(&open(&db).await).await.len(), 2, "a failed restore replaced the database");
@@ -308,8 +308,15 @@ async fn a_restore_does_not_write_again_a_queued_record_that_retention_purged() 
 
     // What the ledger of the live store says once the worker has written the record and
     // retention has purged it: one `retention` row naming it.
-    let ledger =
-        [LedgerEntry { at: Utc::now(), tenant: T.into(), subject: Some("user:ada".into()), memory_id: Some(purged.memory.id), scope: "retention".into(), actor: "system".into() }];
+    let ledger = [LedgerEntry {
+        at: Utc::now(),
+        tenant: T.into(),
+        subject: Some("user:ada".into()),
+        memory_id: Some(purged.memory.id),
+        scope: "retention".into(),
+        actor: "system".into(),
+        detail: None,
+    }];
     drop(store);
 
     let from = manifest.verified_snapshot(&dir).unwrap();

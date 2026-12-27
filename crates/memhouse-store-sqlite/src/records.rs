@@ -2,13 +2,13 @@
 //! Writing and removing records inside a transaction the caller commits: one path for
 //! `insert`, `import_records` and `apply_intake`, and one cascade for every kind of deletion.
 
-use crate::governance::counts_for;
+use crate::governance::{counts_for, ledger_request};
 use crate::util::*;
 use crate::vector::{to_bits, to_half};
 use crate::SqliteStore;
 use chrono::{DateTime, SubsecRound, Utc};
 use memhouse_core::format::RecordLine;
-use memhouse_core::governance::DeletionStep;
+use memhouse_core::governance::{DeletionStep, KeptRow, RequestRowWhen, LEDGER_KEPT};
 use memhouse_core::types::*;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -125,14 +125,16 @@ pub(crate) fn drop_jobs(c: &Connection, jobs: &[(i64, Option<String>)], purge: b
 /// The ledger rows of a single deletion (`delete_with`).
 pub(crate) fn ledger_deleted(c: &Connection, tenant: &str, id: Uuid, subject: &str, gone: &[Uuid], kept_held: bool, actor: &str) -> anyhow::Result<()> {
     // One `memory` row, which a replay re-applies with the cascade; or, when a legal hold
-    // kept a dependent, a `record` row for each id that went, re-applied exactly.
+    // kept a dependent, a `record` row for each id that went, re-applied exactly. Where the
+    // record itself had gone earlier, each id that went gets a `memory` row of its own: what led
+    // from the record to it may have gone with that deletion, and a replay would not find the way.
     let at = now();
-    if kept_held {
+    if kept_held || !gone.contains(&id) {
         for g in gone {
             exec(
                 c,
-                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
-                params![at, tenant, subject, g.to_string(), actor],
+                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
+                params![at, tenant, subject, g.to_string(), actor, if kept_held { "record" } else { "memory" }],
             )?;
         }
     } else {
@@ -457,12 +459,27 @@ impl SqliteStore {
         if let Some(step) = step {
             // By any forget, not only one by id: what a hold keeps here may match the request
             // by no field of its own, and with this record goes what led to it (GOV-09).
+            let mut noted = 0;
             for below in &kept {
-                exec(
+                let new = exec(
                     c,
                     "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![tenant, step.request.to_string(), below.to_string(), ids, now()],
                 )?;
+                if new > 0 {
+                    // In the ledger too: a backup taken before this erasure knows neither the
+                    // request nor what a hold kept of it (TR-WF-03).
+                    exec(
+                        c,
+                        "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
+                         SELECT ?1, m.tenant, m.subject, m.id, ?4, 'deletion', ?5 FROM mh_memory m WHERE m.tenant = ?2 AND m.id = ?3",
+                        params![now(), tenant, below.to_string(), LEDGER_KEPT, json(&KeptRow { request: step.request, root: id })?],
+                    )?;
+                }
+                noted += new;
+            }
+            if noted > 0 {
+                ledger_request(c, tenant, step.request, RequestRowWhen::First)?;
             }
             if step.scope == ForgetScope::Record {
                 counted = 1;

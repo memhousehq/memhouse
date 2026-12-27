@@ -244,9 +244,82 @@ pub struct LedgerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_id: Option<Uuid>,
     /// `memory`, `retention`, `record`, `record-reset`, `subject`, `subject-reset`, `tenant`, or
-    /// one of [`crate::consolidation::LEDGER_SCOPES`].
+    /// one of [`crate::consolidation::LEDGER_SCOPES`]; or [`LEDGER_KEPT`] and [`LEDGER_REQUEST`],
+    /// which delete nothing.
     pub scope: String,
     pub actor: String,
+    /// What the row needs beside its ids (G39): a [`KeptRow`] or a [`RequestRow`], else absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+/// A ledger row for a record a legal hold kept below one that was erased for a deletion request
+/// (G39): `memory_id` is the record, `detail` a [`KeptRow`]. A replay notes it under the request.
+pub const LEDGER_KEPT: &str = "kept";
+
+/// A ledger row for a deletion request a legal hold delays (G39): `memory_id` is the *request's*
+/// id, `detail` a [`RequestRow`]. Written when a hold first keeps something of the request, when a
+/// hold is placed or released while it is open, and when it completes; the newest one counts.
+pub const LEDGER_REQUEST: &str = "request";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeptRow {
+    pub request: Uuid,
+    pub root: Uuid,
+}
+
+/// A request with the holds it may be waiting for: a restored database has to know both, or it
+/// would never finish the deletion, or finish it although a hold placed since the backup forbids it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestRow {
+    pub request: DeletionRequest,
+    /// The tenant's holds that were active at any time since the request was made.
+    #[serde(default)]
+    pub holds: Vec<LegalHold>,
+}
+
+/// When a store writes a [`LEDGER_REQUEST`] row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestRowWhen {
+    /// The ledger has none of this request yet.
+    First,
+    /// The ledger has one already: only of a request a hold delayed.
+    Known,
+    /// None yet, or what it says was deleted and is held has changed since.
+    Changed,
+}
+
+impl RequestRowWhen {
+    /// Whether to write one, by the newest row of the request in the ledger.
+    pub fn due(self, newest: Option<&serde_json::Value>, now: &DeletionRequest) -> bool {
+        match (self, newest) {
+            (RequestRowWhen::First, n) => n.is_none(),
+            (RequestRowWhen::Known, n) => n.is_some(),
+            (RequestRowWhen::Changed, None) => true,
+            (RequestRowWhen::Changed, Some(n)) => (n["request"]["deleted"].as_u64(), n["request"]["held"].as_u64()) != (Some(now.deleted), Some(now.held)),
+        }
+    }
+}
+
+impl LedgerEntry {
+    /// The row's `detail`, which a row of its scope must have.
+    pub fn detail_as<T: serde::de::DeserializeOwned>(&self) -> anyhow::Result<T> {
+        let detail = self.detail.clone().ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without its detail", self.scope, self.at.to_rfc3339()))?;
+        serde_json::from_value(detail).map_err(|e| anyhow::anyhow!("the detail of a `{}` ledger row of {}: {e}", self.scope, self.at.to_rfc3339()))
+    }
+
+    /// The audit event of a completed request that a replay brings back: the certificate is
+    /// bound into the restored chain as it was into the one that was lost.
+    pub fn certificate_event(&self, d: &DeletionRequest) -> Option<AuditEntry> {
+        let cert = d.certificate.as_ref().filter(|c| d.status == DeletionStatus::Completed && c.hash_ok())?;
+        Some(AuditEntry {
+            actor: d.actor.clone(),
+            action: "deletion.certificate".into(),
+            subject: (d.scope == ForgetScope::Subject).then(|| d.value.clone()),
+            memory_id: None,
+            detail: json!({ "request": d.id, "scope": d.scope.as_str(), "records": d.deleted, "verified": cert.verified, "certificate": cert.hash, "reapplied": true }),
+        })
+    }
 }
 
 /// What re-applying a ledger did.
@@ -337,6 +410,8 @@ pub struct Erasure {
     pub deleted: u64,
     /// Whether nothing of the tenant is left ([`TenantErasure::complete`]); true for the others.
     pub complete: bool,
+    /// For a forget by id: whether a copy of the record was still queued, and went too.
+    pub queued: bool,
 }
 
 /// A record a deletion request reached but a legal hold kept (GOV-09): it was derived or
@@ -1259,6 +1334,7 @@ pub mod evidence {
         ("retention_scopes", "GOV-06 / MEM-01 (G22)"),
         ("retention_resume", "TR-WF-02 (G22)"),
         ("restore_replay", "TR-WF-03 (G22)"),
+        ("restore_keeps_erasures", "TR-WF-03 / GOV-09 (G39)"),
         ("rls_bypass", "TR-DB-03 (G22)"),
         ("episodic_partitions", "TR-DB-04 / GOV-06 (G22)"),
         ("audit_anchor", "GOV-12 (G22)"),

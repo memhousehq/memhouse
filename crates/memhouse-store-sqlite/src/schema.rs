@@ -142,8 +142,10 @@ CREATE TABLE IF NOT EXISTS mh_deletion_ledger (
   subject   TEXT,
   memory_id TEXT,
   scope     TEXT NOT NULL,
-  actor     TEXT NOT NULL
+  actor     TEXT NOT NULL,
+  detail    TEXT
 );
+CREATE INDEX IF NOT EXISTS mh_deletion_ledger_request_idx ON mh_deletion_ledger (tenant, memory_id) WHERE scope = 'request';
 
 -- Enrichment queue: one job per ingested session (TR-LT-05: a table of the same file).
 CREATE TABLE IF NOT EXISTS mh_enrich_job (

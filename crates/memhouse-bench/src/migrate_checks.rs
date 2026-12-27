@@ -274,7 +274,7 @@ async fn erasure_and_audit(engine: &Engine) -> Outcome {
         }
         let ledger = store.migration_dump("deletion_ledger", None, 100).await?;
         let scopes: Vec<&str> = ledger.iter().filter_map(|r| r["scope"].as_str()).collect();
-        if scopes != ["memory", "subject", "consolidation-unusable", "record"]
+        if scopes != ["memory", "subject", "request", "consolidation-unusable", "request", "kept", "record"]
             || ledger[0]["memory_id"] != seeded.deleted.to_string()
             || ledger[1]["subject"] != seeded.erased_subject.as_str()
         {

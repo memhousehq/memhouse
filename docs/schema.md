@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **18** (`mh_meta.schema_version`). Version 1 to 17 databases upgrade in place on
+Schema version **19** (`mh_meta.schema_version`). Version 1 to 18 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -30,6 +30,8 @@ memory, and the reason an extraction job waits, one nullable column. Version 16 
 [consolidation links](#consolidation-links): one new table and two triggers. Version 17 added the
 [layer of a policy activation](#policy-layers), one column. Version 18 added what a legal hold keeps
 of a [deletion request](#legal-hold-deletion-request-job-run): one new table, which is not memory.
+Version 19 added the detail of a [deletion-ledger row](operations.md#re-applying-deletions-after-a-restore): one nullable
+column and an index.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments

@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 129 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 130 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -3014,10 +3014,10 @@ hosted checks; what changed:
       from what it deleted that a legal hold kept under another label
       ([governance.md](governance.md#legal-hold)); a forget by id does;~~ (settled by
       [G39](#g39--erasure-that-survives-holds-restores-and-migration), 27 December 2026)
-    - the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
-      restore of a backup taken before that deletion does not bring it back;
-    - a forget that removes a record still only queued writes no ledger row, so a backup
-      taken before it brings the queued record back on restore;
+    - ~~the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
+      restore of a backup taken before that deletion does not bring it back;~~ (G39)
+    - ~~a forget that removes a record still only queued writes no ledger row, so a backup
+      taken before it brings the queued record back on restore;~~ (G39)
     - an exact ledger replay removes queued promotions of the record also where the live
       operation (a retention purge) left them to be stored as a rejected stub;
     - a strict write to a partitioned table does not look an id up over every partition (an
@@ -4307,10 +4307,10 @@ hosted checks; what changed:
   partitions).
 - **Deliverables:**
   - [x] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
-  - [ ] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
-  - [ ] certificate count written in the erasure transaction
+  - [x] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
+  - [x] certificate count written in the erasure transaction
   - [ ] row-level security and monthly partitions tested together
-  - [ ] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
+  - [x] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
 - **Done when:** the new checks pass on both profiles and the limits are struck from G22's list.
 - **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
 - **Progress (2026-12-27):** started early, while the rest of G26 waits for the review of the dates in
@@ -4323,12 +4323,19 @@ hosted checks; what changed:
     hold placed or released later is then never missing from the answer
     (`memhouse deletion pending <id>`).
   - The certificate's count is added in the transaction of each erasure (`Store::erase_for`; a store
-    without it keeps the earlier path). The box stays open: a forget by id of a record that was only
-    queued is still counted afterwards, and goes with the queue-only erasures of the ledger.
+    without it keeps the earlier path).
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
-  - Next: the ledger rows for held descendants and queue-only erasures, then row-level security
-    together with monthly partitions.
+  - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete
+    nothing: `kept` (a held record below an erased one) and `request` (a delayed request with the
+    holds it may wait for). The holds had to come along: without them a restored database would carry
+    out a deletion that a hold placed after the backup forbids. A record that was only queued gets a
+    `memory` row when it is forgotten, by any scope, and is counted with its removal.
+  - A gap found on the way, closed: a held record that was erased later through the note of a forget
+    by id left one ledger row for the record first forgotten; a replay found no way from it to a
+    record two promotions down. Each record that goes that way has a row of its own now.
+  - New check `restore_keeps_erasures`, on both profiles: 130 on Postgres, 125 on Lite.
+  - Next: row-level security together with monthly partitions, and lease fencing in the deletes.
 
 ### Stage F — Regulated
 

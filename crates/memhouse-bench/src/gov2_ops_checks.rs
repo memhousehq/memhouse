@@ -135,7 +135,7 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
         problems.push(format!("the restored audit chain: broken at {broken:?} of {n}; {restores} backup.restore events (2 expected), {reapplied} deletion.reapply events (3: a record, a subject, the retention rows)"));
     }
     // An unknown kind of deletion is refused whole, not skipped.
-    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into() };
+    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into(), detail: None };
     if r.store.ledger_apply(&[unknown], "cli", T, json!({})).await.is_ok() {
         problems.push("a ledger row of an unknown kind was accepted".into());
     }
@@ -148,6 +148,185 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
         problems,
         format!("{given} ledger rows, {} known to the backup → {} re-applied, {} records removed; 0 on the second replay", rep.known, rep.applied, rep.records_removed),
         "the restored database is refused until the ledger is re-applied; the deleted record, the erased subject and the purged rounds with their fact are gone again; the audit chain verifies",
+    )
+}
+
+/// TR-WF-03 for what is not a plain erasure of a stored record: deletions a legal hold delays, and
+/// records that were only queued.
+pub(crate) async fn restore_keeps_erasures(base: &Engine) -> Outcome {
+    let live = Scratch::create(base, "g39live").await?;
+    let mut backup = None;
+    let result = delayed_restore_scenario(base, &live, &mut backup).await;
+    let dropped_backup = match backup {
+        Some(b) => b.drop().await,
+        None => Ok(()),
+    };
+    crate::gov2_checks::with_cleanup(result, [dropped_backup, live.drop().await])
+}
+
+/// A write as it waits in the queue: nothing of it is stored yet.
+fn queued(t: &Memory, subject: &str, source: &str, content: String) -> memhouse_core::intake::Proposal {
+    let row = record(t, subject, MemoryKind::Semantic, content, 0, |m| m.source = source.into());
+    memhouse_core::intake::Proposal {
+        id: Uuid::now_v7(),
+        tenant: T.into(),
+        subject: subject.into(),
+        actor: "bench".into(),
+        user: None,
+        source: source.into(),
+        op: memhouse_core::intake::Op::Remember,
+        entry: memhouse_core::intake::Entry::Commit,
+        records: vec![memhouse_core::intake::PendingRecord {
+            content_hash: row.content_hash,
+            memory: row.memory,
+            redactions: vec![],
+            focus: None,
+            structured: None,
+            code_refs: vec![],
+            refs_inherited: false,
+            refs_from: None,
+            chars: None,
+        }],
+        session_id: None,
+        enqueued_at: Utc::now(),
+    }
+}
+
+async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scratch>) -> Outcome {
+    let mut problems = vec![];
+    let e = engine_on(base, &live.url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+    // Two chains of promotions, each with its last record under a matter of its own.
+    let chain = |n: usize, subject: &str| {
+        let top = record(&t, subject, MemoryKind::Episodic, words("dr", n), 0, |m| m.source = format!("dr-import-{n}"));
+        let mid = record(&t, subject, MemoryKind::Semantic, words("dr", n + 1), 0, |m| m.metadata = from(top.memory.id));
+        let low = record(&t, subject, MemoryKind::Procedural, words("dr", n + 2), 0, |m| (m.source, m.metadata) = (format!("dr-matter-{n}"), from(mid.memory.id)));
+        [top, mid, low]
+    };
+    let (open, closed) = (chain(0, "dr:open"), chain(10, "dr:closed"));
+    let ids = |c: &[NewMemory; 3]| [c[0].memory.id, c[1].memory.id, c[2].memory.id];
+    let ([_, _, open_low], [closed_top, ..]) = (ids(&open), ids(&closed));
+    e.store.insert(&open).await?;
+    e.store.insert(&closed).await?;
+    let by_id = queued(&t, "dr:queue", "dr-app", words("dr-queued", 0));
+    let by_source = queued(&t, "dr:queue", "dr-queue-import", words("dr-queued", 1));
+    let stays = queued(&t, "dr:queue", "dr-app", words("dr-queued", 2));
+    let [by_id_record, by_source_record, stays_record] = [&by_id, &by_source, &stays].map(|p| p.records[0].memory.id);
+    for p in [&by_id, &by_source, &stays] {
+        e.intake.enqueue(p).await?;
+    }
+
+    // The backup knows none of the holds, the requests or the deletions that follow.
+    *backup = Some(live.copy("bk").await?);
+    let backup = backup.as_ref().expect("made");
+
+    // One deletion waits for its hold, and for another that is placed later.
+    let first = e.hold_place(T, "source", "dr-matter-0", "matter 2026-51", "counsel").await?;
+    let waits = e.forget_by(ForgetRequest { source: Some("dr-import-0".into()), actor: Some("dpo".into()), ..Default::default() }).await?;
+    let second = e.hold_place(T, "subject", "dr:open", "matter 2026-52", "counsel").await?;
+    // The other is finished: its last record is reached only through what went before it.
+    let short = e.hold_place(T, "source", "dr-matter-10", "matter 2026-53", "counsel").await?;
+    let finished = e.forget_by(ForgetRequest { id: Some(closed_top), actor: Some("dpo".into()), ..Default::default() }).await?;
+    e.hold_release(T, short.id, "counsel").await?;
+    let (Some(waits_id), Some(finished_id)) = (waits.deletion_id, finished.deletion_id) else { anyhow::bail!("a forget answered without a deletion id") };
+    if (waits.deleted, waits.held, finished.deleted, finished.held) != (1, 1, 1, 1) || !ids_of(&e, "dr:closed").await?.is_empty() {
+        problems.push(format!("on the live database: ({}, {}) and ({}, {}) deleted and held ((1, 1) twice expected)", waits.deleted, waits.held, finished.deleted, finished.held));
+    }
+    // Two of three queued writes are forgotten before they are stored: one by its id, where the
+    // process dies right after, and one by its source.
+    let died = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Record,
+        value: by_id_record.to_string(),
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::minutes(30),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&died).await?;
+    let step = DeletionStep { request: died.id, scope: died.scope, value: &died.value };
+    e.store.erase_for(T, Erase::Record(by_id_record), "dpo", &step).await?;
+    e.resume_deletions(T).await?;
+    let certified = e.deletion(T, died.id).await?.certificate.map(|c| (c.verified, c.records_deleted));
+    if certified != Some((true, 1)) {
+        problems.push(format!("a queued record forgotten by id, the process stopped after it: certificate {certified:?} ((true, 1) expected)"));
+    }
+    e.forget_by(ForgetRequest { source: Some("dr-queue-import".into()), actor: Some("dpo".into()), ..Default::default() }).await?;
+    let ledger = e.store.ledger_export().await?;
+
+    let r = engine_on(base, &backup.url, PgOptions::default(), |_| {}).await?;
+    r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
+    let again = r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
+    // The queue: what was forgotten is gone from it, the third write is still there.
+    let mut in_queue = vec![];
+    for id in [by_id_record, by_source_record, stays_record] {
+        in_queue.push(r.intake.pending(T, id).await?.is_some());
+    }
+    if in_queue != [false, false, true] {
+        problems.push(format!("after the restore, in the queue (forgotten by id, forgotten by source, untouched): {in_queue:?}, expected [false, false, true]"));
+    }
+    // A retention pass changes nothing: both holds are there, also the one placed later.
+    r.retention_run(Default::default()).await?;
+    let left = (ids_of(&r, "dr:open").await?, ids_of(&r, "dr:closed").await?.len());
+    let state = r.deletion(T, waits_id).await?;
+    let mut keeps = r.deletion_pending(T, waits_id, 10).await?.iter().flat_map(|p| p.holds.clone()).collect::<Vec<_>>();
+    keeps.sort();
+    let mut both = vec![first.id, second.id];
+    both.sort();
+    if left != (HashSet::from([open_low]), 0) || again.applied != 0 || (state.status, state.deleted, state.held) != (DeletionStatus::Held, 1, 1) || keeps != both {
+        problems.push(format!(
+            "after the restore: {} records of the delayed deletion left (the held one), {} of the finished one (0); the delayed one is {:?} with {} deleted and {} held (held, 1, 1) by {} holds (2); a second replay applied {} rows (0)",
+            left.0.len(),
+            left.1,
+            state.status,
+            state.deleted,
+            state.held,
+            keeps.len(),
+            again.applied
+        ));
+    }
+    // The finished one is known with its certificate, which the restored chain carries.
+    let done = r.deletion(T, finished_id).await?;
+    let checked = match &done.certificate {
+        Some(c) => Some((c.records_deleted, r.certificate_check(T, c).await?)),
+        None => None,
+    };
+    if checked != Some((2, (true, true))) || r.store.legal_hold_get(T, short.id).await?.is_none_or(|h| h.active()) {
+        problems.push(format!(
+            "after the restore the finished deletion is {:?} with (records, (hash, in the chain)) {checked:?}, expected (2, (true, true)), and its hold released",
+            done.status
+        ));
+    }
+    // The holds are released in the restored database: the deletion is carried out there.
+    r.hold_release(T, first.id, "counsel").await?;
+    let still = ids_of(&r, "dr:open").await?.len();
+    r.hold_release(T, second.id, "counsel").await?;
+    let done = r.deletion(T, waits_id).await?;
+    let gone = ids_of(&r, "dr:open").await?.is_empty();
+    let certified = done.certificate.as_ref().map(|c| (c.verified, c.records_deleted));
+    if still != 1 || !gone || certified != Some((true, 2)) {
+        problems.push(format!(
+            "the holds released in the restored database: {still} left after the first (1), all gone after the second: {gone}, certificate {certified:?} ((true, 2) expected)"
+        ));
+    }
+    let (n, broken) = r.store.audit_verify().await?;
+    if broken.is_some() {
+        problems.push(format!("the restored audit chain is broken at {broken:?} of {n}"));
+    }
+    verdict(
+        problems,
+        format!(
+            "{} ledger rows re-applied: 2 of 3 queued writes gone, 1 delayed deletion held by 2 holds and finished after their release, 1 finished deletion with its certificate",
+            ledger.len()
+        ),
+        "no queued record that was forgotten comes back; a deletion a hold delays waits in the restored database for the same holds, and is then carried out and certified",
     )
 }
 

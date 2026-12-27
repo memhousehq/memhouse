@@ -2152,8 +2152,18 @@ impl Engine {
         // Whatever of it is still queued goes first (a proposal that could not be settled, or a
         // poison one whose records could not be stored): only this record leaves the proposal,
         // and it waits for an insert in progress, so the delete below sees what that wrote.
-        let queued = self.intake.discard(&t, ForgetScope::Record, &id.to_string()).await? > 0;
-        let erased = self.erase_step(&t, Erase::Record(id), &actor, step).await?;
+        // For a deletion request the store does both in one transaction, with the count.
+        let (queued, erased) = match step {
+            Some(step) => {
+                let erased = self.erase_step(&t, Erase::Record(id), &actor, Some(step)).await?;
+                // (Finds nothing where the queue is the store's own, and it did so.)
+                (self.intake.discard(&t, ForgetScope::Record, &id.to_string()).await? > 0 || erased.queued, erased)
+            }
+            None => {
+                let queued = self.intake.discard(&t, ForgetScope::Record, &id.to_string()).await? > 0;
+                (queued, self.erase_step(&t, Erase::Record(id), &actor, None).await?)
+            }
+        };
         let ok = erased.deleted > 0 || queued;
         self.working.drop_record(id);
         if ok {
@@ -2167,7 +2177,7 @@ impl Engine {
     pub(crate) async fn erase_step(&self, tenant: &str, what: Erase<'_>, actor: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<StepDone> {
         if let Some(step) = step {
             if let Some(e) = self.store.erase_for(tenant, what, actor, step).await? {
-                return Ok(StepDone { deleted: e.deleted, counted: e.deleted, complete: e.complete, by_store: true });
+                return Ok(StepDone { deleted: e.deleted, counted: e.deleted, complete: e.complete, queued: e.queued, by_store: true });
             }
         }
         let (deleted, complete) = match what {
@@ -2178,7 +2188,7 @@ impl Engine {
                 (t.deleted, t.complete)
             }
         };
-        Ok(StepDone { deleted, counted: 0, complete, by_store: false })
+        Ok(StepDone { deleted, counted: 0, complete, queued: false, by_store: false })
     }
 
     /// `forget` by record, subject, user, agent, source or the whole tenant (CORE-05), with one
@@ -2689,6 +2699,8 @@ pub(crate) struct StepDone {
     pub counted: u64,
     /// Whether nothing of the tenant is left; true for a record or a subject.
     pub complete: bool,
+    /// Whether the store took a queued copy of the record too.
+    pub queued: bool,
     /// Whether the store did it for the request, and so counted it.
     pub by_store: bool,
 }

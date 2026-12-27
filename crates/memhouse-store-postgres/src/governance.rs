@@ -15,6 +15,7 @@ use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LedgerEntry, LegalHold, PendingErasure, PurgeAge, PurgeOutcome,
     PurgeSpec, Reapplied, ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
 };
+use memhouse_core::governance::{KeptRow, RequestRow, RequestRowWhen, LEDGER_KEPT, LEDGER_REQUEST};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
 use sqlx::{PgConnection, Row};
@@ -286,6 +287,13 @@ BEGIN
 END $$;
 CREATE OR REPLACE TRIGGER mh_deletion_unfinished BEFORE UPDATE ON mh_deletion_request
   FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status <> 'completed') EXECUTE FUNCTION mh_deletion_unfinished();
+"#;
+
+/// Schema v19 (G39, TR-WF-03). Expand-only: what a ledger row needs beside its ids, absent on
+/// every row from before, and an index that finds the rows of one deletion request.
+pub(crate) const SCHEMA_V19_DDL: &str = r#"
+ALTER TABLE mh_deletion_ledger ADD COLUMN IF NOT EXISTS detail jsonb;
+CREATE INDEX IF NOT EXISTS mh_deletion_ledger_request_idx ON mh_deletion_ledger (tenant, memory_id) WHERE scope = 'request';
 "#;
 
 /// Whether a deleted row `m` counts for a deletion request: it matches the request's scope
@@ -727,14 +735,17 @@ impl PgStore {
 
     /// The ledger rows of a deletion that `delete_in` carried out: one `memory` row, which a
     /// replay re-applies with the cascade, or, when a legal hold kept a dependent, a `record`
-    /// row for each id that went, which a replay re-applies exactly.
+    /// row for each id that went, which a replay re-applies exactly. Where the record itself had
+    /// gone earlier, each id that went gets a `memory` row of its own: what led from the record to
+    /// it may have gone with that earlier deletion, and a replay would no longer find the way.
     pub(crate) async fn ledger_deleted(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, d: &Deleted, actor: &str) -> anyhow::Result<()> {
-        if d.kept_held {
-            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, 'record', $3 FROM unnest($4::uuid[]) AS t(i)")
+        if d.kept_held || !d.ids.contains(&id) {
+            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, $5, $3 FROM unnest($4::uuid[]) AS t(i)")
                 .bind(tenant)
                 .bind(&d.subject)
                 .bind(actor)
                 .bind(&d.ids)
+                .bind(if d.kept_held { "record" } else { "memory" })
                 .execute(&mut *tx)
                 .await?;
         } else {
@@ -1208,6 +1219,7 @@ impl PgStore {
             .bind(h.placed_at)
             .execute(&mut *tx)
             .await?;
+        self.ledger_open_requests(&mut tx, &h.tenant).await?;
         self.audit_in(&mut tx, &h.tenant, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -1225,6 +1237,7 @@ impl PgStore {
         if n == 0 {
             return Ok(false);
         }
+        self.ledger_open_requests(&mut tx, tenant).await?;
         self.audit_in(&mut tx, tenant, audit).await?;
         tx.commit().await?;
         Ok(true)
@@ -1269,17 +1282,152 @@ impl PgStore {
 
     async fn note_pending(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, root: Uuid, held: &[Uuid]) -> anyhow::Result<()> {
         if !held.is_empty() {
-            sqlx::query(
+            let noted: Vec<Uuid> = sqlx::query_scalar(
                 "INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) SELECT $1, $2, i, $3, clock_timestamp() FROM unnest($4::uuid[]) AS t(i) \
-                 ON CONFLICT (request_id, memory_id) DO NOTHING",
+                 ON CONFLICT (request_id, memory_id) DO NOTHING RETURNING memory_id",
             )
             .bind(tenant)
             .bind(request)
             .bind(root)
             .bind(held)
+            .fetch_all(&mut *tx)
+            .await?;
+            if noted.is_empty() {
+                return Ok(());
+            }
+            // In the ledger too: a backup taken before this erasure knows neither the request nor
+            // what a hold kept of it (TR-WF-03).
+            sqlx::query(
+                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
+                 SELECT clock_timestamp(), $1, m.subject, m.id, $3, 'deletion', $4 FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2)",
+            )
+            .bind(tenant)
+            .bind(&noted)
+            .bind(LEDGER_KEPT)
+            .bind(serde_json::to_value(KeptRow { request, root })?)
+            .execute(&mut *tx)
+            .await?;
+            self.ledger_request(tx, tenant, request, RequestRowWhen::First).await?;
+        }
+        Ok(())
+    }
+
+    /// Write the state of a deletion request, with the holds it may wait for, to the ledger.
+    async fn ledger_request(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, when: RequestRowWhen) -> anyhow::Result<()> {
+        let row = sqlx::query("SELECT * FROM mh_deletion_request WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+        let Some(request) = row.as_ref().map(deletion_of).transpose()? else { return Ok(()) };
+        let newest: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT detail FROM mh_deletion_ledger WHERE tenant = $1 AND memory_id = $2 AND scope = 'request' ORDER BY id DESC LIMIT 1")
+                .bind(tenant)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if !when.due(newest.as_ref(), &request) {
+            return Ok(());
+        }
+        let holds = sqlx::query("SELECT * FROM mh_legal_hold WHERE tenant = $1 AND (released_at IS NULL OR released_at >= $2) ORDER BY placed_at, id")
+            .bind(tenant)
+            .bind(request.requested_at)
+            .fetch_all(&mut *tx)
+            .await?;
+        let holds = holds.iter().map(hold_of).collect::<anyhow::Result<Vec<_>>>()?;
+        sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail) VALUES (clock_timestamp(), $1, $2, $3, $4, $5)")
+            .bind(tenant)
+            .bind(id)
+            .bind(LEDGER_REQUEST)
+            .bind(request.actor.clone())
+            .bind(serde_json::to_value(RequestRow { request, holds })?)
+            .execute(&mut *tx)
+            .await?;
+        Ok(())
+    }
+
+    /// A hold was placed or released: the open requests of the ledger may wait for other holds now.
+    async fn ledger_open_requests(&self, tx: &mut PgConnection, tenant: &str) -> anyhow::Result<()> {
+        let open: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM mh_deletion_request WHERE tenant = $1 AND status <> 'completed' ORDER BY requested_at, id").bind(tenant).fetch_all(&mut *tx).await?;
+        for id in open {
+            self.ledger_request(tx, tenant, id, RequestRowWhen::Known).await?;
+        }
+        Ok(())
+    }
+
+    /// Re-apply a `request` row: the request as it then was, and its holds. Returns the holds' ids.
+    async fn request_reapply(&self, tx: &mut PgConnection, e: &LedgerEntry) -> anyhow::Result<Vec<Uuid>> {
+        let RequestRow { request, holds } = e.detail_as()?;
+        for h in &holds {
+            // Placed since the backup, or released since: the later state wins, and a release is
+            // never undone.
+            sqlx::query(
+                "INSERT INTO mh_legal_hold (id, tenant, target_kind, target, reason, placed_by, placed_at, released_by, released_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 ON CONFLICT (id) DO UPDATE SET released_by = EXCLUDED.released_by, released_at = EXCLUDED.released_at \
+                 WHERE mh_legal_hold.released_at IS NULL AND EXCLUDED.released_at IS NOT NULL",
+            )
+            .bind(h.id)
+            .bind(&h.tenant)
+            .bind(&h.target_kind)
+            .bind(&h.target)
+            .bind(&h.reason)
+            .bind(&h.placed_by)
+            .bind(h.placed_at)
+            .bind(&h.released_by)
+            .bind(h.released_at)
             .execute(&mut *tx)
             .await?;
         }
+        if self.deletion_write(tx, &request).await? > 0 && request.status == DeletionStatus::Completed {
+            if let Some(a) = e.certificate_event(&request) {
+                self.audit_in(tx, &request.tenant, &a).await?;
+            }
+            sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2").bind(&request.tenant).bind(request.id).execute(&mut *tx).await?;
+        }
+        Ok(holds.iter().map(|h| h.id).collect())
+    }
+
+    /// Take one record out of the queue (`IntakeQueue::discard`), with the promotions of it that
+    /// are queued. One that was only queued gets its ledger row here, with the removal: there is no
+    /// stored record whose deletion would write it, and a backup taken while it was queued still
+    /// holds it (TR-WF-03).
+    pub(crate) async fn discard_record(&self, tx: &mut PgConnection, tenant: &str, id: Uuid) -> anyhow::Result<u64> {
+        let subjects: Vec<String> = sqlx::query_scalar(
+            "UPDATE mh_intake SET record_ids = array_remove(record_ids, $2), \
+               payload = jsonb_set(payload, '{records}', coalesce((SELECT jsonb_agg(r) FROM jsonb_array_elements(payload -> 'records') r \
+                                                                     WHERE r -> 'memory' ->> 'id' <> $2::text), '[]'::jsonb)) \
+             WHERE tenant = $1 AND record_ids @> ARRAY[$2] AND payload IS NOT NULL AND status IN ('pending', 'running', 'dead') RETURNING subject",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(subject) = subjects.first() {
+            self.ledger_discarded(tx, tenant, subject, &[id]).await?;
+        }
+        sqlx::query("DELETE FROM mh_intake WHERE tenant = $1 AND cardinality(record_ids) = 0 AND status IN ('pending', 'running', 'dead')").bind(tenant).execute(&mut *tx).await?;
+        // A promotion of this record that is still queued (or set aside with its content)
+        // goes with it (MEM-05): it is no longer readable by its id, and never written.
+        let promoted = sqlx::query(
+            "DELETE FROM mh_intake WHERE tenant = $1 AND payload IS NOT NULL \
+             AND jsonb_path_exists(payload, '$.records[*].memory.metadata.promoted_from[*] ? (@ == $id)', jsonb_build_object('id', $2::text))",
+        )
+        .bind(tenant)
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        Ok(subjects.len() as u64 + promoted)
+    }
+
+    /// The ledger rows of queued records that were discarded and never stored.
+    pub(crate) async fn ledger_discarded(&self, tx: &mut PgConnection, tenant: &str, subject: &str, ids: &[Uuid]) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT clock_timestamp(), $1, $2, i, 'memory', 'intake.discard' FROM unnest($3::uuid[]) AS t(i) \
+             WHERE NOT EXISTS (SELECT 1 FROM mh_memory m WHERE m.tenant = $1 AND m.id = i)",
+        )
+        .bind(tenant)
+        .bind(subject)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
         Ok(())
     }
 
@@ -1301,18 +1449,23 @@ impl PgStore {
         match what {
             Erase::Record(id) => {
                 let mut tx = self.pool.begin().await?;
-                let Some(deleted) = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await? else {
-                    return Ok(Erasure { deleted: 0, complete: true });
-                };
-                self.ledger_deleted(&mut tx, tenant, id, &deleted, actor).await?;
-                self.deletion_count(&mut tx, tenant, step.request, deleted.counted).await?;
+                // The queue first: this waits for an insert of the record in progress, and the
+                // delete then sees what it wrote. (A forget by source, user or agent has taken
+                // its proposals out by then.)
+                let queued = step.scope == ForgetScope::Record && self.discard_record(&mut tx, tenant, id).await? > 0;
+                let deleted = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await?;
+                if let Some(d) = &deleted {
+                    self.ledger_deleted(&mut tx, tenant, id, d, actor).await?;
+                }
+                let counted = deleted.map_or(queued as u64, |d| d.counted);
+                self.deletion_count(&mut tx, tenant, step.request, counted).await?;
                 tx.commit().await?;
-                Ok(Erasure { deleted: deleted.counted, complete: true })
+                Ok(Erasure { deleted: counted, complete: true, queued })
             }
-            Erase::Subject(subject) => Ok(Erasure { deleted: self.delete_subject_for(tenant, subject, actor, true, Some(step.request)).await?, complete: true }),
+            Erase::Subject(subject) => Ok(Erasure { deleted: self.delete_subject_for(tenant, subject, actor, true, Some(step.request)).await?, complete: true, queued: false }),
             Erase::Tenant => {
                 let e = self.erase_tenant_for(tenant, actor, Some(step.request)).await?;
-                Ok(Erasure { deleted: e.deleted, complete: e.complete })
+                Ok(Erasure { deleted: e.deleted, complete: e.complete, queued: false })
             }
         }
     }
@@ -1376,6 +1529,12 @@ impl PgStore {
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let written = self.deletion_write(&mut tx, d).await?;
+        match d.status {
+            DeletionStatus::Held if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Changed).await?,
+            // Only of a request a hold delayed: the ledger has it, and must not leave it open.
+            DeletionStatus::Completed if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Known).await?,
+            _ => {}
+        }
         // (Nothing is written, too, while a noted record is still there: `mh_deletion_unfinished`.)
         if d.status == DeletionStatus::Completed && written > 0 {
             sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2").bind(&d.tenant).bind(d.id).execute(&mut *tx).await?;
@@ -1537,7 +1696,7 @@ impl PgStore {
     }
 
     pub(crate) async fn ledger(&self) -> anyhow::Result<Vec<LedgerEntry>> {
-        let rows = sqlx::query("SELECT at, tenant, subject, memory_id, scope, actor FROM mh_deletion_ledger ORDER BY id").fetch_all(&self.pool).await?;
+        let rows = sqlx::query("SELECT at, tenant, subject, memory_id, scope, actor, detail FROM mh_deletion_ledger ORDER BY id").fetch_all(&self.pool).await?;
         rows.iter()
             .map(|r| {
                 Ok(LedgerEntry {
@@ -1547,6 +1706,7 @@ impl PgStore {
                     memory_id: r.try_get("memory_id")?,
                     scope: r.try_get("scope")?,
                     actor: r.try_get("actor")?,
+                    detail: r.try_get("detail")?,
                 })
             })
             .collect()
@@ -1596,7 +1756,9 @@ impl PgStore {
         let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
         ordered.sort_by_key(|e| e.at);
         // Refused before anything is applied: an unknown kind of deletion left out would be an erasure undone.
-        let known_scope = |s: &str| ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant"].contains(&s) || ledger_effect(s).is_some();
+        let known_scope = |s: &str| {
+            ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant", LEDGER_KEPT, LEDGER_REQUEST].contains(&s) || ledger_effect(s).is_some()
+        };
         if let Some(e) = ordered.iter().find(|e| !known_scope(&e.scope)) {
             anyhow::bail!("unknown deletion-ledger scope {:?} (row of {}); nothing was applied", e.scope, e.at.to_rfc3339());
         }
@@ -1613,7 +1775,25 @@ impl PgStore {
                 rep.known += 1;
                 continue;
             }
+            let mut request_holds = vec![];
             let removed = match e.scope.as_str() {
+                LEDGER_KEPT => {
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
+                    let row: KeptRow = e.detail_as()?;
+                    sqlx::query("INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (request_id, memory_id) DO NOTHING")
+                        .bind(&e.tenant)
+                        .bind(row.request)
+                        .bind(id)
+                        .bind(row.root)
+                        .bind(e.at)
+                        .execute(&mut *tx)
+                        .await?;
+                    0
+                }
+                LEDGER_REQUEST => {
+                    request_holds = self.request_reapply(&mut tx, e).await?;
+                    0
+                }
                 s if ledger_effect(s).is_some() => {
                     let reason = ledger_effect(s).flatten();
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
@@ -1634,8 +1814,9 @@ impl PgStore {
                     // Retention keeps what was promoted from a purged record; a deletion does not.
                     let removed = self.delete_in(&mut tx, &e.tenant, id, e.scope == "memory", false).await?.map_or(0, |d| d.ids.len() as u64);
                     // The backup may hold the record still queued: it leaves its proposal, or the
-                    // restored queue would write it again.
-                    self.unqueue_in(&mut tx, &e.tenant, id, false).await?;
+                    // restored queue would write it again; so does a queued promotion of a deleted
+                    // one, also when the backup does not hold the record itself.
+                    self.unqueue_in(&mut tx, &e.tenant, id, e.scope == "memory").await?;
                     removed
                 }
                 "subject" | "subject-reset" => {
@@ -1652,16 +1833,22 @@ impl PgStore {
                     n
                 }
             };
-            sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES ($1, $2, $3, $4, $5, $6)")
+            sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) VALUES ($1, $2, $3, $4, $5, $6, $7)")
                 .bind(e.at)
                 .bind(&e.tenant)
                 .bind(&e.subject)
                 .bind(e.memory_id)
                 .bind(&e.scope)
                 .bind(&e.actor)
+                .bind(&e.detail)
                 .execute(&mut *tx)
                 .await?;
-            if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
+            if e.scope == LEDGER_REQUEST {
+                // (`memory_id` of such a row is the request's.)
+                let detail = serde_json::json!({ "scope": e.scope, "request": e.memory_id, "holds": request_holds, "deleted_at": e.at, "deleted_by": e.actor, "records": 0 });
+                let a = AuditEntry { actor: actor.into(), action: "deletion.reapply".into(), subject: None, memory_id: None, detail };
+                self.audit_in(&mut tx, &e.tenant, &a).await?;
+            } else if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.clone(), e.scope.clone())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

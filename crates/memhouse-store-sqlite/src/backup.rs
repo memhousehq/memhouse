@@ -28,6 +28,7 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SNAPSHOT_FILE: &str = "memhouse.db";
 pub const LEDGER_FILE: &str = "deletion-ledger.jsonl";
 
+use memhouse_core::governance::{KeptRow, LEDGER_KEPT, LEDGER_REQUEST};
 pub use memhouse_core::governance::{LedgerEntry, Reapplied};
 
 /// What identifies a ledger row: the same deletion is applied once, whoever carries it.
@@ -192,7 +193,7 @@ impl SqliteStore {
 
     /// Every row of the deletion ledger, oldest first.
     pub fn ledger(&self) -> anyhow::Result<Vec<LedgerEntry>> {
-        rows(&self.conn(), "SELECT at, tenant, subject, memory_id, scope, actor FROM mh_deletion_ledger ORDER BY id", [], |r| {
+        rows(&self.conn(), "SELECT at, tenant, subject, memory_id, scope, actor, detail FROM mh_deletion_ledger ORDER BY id", [], |r| {
             Ok(LedgerEntry {
                 at: at(r.get(0)?),
                 tenant: r.get(1)?,
@@ -200,6 +201,7 @@ impl SqliteStore {
                 memory_id: r.get::<_, Option<String>>(3)?.map(|s| crate::util::uuid_of(&s)).transpose()?,
                 scope: r.get(4)?,
                 actor: r.get(5)?,
+                detail: r.get::<_, Option<String>>(6)?.map(|d| serde_json::from_str(&d)).transpose()?,
             })
         })
     }
@@ -265,7 +267,22 @@ impl SqliteStore {
             // the snapshot was taken, so everything the snapshot holds was written before it,
             // whatever a record's `created_at` says (an import keeps the file's times).
             let need = |v: Option<&str>, what: &str| v.map(String::from).ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a {what}", e.scope, e.at.to_rfc3339()));
+            let mut request_holds = vec![];
             let removed = match e.scope.as_str() {
+                LEDGER_KEPT => {
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
+                    let row: KeptRow = e.detail_as()?;
+                    exec(
+                        &tx,
+                        "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![e.tenant, row.request.to_string(), id.to_string(), row.root.to_string(), us(e.at)],
+                    )?;
+                    0
+                }
+                LEDGER_REQUEST => {
+                    request_holds = crate::governance::request_reapply(&tx, e)?;
+                    0
+                }
                 s if ledger_effect(s).is_some() => {
                     let reason = ledger_effect(s).flatten();
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
@@ -305,13 +322,17 @@ impl SqliteStore {
             };
             exec(
                 &tx,
-                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![key.0, e.tenant, e.subject, key.3, e.scope, e.actor],
+                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![key.0, e.tenant, e.subject, key.3, e.scope, e.actor, e.detail.as_ref().map(|d| d.to_string())],
             )?;
             known.insert(key);
             rep.applied += 1;
             rep.records_removed += removed;
-            if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
+            if e.scope == LEDGER_REQUEST {
+                // (`memory_id` of such a row is the request's.)
+                let detail = serde_json::json!({ "scope": e.scope, "request": e.memory_id, "holds": request_holds, "deleted_at": e.at, "deleted_by": e.actor, "records": 0 });
+                audit_in(&tx, actor, "deletion.reapply", &e.tenant, None, None, &detail)?;
+            } else if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.as_str(), e.scope.as_str())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {
