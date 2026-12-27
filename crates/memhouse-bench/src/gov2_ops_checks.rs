@@ -230,31 +230,37 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
 pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     use sqlx::Connection;
     let mut c = sqlx::PgConnection::connect(url).await?;
-    // One kept record came from the root, one from a record that went with it; a third record has the
-    // id of one that has gone.
-    let root = Uuid::new_v4();
-    let between = record(t, "listed", MemoryKind::Semantic, words("listed", 0), 0, |_| {});
-    let between_id = between.memory.id;
-    e.store.insert(&[between]).await?;
-    e.store.delete(T, between_id, "bench").await?;
+    // One kept record came from the root, one from a record that went with it. Three more have the id of
+    // one that has gone: one names nothing, one a record erased at another time, one the record
+    // between, but the ledger has its own id as erased.
+    let (root, between_id, elsewhere_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let ledger = "INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, 'listed', i, 'record', 'bench' FROM unnest($2::uuid[]) AS t(i)";
+    sqlx::query(ledger).bind(T).bind([root, between_id]).execute(&mut c).await?;
     let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
     let near = record(t, "listed", MemoryKind::Semantic, words("listed", 1), 0, |m| m.metadata = from(root));
     let far = record(t, "listed", MemoryKind::Semantic, words("listed", 2), 0, |m| m.metadata = from(between_id));
-    let other = record(t, "listed", MemoryKind::Semantic, words("listed", 3), 0, |_| {});
-    let (near_id, far_id, other_id) = (near.memory.id, far.memory.id, other.memory.id);
-    e.store.insert(&[near, far, other]).await?;
+    let others = [
+        record(t, "listed", MemoryKind::Semantic, words("listed", 3), 0, |_| {}),
+        record(t, "listed", MemoryKind::Semantic, words("listed", 4), 0, |m| m.metadata = from(elsewhere_id)),
+        record(t, "listed", MemoryKind::Semantic, words("listed", 5), 0, |m| m.metadata = from(between_id)),
+    ];
+    let (near_id, far_id) = (near.memory.id, far.memory.id);
+    let other_ids: Vec<Uuid> = others.iter().map(|r| r.memory.id).collect();
+    sqlx::query(ledger).bind(T).bind([elsewhere_id, other_ids[2]]).execute(&mut c).await?;
+    e.store.insert(&[near, far]).await?;
+    e.store.insert(&others).await?;
     sqlx::query("INSERT INTO mh_meta (key, value) VALUES ($1, $2)")
         .bind(format!("state.deletion.kept.{T}.{root}"))
-        .bind(json!([near_id, far_id, other_id, Uuid::new_v4()]).to_string())
+        .bind(json!([near_id, far_id, other_ids[0], other_ids[1], other_ids[2], Uuid::new_v4()]).to_string())
         .execute(&mut c)
         .await?;
     engine_on(e, url, PgOptions::default(), |_| {}).await?;
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(root).fetch_one(&mut c).await?;
     let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
     let reached = e.store.delete(T, root, "bench").await?;
-    let there = (e.store.get(T, near_id).await?.is_some(), e.store.get(T, far_id).await?.is_some(), e.store.get(T, other_id).await?.is_some());
-    if (rows, lists, reached, there) != (2, 0, true, (false, false, true)) {
-        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (2), {lists} lists left (0), a forget of the root reached them {reached}; still there {there:?} ((false, false, true) expected)"));
+    let left = ids_of(e, "listed").await?;
+    if (rows, lists, reached) != (2, 0, true) || left != other_ids.iter().copied().collect() {
+        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (2), {lists} lists left (0), a forget of the root reached them {reached}; {} records left (the 3 others)", left.len()));
     }
     c.close().await?;
     Ok(())
