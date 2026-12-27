@@ -446,14 +446,16 @@ impl SqliteStore {
             // A record a hold keeps further down may lose its parents here, and with them
             // every link that leads to it from this record. It is linked to this record
             // itself, so that the deletion reaches it once its hold is released (GOV-09).
-            for below in &held {
-                kept.insert(*below);
-                // Found by its links just now, so there is nothing left to decide.
-                exec(c, "DELETE FROM mh_deletion_kept WHERE root_id = ?1 AND memory_id = ?2 AND undecided <> 0", params![ids, below.to_string()])?;
-                exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", params![tenant, ids, below.to_string()])?;
-            }
+            kept.extend(held.iter().copied());
             let (next, n) = self.delete_dependents(c, tenant, &frontier, false, true, respect_holds, step)?;
             (level, counted) = (next, counted + n);
+        }
+        // Also those that name this record themselves: what is promoted from one of them later has no
+        // other way to it (`mh_source_ref_pending_ai`).
+        for below in &kept {
+            // Found by its links just now, so there is nothing left to decide.
+            exec(c, "DELETE FROM mh_deletion_kept WHERE root_id = ?1 AND memory_id = ?2 AND undecided <> 0", params![ids, below.to_string()])?;
+            exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", params![tenant, ids, below.to_string()])?;
         }
         if let Some(step) = step {
             // By any forget, not only one by id: what a hold keeps here may match the request

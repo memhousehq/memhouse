@@ -116,6 +116,7 @@ BEGIN
   DROP TRIGGER IF EXISTS mh_memory_consolidation_ad ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_consolidation_au ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_pending_ad ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_pending_ai ON mh_memory;
   ALTER TABLE mh_memory RENAME TO mh_memory_rest;
   -- Proves to ATTACH that every row belongs to the partition of rows without a month.
   ALTER TABLE mh_memory_rest ADD CONSTRAINT mh_memory_rest_epart CHECK (epart IS NULL);
@@ -291,9 +292,10 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
 -- An id outlived its record there, so another record may have it by now. Known to be the one that was
 -- kept is a record that was itself never erased (a ledger row `kept` says the opposite) and names what
--- it came from: the root, another id of the list, or a record erased with the root or later (a forget repeated after one of several holds
--- ended erases what lay between, and leaves only the rest in the list). Any other may be another
--- record, and an erasure can't be undone: it is taken over as `undecided`. No erasure follows such a
+-- it came from: the root, another id of the list, or a record erased in one transaction with the root. Any other may be another record,
+-- and an erasure can't be undone: it is taken over as `undecided`. (Also one that names a record
+-- erased later. A forget repeated after one of several holds ended may have erased that one, but
+-- so may any other forget, and the ledger does not say which.) No erasure follows such a
 -- row, no request for the root is completed over it, and it is named at every start, until an
 -- operator has looked. (The records are locked: one that is being deleted meanwhile is waited for,
 -- or waits, and its trigger then finds the row written here.)
@@ -306,22 +308,27 @@ INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
   SELECT k.tenant, k.root_id, k.memory_id,
          EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id AND l.scope <> 'kept')
          OR NOT EXISTS (
-           -- (A link is an array, but a cascade also follows the keys of an object, or one string.)
-           SELECT 1 FROM (VALUES ('source_ids'), ('promoted_from')) AS via(name)
-             CROSS JOIN LATERAL (SELECT m.metadata -> via.name AS v) AS link
-             CROSS JOIN LATERAL jsonb_array_elements_text(CASE jsonb_typeof(link.v)
-               WHEN 'array' THEN link.v
-               WHEN 'object' THEN (SELECT coalesce(jsonb_agg(key), '[]') FROM jsonb_object_keys(link.v) AS key)
-               WHEN 'string' THEN jsonb_build_array(link.v)
-               ELSE '[]' END) AS named(id)
-            WHERE named.id = k.root_id::text
-               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id::text = named.id)
-               OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at <= l.at
-                           WHERE l.tenant = k.tenant AND l.memory_id::text = named.id AND r.memory_id = k.root_id))
+           SELECT 1 FROM (SELECT mh_memory_links(m.metadata -> 'source_ids') UNION SELECT mh_memory_links(m.metadata -> 'promoted_from')) AS named(id)
+            WHERE named.id = k.root_id
+               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id = named.id)
+               OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at = l.at
+                           WHERE l.tenant = k.tenant AND l.memory_id = named.id AND r.memory_id = k.root_id))
     FROM k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
   FOR KEY SHARE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
+-- What was promoted from a kept record after the list was written, as `mh_memory_pending_ai` does
+-- from now on: as undecided as the least doubtful way that leads to it.
+WITH RECURSIVE below(tenant, root_id, memory_id, undecided) AS (
+  SELECT tenant, root_id, memory_id, undecided FROM mh_deletion_kept
+  UNION
+  SELECT b.tenant, b.root_id, m.id, b.undecided FROM below b
+    JOIN mh_memory m ON m.tenant = b.tenant AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.memory_id::text)
+INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
+  SELECT b.tenant, b.root_id, m.id, b.undecided FROM below b JOIN mh_memory m ON m.tenant = b.tenant AND m.id = b.memory_id
+   WHERE m.id <> b.root_id ORDER BY b.undecided
+  FOR KEY SHARE OF m
+  ON CONFLICT (root_id, memory_id) DO NOTHING;
 DO $$
 DECLARE u record;
 BEGIN
@@ -365,6 +372,36 @@ BEGIN
   RETURN OLD;
 END $$;
 CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EACH ROW EXECUTE FUNCTION mh_memory_pending_ad();
+-- The records a link of the metadata names. (An array, but a cascade also follows the keys of an
+-- object, or one string.)
+CREATE OR REPLACE FUNCTION mh_memory_links(link jsonb) RETURNS SETOF uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT named.id::uuid FROM jsonb_array_elements_text(CASE jsonb_typeof(link)
+      WHEN 'array' THEN link
+      WHEN 'object' THEN (SELECT coalesce(jsonb_agg(key), '[]') FROM jsonb_object_keys(link) AS key)
+      WHEN 'string' THEN jsonb_build_array(link)
+      ELSE '[]' END) AS named(id)
+   WHERE named.id ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+$$;
+-- What is derived or promoted from a noted record comes under the same notes, whoever writes it.
+-- Another erasure may take the noted record while a hold keeps the new one: the note goes with its
+-- record, and the request would then be completed with the new one still there (GOV-09).
+CREATE OR REPLACE FUNCTION mh_memory_pending_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at)
+    SELECT p.tenant, p.request_id, NEW.id, p.root_id, p.noted_at FROM mh_deletion_pending p
+     WHERE p.tenant = NEW.tenant AND p.memory_id <> NEW.id
+       AND p.memory_id IN (SELECT mh_memory_links(NEW.metadata -> 'source_ids') UNION SELECT mh_memory_links(NEW.metadata -> 'promoted_from'))
+    ON CONFLICT (request_id, memory_id) DO NOTHING;
+  INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
+    SELECT k.tenant, k.root_id, NEW.id, k.undecided FROM mh_deletion_kept k
+     WHERE k.tenant = NEW.tenant AND k.memory_id <> NEW.id AND k.root_id <> NEW.id
+       AND k.memory_id IN (SELECT mh_memory_links(NEW.metadata -> 'promoted_from'))
+     ORDER BY k.undecided
+    ON CONFLICT (root_id, memory_id) DO NOTHING;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER mh_memory_pending_ai AFTER INSERT OR UPDATE OF metadata ON mh_memory
+  FOR EACH ROW WHEN (NEW.metadata ? 'source_ids' OR NEW.metadata ? 'promoted_from') EXECUTE FUNCTION mh_memory_pending_ai();
 -- No process completes a request while a record noted under it is still there, whatever holds were
 -- released or placed since it looked. In the database, and not in the statement that completes,
 -- because a process of an earlier version that still runs during a rolling upgrade knows nothing
