@@ -282,9 +282,10 @@ CREATE TABLE IF NOT EXISTS mh_deletion_kept (
 );
 CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
--- An id outlived its record there, so another record may have it by now. What was kept names what it
--- came from: the root, another id of the list, or a record the ledger has as erased. One that names
--- none of them is not taken over.
+-- An id outlived its record there, so another record may have it by now. Taken over is a record that
+-- was itself never erased and names what it came from: the root, another id of the list, or a record
+-- erased in one transaction with the root (the ledger's `at` is the transaction's). Any other is left
+-- alone, and said: an erasure can't be undone, and an operator can still forget it by its id.
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
 WITH k AS MATERIALIZED (
@@ -298,8 +299,23 @@ INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
                    jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.metadata -> via.name) = 'array' THEN m.metadata -> via.name ELSE '[]'::jsonb END) AS named(id)
       WHERE named.id = k.root_id::text
          OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id::text = named.id)
-         OR EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id::text = named.id))
+         OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at = l.at
+                     WHERE l.tenant = k.tenant AND l.memory_id::text = named.id AND r.memory_id = k.root_id))
+     AND NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id)
   ON CONFLICT (root_id, memory_id) DO NOTHING;
+DO $$
+DECLARE e record;
+BEGIN
+  FOR e IN
+    SELECT l.root_id, m.id FROM (
+      SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
+        FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.') l
+      JOIN mh_memory m ON m.tenant = l.tenant AND m.id = l.memory_id
+     WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_kept k WHERE k.root_id = l.root_id AND k.memory_id = l.memory_id)
+  LOOP
+    RAISE WARNING 'record % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it; forget it by its id if it should go', e.id, e.root_id;
+  END LOOP;
+END $$;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
 -- Both go with their record, whichever way that goes: an import may bring another record under the
 -- same id later, and no deletion must take that one. (Dropping a partition fires no trigger:
