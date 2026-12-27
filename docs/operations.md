@@ -1022,8 +1022,10 @@ On Postgres that start also takes over which records a hold kept below an erased
 ids before), in one transaction with the new schema version: an upgrade that is interrupted leaves the
 lists where the old version finds them. A list that an old process writes after that is taken over as it
 is written. A record that may be another one with the same id is not taken over: a warning in the log
-names it, at every start, and its list stays. Forget it by its id if it should go; the next start then
-removes the list. An old process does not see what was taken over, so after
+names it, at every start, its list stays, and a request that is open for the erased record is not
+completed. Forget it by its id if it should go; the next start then removes the list. If it is
+another record, remove the list yourself:
+`DELETE FROM mh_meta WHERE key = 'state.deletion.kept.<tenant>.<id of the erased record>'`. An old process does not see what was taken over, so after
 the first new process has started, repeat a `forget` that a hold interrupted only through a new one.
 The same holds for a new key in what MemHouse reads strictly, such as `ranking.list_extra` in a
 policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.

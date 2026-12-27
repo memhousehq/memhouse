@@ -325,7 +325,7 @@ BEGIN
        WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_kept k WHERE k.root_id = l.root_id AND k.memory_id = m.id)
      LOOP
       open := true;
-      RAISE WARNING 'record % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it; forget it by its id if it should go', e, l.root_id;
+      RAISE WARNING 'record % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it, and a deletion request for the erased record stays open; forget it by its id if it should go, or else remove the list (docs/operations.md)', e, l.root_id;
     END LOOP;
     IF NOT open THEN
       DELETE FROM mh_meta WHERE key = l.key;
@@ -382,9 +382,13 @@ BEGIN
   END IF;
   -- What an earlier version left below the record a forget by id names has no note under the request,
   -- only its link to that record: a process of that version does not read the link once its own list
-  -- has been taken over, and must not call the request done.
-  IF NEW.scope = 'record' AND EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
-                                       WHERE k.tenant = NEW.tenant AND k.root_id = NEW.value::uuid) THEN
+  -- has been taken over, and must not call the request done. Nor may any process while a list was
+  -- not taken over whole (`SCHEMA_V18_LISTS`): a record in it may be derived from the erased one.
+  IF NEW.scope = 'record' AND (
+       EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+                WHERE k.tenant = NEW.tenant AND k.root_id = NEW.value::uuid)
+       OR EXISTS (SELECT 1 FROM mh_meta l, jsonb_array_elements_text(l.value::jsonb) AS t(id), mh_memory m
+                   WHERE l.key = 'state.deletion.kept.' || NEW.tenant || '.' || NEW.value::uuid::text AND m.tenant = NEW.tenant AND m.id = t.id::uuid)) THEN
     RETURN NULL;
   END IF;
   RETURN NEW;
