@@ -280,7 +280,8 @@ move with `memhouse migrate`; job runs do not (an unfinished run is simply run a
   record a legal hold kept when `root_id`, the record it was derived or promoted from, was
   erased for the request. The request stays `held` while such a record is there and held, and
   erases it once no hold keeps it. Which holds keep it is read from the holds, not stored. The
-  rows of a request go when it completes. It can't complete before: the database refuses it (on
+  row goes with its record, whichever way that goes, and the rows of a request go when it
+  completes. It can't complete before: the database refuses it (on
   Postgres a trigger, so also to a process of an earlier version during a rolling upgrade).
 - **Job run** `{id, tenant, job, state, started_at, updated_at, finished_at}`: a durable run of
   a background job (TR-WF-02). At most one unfinished run per tenant and job; `state` holds the

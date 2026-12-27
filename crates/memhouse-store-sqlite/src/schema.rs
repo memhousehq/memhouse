@@ -439,7 +439,8 @@ CREATE INDEX IF NOT EXISTS mh_deletion_request_open_idx ON mh_deletion_request (
 CREATE INDEX IF NOT EXISTS mh_deletion_request_tenant_idx ON mh_deletion_request (tenant, requested_at DESC);
 
 -- What a legal hold keeps of a deletion request (G39, GOV-09): a record derived or promoted
--- from one that was erased for the request. Identifiers only; gone once the request completes.
+-- from one that was erased for the request. Identifiers only; gone with the record, or once the
+-- request completes.
 CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   tenant     TEXT NOT NULL,
   request_id TEXT NOT NULL,
@@ -448,6 +449,12 @@ CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   noted_at   INTEGER NOT NULL,
   PRIMARY KEY (request_id, memory_id)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
+-- With its record, whichever way that goes: an import may bring another record under the same id
+-- later, and the request must not take that one.
+CREATE TRIGGER IF NOT EXISTS mh_memory_pending_ad AFTER DELETE ON mh_memory BEGIN
+  DELETE FROM mh_deletion_pending WHERE memory_id = OLD.id AND tenant = OLD.tenant;
+END;
 
 -- Durable job runs (TR-WF-02): at most one unfinished run per tenant and job.
 CREATE TABLE IF NOT EXISTS mh_job_run (
