@@ -594,6 +594,9 @@ impl PgStore {
     /// transaction (G39).
     pub(crate) async fn delete_subject_for(&self, tenant: &str, subject: &str, actor: &str, purge_cache: bool, request: Option<Uuid>) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
+        if let Some(request) = request {
+            self.deletion_fence(&mut tx, tenant, request).await?;
+        }
         let (n, complete, ids) = self.erase_subject_in(&mut tx, tenant, subject, purge_cache, true).await?;
         if complete {
             // Dated when it is written, not when the transaction began: it is the mark an
@@ -636,6 +639,9 @@ impl PgStore {
         // Looked up and acted on under the hold guard, in one transaction: a hold cannot be
         // placed between the look and the removal of the queue it would have kept.
         let mut tx = self.pool.begin().await?;
+        if let Some(request) = request {
+            self.deletion_fence(&mut tx, tenant, request).await?;
+        }
         sqlx::query(governance::HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
         let held: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_legal_hold WHERE tenant = $1 AND released_at IS NULL").bind(tenant).fetch_one(&mut *tx).await?;
         if held == 0 {
@@ -665,6 +671,9 @@ impl PgStore {
         }
         // What is left without a record: links, remembered responses, queued jobs and writes.
         let mut tx = self.pool.begin().await?;
+        if let Some(request) = request {
+            self.deletion_fence(&mut tx, tenant, request).await?;
+        }
         // No explanation of the tenant is being written while its explanations are removed.
         sqlx::query(governance::TENANT_ERASE_EXCLUSIVE).bind(tenant).execute(&mut *tx).await?;
         // Counted again under the lock, which a write of the tenant holds shared until it

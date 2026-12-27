@@ -299,6 +299,11 @@ impl SqliteStore {
     pub(crate) fn erase_requested(&self, tenant: &str, what: Erase<'_>, actor: &str, step: &DeletionStep<'_>) -> anyhow::Result<Erasure> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // An execution that goes on after another has completed the request would erase what was
+        // written since, which nobody asked to go.
+        let status =
+            first(&tx, "SELECT status FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, step.request.to_string().as_str()], |r| Ok(r.get::<_, String>(0)?))?;
+        anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {} is completed: nothing more is erased for it", step.request);
         let done = match what {
             Erase::Record(id) => {
                 let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step))? else { return Ok(Erasure { deleted: 0, complete: true }) };

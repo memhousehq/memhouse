@@ -4325,6 +4325,12 @@ hosted checks; what changed:
   - The certificate's count is added in the transaction of each erasure (`Store::erase_for`; a store
     without it keeps the earlier path). The box stays open: a forget by id of a record that was only
     queued is still counted afterwards, and goes with the queue-only erasures of the ledger.
+  - From the review: a note goes with its record, so another record that an import brings under the same
+    id is not taken; the store completes no request while a noted record is there, held or not
+    (on Postgres a trigger, which binds a process of an earlier version too); and every transaction
+    that erases for a request locks its row first and stops if it is completed. So a completion and an
+    erasure take turns, and an execution that lost its lease long ago can't erase what was written since.
+    The lease alone could not promise that.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Next: the ledger rows for held descendants and queue-only erasures, then row-level security

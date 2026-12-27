@@ -151,6 +151,79 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     )
 }
 
+/// Postgres runs an erasure for a request and its completion on two connections. Whichever comes
+/// first, the other waits for it: no completion misses a record being noted, and nothing is erased
+/// or noted for a request being completed. (Lite has one writer at a time.)
+pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let mut other = sqlx::PgConnection::connect(url).await?;
+    for completion_first in [true, false] {
+        let source = format!("turns-{completion_first}");
+        let root = record(t, "turns", MemoryKind::Semantic, words(&source, 0), 0, |m| m.source = source.clone());
+        let below = record(t, "turns", MemoryKind::Semantic, words(&source, 1), 0, |m| {
+            (m.source, m.metadata) = (format!("{source}-matter"), json!({ "promoted_from": [root.memory.id.to_string()] }));
+        });
+        let (root_id, below_id) = (root.memory.id, below.memory.id);
+        e.store.insert(&[root, below]).await?;
+        let hold = e.hold_place(T, "source", &format!("{source}-matter"), "matter 2026-45", "counsel").await?;
+        let d = DeletionRequest {
+            id: Uuid::new_v4(),
+            tenant: T.into(),
+            scope: ForgetScope::Source,
+            value: source.clone(),
+            actor: "dpo".into(),
+            requested_at: Utc::now(),
+            status: DeletionStatus::Running,
+            completed_at: None,
+            deleted: 0,
+            held: 0,
+            executions: 0,
+            canaries: vec![],
+            certificate: None,
+        };
+        e.store.deletion_put(&d).await?;
+        let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+        let done = DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), ..d.clone() };
+        // The first of the two, under way on a connection of its own.
+        let mut tx = other.begin().await?;
+        if completion_first {
+            sqlx::query("UPDATE mh_deletion_request SET status = 'completed' WHERE id = $1").bind(d.id).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("SELECT 1 FROM mh_deletion_request WHERE id = $1 FOR NO KEY UPDATE").bind(d.id).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES ($1, $2, $3, $4, now())")
+                .bind(T)
+                .bind(d.id)
+                .bind(below_id)
+                .bind(root_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let second = async {
+            if completion_first {
+                e.store.erase_for(T, Erase::Record(root_id), "dpo", &step).await.map(|_| ())
+            } else {
+                e.store.deletion_put(&done).await
+            }
+        };
+        tokio::pin!(second);
+        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut second).await.is_err();
+        tx.commit().await?;
+        let answered = if waited { second.await.is_ok() } else { false };
+        let (root_there, noted) = (e.store.get(T, root_id).await?.is_some(), e.deletion_pending(T, d.id, 10).await?.len());
+        let status = e.deletion(T, d.id).await?.status;
+        let right = if completion_first { !answered && noted == 0 && status == DeletionStatus::Completed } else { answered && noted == 1 && status == DeletionStatus::Running };
+        if !waited || !root_there || !right {
+            problems.push(format!(
+                "{} first: the other waited {waited}, answered without an error {answered}; the root is there {root_there}, {noted} records noted, the request is {status:?}",
+                if completion_first { "a completion" } else { "an erasure" }
+            ));
+        }
+        e.hold_release(T, hold.id, "counsel").await?;
+    }
+    other.close().await?;
+    Ok(())
+}
+
 /// TR-DB-03: what a connection that did not come through the service can read.
 pub(crate) async fn rls_bypass(base: &Engine) -> Outcome {
     only_postgres(base, "row-level security is a feature of the Postgres store; a Lite database is one file with one writer, opened by the service alone")?;

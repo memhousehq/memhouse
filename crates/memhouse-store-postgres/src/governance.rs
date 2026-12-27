@@ -114,6 +114,7 @@ BEGIN
   DROP TRIGGER IF EXISTS mh_memory_tsv_lang ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_consolidation_ad ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_consolidation_au ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_pending_ad ON mh_memory;
   ALTER TABLE mh_memory RENAME TO mh_memory_rest;
   -- Proves to ATTACH that every row belongs to the partition of rows without a month.
   ALTER TABLE mh_memory_rest ADD CONSTRAINT mh_memory_rest_epart CHECK (epart IS NULL);
@@ -259,8 +260,7 @@ fn deletion_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<DeletionRequest> {
 
 /// Schema v18 (G39, GOV-09). Expand-only: one new table. A record a legal hold kept while the
 /// record it was derived or promoted from was erased for a deletion request: the request is
-/// open until the row's record is gone. Identifiers only. A row whose record went another way
-/// (retention, a forget of its own) stands for nothing, and goes with the request's completion.
+/// open until the row's record is gone, and the row goes with it. Identifiers only.
 pub(crate) const SCHEMA_V18_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   tenant     text NOT NULL,
@@ -270,6 +270,16 @@ CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   noted_at   timestamptz NOT NULL,
   PRIMARY KEY (request_id, memory_id)
 );
+CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
+-- A note goes with its record, whichever way that goes: an import may bring another record under the
+-- same id later, and the request must not take that one. (Dropping a partition fires no trigger:
+-- `drop_due_partitions` deletes them.)
+CREATE OR REPLACE FUNCTION mh_memory_pending_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM mh_deletion_pending WHERE memory_id = OLD.id AND tenant = OLD.tenant;
+  RETURN OLD;
+END $$;
+CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EACH ROW EXECUTE FUNCTION mh_memory_pending_ad();
 -- No process completes a request while a record noted under it is still there, whatever holds were
 -- released or placed since it looked. In the database, and not in the statement that completes,
 -- because a process of an earlier version that still runs during a rolling upgrade knows nothing
@@ -375,6 +385,8 @@ impl PgStore {
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&mut *tx).await?;
             // The triggers of v16 on the new parent, so no change is made without them.
             sqlx::raw_sql(crate::consolidation::SCHEMA_V16_DDL).execute(&mut *tx).await?;
+            // And that of v18.
+            sqlx::raw_sql(SCHEMA_V18_DDL).execute(&mut *tx).await?;
             tx.commit().await?;
             partitioned = true;
             tracing::info!("schema: the memory table is now partitioned by month for episodic memory (TR-DB-04); existing rows were left where they are");
@@ -1113,6 +1125,7 @@ impl PgStore {
                 for child in ["mh_structured", "mh_code_ref", "mh_link"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
+                sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND memory_id = ANY($2)").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND (source_id = ANY($2) OR summary_id = ANY($2))").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 n += ids.len() as u64 + self.purge_cascade(&mut tx, tenant, &ids, &subjects, &contents, &alt_hashes).await?;
             }
@@ -1283,6 +1296,23 @@ impl PgStore {
         Ok(())
     }
 
+    /// The first step of a transaction that erases for a request: refused once the request is
+    /// completed, and the request is not completed until the transaction ends. So a completion
+    /// sees every record noted by an erasure before it, and nothing is noted or erased after it. An
+    /// execution that was stopped for longer than its lease, and goes on after another has finished
+    /// the request, would otherwise erase what was written since: a later record of the same subject
+    /// or source was never asked to go. A lease looked at before the transaction can't tell; the
+    /// request's own row, locked in it, does.
+    pub(crate) async fn deletion_fence(&self, tx: &mut PgConnection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM mh_deletion_request WHERE tenant = $1 AND id = $2 FOR NO KEY UPDATE")
+            .bind(tenant)
+            .bind(request)
+            .fetch_optional(&mut *tx)
+            .await?;
+        anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {request} is completed: nothing more is erased for it");
+        Ok(())
+    }
+
     /// Add what an erasure removed to its request, in the erasure's transaction.
     pub(crate) async fn deletion_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, n: u64) -> anyhow::Result<()> {
         if n > 0 {
@@ -1301,6 +1331,7 @@ impl PgStore {
         match what {
             Erase::Record(id) => {
                 let mut tx = self.pool.begin().await?;
+                self.deletion_fence(&mut tx, tenant, step.request).await?;
                 let Some(deleted) = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await? else {
                     return Ok(Erasure { deleted: 0, complete: true });
                 };
