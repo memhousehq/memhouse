@@ -672,9 +672,10 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             None => true,
         };
         e.store.legal_hold_release(T, h_new.id, "counsel", &entry("hold.release")).await?;
-        match request {
-            Some(_) => drop(e.retention_run(Default::default()).await?),
-            None => drop(e.store.delete(T, first_id, "bench").await?),
+        if by_request {
+            e.retention_run(Default::default()).await?;
+        } else {
+            e.store.delete(T, first_id, "bench").await?;
         }
         let done = match request {
             Some(id) => e.deletion(T, id).await?.status == DeletionStatus::Completed,
