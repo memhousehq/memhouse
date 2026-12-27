@@ -130,7 +130,8 @@ fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
 
 /// Version 18 (G39, GOV-09): two new tables. `mh_deletion_pending` starts empty (`schema::DDL`, run
 /// after the steps, creates it); `mh_deletion_kept` gets the links that an interrupted deletion
-/// left before: those to a record that is not there and that the metadata doesn't name.
+/// left before: those the metadata doesn't name. (Whether a record with the root's id is there says
+/// nothing: an import may have brought another one.)
 fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS mh_deletion_kept (
@@ -138,7 +139,7 @@ fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
          ) WITHOUT ROWID;
          INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id)
            SELECT r.tenant, r.source_id, r.memory_id FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id
-            WHERE r.via = 'promoted' AND NOT EXISTS (SELECT 1 FROM mh_memory s WHERE s.id = r.source_id)
+            WHERE r.via = 'promoted'
               AND NOT EXISTS (SELECT 1 FROM json_each(m.metadata, '$.promoted_from') j WHERE lower(j.value) = r.source_id);",
     )?;
     Ok(())
@@ -557,7 +558,9 @@ mod tests {
         {
             let store = SqliteStore::open(&path, "").unwrap();
             store.migrate(4, EMBEDDER).await.unwrap();
-            store.insert(&[kept]).await.unwrap();
+            let mut other = record("Another tenant's, imported under the id of the one that is gone.");
+            (other.memory.id, other.memory.tenant) = (root, "globex".into());
+            store.insert(&[kept, other]).await.unwrap();
             let link = "INSERT INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, 'acme', ?2, 'promoted')";
             Connection::open(&path).unwrap().execute(link, [kept_id.to_string(), root.to_string()]).unwrap();
             let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
@@ -571,6 +574,7 @@ mod tests {
         assert_eq!(store.deletion_get("acme", id).await.unwrap().map(|d| d.held), Some(2));
         assert!(store.deletion_pending("acme", id, 10).await.unwrap().is_empty());
         assert!(store.delete("acme", id, "dpo").await.is_ok() && store.ledger().unwrap().is_empty());
+        // The root's id is another record's by now, of another tenant: the link counts all the same.
         let moved = store.migration_dump("deletion_kept", None, 10).await.unwrap();
         assert_eq!(moved, [serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": kept_id })]);
         assert!(store.delete("acme", root, "ada").await.unwrap() && store.get("acme", kept_id).await.unwrap().is_none());
