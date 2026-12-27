@@ -1663,6 +1663,33 @@ async fn a_layer_the_configuration_outgrew_never_loses_its_restrictions() {
     nothing_shared.policy_for_actor(T, Some(OTHER)).await.unwrap();
 }
 
+/// The configuration changed under the tenant's own policy. Its settings that still compile run,
+/// as in the open source engine, for callers without a layer and under the layers alike.
+#[tokio::test]
+async fn a_tenants_policy_the_configuration_outgrew_keeps_its_other_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = engine(dir.path()).await;
+    let org = "[retention]\nepisodic_days = 300\n[write_gate]\nmax_content_chars = 1000\n[memory_types]\nallowed = [\"semantic\", \"episodic\"]\n[ranking]\ndefault_k = 7";
+    activate(&e, &spec("", org)).await;
+    activate(&e, &spec(TEAM, "[write_gate]\nmax_content_chars = 800")).await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.governance.episodic_retention_days = 90;
+    let plain = e.engine.clone().reconfigure(cfg);
+    let stricter = Layered::new(plain.clone());
+
+    let alone = plain.policy_for(T).await.unwrap();
+    let theirs = stricter.policy_for_actor(T, Some(OTHER)).await.unwrap();
+    assert_eq!((&theirs.version, &theirs.policy.spec), (&alone.version, &alone.policy.spec), "another policy than without layers");
+    let p = stricter.policy_for_actor(T, Some(BOT)).await.unwrap();
+    assert_eq!((p.policy.write_gate.max_content_chars, p.policy.ranking.default_k, p.policy.retention.episodic_days), (800, 7, 90));
+    assert_eq!(p.policy.memory_types.allowed.len(), 2);
+
+    let eff = stricter.effective(T, Some("support"), None).await.unwrap();
+    assert!(eff.warnings.iter().any(|w| w.contains("the org layer no longer compiles") && w.contains("runs without retention")), "{:?}", eff.warnings);
+    let k = eff.fields.iter().find(|f| f.path == "ranking.default_k").unwrap();
+    assert_eq!(k.layer, "org");
+}
+
 /// A team's approval asks for the approver's word by who is in the team; an agent that joins
 /// between that check and the commit makes the approval run again.
 #[tokio::test]
@@ -1679,6 +1706,21 @@ async fn a_teams_layer_is_written_only_while_the_agents_are_in_the_teams_it_read
     assert_eq!(written(&e).await, before, "the refused approval wrote something");
     says(e.approve(T, rec.record.version, "Dana").await, "overrides 1 setting of the layers under it");
     e.approve_accepting(T, rec.record.version, "Dana").await.unwrap();
+}
+
+/// An install approves the package's policy, so it is held to a dry run where one is asked for.
+#[tokio::test]
+async fn a_template_install_is_held_to_a_required_dry_run() {
+    use memhouse_core::template_install::InstallOptions;
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(dir.path()).await;
+    let mut cfg = (*e.cfg).clone();
+    cfg.extensions.insert("policy_layers".into(), serde_json::json!({ "require_dry_run": true }));
+    e.cfg = Arc::new(cfg);
+    let package = memhouse_core::template_install::resolve(&e.cfg, "support", None).unwrap();
+    let refused = format!("{:#}", e.template_install(T, &package, "ops:ada", InstallOptions::default()).await.unwrap_err());
+    assert!(refused.contains("it has no dry run"), "{refused}");
+    assert!(e.policy_source.specs(T).await.unwrap().is_empty(), "nothing was installed");
 }
 
 /// A template's rollback names what the policy it brings back overrides, as any rollback does.

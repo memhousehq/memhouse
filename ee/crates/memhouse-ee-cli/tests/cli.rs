@@ -60,11 +60,16 @@ fn a_layer_from_a_file_to_active_and_off_again() {
     refused(&["layers", "status", "--team", ""], "is empty");
 
     ok(&["layers", "validate", &team, "--team", "support"], "team:support wins (strictest): 2000");
+    ok(&["layers", "dry-run", &team, "--team", "support", "--since", "36h"], "says nothing about the candidate and is not a pass");
+    refused(&["layers", "dry-run", &loose, "--team", "support"], "does not compile");
+    refused(&["layers", "dry-run", &team, "--team", "support", "--since", "a week"], "is not a duration");
     let out = ok(&["layers", "propose", &team, "--team", "support"], "proposed v2");
+    assert!(out.contains("dry run ") && out.contains(" ago by "), "{out}");
     // The commands it suggests name the tenant: pasted as they are, they are about this one.
     assert!(["`memhouse-ee layers show 2 --tenant default`", "`memhouse-ee layers approve 2 --tenant default --approver <name>`"].iter().all(|c| out.contains(c)), "{out}");
     // The tenant's own command does not take a team's spec for the tenant's.
     refused(&["policy", "approve", "2", "--approver", "Dana"], "is a spec of the team:support layer");
+    ok(&["layers", "show", "2"], "# dry run");
     ok(&["layers", "approve", "2", "--approver", "Dana"], "layer team:support");
     ok(&["layers", "status"], "team:support");
     ok(&["layers", "effective", "--team", "support"], "ranking.default_k");
@@ -79,6 +84,43 @@ fn a_layer_from_a_file_to_active_and_off_again() {
 
     ok(&["layers", "rollback", "--team", "support", "--to", "default", "--approver", "Dana"], "team:support");
     ok(&["layers", "conflicts"], "no ");
+}
+
+/// A policy in plain language to a proposal, through a file and through a saved draft. No model is
+/// configured, so the built-in phrasings read it.
+#[test]
+fn a_policy_text_to_a_draft_to_a_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = |name: &str| home.join(name).to_str().unwrap().to_string();
+    let (toml, json, words) = (path("spec.toml"), path("draft.json"), path("policy.txt"));
+    std::fs::write(&words, "Keep chat episodes 90 days.\nSupport agents may not see HR notes.\n").unwrap();
+
+    let (ok, out) = run(home, &["layers", "draft", "--file", &words, "--out", &toml, "--save", &json, "--by", "ada"]);
+    assert!(ok && out.contains("| retention.episodic_days = 90") && out.contains("! UNADDRESSED (1)") && out.contains("Nothing was stored or activated"), "{out}");
+    let spec = std::fs::read_to_string(&toml).unwrap();
+    assert!(spec.contains("# NOT IMPLEMENTED by this spec: Support agents may not see HR notes.") && spec.contains("episodic_days = 90"), "{spec}");
+    let (ok, out) = run(home, &["layers", "validate", &toml]);
+    assert!(ok, "{out}");
+
+    let (ok, out) = run(home, &["layers", "propose", "--from-draft", &json]);
+    assert!(!ok && out.contains("--accept-gaps"), "{out}");
+    let (ok, out) = run(home, &["layers", "propose", "--from-draft", &json, "--accept-gaps"]);
+    assert!(ok && out.contains("proposed v1") && out.contains("gaps accepted by the proposer"), "{out}");
+
+    for (args, says) in [
+        (vec!["layers", "draft"], "--text"),
+        (vec!["layers", "draft", "--text", "x", "--file", &words], "cannot be used with"),
+        (vec!["layers", "draft", "--text", "  "], "a policy text is 1 to 4000 characters"),
+        (vec!["layers", "propose"], "required"),
+        (vec!["layers", "propose", &toml, "--from-draft", &json], "cannot be used with"),
+        (vec!["layers", "propose", &toml, "--accept-gaps"], "--from-draft"),
+        (vec!["layers", "propose", "--from-draft", &toml], "is not a draft saved by"),
+        (vec!["layers", "propose", "--from-draft", &json, "--team", "support"], "the draft is for the org layer"),
+    ] {
+        let (ok, out) = run(home, &args);
+        assert!(!ok && out.contains(says), "{args:?}: {out}");
+    }
 }
 
 /// The way back to the open source build: every layer off, and nothing else touched.

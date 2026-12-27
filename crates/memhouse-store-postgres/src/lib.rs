@@ -565,13 +565,15 @@ END $$;
 CREATE OR REPLACE TRIGGER mh_policy_activation_guard BEFORE INSERT ON mh_policy_activation FOR EACH ROW EXECUTE FUNCTION mh_policy_activation_guard();
 "#;
 
-/// Schema v17 (G24, POL-06). Expand-only: a column and two indexes. An activation says which layer
+/// Schema v17 (G24, POL-06). Expand-only: a column and three indexes. An activation says which layer
 /// of the tenant it is of; rows from before are the tenant-wide policy's (the empty key), which
-/// is what every earlier statement meant. The second index finds the rejection of one record.
+/// is what every earlier statement meant. The second index finds the rejection of one record, the
+/// third the events of one action.
 const SCHEMA_V17_DDL: &str = r#"
 ALTER TABLE mh_policy_activation ADD COLUMN IF NOT EXISTS layer text NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS mh_policy_activation_layer_idx ON mh_policy_activation (tenant, layer, id DESC);
 CREATE INDEX IF NOT EXISTS mh_audit_reject_idx ON mh_audit (tenant, memory_id) WHERE action = 'memory.reject';
+CREATE INDEX IF NOT EXISTS mh_audit_action_idx ON mh_audit (tenant, action, id DESC);
 "#;
 
 impl PgStore {
@@ -3163,6 +3165,17 @@ impl Store for PgStore {
         rows.iter().map(row_to_audit).collect()
     }
 
+    async fn audit_of_action(&self, tenant: &str, action: &str, before: Option<i64>, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        let rows = sqlx::query("SELECT * FROM mh_audit WHERE tenant = $1 AND action = $2 AND id < $3 ORDER BY id DESC LIMIT $4")
+            .bind(tenant)
+            .bind(action)
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_audit).collect()
+    }
+
     async fn audit_find(&self, tenant: &str, action: &str, key: &str, value: &str) -> anyhow::Result<bool> {
         // `detail` is JSON kept as text. It is read here as `audit_log` reads it, by the same
         // parser, not cast in the database: Postgres' `jsonb` refuses text the writer accepts.
@@ -4150,6 +4163,12 @@ impl Store for PgStore {
         // The version and its audit events, or neither: an error drops the transaction.
         let mut tx = self.pool.begin().await?;
         template::tenant_lock(&mut tx, &p.tenant).await?;
+        if let Some((layer, version)) = &p.if_active {
+            let last = policy_last_on(&mut tx, &p.tenant, layer).await?;
+            if last.and_then(|b| b.version) != *version {
+                return Err(memhouse_core::policy::activation_changed(layer, last));
+            }
+        }
         let rec = policy_propose_on(&mut tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref()).await?;
         for a in p.audit_for(rec.version) {
             self.audit_in(&mut tx, &p.tenant, &a).await?;

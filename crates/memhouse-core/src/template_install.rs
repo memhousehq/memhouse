@@ -831,6 +831,10 @@ impl Engine {
                         }
                         commit.if_layers = Some(under.layers);
                     }
+                    if let Some(u) = self.policy_unmet(tenant, &hash).await? {
+                        self.template_refused(tenant, by, package, u.reason, json!({ "spec_hash": hash })).await;
+                        return Err(error::conflict(format!("the policy of template package {label} is not approved: {}", u.why)));
+                    }
                     // Recorded before a replay can stamp a record with its version; a
                     // compiled body is kept by its content and is no state of the tenant.
                     self.store.policy_put(&compiled.line()).await?;

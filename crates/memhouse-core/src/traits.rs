@@ -463,13 +463,15 @@ pub trait Store: Send + Sync {
             spec_hash: spec_hash.to_string(),
             by: by.to_string(),
             note: note.map(str::to_string),
+            if_active: None,
             audit: vec![],
         })
         .await
     }
     /// Store a spec as the tenant's next version, `proposed`, and write the proposal's audit
     /// events, each with the version's number as `version` in its detail
-    /// ([`crate::policy::PolicyProposal::audit_for`]), in one transaction: both or neither.
+    /// ([`crate::policy::PolicyProposal::audit_for`]), in one transaction: both or neither. Neither,
+    /// and a conflict, where `if_active` does not hold.
     async fn policy_propose_commit(&self, proposal: &crate::policy::PolicyProposal) -> anyhow::Result<crate::policy::PolicySpecRecord>;
     async fn policy_spec(&self, tenant: &str, version: u32) -> anyhow::Result<Option<crate::policy::PolicySpecRecord>>;
     /// Every spec version of a tenant, of every layer, oldest first.
@@ -1075,6 +1077,11 @@ pub trait Store: Send + Sync {
     /// Whether the tenant has an event of `action` whose detail holds `value` under `key`.
     async fn audit_find(&self, _tenant: &str, _action: &str, _key: &str, _value: &str) -> anyhow::Result<bool> {
         Ok(false)
+    }
+    /// The tenant's newest events of one action, newest first; with `before`, those older than
+    /// that event, so a caller can read on page by page.
+    async fn audit_of_action(&self, _tenant: &str, _action: &str, _before: Option<i64>, _limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        Ok(vec![])
     }
     /// Whether the store keeps the small durable state below, and with it the leases that keep
     /// two processes from doing one job at once. A store that does not has one process.

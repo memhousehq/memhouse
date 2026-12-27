@@ -17,7 +17,7 @@
 //! changes, it is `overridden` (reported, and the change needs the approver's word).
 
 use crate::spec::LayerSpec;
-use memhouse_core::policy::{compile, default_policy, diff, flatten, CompiledBody, CompiledPolicy, PolicySpec, TypeGate, Violation};
+use memhouse_core::policy::{compile, default_policy, diff, flatten, CompiledBody, CompiledPolicy, PolicyChange, PolicySpec, RetentionScope, TypeGate, Violation};
 use memhouse_core::types::MemoryKind;
 use memhouse_core::Config;
 use serde::{Deserialize, Serialize};
@@ -306,6 +306,93 @@ fn compare(class: Class, upper: &Value, lower: &Value) -> Cmp {
     }
 }
 
+/// Whether a setting of a compiled policy would be looser at `to` than it is at `from`, by the
+/// order the merge uses for that field (POL-02: a drafted policy says which of its changes
+/// loosen what runs now; whether they may is the compiler's decision, not this one's). Tuning
+/// settings have no order. Retention is looser when records are kept longer.
+fn looser(path: &str, from: &Value, to: &Value) -> bool {
+    if from == to {
+        return false;
+    }
+    match class(path) {
+        Class::Tuning => false,
+        Class::OrgOnly => match (from.as_u64(), to.as_u64()) {
+            // Days; a lifetime in seconds is not a governance setting.
+            (Some(f), Some(t)) if path.ends_with("_days") => kept_longer(f, t),
+            _ => false,
+        },
+        // A category without an action of its own is redacted.
+        Class::Action => {
+            let plain = json!("redact");
+            let side = |v: &Value| if v.is_null() { plain.clone() } else { v.clone() };
+            matches!(compare(Class::Action, &side(from), &side(to)), Cmp::Looser(_))
+        }
+        _ if from.is_null() => false,
+        c => matches!(compare(c, from, to), Cmp::Looser(_)),
+    }
+}
+
+/// Whether a change of a compiled policy, from `before` to `after`, loosens a setting:
+/// [`looser`], for the settings whose order needs more than the value. `languages`: the ones the
+/// server reads, which a policy that names none runs with.
+pub(crate) fn loosens(c: &PolicyChange, before: &CompiledBody, after: &CompiledBody, languages: &[String]) -> bool {
+    if let Some(category) = c.path.strip_prefix("redaction.actions.") {
+        // Nothing was done with a category that was off, so any action is stricter.
+        return before.redaction.categories.iter().any(|x| x == category) && looser(&c.path, &c.from, &c.to);
+    }
+    if c.path == "retention.scopes" {
+        return scopes_keep_longer(before, after);
+    }
+    if c.path == "languages" {
+        let side = |v: &Value| if v.is_null() { json!(languages) } else { v.clone() };
+        return looser("language.enabled", &side(&c.from), &side(&c.to));
+    }
+    looser(&c.path, &c.from, &c.to)
+}
+
+/// Whether some record can be kept longer under the retention rules of `after` than under those of
+/// `before` (GOV-06). A record is kept by the rule of the most specific level that matches it, or
+/// as long as its type is. So for every two rules, or type, that could be the ones that keep one
+/// record before and after: is there such a record, and is it kept longer?
+fn scopes_keep_longer(before: &CompiledBody, after: &CompiledBody) -> bool {
+    type Rule<'a> = Option<&'a RetentionScope>;
+    let of = |p: &'_ CompiledBody, kind: MemoryKind| p.retention.scopes.iter().filter(|r| r.kind == kind).cloned().collect::<Vec<_>>();
+    // `rule` keeps the record in `rules`, which `other` matches too: no more specific rule of
+    // `rules` has the value the record has at the level of `other`. At every other level the
+    // record can have a value that no rule names.
+    let keeps = |rule: Rule<'_>, rules: &[RetentionScope], other: Rule<'_>| {
+        let hidden = |o: &RetentionScope| rule.is_none_or(|r| o.level < r.level) && rules.iter().any(|x| (x.level, &x.value) == (o.level, &o.value));
+        !other.is_some_and(hidden)
+    };
+    MemoryKind::ALL.into_iter().any(|kind| {
+        let (old, new) = (of(before, kind), of(after, kind));
+        if old == new {
+            return false;
+        }
+        let sides = |rules: &'_ [RetentionScope]| rules.iter().cloned().map(Some).chain([None]).collect::<Vec<_>>();
+        let days = |r: Rule<'_>, p: &CompiledBody| r.map_or(p.types.of(kind).retention_days, |r| r.days);
+        sides(&old).iter().any(|a| {
+            sides(&new).iter().any(|b| {
+                let (a, b) = (a.as_ref(), b.as_ref());
+                // One record has one value at a level. What no rule keeps on either side is a change
+                // of the type's own retention, which is a field of its own.
+                let together = match (a, b) {
+                    (Some(a), Some(b)) => a.level != b.level || a.value == b.value,
+                    (None, None) => false,
+                    _ => true,
+                };
+                together && keeps(a, &old, b) && keeps(b, &new, a) && kept_longer(days(a, before), days(b, after))
+            })
+        })
+    })
+}
+
+/// Whether records are kept longer with `to` days than with `from`; 0 keeps them for ever.
+fn kept_longer(from: impl Into<u64>, to: impl Into<u64>) -> bool {
+    let (from, to) = (from.into(), to.into());
+    from > 0 && (to == 0 || to > from)
+}
+
 /// Whether the layer being merged is the one under review (a loosening is refused) or one
 /// that is already active (a loosening is overridden).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,7 +409,7 @@ pub(crate) fn plain<T: Serialize>(v: &T) -> Value {
 
 /// The fields a spec sets, by dotted path. Lists are one field; `redaction.actions` is one
 /// field per category.
-fn spec_fields(spec: &LayerSpec) -> BTreeMap<String, Value> {
+pub(crate) fn spec_fields(spec: &LayerSpec) -> BTreeMap<String, Value> {
     let mut v = plain(&spec.spec);
     if let Some(o) = v.as_object_mut() {
         for k in ["format", "name", "description", "scope"] {
@@ -682,8 +769,10 @@ pub(crate) struct Link<'a> {
 }
 
 /// What of a layer is not in the merged policy as written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Left {
+    /// These settings of the tenant's policy, which do not compile here any more.
+    Settings(Vec<String>),
     /// Its tuning settings.
     Tuning,
     /// What is looser than the configuration is now: the configuration's value runs.
@@ -701,19 +790,22 @@ pub(crate) struct Problem {
 
 impl Problem {
     pub(crate) fn text(&self) -> String {
+        if let Left::Settings(names) = &self.left {
+            return format!("the {} layer no longer compiles under the current governance or this version, so it runs without {}", self.label, names.join(", "));
+        }
         let why: Vec<String> = self.violations.iter().map(|v| v.to_string()).collect();
-        let what = match (self.left, self.lost()) {
+        let what = match (&self.left, self.lost()) {
             (Left::Tuning, _) => "its tuning settings are not applied, its governance settings are",
             (Left::Looser, _) => "where it is looser than the configuration, the configuration's value runs",
             (Left::Whole, true) => "the requests of its callers are refused rather than run without its restrictions",
-            (Left::Whole, false) => "it is not applied",
+            (Left::Whole | Left::Settings(_), _) => "it is not applied",
         };
         format!("the {} layer does not compile over the layers above it, so {what}: {}", self.label, why.join("; "))
     }
 
     /// Whether restrictions of a team or an agent are missing from the merged policy. (The tenant's
-    /// own policy, where it no longer compiles, is replaced by the configuration, as in the open
-    /// source engine.)
+    /// own policy, where it no longer compiles, runs without the settings that do not, as in the
+    /// open source engine.)
     pub(crate) fn lost(&self) -> bool {
         self.left == Left::Whole && self.label != "org"
     }
@@ -738,14 +830,26 @@ fn note_origins(origins: &mut BTreeMap<String, String>, before: &CompiledBody, a
     }
 }
 
+/// The tenant's policy that the layers are merged over.
+#[derive(Clone, Copy)]
+pub(crate) struct Org<'a> {
+    pub spec: &'a LayerSpec,
+    pub version: Option<u32>,
+    /// What runs of an active version that no longer compiles whole; `spec` holds the settings kept.
+    pub kept: Option<&'a CompiledPolicy>,
+}
+
 /// Merge the org spec (absent: the configuration) and the given layers, top down, and compile
-/// the result under governance. A layer that does not compile is left out, as an active org spec
-/// that no longer compiles is: the rest still runs, and the problem is returned.
-pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Option<u32>)>, links: &[Link<'_>]) -> Effective {
+/// the result under governance. A layer that does not compile is left out: the rest still runs,
+/// and the problem is returned.
+pub(crate) fn effective(cfg: &Config, tenant: &str, org: Option<Org<'_>>, links: &[Link<'_>]) -> Effective {
     let mut base = default_policy(cfg, tenant);
     let (mut stack, mut origins, mut problems) = (Stack::default(), BTreeMap::new(), vec![]);
-    if let Some((spec, version)) = org {
-        match spec.compile(cfg, tenant, version) {
+    if let Some(Org { spec, version, kept }) = org {
+        if let Some(k) = kept {
+            problems.push(Problem { label: "org".into(), left: Left::Settings(k.left_out.clone()), violations: vec![] });
+        }
+        match kept.map_or_else(|| spec.compile(cfg, tenant, version), |k| Ok(k.clone())) {
             Ok(c) => {
                 stack.apply("org", &spec_fields(spec), Mode::Active, true, true);
                 note_origins(&mut origins, &base.policy, &c.policy, "org");
@@ -844,6 +948,75 @@ mod tests {
     /// A spec for a layer compiled on its own.
     fn compile(s: &LayerSpec, cfg: &Config, tenant: &str, version: Option<u32>) -> Result<CompiledPolicy, Vec<Violation>> {
         s.compile(cfg, tenant, version)
+    }
+
+    #[test]
+    fn looser_settings_are_told_from_stricter_ones() {
+        let l = |path: &str, from: Value, to: Value| looser(path, &from, &to);
+        assert!(l("write_gate.admission", json!("review"), json!("auto")) && !l("write_gate.admission", json!("auto"), json!("review")));
+        assert!(l("redaction.categories", json!(["secret", "card"]), json!(["secret"])) && !l("redaction.categories", json!(["secret"]), json!(["secret", "card"])));
+        assert!(l("recall.denied_labels", json!(["hr"]), json!([])) && l("memory_types.allowed", json!(["semantic"]), json!(["semantic", "document"])));
+        assert!(l("write_gate.max_content_chars", json!(100), json!(200)) && !l("write_gate.max_content_chars", json!(200), json!(100)));
+        assert!(l("recall.audit_reads", json!(true), json!(false)) && l("types.semantic.gate", json!("confirmation"), json!("full")));
+        assert!(
+            l("redaction.actions.card", json!("reject"), Value::Null)
+                && l("redaction.actions.card", Value::Null, json!("mask"))
+                && !l("redaction.actions.card", Value::Null, json!("reject"))
+        );
+        assert!(
+            l("retention.episodic_days", json!(30), json!(90)) && l("types.semantic.retention_days", json!(30), json!(0)) && !l("retention.episodic_days", json!(90), json!(30))
+        );
+        assert!(!l("ranking.default_k", json!(8), json!(20)) && !l("retention.working_ttl_secs", json!(60), json!(600)));
+    }
+
+    /// Settings whose order the values alone do not tell.
+    #[test]
+    fn a_loosening_is_told_by_the_policies_around_it() {
+        let mut cfg = Config::default();
+        cfg.language.enabled = vec!["en".into(), "de".into()];
+        let compiled = |extra: &str| compile(&spec("", extra), &cfg, "acme", None).unwrap().policy;
+        let loosened = |a: &str, b: &str| {
+            let (a, b) = (compiled(a), compiled(b));
+            diff(&a, &b).iter().filter(|c| loosens(c, &a, &b, &cfg.language.enabled)).map(|c| c.path.clone()).collect::<Vec<_>>()
+        };
+        let scope = |days: u32| format!("[[retention.scopes]]\nlevel = \"user\"\nvalue = \"ada\"\nkind = \"semantic\"\ndays = {days}\n");
+        assert_eq!(loosened(&scope(7), &scope(30)), vec!["retention.scopes"]);
+        assert_eq!(loosened(&scope(7), &scope(0)), vec!["retention.scopes"]);
+        assert!(loosened(&scope(30), &scope(7)).is_empty() && loosened(&scope(0), &scope(7)).is_empty());
+        // Without its rule the scope's records are kept as long as their type's: for ever.
+        assert_eq!(loosened(&scope(7), ""), vec!["retention.scopes"]);
+        assert!(loosened("", &scope(7)).is_empty());
+        // The rule that kept ada's records of the legal team was the team's, not the type's.
+        let rule = |level: &str, value: &str, days: u32| format!("[[retention.scopes]]\nlevel = \"{level}\"\nvalue = \"{value}\"\nkind = \"semantic\"\ndays = {days}\n");
+        let legal = rule("team", "legal", 7);
+        assert_eq!(loosened(&legal, &format!("{legal}{}", scope(30))), vec!["retention.scopes"]);
+        assert!(loosened(&legal, &format!("{legal}{}", scope(3))).is_empty());
+        // A rule that a more specific one hides keeps nothing that the other does not.
+        let hidden = |days: u32| format!("{}{}", scope(3), rule("user", "bob", days));
+        assert!(loosened(&hidden(30), &hidden(7)).is_empty());
+        assert_eq!(loosened(&hidden(7), &hidden(30)), vec!["retention.scopes"]);
+        // A type kept longer is that field's loosening, not one of the rules, which are stricter.
+        let typed = |days: u32| format!("[types.semantic]\nretention_days = {days}\n");
+        assert_eq!(loosened(&format!("{}{legal}", typed(30)), &format!("{}{}", typed(90), rule("team", "legal", 3))), vec!["types.semantic.retention_days"]);
+        // Without ada's rule the team's keeps her records there: longer, and elsewhere for ever.
+        assert_eq!(loosened(&format!("{legal}{}", scope(3)), &legal), vec!["retention.scopes"]);
+
+        // The compiled list of languages; without one, every language the server reads.
+        let all = cfg.language.enabled.clone();
+        let langs = |l: &[String]| format!("[language]\nenabled = {}\n", json!(l));
+        assert_eq!(loosened(&langs(&all[..1]), &langs(&all)), vec!["languages"]);
+        assert_eq!(loosened(&langs(&all[..1]), ""), vec!["languages"]);
+        assert!(loosened("", &langs(&all[..1])).is_empty() && loosened(&langs(&all), "").is_empty() && loosened("", &langs(&all)).is_empty());
+
+        // A category that was off is masked from now on, which is stricter; one that was redacted is not.
+        let phone = "[redaction]\ncategories = [\"secret\", \"card\", \"ssn\", \"iban\", \"phone\"]\n";
+        let masked = format!("{phone}actions = {{ phone = \"mask\" }}\n");
+        assert!(loosened("", &masked).is_empty());
+        assert_eq!(loosened(phone, &masked), vec!["redaction.actions.phone"]);
+    }
+
+    fn effective(cfg: &Config, tenant: &str, org: Option<(&LayerSpec, Option<u32>)>, links: &[Link<'_>]) -> Effective {
+        super::effective(cfg, tenant, org.map(|(spec, version)| Org { spec, version, kept: None }), links)
     }
 
     fn link<'a>(label: &str, spec: &'a LayerSpec, mode: Mode) -> Link<'a> {
@@ -1078,7 +1251,7 @@ mod tests {
         let team = spec(TEAM, "[ranking]\nvector_weight = 0\n[recall]\ndenied_labels = [\"legal\"]");
         let e = effective(&cfg, "acme", Some((&org, Some(1))), &[link("team:support", &team, Mode::Active)]);
         assert_eq!(e.problems.len(), 1);
-        assert!(e.problems[0].left == Left::Tuning && e.problems[0].text().contains("team:support"));
+        assert!(e.problems[0].left.clone() == Left::Tuning && e.problems[0].text().contains("team:support"));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["legal"]);
         assert_eq!((e.policy.policy.ranking.keyword_weight, e.policy.policy.ranking.vector_weight), (0.0, cfg.memory.vector_weight));
         // The configuration changed after the layer was approved, and the layer no longer compiles on
@@ -1086,12 +1259,12 @@ mod tests {
         let mut strict = Config::default();
         strict.governance.denied_labels = vec!["hr".into()];
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
-        assert_eq!((e.problems.len(), e.problems[0].left, e.problems[0].lost()), (1, Left::Looser, false));
+        assert_eq!((e.problems.len(), e.problems[0].left.clone(), e.problems[0].lost()), (1, Left::Looser, false));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
         // Its tuning is what does not compile now: only that is left out.
         strict.memory.keyword_weight = 0.0;
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Active)]);
-        assert_eq!((e.problems.len(), e.problems[0].left), (1, Left::Tuning));
+        assert_eq!((e.problems.len(), e.problems[0].left.clone()), (1, Left::Tuning));
         assert_eq!(e.policy.policy.recall.denied_labels, vec!["hr", "legal"]);
         // A candidate is refused as it always was: nothing of it is brought to the configuration.
         let e = effective(&strict, "acme", None, &[link("team:support", &team, Mode::Candidate)]);
@@ -1106,7 +1279,9 @@ mod tests {
         other.spec.scope.tenant = "other".into();
         let mut newer = spec(TEAM, "[recall]\ndenied_labels = [\"legal\"]");
         newer.spec.format += 1;
-        for (s, path) in [(other, "scope.tenant"), (newer, "format")] {
+        // A newer version knows the category. This one can read the layer and not enforce it.
+        let category = spec(TEAM, "[redaction.actions]\npassport = \"reject\"");
+        for (s, path) in [(other, "scope.tenant"), (newer, "format"), (category, "redaction.actions")] {
             let e = effective(&cfg, "acme", None, &[link("team:support", &s, Mode::Active)]);
             assert!(e.problems.len() == 1 && e.problems[0].lost(), "{path}");
             assert_eq!(e.problems[0].violations[0].path, path);

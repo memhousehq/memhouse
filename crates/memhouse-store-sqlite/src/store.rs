@@ -407,10 +407,11 @@ pub(crate) fn suite_hash_in(c: &Connection, tenant: &str, name: &str) -> anyhow:
 /// changed while the write was queued (`intake::REJECTED_FOR`): the mark on the record and the
 /// same field in its own audit event, which `mh_audit_reject_idx` finds by the record. `detail` is compact JSON
 /// kept as text, in which a quote inside a value is escaped, so the text is found as a key only.
+/// The index is named: without statistics SQLite takes the one of the action's events, all of them.
 macro_rules! not_for_now {
     () => {
         "NOT (status = 'rejected' AND json_extract(metadata, '$.rejected_for') IS NOT NULL AND EXISTS (\
-               SELECT 1 FROM mh_audit a WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
+               SELECT 1 FROM mh_audit a INDEXED BY mh_audit_reject_idx WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
     };
 }
 
@@ -1189,6 +1190,10 @@ impl Store for SqliteStore {
         rows(&self.conn(), "SELECT * FROM mh_audit WHERE id > ?1 ORDER BY id LIMIT ?2", params![after, lim(limit)], audit_event_of)
     }
 
+    async fn audit_of_action(&self, tenant: &str, action: &str, before: Option<i64>, limit: usize) -> anyhow::Result<Vec<AuditEvent>> {
+        rows(&self.conn(), AUDIT_OF_ACTION, params![tenant, action, before.unwrap_or(i64::MAX), lim(limit)], audit_event_of)
+    }
+
     async fn audit_find(&self, tenant: &str, action: &str, key: &str, value: &str) -> anyhow::Result<bool> {
         // `detail` is JSON kept as text, read as `audit_log` reads it: the key is a field's
         // literal name (not a path), as on Postgres.
@@ -1845,6 +1850,12 @@ impl Store for SqliteStore {
         let mut c = self.conn();
         // The version and its audit events, or neither: an error drops the transaction.
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((layer, version)) = &p.if_active {
+            let last = policy_last_in(&tx, &p.tenant, layer)?;
+            if last.and_then(|b| b.version) != *version {
+                return Err(memhouse_core::policy::activation_changed(layer, last));
+            }
+        }
         let spec = policy_propose_in(&tx, &p.tenant, &p.name, &p.spec, &p.spec_hash, &p.by, p.note.as_deref())?;
         for a in p.audit_for(spec.version) {
             audit_in(&tx, &a.actor, &a.action, &p.tenant, a.subject.as_deref(), a.memory_id, &a.detail)?;
@@ -2625,6 +2636,9 @@ impl Store for SqliteStore {
 
 use crate::governance::forget_condition;
 
+/// The newest events of one action before an event (`audit_of_action`).
+const AUDIT_OF_ACTION: &str = "SELECT * FROM mh_audit WHERE tenant = ?1 AND action = ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4";
+
 /// A record is stale from the earliest time one of its references became stale (TPL-04).
 /// Returns whether it is stale now.
 fn restale(c: &Connection, tenant: &str, id: Uuid) -> anyhow::Result<bool> {
@@ -2646,5 +2660,16 @@ mod tests {
         let sql = concat!("EXPLAIN QUERY PLAN SELECT id FROM mh_memory m WHERE tenant = 'acme' AND ", not_for_now!());
         let plan = rows(&store.conn(), sql, [], |r| Ok(r.get::<_, String>(3)?)).unwrap().join("\n");
         assert!(plan.contains("SEARCH a USING INDEX mh_audit_reject_idx (tenant=? AND memory_id=?)"), "{plan}");
+    }
+
+    /// One action's events are read from an index in their order, not picked out of the
+    /// tenant's whole audit log.
+    #[tokio::test]
+    async fn the_events_of_an_action_are_found_by_an_index() {
+        let store = SqliteStore::in_memory("").unwrap();
+        store.migrate(4, "test:embedder").await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {AUDIT_OF_ACTION}");
+        let plan = rows(&store.conn(), &sql, params!["acme", "policy.dry_run", i64::MAX, 5], |r| Ok(r.get::<_, String>(3)?)).unwrap().join("\n");
+        assert!(plan.contains("USING INDEX mh_audit_action_idx (tenant=? AND action=? AND id<?)") && !plan.contains("TEMP B-TREE"), "{plan}");
     }
 }

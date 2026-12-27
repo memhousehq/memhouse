@@ -11,14 +11,15 @@
 //! command in an agent's own layer depends on the agent's team, which its commit reads again
 //! ([`LayerCheck::member`]).
 
+use crate::dry_run::PolicyDryRunSummary;
 use crate::merge::*;
-use crate::runtime::{chain, find, layers_now, principal_team, ActiveLayers};
+use crate::runtime::{chain, find, layers_now, org_of, principal_team, ActiveLayers};
 use crate::spec::{selector, Layer, LayerSpec};
 use memhouse_core::policy::*;
 use memhouse_core::template_install::PolicyBase;
 use memhouse_core::{error, Engine};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -45,6 +46,12 @@ pub struct LayerVersion {
     pub layer: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<PolicyConflict>,
+    /// The newest dry run of this spec, if it has one: its window and totals (POL-05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<PolicyDryRunSummary>,
+    /// The dry runs could not be read (the log says why): none shown here does not mean none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_runs_unread: bool,
 }
 
 /// A layer's policy: what runs for its callers, its versions and its activations.
@@ -57,6 +64,12 @@ pub struct LayeredStatus {
     /// With the tenant's policy: its team and agent layers that have an active version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<LayerStatus>,
+    /// The newest dry run of each version that has one, by version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dry_runs: BTreeMap<u32, PolicyDryRunSummary>,
+    /// The dry runs could not be read (the log says why): none shown here does not mean none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_runs_unread: bool,
 }
 
 /// Two policies of one layer to compare.
@@ -148,14 +161,22 @@ fn other_layer(what: &str, of: &Layer, within: &Layer) -> anyhow::Error {
     ))
 }
 
-fn plural(n: usize, what: &str) -> String {
+pub(crate) fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The layer commands on an engine.
 #[derive(Clone, Copy)]
 pub struct Layers<'e> {
-    engine: &'e Engine,
+    pub(crate) engine: &'e Engine,
+}
+
+/// Where a proposed spec came from, when it was drafted (POL-02).
+pub(crate) struct Origin {
+    /// For the proposal's audit event.
+    pub detail: Value,
+    /// The layer's active version that the draft changes.
+    pub base: Option<u32>,
 }
 
 impl<'e> Layers<'e> {
@@ -172,7 +193,7 @@ impl<'e> Layers<'e> {
     }
 
     /// Audit and count a refused change of a layer, with the violations and conflicts found.
-    async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
+    pub(crate) async fn refused(&self, tenant: &str, by: &str, version: Option<u32>, reason: &str, layer: &Layer, (violations, conflicts): (&[Violation], &[PolicyConflict])) {
         let mut more = json!({ "layer": layer.label() });
         if !conflicts.is_empty() {
             more["conflicts"] = audit_conflicts(conflicts);
@@ -183,8 +204,24 @@ impl<'e> Layers<'e> {
     /// Store a spec as the tenant's next version, if it compiles in its layer. It runs only once
     /// approved. The conflicts with other layers found now are named in its audit event.
     pub async fn propose(&self, tenant: &str, spec: &LayerSpec, by: &str, note: Option<&str>) -> anyhow::Result<LayerVersion> {
-        let layer = spec.layer();
         let check = self.layer_check(tenant, spec, None).await?;
+        self.propose_checked(tenant, spec, by, note, None, check).await
+    }
+
+    /// [`Layers::propose`] with the check of the spec already made, and with where the spec came
+    /// from for the audit event: a spec drafted from plain language says so (`drafted_from`,
+    /// POL-02), and is stored only while the version it changes is active. What such a proposal
+    /// says of its loosenings is of the read of the layers that validates it.
+    pub(crate) async fn propose_checked(
+        &self,
+        tenant: &str,
+        spec: &LayerSpec,
+        by: &str,
+        note: Option<&str>,
+        origin: Option<Origin>,
+        check: LayerCheck,
+    ) -> anyhow::Result<LayerVersion> {
+        let layer = spec.layer();
         if !check.violations.is_empty() {
             self.refused(tenant, by, None, "does_not_compile", &layer, (&check.violations, &check.conflicts)).await;
             return Err(violations_error(&check.violations));
@@ -196,6 +233,10 @@ impl<'e> Layers<'e> {
         if !check.conflicts.is_empty() {
             detail["conflicts"] = audit_conflicts(&check.conflicts);
         }
+        let if_active = origin.as_ref().map(|o| (layer.key(), o.base));
+        if let Some(o) = origin {
+            detail["drafted_from"] = o.detail;
+        }
         let proposal = PolicyProposal {
             tenant: tenant.to_string(),
             name: spec.spec.name.clone(),
@@ -203,10 +244,15 @@ impl<'e> Layers<'e> {
             spec_hash: hash,
             by: by.to_string(),
             note: note.map(str::to_string),
+            if_active,
             audit: vec![policy_event(by, "policy.propose", detail)],
         };
         let record = self.engine.policy_source.propose(&proposal).await?;
-        Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts })
+        // The proposal is stored, and its dry run only informs: a failed read of the audit log
+        // does not make the proposal a failed request, whose retry would store it twice.
+        let (mut dry_runs, dry_runs_unread) = self.dry_runs_shown(tenant, std::slice::from_ref(&record)).await;
+        let dry_run = dry_runs.remove(&record.spec_hash);
+        Ok(LayerVersion { record, layer: layer.label(), conflicts: check.conflicts, dry_run, dry_runs_unread })
     }
 
     async fn record(&self, tenant: &str, version: u32) -> anyhow::Result<PolicySpecRecord> {
@@ -219,7 +265,9 @@ impl<'e> Layers<'e> {
         let record = self.record(tenant, version).await?;
         let spec = stored(&record)?;
         let check = self.layer_check(tenant, &spec, Some(version)).await?;
-        Ok(LayerVersion { layer: spec.layer().label(), record, conflicts: check.conflicts })
+        let (mut dry_runs, dry_runs_unread) = self.dry_runs_shown(tenant, std::slice::from_ref(&record)).await;
+        let dry_run = dry_runs.remove(&record.spec_hash);
+        Ok(LayerVersion { layer: spec.layer().label(), record, conflicts: check.conflicts, dry_run, dry_runs_unread })
     }
 
     /// Approve a proposed version and activate it in its layer. `accept_conflicts`: the approver
@@ -264,6 +312,10 @@ impl<'e> Layers<'e> {
                 overrides_text(&lines),
                 layer.label()
             )));
+        }
+        if let Some(u) = self.dry_run_unmet(tenant, &rec.spec_hash).await? {
+            self.refused(tenant, approver, Some(version), u.reason, &layer, (&[], &[])).await;
+            return Err(error::conflict(format!("policy v{version} is not approved: {}", u.why)));
         }
         // Recorded before a replay can stamp a record with either version (GOV-03).
         self.engine.store.policy_put(&compiled.line()).await?;
@@ -449,17 +501,31 @@ impl<'e> Layers<'e> {
         Ok(PolicyDiff { from: from.version, to: to.version, changes: diff(&from.policy, &to.policy) })
     }
 
+    async fn dry_runs_by_version(&self, tenant: &str, specs: &[PolicySpecRecord]) -> (BTreeMap<u32, PolicyDryRunSummary>, bool) {
+        let (found, unread) = self.dry_runs_shown(tenant, specs).await;
+        (specs.iter().filter_map(|r| Some((r.version, found.get(&r.spec_hash)?.clone()))).collect(), unread)
+    }
+
     /// What runs for a layer's callers, its versions and its activations; for the tenant's policy
     /// also the layers under it.
     pub async fn status(&self, tenant: &str, layer: &Layer) -> anyhow::Result<LayeredStatus> {
         if *layer == Layer::Org {
-            return Ok(LayeredStatus { layer: layer.label(), status: self.engine.policy_status(tenant).await?, layers: self.layer_statuses(tenant).await? });
+            let status = self.engine.policy_status(tenant).await?;
+            let (dry_runs, dry_runs_unread) = self.dry_runs_by_version(tenant, &status.specs).await;
+            return Ok(LayeredStatus { layer: layer.label(), status, layers: self.layer_statuses(tenant).await?, dry_runs, dry_runs_unread });
         }
         let history = self.engine.policy_source.history_in(tenant, &layer.key(), 50).await?;
         let active = history.first().and_then(|a| a.version);
-        let specs = self.engine.policy_source.specs(tenant).await?.into_iter().filter(|r| Layer::of_stored(&r.spec) == *layer).collect();
+        let specs: Vec<PolicySpecRecord> = self.engine.policy_source.specs(tenant).await?.into_iter().filter(|r| Layer::of_stored(&r.spec) == *layer).collect();
         let (running, warning) = self.layer_running(tenant, layer).await?;
-        Ok(LayeredStatus { layer: layer.label(), status: PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history }, layers: vec![] })
+        let (dry_runs, dry_runs_unread) = self.dry_runs_by_version(tenant, &specs).await;
+        Ok(LayeredStatus {
+            layer: layer.label(),
+            status: PolicyStatus { tenant: tenant.to_string(), active, running, warning, specs, history },
+            layers: vec![],
+            dry_runs,
+            dry_runs_unread,
+        })
     }
 
     /// Compile a spec for its layer against the layers as they are active now (POL-06): what
@@ -473,7 +539,7 @@ impl<'e> Layers<'e> {
         };
         let cfg = &self.engine.cfg;
         let ActiveLayers { layers: active, bases: layers } = layers_now(self.engine, tenant, None).await?;
-        let org = find(&active, &Layer::Org).map(|a| (&a.spec, Some(a.rec.version)));
+        let org = org_of(&active);
         let me = Link { label: layer.label(), spec, version, mode: Mode::Candidate };
         let (mut conflicts, mut violations): (Vec<PolicyConflict>, Vec<Violation>) = (vec![], vec![]);
         let mut teams = vec![];
@@ -493,7 +559,8 @@ impl<'e> Layers<'e> {
                 for a in active.iter().filter(|a| a.layer != Layer::Org) {
                     let label = a.layer.label();
                     let links = [a.link(Mode::Active)];
-                    conflicts.extend(effective(cfg, tenant, Some((spec, version)), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
+                    conflicts
+                        .extend(effective(cfg, tenant, Some(Org { spec, version, kept: None }), &links).conflicts.into_iter().filter(|c| c.upper == "org" && c.lower == label));
                 }
                 (alone, chain(cfg, tenant, &active, None, None).policy)
             }
@@ -582,7 +649,7 @@ impl<'e> Layers<'e> {
 
     /// What a team's or agent's callers run under now, and a warning when the layer is not
     /// applied as written.
-    async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
+    pub(crate) async fn layer_running(&self, tenant: &str, layer: &Layer) -> anyhow::Result<(CompiledPolicy, Option<String>)> {
         let active = layers_now(self.engine, tenant, None).await?;
         let (team, agent) = match layer {
             Layer::Org => (None, None),

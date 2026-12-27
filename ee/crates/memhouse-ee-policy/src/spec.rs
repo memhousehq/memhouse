@@ -178,6 +178,15 @@ impl LayerSpec {
                     err(&format!("types.{}", kind.as_str()), "layer", by_scope);
                 }
             }
+            // The rest that is about the tenant's records and not about one caller: which subjects
+            // are the organisation's, and that every commitment waits for its connector.
+            if self.spec.recall.as_ref().is_some_and(|r| r.org_subjects.is_some()) {
+                err("recall.org_subjects", "layer", "the organisation's subjects are named in the tenant's policy");
+            }
+            let c = self.spec.types.as_ref().and_then(|t| t.of(MemoryKind::Commitment));
+            if c.is_some_and(|c| c.hold_until_fulfilled.is_some() || c.default_due_days.is_some() || c.manual_fulfilment.is_some()) {
+                err("types.commitment.hold_until_fulfilled", "layer", "commitments are held, or not, for the whole tenant: set it in the tenant's policy");
+            }
         }
         match compile(&self.spec, cfg, tenant, version) {
             Ok(c) if errs.is_empty() => Ok(c),
@@ -229,6 +238,16 @@ mod tests {
         for extra in ["[retention]\nepisodic_days = 7", "[retention]\nworking_ttl_secs = 60", "[types.semantic]\nretention_days = 30", "[types.working]\nttl_secs = 60"] {
             let v = compile(&spec(TEAM, extra), &cfg, "acme", None).unwrap_err();
             assert!(v.iter().any(|v| v.rule == "layer"), "{extra}: {v:?}");
+            assert!(compile(&spec("", extra), &cfg, "acme", None).is_ok(), "{extra} is the org layer's to set");
+        }
+        // As the guide of the open source policy has it: "in the tenant's policy only".
+        for (extra, path) in
+            [("[recall]\norg_subjects = [\"help\"]", "recall.org_subjects"), ("[types.commitment]\nhold_until_fulfilled = true", "types.commitment.hold_until_fulfilled")]
+        {
+            for scope in [TEAM, AGENT] {
+                let v = compile(&spec(scope, extra), &cfg, "acme", None).unwrap_err();
+                assert!(v.iter().any(|v| v.rule == "layer" && v.path == path), "{extra}: {v:?}");
+            }
             assert!(compile(&spec("", extra), &cfg, "acme", None).is_ok(), "{extra} is the org layer's to set");
         }
     }
