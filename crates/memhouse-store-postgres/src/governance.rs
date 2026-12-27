@@ -288,47 +288,44 @@ END $$;
 /// to start on a database whose lists are gone.
 pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
--- An id outlived its record there, so another record may have it by now. Taken over is a record that
--- was itself never erased and names what it came from: the root, another id of the list, or a record
--- erased with the root or later (a forget repeated after one of several holds ended erases what lay
--- between, and leaves only the rest in the list). A record that names none of these may be another
--- one, and an erasure can't be undone: it is not erased with the root, and the list stays as it is
--- and is named at every start, until an operator has looked: forgotten by its id, the record is
--- gone, and so is the list at the next start. (The records are locked: one that is being deleted
--- meanwhile is waited for, or waits, and its trigger then finds the row written here.)
+-- An id outlived its record there, so another record may have it by now. Known to be the one that was
+-- kept is a record that was itself never erased and names what it came from: the root, another id of
+-- the list, or a record erased with the root or later (a forget repeated after one of several holds
+-- ended erases what lay between, and leaves only the rest in the list). Any other may be another
+-- record, and an erasure can't be undone: it is taken over as `undecided`. No erasure follows such a
+-- row, no request for the root is completed over it, and it is named at every start, until an
+-- operator has looked. (The records are locked: one that is being deleted meanwhile is waited for,
+-- or waits, and its trigger then finds the row written here.)
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
 WITH k AS MATERIALIZED (
   SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
     FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.')
-INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
-  SELECT k.tenant, k.root_id, k.memory_id
+INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
+  SELECT k.tenant, k.root_id, k.memory_id,
+         EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id)
+         OR NOT EXISTS (
+           -- (A link is an array, but a cascade also follows the keys of an object, or one string.)
+           SELECT 1 FROM (VALUES ('source_ids'), ('promoted_from')) AS via(name)
+             CROSS JOIN LATERAL (SELECT m.metadata -> via.name AS v) AS link
+             CROSS JOIN LATERAL jsonb_array_elements_text(CASE jsonb_typeof(link.v)
+               WHEN 'array' THEN link.v
+               WHEN 'object' THEN (SELECT coalesce(jsonb_agg(key), '[]') FROM jsonb_object_keys(link.v) AS key)
+               WHEN 'string' THEN jsonb_build_array(link.v)
+               ELSE '[]' END) AS named(id)
+            WHERE named.id = k.root_id::text
+               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id::text = named.id)
+               OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at <= l.at
+                           WHERE l.tenant = k.tenant AND l.memory_id::text = named.id AND r.memory_id = k.root_id))
     FROM k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
-   WHERE EXISTS (
-     SELECT 1 FROM (VALUES ('source_ids'), ('promoted_from')) AS via(name),
-                   jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.metadata -> via.name) = 'array' THEN m.metadata -> via.name ELSE '[]'::jsonb END) AS named(id)
-      WHERE named.id = k.root_id::text
-         OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id::text = named.id)
-         OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at <= l.at
-                     WHERE l.tenant = k.tenant AND l.memory_id::text = named.id AND r.memory_id = k.root_id))
-     AND NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id)
   FOR KEY SHARE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
+DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
 DO $$
-DECLARE l record; e uuid; open boolean;
+DECLARE u record;
 BEGIN
-  FOR l IN SELECT key, value, substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.' LOOP
-    open := false;
-    FOR e IN
-      SELECT m.id FROM jsonb_array_elements_text(l.value::jsonb) AS t(id) JOIN mh_memory m ON m.tenant = l.tenant AND m.id = t.id::uuid
-       WHERE NOT EXISTS (SELECT 1 FROM mh_deletion_kept k WHERE k.root_id = l.root_id AND k.memory_id = m.id)
-     LOOP
-      open := true;
-      RAISE WARNING 'record % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it, and a deletion request for the erased record stays open; forget it by its id if it should go, or else remove the list (docs/operations.md)', e, l.root_id;
-    END LOOP;
-    IF NOT open THEN
-      DELETE FROM mh_meta WHERE key = l.key;
-    END IF;
+  FOR u IN SELECT k.tenant, k.root_id, k.memory_id FROM mh_deletion_kept k WHERE k.undecided LOOP
+    RAISE WARNING 'record % of tenant % may have been kept by a legal hold below the erased record %, or be another record with its id: it is not erased with it, and a deletion request for the erased record stays open until this is decided (docs/operations.md, Upgrades)', u.memory_id, u.tenant, u.root_id;
   END LOOP;
 END $$;
 "#;
@@ -352,6 +349,8 @@ CREATE TABLE IF NOT EXISTS mh_deletion_kept (
   tenant     text NOT NULL,
   root_id    uuid NOT NULL,
   memory_id  uuid NOT NULL,
+  -- Whether the record may be another one with the id of the one that was kept: `SCHEMA_V18_LISTS`.
+  undecided  boolean NOT NULL DEFAULT false,
   PRIMARY KEY (root_id, memory_id)
 );
 CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
@@ -381,13 +380,10 @@ BEGIN
   END IF;
   -- What an earlier version left below the record a forget by id names has no note under the request,
   -- only its link to that record: a process of that version does not read the link once its own list
-  -- has been taken over, and must not call the request done. Nor may any process while a list was
-  -- not taken over whole (`SCHEMA_V18_LISTS`): a record in it may be derived from the erased one.
-  IF NEW.scope = 'record' AND (
-       EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
-                WHERE k.tenant = NEW.tenant AND k.root_id = NEW.value::uuid)
-       OR EXISTS (SELECT 1 FROM mh_meta l, jsonb_array_elements_text(l.value::jsonb) AS t(id), mh_memory m
-                   WHERE l.key = 'state.deletion.kept.' || NEW.tenant || '.' || NEW.value::uuid::text AND m.tenant = NEW.tenant AND m.id = t.id::uuid)) THEN
+  -- has been taken over, and must not call the request done. Nor may any process while it is
+  -- undecided whether a record is what a hold kept: it may be derived from the erased one.
+  IF NEW.scope = 'record' AND EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+                                       WHERE k.tenant = NEW.tenant AND k.root_id = NEW.value::uuid) THEN
     RETURN NULL;
   END IF;
   RETURN NEW;
@@ -419,7 +415,7 @@ fn scope_condition(scope: ForgetScope) -> &'static str {
         // a legal hold further down (`mh_deletion_kept`, see `delete_step`).
         ForgetScope::Record => {
             "(m.id = ($2::text)::uuid OR m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) \
-              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided))"
         }
         ForgetScope::Subject => "m.subject = $2",
         ForgetScope::Tenant => "$2::text IS NOT NULL",
@@ -640,9 +636,9 @@ impl PgStore {
         // are in `mh_deletion_kept` as long as they are there (GOV-09).
         let dependents_of = if promotions {
             "(m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) \
-              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided))"
         } else {
-            "(m.metadata -> 'source_ids' ? $2 OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid))"
+            "(m.metadata -> 'source_ids' ? $2 OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided))"
         };
         let subject = match &found {
             Some((_, true)) if respect_holds => return Ok(None),
@@ -733,7 +729,7 @@ impl PgStore {
         let held_below: Vec<Uuid> = held_below.into_iter().filter(|i| !removed.contains(i)).collect();
         let kept_held = !held_below.is_empty();
         if kept_held {
-            sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO NOTHING")
+            sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false")
                 .bind(tenant)
                 .bind(id)
                 .bind(&held_below)

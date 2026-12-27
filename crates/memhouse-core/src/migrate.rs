@@ -229,8 +229,8 @@ pub const TABLES: &[Table] = &[
         serial: false,
     },
     // What leads from an erased record to one a hold kept below it (G39): a forget of the erased
-    // one, repeated on the target, reaches it.
-    Table { name: "deletion_kept", cols: &[("tenant", Text), ("root_id", Uuid), ("memory_id", Uuid)], key: &["root_id", "memory_id"], serial: false },
+    // one, repeated on the target, reaches it. One that is `undecided` stays so there.
+    Table { name: "deletion_kept", cols: &[("tenant", Text), ("root_id", Uuid), ("memory_id", Uuid), ("undecided", Bool)], key: &["root_id", "memory_id"], serial: false },
     // Context providers and their external-id map (G23): a provider keeps syncing on the
     // target from the cursor it had, and a deleted object stays deleted. A lease is not moved:
     // a sync that was under way is simply started again.

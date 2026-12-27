@@ -396,12 +396,15 @@ impl SqliteStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // No request is completed while a record noted under it is still there, whatever holds
         // were released or placed since the caller looked; nor with a certificate that says less
-        // than the request, because another execution has counted an erasure since.
+        // than the request, because another execution has counted an erasure since; nor while it is
+        // undecided whether a record is what a hold kept below the one that the request names.
         if d.status == DeletionStatus::Completed
             && tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2) \
-                   OR EXISTS (SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2 AND (deleted > ?3 OR executions > ?4))",
-                params![d.tenant, d.id.to_string(), d.deleted as i64, d.executions as i64],
+                   OR EXISTS (SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2 AND (deleted > ?3 OR executions > ?4)) \
+                   OR (?5 = 'record' AND EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id \
+                        WHERE k.tenant = ?1 AND k.root_id = lower(?6) AND k.undecided <> 0))",
+                params![d.tenant, d.id.to_string(), d.deleted as i64, d.executions as i64, d.scope.as_str(), d.value],
                 |r| r.get(0),
             )?
         {

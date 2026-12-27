@@ -446,6 +446,8 @@ impl SqliteStore {
             // itself, so that the deletion reaches it once its hold is released (GOV-09).
             for below in &held {
                 kept.insert(*below);
+                // Found by its links just now, so there is nothing left to decide.
+                exec(c, "DELETE FROM mh_deletion_kept WHERE root_id = ?1 AND memory_id = ?2 AND undecided <> 0", params![ids, below.to_string()])?;
                 exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", params![tenant, ids, below.to_string()])?;
             }
             let (next, n) = self.delete_dependents(c, tenant, &frontier, false, true, respect_holds, step)?;

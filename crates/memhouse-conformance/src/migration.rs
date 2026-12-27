@@ -38,6 +38,8 @@ pub struct Seeded {
     pub successor: Uuid,
     /// A forgotten record, the one a legal hold keeps two steps below it, and that hold.
     pub kept_below: (Uuid, Uuid, Uuid),
+    /// An erased record of which it is undecided whether the held one of `kept_below` came from it.
+    pub undecided_root: Uuid,
     /// The start of the budget period the spend was seeded in.
     pub period_start: DateTime<Utc>,
 }
@@ -632,6 +634,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     }
 
     let kept_below;
+    let undecided_root = Uuid::new_v4();
     // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
     {
         use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
@@ -706,6 +709,9 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         anyhow::ensure!(store.delete(TENANT, kept_below.0, "ada").await?, "the record was not deleted");
         let (gone, kept) = (store.get(TENANT, kept_below.0).await?.is_none(), store.get(TENANT, kept_below.1).await?.is_some());
         anyhow::ensure!(gone && kept, "forgetting a record with a held one below it: it is gone {gone}, the held one is there {kept}");
+        // What an upgrade could not decide: whether the held record was also kept below this one.
+        let row = json!({ "tenant": TENANT, "root_id": undecided_root, "memory_id": kept_below.1, "undecided": true });
+        anyhow::ensure!(store.migration_load("deletion_kept", &[row]).await? == 1, "the undecided row was not written");
     }
 
     // What a migration leaves behind.
@@ -717,6 +723,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
         records: rows.len() - 3 + 3 + 1,
         kept_below,
+        undecided_root,
         deleted,
         erased_subject,
         gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],

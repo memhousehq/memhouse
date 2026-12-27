@@ -326,6 +326,9 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let far = record(t, "listed", MemoryKind::Semantic, words("listed", 2), 0, |m| m.metadata = from(between_id));
     let last = record(t, "listed", MemoryKind::Semantic, words("listed", 7), 0, |m| m.metadata = from(later_id));
     let last_id = last.memory.id;
+    // (A cascade also follows the keys of an object.)
+    let keyed = record(t, "listed", MemoryKind::Semantic, words("listed", 9), 0, |m| m.metadata = json!({ "promoted_from": { root.to_string(): true } }));
+    let keyed_id = keyed.memory.id;
     let going = record(t, "listed", MemoryKind::Semantic, words("listed", 8), 0, |m| m.metadata = from(root));
     let going_id = going.memory.id;
     let others = [
@@ -336,14 +339,14 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let (near_id, far_id) = (near.memory.id, far.memory.id);
     let other_ids: Vec<Uuid> = others.iter().map(|r| r.memory.id).collect();
     sqlx::query(ledger).bind(T).bind([other_ids[2]]).execute(&mut c).await?;
-    e.store.insert(&[near, far, last, going]).await?;
+    e.store.insert(&[near, far, last, keyed, going]).await?;
     e.store.insert(&others).await?;
     // Written before the upgrade: the trigger for later ones was not there.
     let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
     sqlx::query("ALTER TABLE mh_meta DISABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
     sqlx::query(list)
         .bind(format!("state.deletion.kept.{T}.{root}"))
-        .bind(json!([near_id, far_id, last_id, going_id, other_ids[0], other_ids[1], other_ids[2], Uuid::new_v4()]).to_string())
+        .bind(json!([near_id, far_id, last_id, keyed_id, going_id, other_ids[0], other_ids[1], other_ids[2], Uuid::new_v4()]).to_string())
         .execute(&mut c)
         .await?;
     sqlx::query("ALTER TABLE mh_meta ENABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
@@ -408,28 +411,33 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
             "a record deleted while the lists are taken over: the start stood at the version {waited}, the delete waited {blocked}, {orphans} rows still name it (0)"
         ));
     }
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(root).fetch_one(&mut c).await?;
+    let count = "SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1 AND undecided = $2";
+    let rows: i64 = sqlx::query_scalar(count).bind(root).bind(false).fetch_one(&mut c).await?;
+    let undecided: i64 = sqlx::query_scalar(count).bind(root).bind(true).fetch_one(&mut c).await?;
     let lists: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
     let reached = e.store.delete(T, root, "bench").await?;
     let left = ids_of(e, "listed").await?;
-    // The list stays until an operator has decided on the three that may be others, and no request
-    // for the root is completed before.
+    if (rows, undecided, lists, reached) != (4, 3, 0, true) || left != other_ids.iter().copied().collect() {
+        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (4) and {undecided} undecided (3), {lists} lists left (0), a forget of the root reached them {reached}; {} records left (the 3 others)", left.len()));
+    }
+    // No request for the root is completed until an operator has decided on each of the three: the first
+    // is another record, the others go.
     let request = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES ($1, $2, 'record', $3, 'dpo', now(), 'held', 1)";
     let complete = "UPDATE mh_deletion_request SET status = 'completed', completed_at = now() WHERE id = $1";
     let open = Uuid::new_v4();
     sqlx::query(request).bind(open).bind(T).bind(root.to_string()).execute(&mut c).await?;
-    let early = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
-    for id in &other_ids {
-        e.store.delete(T, *id, "bench").await?;
+    let mut completed = vec![sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected()];
+    for (n, id) in other_ids.iter().enumerate() {
+        if n == 0 {
+            sqlx::query("DELETE FROM mh_deletion_kept WHERE root_id = $1 AND memory_id = $2").bind(root).bind(id).execute(&mut c).await?;
+        } else {
+            e.store.delete(T, *id, "bench").await?;
+        }
+        completed.push(sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected());
     }
-    let done = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
-    if (early, done) != (0, 1) {
-        problems.push(format!("a request for a record with an undecided list: completed {early} times with the undecided records (0) and {done} without (1)"));
-    }
-    engine_on(e, url, PgOptions::default(), |_| {}).await?;
-    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_meta WHERE key LIKE 'state.deletion.kept.%'").fetch_one(&mut c).await?;
-    if (rows, lists, after, reached) != (3, 1, 0, true) || left != other_ids.iter().copied().collect() {
-        problems.push(format!("a list of kept ids of an earlier version: {rows} rows taken over (3), {lists} lists left with three undecided records (1) and {after} without (0), a forget of the root reached them {reached}; {} records left (the 3 others)", left.len()));
+    let spared = e.store.get(T, other_ids[0]).await?.is_some();
+    if completed != [0, 0, 0, 1] || !spared {
+        problems.push(format!("a request for a record with three undecided ones: completed {completed:?} times with 3, 2, 1 and 0 of them ([0, 0, 0, 1]); the one that is another record is there {spared}"));
     }
     // By a process of the earlier version that still runs.
     let late_root = Uuid::new_v4();
