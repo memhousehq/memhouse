@@ -282,13 +282,23 @@ CREATE TABLE IF NOT EXISTS mh_deletion_kept (
 );
 CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
+-- An id outlived its record there, so another record may have it by now. What was kept names what it
+-- came from: the root, another id of the list, or a record the ledger has as erased. One that names
+-- none of them is not taken over.
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
+WITH k AS MATERIALIZED (
+  SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
+    FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.')
 INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
-  SELECT m.tenant, k.root_id, m.id
-    FROM (SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
-            FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.') k
-    JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+  SELECT k.tenant, k.root_id, k.memory_id
+    FROM k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
+   WHERE EXISTS (
+     SELECT 1 FROM (VALUES ('source_ids'), ('promoted_from')) AS via(name),
+                   jsonb_array_elements_text(CASE WHEN jsonb_typeof(m.metadata -> via.name) = 'array' THEN m.metadata -> via.name ELSE '[]'::jsonb END) AS named(id)
+      WHERE named.id = k.root_id::text
+         OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id::text = named.id)
+         OR EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id::text = named.id))
   ON CONFLICT (root_id, memory_id) DO NOTHING;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
 -- Both go with their record, whichever way that goes: an import may bring another record under the
