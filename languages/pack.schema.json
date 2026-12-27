@@ -352,6 +352,14 @@
             "year": []
           }
         },
+        "vague": {
+          "default": [],
+          "description": "Words: those of `numbers` that name no exact count (\"a few\", \"several\"). A question\nwith one is searched around its value; a statement with one is given no date.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "weekdays": {
           "default": [],
           "description": "Seven lists of patterns, Monday first.",
@@ -554,6 +562,7 @@
           "week": [],
           "year": []
         },
+        "vague": [],
         "weekdays": [],
         "yesterday": []
       }

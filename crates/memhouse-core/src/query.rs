@@ -305,8 +305,8 @@ enum Span {
 /// `said`, the time the statement was made: the rules tier of event dating (G38), with the same
 /// phrases of the language pack that questions are read with. Only what can be resolved is
 /// returned, and never a day after `said`: "on Monday" (last or next?), "in June" (which
-/// year, and was it a plan?) and "the past three months" (a span, not an event) are left out
-/// rather than guessed.
+/// year, and was it a plan?), "a few weeks ago" (how many?) and "the past three months" (a span,
+/// not an event) are left out rather than guessed.
 pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDate> {
     let t = text.to_lowercase();
     let r = &pack.time;
@@ -333,7 +333,7 @@ pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDat
     }
     if let Some(tp) = &r.ago {
         for c in tp.re.captures_iter(&t) {
-            let (Some(n), Some(unit)) = (tp.get(&c, 'n').and_then(|s| r.num(s)), tp.get(&c, 'u').and_then(|s| r.unit(s))) else { continue };
+            let (Some(n), Some(unit)) = (tp.get(&c, 'n').and_then(|s| r.exact(s)), tp.get(&c, 'u').and_then(|s| r.unit(s))) else { continue };
             if !(1..=1200).contains(&n) {
                 continue;
             }
@@ -392,7 +392,8 @@ pub fn event_dates(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<EventDat
             push(&c[0], d, d);
         }
     }
-    if let Some(tp) = &r.last_weekend {
+    // Said on a Sunday, "last weekend" may be the one that is ending or the one before.
+    if let Some(tp) = r.last_weekend.as_ref().filter(|_| today.weekday() != Weekday::Sun) {
         for c in tp.re.captures_iter(&t) {
             let mut d = today - Duration::days(1);
             while d.weekday() != Weekday::Sat {
@@ -554,7 +555,16 @@ mod tests {
         assert_eq!(d("the race was last weekend")[0].1, "2023-07-08 to 2023-07-09");
         // Not resolved rather than guessed: a weekday without "last", a month without a year,
         // a span, a time to come, no time at all.
-        for unclear in ["See you on Monday", "We travel in June", "I ran a lot over the past three months", "I will call tomorrow", "back in college", "I like tea"] {
+        for unclear in [
+            "See you on Monday",
+            "We travel in June",
+            "I ran a lot over the past three months",
+            "we met a few weeks ago",
+            "a couple of months ago",
+            "I will call tomorrow",
+            "back in college",
+            "I like tea",
+        ] {
             assert!(d(unclear).is_empty(), "{unclear}: {:?}", d(unclear));
         }
         let stamp = |text: &str| event_dates(&en(), text, said)[0].stamp();
@@ -562,6 +572,7 @@ mod tests {
             (stamp("yesterday"), stamp("last month"), stamp("last year"), stamp("last week")),
             ("2023-07-14".into(), "2023-06".into(), "2022".into(), "2023-07-03/2023-07-09".into())
         );
+        assert!(event_dates(&en(), "the race was last weekend", at("2023-07-16T13:38:00Z")).is_empty());
         // Counted exactly, past the hundred years a search window stops at.
         assert_eq!((d("the house was built 100 years ago")[0].1.as_str(), d("the house was built 101 years ago")[0].1.as_str()), ("1923", "1922"));
         assert_eq!(d("founded 1200 months ago")[0].1, "July 1923");

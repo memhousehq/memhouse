@@ -227,6 +227,7 @@ Two kinds of list appear:
 | | `numbers` | table | number words and their value |
 | | `dates` | patterns, whole | dates written with words. No named groups: the dates of all packs are joined |
 | `[time]` | `numbers` | table | number words in time phrases ("a couple of" = 2) |
+| | `vague` | words | those of `numbers` that name no exact count ("a few"): a statement with one is given no date |
 | | `units.day`, `.week`, `.month`, `.year` | patterns | every form of each unit |
 | | `weekdays` | 7 lists of patterns | Monday first |
 | | `months` | 12 lists of patterns | January first |

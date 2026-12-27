@@ -302,6 +302,8 @@ month_names = [
   "oktober", "november", "dezember",
 ]
 # "vor zwei Wochen"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["ein paar", "einigen", "einige", "mehreren", "mehrere"]
 ago = ["vor\\s+{num}\\s+{unit}"]
 # "in den letzten drei Monaten", "letzte Woche"
 past = ["(?:letzte[nrsm]?|vergangene[nrsm]?|vorige[nrsm]?)\\s+(?:{num}\\s+)?{unit}"]

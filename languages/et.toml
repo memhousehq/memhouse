@@ -293,6 +293,8 @@ month_names = [
   "novembris", "novembril", "detsember", "detsembri", "detsembris", "detsembril",
 ]
 # "kaks nädalat tagasi": the postposition follows.
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["paar", "paari", "mõni", "mõne", "mitu", "mitme"]
 ago = ["{num}\\s+{unit}\\s+(?:tagasi|eest)"]
 # "viimase kolme kuu jooksul", "eelmisel nädalal"
 past = ["(?:viimase|viimaste|viimasel|viimastel|eelmi(?:sel|se|ne)|möödunud|läinud)\\s+(?:{num}\\s+)?{unit}"]

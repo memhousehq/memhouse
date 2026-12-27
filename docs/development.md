@@ -60,6 +60,7 @@ replace the defaults without touching the engine.
 |---|---|
 | `core/src/engine.rs` | `Engine`: remember, ingest, recall, update, forget, erase, retention |
 | `core/src/gate.rs` | redaction rules and injection patterns (deterministic, unit-tested) |
+| `core/src/dating.rs` | which dates of an extracted fact stand: the user's words worked out by rules, and the dates in its text |
 | `core/src/query.rs` | query analysis: time expressions → windows; "A or B" sub-queries; `event_dates`, the rules that resolve a statement's relative time phrases to the day, week, month or year they name |
 | `core/src/pack.rs` | the last steps of a recall: scoring by policy weights, near-duplicate removal, the token budget, rendering (plain, Markdown, XML, and the `context` block with the answer instructions) |
 | `core/src/enrich.rs` | enrichment workers, prompt, robust JSON parsing, cost tracking |

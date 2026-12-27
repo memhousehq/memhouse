@@ -357,6 +357,8 @@ month_names = [
   "januar", "februar", "marts", "april", "maj", "juni", "juli", "august", "september", "oktober",
   "november", "december",
 ]
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["et par", "nogle", "nogle få", "flere", "adskillige"]
 ago = ["for\\s+{num}\\s+{unit}\\s+siden"]
 past = ["(?:sidste|seneste|forrige|forløbne|forgangne)\\s+(?:{num}\\s+)?{unit}"]
 # "sidste måned" and "sidste år" are the previous calendar month and year; "den seneste måned" is

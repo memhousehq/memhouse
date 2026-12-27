@@ -287,6 +287,8 @@ month_names = [
   "októbri", "november", "novembra", "novembri", "december", "decembra", "decembri",
 ]
 # "pred dvoma týždňami"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["pár", "niekoľko", "niekoľkých", "niekoľkými"]
 ago = ["pred\\s+{num}\\s+{unit}"]
 # "za posledný mesiac", "minulý týždeň", "počas posledných troch mesiacov"; "pred týždňom"
 past = [

@@ -283,6 +283,8 @@ month_names = [
   "ottobre", "novembre", "dicembre",
 ]
 # "due settimane fa"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["un paio di", "qualche", "alcuni", "alcune", "diversi", "diverse"]
 ago = ["{num}\\s+{unit}\\s+fa"]
 # "nell'ultimo mese", "gli ultimi tre mesi", "la settimana scorsa"
 past = [

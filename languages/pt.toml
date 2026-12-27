@@ -295,6 +295,8 @@ month_names = [
   "outubro", "novembro", "dezembro",
 ]
 # "há duas semanas", Brazilian "faz duas semanas", "duas semanas atrás"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["um par de", "uns", "umas", "alguns", "algumas", "vários", "várias"]
 ago = ["(?:há|faz)\\s+{num}\\s+{unit}", "{num}\\s+{unit}\\s+atrás"]
 # "o último mês", "os últimos três meses", "a semana passada"
 past = [

@@ -337,6 +337,8 @@ month_names = [
 ]
 # "tliet ġimgħat ilu", and the dual, which is one word: "ġimagħtejn ilu", "xahrejn ilu",
 # "sentejn ilu", "jumejn ilu" (the stem is the unit, the ending "-ejn" / "-tejn" is the number 2).
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["ftit"]
 ago = ["{num}\\s+{unit}\\s+ilu", "{unit}{num}\\s+ilu"]
 # "f'dan l-aħħar xahar", "fl-aħħar tliet xhur", "fl-aħħar ġimagħtejn", "ix-xahar li għadda"; and
 # "ġimgħa ilu" (a week ago, no number), read as the time since then. The first two entries have

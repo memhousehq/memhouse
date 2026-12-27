@@ -251,18 +251,20 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         Some(m) if m.metadata["event_date"] == "2023-07-14" && day(m) == "2023-07-14" && m.metadata["observed_at"].as_str().is_some_and(|s| s.starts_with("2023-07-15")) => {}
         other => problems.push(format!("a resolved event: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
     }
-    // A date after the day it was said is the model's mistake, and it is in the fact's text
-    // as well: the fact is not stored, in any status, so no answer is given it as a fact.
-    if let Some(m) = find("canoe") {
-        problems.push(format!("a fact dated after the day it was said is stored: {:?} ({:?})", m.content, m.status));
+    // A date after the day it was said is the model's mistake, and it is in the fact's text as
+    // well: it is in neither, so no answer is given it.
+    match find("canoe") {
+        Some(m) if !m.content.contains("2023") && m.metadata.get("event_date").is_none() && m.metadata.get("planned_for").is_none() && m.occurred_at == Some(said) => {}
+        other => problems.push(format!("a fact dated after the day it was said should be stored without the date: {:?}", other.map(|m| (&m.content, &m.metadata)))),
     }
     match find("juggle") {
         Some(m) if m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
         other => problems.push(format!("a date the extractor could not resolve was kept or replaced by a guess: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
     }
-    // A plan is held as a candidate, with the day it is planned for, which is no event date.
+    // A plan is held as a candidate, with the time it is planned for, which is no event date:
+    // "in August" is the month, whatever day of it the extractor chose.
     match find("opera") {
-        Some(m) if m.metadata["planned_for"] == "2023-08-02" && m.metadata.get("event_date").is_none() => {}
+        Some(m) if m.metadata["planned_for"] == "2023-08" && m.metadata.get("event_date").is_none() => {}
         other => problems.push(format!("a plan's date: {:?}", other.map(|m| &m.metadata))),
     }
     // The assistant's reply guesses when it was. The extractor is told to use the dates it is
@@ -293,7 +295,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     }
     // A date the extractor cannot show the user's words for: nothing quoted, or words only the
     // assistant said. The fact is stored without it, in its text as well; where the sentence
-    // cannot be told without the date ("a ticket for"), it is not stored. A fact about what is
+    // cannot be told without the date ("the show is on"), it is not stored. A fact about what is
     // still to come, in the user's words, keeps its day as a plan does.
     let unstated = vec![(
         format!("telescope {token}"),
@@ -304,15 +306,19 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
             f("The user mended the balcony door on 13 July 2023.", "event", "on Thursday", serde_json::json!("2023-07-13")),
             f("The user finished a ropes course shortly before 15 July 2023.", "event", "", serde_json::Value::Null),
             f("The user sorted the cellar a few weeks before 15 July 2023.", "event", "", serde_json::Value::Null),
-            f("The user holds a ticket for 20 July 2023 to the planetarium.", "fact", "", serde_json::json!("2023-07-20")),
+            f("The planetarium show is on 20 July 2023.", "fact", "", serde_json::json!("2023-07-20")),
+            f("The user repaired a loom in the week of 26 June 2023.", "event", "a few weeks ago", serde_json::json!("2023-06-26")),
+            f("The user sold a kayak on 12 June 2023.", "event", "last month", serde_json::json!("2023-06-12")),
+            f("The user lost a compass on 2 July 2023.", "event", "two Sundays ago", serde_json::json!("2023-07-01")),
+            f("The user owns an accordion on 3 July 2023.", "fact", "", serde_json::Value::Null),
             f("The user has thesis deadlines in the week of 24 July 2023.", "fact", "in the next two weeks", serde_json::json!("2023-07-24")),
         ]),
     )];
-    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I hold a ticket to the planetarium. My thesis deadlines are in the next two weeks. I just finished a ropes course, and sorted the cellar a few weeks ago.");
+    let text = format!("I recently bought a telescope {token}, cleaned the attic and found an old sextant. On Thursday I mended the balcony door. I want to see the planetarium show. I repaired a loom a few weeks ago, sold a kayak last month, lost a compass two Sundays ago and own an accordion. My thesis deadlines are in the next two weeks. I just finished a ropes course, and sorted the cellar a few weeks ago.");
     exchange(&extracting(base, unstated), subject, "s3", "2023-07-15", &text, Some("So the attic was a month ago, and the sextant last week?")).await?;
     let stored = facts(&e, subject, true).await?;
     let find = |word: &str| stored.iter().find(|m| m.content.contains(word));
-    for word in ["telescope", "attic", "sextant"] {
+    for word in ["telescope", "attic", "sextant", "accordion"] {
         match find(word) {
             Some(m) if !m.content.contains("2023") && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
             other => problems.push(format!("a fact whose date the user did not state should be stored without it: {:?}", other.map(|m| (&m.content, &m.metadata, m.occurred_at)))),
@@ -321,16 +327,26 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     if let Some(m) = find("planetarium") {
         problems.push(format!("a date the user did not state is stored in a fact's text: {:?}", m.content));
     }
-    // What was just done is about the day it was said, marked as approximate: no event date.
-    for (word, around) in [("ropes", Some("2023-07-15")), ("cellar", None)] {
+    // What was just done, or a few weeks ago, has no event date.
+    for word in ["ropes", "cellar"] {
         match find(word) {
-            Some(m) if m.metadata.get("event_around").and_then(|d| d.as_str()) == around && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
-            other => problems.push(format!("the approximate day of an event, expected {around:?}: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+            Some(m) if m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+            other => problems.push(format!("a phrase that names no time was given one: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
         }
     }
     match find("deadlines") {
-        Some(m) if m.metadata["planned_for"] == "2023-07-24" && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
+        Some(m) if m.metadata["planned_for"] == "2023-07-15/2023-07-30" && m.metadata.get("event_date").is_none() && m.occurred_at == Some(said) => {}
         other => problems.push(format!("a fact about what is still to come: {:?}", other.map(|m| (&m.metadata, m.occurred_at)))),
+    }
+    // Words that name no exact time stand in the date's place; those that do are worked out,
+    // as precisely as they are, whatever the extractor made of them.
+    for (word, words, date) in
+        [("loom", "\"a few weeks ago\", said on 15 July 2023", None), ("kayak", "\"last month\"", Some("2023-06")), ("compass", "\"two Sundays ago\"", Some("2023-07-02"))]
+    {
+        match find(word) {
+            Some(m) if (m.content.contains(words) || word == "compass") && m.metadata.get("event_date").and_then(|d| d.as_str()) == date => {}
+            other => problems.push(format!("a date the user's words do not name, expected {date:?}: {:?}", other.map(|m| (&m.content, &m.metadata)))),
+        }
     }
     match find("balcony") {
         Some(m) if m.metadata["event_date"] == "2023-07-13" => {}
@@ -363,7 +379,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         ("The plumber comes on Monday", None),
         ("My sister visits in June", None),
     ];
-    let mut resolved = 2;
+    let mut resolved = 4;
     for (text, want) in cases {
         let m = write(format!("{text} (note {token}).")).await?.ok_or_else(|| anyhow::anyhow!("a written statement is not stored"))?;
         let got = m.metadata.get("event_date").and_then(|d| d.as_str());
@@ -390,7 +406,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a fact dated after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; what was just done is marked as around the day it was said",
+        "resolved dates are stored as the event time with the day they were said beside them; a date after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; \"a few weeks ago\" stays in the user's words, and a date against or finer than the words is corrected",
     ))
 }
 

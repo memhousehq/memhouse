@@ -208,6 +208,10 @@ pub struct Time {
     /// Number words and their value ("a" = 1, "a couple of" = 2).
     #[serde(default)]
     pub numbers: BTreeMap<String, i64>,
+    /// Words: those of `numbers` that name no exact count ("a few", "several"). A question
+    /// with one is searched around its value; a statement with one is given no date.
+    #[serde(default)]
+    pub vague: Vec<String>,
     #[serde(default)]
     pub units: Units,
     /// Seven lists of patterns, Monday first.
@@ -364,6 +368,7 @@ pub(crate) enum Unit {
 #[derive(Default)]
 pub(crate) struct TimeRules {
     pub numbers: HashMap<String, i64>,
+    vague: HashSet<String>,
     units: Vec<(Unit, Regex)>,
     weekdays: Vec<Regex>,
     months: Vec<Regex>,
@@ -381,6 +386,10 @@ pub(crate) struct TimeRules {
 }
 
 impl TimeRules {
+    /// The exact count a number or number word names; none for "a few".
+    pub fn exact(&self, s: &str) -> Option<i64> {
+        self.num(s).filter(|_| !self.vague.contains(s))
+    }
     pub fn num(&self, s: &str) -> Option<i64> {
         self.numbers.get(s).copied().or_else(|| s.parse().ok())
     }
@@ -819,6 +828,9 @@ impl Pack {
         };
         let (weekdays, weekday_forms) = named(c, "time.weekdays", &t.weekdays, 7, "weekdays");
         let (months, month_forms) = named(c, "time.months", &t.months, 12, "months");
+        for (i, w) in t.vague.iter().enumerate().filter(|(_, w)| !t.numbers.contains_key(*w)) {
+            c.err(format!("time.vague[{i}]"), format!("\"{w}\" is not one of time.numbers"));
+        }
         // Longest first, so "a couple of" is tried before "a".
         let mut number_words: Vec<&String> = t.numbers.keys().collect();
         number_words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
@@ -834,6 +846,7 @@ impl Pack {
         };
         TimeRules {
             numbers: t.numbers.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect(),
+            vague: t.vague.iter().map(|w| w.to_lowercase()).collect(),
             units,
             weekdays,
             months,

@@ -288,6 +288,8 @@ month_names = [
   "prosinac", "prosinca", "prosincu",
 ]
 # "prije dva tjedna"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["par", "nekoliko"]
 ago = ["prije\\s+{num}\\s+{unit}"]
 # "u posljednja tri mjeseca", "u posljednjih mjesec dana", "prošli tjedan"; "prije tjedan dana"
 # (no number) is read as the week up to now.

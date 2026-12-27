@@ -282,6 +282,8 @@ month_names = [
   "ноември", "декември",
 ]
 # "преди две седмици"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["няколко"]
 ago = ["преди\\s+{num}\\s+{unit}"]
 # "през последните три месеца", "миналата седмица"; "преди седмица" (no number) is read as the
 # week up to now.
