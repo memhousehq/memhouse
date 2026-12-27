@@ -1012,6 +1012,9 @@ An old process notes no held record below one it erases (schema 18 and later), a
 open deletions on: when a hold is released through it, and in its retention pass. So while a legal
 hold is active, or a deletion request is open (`memhouse deletion list`), stop every old process
 before the first new one starts, instead of rolling.
+On Postgres that start also takes over which records a hold kept below an erased one (kept as lists of
+ids before). A record that may be another one with the same id is not taken over: a warning in the log
+names it. Forget it by its id if it should go.
 The same holds for a new key in what MemHouse reads strictly, such as `ranking.list_extra` in a
 policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.
 A process that does not know the key can't apply it. A policy then runs without that setting, and
