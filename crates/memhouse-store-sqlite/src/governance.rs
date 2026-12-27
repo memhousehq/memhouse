@@ -369,6 +369,17 @@ impl SqliteStore {
     pub(crate) fn deletion_store(&self, d: &DeletionRequest, a: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // No request is completed while a record noted under it is still there, whatever holds
+        // were released or placed since the caller looked.
+        if d.status == DeletionStatus::Completed
+            && tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2)",
+                params![d.tenant, d.id.to_string()],
+                |r| r.get(0),
+            )?
+        {
+            return Ok(());
+        }
         let written = exec(
             &tx,
             "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \

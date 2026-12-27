@@ -815,7 +815,9 @@ impl Engine {
             },
             _ => self.store.forget_count(&d.tenant, d.scope, &d.value).await?,
         };
-        if remaining > 0 || self.freed_pending(d).await? {
+        // The same of what was noted under the request, whether a hold keeps it at this moment or
+        // not: one hold may have been released, and another placed, since the count above.
+        if remaining > 0 || !self.store.deletion_pending(&d.tenant, d.id, 1).await?.is_empty() {
             d.status = DeletionStatus::Running;
             d.certificate = None;
             self.store.deletion_put(d).await?;
@@ -889,6 +891,10 @@ impl Engine {
         d.certificate = Some(cert);
         // The certificate, the completed state and the event commit together, once.
         self.store.deletion_record(d, &audit).await?;
+        // The store has the last word: it completes no request that still has a noted record.
+        if let Some(stored) = self.store.deletion_get(&d.tenant, d.id).await? {
+            *d = stored;
+        }
         Ok(())
     }
 

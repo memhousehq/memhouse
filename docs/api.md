@@ -647,7 +647,7 @@ carries two more fields:
 | Field | Meaning |
 |---|---|
 | `deletion_id` | the request (absent for a dry run). When it is complete, `memhouse deletion certificate <id>` prints its [certificate](governance.md#deletion-and-the-right-to-erasure): what was deleted, and that a sample of it was looked for afterwards in every representation |
-| `held` | records the request matches that a [legal hold](governance.md#legal-hold) keeps, and those a hold keeps among what was derived or promoted from the records it erased. They are not deleted now: the request stays open and is carried out when the hold is released. `0` otherwise |
+| `held` | records the request matches that a [legal hold](governance.md#legal-hold) keeps, and those a hold keeps among what was derived or promoted from the records it erased (a dry run erases nothing, so it counts only those that match). They are not deleted now: the request stays open and is carried out when the hold is released. `0` otherwise |
 
 A forget by `id` of a record under a hold answers `200` with `deleted: 0` and `held: 1`. Where
 more than one hold applies to a record (its subject and its source, say), releasing one does not

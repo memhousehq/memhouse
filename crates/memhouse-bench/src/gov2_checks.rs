@@ -583,6 +583,16 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
                 pending.len()
             ));
         }
+        // A process that saw nothing held any more (a hold was released and another placed
+        // meanwhile, or it is of a version that knows no noted records) can't complete it.
+        let early = memhouse_core::governance::DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), held: 0, ..state.clone() };
+        let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.early".into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.deletion_record(&early, &entry).await?;
+        let after = e.deletion(T, request).await?;
+        let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.early");
+        if after.status != DeletionStatus::Held || said || e.deletion_pending(T, request, 10).await?.len() != 3 {
+            problems.push(format!("by {scope}: completed with 3 noted records still there, it is {:?} (held), the event written: {said}", after.status));
+        }
         // One of the two holds is released: what the other keeps stays, and the request with it.
         let (_, resumed, failed) = e.hold_release(T, h_first.id, "counsel").await?;
         let half = e.deletion(T, request).await?;

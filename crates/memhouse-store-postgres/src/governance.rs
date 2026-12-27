@@ -270,6 +270,22 @@ CREATE TABLE IF NOT EXISTS mh_deletion_pending (
   noted_at   timestamptz NOT NULL,
   PRIMARY KEY (request_id, memory_id)
 );
+-- No process completes a request while a record noted under it is still there, whatever holds were
+-- released or placed since it looked. In the database, and not in the statement that completes,
+-- because a process of an earlier version that still runs during a rolling upgrade knows nothing
+-- of the notes. The update is skipped: that process then writes no certificate and no event
+-- either, and the request stays open for the next pass. (The function runs once the row is
+-- locked, and sees what was committed until then.)
+CREATE OR REPLACE FUNCTION mh_deletion_unfinished() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id
+              WHERE p.tenant = NEW.tenant AND p.request_id = NEW.id) THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER mh_deletion_unfinished BEFORE UPDATE ON mh_deletion_request
+  FOR EACH ROW WHEN (NEW.status = 'completed' AND OLD.status <> 'completed') EXECUTE FUNCTION mh_deletion_unfinished();
 "#;
 
 /// Whether a deleted row `m` counts for a deletion request: it matches the request's scope
@@ -1360,7 +1376,8 @@ impl PgStore {
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let written = self.deletion_write(&mut tx, d).await?;
-        if d.status == DeletionStatus::Completed {
+        // (Nothing is written, too, while a noted record is still there: `mh_deletion_unfinished`.)
+        if d.status == DeletionStatus::Completed && written > 0 {
             sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2").bind(&d.tenant).bind(d.id).execute(&mut *tx).await?;
         }
         // The certificate's event is written with the completion, and only by the call that completes it.

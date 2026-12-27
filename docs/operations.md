@@ -996,6 +996,8 @@ laptop, verification included ([benchmarks.md](benchmarks.md#migration-at-size))
 Rolling restarts work: old and new processes can share the database while the changes are additive.
 A budget or a storage quota binds only processes of a version that has them (schema 15 and later):
 set the first limits after the last old process has stopped.
+A forget that an old process carries out notes no held record below the one it erases (schema 18 and
+later): while a legal hold is active, send forgets by source, user or agent after it has stopped.
 The same holds for a new key in what MemHouse reads strictly, such as `ranking.list_extra` in a
 policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.
 A process that does not know the key can't apply it. A policy then runs without that setting, and

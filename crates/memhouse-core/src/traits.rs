@@ -1009,12 +1009,15 @@ pub trait Store: Send + Sync {
         Ok(0)
     }
     /// Store a deletion request, replacing the row of the same id (never a completed one).
+    /// A completion is not written while a record noted under the request (`deletion_pending`)
+    /// is still there, held or not: the request stays as it is.
     async fn deletion_put(&self, _d: &crate::governance::DeletionRequest) -> anyhow::Result<()> {
         Ok(())
     }
     /// Store a request in the state it has reached together with the audit event of that state
     /// (`deletion.held`, `deletion.unverified`, or `deletion.certificate` with the completion),
-    /// in one transaction; nothing is written if it was completed already.
+    /// in one transaction; nothing is written if it was completed already, or if the completion
+    /// is not (see `deletion_put`).
     async fn deletion_record(&self, _d: &crate::governance::DeletionRequest, audit: &crate::intake::AuditEntry) -> anyhow::Result<()> {
         self.audit(&audit.actor, &audit.action, &_d.tenant, audit.subject.as_deref(), audit.memory_id, audit.detail.clone()).await
     }
