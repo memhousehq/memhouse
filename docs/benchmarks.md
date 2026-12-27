@@ -235,7 +235,7 @@ A per-question reading of the 28 November runs, not a guess:
 |---|---|---|
 | LoCoMo multi-hop | 35.8 / 57.1 | The question names a category ("which cities"), the evidence names instances, spread over 2 to 15 sessions. 144 of the 181 failures found part of the evidence; 60% of the missed evidence turns share no content word with the question. With extraction, answers on these are 81.2. |
 | LoCoMo open-domain | 46.7 / 62.0 | Inference questions ("would she enjoy…"). For answers the reader is the limit, not retrieval: accuracy is the same with and without the evidence in context. |
-| LongMemEval_M round level | 54.0 / 70.0 | Ten times the history adds same-topic sessions. Of 144 failures, 90 had every evidence round in the top 50 (a ranking problem, which the reranker addresses) and 54 did not (a candidate problem, where a larger embedder would help). |
+| LongMemEval_M round level | 54.0 / 70.0 | Ten times the history adds same-topic sessions. Of 144 failures, 90 had every evidence round in the top 50 (a ranking problem, which the reranker addresses) and 54 did not (a candidate problem; a [larger embedding model](#a-larger-embedding-model-on-longmemeval_m) did not repair it on a sample). |
 | LongMemEval temporal-reasoning | 83.5 / 92.9 | Of the 21 failures at rank 5: 9 have the session of the asked period in the top 5 and miss other sessions the dataset lists; 7 order or total 3 to 6 events (3 need six sessions, so cannot pass at rank 5); 4 are true misses; 1 needs a date relative to another event. An earlier version of this page blamed event-relative dates for most of them; that was wrong. |
 | LongMemEval multi-session answers | 73.6 accuracy | Counts across sessions, mostly off by one. This slice fell on 28 November (below) and is the first thing to repair. |
 
@@ -685,6 +685,45 @@ replace the default with the settings as they are. Retrieval F1 on the starter s
 memhouse bench run --template sales --embedding-model bge-small-en-v1.5-onnx-Q
 memhouse bench run --template sales --suite bench/samples/sales-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q
 memhouse bench run --template sales --suite bench/samples/sales-500.yaml --embedding-model bge-small-en-v1.5-onnx-Q --database-url sqlite:/tmp/sales-500.db
+```
+
+### A larger embedding model on LongMemEval_M
+
+27 December 2026, the same laptop, Postgres in Docker, commit `febd78d1`, one run for each model:
+every tenth question of LongMemEval_M (50, of which 48 have evidence to find), one recall at a
+time, no deadline, `max_length` 256, no reranker and no LLM. **`bge-base-en-v1.5` ranks the
+sessions better, but was not shown to find more evidence, and costs more.** The default stays
+`bge-small-en-v1.5`; the larger model is an option
+([how to change](operations.md#changing-the-embedding-model)).
+
+| | `bge-small-en-v1.5` | `bge-base-en-v1.5` | Difference [95% range] | Questions better / worse |
+|---|---|---|---|---|
+| Session recall_all@5 | 77.1 | 79.2 | +2.1 [0.0 to 6.2] | 1 / 0 |
+| Session recall_all@10 | 89.6 | 91.7 | +2.1 [0.0 to 6.2] | 1 / 0 |
+| Session NDCG@10 | 82.3 | 85.9 | +3.6 [1.2 to 6.4] | 15 / 4 |
+| Round recall_all@10 | 77.1 | 79.2 | +2.1 [0.0 to 6.2] | 1 / 0 |
+| Round recall_all@50 | 83.3 | 83.3 | 0.0 [−6.2 to 6.2] | 1 / 1 |
+| Round NDCG@10 | 64.2 | 66.8 | +2.6 [−0.1 to 5.5] | 15 / 10 |
+| Recall time, p50 / p95 | 104 / 144 ms | 147 / 218 ms | +44 / +74 ms | |
+| of which embedding the query, p50 | 44 ms | 73 ms | +29 ms | |
+| Benchmark database | 479 MB | 1,179 MB | 2.5 times | |
+
+- **Recall:** each 2.1 points is one question of 48, which does not show a gain.
+- **The rounds it was meant to find:** a larger model was tried because some questions have evidence
+  outside the best 50 rounds ([54 of 144 failures](#where-it-is-weak) of the full run). As many
+  questions lack some there with either model: 8 of 48 (one was repaired, another one lost).
+- **Ranking:** only the gain at session level has a range that excludes zero.
+- **The ranges** are paired: the 48 differences resampled 10,000 times, with no correction for
+  looking at several metrics. The sample is small, so a difference of a few points in recall
+  could be missed.
+- **Compare these runs with each other only.** They use the full-precision `bge-small-en-v1.5`; the
+  published LongMemEval_M figures use the quantized one. Another job on the laptop overlapped
+  the first seconds of the `bge-small` run.
+
+```bash
+# once with --concurrency 4 to compute the vectors, then this; [memory] recall_timeout_ms = 0
+memhouse bench run --dataset longmemeval-m --stride 10 --concurrency 1 --embedding-model bge-small-en-v1.5 --label m50-small
+memhouse bench run --dataset longmemeval-m --stride 10 --concurrency 1 --embedding-model bge-base-en-v1.5 --label m50-base   # with [embedding] dim = 768
 ```
 
 ## Lite profile
