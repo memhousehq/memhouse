@@ -135,7 +135,7 @@ fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
 fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS mh_deletion_kept (
-           tenant TEXT NOT NULL, root_id TEXT NOT NULL, memory_id TEXT NOT NULL, PRIMARY KEY (root_id, memory_id)
+           tenant TEXT NOT NULL, root_id TEXT NOT NULL, memory_id TEXT NOT NULL, undecided INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (root_id, memory_id)
          ) WITHOUT ROWID;
          INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id)
            SELECT r.tenant, r.source_id, r.memory_id FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id
@@ -576,7 +576,7 @@ mod tests {
         assert!(store.delete("acme", id, "dpo").await.is_ok() && store.ledger().unwrap().is_empty());
         // The root's id is another record's by now, of another tenant: the link counts all the same.
         let moved = store.migration_dump("deletion_kept", None, 10).await.unwrap();
-        assert_eq!(moved, [serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": kept_id })]);
+        assert_eq!(moved, [serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": kept_id, "undecided": false })]);
         assert!(store.delete("acme", root, "ada").await.unwrap() && store.get("acme", kept_id).await.unwrap().is_none());
     }
 

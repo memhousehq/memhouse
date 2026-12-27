@@ -1021,11 +1021,13 @@ place no hold and forget nothing.
 On Postgres that start also takes over which records a hold kept below an erased one (kept as lists of
 ids before), in one transaction with the new schema version: an upgrade that is interrupted leaves the
 lists where the old version finds them. A list that an old process writes after that is taken over as it
-is written. A record that may be another one with the same id is not taken over: a warning in the log
-names it, at every start, its list stays, and a request that is open for the erased record is not
-completed. Forget it by its id if it should go; the next start then removes the list. If it is
-another record, remove the list yourself:
-`DELETE FROM mh_meta WHERE key = 'state.deletion.kept.<tenant>.<id of the erased record>'`. An old process does not see what was taken over, so after
+is written. Of some records it can't tell whether they are the ones that were kept, or others with the
+same id. They are taken over as undecided: a warning in the log names each at every start, a `forget` of
+the erased record does not take them, and a deletion request for it is not completed. Decide on each:
+forget it by its id if it should go; if it is another record, remove its row,
+`DELETE FROM mh_deletion_kept WHERE undecided AND root_id = '<the erased record>' AND memory_id = '<this record>'`.
+`memhouse migrate` moves undecided rows as they are.
+An old process does not see what was taken over, so after
 the first new process has started, repeat a `forget` that a hold interrupted only through a new one.
 The same holds for a new key in what MemHouse reads strictly, such as `ranking.list_extra` in a
 policy, the `list` label in a registered suite or `[query] list` in a language pack of your own.
