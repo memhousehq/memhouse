@@ -322,7 +322,11 @@ impl SqliteStore {
         }
         let done = match what {
             Erase::Record(id) | Erase::Pending(id) => {
-                let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step))? else { return Ok(Erasure { deleted: 0, complete: true }) };
+                let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step))? else {
+                    // What a hold keeps below it may have been noted.
+                    tx.commit()?;
+                    return Ok(Erasure { deleted: 0, complete: true });
+                };
                 crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
                 Erasure { deleted: gone.counted, complete: true }
             }

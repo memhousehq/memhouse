@@ -451,12 +451,10 @@ impl SqliteStore {
             let (next, n) = self.delete_dependents(c, tenant, &frontier, false, true, respect_holds, step)?;
             (level, counted) = (next, counted + n);
         }
-        if gone.is_empty() {
-            return Ok(None);
-        }
         if let Some(step) = step {
             // By any forget, not only one by id: what a hold keeps here may match the request
-            // by no field of its own, and with this record goes what led to it (GOV-09).
+            // by no field of its own, and with this record goes what led to it (GOV-09). Also when
+            // nothing goes this time: an earlier version erased the record and noted nothing.
             for below in &kept {
                 exec(
                     c,
@@ -464,9 +462,12 @@ impl SqliteStore {
                     params![tenant, step.request.to_string(), below.to_string(), ids, now()],
                 )?;
             }
-            if step.scope == ForgetScope::Record {
-                counted = 1;
-            }
+        }
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        if step.is_some_and(|s| s.scope == ForgetScope::Record) {
+            counted = 1;
         }
         if promotions {
             // Promotions of this record, or of anything that went with it, that are still queued
