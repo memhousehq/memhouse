@@ -2408,6 +2408,7 @@ impl Store for PgStore {
         sqlx::raw_sql(SCHEMA_V17_DDL).execute(&self.pool).await?;
         // v18 (G39): what a legal hold keeps of a deletion request.
         sqlx::raw_sql(governance::SCHEMA_V18_DDL).execute(&self.pool).await?;
+        sqlx::raw_sql(governance::SCHEMA_V18_HANDOFF).execute(&self.pool).await?;
         // Row-level security, where the configuration asks for it (G22).
         self.rls_install().await?;
         for (k, v) in [
@@ -2427,11 +2428,15 @@ impl Store for PgStore {
         if stored_version.is_some_and(|v| v < 10) {
             self.canonical_code_paths().await?;
         }
+        // The lists v18 replaces go with the version that no longer needs them, not before.
+        let mut tx = self.pool.begin().await?;
+        sqlx::raw_sql(governance::SCHEMA_V18_LISTS).execute(&mut *tx).await?;
         sqlx::query("UPDATE mh_meta SET value = $1 WHERE key = 'schema_version' AND value::int < $2")
             .bind(SCHEMA_VERSION.to_string())
             .bind(SCHEMA_VERSION as i32)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         *self.embedder.lock().unwrap() = Some(embedder_id.to_string());
         *self.embedder_config.lock().unwrap() = Some(config);
         Ok(())

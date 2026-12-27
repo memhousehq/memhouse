@@ -274,7 +274,7 @@ async fn erasure_and_audit(engine: &Engine) -> Outcome {
         }
         let ledger = store.migration_dump("deletion_ledger", None, 100).await?;
         let scopes: Vec<&str> = ledger.iter().filter_map(|r| r["scope"].as_str()).collect();
-        if scopes != ["memory", "subject", "consolidation-unusable", "record"]
+        if scopes != ["memory", "subject", "consolidation-unusable", "record", "record", "record"]
             || ledger[0]["memory_id"] != seeded.deleted.to_string()
             || ledger[1]["subject"] != seeded.erased_subject.as_str()
         {
@@ -311,6 +311,15 @@ async fn erasure_and_audit(engine: &Engine) -> Outcome {
         let (after, broken) = store.audit_verify().await?;
         if broken.is_some() || after != events + 1 {
             problems.push(format!("an event written after the migration does not continue the chain ({after} events, broken at {broken:?})"));
+        }
+        // What a hold kept below a forgotten record is still reached from it, once the hold ends.
+        let (root, below, hold) = seeded.kept_below;
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: serde_json::json!({}) };
+        let held = store.get(kit::TENANT, below).await?.is_some();
+        store.legal_hold_release(kit::TENANT, hold, "counsel", &entry).await?;
+        let reached = store.delete(kit::TENANT, root, "ada").await? && store.get(kit::TENANT, below).await?.is_none();
+        if !held || !reached {
+            problems.push(format!("the record a hold kept below a forgotten one: in the target {held}, reached from the forgotten one after the hold {reached}"));
         }
         anyhow::Ok((problems, format!("{} ledger rows moved, {} erased texts absent, {events} audit events verify", ledger.len(), seeded.gone_words.len())))
     }
