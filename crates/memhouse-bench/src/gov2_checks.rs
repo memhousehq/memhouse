@@ -640,6 +640,39 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         }
         erased += done.deleted;
     }
+    // An earlier version erased the record and noted nothing: the request it left open notes the held
+    // record below it when it goes on, though it erases nothing now, and is not completed before.
+    let root = Uuid::new_v4();
+    let below = record(&t, "before:notes", MemoryKind::Semantic, words("before-notes", 0), 0, |m| {
+        (m.source, m.metadata) = ("before-matter".into(), json!({ "promoted_from": [root.to_string()] }));
+    });
+    let below_id = below.memory.id;
+    e.store.insert(&[below]).await?;
+    let hold = e.hold_place(T, "source", "before-matter", "matter 2026-48", "counsel").await?;
+    let d = memhouse_core::governance::DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Record,
+        value: root.to_string(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Held,
+        completed_at: None,
+        deleted: 1,
+        held: 1,
+        executions: 1,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+    e.store.erase_for(T, Erase::Record(root), "dpo", &step).await?;
+    let refused = completion_refused(&e, d.id, 1).await?;
+    e.hold_release(T, hold.id, "counsel").await?;
+    let status = e.deletion(T, d.id).await?.status;
+    if !refused || status != DeletionStatus::Completed || e.store.get(T, below_id).await?.is_some() {
+        problems.push(format!("a request an earlier version left open: its completion before the hold ended was refused {refused}, afterwards it is {status:?}"));
+    }
     verdict(
         problems,
         format!("3 forgets, each with 3 held records below the one it matches → {erased} of 12 records erased and counted"),
