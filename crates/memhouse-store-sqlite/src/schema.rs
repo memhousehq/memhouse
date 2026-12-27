@@ -469,18 +469,6 @@ CREATE TRIGGER IF NOT EXISTS mh_deletion_kept_ai AFTER INSERT ON mh_deletion_kep
      WHERE m.id = NEW.memory_id AND m.tenant = NEW.tenant
        AND NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = m.id AND r.source_id = NEW.root_id AND r.via = 'promoted');
 END;
--- What is derived or promoted from a noted record comes under the same notes, whoever writes it.
--- Another erasure may take the noted record while a hold keeps the new one: the note goes with its
--- record, and the request would then be completed with the new one still there (GOV-09).
-CREATE TRIGGER IF NOT EXISTS mh_source_ref_pending_ai AFTER INSERT ON mh_source_ref BEGIN
-  INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at)
-    SELECT p.tenant, p.request_id, NEW.memory_id, p.root_id, p.noted_at FROM mh_deletion_pending p
-     WHERE p.memory_id = NEW.source_id AND p.tenant = NEW.tenant AND p.memory_id <> NEW.memory_id;
-  INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
-    SELECT k.tenant, k.root_id, NEW.memory_id, k.undecided FROM mh_deletion_kept k
-     WHERE NEW.via = 'promoted' AND k.memory_id = NEW.source_id AND k.tenant = NEW.tenant AND k.memory_id <> NEW.memory_id AND k.root_id <> NEW.memory_id
-     ORDER BY k.undecided;
-END;
 -- With its record, whichever way that goes: an import may bring another record under the same id
 -- later, and no deletion must take that one.
 CREATE TRIGGER IF NOT EXISTS mh_memory_pending_ad AFTER DELETE ON mh_memory BEGIN
