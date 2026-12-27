@@ -33,9 +33,6 @@ pub struct QaResult {
     /// `--answer-steps`: the searches the answer model made before it answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub searches: Vec<serde_json::Value>,
-    /// `--second-look`: the reply that said the information is not enough, before it was checked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_answer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,10 +126,6 @@ pub struct QaSetup {
     pub search_first: bool,
     /// Answer instructions on trial, instead of the ones the product ships.
     pub instructions: Option<String>,
-    /// An answer that says the information is not enough is checked once more.
-    pub second_look: bool,
-    /// The first answers, from an earlier run: only the second looks are asked for.
-    pub first_answers: Option<Arc<std::collections::HashMap<String, QaResult>>>,
     pub spending: Spending,
     /// `--qa-dry-run`: the prompts are written here and no model is called.
     pub dry_run: Option<Arc<Mutex<std::fs::File>>>,
@@ -665,13 +658,7 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                     writeln!(out.lock().unwrap(), "{line}")?;
                     None
                 } else {
-                    let earlier = match &setup.first_answers {
-                        None => None,
-                        Some(all) => Some(all.get(&q.id).cloned().ok_or_else(|| anyhow::anyhow!("--first-answers has no answer to question {}", q.id))?),
-                    };
-                    let mut a = if let Some(e) = &earlier {
-                        crate::agent::Asked { text: e.answer.clone(), usage: e.answer_usage.clone(), searches: e.searches.clone() }
-                    } else if setup.answer_steps == 0 {
+                    let a = if setup.answer_steps == 0 {
                         let a = setup.answer.complete(&sys, &user).await?;
                         setup.spending.charge(a.usage.cost_usd)?;
                         crate::agent::Asked { text: a.text, usage: a.usage, searches: vec![] }
@@ -690,26 +677,10 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                         }
                         a
                     };
-                    let mut first_answer = None;
-                    if setup.second_look && crate::second_look::says_not_enough(judged(&a.text, setup.instructions.is_some())) {
-                        let second = setup.answer.complete(&sys, &crate::second_look::message(&user, &a.text)).await?;
-                        setup.spending.charge(second.usage.cost_usd)?;
-                        crate::agent::add(&mut a.usage, &second.usage);
-                        first_answer = Some(std::mem::replace(&mut a.text, second.text));
-                    }
-                    match earlier {
-                        // Taken over as it is, with its judgement: nothing about it was asked again.
-                        Some(e) if first_answer.is_none() => Some(e),
-                        _ => {
-                            let j = setup
-                                .judge
-                                .complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some())))
-                                .await?;
-                            setup.spending.charge(j.usage.cost_usd)?;
-                            let correct = parse_judgement(&spec.dataset, &j.text);
-                            Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches, first_answer })
-                        }
-                    }
+                    let j = setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
+                    setup.spending.charge(j.usage.cost_usd)?;
+                    let correct = parse_judgement(&spec.dataset, &j.text);
+                    Some(QaResult { answer: a.text, judgement: j.text, correct, answer_usage: a.usage, judge_usage: j.usage, searches: a.searches })
                 }
             }
         };
@@ -1211,7 +1182,7 @@ mod tests {
     fn questions_asked_again_with_summaries_are_compared_in_pairs() {
         let llm = |cost| LlmUsage { cost_usd: Some(cost), ..Default::default() };
         let answered = |id: &str, correct| QuestionResult {
-            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25), searches: vec![], first_answer: None }),
+            qa: Some(QaResult { answer: String::new(), judgement: String::new(), correct, answer_usage: llm(0.5), judge_usage: llm(0.25), searches: vec![] }),
             ..question(id, 1.0, None, true)
         };
         let mut it = item(vec![answered("a", true), answered("b", true), answered("c", false), answered("d", true)]);
@@ -1233,7 +1204,6 @@ mod tests {
         let answered = |id: &str, degraded: Option<&str>| QuestionResult {
             qa: degraded.is_none().then(|| QaResult {
                 searches: vec![],
-                first_answer: None,
                 answer: String::new(),
                 judgement: String::new(),
                 correct: id == "a",
@@ -1331,8 +1301,6 @@ mod tests {
                 answer_steps: 0,
                 search_first: false,
                 instructions: None,
-                second_look: false,
-                first_answers: None,
                 answer: Reader::Api(Box::new(llm.clone())),
                 judge: Reader::Api(Box::new(llm)),
                 answer_k: 10,

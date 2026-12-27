@@ -539,12 +539,6 @@ your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provide
 --enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
 not with results published for GPT-4o.
 
-**A second look at refusals (`--second-look`).** An answer that says the information is not enough
-is not final: the model gets the same memories, its own reply and one request to check it, and the
-second reply is judged. Every such answer is checked, also the right ones to questions that can't be
-answered. `--first-answers <run directory>` takes the first answers from an earlier run, so that two
-results differ in the second looks alone and chance in the first answers stays out.
-
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
 
 | 250 questions | One recall | `--answer-steps 4 --search-first` |
@@ -610,6 +604,13 @@ that extracts them was not available).
   about 3 points either way is not ruled out. Each pair of runs has one extraction, so chance in the
   extraction itself is part of the first figure. The cause is not found: the context holds the
   labelled evidence as often as before (446 of 454 messages against 447).
+- **Tried and not kept: a second look at refusals** (27 December, commit 37b7ced, taken out again).
+  Every answer that says the information is not enough was given back to the model with the same
+  memories and one request to check it. The first answers were those of the two plain runs, so
+  nothing else could change: 207 and 209 right from 209, 207 and 205 from 209 (−0.8 points, 95%
+  interval −2.2 to +0.5; +0.4, −0.6 to +1.4, without accepted refusals). The model kept 127 of 140
+  refusals, turned 5 of the 64 wrong ones into right answers, and invented 3 answers to questions
+  that can't be answered.
 - **No further wordings are tried on these 250 questions** (decided 25 December). Five changes had
   not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
   questions whose context it changes, with more repeats and a rule for keeping it that is fixed
@@ -621,7 +622,8 @@ that extracts them was not available).
   misreadings, and in 11 the answer key or the judge is doubtful. `--questions <ids>` runs chosen questions, to
   look into errors that every run makes; its result is never a score.
 - **The judge.** `gpt-6-luna` as judge marked 4 to 6 refusals per run as right because their
-  explanation held the answer.
+  explanation held the answer. Asked again about the same refusal it often decides otherwise, which
+  moves a run by up to 4 questions: compare the score without accepted refusals too.
 
 ## Synthetic timeline suites
 

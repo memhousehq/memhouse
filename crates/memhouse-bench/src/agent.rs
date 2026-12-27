@@ -50,7 +50,7 @@ pub fn recall_tool() -> Value {
     }}])
 }
 
-pub fn add(sum: &mut LlmUsage, u: &LlmUsage) {
+fn add(sum: &mut LlmUsage, u: &LlmUsage) {
     sum.prompt_tokens += u.prompt_tokens;
     sum.completion_tokens += u.completion_tokens;
     sum.cost_usd = match (sum.cost_usd, u.cost_usd) {

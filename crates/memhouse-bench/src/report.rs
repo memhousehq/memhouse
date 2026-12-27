@@ -46,9 +46,6 @@ pub struct RunConfig {
     /// Hash of the answer instructions on trial (the text is in `answer-instructions.txt`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub answer_instructions: Option<String>,
-    /// `--second-look`, and where the first answers come from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub second_look: Option<String>,
     #[serde(default)]
     pub enrich_model: Option<String>,
     pub host: String,
@@ -107,12 +104,11 @@ pub fn markdown(s: &Summary) -> String {
     if let Some(m) = &c.answer_model {
         let _ = writeln!(
             o,
-            "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}{}{}) |",
+            "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}{}) |",
             c.answer_k.unwrap_or(0),
             c.enrich_model.as_ref().map(|e| format!(" + facts from `{e}`")).unwrap_or_default(),
             c.answer_prompt.unwrap_or(1),
             c.answer_instructions.as_ref().map(|h| format!(", instructions on trial {h}")).unwrap_or_default(),
-            c.second_look.as_ref().map(|w| format!(", second look at refusals ({w})")).unwrap_or_default(),
             c.answer_steps.map(|n| format!(", up to {n} turns of further searches{}", if c.search_first { ", at least one" } else { "" })).unwrap_or_default()
         );
         let _ = writeln!(o, "| Judge model | `{}` |", c.judge_model.clone().unwrap_or_default());
