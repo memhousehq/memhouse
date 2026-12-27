@@ -590,6 +590,20 @@ that extracts them was not available).
   that the user reports as just or recently done were shown as "event around" the day they were
   said: 197 and 199 right (−0.4 points against the two runs before, −2.8 to +1.8; −4.4 against the
   plain runs, −8.0 to −0.8, and −3.2, −6.8 to +0.4, without the refusals that the judge accepted).
+- **The extractor lowered the answers, not the date rules** (27 December). The facts were extracted a
+  third time, with `gpt-6-luna` and the rules before #89, so that one thing changes at a time:
+
+  | Extractor | Date rules | Right of 250 |
+  |---|---|---|
+  | `qwen3.7-flash` | before #89 | 209, 209 |
+  | `gpt-6-luna` | before #89 | 201, 195 |
+  | `gpt-6-luna` | #89 | 193, 205 |
+
+  The change of extractor: −4.4 points (95% interval −8.2 to −0.8), −11.9 (−19.0 to −5.6) on temporal
+  questions. The date rules of #89: +0.4 (−3.0 to +3.8), so no effect is shown, and one of up to
+  about 3 points either way is not ruled out. Each pair of runs has one extraction, so chance in the
+  extraction itself is part of the first figure. The cause is not found: the context holds the
+  labelled evidence as often as before (446 of 454 messages against 447).
 - **No further wordings are tried on these 250 questions** (decided 25 December). Five changes had
   not beaten the plain run, and more tries would fit chance. What comes next is measured only on the
   questions whose context it changes, with more repeats and a rule for keeping it that is fixed
