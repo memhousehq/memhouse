@@ -292,10 +292,9 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
 -- An id outlived its record there, so another record may have it by now. Known to be the one that was
 -- kept is a record that was itself never erased (a ledger row `kept` says the opposite) and names what
--- it came from: the root, another id of the list, or a record erased in one transaction with the root. Any other may be another record,
--- and an erasure can't be undone: it is taken over as `undecided`. (Also one that names a record
--- erased later. A forget repeated after one of several holds ended may have erased that one, but
--- so may any other forget, and the ledger does not say which.) No erasure follows such a
+-- it came from: the root, or another id of the list. Any other may be another record, and an erasure can't be undone: it is taken over as
+-- `undecided`. (Also one that names a record the ledger has as erased, with the root or later: the
+-- ledger does not say by which of the forgets, and one transaction may hold several.) No erasure follows such a
 -- row, no request for the root is completed over it, and it is named at every start, until an
 -- operator has looked. (The records are locked: one that is being deleted meanwhile is waited for,
 -- or waits, and its trigger then finds the row written here.)
@@ -310,15 +309,17 @@ INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
          OR NOT EXISTS (
            SELECT 1 FROM (SELECT mh_memory_links(m.metadata -> 'source_ids') UNION SELECT mh_memory_links(m.metadata -> 'promoted_from')) AS named(id)
             WHERE named.id = k.root_id
-               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id = named.id)
-               OR EXISTS (SELECT 1 FROM mh_deletion_ledger l JOIN mh_deletion_ledger r ON r.tenant = l.tenant AND r.at = l.at
-                           WHERE l.tenant = k.tenant AND l.memory_id = named.id AND r.memory_id = k.root_id))
+               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id = named.id))
     FROM k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
-  FOR KEY SHARE OF m
+  FOR UPDATE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
 -- What was promoted from a kept record after the list was written, as `mh_memory_pending_ai` does
--- from now on: as undecided as the least doubtful way that leads to it.
+-- from now on: as undecided as the least doubtful way that leads to it. (Again until nothing is found:
+-- one that was being written has committed when its source is locked.)
+DO $$
+BEGIN
+  LOOP
 WITH RECURSIVE below(tenant, root_id, memory_id, undecided) AS (
   SELECT tenant, root_id, memory_id, undecided FROM mh_deletion_kept
   UNION
@@ -327,8 +328,11 @@ WITH RECURSIVE below(tenant, root_id, memory_id, undecided) AS (
 INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
   SELECT b.tenant, b.root_id, m.id, b.undecided FROM below b JOIN mh_memory m ON m.tenant = b.tenant AND m.id = b.memory_id
    WHERE m.id <> b.root_id ORDER BY b.undecided
-  FOR KEY SHARE OF m
+  FOR UPDATE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
+    EXIT WHEN NOT FOUND;
+  END LOOP;
+END $$;
 DO $$
 DECLARE u record;
 BEGIN
@@ -392,15 +396,19 @@ DECLARE
   sources uuid[] := promoted || ARRAY(SELECT mh_memory_links(NEW.metadata -> 'source_ids'));
   scope text := coalesce(current_setting('memhouse.scope', true), '');
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = NEW.tenant AND memory_id = ANY(sources))
-     AND NOT EXISTS (SELECT 1 FROM mh_deletion_kept WHERE tenant = NEW.tenant AND memory_id = ANY(promoted)) THEN
-    RETURN NULL;
-  END IF;
   -- A source may be of another subject than the one row-level security narrows this session to.
   PERFORM set_config('memhouse.scope', 'service', true);
-  -- An erasure of a source waits until this transaction ends, and then no completion misses the new
-  -- notes. One that was first has taken the source and its notes: there is nothing left to copy.
+  -- Before the notes are looked for: an erasure locks what it goes through and what it notes, so it
+  -- either waits until this transaction ends, and then sees this record, or it was first, and its
+  -- notes are there to copy (or the source has gone, and they with it).
   PERFORM 1 FROM mh_memory WHERE tenant = NEW.tenant AND id = ANY(sources) ORDER BY id FOR KEY SHARE;
+  IF NOT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = NEW.tenant AND memory_id = ANY(sources))
+     AND NOT EXISTS (SELECT 1 FROM mh_deletion_kept WHERE tenant = NEW.tenant AND memory_id = ANY(promoted)) THEN
+    PERFORM set_config('memhouse.scope', scope, true);
+    RETURN NULL;
+  END IF;
+  -- (Each again until nothing is found: what is written meanwhile below one of them.)
+  LOOP
   WITH RECURSIVE below(id) AS (
     SELECT NEW.id
     UNION
@@ -408,8 +416,11 @@ BEGIN
   INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at)
     SELECT p.tenant, p.request_id, m.id, p.root_id, p.noted_at FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
       JOIN mh_deletion_pending p ON p.tenant = NEW.tenant AND p.memory_id = ANY(sources) AND p.memory_id <> m.id
-    FOR KEY SHARE OF m
+    FOR UPDATE OF m
     ON CONFLICT (request_id, memory_id) DO NOTHING;
+    EXIT WHEN NOT FOUND;
+  END LOOP;
+  LOOP
   WITH RECURSIVE below(id) AS (
     SELECT NEW.id
     UNION
@@ -418,8 +429,10 @@ BEGIN
     SELECT k.tenant, k.root_id, m.id, k.undecided FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
       JOIN mh_deletion_kept k ON k.tenant = NEW.tenant AND k.memory_id = ANY(promoted) AND k.memory_id <> m.id AND k.root_id <> m.id
      ORDER BY k.undecided
-    FOR KEY SHARE OF m
+    FOR UPDATE OF m
     ON CONFLICT (root_id, memory_id) DO NOTHING;
+    EXIT WHEN NOT FOUND;
+  END LOOP;
   PERFORM set_config('memhouse.scope', scope, true);
   RETURN NULL;
 END $$;
@@ -764,6 +777,23 @@ impl PgStore {
         } else {
             ""
         };
+        // Locked first, and looked for again until there is no more: what is being written from one of
+        // these holds a lock on it (`mh_memory_pending_ai`), and has committed when this one is given.
+        let mut below: Vec<Uuid> = vec![];
+        loop {
+            let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
+                 SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) ORDER BY m.id FOR UPDATE"
+            )))
+            .bind(tenant)
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            if found.iter().all(|f| below.contains(f)) {
+                break;
+            }
+            below = found;
+        }
         let keep_held = if respect_holds { format!("AND NOT {HELD_SQL}") } else { String::new() };
         let held_below: Vec<Uuid> = if respect_holds {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(

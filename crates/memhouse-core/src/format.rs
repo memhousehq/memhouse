@@ -467,6 +467,12 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
 fn canonical_links(metadata: &mut serde_json::Value) {
     for key in ["source_ids", "promoted_from"] {
         let Some(link) = metadata.get_mut(key) else { continue };
+        // (A cascade on Postgres also follows the keys of an object.)
+        if let serde_json::Value::Object(names) = link {
+            let canonical = |name: String| Uuid::parse_str(&name).map_or(name, |id| id.to_string());
+            *names = std::mem::take(names).into_iter().map(|(name, v)| (canonical(name), v)).collect();
+            continue;
+        }
         let names = match link {
             serde_json::Value::Array(names) => names.as_mut_slice(),
             name => std::slice::from_mut(name),
@@ -531,6 +537,9 @@ mod tests {
         canonical_links(&mut m);
         let low = id.to_lowercase();
         assert_eq!(m, serde_json::json!({ "promoted_from": [low, "An-Origin", 7], "source_ids": low, "note": id }));
+        let mut m = serde_json::json!({ "promoted_from": { id: true, "An-Origin": 1 } });
+        canonical_links(&mut m);
+        assert_eq!(m, serde_json::json!({ "promoted_from": { low.as_str(): true, "An-Origin": 1 } }));
     }
 
     fn vectors_dir() -> std::path::PathBuf {
