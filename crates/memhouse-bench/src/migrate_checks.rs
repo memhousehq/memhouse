@@ -15,6 +15,7 @@
 use crate::governance::{check, Check, Scratch};
 use crate::scratch::{open_store, Profile, Sql};
 use memhouse_conformance::migration::{self as kit, Fingerprint, Seeded};
+use memhouse_core::governance::DeletionStatus;
 use memhouse_core::migrate::{Marker, VerificationFailed, AUDIT_ACTION};
 use memhouse_core::types::{EmbeddingIdentity, ImportRow};
 use memhouse_core::Engine;
@@ -317,7 +318,37 @@ async fn erasure_and_audit(engine: &Engine) -> Outcome {
         let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: serde_json::json!({}) };
         let held = store.get(kit::TENANT, below).await?.is_some();
         store.legal_hold_release(kit::TENANT, hold, "counsel", &entry).await?;
+        // What was undecided is so here too: a forget of the other record does not follow it, and is
+        // not completed while the record is there.
+        let mut request = memhouse_core::governance::DeletionRequest {
+            id: uuid::Uuid::now_v7(),
+            tenant: kit::TENANT.into(),
+            scope: memhouse_core::types::ForgetScope::Record,
+            value: seeded.undecided_root.to_string(),
+            actor: "dpo".into(),
+            requested_at: chrono::Utc::now(),
+            status: DeletionStatus::Held,
+            completed_at: None,
+            deleted: 0,
+            held: 1,
+            executions: 0,
+            canaries: vec![],
+            certificate: None,
+        };
+        store.deletion_put(&request).await?;
+        store.delete(kit::TENANT, seeded.undecided_root, "ada").await?;
+        let spared = store.get(kit::TENANT, below).await?.is_some();
+        (request.status, request.completed_at) = (DeletionStatus::Completed, Some(chrono::Utc::now()));
+        store.deletion_put(&request).await?;
+        let early = store.deletion_get(kit::TENANT, request.id).await?.map(|d| d.status);
         let reached = store.delete(kit::TENANT, root, "ada").await? && store.get(kit::TENANT, below).await?.is_none();
+        store.deletion_put(&request).await?;
+        let done = store.deletion_get(kit::TENANT, request.id).await?.map(|d| d.status);
+        if !spared || (early, done) != (Some(DeletionStatus::Held), Some(DeletionStatus::Completed)) {
+            problems.push(format!(
+                "a record of which it is undecided what it was kept below: spared {spared}, the request over it {early:?} (held) and without it {done:?} (completed)"
+            ));
+        }
         if !held || !reached {
             problems.push(format!("the record a hold kept below a forgotten one: in the target {held}, reached from the forgotten one after the hold {reached}"));
         }

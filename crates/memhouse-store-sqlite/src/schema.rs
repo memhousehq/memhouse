@@ -457,10 +457,13 @@ CREATE TABLE IF NOT EXISTS mh_deletion_kept (
   tenant     TEXT NOT NULL,
   root_id    TEXT NOT NULL,
   memory_id  TEXT NOT NULL,
+  -- Moved from a Postgres database, where it was open whether the record is the one that was kept:
+  -- no deletion follows the row, and no request for `root_id` is completed over it.
+  undecided  INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (root_id, memory_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
-CREATE TRIGGER IF NOT EXISTS mh_deletion_kept_ai AFTER INSERT ON mh_deletion_kept BEGIN
+CREATE TRIGGER IF NOT EXISTS mh_deletion_kept_ai AFTER INSERT ON mh_deletion_kept WHEN NEW.undecided = 0 BEGIN
   INSERT INTO mh_source_ref (memory_id, tenant, source_id, via)
     SELECT m.id, m.tenant, NEW.root_id, 'promoted' FROM mh_memory m
      WHERE m.id = NEW.memory_id AND m.tenant = NEW.tenant
