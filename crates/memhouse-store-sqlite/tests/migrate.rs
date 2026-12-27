@@ -85,11 +85,11 @@ async fn everything_moves_to_another_file_by_record_hash() {
                 .len(),
             0
         );
-        // (`consolidation-unusable`: an event kept out; `record`: the event whose summary a hold kept.
+        // (`consolidation-unusable`: an event kept out; `record`: an event whose summary a hold kept, and two records that a held one came from.
         // `request` and `kept`: the deletion requests a hold delays, and the record it keeps.)
         assert_eq!(
             target.ledger().unwrap().iter().map(|e| e.scope.as_str()).collect::<Vec<_>>(),
-            ["memory", "subject", "request", "consolidation-unusable", "request", "kept", "record"]
+            ["memory", "subject", "request", "consolidation-unusable", "request", "kept", "record", "record", "record"]
         );
         let all = serde_json::to_string(&target.export_records(TENANT, None, None, 1000).await.unwrap()).unwrap();
         let raw = rusqlite::Connection::open(&b).unwrap();

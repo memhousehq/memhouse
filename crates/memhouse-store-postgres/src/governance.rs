@@ -259,28 +259,34 @@ fn deletion_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<DeletionRequest> {
     })
 }
 
-/// Schema v18 (G39, GOV-09). Expand-only: two new tables. `mh_deletion_pending` has a record a
-/// legal hold kept while the record it was derived or promoted from was erased for a deletion
-/// request: the request is open until the row's record is gone, and the row goes with it.
-/// `mh_deletion_kept` leads from an erased record to what a hold kept below it, for any erasure
-/// (before v18 a list of ids in `mh_meta`, which outlived its records). Identifiers only.
-pub(crate) const SCHEMA_V18_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS mh_deletion_pending (
-  tenant     text NOT NULL,
-  request_id uuid NOT NULL,
-  memory_id  uuid NOT NULL,
-  root_id    uuid NOT NULL,
-  noted_at   timestamptz NOT NULL,
-  PRIMARY KEY (request_id, memory_id)
-);
-CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
-CREATE TABLE IF NOT EXISTS mh_deletion_kept (
-  tenant     text NOT NULL,
-  root_id    uuid NOT NULL,
-  memory_id  uuid NOT NULL,
-  PRIMARY KEY (root_id, memory_id)
-);
-CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
+/// A process of an earlier version that still runs keeps writing the lists that `mh_deletion_kept`
+/// replaces (`SCHEMA_V18_LISTS`). What it writes is taken into the table in its own transaction:
+/// the ids are those of records it has just found under a hold, so none is another record's. The
+/// list stays for that process to read, and the next start removes it. Installed once, and
+/// before the lists are taken over, so that no list falls between the two.
+pub(crate) const SCHEMA_V18_HANDOFF: &str = r#"
+CREATE OR REPLACE FUNCTION mh_deletion_kept_list() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
+    SELECT m.tenant, right(NEW.key, 36)::uuid, m.id
+      FROM jsonb_array_elements_text(NEW.value::jsonb) AS t(id) JOIN mh_memory m ON m.id = t.id::uuid
+     WHERE m.tenant = substr(NEW.key, 21, length(NEW.key) - 57)
+    ON CONFLICT (root_id, memory_id) DO NOTHING;
+  RETURN NULL;
+END $$;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'mh_meta'::regclass AND tgname = 'mh_deletion_kept_list') THEN
+    CREATE TRIGGER mh_deletion_kept_list AFTER INSERT OR UPDATE ON mh_meta FOR EACH ROW
+      WHEN (left(NEW.key, 20) = 'state.deletion.kept.') EXECUTE FUNCTION mh_deletion_kept_list();
+  END IF;
+END $$;
+"#;
+
+/// Takes the lists over that earlier versions kept in `mh_meta`. In one transaction with the
+/// schema version: a process of an earlier version can't read the table, so it must not be able
+/// to start on a database whose lists are gone.
+pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
 -- An id outlived its record there, so another record may have it by now. Taken over is a record that
 -- was itself never erased and names what it came from: the root, another id of the list, or a record
@@ -317,6 +323,30 @@ BEGIN
   END LOOP;
 END $$;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
+"#;
+
+/// Schema v18 (G39, GOV-09). Expand-only: two new tables. `mh_deletion_pending` has a record a
+/// legal hold kept while the record it was derived or promoted from was erased for a deletion
+/// request: the request is open until the row's record is gone, and the row goes with it.
+/// `mh_deletion_kept` leads from an erased record to what a hold kept below it, for any erasure
+/// (before v18 a list of ids in `mh_meta`, which outlived its records). Identifiers only.
+pub(crate) const SCHEMA_V18_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS mh_deletion_pending (
+  tenant     text NOT NULL,
+  request_id uuid NOT NULL,
+  memory_id  uuid NOT NULL,
+  root_id    uuid NOT NULL,
+  noted_at   timestamptz NOT NULL,
+  PRIMARY KEY (request_id, memory_id)
+);
+CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
+CREATE TABLE IF NOT EXISTS mh_deletion_kept (
+  tenant     text NOT NULL,
+  root_id    uuid NOT NULL,
+  memory_id  uuid NOT NULL,
+  PRIMARY KEY (root_id, memory_id)
+);
+CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
 -- Both go with their record, whichever way that goes: an import may bring another record under the
 -- same id later, and no deletion must take that one. (Dropping a partition fires no trigger:
 -- `drop_due_partitions` deletes them.)
@@ -671,7 +701,6 @@ impl PgStore {
         } else {
             vec![]
         };
-        let kept_held = !held_below.is_empty();
         let counts = counted_condition(step, 3);
         let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
@@ -686,7 +715,11 @@ impl PgStore {
         removed.extend(dependents.iter().map(|(d, ..)| *d));
         counted += dependents.iter().filter(|(.., counts)| *counts).count() as u64;
         // What a hold still keeps below this record stays within reach of the next attempt,
-        // whatever went between it and the record.
+        // whatever went between it and the record. Not a record that went after all, because its
+        // hold ended between the two statements: only a process of an earlier version can end one
+        // then (see `hold_release`), but a row without its record could lead to another with its id.
+        let held_below: Vec<Uuid> = held_below.into_iter().filter(|i| !removed.contains(i)).collect();
+        let kept_held = !held_below.is_empty();
         if kept_held {
             sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO NOTHING")
                 .bind(tenant)
@@ -1278,6 +1311,9 @@ impl PgStore {
 
     pub(crate) async fn hold_release(&self, tenant: &str, id: Uuid, by: &str, audit: &AuditEntry) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // Waits for deletions of the tenant that are under way, like `hold_put`: a deletion sees
+        // the same holds from its first statement to its last.
+        sqlx::query(HOLD_GUARD_EXCLUSIVE).bind(tenant).execute(&mut *tx).await?;
         let n = sqlx::query("UPDATE mh_legal_hold SET released_at = now(), released_by = $3 WHERE tenant = $1 AND id = $2 AND released_at IS NULL")
             .bind(tenant)
             .bind(id)

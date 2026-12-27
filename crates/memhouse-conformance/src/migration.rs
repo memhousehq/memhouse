@@ -36,6 +36,8 @@ pub struct Seeded {
     /// A record of each state, to look up on the other side.
     pub superseded: Uuid,
     pub successor: Uuid,
+    /// A forgotten record, the one a legal hold keeps two steps below it, and that hold.
+    pub kept_below: (Uuid, Uuid, Uuid),
     /// The start of the budget period the spend was seeded in.
     pub period_start: DateTime<Utc>,
 }
@@ -629,6 +631,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.enrich_defer(waiting[0].id, waiting[0].attempts, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
     }
 
+    let kept_below;
     // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
     {
         use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
@@ -685,6 +688,24 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         anyhow::ensure!(noted == [summary], "the held summary was not noted under the deletion request: {noted:?}");
         let kept = store.get(TENANT, summary).await?.map(|m| m.status);
         anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
+        // Without a request, and further down: what the held record came from goes too, so that only
+        // the store's own link leads to it from the record that was forgotten.
+        let from = |of: Option<Uuid>, agent: &str, text: &str, n: u64| {
+            let mut m = round(text, t(7));
+            if let Some(of) = of {
+                m.metadata = json!({ "promoted_from": [of] });
+            }
+            m.provenance.agent = Some(agent.into());
+            NewMemory { embedding: Some(vector(n)), ..NewMemory::new(m, hash_of(text)) }
+        };
+        let root = from(None, "agent:notes", "The valve was changed.", 25);
+        let between = from(Some(root.memory.id), "agent:notes", "The boiler has a new valve.", 26);
+        let below = from(Some(between.memory.id), "consolidate", "The boiler was repaired once.", 27);
+        kept_below = (root.memory.id, below.memory.id, hold.id);
+        store.insert(&[root, between, below]).await?;
+        anyhow::ensure!(store.delete(TENANT, kept_below.0, "ada").await?, "the record was not deleted");
+        let (gone, kept) = (store.get(TENANT, kept_below.0).await?.is_none(), store.get(TENANT, kept_below.1).await?.is_some());
+        anyhow::ensure!(gone && kept, "forgetting a record with a held one below it: it is gone {gone}, the held one is there {kept}");
     }
 
     // What a migration leaves behind.
@@ -694,7 +715,8 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
 
     Ok(Seeded {
         period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
-        records: rows.len() - 3 + 3,
+        records: rows.len() - 3 + 3 + 1,
+        kept_below,
         deleted,
         erased_subject,
         gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],

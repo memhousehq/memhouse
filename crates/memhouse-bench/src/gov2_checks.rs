@@ -773,10 +773,51 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
         if !refused || e.store.get(T, late_id).await?.is_none() {
             problems.push(format!("by {}: a late execution of the completed request was refused: {refused}; the record written since is gone or was not refused", scope.as_str()));
         }
-        // Nor does it drop what was queued since.
+        // Nor does it drop what was queued since: here a write that each of the four scopes matches.
         let queue = e.store.intake_queue().ok_or_else(|| anyhow::anyhow!("the store has no queue"))?;
-        if queue.discard_for(T, scope, &value, d.id).await.is_ok() {
-            problems.push(format!("by {}: a late execution of the completed request could drop queued writes", scope.as_str()));
+        let mut waiting =
+            record(&t, s, MemoryKind::Semantic, words("counted-queued", counts.len()), 0, |m| (m.source, m.status) = ("count-import".into(), MemoryStatus::Candidate));
+        if scope == ForgetScope::Record {
+            waiting.memory.id = lone_id;
+        }
+        let queued_id = waiting.memory.id;
+        let proposal = memhouse_core::intake::Proposal {
+            id: queued_id,
+            tenant: T.into(),
+            subject: s.into(),
+            actor: "agent:late".into(),
+            user: None,
+            source: "count-import".into(),
+            op: memhouse_core::intake::Op::Remember,
+            entry: memhouse_core::intake::Entry::Commit,
+            records: vec![memhouse_core::intake::PendingRecord {
+                content_hash: waiting.content_hash.clone(),
+                memory: waiting.memory,
+                redactions: vec![],
+                focus: None,
+                structured: None,
+                code_refs: vec![],
+                refs_inherited: false,
+                refs_from: None,
+                chars: None,
+            }],
+            session_id: None,
+            enqueued_at: Utc::now(),
+        };
+        queue.enqueue(&proposal).await?;
+        let before = queue.pending(T, queued_id).await?;
+        let refused = queue.discard_for(T, scope, &value, d.id).await.is_err();
+        let after = queue.pending(T, queued_id).await?;
+        if !refused || before.is_none() || json!(before) != json!(after) || !queue.unfinished(queued_id).await? {
+            problems.push(format!(
+                "by {}: a late execution of the completed request was refused the queue: {refused}; the write queued since is there {} and unchanged {}",
+                scope.as_str(),
+                after.is_some(),
+                json!(before) == json!(after)
+            ));
+        }
+        if queue.discard(T, scope, &value).await? != 1 {
+            problems.push(format!("by {}: the queued write is not one the scope matches, so its refusal shows nothing", scope.as_str()));
         }
         e.store.delete(T, late_id, "bench").await?;
         last = done.certificate;
@@ -804,18 +845,22 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
     d.status = DeletionStatus::Completed;
     d.completed_at = Some(Utc::now());
     let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.short".into(), subject: None, memory_id: None, detail: json!({}) };
-    for (deleted, executions, want) in [(2, 1, DeletionStatus::Running), (3, 2, DeletionStatus::Completed)] {
+    // Either number alone is enough to refuse it.
+    for (deleted, executions, want) in [(2, 2, DeletionStatus::Running), (3, 1, DeletionStatus::Running), (3, 2, DeletionStatus::Completed)] {
         d.certificate = Some(memhouse_core::governance::DeletionCertificate { request_id: d.id, records_deleted: deleted, executions, ..cert.clone() });
         (d.deleted, d.executions) = (deleted, executions);
         e.store.deletion_record(&d, &entry).await?;
         let status = e.deletion(T, d.id).await?.status;
         let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.short");
         if status != want || said != (want == DeletionStatus::Completed) {
-            problems.push(format!("a certificate of {deleted} records for a request that counts 3: {status:?} ({want:?} expected), its event written: {said}"));
+            problems.push(format!(
+                "a certificate of {deleted} records and {executions} executions for a request that counts 3 and 2: {status:?} ({want:?} expected), its event written: {said}"
+            ));
         }
     }
     if !e.is_lite() {
         crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::hold_ends_during_an_erasure(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;
     }
     verdict(
