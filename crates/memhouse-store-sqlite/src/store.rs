@@ -883,8 +883,8 @@ impl Store for SqliteStore {
     async fn delete(&self, tenant: &str, id: Uuid, actor: &str) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some((subject, gone, kept_held)) = self.delete_with(&tx, tenant, id, true, true)? else { return Ok(false) };
-        crate::records::ledger_deleted(&tx, tenant, id, &subject, &gone, kept_held, actor)?;
+        let Some(gone) = self.delete_with(&tx, tenant, id, true, true, None)? else { return Ok(false) };
+        crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1109,6 +1109,24 @@ impl Store for SqliteStore {
 
     async fn template_installs(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::template_install::TemplateInstall>> {
         self.template_list(tenant, limit)
+    }
+
+    async fn erase_for(
+        &self,
+        tenant: &str,
+        what: memhouse_core::governance::Erase<'_>,
+        actor: &str,
+        step: &memhouse_core::governance::DeletionStep<'_>,
+    ) -> anyhow::Result<Option<memhouse_core::governance::Erasure>> {
+        Ok(Some(self.erase_requested(tenant, what, actor, step)?))
+    }
+
+    async fn deletion_held(&self, tenant: &str, step: &memhouse_core::governance::DeletionStep<'_>) -> anyhow::Result<u64> {
+        self.held_for(tenant, step)
+    }
+
+    async fn deletion_pending(&self, tenant: &str, request: Uuid, limit: usize) -> anyhow::Result<Vec<memhouse_core::governance::PendingErasure>> {
+        self.pending_of(tenant, request, limit)
     }
 
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {
@@ -2061,13 +2079,9 @@ impl Store for SqliteStore {
     async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (deleted, complete) = self.erase_tenant_in(&tx, tenant, Some(actor))?;
-        // Under a legal hold the tenant's own ledger row waits for the erasure to complete (GOV-09).
-        if complete {
-            exec(&tx, "INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (?1, ?2, 'tenant', ?3)", params![now(), tenant, actor])?;
-        }
+        let erased = self.erase_tenant_and_note(&tx, tenant, actor)?;
         tx.commit()?;
-        Ok(TenantErasure { deleted, complete })
+        Ok(erased)
     }
 
     #[tracing::instrument(name = "db.recall_put", skip_all, fields(db.system = "sqlite", db.operation = "INSERT"))]

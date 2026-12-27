@@ -589,6 +589,98 @@ impl PgStore {
     }
 }
 
+impl PgStore {
+    /// `delete_subject`; with a deletion request, what went is added to its count in the same
+    /// transaction (G39).
+    pub(crate) async fn delete_subject_for(&self, tenant: &str, subject: &str, actor: &str, purge_cache: bool, request: Option<Uuid>) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let (n, complete, ids) = self.erase_subject_in(&mut tx, tenant, subject, purge_cache, true).await?;
+        if complete {
+            // Dated when it is written, not when the transaction began: it is the mark an
+            // explanation written afterwards is compared with (`recall_put`).
+            sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, subject, scope, actor) VALUES (clock_timestamp(), $1, $2, $4, $3)")
+                .bind(tenant)
+                .bind(subject)
+                .bind(actor)
+                .bind(if purge_cache { "subject" } else { "subject-reset" })
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            // A legal hold keeps part of the subject (GOV-09): the ledger names what went, record
+            // by record, so a restore re-applies exactly that; the subject's own row is written
+            // when the erasure completes.
+            // (`record` rows: each is re-applied exactly, without the cascade of a single forget,
+            // and `record-reset` ones leave the caches, as the reset itself did.)
+            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, $5, $3 FROM unnest($4::uuid[]) AS t(i)")
+                .bind(tenant)
+                .bind(subject)
+                .bind(actor)
+                .bind(&ids)
+                .bind(if purge_cache { "record" } else { "record-reset" })
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(request) = request {
+            self.deletion_count(&mut tx, tenant, request, n).await?;
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// `erase_tenant`; with a deletion request, what goes with each subject is added to its
+    /// count in the transaction that erases the subject (G39).
+    pub(crate) async fn erase_tenant_for(&self, tenant: &str, actor: &str, request: Option<Uuid>) -> anyhow::Result<TenantErasure> {
+        let mut total = 0;
+        // Under a legal hold the tenant's held records stay, and with them its queue, links and
+        // the rest: the erasure is finished when the hold is released (GOV-09).
+        // Looked up and acted on under the hold guard, in one transaction: a hold cannot be
+        // placed between the look and the removal of the queue it would have kept.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(governance::HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
+        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_legal_hold WHERE tenant = $1 AND released_at IS NULL").bind(tenant).fetch_one(&mut *tx).await?;
+        if held == 0 {
+            sqlx::query("DELETE FROM mh_intake WHERE tenant = $1").bind(tenant).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        let mut after = String::new();
+        loop {
+            // Every subject, in any state (`subjects` lists only those with committed records),
+            // each visited once: a subject a hold keeps records of is not asked for again.
+            let subjects: Vec<String> = sqlx::query_scalar("SELECT DISTINCT subject FROM mh_memory WHERE tenant = $1 AND subject > $2 ORDER BY subject LIMIT 500")
+                .bind(tenant)
+                .bind(&after)
+                .fetch_all(&self.pool)
+                .await?;
+            let Some(last) = subjects.last() else { break };
+            after = last.clone();
+            for s in subjects {
+                total += self.delete_subject_for(tenant, &s, actor, true, request).await?;
+            }
+        }
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&self.pool).await?;
+        // Whatever was read before the loop: a hold placed while it ran keeps its records, and
+        // with them the tenant's queue, links and the rest.
+        if left > 0 {
+            return Ok(TenantErasure { deleted: total, complete: false });
+        }
+        // What is left without a record: links, remembered responses, queued jobs and writes.
+        let mut tx = self.pool.begin().await?;
+        // No explanation of the tenant is being written while its explanations are removed.
+        sqlx::query(governance::TENANT_ERASE_EXCLUSIVE).bind(tenant).execute(&mut *tx).await?;
+        // Counted again under the lock, which a write of the tenant holds shared until it
+        // commits: the erasure is not recorded as complete while a record of the tenant is
+        // there (one written since the count above). The next pass finishes it.
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&mut *tx).await?;
+        if left > 0 {
+            return Ok(TenantErasure { deleted: total, complete: false });
+        }
+        self.erase_tenant_rest(&mut tx, tenant).await?;
+        sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (clock_timestamp(), $1, 'tenant', $2)").bind(tenant).bind(actor).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(TenantErasure { deleted: total, complete: true })
+    }
+}
+
 const SPEC_COLS: &str = "tenant, version, name, spec, spec_hash, status, note, proposed_by, proposed_at, approved_by, approved_at";
 
 fn row_to_spec(r: &PgRow) -> anyhow::Result<memhouse_core::policy::PolicySpecRecord> {
@@ -2289,6 +2381,8 @@ impl Store for PgStore {
         sqlx::raw_sql(consolidation::SCHEMA_V16_DDL).execute(&self.pool).await?;
         // v17 (G24): policy layers.
         sqlx::raw_sql(SCHEMA_V17_DDL).execute(&self.pool).await?;
+        // v18 (G39): what a legal hold keeps of a deletion request.
+        sqlx::raw_sql(governance::SCHEMA_V18_DDL).execute(&self.pool).await?;
         // Row-level security, where the configuration asks for it (G22).
         self.rls_install().await?;
         for (k, v) in [
@@ -2821,35 +2915,7 @@ impl Store for PgStore {
 
     #[tracing::instrument(name = "db.delete_subject", skip_all, fields(db.system = "postgresql", db.operation = "DELETE"))]
     async fn delete_subject(&self, tenant: &str, subject: &str, actor: &str, purge_cache: bool) -> anyhow::Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let (n, complete, ids) = self.erase_subject_in(&mut tx, tenant, subject, purge_cache, true).await?;
-        if complete {
-            // Dated when it is written, not when the transaction began: it is the mark an
-            // explanation written afterwards is compared with (`recall_put`).
-            sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, subject, scope, actor) VALUES (clock_timestamp(), $1, $2, $4, $3)")
-                .bind(tenant)
-                .bind(subject)
-                .bind(actor)
-                .bind(if purge_cache { "subject" } else { "subject-reset" })
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            // A legal hold keeps part of the subject (GOV-09): the ledger names what went, record
-            // by record, so a restore re-applies exactly that; the subject's own row is written
-            // when the erasure completes.
-            // (`record` rows: each is re-applied exactly, without the cascade of a single forget,
-            // and `record-reset` ones leave the caches, as the reset itself did.)
-            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, $5, $3 FROM unnest($4::uuid[]) AS t(i)")
-                .bind(tenant)
-                .bind(subject)
-                .bind(actor)
-                .bind(&ids)
-                .bind(if purge_cache { "record" } else { "record-reset" })
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-        Ok(n)
+        self.delete_subject_for(tenant, subject, actor, purge_cache, None).await
     }
 
     async fn purge_older_than(&self, tenant: &str, kind: MemoryKind, days: u32) -> anyhow::Result<u64> {
@@ -3085,6 +3151,24 @@ impl Store for PgStore {
 
     async fn template_installs(&self, tenant: &str, limit: usize) -> anyhow::Result<Vec<memhouse_core::template_install::TemplateInstall>> {
         self.template_list(tenant, limit).await
+    }
+
+    async fn erase_for(
+        &self,
+        tenant: &str,
+        what: memhouse_core::governance::Erase<'_>,
+        actor: &str,
+        step: &memhouse_core::governance::DeletionStep<'_>,
+    ) -> anyhow::Result<Option<memhouse_core::governance::Erasure>> {
+        Ok(Some(self.erase_requested(tenant, what, actor, step).await?))
+    }
+
+    async fn deletion_held(&self, tenant: &str, step: &memhouse_core::governance::DeletionStep<'_>) -> anyhow::Result<u64> {
+        self.held_for(tenant, step).await
+    }
+
+    async fn deletion_pending(&self, tenant: &str, request: Uuid, limit: usize) -> anyhow::Result<Vec<memhouse_core::governance::PendingErasure>> {
+        self.pending_of(tenant, request, limit).await
     }
 
     async fn deletion_progress(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<memhouse_core::governance::DeletionRequest>> {
@@ -3732,54 +3816,7 @@ impl Store for PgStore {
     }
 
     async fn erase_tenant(&self, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
-        let mut total = 0;
-        // Under a legal hold the tenant's held records stay, and with them its queue, links and
-        // the rest: the erasure is finished when the hold is released (GOV-09).
-        // Looked up and acted on under the hold guard, in one transaction: a hold cannot be
-        // placed between the look and the removal of the queue it would have kept.
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(governance::HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
-        let held: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_legal_hold WHERE tenant = $1 AND released_at IS NULL").bind(tenant).fetch_one(&mut *tx).await?;
-        if held == 0 {
-            sqlx::query("DELETE FROM mh_intake WHERE tenant = $1").bind(tenant).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-        let mut after = String::new();
-        loop {
-            // Every subject, in any state (`subjects` lists only those with committed records),
-            // each visited once: a subject a hold keeps records of is not asked for again.
-            let subjects: Vec<String> = sqlx::query_scalar("SELECT DISTINCT subject FROM mh_memory WHERE tenant = $1 AND subject > $2 ORDER BY subject LIMIT 500")
-                .bind(tenant)
-                .bind(&after)
-                .fetch_all(&self.pool)
-                .await?;
-            let Some(last) = subjects.last() else { break };
-            after = last.clone();
-            for s in subjects {
-                total += self.delete_subject(tenant, &s, actor, true).await?;
-            }
-        }
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&self.pool).await?;
-        // Whatever was read before the loop: a hold placed while it ran keeps its records, and
-        // with them the tenant's queue, links and the rest.
-        if left > 0 {
-            return Ok(TenantErasure { deleted: total, complete: false });
-        }
-        // What is left without a record: links, remembered responses, queued jobs and writes.
-        let mut tx = self.pool.begin().await?;
-        // No explanation of the tenant is being written while its explanations are removed.
-        sqlx::query(governance::TENANT_ERASE_EXCLUSIVE).bind(tenant).execute(&mut *tx).await?;
-        // Counted again under the lock, which a write of the tenant holds shared until it
-        // commits: the erasure is not recorded as complete while a record of the tenant is
-        // there (one written since the count above). The next pass finishes it.
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1").bind(tenant).fetch_one(&mut *tx).await?;
-        if left > 0 {
-            return Ok(TenantErasure { deleted: total, complete: false });
-        }
-        self.erase_tenant_rest(&mut tx, tenant).await?;
-        sqlx::query("INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (clock_timestamp(), $1, 'tenant', $2)").bind(tenant).bind(actor).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(TenantErasure { deleted: total, complete: true })
+        self.erase_tenant_for(tenant, actor, None).await
     }
 
     async fn get_many(&self, tenant: &str, ids: &[Uuid]) -> anyhow::Result<Vec<Memory>> {

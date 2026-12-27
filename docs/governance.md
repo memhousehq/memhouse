@@ -79,8 +79,8 @@ flowchart LR
 | Validity windows (`valid_to`, `as_of`) | always on | — | `validity` check |
 | Hard deletion including derived data | always on | — | `deletion`, `subject_erasure`, `enrich_deletion` checks |
 | Deletion ledger, re-applied after a restore before the database serves | always on | `[governance] restore_guard`; `memhouse restore` | `mh_deletion_ledger`; `restore_replay` check; `backup.restore` / `deletion.reapply` events |
-| Deletion workflow with a completion certificate and canary verification | always on | `memhouse deletion certificate <id>` | `deletion_certificate` check; `deletion.certificate` events |
-| Legal hold: held data is exempt from retention and deletion until released | no hold | `memhouse hold add / list / release` | `legal_hold` check; `hold.place` / `hold.release` / `deletion.held` events |
+| Deletion workflow with a completion certificate and canary verification | always on | `memhouse deletion certificate <id>` | `deletion_certificate` and `deletion_count` checks; `deletion.certificate` events |
+| Legal hold: held data is exempt from retention and deletion until released | no hold | `memhouse hold add / list / release` | `legal_hold` and `held_descendant` checks; `hold.place` / `hold.release` / `deletion.held` events |
 | Hash-chained audit log of writes and deletions | always on | — | `audit_chain` check, `memhouse audit --verify` |
 | Anchors of the audit head outside the database | on demand; scheduled with a path | `memhouse audit anchor`; `[governance] audit_anchor_path` | `audit_anchor` check; `audit.anchor` events |
 | Audit events exported to a SIEM within 60 seconds (CEF over syslog, OTLP logs) | off | `[siem]` | `siem_export` check |
@@ -340,6 +340,7 @@ memhouse forget --subject customer:acme --yes
 memhouse deletion certificate 0193a6f2-… --verify -o acme-erasure.json
 # ✓ hash covers the certificate; the audit log has its `deletion.certificate` event; 50 canaries, none found. (The log's own integrity is checked by `memhouse audit --verify`.)
 memhouse deletion list --status held
+memhouse deletion pending 0193a6f2-…   # what a hold keeps that the request reached through another record
 ```
 
 A request is completed, and certified, only when the store has no record left that it matches
@@ -352,12 +353,12 @@ the first execution and released since, or one written to the subject meanwhile)
 certificate states is kept with the request and added to by every execution, so a deletion
 that was interrupted and finished later certifies what it deleted in all.
 
-**Known limit of the count.** The count is added to the request right after an erasure
-commits, not in the erasure's own transaction. A process that dies between the two loses that
-execution's count: the deletion is still finished and verified by the next pass (the canary
-probe does not depend on the count), but `records_deleted` then states fewer records than
-were removed. Read it as "at least". Writing the count with the erasure needs the request's
-id in every delete path of both stores and is not part of G22.
+The count is added to the request in the transaction of each erasure, so a process that dies
+before the certificate loses nothing of it: the next pass adds what it still erases, and the
+certificate states both. One case is still counted afterwards: a forget by id of a record that
+was only queued, never stored; a process that dies right then certifies 0 records for it.
+What is counted is what the request matches: a fact derived from a match goes with it and is
+counted only if it matches too, or if a legal hold had kept it for the request.
 
 One recovery pass per tenant runs at a time, under a lease in the database that the pass
 renews before every request and checks before every step, and gives back only while it is
@@ -445,12 +446,13 @@ memhouse hold release 0193a702-…
   or promoted from a held record is held only if a hold matches it too. One exception: a
   [consolidation summary](consolidation.md) is also held by a hold on the agent that wrote one of
   its sources.
-- **A hold on a derived or promoted record keeps that record, not the request that passed
-  it.** A forget by record tracks what it derived and stays `held`. A forget by user, agent or
-  source matches records by their own fields: a promoted or derived record under a hold that
-  does not itself match the request is kept and is not counted as held, so it is not deleted
-  when its hold is released. Forget it by id, or place holds on the source rather than on what
-  was derived from it.
+- **A held record that was derived or promoted from an erased one stays with the request.** A
+  forget by record, user, agent or source erases what derives from its matches too. Where a hold
+  keeps such a record, it is noted under the request, counted under `held`, listed with its
+  holds by `memhouse deletion pending <id>`, and erased when no hold keeps it any more, also
+  when it matches the request by no field of its own. (A dry run counts only what matches the
+  request itself. A request that was already `held` before schema version 18 keeps what it
+  had: a forget by id comes back for such records, one by user, agent or source does not.)
 - Every placement and release is audited (`hold.place`, `hold.release`), as is the first time
   a deletion meets a hold (`deletion.held`).
 
@@ -847,7 +849,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-127 checks pass on the current release on Postgres; on the Lite profile 122 apply and pass, and 5
+129 checks pass on the current release on Postgres; on the Lite profile 124 apply and pass, and 5
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -922,6 +924,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `console_evaluation` | after replays under two policy versions the API gives the tenant's suites (without their conversations), its replays newest first, and for each suite the metrics of the latest replay under each policy version, oldest version first; nothing of another tenant (QUAL-11) |
 | `profile_advisor` | a subject filled to 90% of the Lite limit turns the advisor's report from `ok` to `near_limit`, with the recommendation of the Standard profile and the `memhouse migrate` command, and the size of the file is measured; on Standard the same usage is reported and nothing is recommended (PROF-11) |
 | `legal_hold` | holds on a subject, a source and a user: forget by record, subject, user and source deletes nothing that is held and says how much it kept; retention keeps the held rounds; release carries all five deletions out within seconds, each with a verified certificate; a record held two promotions below a deleted one stays within reach and goes at release; an explanation written after its subject's erasure is not stored (GOV-09) |
+| `held_descendant` | a forget by source, by user and by agent, each with a derived fact and two promotions under two holds below the record it matches: the three are counted as held and listed with their holds, a promotion no hold keeps goes at once, the release of one hold erases its records and leaves the request `held`, and after the other's release the next retention pass erases the last one and issues the certificate, which counts all four; an unrelated record of the subject stays (GOV-09, G39) |
+| `deletion_count` | a forget by record, source, subject and tenant is stopped after an erasure (by source: after two of four records) and before anything else ran; the recovery pass finishes it, and the certificate counts every record once (TR-WF-01, G39) |
 | `source_purge` | a purge by source leaves 0 of the source's records and 0 of their descendants (derived facts, a promotion, a promotion of the promotion), another source untouched; writes from an untrusted source are held as candidates, never recalled, and purged by source and all at once; an injection from an untrusted source is still quarantined; a policy cannot drop an untrusted source (GOV-10) |
 | `deletion_certificate` | a subject with a structured record, a code reference, a link, rounds, a derived fact and cached vectors is erased: the certificate is verified, its hash covers it and the audit chain carries it; a changed certificate and one the chain does not carry are refused; a cached vector planted under a canary's key is found (GOV-07, TR-WF-01) |
 | `retention_scopes` | thirteen records under a type rule and three scope rules are each kept or purged by the most specific rule that matches, with their derived facts; expired working memory is purged; one audit event per rule; the built-in default keeps episodic memory (GOV-06) |

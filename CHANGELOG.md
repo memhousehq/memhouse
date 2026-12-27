@@ -545,6 +545,17 @@ path from 0.x data other than export and import.
   - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
     let a program built on these crates add routes, a command and the merging of layers.
   - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.
+- A deletion that a legal hold delays now reaches everything below what it erased (G39, schema
+  version 18): a derived or promoted record that a hold keeps is noted under the request, whether the
+  forget was by record, source, user or agent, counted under `held`, and erased once no hold keeps it.
+  Before, only a forget by record came back for it. `memhouse deletion pending <id>` lists such
+  records with their holds.
+  - A certificate's `records_deleted` is counted in the transaction of each erasure: a process that
+    dies before the certificate no longer leaves it too low.
+  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, each with a
+    default that keeps the earlier behaviour.
+  - The governance suite has 129 checks (124 apply on Lite): `held_descendant` and `deletion_count` are
+    new.
 - Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
   have done with the tenant's recent writes and recalls, before it is approved. The open source build
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not

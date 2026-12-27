@@ -350,6 +350,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     anyhow::ensure!(store.delete(TENANT, deleted, "ada").await?, "the seeded record was not deleted");
     anyhow::ensure!(store.delete_subject(TENANT, &erased_subject, "dpo", true).await? == 2, "the seeded subject was not erased");
 
+    let open_request;
     // Legal holds and deletion requests (G22): a hold that still holds, one released; a deletion
     // completed with its certificate, and one a hold keeps back.
     {
@@ -387,7 +388,9 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             canaries: vec![Canary { id: deleted, subject: "user:ada".into(), vector_hashes: vec!["ab".repeat(32)] }],
             certificate: None,
         };
-        store.deletion_put(&request("court-import", DeletionStatus::Held)).await?;
+        let still_held = request("court-import", DeletionStatus::Held);
+        store.deletion_put(&still_held).await?;
+        open_request = still_held.id;
         let mut done = request("old-import", DeletionStatus::Running);
         store.deletion_put(&done).await?;
         let mut cert = DeletionCertificate {
@@ -674,7 +677,12 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             released_at: None,
         };
         store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
-        anyhow::ensure!(store.delete(TENANT, first, "ada").await?, "the event was not deleted");
+        // Deleted for the open request (G39): the summary is noted under it, and the note moves.
+        let step = memhouse_core::governance::DeletionStep { request: open_request, scope: ForgetScope::Source, value: "court-import" };
+        anyhow::ensure!(store.erase_for(TENANT, memhouse_core::governance::Erase::Record(first), "ada", &step).await?.is_some(), "the store does not erase for a deletion request");
+        anyhow::ensure!(store.get(TENANT, first).await?.is_none(), "the event was not deleted");
+        let noted: Vec<Uuid> = store.deletion_pending(TENANT, open_request, 10).await?.iter().map(|p| p.memory_id).collect();
+        anyhow::ensure!(noted == [summary], "the held summary was not noted under the deletion request: {noted:?}");
         let kept = store.get(TENANT, summary).await?.map(|m| m.status);
         anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
     }

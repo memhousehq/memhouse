@@ -68,12 +68,10 @@ impl LegalHold {
     }
 }
 
-/// The SQL condition, over the memory table under the alias `m`, of "an active legal hold
-/// matches this row". The same text in both stores (TR-CORE-04): a user hold matches what a
-/// `forget` by user matches, and so on for agent and source. A consolidation summary (MEM-06)
-/// shares every one of these values with its sources but the writing agent, so a hold on the
-/// agent of one of its sources holds it too.
-pub const HELD_SQL: &str = "EXISTS (SELECT 1 FROM mh_legal_hold h WHERE h.tenant = m.tenant AND h.released_at IS NULL AND ( \
+/// "Hold `h` is active and matches the record `m`", as SQL: shared by the two texts below.
+macro_rules! hold_matches {
+    () => {
+        "h.tenant = m.tenant AND h.released_at IS NULL AND ( \
        h.target_kind = 'tenant' \
     OR (h.target_kind = 'subject' AND h.target = m.subject) \
     OR (h.target_kind = 'user' AND (h.target = m.prov_user OR h.target = m.scope_user)) \
@@ -83,7 +81,19 @@ pub const HELD_SQL: &str = "EXISTS (SELECT 1 FROM mh_legal_hold h WHERE h.tenant
     OR (h.target_kind = 'source' AND h.target = m.source) \
     OR (h.target_kind = 'org' AND h.target = m.scope_org) \
     OR (h.target_kind = 'team' AND h.target = m.scope_team) \
-    OR (h.target_kind = 'session' AND h.target = m.scope_session)))";
+    OR (h.target_kind = 'session' AND h.target = m.scope_session))"
+    };
+}
+
+/// The SQL condition, over the memory table under the alias `m`, of "an active legal hold
+/// matches this row". The same text in both stores (TR-CORE-04): a user hold matches what a
+/// `forget` by user matches, and so on for agent and source. A consolidation summary (MEM-06)
+/// shares every one of these values with its sources but the writing agent, so a hold on the
+/// agent of one of its sources holds it too.
+pub const HELD_SQL: &str = concat!("EXISTS (SELECT 1 FROM mh_legal_hold h WHERE ", hold_matches!(), ")");
+
+/// The rows of `mh_legal_hold` (alias `h`) that keep the row `m`, as a FROM and WHERE to select from.
+pub const HOLDS_OF_SQL: &str = concat!("FROM mh_legal_hold h WHERE ", hold_matches!());
 
 /// A scope level a retention rule can name (GOV-06): the subject, or a level of the record's scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
@@ -299,6 +309,47 @@ pub struct Canary {
     /// The keys of its cached vectors (the passage and, for a round, the user's own words).
     #[serde(default)]
     pub vector_hashes: Vec<String>,
+}
+
+/// What one erasure in the store is about, when it is made for a deletion request ([`crate::Store::erase_for`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Erase<'a> {
+    /// One record, with everything derived or promoted from it.
+    Record(Uuid),
+    Subject(&'a str),
+    Tenant,
+}
+
+/// The deletion request an erasure is made for: whose count it adds to, and which records count.
+#[derive(Debug, Clone, Copy)]
+pub struct DeletionStep<'a> {
+    pub request: Uuid,
+    pub scope: ForgetScope,
+    pub value: &'a str,
+}
+
+/// What such an erasure did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Erasure {
+    /// What was added to the request's count, in the erasure's own transaction. A forget by
+    /// id counts one, whatever went with the record; one by user, agent or source counts
+    /// the records it matches and those that were pending for it; the others count all.
+    pub deleted: u64,
+    /// Whether nothing of the tenant is left ([`TenantErasure::complete`]); true for the others.
+    pub complete: bool,
+}
+
+/// A record a deletion request reached but a legal hold kept (GOV-09): it was derived or
+/// promoted from a record that went, and may not match the request by any field of its own. It
+/// is erased for the request once no hold keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingErasure {
+    pub memory_id: Uuid,
+    /// The record whose erasure led to it.
+    pub root_id: Uuid,
+    pub noted_at: DateTime<Utc>,
+    /// The active holds that keep it, as they are now; empty when it is free to go.
+    pub holds: Vec<Uuid>,
 }
 
 /// Where the canaries of a deletion were still found: all zero when the deletion is complete.
@@ -701,20 +752,26 @@ impl Engine {
             // Of a record: the record, or what was derived or promoted from it, as the probe finds it.
             (Some(_), ForgetScope::Record) => self.store.held_count(&d.tenant, d.scope, &d.value).await? == 0 && self.store.canary_probe(&d.tenant, &d.canaries).await?.total() > 0,
             (Some(_), _) => self.store.forget_count(&d.tenant, d.scope, &d.value).await? > self.store.held_count(&d.tenant, d.scope, &d.value).await?,
-        };
+        } || self.freed_pending(d).await?;
+        let (request, scope, value) = (d.id, d.scope, d.value.clone());
+        let step = DeletionStep { request, scope, value: &value };
         if execute {
             if !self.lease_held(lease).await? {
                 return Ok(());
             }
-            let n = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor).await?;
+            let (mut n, mut counted) = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await?;
+            // Then what a hold kept of an earlier execution, and keeps no longer: the scope
+            // alone may not match it, since it went with a record that did.
+            let (more, more_counted) = self.erase_pending(d, &step).await?;
+            (n, counted) = (n + more, counted + more_counted);
             self.deleted.notify_waiters();
-            // The count is added to the stored request atomically, as a sum: a later step that
-            // fails, or another pass, cannot lose it. (A process that dies between the erasure
-            // and this line does lose that execution's count: see the known limits in
-            // docs/governance.md.)
+            // The store adds what it erases to the request in the erasure's own transaction
+            // (G39), so a process that dies here loses no count. What it did not count (a
+            // record that was only queued; a store without `erase_for`) is added now, as a sum:
+            // a later step that fails, or another pass, cannot lose it.
             // (A retry that found nothing to erase after all is not counted as an execution.)
             if n > 0 || d.certificate.is_none() {
-                match self.store.deletion_progress(&d.tenant, d.id, n).await? {
+                match self.store.deletion_progress(&d.tenant, d.id, n.saturating_sub(counted)).await? {
                     Some(fresh) if fresh.status == DeletionStatus::Completed => {
                         *d = fresh;
                         return Ok(());
@@ -724,7 +781,7 @@ impl Engine {
                 }
             }
         }
-        d.held = self.store.held_count(&d.tenant, d.scope, &d.value).await?;
+        d.held = self.store.deletion_held(&d.tenant, &step).await?;
         if !self.lease_held(lease).await? {
             return Ok(());
         }
@@ -758,7 +815,7 @@ impl Engine {
             },
             _ => self.store.forget_count(&d.tenant, d.scope, &d.value).await?,
         };
-        if remaining > 0 {
+        if remaining > 0 || self.freed_pending(d).await? {
             d.status = DeletionStatus::Running;
             d.certificate = None;
             self.store.deletion_put(d).await?;
@@ -833,6 +890,46 @@ impl Engine {
         // The certificate, the completed state and the event commit together, once.
         self.store.deletion_record(d, &audit).await?;
         Ok(())
+    }
+
+    /// Whether a record noted under the request is there and no hold keeps it.
+    async fn freed_pending(&self, d: &DeletionRequest) -> anyhow::Result<bool> {
+        // (Those that are free come first.)
+        Ok(self.store.deletion_pending(&d.tenant, d.id, 1).await?.first().is_some_and(|p| p.holds.is_empty()))
+    }
+
+    /// Erase the records noted under a request that no hold keeps any more, each with its
+    /// cascade; what a hold keeps below one of them is noted in turn. Returns the records
+    /// counted, and how many of them the store counted itself.
+    async fn erase_pending(&self, d: &DeletionRequest, step: &DeletionStep<'_>) -> anyhow::Result<(u64, u64)> {
+        let (mut n, mut counted) = (0, 0);
+        loop {
+            let freed: Vec<Uuid> = self.store.deletion_pending(&d.tenant, d.id, 500).await?.into_iter().filter(|p| p.holds.is_empty()).map(|p| p.memory_id).collect();
+            let mut progress = false;
+            for id in freed {
+                let done = self.erase_step(&d.tenant, Erase::Record(id), &d.actor, Some(step)).await?;
+                self.working.drop_record(id);
+                progress |= done.deleted > 0;
+                n += done.deleted;
+                counted += done.counted;
+            }
+            // (A hold placed since the list was read keeps its records: they stay noted.)
+            if !progress {
+                break;
+            }
+        }
+        if n > 0 {
+            // What went with them may be in the working set too.
+            self.working.clear();
+            let detail = json!({ "by": d.scope.as_str(), "value": d.value, "records": n, "request": d.id, "after_hold": true });
+            self.store.audit(&d.actor, "memory.forget", &d.tenant, None, None, detail).await?;
+        }
+        Ok((n, counted))
+    }
+
+    /// What a legal hold still keeps of a request that is not completed, record by record.
+    pub async fn deletion_pending(&self, tenant: &str, id: Uuid, limit: usize) -> anyhow::Result<Vec<PendingErasure>> {
+        self.store.deletion_pending(tenant, id, limit).await
     }
 
     pub async fn deletion(&self, tenant: &str, id: Uuid) -> anyhow::Result<DeletionRequest> {
@@ -1149,6 +1246,8 @@ pub mod evidence {
         ("console_evaluation", "QUAL-11 (G20)"),
         ("profile_advisor", "PROF-11 (G20)"),
         ("legal_hold", "GOV-09 (G22)"),
+        ("held_descendant", "GOV-09 (G39)"),
+        ("deletion_count", "TR-WF-01 (G39)"),
         ("source_purge", "GOV-10 (G22)"),
         ("deletion_certificate", "GOV-07 / TR-WF-01 (G22)"),
         ("retention_scopes", "GOV-06 / MEM-01 (G22)"),

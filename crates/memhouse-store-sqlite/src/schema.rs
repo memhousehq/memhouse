@@ -436,6 +436,17 @@ CREATE TABLE IF NOT EXISTS mh_deletion_request (
 CREATE INDEX IF NOT EXISTS mh_deletion_request_open_idx ON mh_deletion_request (tenant, status) WHERE status <> 'completed';
 CREATE INDEX IF NOT EXISTS mh_deletion_request_tenant_idx ON mh_deletion_request (tenant, requested_at DESC);
 
+-- What a legal hold keeps of a deletion request (G39, GOV-09): a record derived or promoted
+-- from one that was erased for the request. Identifiers only; gone once the request completes.
+CREATE TABLE IF NOT EXISTS mh_deletion_pending (
+  tenant     TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  memory_id  TEXT NOT NULL,
+  root_id    TEXT NOT NULL,
+  noted_at   INTEGER NOT NULL,
+  PRIMARY KEY (request_id, memory_id)
+) WITHOUT ROWID;
+
 -- Durable job runs (TR-WF-02): at most one unfinished run per tenant and job.
 CREATE TABLE IF NOT EXISTS mh_job_run (
   id          TEXT PRIMARY KEY,

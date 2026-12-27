@@ -5,6 +5,7 @@
 use crate::config::Config;
 use crate::error;
 use crate::gate;
+use crate::governance::{DeletionStep, Erase};
 use crate::metrics;
 use crate::policy::CompiledPolicy;
 use crate::query;
@@ -2136,13 +2137,14 @@ impl Engine {
 
     pub async fn forget(&self, tenant: Option<String>, id: Uuid, actor: Option<String>) -> anyhow::Result<bool> {
         let (t, start) = (self.tenant(&tenant), Instant::now());
-        let r = self.forget_record(&t, id, actor.clone()).await;
+        let r = self.forget_record(&t, id, actor.clone(), None).await.map(|(ok, _)| ok);
         // Counted for its principal like a `forget` by any other scope (ECON-01).
         self.meter_op(start, &t, actor.as_deref().unwrap_or("api"), "forget", r.as_ref().map(|_| "ok").unwrap_or_else(|e| error::code_of(e).as_str()));
         r
     }
 
-    async fn forget_record(&self, t: &str, id: Uuid, actor: Option<String>) -> anyhow::Result<bool> {
+    /// Whether there was anything to forget, and how much of it the store has counted already.
+    async fn forget_record(&self, t: &str, id: Uuid, actor: Option<String>, step: Option<&DeletionStep<'_>>) -> anyhow::Result<(bool, u64)> {
         let t = t.to_string();
         let actor = actor.unwrap_or_else(|| "api".into());
         self.settle_record(&t, id).await?;
@@ -2151,12 +2153,32 @@ impl Engine {
         // poison one whose records could not be stored): only this record leaves the proposal,
         // and it waits for an insert in progress, so the delete below sees what that wrote.
         let queued = self.intake.discard(&t, ForgetScope::Record, &id.to_string()).await? > 0;
-        let ok = self.store.delete(&t, id, &actor).await? || queued;
+        let erased = self.erase_step(&t, Erase::Record(id), &actor, step).await?;
+        let ok = erased.deleted > 0 || queued;
         self.working.drop_record(id);
         if ok {
             self.store.audit(&actor, "memory.delete", &t, mem.as_ref().map(|m| m.subject.as_str()), Some(id), serde_json::json!({ "queued": queued })).await?;
         }
-        Ok(ok)
+        Ok((ok, erased.counted))
+    }
+
+    /// One erasure in the store: for a deletion request where the store does that, so that its
+    /// count and what a hold keeps are committed with it, else the plain one.
+    pub(crate) async fn erase_step(&self, tenant: &str, what: Erase<'_>, actor: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<StepDone> {
+        if let Some(step) = step {
+            if let Some(e) = self.store.erase_for(tenant, what, actor, step).await? {
+                return Ok(StepDone { deleted: e.deleted, counted: e.deleted, complete: e.complete, by_store: true });
+            }
+        }
+        let (deleted, complete) = match what {
+            Erase::Record(id) => (self.store.delete(tenant, id, actor).await? as u64, true),
+            Erase::Subject(s) => (self.store.delete_subject(tenant, s, actor, true).await?, true),
+            Erase::Tenant => {
+                let t = self.store.erase_tenant(tenant, actor).await?;
+                (t.deleted, t.complete)
+            }
+        };
+        Ok(StepDone { deleted, counted: 0, complete, by_store: false })
     }
 
     /// `forget` by record, subject, user, agent, source or the whole tenant (CORE-05), with one
@@ -2269,7 +2291,7 @@ impl Engine {
             } else {
                 // No workflow, no certificate and no `deletion.certificate` event: such a
                 // store cannot sample or probe, so nothing would stand behind "verified".
-                d.deleted = self.execute_forget(&tenant, scope, &value, &actor).await?;
+                d.deleted = self.execute_forget(&tenant, scope, &value, &actor, None).await?.0;
                 self.deleted.notify_waiters();
                 d.held = self.store.held_count(&tenant, scope, &value).await?;
             }
@@ -2302,24 +2324,26 @@ impl Engine {
 
     /// Carry out a `forget` once: delete everything the scope matches that no legal hold keeps
     /// (GOV-09), with one audit event for the call. Idempotent: a second execution deletes what
-    /// the first could not. Returns the records deleted.
-    pub(crate) async fn execute_forget(&self, tenant: &str, scope: ForgetScope, value: &str, actor: &str) -> anyhow::Result<u64> {
+    /// the first could not. Returns the records deleted, and how many of them the store added
+    /// to the count of the request (`step`) as it erased them.
+    pub(crate) async fn execute_forget(&self, tenant: &str, scope: ForgetScope, value: &str, actor: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<(u64, u64)> {
         Ok(match scope {
             ForgetScope::Record => {
                 let id: Uuid = value.parse().map_err(|_| error::invalid(format!("{value:?} is not a record id")))?;
                 // Counted by whoever asked for it, not here a second time.
-                self.forget_record(tenant, id, Some(actor.to_string())).await? as u64
+                let (ok, counted) = self.forget_record(tenant, id, Some(actor.to_string()), step).await?;
+                (ok as u64, counted)
             }
             ForgetScope::Subject => {
-                let n = self.forget_subject(Some(tenant.to_string()), value, Some(actor.to_string())).await?;
+                let n = self.forget_subject_for(tenant, value, actor, step).await?;
                 self.forget_recent(tenant, Erased::Subject(value.to_string()));
-                n
+                (n.deleted, n.counted)
             }
             ForgetScope::Tenant => {
                 // No flush of this process is under way from here until its counts are
                 // forgotten: one would write back what the deletion removes.
                 let quiet = self.meter.quiet().await;
-                let TenantErasure { deleted: n, complete } = self.store.erase_tenant(tenant, actor).await?;
+                let StepDone { deleted: n, counted, complete, .. } = self.erase_step(tenant, Erase::Tenant, actor, step).await?;
                 // With records left (a legal hold keeps them) the tenant is still there, and so
                 // is its stored usage: what is not written yet belongs with it. The store says
                 // which it was, so a hold placed meanwhile is not missed.
@@ -2331,7 +2355,7 @@ impl Engine {
                 self.working.clear();
                 self.grants.clear();
                 self.store.audit(actor, "tenant.erase", tenant, None, None, serde_json::json!({ "records": n })).await?;
-                n
+                (n, counted)
             }
             ForgetScope::User | ForgetScope::Agent | ForgetScope::Source | ForgetScope::Untrusted => {
                 // Queued writes that match go first, so none lands after the erasure. A queued
@@ -2356,13 +2380,16 @@ impl Engine {
                 let before = self.store.forget_count(tenant, scope, value).await?;
                 // Each record goes with its full cascade (derived facts, cached vectors, jobs,
                 // ledger row). Facts derived from a match may match too and are then gone already.
+                let (mut by_store, mut counted) = (step.is_some(), 0);
                 for _ in 0..=before / 500 + 10 {
                     let ids = self.store.forget_matches(tenant, scope, value, 500).await?;
                     if ids.is_empty() {
                         break;
                     }
                     for id in ids {
-                        self.store.delete(tenant, id, actor).await?;
+                        let done = self.erase_step(tenant, Erase::Record(id), actor, step).await?;
+                        by_store &= done.by_store;
+                        counted += done.counted;
                     }
                 }
                 self.working.clear();
@@ -2378,9 +2405,11 @@ impl Engine {
                 let left = self.store.forget_count(tenant, scope, value).await?;
                 let held = self.store.held_count(tenant, scope, value).await?;
                 anyhow::ensure!(left <= held, "forget by {}: {left} records still match ({held} of them under a legal hold)", scope.as_str());
-                let deleted = before.saturating_sub(left);
+                // What the store counted with each erasure, where it did: a write or another
+                // pass between the two counts changes the difference, not what this one erased.
+                let deleted = if by_store { counted } else { before.saturating_sub(left) };
                 self.store.audit(actor, "memory.forget", tenant, None, None, serde_json::json!({ "by": scope.as_str(), "value": value, "records": deleted })).await?;
-                deleted
+                (deleted, counted)
             }
         })
     }
@@ -2388,10 +2417,14 @@ impl Engine {
     pub async fn forget_subject(&self, tenant: Option<String>, subject: &str, actor: Option<String>) -> anyhow::Result<u64> {
         let t = self.tenant(&tenant);
         let actor = actor.unwrap_or_else(|| "api".into());
-        let n = self.store.delete_subject(&t, subject, &actor, true).await?;
-        self.working.drop_subject(&t, subject);
-        self.store.audit(&actor, "subject.erase", &t, Some(subject), None, serde_json::json!({ "records": n })).await?;
-        Ok(n)
+        Ok(self.forget_subject_for(&t, subject, &actor, None).await?.deleted)
+    }
+
+    async fn forget_subject_for(&self, tenant: &str, subject: &str, actor: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<StepDone> {
+        let done = self.erase_step(tenant, Erase::Subject(subject), actor, step).await?;
+        self.working.drop_subject(tenant, subject);
+        self.store.audit(actor, "subject.erase", tenant, Some(subject), None, serde_json::json!({ "records": done.deleted })).await?;
+        Ok(done)
     }
 
     /// Drop a subject's records but keep the content-addressed embedding cache. For benchmarks and
@@ -2648,6 +2681,16 @@ struct Recent {
     /// The latest erasure no longer on the list: whether it covers a recall from before it is
     /// not known any more.
     unlisted: Option<Instant>,
+}
+
+/// What [`Engine::erase_step`] did: `counted` of the records are in the request's count already.
+pub(crate) struct StepDone {
+    pub deleted: u64,
+    pub counted: u64,
+    /// Whether nothing of the tenant is left; true for a record or a subject.
+    pub complete: bool,
+    /// Whether the store did it for the request, and so counted it.
+    pub by_store: bool,
 }
 
 /// Which of a tenant's recall records an erasure covers.

@@ -4,6 +4,10 @@
 //!
 //! - `legal_hold` (GOV-09): held data survives retention and every forget scope; the deletion
 //!   it kept back is carried out, with its certificate, when the hold is released;
+//! - `held_descendant` (GOV-09, G39): what a hold keeps below a record erased by source, user
+//!   or agent is noted under the request, and is erased when the hold is released;
+//! - `deletion_count` (TR-WF-01, G39): a process that dies between an erasure and its
+//!   certificate leaves the right count;
 //! - `source_purge` (GOV-10): a purge by source removes every descendant; writes from a source
 //!   that is not trusted are held as candidates and purged in bulk;
 //! - `deletion_certificate` (GOV-07, TR-WF-01): a deletion across every representation ends in
@@ -53,6 +57,18 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "GOV-09 (G22)",
             "Data under a legal hold survives retention and a forget by record, subject, user and source; the deletions it kept back are carried out, each with its certificate, when the hold is released",
             scratched(engine, "hold", legal_hold).await,
+        ),
+        (
+            "held_descendant",
+            "GOV-09 (G39)",
+            "A record a legal hold keeps, reached by a forget by source, user or agent only through a record it was derived or promoted from, is counted as held, shown with its hold, and erased with the request when the last hold is released",
+            scratched(engine, "below", held_descendant).await,
+        ),
+        (
+            "deletion_count",
+            "TR-WF-01 (G39)",
+            "A process that dies after an erasure and before the certificate leaves the request with what was erased: the certificate that follows counts every record once, for a forget by record, source, subject and tenant",
+            scratched(engine, "count", deletion_count).await,
         ),
         (
             "source_purge",
@@ -504,6 +520,172 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
             "3 holds, 5 held deletions, 2 held rounds past retention → 0 deleted while held; {completed} carried out {secs:.1} s after release, {verified} certificates verified; a hold two promotions down kept its record within reach"
         ),
         "held records survive forget by record, subject, user and source and the retention pass; release carries the deletions out within seconds (target: 24 hours)",
+    )
+}
+
+/// GOV-09 below the records a forget matches: by source, user and agent alike, a held record
+/// that was derived or promoted from a match stays within reach of the request.
+async fn held_descendant(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let mut problems = vec![];
+    let mut erased = 0;
+    for scope in ["source", "user", "agent"] {
+        let subject = format!("below:{scope}");
+        let named = format!("{scope}:gone");
+        let matches = |m: &mut Memory| match scope {
+            "source" => m.source = named.clone(),
+            "user" => m.provenance.user = Some(named.clone()),
+            _ => m.provenance.agent = Some(named.clone()),
+        };
+        // `top` matches the forget. Below it, none matching: a derived fact and a promotion
+        // that two holds keep, and a promotion of each kind further down.
+        let (first, second) = (format!("{scope}-matter-1"), format!("{scope}-matter-2"));
+        let top = record(&t, &subject, MemoryKind::Episodic, words(scope, 0), 0, |m| matches(m));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let mut fact = derived(&t, &subject, top.memory.id, words(scope, 1));
+        (fact.memory.source, fact.memory.provenance.user, fact.memory.provenance.agent) = (first.clone(), None, None);
+        let note = record(&t, &subject, MemoryKind::Semantic, words(scope, 2), 0, |m| (m.source, m.metadata) = (first.clone(), from(top.memory.id)));
+        let free = record(&t, &subject, MemoryKind::Procedural, words(scope, 3), 0, |m| m.metadata = from(note.memory.id));
+        let low = record(&t, &subject, MemoryKind::Procedural, words(scope, 4), 0, |m| (m.source, m.metadata) = (second.clone(), from(note.memory.id)));
+        let other = record(&t, &subject, MemoryKind::Semantic, words(scope, 5), 0, |_| {});
+        let (top_id, low_id, other_id) = (top.memory.id, low.memory.id, other.memory.id);
+        let below = HashSet::from([fact.memory.id, note.memory.id, low_id]);
+        e.store.insert(&[top, fact, note, free, low, other]).await?;
+        let h_first = e.hold_place(T, "source", &first, "matter 2026-41", "counsel").await?;
+        let h_second = e.hold_place(T, "source", &second, "matter 2026-42", "counsel").await?;
+
+        let cut = e
+            .forget_by(forget(|r| match scope {
+                "source" => r.source = Some(named.clone()),
+                "user" => r.user = Some(named.clone()),
+                _ => r.agent = Some(named.clone()),
+            }))
+            .await?;
+        let Some(request) = cut.deletion_id else { anyhow::bail!("a forget by {scope} answered without a deletion id") };
+        let left = ids_of(&e, &subject).await?;
+        let kept: HashSet<Uuid> = below.iter().copied().chain([other_id]).collect();
+        let pending = e.deletion_pending(T, request, 10).await?;
+        let shown = pending.iter().all(|p| p.root_id == top_id && p.holds == [if p.memory_id == low_id { h_second.id } else { h_first.id }]);
+        let state = e.deletion(T, request).await?;
+        if (cut.deleted, cut.held) != (1, 3)
+            || left != kept
+            || state.status != DeletionStatus::Held
+            || !shown
+            || pending.iter().map(|p| p.memory_id).collect::<HashSet<_>>() != below
+        {
+            problems.push(format!(
+                "by {scope}: ({}, {}) deleted and held ((1, 3) expected), {} records left (4), the request is {:?} (held) with {} pending (3, each under its hold: {shown})",
+                cut.deleted,
+                cut.held,
+                left.len(),
+                state.status,
+                pending.len()
+            ));
+        }
+        // One of the two holds is released: what the other keeps stays, and the request with it.
+        let (_, resumed, failed) = e.hold_release(T, h_first.id, "counsel").await?;
+        let half = e.deletion(T, request).await?;
+        let left = ids_of(&e, &subject).await?;
+        if failed.is_some() || resumed.len() != 1 || left != HashSet::from([low_id, other_id]) || (half.status, half.deleted, half.held) != (DeletionStatus::Held, 3, 1) {
+            problems.push(format!(
+                "by {scope}, one of two holds released: {} records left (2 expected), the request is {:?} with {} deleted and {} held (held, 3, 1), failed: {failed:?}",
+                left.len(),
+                half.status,
+                half.deleted,
+                half.held
+            ));
+        }
+        // The other is released while nobody carries deletions out: the next retention pass does.
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_second.id, "counsel", &entry).await?;
+        let pass = e.retention_run(Default::default()).await?;
+        let done = e.deletion(T, request).await?;
+        let left = ids_of(&e, &subject).await?;
+        if left != HashSet::from([other_id])
+            || pass.deletions_completed != 1
+            || done.status != DeletionStatus::Completed
+            || !done.certificate.as_ref().is_some_and(|c| c.verified && c.records_deleted == 4)
+            || !e.deletion_pending(T, request, 10).await?.is_empty()
+        {
+            problems.push(format!(
+                "by {scope}, every hold released: {} records left (the unrelated one), {} deletions completed (1), the request is {:?} with certificate {:?} ((true, 4) expected)",
+                left.len(),
+                pass.deletions_completed,
+                done.status,
+                done.certificate.as_ref().map(|c| (c.verified, c.records_deleted))
+            ));
+        }
+        erased += done.deleted;
+    }
+    verdict(
+        problems,
+        format!("3 forgets, each with 3 held records below the one it matches → {erased} of 12 records erased and counted"),
+        "each held record was noted with its hold, stayed while a hold kept it, and went with its request when the last hold was released; an unrelated record of the subject stayed",
+    )
+}
+
+/// TR-WF-01: the count is part of the erasure. Each request is left as a process that died
+/// right after an erasure leaves it, and is then carried on by the recovery pass.
+async fn deletion_count(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let mut problems = vec![];
+    let mut counts = vec![];
+    let s = "count:subject";
+    let mut rows: Vec<NewMemory> = (0..4).map(|i| record(&t, "count:source", MemoryKind::Semantic, words("counted", i), 0, |m| m.source = "count-import".into())).collect();
+    let by_source: Vec<Uuid> = rows.iter().map(|r| r.memory.id).collect();
+    // Goes with the first and is not counted: it does not match the source itself.
+    let mut fact = derived(&t, "count:source", by_source[0], words("counted-fact", 0));
+    fact.memory.source = "another".into();
+    rows.push(fact);
+    rows.extend((0..3).map(|i| record(&t, s, MemoryKind::Semantic, words("counted-subject", i), 0, |_| {})));
+    let lone = record(&t, "count:lone", MemoryKind::Semantic, words("counted-lone", 0), 0, |_| {});
+    let lone_id = lone.memory.id;
+    rows.push(lone);
+    rows.extend((0..2).map(|i| record(&t, "count:rest", MemoryKind::Semantic, words("counted-rest", i), 0, |_| {})));
+    e.store.insert(&rows).await?;
+    // The tenant's comes last: it takes what is left, the template record too.
+    for (scope, value, erase, want) in [
+        (ForgetScope::Record, lone_id.to_string(), vec![Erase::Record(lone_id)], 1),
+        // Died half-way: two of the four are gone.
+        (ForgetScope::Source, "count-import".to_string(), vec![Erase::Record(by_source[0]), Erase::Record(by_source[1])], 4),
+        (ForgetScope::Subject, s.to_string(), vec![Erase::Subject(s)], 3),
+        (ForgetScope::Tenant, T.to_string(), vec![Erase::Tenant], 3),
+    ] {
+        let d = DeletionRequest {
+            id: Uuid::new_v4(),
+            tenant: T.into(),
+            scope,
+            value: value.clone(),
+            actor: "dpo".into(),
+            requested_at: Utc::now() - chrono::Duration::minutes(30),
+            status: DeletionStatus::Running,
+            completed_at: None,
+            deleted: 0,
+            held: 0,
+            executions: 0,
+            canaries: e.store.canaries(T, scope, &value, CANARIES).await?,
+            certificate: None,
+        };
+        e.store.deletion_put(&d).await?;
+        let step = DeletionStep { request: d.id, scope, value: &value };
+        for what in erase {
+            anyhow::ensure!(e.store.erase_for(T, what, "dpo", &step).await?.is_some(), "the store does not erase for a request");
+        }
+        // Here the process dies: nothing after the erasure ran.
+        let resumed = e.resume_deletions(T).await?;
+        let done = e.deletion(T, d.id).await?;
+        let certified = done.certificate.as_ref().filter(|c| c.verified).map(|c| c.records_deleted);
+        if resumed.len() != 1 || done.status != DeletionStatus::Completed || certified != Some(want) {
+            problems.push(format!("by {}: {:?} with {certified:?} records certified ({want} expected), {} deletions carried on (1)", scope.as_str(), done.status, resumed.len()));
+        }
+        counts.push(format!("{} {}", scope.as_str(), certified.unwrap_or(0)));
+    }
+    verdict(
+        problems,
+        format!("records certified after a stop between the erasure and the certificate: {}", counts.join(", ")),
+        "every certificate counts what was erased before the stop and after it, each record once",
     )
 }
 

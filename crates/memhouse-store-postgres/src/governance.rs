@@ -12,7 +12,8 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use memhouse_core::consolidation::ledger_effect;
 use memhouse_core::engine::{content_hash, cut_vector_part};
 use memhouse_core::governance::{
-    AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, JobRun, LedgerEntry, LegalHold, PurgeAge, PurgeOutcome, PurgeSpec, Reapplied, ScopeMatch, HELD_SQL,
+    AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LedgerEntry, LegalHold, PendingErasure, PurgeAge, PurgeOutcome,
+    PurgeSpec, Reapplied, ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
 };
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
@@ -165,6 +166,8 @@ pub(crate) struct Deleted {
     pub ids: Vec<Uuid>,
     /// A dependent stayed because a legal hold matches it.
     pub kept_held: bool,
+    /// How many of them count for the deletion request it was made for; 0 without one.
+    pub counted: u64,
 }
 
 fn month_of(t: DateTime<Utc>) -> NaiveDate {
@@ -252,6 +255,37 @@ fn deletion_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<DeletionRequest> {
         canaries: serde_json::from_value(r.try_get("canaries")?)?,
         certificate: certificate.map(serde_json::from_value).transpose()?,
     })
+}
+
+/// Schema v18 (G39, GOV-09). Expand-only: one new table. A record a legal hold kept while the
+/// record it was derived or promoted from was erased for a deletion request: the request is
+/// open until the row's record is gone. Identifiers only. A row whose record went another way
+/// (retention, a forget of its own) stands for nothing, and goes with the request's completion.
+pub(crate) const SCHEMA_V18_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS mh_deletion_pending (
+  tenant     text NOT NULL,
+  request_id uuid NOT NULL,
+  memory_id  uuid NOT NULL,
+  root_id    uuid NOT NULL,
+  noted_at   timestamptz NOT NULL,
+  PRIMARY KEY (request_id, memory_id)
+);
+"#;
+
+/// Whether a deleted row `m` counts for a deletion request: it matches the request's scope
+/// (`$n` is the value, null without a request) or was noted under it (`$n+1` is its id).
+fn counted_condition(step: Option<&DeletionStep<'_>>, n: usize) -> String {
+    let cond = match step {
+        // One, whatever goes with the record: counted by `delete_for`.
+        None => "false",
+        Some(s) if s.scope == ForgetScope::Record => "false",
+        Some(s) => scope_condition(s.scope),
+    };
+    format!(
+        "(${n}::text IS NOT NULL AND (coalesce({}, false) OR EXISTS (SELECT 1 FROM mh_deletion_pending p WHERE p.request_id = ${} AND p.memory_id = m.id)))",
+        cond.replace("$2", &format!("${n}::text")),
+        n + 1
+    )
 }
 
 /// The condition of a forget scope over the alias `m` (`$2` is the value).
@@ -450,6 +484,22 @@ impl PgStore {
     /// deletion a hold interrupted is finished this way). Returns the subject and how many
     /// records went, or none when nothing did.
     pub(crate) async fn delete_in(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, promotions: bool, respect_holds: bool) -> anyhow::Result<Option<Deleted>> {
+        self.delete_step(tx, tenant, id, promotions, respect_holds, None).await
+    }
+
+    /// `delete_in` for a deletion request (G39): says how many of the records that went count
+    /// for it, and notes under it what a hold kept below them.
+    async fn delete_step(
+        &self,
+        tx: &mut PgConnection,
+        tenant: &str,
+        id: Uuid,
+        promotions: bool,
+        respect_holds: bool,
+        step: Option<&DeletionStep<'_>>,
+    ) -> anyhow::Result<Option<Deleted>> {
+        let (step_value, step_request) = (step.map(|s| s.value), step.map(|s| s.request));
+        let mut counted = 0;
         let ids = id.to_string();
         if respect_holds {
             sqlx::query(HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
@@ -499,10 +549,19 @@ impl PgStore {
                 // Only a replay of the ledger passes the holds by.
                 crate::consolidation::forgotten(tx, tenant, id, !respect_holds).await?;
             }
-            let row =
-                sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = $2 RETURNING content, alt_hash, metadata").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
+            let counts = counted_condition(step, 3);
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id = $2 RETURNING m.content, m.alt_hash, m.metadata, {counts} AS counts"
+            )))
+            .bind(tenant)
+            .bind(id)
+            .bind(step_value)
+            .bind(step_request)
+            .fetch_optional(&mut *tx)
+            .await?;
             if let Some(row) = row {
                 removed.push(id);
+                counted += row.try_get::<bool, _>("counts")? as u64;
                 let content: String = row.try_get("content")?;
                 let alt_hash: Option<String> = row.try_get("alt_hash")?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).
@@ -538,16 +597,20 @@ impl PgStore {
             vec![]
         };
         let kept_held = !held_below.is_empty();
-        let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let counts = counted_condition(step, 4);
+        let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
-             DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata"
+             DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata, {counts}"
         )))
         .bind(tenant)
         .bind(&ids)
         .bind(&kept)
+        .bind(step_value)
+        .bind(step_request)
         .fetch_all(&mut *tx)
         .await?;
         removed.extend(dependents.iter().map(|(d, ..)| *d));
+        counted += dependents.iter().filter(|(.., counts)| *counts).count() as u64;
         // What a hold still keeps below this record stays within reach of the next attempt,
         // whatever went between it and the record; once nothing is kept, the note goes.
         if kept_held {
@@ -562,11 +625,19 @@ impl PgStore {
         if removed.is_empty() {
             return Ok(None);
         }
+        if let Some(step) = step {
+            // By any forget, not only one by id: what a hold keeps here may match the request
+            // by no field of its own, and with this record goes what led to it (GOV-09).
+            self.note_pending(tx, tenant, step.request, id, &held_below).await?;
+            if step.scope == ForgetScope::Record {
+                counted = 1;
+            }
+        }
         // The cached vectors of each dependent that went: the one of its text (or of the part
         // of it its vector was made from) and the alternative one, which only the deleted row
         // named.
-        let contents: Vec<&str> = dependents.iter().flat_map(|(_, c, _, m)| std::iter::once(c.as_str()).chain(cut_vector_part(c, m))).collect();
-        let alt_hashes: Vec<&str> = dependents.iter().filter_map(|(_, _, a, _)| a.as_deref()).collect();
+        let contents: Vec<&str> = dependents.iter().flat_map(|(_, c, _, m, _)| std::iter::once(c.as_str()).chain(cut_vector_part(c, m))).collect();
+        let alt_hashes: Vec<&str> = dependents.iter().filter_map(|(_, _, a, ..)| a.as_deref()).collect();
         sqlx::query("DELETE FROM mh_embed_cache WHERE hash IN (SELECT encode(sha256(convert_to($1 || c, 'UTF8')), 'hex') FROM unnest($2::text[]) c) OR hash = ANY($3)")
             .bind(&self.passage_prefix)
             .bind(&contents)
@@ -604,7 +675,7 @@ impl PgStore {
         .bind(&read)
         .execute(&mut *tx)
         .await?;
-        Ok(Some(Deleted { subject, ids: removed, kept_held }))
+        Ok(Some(Deleted { subject, ids: removed, kept_held, counted }))
     }
 
     /// Delete exactly one record and nothing it led to: how a ledger row of scope `record`
@@ -805,6 +876,8 @@ impl PgStore {
             "mh_budget_period",
             "mh_tenant_budget",
             "mh_consolidation",
+            // Notes of what a hold kept below an erased record: none is left to reach.
+            "mh_deletion_pending",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE tenant = $1"))).bind(tenant).execute(&mut *tx).await?;
         }
@@ -1178,6 +1251,86 @@ impl PgStore {
         Ok(n.max(0) as u64)
     }
 
+    async fn note_pending(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, root: Uuid, held: &[Uuid]) -> anyhow::Result<()> {
+        if !held.is_empty() {
+            sqlx::query(
+                "INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) SELECT $1, $2, i, $3, clock_timestamp() FROM unnest($4::uuid[]) AS t(i) \
+                 ON CONFLICT (request_id, memory_id) DO NOTHING",
+            )
+            .bind(tenant)
+            .bind(request)
+            .bind(root)
+            .bind(held)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Add what an erasure removed to its request, in the erasure's transaction.
+    pub(crate) async fn deletion_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, n: u64) -> anyhow::Result<()> {
+        if n > 0 {
+            sqlx::query("UPDATE mh_deletion_request SET deleted = deleted + $3 WHERE tenant = $1 AND id = $2 AND status <> 'completed'")
+                .bind(tenant)
+                .bind(request)
+                .bind(n as i64)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// `Store::erase_for`.
+    pub(crate) async fn erase_requested(&self, tenant: &str, what: Erase<'_>, actor: &str, step: &DeletionStep<'_>) -> anyhow::Result<Erasure> {
+        match what {
+            Erase::Record(id) => {
+                let mut tx = self.pool.begin().await?;
+                let Some(deleted) = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await? else {
+                    return Ok(Erasure { deleted: 0, complete: true });
+                };
+                self.ledger_deleted(&mut tx, tenant, id, &deleted, actor).await?;
+                self.deletion_count(&mut tx, tenant, step.request, deleted.counted).await?;
+                tx.commit().await?;
+                Ok(Erasure { deleted: deleted.counted, complete: true })
+            }
+            Erase::Subject(subject) => Ok(Erasure { deleted: self.delete_subject_for(tenant, subject, actor, true, Some(step.request)).await?, complete: true }),
+            Erase::Tenant => {
+                let e = self.erase_tenant_for(tenant, actor, Some(step.request)).await?;
+                Ok(Erasure { deleted: e.deleted, complete: e.complete })
+            }
+        }
+    }
+
+    pub(crate) async fn held_for(&self, tenant: &str, step: &DeletionStep<'_>) -> anyhow::Result<u64> {
+        if self.active_holds(tenant).await? == 0 {
+            return Ok(0);
+        }
+        let cond = scope_condition(step.scope);
+        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM mh_memory m WHERE m.tenant = $1 AND ({cond} OR m.id IN (SELECT p.memory_id FROM mh_deletion_pending p WHERE p.request_id = $3)) AND {HELD_SQL}"
+        )))
+        .bind(tenant)
+        .bind(step.value)
+        .bind(step.request)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub(crate) async fn pending_of(&self, tenant: &str, request: Uuid, limit: usize) -> anyhow::Result<Vec<PendingErasure>> {
+        let rows: Vec<(Uuid, Uuid, DateTime<Utc>, Vec<Uuid>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM (SELECT p.memory_id, p.root_id, p.noted_at, ARRAY(SELECT h.id {HOLDS_OF_SQL} ORDER BY h.placed_at, h.id) AS holds \
+               FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = $1 AND p.request_id = $2) q \
+             ORDER BY cardinality(q.holds) > 0, q.memory_id LIMIT $3"
+        )))
+        .bind(tenant)
+        .bind(request)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(memory_id, root_id, noted_at, holds)| PendingErasure { memory_id, root_id, noted_at, holds }).collect())
+    }
+
     async fn deletion_write(&self, tx: &mut PgConnection, d: &DeletionRequest) -> anyhow::Result<u64> {
         Ok(sqlx::query(
             "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \
@@ -1207,6 +1360,9 @@ impl PgStore {
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         let written = self.deletion_write(&mut tx, d).await?;
+        if d.status == DeletionStatus::Completed {
+            sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2").bind(&d.tenant).bind(d.id).execute(&mut *tx).await?;
+        }
         // The certificate's event is written with the completion, and only by the call that completes it.
         if let Some(a) = audit.filter(|_| written > 0) {
             self.audit_in(&mut tx, &d.tenant, a).await?;

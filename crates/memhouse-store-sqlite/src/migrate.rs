@@ -26,6 +26,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 15, what: "the usage meter and tenant budgets", run: add_economics },
     Step { to: 16, what: "summaries of old episodic memory", run: add_consolidation },
     Step { to: 17, what: "policy layers", run: add_policy_layers },
+    Step { to: 18, what: "what a legal hold keeps of a deletion request", run: add_deletion_pending },
 ];
 
 /// The oldest version the steps start from.
@@ -123,6 +124,12 @@ fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
     if !has_column(c, "mh_policy_activation", "layer")? {
         exec(c, "ALTER TABLE mh_policy_activation ADD COLUMN layer TEXT NOT NULL DEFAULT ''", [])?;
     }
+    Ok(())
+}
+
+/// Version 18 (G39, GOV-09): a new table that starts empty: `schema::DDL`, run after the steps,
+/// creates it. A request that is `held` from before keeps what it had: the links of a forget by id.
+fn add_deletion_pending(_c: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -514,6 +521,28 @@ mod tests {
         let e = SqliteStore::open(&path, "").unwrap().migrate(4, EMBEDDER).await.unwrap_err().to_string();
         assert!(e.contains("schema version 7") && e.contains("version 8 or later"), "{e}");
         assert!(snapshots(dir.path()).is_empty());
+    }
+
+    /// Version 18 adds one table (G39): a version 17 file is copied and gets it, empty, and an
+    /// open deletion request is as it was.
+    #[tokio::test]
+    async fn a_version_17_file_gets_the_pending_erasures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memhouse.db");
+        let id = uuid::Uuid::new_v4();
+        {
+            let store = SqliteStore::open(&path, "").unwrap();
+            store.migrate(4, EMBEDDER).await.unwrap();
+            let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
+            Connection::open(&path).unwrap().execute(held, [id.to_string()]).unwrap();
+        }
+        Connection::open(&path).unwrap().execute_batch("DROP TABLE mh_deletion_pending; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';").unwrap();
+        let store = SqliteStore::open(&path, "").unwrap();
+        store.migrate(4, EMBEDDER).await.unwrap();
+        assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
+        assert_eq!(snapshots(dir.path()).len(), 1);
+        assert_eq!(store.deletion_get("acme", id).await.unwrap().map(|d| d.held), Some(2));
+        assert!(store.deletion_pending("acme", id, 10).await.unwrap().is_empty());
     }
 
     #[test]

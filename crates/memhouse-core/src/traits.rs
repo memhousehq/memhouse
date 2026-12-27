@@ -1021,8 +1021,31 @@ pub trait Store: Send + Sync {
     async fn deletion_get(&self, _tenant: &str, _id: Uuid) -> anyhow::Result<Option<crate::governance::DeletionRequest>> {
         Ok(None)
     }
+    /// Erase for a deletion request (G39): the erasure of `delete`, `delete_subject` or
+    /// `erase_tenant`, which in the same transaction adds what it removed to the request's
+    /// count and notes under the request what a legal hold kept below it. None, having done
+    /// nothing, from a store that has no such erasure: the caller then uses the plain one.
+    async fn erase_for(
+        &self,
+        _tenant: &str,
+        _what: crate::governance::Erase<'_>,
+        _actor: &str,
+        _step: &crate::governance::DeletionStep<'_>,
+    ) -> anyhow::Result<Option<crate::governance::Erasure>> {
+        Ok(None)
+    }
+    /// Records an active legal hold keeps from this request: those its scope matches and those
+    /// noted under it (`erase_for`), each counted once.
+    async fn deletion_held(&self, tenant: &str, step: &crate::governance::DeletionStep<'_>) -> anyhow::Result<u64> {
+        self.held_count(tenant, step.scope, step.value).await
+    }
+    /// The records noted under a request that are still there, those no hold keeps any more first.
+    async fn deletion_pending(&self, _tenant: &str, _request: Uuid, _limit: usize) -> anyhow::Result<Vec<crate::governance::PendingErasure>> {
+        Ok(vec![])
+    }
     /// Add what one execution deleted to a request that is not completed, atomically (a sum in
-    /// the store, not a value written back), and count the execution. Returns the request as
+    /// the store, not a value written back), and count the execution. What `erase_for` counted
+    /// itself is not in `_deleted`. Returns the request as
     /// it is afterwards; none from a store that keeps no requests.
     async fn deletion_progress(&self, _tenant: &str, _id: Uuid, _deleted: u64) -> anyhow::Result<Option<crate::governance::DeletionRequest>> {
         Ok(None)

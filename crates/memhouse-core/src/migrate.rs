@@ -221,6 +221,13 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: false,
     },
+    // What a legal hold kept of a request that is still open (G39): the target carries it out.
+    Table {
+        name: "deletion_pending",
+        cols: &[("tenant", Text), ("request_id", Uuid), ("memory_id", Uuid), ("root_id", Uuid), ("noted_at", Time)],
+        key: &["request_id", "memory_id"],
+        serial: false,
+    },
     // Context providers and their external-id map (G23): a provider keeps syncing on the
     // target from the cursor it had, and a deleted object stays deleted. A lease is not moved:
     // a sync that was under way is simply started again.
