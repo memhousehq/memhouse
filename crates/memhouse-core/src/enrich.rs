@@ -517,7 +517,8 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
             let day = |i: usize| time(i).date_naive();
             let from = chosen.map_or(from[0], |c| c.0);
             // Words from rounds of several days were said on no one of them, and stand in no text.
-            quote = Some((q, day(from))).filter(|_| whole || sources.iter().all(|i| day(*i) == day(from)));
+            let one_day = whole || sources.iter().all(|i| day(*i) == day(from));
+            quote = one_day.then(|| (q, day(from)));
             if !sources.contains(&from) {
                 sources.push(from);
             }
