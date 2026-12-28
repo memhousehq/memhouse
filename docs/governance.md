@@ -353,6 +353,13 @@ the first execution and released since, or one written to the subject meanwhile)
 certificate states is kept with the request and added to by every execution, so a deletion
 that was interrupted and finished later certifies what it deleted in all.
 
+A forget by `id` asks for whatever has that id. While its request is open, because a hold keeps
+something derived or promoted from the record, a record that an import brings back under the id
+goes with the next pass (an old export would otherwise undo the erasure), unless a hold keeps it.
+A request by subject, user, agent, source or tenant, and a record that was only noted under a
+request, are not about an id: another record that has come under it stays, unless it matches too.
+Once the request is completed, nothing more is erased for it.
+
 The count is added to the request in the transaction of each erasure, so a process that dies
 before the certificate loses nothing of it: the next pass adds what it still erases, and the
 certificate states both. One case is still counted afterwards: a forget by id of a record that
