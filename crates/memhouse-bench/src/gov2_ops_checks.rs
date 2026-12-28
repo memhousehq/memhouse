@@ -3,7 +3,7 @@
 //! restore, a direct connection, partitions, anchors, the SIEM export, the evidence bundle and
 //! the detection set. See `gov2_checks` for the list.
 
-use crate::gov2_checks::{derived, engine_on, events, ids_of, only_postgres, raw, record, remember, same, template, words};
+use crate::gov2_checks::{chain_of_matches, derived, engine_on, events, forget_matches, ids_of, only_postgres, raw, record, remember, same, template, words, LINK_FORMS};
 use crate::governance::Scratch;
 use crate::scratch::Sql;
 use chrono::Utc;
@@ -77,6 +77,14 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     let fact = derived(&t, rounds, rows[5].memory.id, words("rs", 7));
     e.store.insert(&rows).await?;
     e.store.insert(&[fact]).await?;
+    // Two matches of one request, one promoted from the other, and a fact of the second: for each form of its link.
+    let chain = |n: usize| format!("rs:chain-{n}");
+    let mut chains = vec![];
+    for n in 0..LINK_FORMS.len() {
+        let rows = chain_of_matches(&t, &chain(n), n);
+        chains.push([rows[0].memory.id, rows[1].memory.id]);
+        e.store.insert(&rows).await?;
+    }
     // A deletion the backup already knows.
     e.forget(None, deleted_before, Some("dpo".into())).await?;
     e.instance_id().await?;
@@ -91,6 +99,13 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     let purged = e.store.purge(T, &PurgeSpec::older_than(MemoryKind::Episodic, 1)).await?.records;
     if purged != 3 || !ids_of(&e, rounds).await?.is_empty() || !ids_of(&e, erase).await?.is_empty() {
         problems.push(format!("the deletions on the live database did not take: {purged} purged (3 expected)"));
+    }
+    for (n, matches) in chains.into_iter().enumerate() {
+        forget_matches(&e, &chain(n), matches).await?;
+        let left = ids_of(&e, &chain(n)).await?.len();
+        if left != 0 {
+            problems.push(format!("a forget of two matches, one promoted from the other (link form {n}), left {left} records on the live database"));
+        }
     }
     let ledger = e.store.ledger_export().await?;
     // What the installation last served, kept outside the database.
@@ -121,9 +136,15 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     if after != (false, 0, 0, true, false) {
         problems.push(format!("after the replay (deleted record back, erased subject, rounds, an untouched record kept, a record deleted before the backup): {after:?}"));
     }
+    for n in 0..LINK_FORMS.len() {
+        let left = ids_of(&r, &chain(n)).await?.len();
+        if left != 0 {
+            problems.push(format!("the replay of a forget of two matches, one promoted from the other, left {left} of the 3 records (link form {n})"));
+        }
+    }
     let given = ledger.len() as u64;
-    if rep.given != given || rep.known != known_before || rep.applied != given - known_before || rep.records_removed != 6 {
-        problems.push(format!("the replay reports {rep:?}; {given} rows given, {known_before} known to the backup, 6 records to remove"));
+    if rep.given != given || rep.known != known_before || rep.applied != given - known_before || rep.records_removed != 15 {
+        problems.push(format!("the replay reports {rep:?}; {given} rows given, {known_before} known to the backup, 15 records to remove"));
     }
     let again = r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
     if again.applied != 0 || again.records_removed != 0 {
@@ -131,8 +152,8 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     }
     let (n, broken) = r.store.audit_verify().await?;
     let (restores, reapplied) = (events(&r, "backup.restore").await?.len(), events(&r, "deletion.reapply").await?.len());
-    if broken.is_some() || restores != 2 || reapplied != 3 {
-        problems.push(format!("the restored audit chain: broken at {broken:?} of {n}; {restores} backup.restore events (2 expected), {reapplied} deletion.reapply events (3: a record, a subject, the retention rows)"));
+    if broken.is_some() || restores != 2 || reapplied != 4 {
+        problems.push(format!("the restored audit chain: broken at {broken:?} of {n}; {restores} backup.restore events (2 expected), {reapplied} deletion.reapply events (4: a record, a subject, the retention rows, the rows of exact records)"));
     }
     // An unknown kind of deletion is refused whole, not skipped.
     let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into(), detail: None };
