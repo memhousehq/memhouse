@@ -385,7 +385,7 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
         let taken = if link == "source_ids" { evidence_id } else { old_id };
         sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(taken).execute(&mut *tx).await?;
         let confirm = sqlx::query("UPDATE mh_memory SET metadata = metadata || '{\"confirmed_by\": \"bench\"}' WHERE id = $1").bind(below_id).execute(&mut writing);
-        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), confirm).await.is_ok();
+        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), confirm).await.is_ok_and(|r| r.is_ok_and(|r| r.rows_affected() == 1));
         let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "memory.promote".into(), subject: None, memory_id: None, detail: json!({}) };
         let (sources, kinds) = ([more_id], ["semantic".to_string()]);
         let mut merge = e.store.promotion_merge(T, below_id, &sources, &kinds, &[], &entry);

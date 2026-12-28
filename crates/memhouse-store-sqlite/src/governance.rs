@@ -326,14 +326,15 @@ impl SqliteStore {
         }
         if let (Erase::Record(id), true) = (what, step.scope != ForgetScope::Record) {
             // The same for a record that the caller found by the scope of the request: one that is there
-            // under its id by now must match too. (If none is, no other can be mistaken for it.)
+            // under its id by now must match too. If none is, what names the id may be of another that had
+            // it since: whatever took the one the caller found has noted what it left (`hand_on`).
             let meant: Option<bool> = first(
                 &tx,
                 &format!("SELECT coalesce({}, 0) FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?3", scope_condition(step.scope)),
                 params![tenant, step.value, id.to_string()],
                 |r| Ok(r.get(0)?),
             )?;
-            if meant == Some(false) {
+            if meant != Some(true) {
                 return Ok(Erasure { deleted: 0, complete: true });
             }
         }
