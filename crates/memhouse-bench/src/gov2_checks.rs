@@ -33,6 +33,7 @@ use crate::scratch::{open_store_with, postgres_only, Db, Sql};
 use chrono::Utc;
 use memhouse_core::engine::content_hash;
 use memhouse_core::governance::*;
+use memhouse_core::policy::{PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine};
 use memhouse_store_postgres::PgOptions;
@@ -600,6 +601,7 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         // one is nothing the request reached.
         if scope == "source" {
             reused_id(&e, &t, &mut problems).await?;
+            noted_without_a_policy(base, &e, &url, &t, &mut problems).await?;
         }
         // One of the two holds is released: what the other keeps stays, and the request with it.
         let (_, resumed, failed) = e.hold_release(T, h_first.id, "counsel").await?;
@@ -993,6 +995,73 @@ async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow
             state.status,
             state.deleted
         ));
+    }
+    Ok(())
+}
+
+/// Where policies are kept can't be reached.
+struct NoPolicies;
+
+#[async_trait::async_trait]
+impl PolicySource for NoPolicies {
+    async fn propose(&self, _: &PolicyProposal) -> anyhow::Result<PolicySpecRecord> {
+        anyhow::bail!("no policies")
+    }
+    async fn spec(&self, _: &str, _: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn specs(&self, _: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn commit(&self, _: &PolicyCommit) -> anyhow::Result<bool> {
+        anyhow::bail!("no policies")
+    }
+    async fn active(&self, _: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn active_layers_at(&self, _: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        anyhow::bail!("no policies")
+    }
+    async fn history_in(&self, _: &str, _: &str, _: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        anyhow::bail!("no policies")
+    }
+}
+
+/// What a request noted is erased once its hold ends, by the release and by retention, also while the
+/// tenant's policy can't be read, which the rest of the request needs: that stays open.
+async fn noted_without_a_policy(base: &Engine, e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let mut blind = engine_on(base, url, PgOptions::default(), |_| {}).await?;
+    blind.policy_source = std::sync::Arc::new(NoPolicies);
+    for by_release in [true, false] {
+        let name = format!("blind-{by_release}");
+        let top = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| {
+            (m.source, m.status, m.metadata) = (format!("{name}:gone"), MemoryStatus::Candidate, json!({ "held": "untrusted_source" }));
+        });
+        let low = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| (m.source, m.metadata) = (name.clone(), json!({ "promoted_from": [top.memory.id.to_string()] })));
+        let low_id = low.memory.id;
+        e.store.insert(&[top, low]).await?;
+        let hold = e.hold_place(T, "source", &name, "matter 2026-59", "counsel").await?;
+        let Some(request) = e.forget_by(forget(|r| r.untrusted = Some(format!("{name}:gone")))).await?.deletion_id else {
+            anyhow::bail!("a forget of an untrusted source answered without a deletion id")
+        };
+        let noted = e.deletion_pending(T, request, 10).await?.len();
+        let said = if by_release {
+            blind.hold_release(T, hold.id, "counsel").await?.2.is_some()
+        } else {
+            let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+            e.store.legal_hold_release(T, hold.id, "counsel", &entry).await?;
+            blind.retention_run(RetentionLimits::default()).await.is_err()
+        };
+        let there = e.store.get(T, low_id).await?.is_some();
+        let open = e.deletion(T, request).await?.status != DeletionStatus::Completed;
+        e.resume_deletions_all(T).await?;
+        let d = e.deletion(T, request).await?;
+        if noted != 1 || !said || there || !open || (d.status, d.deleted) != (DeletionStatus::Completed, 2) {
+            problems.push(format!(
+                "a hold ended (by a release: {by_release}) while the policy can't be read: {noted} noted before (1), the failure was said {said}, the noted record is there {there} (false), the request stayed open {open}, and then {:?} with {} deleted (2)",
+                d.status, d.deleted
+            ));
+        }
     }
     Ok(())
 }

@@ -4343,7 +4343,11 @@ hosted checks; what changed:
     order. On Postgres that erasure waits for a write under way. And before any erasure or retention
     takes a record that another open request noted, or that matches that request and waits for its hold,
     what is left of what its deletion would reach is noted under that request. A record that a forget
-    found by source, user or agent is erased only if the one under its id still matches.
+    found by source, user or agent is erased only if the one under its id still matches. An erasure that
+    was under way when a request came could not know of it: on Postgres a new request now waits for
+    those to end, so each erasure either came before the request or notes what it leaves under it. What a
+    request noted is erased once its hold ends also while the policy can't be read, which only the
+    rest of the request needs.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete

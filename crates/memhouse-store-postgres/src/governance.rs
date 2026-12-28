@@ -1871,6 +1871,25 @@ impl PgStore {
 
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = $1)").bind(d.id).fetch_one(&mut *tx).await?;
+        let new;
+        let d = if known {
+            d
+        } else {
+            // A new request waits for the erasures of the tenant that are under way, like `hold_put`. Each
+            // erasure then either has ended before the request, whose matches no longer hold what it took,
+            // or sees the request and notes under it what it leaves below a match (`mh_memory_pending_ad`).
+            sqlx::query(HOLD_GUARD_EXCLUSIVE).bind(&d.tenant).execute(&mut *tx).await?;
+            let mut d = d.clone();
+            if d.scope != ForgetScope::Record {
+                // Sampled before the wait: what is gone by now is not this request's to answer for.
+                let ids: Vec<Uuid> = d.canaries.iter().map(|c| c.id).collect();
+                let there: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(&d.tenant).bind(&ids).fetch_all(&mut *tx).await?;
+                d.canaries.retain(|c| there.contains(&c.id));
+            }
+            new = d;
+            &new
+        };
         let written = self.deletion_write(&mut tx, d).await?;
         match d.status {
             DeletionStatus::Held if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Changed).await?,
@@ -2120,6 +2139,10 @@ impl PgStore {
                 continue;
             }
             let mut request_holds = vec![];
+            // An erasure like any other: a new deletion request waits for it (`deletion_store`). A row
+            // that brings a request and its holds waits like those do.
+            let guard = if e.scope == LEDGER_REQUEST { HOLD_GUARD_EXCLUSIVE } else { HOLD_GUARD_SHARED };
+            sqlx::query(guard).bind(&e.tenant).execute(&mut *tx).await?;
             let removed = match e.scope.as_str() {
                 LEDGER_KEPT => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
