@@ -455,6 +455,11 @@ memhouse hold release 0193a702-…
   stays open until it can be carried out in full. (A dry run counts only what matches the
   request itself. A request that was already `held` before schema version 18 keeps what it
   had: a forget by id comes back for such records, one by user, agent or source does not.)
+  What derives from a record is what its `metadata.source_ids` says, and a writer may set that
+  field on its own records. So whoever may write in the tenant can link a record to another one:
+  it is then erased with that one, and while a hold keeps it, the other's request stays open and
+  its certificate waits. The link gives access to nothing, and no hold can be placed or lifted
+  with it; `memhouse deletion pending <id>` names the record and its holds.
 - Every placement and release is audited (`hold.place`, `hold.release`), as is the first time
   a deletion meets a hold (`deletion.held`).
 

@@ -570,7 +570,8 @@ class ForgetRequest(TypedDict, total=False):
 class _ForgetResultRequired(TypedDict):
     # Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted
     # under `held`, not here). Facts derived from them are deleted too and are not counted
-    # unless they match themselves.
+    # unless they match themselves, or a hold kept them back and ended before the request did:
+    # then they count when they are deleted. A forget by id counts one in all.
     deleted: int
     scope: ForgetScope
 

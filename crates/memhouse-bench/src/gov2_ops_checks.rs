@@ -423,8 +423,9 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
         };
         tokio::pin!(second);
         let waited = waits_for_a_lock(&mut watch, "mh_deletion_request", &mut second).await?;
-        // An erasure for the request takes the guard after its row: whoever waits for the row must not have it.
-        let guard_free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).fetch_one(&mut *tx).await?;
+        // An erasure for the request takes the guard after its row: whoever waits for the row must not have it,
+        // shared (an erasure) or exclusive (a completion). Only an exclusive probe sees both.
+        let guard_free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(7270005, hashtext($1))").bind(T).fetch_one(&mut *tx).await?;
         if !guard_free {
             problems.push(format!("the other waits for the request's row with the tenant's guard in its hands (a completion first: {completion_first}): an erasure for the request would wait for it in turn"));
         }
