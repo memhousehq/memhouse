@@ -692,6 +692,11 @@ sides differed only in the order of the facts and the headings. Right answers, m
 A gain of up to about 4 points on multi-session questions is not ruled out, but nothing points to
 one. The odd half was not run and stays unused.
 
+Of the 59 multi-session questions, 28 were right in all six runs and 14 in none. Read by one reader
+who knew the answer key, most of the 14 turn on what counts (whether changing a tyre is a service, or a
+mattress is furniture) or on which dates "last week" covers, not on memories that were not found.
+In three, the stored facts lack a detail that the conversation has, such as a price.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed
