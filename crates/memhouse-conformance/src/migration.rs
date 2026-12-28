@@ -392,7 +392,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             canaries: vec![Canary { id: deleted, subject: "user:ada".into(), vector_hashes: vec!["ab".repeat(32)] }],
             certificate: None,
         };
-        let still_held = request("court-import", DeletionStatus::Held);
+        let still_held = request("service-log", DeletionStatus::Held);
         store.deletion_put(&still_held).await?;
         open_request = still_held.id;
         let mut done = request("old-import", DeletionStatus::Running);
@@ -647,7 +647,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             ..crate::queue::memory(TENANT, "user:notes", content)
         };
         let event = |n: i64| {
-            let m = round(&format!("The boiler was serviced, visit {n}."), t(100 - n));
+            let m = Memory { source: "service-log".into(), ..round(&format!("The boiler was serviced, visit {n}."), t(100 - n)) };
             NewMemory { embedding: Some(vector(20 + n as u64)), ..NewMemory::new(m, hash_of(&format!("visit {n}"))) }
         };
         let events = [event(1), event(2), event(3)];
@@ -655,7 +655,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
         let mut m = round("The boiler was serviced twice.", t(6));
         m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": 2 } });
-        m.provenance.agent = Some("consolidate".into());
+        (m.source, m.provenance.agent) = ("service-log".into(), Some("consolidate".into()));
         let (summary, first) = (m.id, of[0]);
         let w = IntakeWrite {
             tenant: TENANT.into(),
@@ -684,7 +684,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         };
         store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
         // Deleted for the open request (G39): the summary is noted under it, and the note moves.
-        let step = memhouse_core::governance::DeletionStep { request: open_request, scope: ForgetScope::Source, value: "court-import" };
+        let step = memhouse_core::governance::DeletionStep { request: open_request, scope: ForgetScope::Source, value: "service-log" };
         anyhow::ensure!(store.erase_for(TENANT, memhouse_core::governance::Erase::Record(first), "ada", &step).await?.is_some(), "the store does not erase for a deletion request");
         anyhow::ensure!(store.get(TENANT, first).await?.is_none(), "the event was not deleted");
         let noted: Vec<Uuid> = store.deletion_pending(TENANT, open_request, 10).await?.iter().map(|p| p.memory_id).collect();
