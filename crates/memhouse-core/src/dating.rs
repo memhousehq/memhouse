@@ -150,7 +150,7 @@ static TURNS: Lazy<Regex> = Lazy::new(|| {
 static PART_OF: Lazy<Regex> = Lazy::new(|| re(r"\b(?:week|weekend|days?|half|end|part|quarter) (?:of|in)\b"));
 
 /// The year a date ends with: "3 mars 2021", "3 de marzo de 2021".
-static YEAR_AFTER: Lazy<Regex> = Lazy::new(|| re(r"^[ ,.]{0,2}(?:(\p{L}+) )?((?:18|19|20|21)\d{2})\b"));
+static YEAR_AFTER: Lazy<Regex> = Lazy::new(|| re(r"^[ \t,.]*(?:(\p{L}+)[ \t]+)?((?:18|19|20|21)\d{2})\b"));
 
 fn month_number(name: &str) -> Option<u32> {
     let short = name.to_lowercase().chars().take(3).collect::<String>();
@@ -901,7 +901,10 @@ mod tests {
             ("fr", "vers le 3 mars", "2023-03-03", false),
             ("hu", "március 3 előtt", "2023-03-03", false),
             ("fr", "3 mars 2021", "2021-03-03", true),
+            ("fr", "3 mars   2021", "2021-03-03", true),
+            ("fr", "3 mars   2021 environ", "2021-03-03", false),
             ("es", "el 3 de marzo de 2021", "2021-03-03", true),
+            ("es", "el 3 de marzo  de  2021", "2021-03-03", true),
             ("fr", "3 mars environ", "2023-03-03", false),
             ("fr", "3 mars 2021 environ", "2021-03-03", false),
             ("fr", "3 mars 2021 environ, je crois", "2021-03-03", false),

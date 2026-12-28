@@ -418,7 +418,8 @@ struct Settled {
     /// The rounds the fact stands on: those it cites, and one that a date in it was taken from.
     /// They are its sources, so erasing any of them erases the fact.
     sources: Vec<usize>,
-    /// When it was said: the latest of the sources.
+    /// When it was said: the latest of the rounds it was said in. One that is a source only for a
+    /// date of the text, or for its time, does not move it.
     said: Option<DateTime<Utc>>,
 }
 
@@ -513,10 +514,10 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
                     Meaning::About(r) => about = Some(r),
                 }
             }
-            // Of words in several rounds, the last of those said.
             let day = |i: usize| time(i).date_naive();
             let from = chosen.map_or(from[0], |c| c.0);
-            quote = Some((q, if whole { day(from) } else { sources.iter().map(|i| day(*i)).max().unwrap_or(day(from)) }));
+            // Words from rounds of several days were said on no one of them, and stand in no text.
+            quote = Some((q, day(from))).filter(|_| whole || sources.iter().all(|i| day(*i) == day(from)));
             if !sources.contains(&from) {
                 sources.push(from);
             }
@@ -553,7 +554,8 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
     let words = quote.filter(|(q, _)| plain(q).split(' ').count() <= 6 && !has_words(&told, &plain(q)) && dating::tells_when(first, q));
     // "As of" the day it was said is of the rounds it was said in. One that only names a date
     // of the text, below, does not move it.
-    let said = said_at(&of(&sources), session_time).unwrap_or(session_said).date_naive();
+    out.said = said_at(&of(&sources), session_time);
+    let said = out.said.unwrap_or(session_said).date_naive();
     // The quoted words count from the round they were said in, which may be an earlier one.
     let words = words.zip(given).map(|((q, on), given)| (q, given, on));
     let tell = |known: &[Known]| dating::rewrite(&text, known, refused, words, said, !event);
@@ -587,7 +589,6 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
         }
     }
     sources.sort_unstable();
-    out.said = said_at(&of(&sources), session_time);
     out.sources = sources;
     Some(out)
 }
@@ -1404,10 +1405,11 @@ mod tests {
         // A quotation in pieces from two days: "tomorrow" is of one of them, which is not known.
         let pieces = |second: &Memory| {
             let r = [Memory { content: "user: I may go tomorrow".into(), ..first.clone() }, Memory { content: "user: It is to the dentist".into(), ..second.clone() }];
-            settle(&extracted("The user may go to the dentist.", "fact", "tomorrow ... dentist", "2023-07-16"), &r, session, |_| langs.default_pack()).unwrap().due
+            let s = settle(&extracted("The user may see a doctor on 16 July 2023.", "fact", "tomorrow ... dentist", "2023-07-16"), &r, session, |_| langs.default_pack()).unwrap();
+            (s.text, s.due.map(|d| d.stamp()))
         };
-        assert_eq!(pieces(&second), None);
-        assert_eq!(pieces(&first).map(|d| d.stamp()), Some("2023-07-11".into()));
+        assert_eq!(pieces(&second), ("The user may see a doctor.".into(), None));
+        assert_eq!(pieces(&first), ("The user may see a doctor (\"tomorrow ... dentist\", said on 10 July 2023).".into(), Some("2023-07-11".into())));
         // Nothing cited, and a date that is neither: not certain.
         let f = extracted("The user went hiking.", "event", "yesterday", "2023-07-12");
         assert_eq!(settle(&f, &both, session, |_| langs.default_pack()).unwrap().event, None);
@@ -1422,7 +1424,7 @@ mod tests {
         let mut f = extracted("As of 10 July 2023, the user trains for the race of 3 August 2023.", "fact", "", "");
         f.rounds = vec![serde_json::json!(1)];
         let trains = settle(&f, &named, session, |_| langs.default_pack()).unwrap();
-        assert_eq!((trains.text, trains.sources), (f.text.clone(), vec![0, 1]));
+        assert_eq!((trains.text, trains.sources, trains.said), (f.text.clone(), vec![0, 1], first.occurred_at));
         // A round with no time of its own is read against the session's: the round that gives
         // that time is a source of the date, and of no fact without one.
         let borrowed = [first.clone(), Memory { content: "user: I went hiking yesterday, I like it".into(), ..undated.clone() }];
