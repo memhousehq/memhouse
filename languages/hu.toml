@@ -319,6 +319,14 @@ month_names = [
 ]
 # "két héttel ezelőtt": the postposition follows. "két hete", "három napja", "egy éve": the unit
 # with a possessive ending says the same (the unit stems "het", "nap", "hónap", "év" plus e/ja).
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["pár", "néhány"]
+# Words beside a date that do not change it.
+beside = ["a", "az", "során", "évben", "hónapban", "napján", "án", "én"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["körülbelül", "kb", "nagyjából", "majdnem", "közel", "körül", "tájékán", "előtt", "után"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["körül", "tájékán", "előtt", "után"]
 ago = ["{num}\\s+{unit}\\s+(?:ezelőtt|korábban)", "{num}\\s+{unit}(?:e|ja)"]
 # "az elmúlt három hónapban", "múlt héten"
 past = ["(?:elmúlt|utóbbi|utolsó|legutóbbi|múlt|előző)\\s+(?:{num}\\s+)?{unit}"]
