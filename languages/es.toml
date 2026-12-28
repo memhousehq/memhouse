@@ -301,6 +301,8 @@ beside = ["el", "la", "los", "las", "en", "de", "del", "durante", "día", "dia",
 loose = [
   "aproximadamente", "alrededor", "sobre", "hacia", "casi", "antes", "después", "despues", "tras",
 ]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["aproximadamente"]
 ago = ["hace\\s+{num}\\s+{unit}", "{num}\\s+{unit}\\s+atrás"]
 # "el último mes", "los últimos tres meses", "la semana pasada"
 past = [

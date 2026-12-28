@@ -229,7 +229,8 @@ Two kinds of list appear:
 | `[time]` | `numbers` | table | number words in time phrases ("a couple of" = 2) |
 | | `vague` | words | those of `numbers` that name no exact count ("a few"): a statement with one is given no date |
 | | `beside` | words | those that may stand beside a time and do not change it ("on", "the"): with any other word beside it ("about") a time the user states is not taken as exact; English has rules of its own |
-| | `loose` | words | those that make the time beside them no exact one ("about", "around", "before", "after"): "around 3 May" dates no event on 3 May |
+| | `loose` | words | those that make the time beside them no exact one ("about", "around", "before", "after"): "around 3 May" dates no event on 3 May. After a time such a word counts only when nothing follows it ("3 May before lunch" is on 3 May). Accents may be missing in the user's text |
+| | `loose_after` | words | those that make the time before them no exact one, whatever follows ("3 mars environ", "március 3 után") |
 | | `units.day`, `.week`, `.month`, `.year` | patterns | every form of each unit |
 | | `weekdays` | 7 lists of patterns | Monday first |
 | | `months` | 12 lists of patterns | January first |

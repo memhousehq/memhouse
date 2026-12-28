@@ -311,6 +311,8 @@ beside = [
 ]
 # Words that make the date beside them no exact one ("about", "before").
 loose = ["ungefähr", "etwa", "circa", "ca", "rund", "um", "fast", "gegen", "vor", "nach"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["ungefähr", "circa", "ca"]
 ago = ["vor\\s+{num}\\s+{unit}"]
 # "in den letzten drei Monaten", "letzte Woche"
 past = ["(?:letzte[nrsm]?|vergangene[nrsm]?|vorige[nrsm]?)\\s+(?:{num}\\s+)?{unit}"]

@@ -149,6 +149,9 @@ static TURNS: Lazy<Regex> = Lazy::new(|| {
 /// "The last week of May" is no last week.
 static PART_OF: Lazy<Regex> = Lazy::new(|| re(r"\b(?:week|weekend|days?|half|end|part|quarter) (?:of|in)\b"));
 
+/// The year a date ends with: "3 mars 2021", "3 de marzo de 2021".
+static YEAR_AFTER: Lazy<Regex> = Lazy::new(|| re(r"^[ ,.]{0,2}(?:(\p{L}+) )?((?:18|19|20|21)\d{2})\b"));
+
 fn month_number(name: &str) -> Option<u32> {
     let short = name.to_lowercase().chars().take(3).collect::<String>();
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| *m == short).map(|i| i as u32 + 1)
@@ -173,9 +176,9 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
     let today = said.date_naive();
     let rules = &pack.time;
     let mut out: Vec<Time> = vec![];
-    let mut add = |range: Option<Range>, ahead: bool, sort: Sort, m: regex::Match| {
+    let mut add = |range: Option<Range>, ahead: bool, sort: Sort, at: std::ops::Range<usize>| {
         if let Some(range) = range.filter(|r| r.start <= r.end) {
-            out.push(Time { range, ahead, sort, at: (m.start(), m.end()) });
+            out.push(Time { range, ahead, sort, at: (at.start, at.end) });
         }
     };
     let ymd = NaiveDate::from_ymd_opt;
@@ -198,10 +201,10 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             let Some(now) = to(y.map_or(today.year(), |y| y as i32)) else { continue };
             dated.push((m.start(), m.end()));
             match y {
-                Some(_) => add(Some(now), now.end > today, Sort::Named, m),
+                Some(_) => add(Some(now), now.end > today, Sort::Named, m.range()),
                 None => {
-                    add(if now.end <= today { Some(now) } else { to(today.year() - 1) }, false, Sort::Named, m);
-                    add(if now.end >= today { Some(now) } else { to(today.year() + 1) }, true, Sort::Named, m);
+                    add(if now.end <= today { Some(now) } else { to(today.year() - 1) }, false, Sort::Named, m.range());
+                    add(if now.end >= today { Some(now) } else { to(today.year() + 1) }, true, Sort::Named, m.range());
                 }
             }
         }
@@ -218,7 +221,7 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             (if ahead { r.end >= today } else { r.start <= today }).then_some(r)
         })
     };
-    let mut named = |month: Option<u32>, day: Option<u32>, year: Option<i32>, m: regex::Match| {
+    let mut named = |month: Option<u32>, day: Option<u32>, year: Option<i32>, at: std::ops::Range<usize>| {
         let Some(month) = month else { return };
         match year {
             Some(y) => {
@@ -227,39 +230,39 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
                     None => ymd(y, month, 1).and_then(Range::month),
                 };
                 if let Some(r) = r {
-                    add(Some(r), r.end > today, Sort::Named, m);
+                    add(Some(r), r.end > today, Sort::Named, at.clone());
                     if r.start <= today && r.end > today {
-                        add(Some(r), false, Sort::Named, m);
+                        add(Some(r), false, Sort::Named, at);
                     }
                 }
             }
             None => {
-                add(yearless(month, day, false), false, Sort::Named, m);
-                add(yearless(month, day, true), true, Sort::Named, m);
+                add(yearless(month, day, false), false, Sort::Named, at.clone());
+                add(yearless(month, day, true), true, Sort::Named, at);
             }
         }
     };
     for c in ISO.captures_iter(&t) {
         let m = c.get(0).expect("the match");
         dated.push((m.start(), m.end()));
-        named(num(&c, 2).filter(|m| (1..=12).contains(m)), num(&c, 3), num(&c, 1).map(|y| y as i32), m);
+        named(num(&c, 2).filter(|m| (1..=12).contains(m)), num(&c, 3), num(&c, 1).map(|y| y as i32), m.range());
     }
     if english {
         for c in FEAST.captures_iter(&t) {
             let (month, day) = [(2, 14), (12, 31), (1, 1), (12, 24), (12, 25), (10, 31), (3, 17)][(1..8).position(|i| c.get(i).is_some()).unwrap_or(0)];
-            named(Some(month), Some(day), None, c.get(0).unwrap());
+            named(Some(month), Some(day), None, c.get(0).unwrap().range());
         }
         for c in BLACK_FRIDAY.captures_iter(&t) {
             let friday = |y: i32| NaiveDate::from_weekday_of_month_opt(y, 11, Weekday::Thu, 4).map(|d| d + days(1));
             let m = c.get(0).unwrap();
             for ahead in [false, true] {
                 let day = (0..2).find_map(|i| friday(if ahead { today.year() + i } else { today.year() - i }).filter(|d| if ahead { *d >= today } else { *d <= today }));
-                named(Some(11), day.filter(|_| c.get(1).is_none()).map(|d| d.day()), day.map(|d| d.year()), m);
+                named(Some(11), day.filter(|_| c.get(1).is_none()).map(|d| d.day()), day.map(|d| d.year()), m.range());
             }
         }
         for c in DAY_MONTH.captures_iter(&t).filter(|c| !taken(&c.get(0).unwrap(), &dated)).collect::<Vec<_>>() {
             dated.push((c.get(0).unwrap().start(), c.get(0).unwrap().end()));
-            named(month_number(&c[2]), num(&c, 1), num(&c, 3).map(|y| y as i32), c.get(0).unwrap());
+            named(month_number(&c[2]), num(&c, 1), num(&c, 3).map(|y| y as i32), c.get(0).unwrap().range());
         }
         for c in MONTH_DAY.captures_iter(&t) {
             let m = c.get(0).unwrap();
@@ -268,19 +271,19 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
                 continue;
             }
             dated.push((m.start(), m.end()));
-            named(month_number(&c[1]), num(&c, 2), num(&c, 3).map(|y| y as i32), m);
+            named(month_number(&c[1]), num(&c, 2), num(&c, 3).map(|y| y as i32), m.range());
         }
         for c in MONTH_YEAR.captures_iter(&t) {
             let m = c.get(0).unwrap();
             if !taken(&m, &dated) {
                 dated.push((m.start(), m.end()));
-                named(month_number(&c[1]), None, num(&c, 2).map(|y| y as i32), m);
+                named(month_number(&c[1]), None, num(&c, 2).map(|y| y as i32), m.range());
             }
         }
         for c in MONTH_SLASH.captures_iter(&t).filter(|c| !t[..c.get(0).unwrap().start()].ends_with('/')) {
             let m = c.get(0).unwrap();
             dated.push((m.start(), m.end()));
-            named(num(&c, 1).filter(|m| (1..=12).contains(m)), None, num(&c, 2).map(|y| y as i32), m);
+            named(num(&c, 1).filter(|m| (1..=12).contains(m)), None, num(&c, 2).map(|y| y as i32), m.range());
         }
         for c in SLASHED.captures_iter(&t) {
             let m = c.get(0).unwrap();
@@ -296,7 +299,7 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             // Month first or day first: both are readings.
             for (month, day) in [(a, b), (b, a)] {
                 if (1..=12).contains(&month) {
-                    named(Some(month), Some(day), year, m);
+                    named(Some(month), Some(day), year, m.range());
                 }
             }
         }
@@ -309,10 +312,11 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             }
             let day = tp.get(&c, 'd').and_then(|d| d.parse().ok());
             // A year right after it.
-            let after: String = t[m.end()..].chars().take(8).collect();
-            let year = after.trim_start_matches([' ', ',', '.']).get(..4).and_then(|y| y.parse::<i32>().ok()).filter(|y| (1800..2200).contains(y));
-            dated.push((m.start(), m.end() + if year.is_some() { after.len().min(6) } else { 0 }));
-            named(tp.get(&c, 'm').and_then(|s| rules.month(s)), day, year, m);
+            let year = YEAR_AFTER.captures(&t[m.end()..]).filter(|c| c.get(1).is_none_or(|w| rules.beside(w.as_str())));
+            // The date ends with it, so what is read beside the date is what follows the year.
+            let end = m.end() + year.as_ref().map_or(0, |c| c[0].len());
+            dated.push((m.start(), end));
+            named(tp.get(&c, 'm').and_then(|s| rules.month(s)), day, year.and_then(|c| c[2].parse().ok()), m.start()..end);
         }
     }
     for c in YEAR.captures_iter(&t) {
@@ -322,9 +326,9 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             Some(_) if y % 10 == 0 => Range::year(y).zip(Range::year(y + 9)).map(|(a, b)| Range { start: a.start, end: b.end }),
             _ => Range::year(y),
         };
-        add(r, y > today.year(), Sort::Named, m);
+        add(r, y > today.year(), Sort::Named, m.range());
         if y == today.year() {
-            add(r, true, Sort::Named, m);
+            add(r, true, Sort::Named, m.range());
         }
     }
     // What was said about the past, by the pack.
@@ -337,7 +341,7 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         if let Some(m) = m.as_ref().and_then(|r| r.find_at(&t, s)) {
             // Cut at today by the rule; the calendar's whole month or year is what is meant.
             let sort = if rules.last_weekday.as_ref().is_some_and(|tp| tp.re.is_match(&d.phrase)) && d.day().is_some() { Sort::Weekday } else { Sort::Relative };
-            add(Some(Range { start: d.start, end: d.end }), false, sort, m);
+            add(Some(Range { start: d.start, end: d.end }), false, sort, m.range());
         }
     }
     if let Some(tp) = &rules.this {
@@ -350,11 +354,11 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             };
             let m = c.get(0).unwrap();
             // A week so far; a month or a year is named whole, as "2023-05" is.
-            add(whole.map(|r| if r.len() == 7 { Range { end: today, ..r } } else { r }), false, Sort::Relative, m);
-            add(whole.map(|r| Range { start: today, ..r }), true, Sort::Relative, m);
+            add(whole.map(|r| if r.len() == 7 { Range { end: today, ..r } } else { r }), false, Sort::Relative, m.range());
+            add(whole.map(|r| Range { start: today, ..r }), true, Sort::Relative, m.range());
             // At its end, "this week" may be the one that starts.
             if english && today.weekday().num_days_from_monday() >= 5 && whole.is_some_and(|r| r.len() == 7) {
-                add(Some(Range::week(today + days(7))), true, Sort::Relative, m);
+                add(Some(Range::week(today + days(7))), true, Sort::Relative, m.range());
             }
         }
     }
@@ -370,19 +374,19 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         }
     };
     for m in TODAY.find_iter(&t) {
-        add(Some(Range::day(today)), false, Sort::Relative, m);
-        add(Some(Range::day(today)), true, Sort::Relative, m);
+        add(Some(Range::day(today)), false, Sort::Relative, m.range());
+        add(Some(Range::day(today)), true, Sort::Relative, m.range());
     }
     for m in LAST_NIGHT.find_iter(&t) {
-        add(Some(Range::day(today - days(1))), false, Sort::Relative, m);
+        add(Some(Range::day(today - days(1))), false, Sort::Relative, m.range());
     }
     for c in DAY_BEFORE.captures_iter(&t) {
         let ahead = c[1].starts_with('a');
-        add(Some(Range::day(today + days(if ahead { 2 } else { -2 }))), ahead, Sort::Relative, c.get(0).unwrap());
+        add(Some(Range::day(today + days(if ahead { 2 } else { -2 }))), ahead, Sort::Relative, c.get(0).unwrap().range());
     }
     for m in TOMORROW.find_iter(&t) {
         if !t[..m.start()].ends_with("day after ") {
-            add(Some(Range::day(today + days(1))), true, Sort::Relative, m);
+            add(Some(Range::day(today + days(1))), true, Sort::Relative, m.range());
         }
     }
     for c in ORDINAL.captures_iter(&t) {
@@ -391,8 +395,8 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         let m = c.get(1).unwrap();
         let past = (0..3).find_map(|i| first.checked_sub_months(Months::new(i))?.with_day(d).filter(|x| *x <= today));
         let next = (0..3).find_map(|i| first.checked_add_months(Months::new(i))?.with_day(d).filter(|x| *x >= today));
-        add(past.map(Range::day), false, Sort::Named, m);
-        add(next.map(Range::day), true, Sort::Named, m);
+        add(past.map(Range::day), false, Sort::Named, m.range());
+        add(next.map(Range::day), true, Sort::Named, m.range());
     }
     for c in ON_WEEKDAY.captures_iter(&t) {
         let (m, Some(wd)) = (c.get(0).unwrap(), weekday_of(&c[2])) else { continue };
@@ -404,23 +408,23 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         let back = (today.weekday().num_days_from_monday() as i64 - wd.num_days_from_monday() as i64).rem_euclid(7);
         let on = |n: i64| Some(Range::day(today + days(n)));
         match lead {
-            "last" | "this past" | "past" => add(on(-(if back == 0 { 7 } else { back })), false, Sort::Weekday, m),
+            "last" | "this past" | "past" => add(on(-(if back == 0 { 7 } else { back })), false, Sort::Weekday, m.range()),
             // This week's or the one after: people mean either.
             "next" => {
-                add(on(7 - back), true, Sort::Weekday, m);
-                add(on(14 - back), true, Sort::Weekday, m);
+                add(on(7 - back), true, Sort::Weekday, m.range());
+                add(on(14 - back), true, Sort::Weekday, m.range());
             }
             // Said on that very weekday, a bare "Saturday" is today or a week away.
             "" if back == 0 => {}
             "this" if back == 0 => {
-                add(on(0), false, Sort::Weekday, m);
-                add(on(0), true, Sort::Weekday, m);
+                add(on(0), false, Sort::Weekday, m.range());
+                add(on(0), true, Sort::Weekday, m.range());
             }
             _ => {
                 if !lead.ends_with("coming") {
-                    add(on(-back), false, Sort::Weekday, m);
+                    add(on(-back), false, Sort::Weekday, m.range());
                 }
-                add(on(7 - back), true, Sort::Weekday, m);
+                add(on(7 - back), true, Sort::Weekday, m.range());
             }
         }
     }
@@ -437,19 +441,19 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
             // The pack reads these.
             "last" | "this past" => {}
             "next" => {
-                add(weekend(0), true, Sort::Relative, m);
-                add(weekend(1), true, Sort::Relative, m);
+                add(weekend(0), true, Sort::Relative, m.range());
+                add(weekend(1), true, Sort::Relative, m.range());
             }
-            "this coming" => add(weekend(0), true, Sort::Relative, m),
+            "this coming" => add(weekend(0), true, Sort::Relative, m.range()),
             lead => {
                 // Said on a Sunday, "this weekend" is the one that ends or the next.
                 if lead == "this" && from_monday >= 5 {
-                    add(weekend(1), true, Sort::Relative, m);
+                    add(weekend(1), true, Sort::Relative, m.range());
                 }
                 if lead != "this" || from_monday >= 5 || from_monday == 0 {
-                    add(weekend(latest).map(|r| Range { end: r.end.min(today), ..r }), false, Sort::Relative, m);
+                    add(weekend(latest).map(|r| Range { end: r.end.min(today), ..r }), false, Sort::Relative, m.range());
                 }
-                add(weekend(0), true, Sort::Relative, m);
+                add(weekend(0), true, Sort::Relative, m.range());
             }
         }
     }
@@ -459,23 +463,23 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         match weekday_of(&c[2]) {
             Some(wd) => {
                 let back = (from_monday - wd.num_days_from_monday() as i64).rem_euclid(7);
-                add(Some(Range::day(today - days(if back == 0 { 7 } else { back } + 7 * (n - 1)))), false, Sort::Relative, m);
+                add(Some(Range::day(today - days(if back == 0 { 7 } else { back } + 7 * (n - 1)))), false, Sort::Relative, m.range());
             }
-            None => add(weekend(-n), false, Sort::Relative, m),
+            None => add(weekend(-n), false, Sort::Relative, m.range()),
         }
     }
     for c in NEXT.captures_iter(&t) {
-        add(shift(1, &c[1]), true, Sort::Relative, c.get(0).unwrap());
+        add(shift(1, &c[1]), true, Sort::Relative, c.get(0).unwrap().range());
     }
     for c in IN_UNITS.captures_iter(&t) {
         let Some(n) = count(&c[3]) else { continue };
         let to = shift(n, &c[4]);
         // "Within two days" is any time until then.
-        add(if c.get(2).is_some() || &c[1] == "within" { to.map(|r| Range { start: today, end: r.end }) } else { to }, true, Sort::Relative, c.get(0).unwrap());
+        add(if c.get(2).is_some() || &c[1] == "within" { to.map(|r| Range { start: today, end: r.end }) } else { to }, true, Sort::Relative, c.get(0).unwrap().range());
     }
     for c in WITHIN.captures_iter(&t) {
         let to = count(&c[1]).and_then(|n| shift(n, &c[2]));
-        add(to.map(|r| Range { start: today, end: r.end }), true, Sort::Relative, c.get(0).unwrap());
+        add(to.map(|r| Range { start: today, end: r.end }), true, Sort::Relative, c.get(0).unwrap().range());
     }
     out
 }
@@ -611,9 +615,9 @@ fn loose(pack: &Pack, text: &str, at: (usize, usize)) -> bool {
     let after = after.split(ends).next().unwrap_or_default();
     let mut right = after.split(split).filter(|w| !w.is_empty());
     match (right.next(), right.next()) {
-        // "On 3 May before lunch" is on 3 May; "3 May approximately" is not.
-        (Some(w), next) if pack.code() == "en" => (next.is_none() && pack.time.loose(w)) || w == "ish" || (w == "or" && next == Some("so")),
-        (Some(w), _) => pack.time.loose(w),
+        // "On 3 May before lunch" is on 3 May, and "am 3. Mai nach Berlin" on that day too:
+        // the word is of what follows it. "3 May approximately" and "3 mars environ" are not.
+        (Some(w), next) => pack.time.loose_after(w) || (next.is_none() && pack.time.loose(w)) || (w == "or" && next == Some("so") && pack.code() == "en"),
         _ => false,
     }
 }
@@ -668,7 +672,7 @@ static NEEDS: Lazy<Regex> = Lazy::new(|| re(r"\b(?:is|was|are|were|be|been|to|fr
 /// A fact's text with only the dates that stand: each one written in it must agree with one of
 /// `known`, the times the user's words name (and whether in full, or as no exact time), or be the day the fact was
 /// said where the text only bounds it ("as of", "before"). Another is taken out, and the first one taken out gives
-/// its place to the user's own words, when there are any: 'The user got a dog ("a few weeks
+/// its place to the user's own words with the day they were said, when there are any: 'The user got a dog ("a few weeks
 /// ago", said on 27 May 2023).' `None` when the sentence cannot be told without the date.
 ///
 /// A date that meets `refused`, the one the extractor gave and the words did not bear out, stands
@@ -676,8 +680,8 @@ static NEEDS: Lazy<Regex> = Lazy::new(|| re(r"\b(?:is|was|are|were|be|been|to|fr
 /// it was said holds "as of" it.
 ///
 /// The second text is what was not read as a date, for the caller to look for one in it.
-pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote: Option<(&str, Range)>, said: NaiveDate, state: bool) -> Option<(String, String)> {
-    let mut quote = quote.map(|(q, given)| (given, format!("(\"{}\", said on {})", q.trim().trim_matches(['"', '.', ',', ' ']), said.format("%-d %B %Y"))));
+pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote: Option<(&str, Range, NaiveDate)>, said: NaiveDate, state: bool) -> Option<(String, String)> {
+    let mut quote = quote.map(|(q, given, on)| (given, format!("(\"{}\", said on {})", q.trim().trim_matches(['"', '.', ',', ' ']), on.format("%-d %B %Y"))));
     let mut out = String::new();
     let mut unread = String::new();
     let mut from = 0;
@@ -896,6 +900,19 @@ mod tests {
             ("de", "etwa am 3. März", "2023-03-03", false),
             ("fr", "vers le 3 mars", "2023-03-03", false),
             ("hu", "március 3 előtt", "2023-03-03", false),
+            ("fr", "3 mars 2021", "2021-03-03", true),
+            ("es", "el 3 de marzo de 2021", "2021-03-03", true),
+            ("fr", "3 mars environ", "2023-03-03", false),
+            ("fr", "3 mars 2021 environ", "2021-03-03", false),
+            ("fr", "3 mars 2021 environ, je crois", "2021-03-03", false),
+            ("fr", "après le 3 mars", "2023-03-03", false),
+            ("de", "nach dem 3. März", "2023-03-03", false),
+            ("pl", "po 3 marca", "2023-03-03", false),
+            // Typed without its accents.
+            ("ro", "dupa 2021", "2021", false),
+            ("ro", "înainte de 2021", "2021", false),
+            ("ro", "inainte de 2021", "2021", false),
+            ("cs", "pred 3. březnem", "2023-03-03", false),
         ];
         for (code, quote, given, stands) in cases {
             let langs = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec![code.into()], default: code.into(), packs_dir: String::new() }).unwrap();
@@ -905,6 +922,12 @@ mod tests {
             if !stands {
                 assert_eq!(stated(pack, quote, range(given), said, false), None, "{code}: {quote}");
             }
+        }
+        // A word after the date may be of what follows it: where to, or what time of the day.
+        for (code, text) in [("fr", "Je suis parti le 3 mars après le déjeuner"), ("de", "Ich bin am 3. März nach Berlin gezogen"), ("pl", "To było 3 marca po południu")] {
+            let langs = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec![code.into()], default: code.into(), packs_dir: String::new() }).unwrap();
+            assert!(stated(langs.default_pack(), text, range("2023-03-03"), said, false).is_some(), "{code}");
+            assert!(named_in(langs.default_pack(), text, said, false).iter().all(|k| !k.loose), "{code}");
         }
         let en = crate::lang::Languages::english();
         let by_name = |text: &str| stated(en.default_pack(), text, range("2023-05-03"), said, false).is_some();

@@ -293,6 +293,8 @@ vague = ["par", "nekaj"]
 beside = ["v", "dne", "dan", "na", "mesecu", "leta", "letu"]
 # Words that make the date beside them no exact one ("about", "before").
 loose = ["približno", "okoli", "okrog", "skoraj", "pred", "po"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["približno"]
 ago = ["pred\\s+{num}\\s+{unit}"]
 # "v zadnjem mesecu", "prejšnji teden", "v zadnjih treh mesecih"; "pred tednom"
 past = [

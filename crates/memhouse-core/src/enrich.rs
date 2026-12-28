@@ -471,16 +471,18 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
     let time = |i: usize| rounds[i].occurred_at.or(session_time).unwrap_or(session_said);
     let mut out = Settled::default();
     let mut about = None;
+    // The words quoted for the date, and the round their time counts from.
     let mut quote = None;
     if let Some(given) = given {
         let agrees = |r: &Range| r.agrees(&given);
         // The rounds the words were said in: of those the fact cites, or else of the others. A
-        // quotation put together from several cited rounds counts from the day they share.
+        // quotation put together from several cited rounds means something only where it means
+        // the same in each: which of them gave "tomorrow" is not known.
         let said_in = |list: &[usize]| list.iter().copied().filter(|i| quoted(f, &[&rounds[*i]]).is_some()).collect::<Vec<_>>();
-        let found = [said_in(&sources), if quoted(f, &of(&sources)).is_some() { sources.clone() } else { vec![] }, said_in(&others)].into_iter().find(|l| !l.is_empty());
-        if let Some(from) = found {
+        let pieces = if quoted(f, &of(&sources)).is_some() { sources.clone() } else { vec![] };
+        let found = [(said_in(&sources), true), (pieces, false), (said_in(&others), true)].into_iter().find(|(l, _)| !l.is_empty());
+        if let Some((from, whole)) = found {
             let q = f.when.as_deref().unwrap_or_default();
-            quote = Some(q);
             // What the words mean, said in one round.
             let meaning = |i: usize| -> Option<Meaning> {
                 let read = |ahead: bool| dating::resolve(pack(&rounds[i]), q, given, time(i), ahead);
@@ -497,7 +499,7 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
             let all: Vec<(usize, Option<Meaning>)> = from.iter().map(|i| (*i, meaning(*i))).collect();
             // "Yesterday", said on two days: the one that agrees with the extractor's date, if
             // only one does, and otherwise neither.
-            let mut fits: Vec<_> = all.iter().filter(|(_, m)| m.is_some_and(|m| agrees(&m.range()))).collect();
+            let mut fits: Vec<_> = all.iter().filter(|(_, m)| !whole || m.is_some_and(|m| agrees(&m.range()))).collect();
             if fits.is_empty() {
                 fits = all.iter().collect();
             }
@@ -511,7 +513,10 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
                     Meaning::About(r) => about = Some(r),
                 }
             }
+            // Of words in several rounds, the last of those said.
+            let day = |i: usize| time(i).date_naive();
             let from = chosen.map_or(from[0], |c| c.0);
+            quote = Some((q, if whole { day(from) } else { sources.iter().map(|i| day(*i)).max().unwrap_or(day(from)) }));
             if !sources.contains(&from) {
                 sources.push(from);
             }
@@ -545,11 +550,13 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
     // Words that are not in the text yet, and few enough to be a time and not a sentence.
     let told = plain(&text);
     let first = pack(&rounds[*sources.last()?]);
-    let words = quote.filter(|q| plain(q).split(' ').count() <= 6 && !has_words(&told, &plain(q)) && dating::tells_when(first, q));
+    let words = quote.filter(|(q, _)| plain(q).split(' ').count() <= 6 && !has_words(&told, &plain(q)) && dating::tells_when(first, q));
     // "As of" the day it was said is of the rounds it was said in. One that only names a date
     // of the text, below, does not move it.
     let said = said_at(&of(&sources), session_time).unwrap_or(session_said).date_naive();
-    let tell = |known: &[Known]| dating::rewrite(&text, known, refused, words.zip(given), said, !event);
+    // The quoted words count from the round they were said in, which may be an earlier one.
+    let words = words.zip(given).map(|((q, on), given)| (q, given, on));
+    let tell = |known: &[Known]| dating::rewrite(&text, known, refused, words, said, !event);
     let mut told = tell(&known);
     // A date of the text that another round names: that round becomes a source as well.
     for i in &others {
@@ -1384,6 +1391,20 @@ mod tests {
         cites.rounds = vec![serde_json::json!(2)];
         let hike = settle(&cites, &both, session, |_| langs.default_pack()).unwrap();
         assert_eq!((hike.event.unwrap().stamp(), hike.sources), ("2023-07-14".into(), vec![1]));
+        // Words left in the text are of the day they were said, not of the latest round cited.
+        let dog = [
+            Memory { content: "user: I got a dog last month".into(), ..first.clone() },
+            Memory { content: "user: The dog is brown".into(), occurred_at: Some("2023-08-15T10:00:00Z".parse().unwrap()), ..second.clone() },
+        ];
+        let s = settle(&extracted("The user got a brown dog on 12 June 2023.", "event", "last month", "2023-06-12"), &dog, session, |_| langs.default_pack()).unwrap();
+        assert_eq!((s.text.as_str(), s.event.unwrap().stamp(), s.said), ("The user got a brown dog (\"last month\", said on 10 July 2023).", "2023-06".into(), dog[1].occurred_at));
+        // A quotation in pieces from two days: "tomorrow" is of one of them, which is not known.
+        let pieces = |second: &Memory| {
+            let r = [Memory { content: "user: I may go tomorrow".into(), ..first.clone() }, Memory { content: "user: It is to the dentist".into(), ..second.clone() }];
+            settle(&extracted("The user may go to the dentist.", "fact", "tomorrow ... dentist", "2023-07-16"), &r, session, |_| langs.default_pack()).unwrap().due
+        };
+        assert_eq!(pieces(&second), None);
+        assert_eq!(pieces(&first).map(|d| d.stamp()), Some("2023-07-11".into()));
         // Nothing cited, and a date that is neither: not certain.
         let f = extracted("The user went hiking.", "event", "yesterday", "2023-07-12");
         assert_eq!(settle(&f, &both, session, |_| langs.default_pack()).unwrap().event, None);

@@ -293,6 +293,8 @@ vague = ["pár", "niekoľko", "niekoľkých", "niekoľkými"]
 beside = ["v", "vo", "dňa", "deň", "na", "za", "počas", "mesiaci", "roku"]
 # Words that make the date beside them no exact one ("about", "before").
 loose = ["asi", "približne", "zhruba", "okolo", "cca", "takmer", "skoro", "pred", "po"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["približne", "zhruba", "cca"]
 ago = ["pred\\s+{num}\\s+{unit}"]
 # "za posledný mesiac", "minulý týždeň", "počas posledných troch mesiacov"; "pred týždňom"
 past = [

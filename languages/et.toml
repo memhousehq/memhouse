@@ -299,6 +299,8 @@ vague = ["paar", "paari", "mõni", "mõne", "mitu", "mitme"]
 beside = ["jooksul", "aastal", "kuul", "päeval", "kuupäeval"]
 # Words that make the date beside them no exact one ("about", "before").
 loose = ["umbes", "ligikaudu", "paiku", "peaaegu", "enne", "pärast"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["paiku", "umbes"]
 ago = ["{num}\\s+{unit}\\s+(?:tagasi|eest)"]
 # "viimase kolme kuu jooksul", "eelmisel nädalal"
 past = ["(?:viimase|viimaste|viimasel|viimastel|eelmi(?:sel|se|ne)|möödunud|läinud)\\s+(?:{num}\\s+)?{unit}"]

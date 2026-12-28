@@ -404,7 +404,10 @@ user: We went hiking last Friday and I got back yesterday.
   the event it is about (`metadata.event_date`; a plan has `planned for`). An excerpt is dated by
   its conversation; the relative time phrases in it that can be resolved exactly are resolved
   under it, by the language pack's rules, without a model. Only the user's words are read for
-  them: a time the assistant's reply mentions is shown, but not resolved.
+  them: a time the assistant's reply mentions is shown, but not resolved. The reply begins at the
+  first line marked `assistant:`. A round stored before 2.0.0 whose user message has such a line
+  of its own (a pasted chat) is shown whole, with the times after that line not resolved: its text
+  does not tell the two apart, and a missing note is safer than a wrong date.
 - **Earlier statements.** Of extracted facts that say the same thing at different times (cosine
   0.8 or more, neither a dated event), the earlier ones are marked with the day of the latest.
   A value the write gate retired is not in the block at all; this mark covers a value that

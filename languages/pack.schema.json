@@ -293,7 +293,15 @@
         },
         "loose": {
           "default": [],
-          "description": "Words that make the time beside them no exact one (\"about\", \"around\", \"before\",\n\"after\"): \"around 3 May\" does not date an event on 3 May.",
+          "description": "Words that make the time beside them no exact one (\"about\", \"around\", \"before\",\n\"after\"): \"around 3 May\" does not date an event on 3 May.\nAfter a time such a word counts only when nothing follows it (\"3 May before lunch\" is on\n3 May). Accents may be left out in the user's text.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "loose_after": {
+          "default": [],
+          "description": "Words that make the time before them no exact one, whatever follows (\"3 mars environ\",\n\"március 3 után\").",
           "items": {
             "type": "string"
           },
@@ -567,6 +575,7 @@
         "last_weekday": [],
         "last_weekend": [],
         "loose": [],
+        "loose_after": [],
         "month_names": [],
         "months": [],
         "number_suffixes": [],

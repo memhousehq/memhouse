@@ -304,6 +304,8 @@ beside = [
 ]
 # Words that make the date beside them no exact one ("about", "before").
 loose = ["aproximadamente", "cerca", "volta", "quase", "antes", "depois", "após"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["aproximadamente"]
 ago = ["(?:há|faz)\\s+{num}\\s+{unit}", "{num}\\s+{unit}\\s+atrás"]
 # "o último mês", "os últimos três meses", "a semana passada"
 past = [
