@@ -864,6 +864,17 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         if done.is_none_or(|d| d.deleted != 0) || left != 2 || noted != 0 {
             problems.push(format!("a record that took the id of one found by {}: {left} of it and what is below it left (2), {noted} noted (0)", scope.as_str()));
         }
+        // The same if that one has gone in turn: what still names the id is not the request's either.
+        let gone_id = Uuid::new_v4();
+        let other = format!("{subject}:after");
+        let [held, free] = [(0, subject.clone()), (1, other.clone())]
+            .map(|(n, source)| record(&t, &other, MemoryKind::Semantic, words(&other, n), 0, |m| (m.source, m.metadata) = (source, from(gone_id))));
+        e.store.insert(&[held, free]).await?;
+        let done = e.store.erase_for(T, Erase::Record(gone_id), "dpo", &step).await?;
+        let (left, noted) = (ids_of(&e, &other).await?.len(), e.deletion_pending(T, d.id, 10).await?.len());
+        if done.is_none_or(|d| d.deleted != 0) || left != 2 || noted != 0 {
+            problems.push(format!("an id found by {} that no record has any more: {left} records that name it left (2), {noted} noted (0)", scope.as_str()));
+        }
         e.hold_release(T, hold.id, "counsel").await?;
     }
     // A writer may spell the id of a source in any form an id is read in.

@@ -1035,9 +1035,9 @@ pub trait Store: Send + Sync {
     /// `erase_tenant`, which in the same transaction adds what it removed to the request's
     /// count and notes under the request what a legal hold kept below it. A forget by id takes the
     /// record out of the store's own intake queue in that transaction too. Decided there as well:
-    /// `Erase::Pending` erases nothing once the note is gone, and `Erase::Record` nothing if the
-    /// record there does not match the request (it may be another one with the id the caller
-    /// found). An error, having erased
+    /// `Erase::Pending` erases nothing once the note is gone, and `Erase::Record` nothing if no
+    /// record with the id matches the request (it may be another one with the id the caller
+    /// found, or gone: who took it noted what was left below it). An error, having erased
     /// nothing, once the request is completed: what matches it now was written since, and an
     /// execution that comes late must not take it. None, having done nothing, from a store that has
     /// no such erasure: the caller then uses the plain one.
