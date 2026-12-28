@@ -815,6 +815,10 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let capital = |(n, link): (usize, serde_json::Value)| record(t, "listed", MemoryKind::Semantic, words("listed", 11 + n), 0, |m| m.metadata = link);
     e.store.insert(&links.into_iter().enumerate().map(capital).collect::<Vec<_>>()).await?;
     e.store.insert(&others).await?;
+    // A ledger row that says a hold kept the record is no erasure of it.
+    let kept_row = "INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor, detail) VALUES ($1, 'listed', $2, 'kept', 'bench', $3)";
+    let kept_detail = json!({ "request": Uuid::new_v4(), "root": Uuid::new_v4() });
+    sqlx::query(kept_row).bind(T).bind(near_id).bind(&kept_detail).execute(&mut c).await?;
     // Written before the upgrade: the trigger for later ones was not there.
     let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
     sqlx::query("ALTER TABLE mh_meta DISABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
@@ -922,6 +926,7 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let reused = record(t, "listed-late", MemoryKind::Semantic, words("listed", 19), 0, |m| m.metadata = from(later_id));
     let (promoted_id, reused_id) = (later.memory.id, reused.memory.id);
     e.store.insert(&[late, later, reused]).await?;
+    sqlx::query(kept_row).bind(T).bind(late_id).bind(&kept_detail).execute(&mut c).await?;
     let mut tx = c.begin().await?;
     let ids = json!([late_id, promoted_id, reused_id, Uuid::new_v4()]).to_string();
     sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(ids).execute(&mut *tx).await?;

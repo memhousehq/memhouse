@@ -280,11 +280,11 @@ BEGIN
   PERFORM set_config('memhouse.scope', 'service', true);
   INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
     SELECT m.tenant, root, m.id,
-           EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = m.id)
+           EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = m.id AND l.scope <> 'kept')
            OR NOT EXISTS (
              SELECT 1 FROM (SELECT mh_memory_links(m.metadata -> 'source_ids') UNION SELECT mh_memory_links(m.metadata -> 'promoted_from')) AS named(id)
               WHERE named.id = root
-                 OR EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = named.id AND l.xmin = pg_current_xact_id()::xid))
+                 OR EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = named.id AND l.scope <> 'kept' AND l.xmin = pg_current_xact_id()::xid))
       FROM jsonb_array_elements_text(NEW.value::jsonb) AS t(id) JOIN mh_memory m ON m.id = t.id::uuid
      WHERE m.tenant = of_tenant
      FOR KEY SHARE OF m
