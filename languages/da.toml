@@ -357,6 +357,14 @@ month_names = [
   "januar", "februar", "marts", "april", "maj", "juni", "juli", "august", "september", "oktober",
   "november", "december",
 ]
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["et par", "nogle", "nogle få", "flere", "adskillige"]
+# Words beside a date that do not change it.
+beside = ["i", "den", "det", "på", "løbet", "af", "året", "måned"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["cirka", "ca", "omkring", "omtrent", "næsten", "før", "efter", "inden"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["cirka", "ca", "omtrent"]
 ago = ["for\\s+{num}\\s+{unit}\\s+siden"]
 past = ["(?:sidste|seneste|forrige|forløbne|forgangne)\\s+(?:{num}\\s+)?{unit}"]
 # "sidste måned" and "sidste år" are the previous calendar month and year; "den seneste måned" is
