@@ -105,6 +105,12 @@ const COLS: &str = "m.id, m.tenant, m.subject, m.kind, m.status, m.content, m.se
     m.metadata, m.created_at, m.expires_at, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, \
     m.prov_agent, m.prov_user, m.policy_version, m.request_key, m.extractor, m.extractor_config, m.language, m.stale_since";
 
+/// A bound of a range as Postgres can hold it: its first time is 4714-11-24 BC, and an open start,
+/// or an end that nothing is before, lies before it.
+fn bound(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.max(DateTime::from_timestamp(-210_866_803_200, 0).unwrap_or(t))
+}
+
 fn vec_literal(v: &[f32]) -> String {
     let mut s = String::with_capacity(v.len() * 10 + 2);
     s.push('[');
@@ -1374,8 +1380,8 @@ fn bind_search<'a>(
         .bind(q.limit as i64)
         .bind(q.valid_at)
         .bind(&q.text)
-        .bind(q.windows.iter().map(|w| w.0).collect::<Vec<_>>())
-        .bind(q.windows.iter().map(|w| w.1).collect::<Vec<_>>())
+        .bind(q.windows.iter().map(|w| bound(w.0)).collect::<Vec<_>>())
+        .bind(q.windows.iter().map(|w| bound(w.1)).collect::<Vec<_>>())
         .bind(&q.scope.org)
         .bind(&q.scope.team)
         .bind(&q.scope.agent)
@@ -2788,6 +2794,7 @@ impl Store for PgStore {
              AND ($18::text[] IS NULL OR m.tags && $18) \
              AND ($19::timestamptz IS NULL OR (m.valid_from <= $19 AND (m.valid_to IS NULL OR m.valid_to > $19) AND (m.expires_at IS NULL OR m.expires_at > $19))) \
              AND (NOT $20::bool OR m.stale_since IS NULL) \
+             AND ($21::timestamptz IS NULL OR (m.occurred_at >= $21 AND m.occurred_at < $22)) \
              ORDER BY m.created_at DESC, m.id DESC LIMIT $5 OFFSET $6"
         ))
         .bind(&q.tenant)
@@ -2810,6 +2817,8 @@ impl Store for PgStore {
         .bind(&q.tags)
         .bind(q.live_at)
         .bind(q.fresh_only)
+        .bind(q.occurred.map(|r| bound(r.0)))
+        .bind(q.occurred.map(|r| bound(r.1)))
         .fetch_all(&mut *self.scoped(&q.tenant, q.subject.as_deref()).await?)
         .await?;
         rows.iter().map(row_to_memory).collect()
@@ -3055,6 +3064,7 @@ impl Store for PgStore {
              AND ($13::text IS NULL OR m.status <> 'expired' OR (m.metadata->'commitment'->>'expired_reason' = 'due' \
                   AND (m.metadata->'commitment'->>'expired_at') COLLATE \"C\" >= $13 AND coalesce(m.metadata->'commitment'->'unaccepted', 'false'::jsonb) <> 'true'::jsonb)) \
              AND ($14::text IS NULL OR (coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id) > ($14 COLLATE \"C\", $15::uuid)) \
+             AND ($16::timestamptz IS NULL OR (m.occurred_at >= $16 AND m.occurred_at < $17)) \
              ORDER BY coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id LIMIT $12"
         ))
         .bind(&q.tenant)
@@ -3072,6 +3082,8 @@ impl Store for PgStore {
         .bind(q.overdue_since.map(memhouse_core::commitment::stamp))
         .bind(q.after.as_ref().map(|(due, _)| due.clone()))
         .bind(q.after.as_ref().map(|(_, id)| *id))
+        .bind(q.occurred.map(|r| bound(r.0)))
+        .bind(q.occurred.map(|r| bound(r.1)))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_memory).collect()

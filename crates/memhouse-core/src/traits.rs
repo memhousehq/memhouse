@@ -1019,7 +1019,7 @@ pub trait Store: Send + Sync {
     /// A completion is not written while a record noted under the request (`deletion_pending`)
     /// is still there, held or not: the request stays as it is.
     /// A new request is ordered with the erasures under way: each has ended before it is stored, or
-    /// notes under it what it leaves. A new one keeps only those canaries whose record is still there.
+    /// notes under it what it leaves. So is a completion. A new one keeps only those canaries whose record is still there.
     async fn deletion_put(&self, _d: &crate::governance::DeletionRequest) -> anyhow::Result<()> {
         Ok(())
     }

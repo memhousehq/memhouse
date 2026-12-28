@@ -568,6 +568,12 @@ fn counted_condition(step: Option<&DeletionStep<'_>>, n: usize) -> String {
     )
 }
 
+/// Whether the request asked for the row `m` itself and it goes now (parameters as `counted_condition`).
+fn owed_condition(step: Option<&DeletionStep<'_>>, n: usize, respect_holds: bool) -> String {
+    let held = if respect_holds { format!(" AND NOT {HELD_SQL}") } else { String::new() };
+    format!("({}{held})", counted_condition(step, n))
+}
+
 /// The condition of a forget scope over the alias `m` (`$2` is the value).
 fn scope_condition(scope: ForgetScope) -> &'static str {
     match scope {
@@ -856,20 +862,29 @@ impl PgStore {
         // so does everything promoted from those in turn (a note promoted to a fact, the fact to
         // a procedure), with their cached vectors.
         let recurse = if promotions {
-            "UNION SELECT m.id FROM dep JOIN mh_memory m ON m.tenant = $1 AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? dep.id::text"
+            // One that the request asked for itself, and that goes here as a promotion of another, is
+            // followed like this one, with its facts: once it has gone, nothing else leads to them.
+            let owed = owed_condition(step, 3, respect_holds);
+            format!(
+                "UNION SELECT m.id, {owed} FROM dep JOIN mh_memory m ON m.tenant = $1 AND ((m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? dep.id::text) \
+                   OR (dep.owed AND m.metadata -> 'source_ids' ? dep.id::text))"
+            )
         } else {
-            ""
+            String::new()
         };
+        let dep =
+            format!("WITH RECURSIVE dep(id, owed) AS (SELECT m.id, {} FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse})", owed_condition(step, 3, respect_holds));
         // Locked first, and looked for again until there is no more: what is being written from one of
         // these holds a lock on it (`mh_memory_pending_ai`), and has committed when this one is given.
         let mut below: Vec<Uuid> = vec![];
         loop {
             let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
-                 SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) ORDER BY m.id FOR UPDATE"
+                "{dep} SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) ORDER BY m.id FOR UPDATE"
             )))
             .bind(tenant)
             .bind(&ids)
+            .bind(step_value)
+            .bind(step_request)
             .fetch_all(&mut *tx)
             .await?;
             if found.iter().all(|f| below.contains(f)) {
@@ -879,21 +894,19 @@ impl PgStore {
         }
         let keep_held = if respect_holds { format!("AND NOT {HELD_SQL}") } else { String::new() };
         let held_below: Vec<Uuid> = if respect_holds {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
-                 SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) AND {HELD_SQL}"
-            )))
-            .bind(tenant)
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("{dep} SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) AND {HELD_SQL}")))
+                .bind(tenant)
+                .bind(&ids)
+                .bind(step_value)
+                .bind(step_request)
+                .fetch_all(&mut *tx)
+                .await?
         } else {
             vec![]
         };
         let counts = counted_condition(step, 3);
         let dependents: Vec<(Uuid, String, Option<String>, serde_json::Value, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "WITH RECURSIVE dep(id) AS (SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse}) \
-             DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata, {counts}"
+            "{dep} DELETE FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) {keep_held} RETURNING m.id, m.content, m.alt_hash, m.metadata, {counts}"
         )))
         .bind(tenant)
         .bind(&ids)
@@ -909,6 +922,9 @@ impl PgStore {
         // then (see `hold_release`), but a row without its record could lead to another with its id.
         let held_below: Vec<Uuid> = held_below.into_iter().filter(|i| !removed.contains(i)).collect();
         let kept_held = !held_below.is_empty();
+        // A replay of the ledger knows of no request, and would not come past a promotion to its facts.
+        let owed: std::collections::HashSet<String> = dependents.iter().filter(|(.., counts)| *counts).map(|(d, ..)| d.to_string()).collect();
+        let past_promotions = dependents.iter().any(|(.., m, _)| m["source_ids"].as_array().is_some_and(|s| s.iter().any(|s| s.as_str().is_some_and(|s| owed.contains(s)))));
         if kept_held {
             sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false")
                 .bind(tenant)
@@ -971,7 +987,7 @@ impl PgStore {
         .bind(&read)
         .execute(&mut *tx)
         .await?;
-        Ok(Some(Deleted { subject, ids: removed, kept_held: kept_held || not_followed, counted }))
+        Ok(Some(Deleted { subject, ids: removed, kept_held: kept_held || not_followed || past_promotions, counted }))
     }
 
     /// Delete exactly one record and nothing it led to: how a ledger row of scope `record`
@@ -1871,6 +1887,12 @@ impl PgStore {
 
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        if d.status == DeletionStatus::Completed {
+            // Another erasure under way may be handing this request what it leaves (`mh_memory_pending_ad`),
+            // which nothing sees before that commits. One that starts later finds the request completed.
+            // Before the request's row is locked: an erasure for it locks that first, then the guard.
+            sqlx::query(HOLD_GUARD_EXCLUSIVE).bind(&d.tenant).execute(&mut *tx).await?;
+        }
         let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = $1)").bind(d.id).fetch_one(&mut *tx).await?;
         let new;
         let d = if known {

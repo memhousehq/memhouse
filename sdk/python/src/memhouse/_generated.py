@@ -1733,6 +1733,10 @@ class RecallRecord(_RecallRecordRequired, total=False):
     include_stale: bool
     kinds: Optional[List[MemoryKind]]
 
+    # The event-time range the request asked for (`occurred_from`, `occurred_to`).
+    occurred_from: Optional[str]
+    occurred_to: Optional[str]
+
     # Reranking was asked for and left out (`deadline` or `failed`): the returned records are
     # in fused order.
     rerank_skipped: Optional[str]
@@ -1781,7 +1785,18 @@ class RecallRequest(_RecallRequestRequired, total=False):
 
     # Only these kinds.
     kinds: Optional[List[MemoryKind]]
+
+    # `hybrid` (the default: meaning and words), `dense` (meaning only) or `keyword` (the words
+    # of the query only, for names and exact phrases).
     mode: Optional[RetrievalMode]
+
+    # Only memories whose event time (`occurred_at`) is at or after this time. A statement written
+    # without one has the time it was written; a conversation ingested without dates has none,
+    # and a range leaves it out.
+    occurred_from: Optional[str]
+
+    # Only memories whose event time is before this time (exclusive).
+    occurred_to: Optional[str]
 
     # Files the task at hand touches (repository paths). A procedure linked to one of them
     # matches the task whatever the query says (task-matched retrieval, MEM-02).

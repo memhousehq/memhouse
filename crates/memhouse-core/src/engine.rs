@@ -637,7 +637,10 @@ impl Engine {
             let reader = crate::preference::Reader { scope: &oq.scope, denied_labels: &oq.denied_labels, shared_agents: &oq.shared_agents, include_stale: oq.include_stale };
             let effective = self.effective_preferences(&oq.tenant, &oq.subject, None, &reader).await?;
             *statements += 1;
-            crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), false, overridden);
+            let asked_for = |m: &Memory| {
+                req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x))) && req.occurred_range().is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b))
+            };
+            crate::preference::apply_overrides(&mut hits, &effective, asked_for, false, overridden);
         }
         Ok(hits)
     }
@@ -1287,6 +1290,12 @@ impl Engine {
         let use_rerank = req.rerank.unwrap_or(self.cfg.rerank.enabled) && self.reranker.is_some();
         let now = req.reference_time.or(req.as_of).unwrap_or_else(Utc::now);
         let scope = req.scope.clone().unwrap_or_default();
+        // A range the caller gives is a filter on every probe, inside the statement; the windows
+        // read from the question are only a boost, and add nothing once the range is known.
+        let range = req.occurred_range();
+        anyhow::ensure!(req.occurred_from.zip(req.occurred_to).is_none_or(|(a, b)| a < b), error::invalid("occurred_from must be before occurred_to"));
+        // For what a recall adds beside its search: working notes, preferences, commitments.
+        let in_range = |m: &Memory| range.is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b));
         // MEM-01: inside a session, the session's working memory comes first, from the session
         // cache. A recall of working memory alone is answered from it entirely (PERF-05).
         let session_first = scope.session.clone().filter(|s| {
@@ -1306,7 +1315,7 @@ impl Engine {
         let plan = if let Some(lang) = lang {
             let mut p = query::analyze_detected(&lang, &req.query, now);
             // A probe with no weight is not run at all.
-            if rank.window_weight <= 0.0 {
+            if rank.window_weight <= 0.0 || range.is_some() {
                 p.windows.clear();
             }
             if rank.subquery_weight <= 0.0 {
@@ -1359,6 +1368,7 @@ impl Engine {
                         && m.valid_to.is_none_or(|t| t > now_valid)
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
                         && (include_stale || m.stale_since.is_none())
+                        && in_range(m)
                 };
                 let mut mine: Vec<Memory> = items.into_iter().filter(visible).collect();
                 let mut statements = usize::from(loaded);
@@ -1383,6 +1393,7 @@ impl Engine {
                             // Stale notes are left out by the statement too, or the newest
                             // of them would use up its limit (TPL-04).
                             fresh_only: !include_stale,
+                            occurred: range,
                             ..Default::default()
                         };
                         // Every filter is in the statement, before its limit: however many
@@ -1418,7 +1429,7 @@ impl Engine {
             rrf_k: rank.rrf_k,
             keyword_weight: rank.keyword_weight,
             vector_weight: rank.vector_weight,
-            windows: vec![],
+            windows: range.into_iter().collect(),
             scope: scope.clone(),
             include_candidates: req.include_candidates,
             shared_agents: ctx.shared_agents.clone(),
@@ -1707,7 +1718,8 @@ impl Engine {
             let reader = crate::preference::Reader { scope: &scope, denied_labels: &ctx.denied_labels, shared_agents: &ctx.shared_agents, include_stale };
             let effective = within(*deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
             statements += 1;
-            crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), req.exact.is_some(), &mut overridden);
+            let tagged = |m: &Memory| req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)));
+            crate::preference::apply_overrides(&mut hits, &effective, |m| tagged(m) && in_range(m), req.exact.is_some(), &mut overridden);
         }
         if !session_hits.is_empty() {
             // A mixed recall keeps at least half its places for ranked memories.
@@ -1754,6 +1766,7 @@ impl Engine {
                 subject: Some(subject.clone()),
                 statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired],
                 overdue_since: Some(present - chrono::Duration::days(crate::commitment::OVERDUE_RECALL_DAYS)),
+                occurred: range,
                 limit: 100,
                 ..Default::default()
             };
@@ -1769,6 +1782,7 @@ impl Engine {
                         && scope.sees(&m.scope, m.kind, &ctx.shared_agents)
                         && (include_stale || m.stale_since.is_none())
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
+                        && in_range(m)
                         && match crate::commitment::state(m) {
                             // Neither is a wording that no review put in use.
                             Some(crate::commitment::CommitmentState::Open) => {
@@ -1935,6 +1949,8 @@ impl Engine {
                 reranked,
                 rerank_skipped: rerank_skipped.map(String::from),
                 windows: plan.as_ref().map(|p| p.windows.clone()).unwrap_or_default(),
+                occurred_from: req.occurred_from,
+                occurred_to: req.occurred_to,
                 returned: hits
                     .iter()
                     .enumerate()
@@ -2488,6 +2504,7 @@ impl Engine {
                 tags: None,
                 live_at: None,
                 fresh_only: false,
+                occurred: None,
             })
             .await
     }
@@ -2526,6 +2543,7 @@ impl Engine {
             tags: None,
             live_at: None,
             fresh_only: false,
+            occurred: None,
         };
         let mut items = self.store.list(&q).await?;
         let next_cursor = if items.len() > limit {
