@@ -2979,6 +2979,7 @@ impl Store for PgStore {
              AND ($13::text IS NULL OR m.status <> 'expired' OR (m.metadata->'commitment'->>'expired_reason' = 'due' \
                   AND (m.metadata->'commitment'->>'expired_at') COLLATE \"C\" >= $13 AND coalesce(m.metadata->'commitment'->'unaccepted', 'false'::jsonb) <> 'true'::jsonb)) \
              AND ($14::text IS NULL OR (coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id) > ($14 COLLATE \"C\", $15::uuid)) \
+             AND ($16::timestamptz IS NULL OR (m.occurred_at >= $16 AND m.occurred_at < $17)) \
              ORDER BY coalesce(m.metadata->'commitment'->>'due_at', '') COLLATE \"C\", m.id LIMIT $12"
         ))
         .bind(&q.tenant)
@@ -2996,6 +2997,8 @@ impl Store for PgStore {
         .bind(q.overdue_since.map(memhouse_core::commitment::stamp))
         .bind(q.after.as_ref().map(|(due, _)| due.clone()))
         .bind(q.after.as_ref().map(|(_, id)| *id))
+        .bind(q.occurred.map(|r| r.0))
+        .bind(q.occurred.map(|r| r.1))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_memory).collect()

@@ -1765,6 +1765,7 @@ impl Engine {
                 subject: Some(subject.clone()),
                 statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired],
                 overdue_since: Some(present - chrono::Duration::days(crate::commitment::OVERDUE_RECALL_DAYS)),
+                occurred: range,
                 limit: 100,
                 ..Default::default()
             };

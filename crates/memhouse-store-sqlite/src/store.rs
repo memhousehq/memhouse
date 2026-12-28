@@ -1027,6 +1027,7 @@ impl Store for SqliteStore {
                  AND (?13 IS NULL OR m.status <> 'expired' OR (json_extract(m.metadata, '$.commitment.expired_reason') = 'due' \
                       AND json_extract(m.metadata, '$.commitment.expired_at') >= ?13 AND coalesce(json_type(m.metadata, '$.commitment.unaccepted'), 'false') <> 'true')) \
                  AND (?14 IS NULL OR (coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id) > (?14, ?15)) \
+                 AND (?16 IS NULL OR (m.occurred_at >= ?16 AND m.occurred_at < ?17)) \
                  ORDER BY coalesce(json_extract(m.metadata, '$.commitment.due_at'), ''), m.id LIMIT ?12"
             ),
             params![
@@ -1045,6 +1046,8 @@ impl Store for SqliteStore {
                 q.overdue_since.map(memhouse_core::commitment::stamp),
                 q.after.as_ref().map(|(due, _)| due.clone()),
                 q.after.as_ref().map(|(_, id)| id.to_string()),
+                q.occurred.map(|r| us(r.0)),
+                q.occurred.map(|r| us(r.1)),
             ],
             memory_of,
         )

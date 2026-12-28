@@ -541,9 +541,11 @@ not with results published for GPT-4o. A run extracts the sessions of
 its own conversations and no others, also when another run shares its database, so no other run's
 sessions are sent with your sign-in. (A MemHouse server on that database takes any session from the
 queue: with `--database-url`, name a database that no server uses.) Answers of the same model share
-the extraction's hourly cap and its queue. An item with sessions still not extracted when none has
-finished for an hour (on a plan, seven) ends the run with an error and is not scored; the same
-command goes on from the sessions already extracted. With `--search-first` the report says how many answers were given
+the extraction's hourly cap and its queue. An item with a session that could not be
+extracted, or with some still waiting when none has finished for an hour (on a plan, seven), ends
+the run with an error and is not scored; the same command goes on from the sessions already
+extracted. Without `--plan-calls-per-hour` the extraction keeps the cap of your configuration
+(`max_calls_per_hour`), and a configured large model (`[enrich] escalate`) is not used. With `--search-first` the report says how many answers were given
 without a search having run.
 
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**

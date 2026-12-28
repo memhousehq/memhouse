@@ -1214,15 +1214,17 @@ impl RecallRequest {
 fn whole_us(t: DateTime<Utc>) -> DateTime<Utc> {
     let cut = DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap_or(t);
     if cut < t {
-        cut + chrono::Duration::microseconds(1)
+        // Past the last time there is, the end stays open.
+        cut.checked_add_signed(chrono::Duration::microseconds(1)).unwrap_or(LATEST)
     } else {
         cut
     }
 }
 
-/// The open ends of an event-time range: bounds both stores can hold as microseconds.
-const EARLIEST: DateTime<Utc> = DateTime::from_timestamp(-62_135_596_800, 0).unwrap(); // 0001-01-01
-const LATEST: DateTime<Utc> = DateTime::from_timestamp(253_402_300_799, 0).unwrap(); // 9999-12-31
+/// The open ends of an event-time range: the first time Postgres can hold (4714-11-24 BC) and the
+/// last one there is.
+const EARLIEST: DateTime<Utc> = DateTime::from_timestamp(-210_866_803_200, 0).unwrap();
+const LATEST: DateTime<Utc> = DateTime::<Utc>::MAX_UTC;
 
 /// An exact structured-record query inside a recall (HYB-02, HYB-03).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

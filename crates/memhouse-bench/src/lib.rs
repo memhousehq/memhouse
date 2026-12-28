@@ -227,10 +227,12 @@ pub struct RunArgs {
     /// Environment variable holding the LLM API key
     #[arg(long, default_value = "OPENAI_API_KEY")]
     pub llm_key_env: String,
-    /// With --llm-provider chatgpt: calls an hour for each model, so a run leaves you some of
-    /// your plan's limits (0 = no cap)
-    #[arg(long, default_value_t = 300)]
-    pub plan_calls_per_hour: usize,
+    /// Calls an hour for each model on a ChatGPT plan, so a run leaves you some of your plan's
+    /// limits (0 = no cap). Default: 300 for answers and judgements; for extraction
+    /// `[enrich.llm.subscription] max_calls_per_hour`, which then also holds for answers of the
+    /// same model
+    #[arg(long)]
+    pub plan_calls_per_hour: Option<usize>,
     /// Answer-model price in USD per million tokens, "prompt,completion" (used when the provider
     /// reports no cost; OpenRouter reports it)
     #[arg(long)]
@@ -367,6 +369,18 @@ fn choose_enrich_provider(llm: &mut LlmConfig, provider: &str) {
     llm.provider = provider.to_string();
     // The default body addition is OpenRouter's, and the plan's route refuses a field it does not know.
     llm.extra = if on_plan(llm) { None } else { memhouse_core::config::EnrichConfig::default().llm.extra };
+}
+
+/// Extraction on the plan, and nowhere else: a configured large tier would send sessions the small
+/// model is unsure of to its API. The configured hourly cap stands unless the run names another.
+fn extract_on_plan_alone(enrich: &mut memhouse_core::config::EnrichConfig, calls_per_hour: Option<usize>) {
+    if enrich.escalate {
+        eprintln!("The run extracts on the ChatGPT plan alone: [enrich] escalate is off for it");
+        enrich.escalate = false;
+    }
+    if let Some(n) = calls_per_hour {
+        enrich.llm.subscription.max_calls_per_hour = n;
+    }
 }
 
 /// Create (if needed) a dedicated benchmark database next to the user's one, so benchmark data
@@ -598,7 +612,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         }
         if on_plan(&cfg.enrich.llm) {
             anyhow::ensure!(args.enrich_large_model.is_none(), "extraction on a ChatGPT plan goes without --enrich-large-model, which asks an API");
-            cfg.enrich.llm.subscription.max_calls_per_hour = args.plan_calls_per_hour;
+            extract_on_plan_alone(&mut cfg.enrich, args.plan_calls_per_hour);
         }
         cfg.enrich.workers = args.enrich_workers;
         cfg.enrich.max_cost_usd = args.enrich_max_cost_usd;
@@ -709,7 +723,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
         let (answer, judge) = if args.llm_provider == memhouse_core::harness::CHATGPT {
             let plan = |model: &str| {
                 let mut c = mk(model, 0);
-                c.subscription.max_calls_per_hour = args.plan_calls_per_hour;
+                c.subscription.max_calls_per_hour = args.plan_calls_per_hour.unwrap_or(300);
                 c.subscription.timeout_secs = 280;
                 let r = reader::Reader::plan(&c)?;
                 anyhow::Ok(match &extractor {
@@ -1070,6 +1084,13 @@ mod tests {
         assert_eq!(cfg.enrich.llm.extra, default);
         choose_enrich_provider(&mut cfg.enrich.llm, "chatgpt");
         assert!(on_plan(&cfg.enrich.llm) && cfg.enrich.llm.extra.is_none());
+        // No second model behind an API, and the configured cap unless the run names one.
+        cfg.enrich.escalate = true;
+        cfg.enrich.llm.subscription.max_calls_per_hour = 20;
+        extract_on_plan_alone(&mut cfg.enrich, None);
+        assert_eq!((cfg.enrich.escalate, cfg.enrich.llm.subscription.max_calls_per_hour), (false, 20));
+        extract_on_plan_alone(&mut cfg.enrich, Some(0));
+        assert_eq!(cfg.enrich.llm.subscription.max_calls_per_hour, 0);
         // Asked for by name, an API endpoint is used even if the configuration names the plan.
         choose_enrich_provider(&mut cfg.enrich.llm, "openai");
         assert!(!on_plan(&cfg.enrich.llm) && cfg.enrich.llm.extra == default);

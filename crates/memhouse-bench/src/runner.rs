@@ -211,27 +211,37 @@ impl Extraction {
         Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, moved: Arc::new(Mutex::new(Instant::now())) }
     }
 
-    /// Waits until no session of `subject` is left. One that is left when nothing has moved for
-    /// `patience` ends the item with an error: without its facts the item is not what the run measures.
-    async fn finished(&self, engine: &Engine, subject: &str) -> anyhow::Result<memhouse_core::types::EnrichStatus> {
-        let tenant = Some(engine.cfg.memory.tenant.clone());
+    /// Waits until every session of `subject` is extracted. Without the facts of all of them an item
+    /// is not what the run measures, so a session that failed, or that is left when nothing has
+    /// moved for `patience`, ends the item with an error.
+    async fn finished(&self, engine: &Engine, subject: &str) -> anyhow::Result<()> {
         let started = Instant::now();
         let mut left = i64::MAX;
         loop {
-            let st = engine.enrich_wait(tenant.clone(), subject, self.patience.min(std::time::Duration::from_secs(5))).await?;
-            let now = st.pending + st.running;
+            let st = engine.store.enrich_status(&engine.cfg.memory.tenant, Some(subject)).await?;
+            anyhow::ensure!(
+                st.failed == 0,
+                "{} sessions could not be extracted (memhouse's log says why): the item is not scored. The same command goes on from the sessions already extracted",
+                st.failed
+            );
+            // One that a budget or a quota put back is not extracted either.
+            let now = st.pending + st.running + st.deferred;
+            let moved = {
+                let mut moved = self.moved.lock().unwrap();
+                if now < left {
+                    (left, *moved) = (now, Instant::now());
+                }
+                *moved
+            };
             if now == 0 {
-                return Ok(st);
-            }
-            let mut moved = self.moved.lock().unwrap();
-            if now < left {
-                (left, *moved) = (now, Instant::now());
+                return Ok(());
             }
             anyhow::ensure!(
-                started.max(*moved).elapsed() < self.patience,
+                started.max(moved).elapsed() < self.patience,
                 "{now} sessions still wait for extraction and none has finished for {} minutes: the item is not scored. The same command goes on from the sessions already extracted",
                 self.patience.as_secs() / 60
             );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 }
@@ -606,13 +616,14 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
             during = Some(r.took_ms);
         }
         let t1 = Instant::now();
-        let st = tokio::select! {
-            st = extraction.finished(engine, subject) => st?,
+        tokio::select! {
+            done = extraction.finished(engine, subject) => done?,
             _ = spec.stop.wait() => anyhow::bail!("the run stopped at another item"),
         };
         let jobs = engine.store.enrich_outcomes(of, subject).await?;
         let facts = jobs.iter().map(|j| j.facts).sum();
-        Some(ItemEnrich { jobs, failed: st.failed, wait_ms: t1.elapsed().as_secs_f64() * 1000.0, recall_during_ms: during, pending_at_recall: pending, facts })
+        // A session that failed ended the item above.
+        Some(ItemEnrich { jobs, failed: 0, wait_ms: t1.elapsed().as_secs_f64() * 1000.0, recall_during_ms: during, pending_at_recall: pending, facts })
     } else {
         None
     };
@@ -1391,10 +1402,27 @@ mod tests {
         let chat = memhouse_conformance::fakes::PricedChat::extractor("stub:extractor", 10, 10, (0.5, 1.5));
         let e = extracting(chat.clone()).await;
         let spec = RunSpec { consolidate: None, keep: true, enrich: Some(Extraction::new(8, std::time::Duration::from_secs(60))), ..paired(None, None) };
+        let begun = Instant::now();
         let done = run_item(&e, &spec, conversation(6)).await.unwrap().enrich.unwrap();
         assert!(done.jobs.len() == 1 && done.facts > 0 && done.failed == 0, "{done:?}");
         // The other run's session waits for its own model and sign-in.
         assert_eq!((chat.calls(), left(&e, "bench:other:conv").await, left(&e, "bench:r:conv").await), (1, 1, 0));
+        // An item's last session is progress too, for the items that wait for a turn.
+        let of = spec.enrich.unwrap();
+        *of.moved.lock().unwrap() = begun;
+        of.finished(&e, "bench:r:conv").await.unwrap();
+        assert!(*of.moved.lock().unwrap() > begun);
+    }
+
+    #[tokio::test]
+    async fn an_item_with_a_session_that_failed_is_not_scored() {
+        let mut e = extracting(memhouse_conformance::fakes::PricedChat::new("stub:broken", 1, 1, (0.5, 1.5), |_| anyhow::bail!("no answer"))).await;
+        let mut cfg = (*e.cfg).clone();
+        cfg.enrich.max_attempts = 1;
+        e.cfg = Arc::new(cfg);
+        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_secs(60))), ..paired(None, None) };
+        let err = run_item(&e, &spec, conversation(6)).await.unwrap_err();
+        assert!(err.to_string().contains("1 sessions could not be extracted"), "{err:#}");
     }
 
     /// Without its facts an item is not what the run measures: it is not asked, and the run fails.

@@ -1192,6 +1192,9 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let unlinked = ids(store.commitments(&q(&|q| q.unlinked = true)).await?);
             let due = ids(store.commitments(&q(&|q| q.due_before = Some(now))).await?);
             let one = ids(store.commitments(&q(&|q| q.limit = 1)).await?);
+            // The start is in the range, the end is not: records 1 and 2, not 3.
+            let ms = |n| now + chrono::Duration::milliseconds(n);
+            let ranged = ids(store.commitments(&q(&|q| q.occurred = Some((ms(1), ms(3))))).await?);
             let other_tenant = ids(store.commitments(&CommitmentQuery { tenant: format!("{tenant}-other"), ..q(&|_| {}) }).await?);
             // Page by page, each from where the one before ended: every record once, in order.
             let mut paged = vec![];
@@ -1213,6 +1216,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && unlinked == [id(2)]
                 && due == [id(1), id(2)]
                 && one == [id(1)]
+                && ranged == [id(1), id(0)]
                 && paged == all
                 && other_tenant.is_empty();
 
