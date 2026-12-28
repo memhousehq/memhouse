@@ -4346,7 +4346,7 @@ hosted checks; what changed:
     `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records. Lite has the table too,
     and `memhouse migrate` carries it, so a forget repeated on the target still reaches those records.
     The lists go in one transaction with the schema version, and a list that a process of an earlier
-    version still writes is taken into the table by a trigger. A record that may be another one with the
+    version still writes is taken into the table by a trigger, by the same rule. A record that may be another one with the
     same id is marked `undecided` there: it is not erased with the root, and holds back the certificate. A hold's release now waits for an
     erasure under way, as its placing did. A record derived or promoted from a noted one comes under
     the same notes when it is written: another erasure may take the noted record, and its note, while a
