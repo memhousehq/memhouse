@@ -610,6 +610,7 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         // one is nothing the request reached.
         if scope == "source" {
             reused_id(&e, &t, &mut problems).await?;
+            named_id_comes_back(&e, &t, &mut problems).await?;
             match_below_a_match(&e, &t, &mut problems).await?;
         }
         // One of the two holds is released: what the other keeps stays, and the request with it.
@@ -1001,6 +1002,37 @@ async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow
             "another record under the id of one that was noted and had gone: there {}, {} records left (1), the request {:?} with {} deleted (completed, 2)",
             left.contains(&own_id),
             left.len(),
+            state.status,
+            state.deleted
+        ));
+    }
+    Ok(())
+}
+
+/// A forget by id asks for whatever has that id: while its request is open, because a hold keeps what
+/// was promoted from the record, an import that brings the id back brings nothing back for good.
+async fn named_id_comes_back(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let subject = "below:back";
+    let top = record(t, subject, MemoryKind::Episodic, words("back", 0), 0, |_| {});
+    let below = record(t, subject, MemoryKind::Semantic, words("back", 1), 0, |m| {
+        (m.source, m.metadata) = ("back-matter".into(), json!({ "promoted_from": [top.memory.id.to_string()] }));
+    });
+    let (top_id, below_id, again) = (top.memory.id, below.memory.id, record(t, subject, MemoryKind::Episodic, words("back", 0), 0, |m| m.id = top.memory.id));
+    e.store.insert(&[top, below]).await?;
+    let hold = e.hold_place(T, "source", "back-matter", "matter 2026-64", "counsel").await?;
+    let Some(request) = e.forget_by(forget(|r| r.id = Some(top_id))).await?.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    let first = ids_of(e, subject).await?;
+    e.store.insert(&[again]).await?;
+    e.resume_deletions(T).await?;
+    let (second, open) = (ids_of(e, subject).await?, e.deletion(T, request).await?);
+    e.hold_release(T, hold.id, "counsel").await?;
+    let (left, state) = (ids_of(e, subject).await?.len(), e.deletion(T, request).await?);
+    let held = HashSet::from([below_id]);
+    if first != held || second != held || open.status != DeletionStatus::Held || left != 0 || (state.status, state.deleted) != (DeletionStatus::Completed, 1) {
+        problems.push(format!(
+            "a record imported again under the id that an open request names: it went {}, the request was {:?}; after the hold {left} records left (0), {:?} with {} deleted (completed, 1)",
+            !second.contains(&top_id),
+            open.status,
             state.status,
             state.deleted
         ));
