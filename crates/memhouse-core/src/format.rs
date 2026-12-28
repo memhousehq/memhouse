@@ -464,7 +464,7 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
 
 /// Writes the ids a record names as its sources the way the stores write ids. A cascade looks for
 /// them as text, so one in capitals would not be found (GOV-09).
-fn canonical_links(metadata: &mut serde_json::Value) {
+pub(crate) fn canonical_links(metadata: &mut serde_json::Value) {
     for key in ["source_ids", "promoted_from"] {
         let Some(link) = metadata.get_mut(key) else { continue };
         // (A cascade on Postgres also follows the keys of an object.)
