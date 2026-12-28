@@ -290,9 +290,9 @@ END $$;
 pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- The lists of earlier versions: `state.deletion.kept.<tenant>.<root id>`, a JSON array of ids.
 -- An id outlived its record there, so another record may have it by now. Known to be the one that was
--- kept is a record that was itself never erased and names what it came from: the root, or another id
--- of the list. Any other may be another record, and an erasure can't be undone: it is taken over as
--- `undecided`. (Also one that names a record the ledger has as erased, with the root or later: the
+-- kept is a record that was itself never erased and names the root, and what was promoted from such a
+-- one. (Another id of the list says nothing by itself: it may be another record's by now, or have gone.)
+-- Any other may be another record, and an erasure can't be undone: it is taken over as `undecided`. (Also one that names a record the ledger has as erased, with the root or later: the
 -- ledger does not say by which of the forgets, and one transaction may hold several.) No erasure follows such a
 -- row, no request for the root is completed over it, and it is named at every start, until an
 -- operator has looked. (The records are locked: one that is being deleted meanwhile is waited for,
@@ -319,14 +319,13 @@ INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
          EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = k.tenant AND l.memory_id = k.memory_id)
          OR NOT EXISTS (
            SELECT 1 FROM (SELECT mh_memory_links(m.metadata -> 'source_ids') UNION SELECT mh_memory_links(m.metadata -> 'promoted_from')) AS named(id)
-            WHERE named.id = k.root_id
-               OR EXISTS (SELECT 1 FROM k o WHERE o.tenant = k.tenant AND o.root_id = k.root_id AND o.memory_id <> k.memory_id AND o.memory_id = named.id))
+            WHERE named.id = k.root_id)
     FROM k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id
   FOR UPDATE OF m
   ON CONFLICT (root_id, memory_id) DO NOTHING;
 DELETE FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.';
--- What was promoted from a kept record after the list was written, as `mh_memory_pending_ai` does
--- from now on: as undecided as the least doubtful way that leads to it. (Again until nothing is found:
+-- What was promoted from a kept record, in the list or after it was written, as `mh_memory_pending_ai`
+-- does from now on: as undecided as the least doubtful way that leads to it. (Again until nothing is found:
 -- one that was being written has committed when its source is locked.)
 DO $$
 BEGIN
@@ -337,10 +336,12 @@ WITH RECURSIVE below(tenant, root_id, memory_id, undecided) AS (
   SELECT b.tenant, b.root_id, m.id, b.undecided FROM below b
     JOIN mh_memory m ON m.tenant = b.tenant AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.memory_id::text)
 INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
-  SELECT b.tenant, b.root_id, m.id, b.undecided FROM below b JOIN mh_memory m ON m.tenant = b.tenant AND m.id = b.memory_id
-   WHERE m.id <> b.root_id ORDER BY b.undecided
+  SELECT b.tenant, b.root_id, m.id, b.undecided
+    FROM (SELECT tenant, root_id, memory_id, bool_and(undecided) AS undecided FROM below GROUP BY tenant, root_id, memory_id) b
+    JOIN mh_memory m ON m.tenant = b.tenant AND m.id = b.memory_id
+   WHERE m.id <> b.root_id
   FOR UPDATE OF m
-  ON CONFLICT (root_id, memory_id) DO NOTHING;
+  ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false WHERE mh_deletion_kept.undecided AND NOT EXCLUDED.undecided;
     EXIT WHEN NOT FOUND;
   END LOOP;
 END $$;
