@@ -574,9 +574,13 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
         }
     }
     let (rewritten, unread) = told?;
-    // A date that does not stand, in a form or a language the text is not read in.
-    if let Some(year) = refused.map(|g| g.start.format("%Y").to_string()) {
-        if unread.contains(&year) && !sources.iter().any(|i| words_of(*i).contains(&year)) {
+    // A date that does not stand, in a form or a language the text is not read in: its year and,
+    // for a day, its number, where the user said no such year or no such number.
+    if let Some(g) = refused {
+        let has = |text: &str, n: u32| text.split(|c: char| !c.is_ascii_digit()).any(|w| w.parse() == Ok(n));
+        let said = |n: u32| sources.iter().any(|i| has(words_of(*i), n));
+        let (year, day) = (chrono::Datelike::year(&g.start) as u32, (g.start == g.end).then(|| chrono::Datelike::day(&g.start)));
+        if has(&unread, year) && (!said(year) || day.is_some_and(|d| has(&unread, d) && !said(d))) {
             return None;
         }
     }
@@ -1367,7 +1371,9 @@ mod tests {
         // Another language: the words are read by its pack, the text is not, so a date that
         // does not stand takes the fact with it.
         let f = extracted("Der Nutzer kaufte am 24. Mai 2023 einen Hund.", "event", "", "2023-05-24");
-        assert_eq!(run("Ich habe einen Hund", f), None);
+        assert_eq!(run("Ich habe einen Hund", f.clone()), None);
+        // The year alone, said of something else, does not bear out the day.
+        assert_eq!(run("Ich habe einen Hund, und 2023 war ein gutes Jahr", f), None);
         // Without a time it was said, an event has no date, and a plan keeps its own.
         let r = [round("user: We go on 2 August 2023", None)];
         let day = |kind: &str| settle(&extracted("x", kind, "on 2 August 2023", "2023-08-02"), &r, None, |_| langs.default_pack()).unwrap().event;
