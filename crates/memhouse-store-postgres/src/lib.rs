@@ -105,9 +105,9 @@ const COLS: &str = "m.id, m.tenant, m.subject, m.kind, m.status, m.content, m.se
     m.metadata, m.created_at, m.expires_at, m.scope_org, m.scope_team, m.scope_agent, m.scope_user, m.scope_session, \
     m.prov_agent, m.prov_user, m.policy_version, m.request_key, m.extractor, m.extractor_config, m.language, m.stale_since";
 
-/// The start of a range as Postgres can hold it: its first time is 4714-11-24 BC, and an open
-/// start lies before it.
-fn start(t: DateTime<Utc>) -> DateTime<Utc> {
+/// A bound of a range as Postgres can hold it: its first time is 4714-11-24 BC, and an open start,
+/// or an end that nothing is before, lies before it.
+fn bound(t: DateTime<Utc>) -> DateTime<Utc> {
     t.max(DateTime::from_timestamp(-210_866_803_200, 0).unwrap_or(t))
 }
 
@@ -1279,8 +1279,8 @@ fn bind_search<'a>(
         .bind(q.limit as i64)
         .bind(q.valid_at)
         .bind(&q.text)
-        .bind(q.windows.iter().map(|w| start(w.0)).collect::<Vec<_>>())
-        .bind(q.windows.iter().map(|w| w.1).collect::<Vec<_>>())
+        .bind(q.windows.iter().map(|w| bound(w.0)).collect::<Vec<_>>())
+        .bind(q.windows.iter().map(|w| bound(w.1)).collect::<Vec<_>>())
         .bind(&q.scope.org)
         .bind(&q.scope.team)
         .bind(&q.scope.agent)
@@ -2710,8 +2710,8 @@ impl Store for PgStore {
         .bind(&q.tags)
         .bind(q.live_at)
         .bind(q.fresh_only)
-        .bind(q.occurred.map(|r| start(r.0)))
-        .bind(q.occurred.map(|r| r.1))
+        .bind(q.occurred.map(|r| bound(r.0)))
+        .bind(q.occurred.map(|r| bound(r.1)))
         .fetch_all(&mut *self.scoped(&q.tenant, q.subject.as_deref()).await?)
         .await?;
         rows.iter().map(row_to_memory).collect()
@@ -3003,8 +3003,8 @@ impl Store for PgStore {
         .bind(q.overdue_since.map(memhouse_core::commitment::stamp))
         .bind(q.after.as_ref().map(|(due, _)| due.clone()))
         .bind(q.after.as_ref().map(|(_, id)| *id))
-        .bind(q.occurred.map(|r| start(r.0)))
-        .bind(q.occurred.map(|r| r.1))
+        .bind(q.occurred.map(|r| bound(r.0)))
+        .bind(q.occurred.map(|r| bound(r.1)))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_memory).collect()

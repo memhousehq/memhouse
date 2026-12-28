@@ -540,7 +540,8 @@ your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provide
 not with results published for GPT-4o. A run extracts the sessions of
 its own conversations and no others, also when another run shares its database, so no other run's
 sessions are sent with your sign-in. (A MemHouse server on that database takes any session from the
-queue: with `--database-url`, name a database that no server uses.) Answers of the same model share
+queue, and so does a benchmark run of a MemHouse version without `--enrich-provider`: start neither on the
+run's database while it extracts. With `--database-url`, name a database that no server uses.) Answers of the same model share
 the extraction's hourly cap and its queue. An item with a session that could not be
 extracted, or with some still waiting when none has finished for an hour (on a plan, seven), ends
 the run with an error and is not scored. The command given again is a new run, with nothing of the

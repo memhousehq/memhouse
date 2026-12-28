@@ -391,7 +391,9 @@ async fn a_tool_call_and_its_answer_go_through_the_plan() {
     (other.subject, other.access_token) = (Some("user-2".into()), Some("access-2".into()));
     f.account().save(&other).unwrap();
     let refused = chat.converse(&messages, &tools, crate::ToolCalls::No, &account).await.err().unwrap();
-    assert!(refused.to_string().contains("account was changed during a conversation"), "{refused:#}");
+    assert!(refused.is::<AccountChanged>(), "{refused:#}");
+    // Nor is what was answered under it, when that is to be judged.
+    assert!(chat.chat_as("judge", "Two ferns.", &account).await.unwrap_err().is::<AccountChanged>());
     let sent: Vec<Value> = f.requests().iter().map(|r| serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()).collect();
     assert_eq!(sent.len(), 2);
     assert_eq!((&sent[0]["instructions"], &sent[0]["store"], &sent[0]["tool_choice"]), (&json!("rules"), &json!(false), &json!("required")));

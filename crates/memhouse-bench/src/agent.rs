@@ -71,6 +71,10 @@ pub struct Search<'a> {
     pub subject: &'a str,
     pub reference_time: Option<chrono::DateTime<chrono::Utc>>,
     pub rerank: bool,
+    /// Asked before each turn and each search.
+    pub stop: &'a crate::runner::Stop,
+    /// Whose plan the conversation is on ([`Reader::converse`]).
+    pub account: &'a memhouse_models::chatgpt::ConversationAccount,
 }
 
 /// The MCP `recall` tool as a chat-completions tool, with the arguments offered here.
@@ -173,7 +177,6 @@ pub async fn ask(
     mut charge: impl FnMut(&LlmUsage) -> anyhow::Result<()>,
 ) -> anyhow::Result<(Asked, Option<String>)> {
     let tools = recall_tool();
-    let account = Default::default();
     let mut messages = vec![json!({"role": "system", "content": format!("{system}\n\n{}", pack::SEARCH_INSTRUCTIONS)}), json!({"role": "user", "content": user})];
     let mut asked = Asked { text: String::new(), usage: LlmUsage::default(), turns: vec![], searches: vec![], search_ms: 0.0 };
     let mut degraded = None;
@@ -183,7 +186,8 @@ pub async fn ask(
             _ if search_first && asked.searches.is_empty() => ToolCalls::Must,
             _ => ToolCalls::May,
         };
-        let t = llm.converse(&messages, &tools, calls, &account).await?;
+        s.stop.check()?;
+        let t = llm.converse(&messages, &tools, calls, s.account).await?;
         charge(&t.usage)?;
         add(&mut asked.usage, &t.usage);
         asked.turns.push(t.usage.clone());
@@ -197,6 +201,7 @@ pub async fn ask(
             let args: Value = c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
             // Every call needs an answer, or the provider refuses the next request.
             let text = if i < SEARCHES_PER_TURN {
+                s.stop.check()?;
                 let start = std::time::Instant::now();
                 let r = search(s, &args, &mut shown, how).await?;
                 asked.search_ms += start.elapsed().as_secs_f64() * 1000.0;

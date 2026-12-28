@@ -92,6 +92,11 @@ struct Access {
 /// The account whose turns a conversation is made of; empty until its first turn.
 pub type ConversationAccount = OnceLock<Option<String>>;
 
+/// Another account is signed in than the one a conversation began with. Asking again does not help.
+#[derive(Debug, thiserror::Error)]
+#[error("the ChatGPT account was changed during a conversation")]
+pub struct AccountChanged;
+
 /// Why no access token can be had.
 enum TokenError {
     /// The user has to do something.
@@ -563,6 +568,22 @@ impl ChatGpt {
         Ok(crate::Turn { message, usage: LlmUsage { ms: start.elapsed().as_secs_f64() * 1000.0, ..a.usage } })
     }
 
+    /// [`ChatModel::chat`] as a part of the conversation of `account` (see [`Self::converse`]).
+    pub async fn chat_as(&self, system: &str, user: &str, account: &ConversationAccount) -> anyhow::Result<(String, LlmUsage)> {
+        self.text(system, user, Some(account)).await
+    }
+
+    async fn text(&self, system: &str, user: &str, conversation: Option<&ConversationAccount>) -> anyhow::Result<(String, LlmUsage)> {
+        self.throttle.admit("chatgpt")?;
+        let start = Instant::now();
+        let Answer { text, mut usage, .. } = self.call(self.body(system, user), conversation).await?;
+        // This request offers no tools, so nothing but text can be an answer.
+        anyhow::ensure!(!text.trim().is_empty(), "chatgpt failed (empty_answer) without an answer");
+        self.throttle.succeeded();
+        usage.ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok((text, usage))
+    }
+
     async fn call(&self, body: Value, conversation: Option<&ConversationAccount>) -> anyhow::Result<Answer> {
         // One deadline for the whole call: renewing the token, the request and its repetition.
         let deadline = tokio::time::Instant::now() + self.timeout;
@@ -574,7 +595,9 @@ impl ChatGpt {
                 return Err(self.throttle.back_off("the ChatGPT account was changed during a call".into()));
             }
             if let Some(account) = conversation {
-                anyhow::ensure!(*account.get_or_init(|| access.subject.clone()) == access.subject, "the ChatGPT account was changed during a conversation");
+                if *account.get_or_init(|| access.subject.clone()) != access.subject {
+                    return Err(AccountChanged.into());
+                }
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = self.account.http.post(format!("{}/responses", self.account.api)).timeout(left).bearer_auth(&access.token).json(&body).send().await;
@@ -735,14 +758,7 @@ impl ChatModel for ChatGpt {
     /// The plan covers the call, so it adds nothing to `max_cost_usd`; `max_calls_per_hour` is
     /// the limit here, and the cap the user can set for MemHouse at OpenAI.
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
-        self.throttle.admit("chatgpt")?;
-        let start = Instant::now();
-        let Answer { text, mut usage, .. } = self.call(self.body(system, user), None).await?;
-        // This request offers no tools, so nothing but text can be an answer.
-        anyhow::ensure!(!text.trim().is_empty(), "chatgpt failed (empty_answer) without an answer");
-        self.throttle.succeeded();
-        usage.ms = start.elapsed().as_secs_f64() * 1000.0;
-        Ok((text, usage))
+        self.text(system, user, None).await
     }
 
     /// Nothing: the plan covers the call, so a tenant's budget reserves next to nothing for it.

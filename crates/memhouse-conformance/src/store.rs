@@ -329,8 +329,17 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             };
             // An open end is the first or the last time there is, whatever the store can hold.
             let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
-            let got = [within(day(1), day(5)).await?, within(day(5), day(10)).await?, within(day(2), day(5)).await?, within(first, day(5)).await?, within(day(5), last).await?];
-            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![], vec![ids[0]], vec![ids[2]]], || format!("written {ids:?}, the ranges gave {got:?}")))
+            // An end before all that is no error either.
+            let before = DateTime::from_timestamp(-210_866_803_201, 0).unwrap_or(first);
+            let got = [
+                within(day(1), day(5)).await?,
+                within(day(5), day(10)).await?,
+                within(day(2), day(5)).await?,
+                within(first, day(5)).await?,
+                within(day(5), last).await?,
+                within(first, before).await?,
+            ];
+            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![], vec![ids[0]], vec![ids[2]], vec![]], || format!("written {ids:?}, the ranges gave {got:?}")))
         }
         .await,
     );

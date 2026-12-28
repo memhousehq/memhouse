@@ -6,9 +6,9 @@
 use async_trait::async_trait;
 use memhouse_core::config::LlmConfig;
 use memhouse_core::economics::Pricing;
-use memhouse_core::traits::{ChatModel, ModelUnavailable};
+use memhouse_core::traits::{Always, ChatModel, MaySend, ModelUnavailable};
 use memhouse_core::types::LlmUsage;
-use memhouse_models::chatgpt::{ChatGpt, ConversationAccount};
+use memhouse_models::chatgpt::{AccountChanged, ChatGpt, ConversationAccount};
 use memhouse_models::{Completion, Llm, ToolCalls, Turn};
 use serde_json::Value;
 use std::sync::Arc;
@@ -49,11 +49,12 @@ impl Reader {
         }
     }
 
-    pub async fn complete(&self, system: &str, user: &str) -> anyhow::Result<Completion> {
+    /// `account`: as for [`ChatGpt::converse`], the same cell for the calls that show one text.
+    pub async fn complete(&self, system: &str, user: &str, account: &ConversationAccount) -> anyhow::Result<Completion> {
         match self {
             Reader::Api(l) => l.complete_with_usage(system, user).await,
             Reader::Plan { chat, turn } => {
-                let ((text, usage), made) = patient(turn, || chat.paused(), || chat.chat(system, user)).await?;
+                let ((text, usage), made) = patient(turn, || chat.paused(), || chat.chat_as(system, user, account)).await?;
                 Ok(Completion { text, usage: made.of(usage) })
             }
         }
@@ -79,10 +80,16 @@ impl ChatModel for Reader {
     }
 
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
+        self.chat_while(system, user, &Always).await
+    }
+
+    async fn chat_while(&self, system: &str, user: &str, may: &dyn MaySend) -> anyhow::Result<(String, LlmUsage)> {
         match self {
-            Reader::Api(l) => l.chat(system, user).await,
+            Reader::Api(l) => l.chat_while(system, user, may).await,
             Reader::Plan { chat, turn } => {
                 let _one = turn.lock().await;
+                // Others were answered while this waited for its turn.
+                may.check().await?;
                 chat.chat(system, user).await
             }
         }
@@ -152,6 +159,8 @@ async fn patient<T, F: std::future::Future<Output = anyhow::Result<T>>>(
                 eprintln!("waiting {} s: {}", pause.as_secs(), u.reason);
                 pause
             }
+            // The first account does not come back by asking again.
+            None if e.is::<AccountChanged>() => return Err(e),
             None => {
                 failed += 1;
                 if failed >= ATTEMPTS {
@@ -202,6 +211,18 @@ mod tests {
         )
         .await;
         assert!(r.is_err() && n.load(Ordering::Relaxed) == ATTEMPTS);
+        // Another account signed in: asked once, not again.
+        n.store(0, Ordering::Relaxed);
+        let r: anyhow::Result<((), Made)> = patient(
+            &turn,
+            || None,
+            || async {
+                n.fetch_add(1, Ordering::Relaxed);
+                Err(AccountChanged.into())
+            },
+        )
+        .await;
+        assert!(r.unwrap_err().is::<AccountChanged>() && n.load(Ordering::Relaxed) == 1);
     }
     /// A pause is waited out before the call, and is no attempt; a failed call is one, and its
     /// time and the wait after it are the logical call's.
