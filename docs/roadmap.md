@@ -4288,6 +4288,16 @@ hosted checks; what changed:
   limits (POL-04), except its retention, for which governance's runs meanwhile. A team's or an agent's layer
   is merged over what is kept. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
 
+- **Progress (2026-12-27): why the gap to the best published score remains so far.** Recall can look
+  inside a period of event time, and the benchmark can let the answer model search again, run on a
+  ChatGPT plan and try an answer wording. On 250 LongMemEval_S questions with `gpt-6-luna`, eight
+  changes were tried and none beat the present configuration: further searches, a softer refusal
+  rule, the person's own words beside a fact, 20 excerpts, notes before the answer, facts from
+  another extractor, approximate event dates, a second look at refusals ([results](benchmarks.md#answering-with-further-searches---answer-steps)).
+  The answer context already holds 98% of the labelled evidence; what is left is mostly how the answer
+  model reads it, and questions whose key or judgement is doubtful. The other 250 questions are
+  unused. A new score with GPT-4o and the corrected answer instructions needs a paid run.
+
 #### G39 — Erasure that survives holds, restores and migration
 
 - [ ] **Done**

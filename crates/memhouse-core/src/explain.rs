@@ -50,6 +50,9 @@ pub fn classify(m: &Memory, r: &RecallRecord) -> (ExclusionReason, String) {
     if let Some(k) = r.kinds.as_ref().filter(|k| !k.contains(&m.kind)) {
         return (ExclusionReason::Filter, format!("kind {} is not among {}", m.kind, k.iter().map(|x| x.as_str()).collect::<Vec<_>>().join(",")));
     }
+    if r.occurred_from.is_some_and(|a| m.occurred_at.is_none_or(|t| t < a)) || r.occurred_to.is_some_and(|b| m.occurred_at.is_none_or(|t| t >= b)) {
+        return (ExclusionReason::Filter, "event time outside the requested range".into());
+    }
     if r.tags.as_ref().is_some_and(|t| !t.iter().any(|x| m.tags.contains(x))) {
         return (ExclusionReason::Filter, "no requested tag".into());
     }
@@ -155,6 +158,8 @@ mod tests {
             reranked: false,
             rerank_skipped: None,
             windows: vec![],
+            occurred_from: None,
+            occurred_to: None,
             returned: vec![],
             cut: vec![],
             stages: RecallStages::default(),
