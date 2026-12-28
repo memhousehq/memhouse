@@ -2,7 +2,8 @@
 //! Schema upgrades of a Lite file (TR-LT-10): an ordered list of steps, each taking the file to
 //! one logical schema version (`docs/schema.md`), run after a snapshot of the file as it was.
 
-use crate::util::{exec, first};
+use crate::records::{listed, write_links};
+use crate::util::{exec, first, rows, value};
 use crate::SCHEMA_VERSION;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 15, what: "the usage meter and tenant budgets", run: add_economics },
     Step { to: 16, what: "summaries of old episodic memory", run: add_consolidation },
     Step { to: 17, what: "policy layers", run: add_policy_layers },
+    Step { to: 18, what: "what a legal hold keeps of a deletion request", run: add_deletion_pending },
 ];
 
 /// The oldest version the steps start from.
@@ -123,6 +125,50 @@ fn add_policy_layers(c: &Connection) -> anyhow::Result<()> {
     if !has_column(c, "mh_policy_activation", "layer")? {
         exec(c, "ALTER TABLE mh_policy_activation ADD COLUMN layer TEXT NOT NULL DEFAULT ''", [])?;
     }
+    Ok(())
+}
+
+/// Version 18 (G39, GOV-09): two new tables. `mh_deletion_pending` starts empty (`schema::DDL`, run
+/// after the steps, creates it); `mh_deletion_kept` gets the links that an interrupted deletion
+/// left before in `mh_source_ref`: those the metadata doesn't name. (Whether a record with the root's
+/// id is there says nothing: an import may have brought another one.) What was promoted from such a
+/// record since gets a row as well, as `records::inherit_notes` gives it from now on. A name that is no
+/// id is the root of nothing. Before that, a link that is one string or the keys of an object is
+/// indexed, which earlier versions did for a list only.
+fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
+    let unlisted = "SELECT tenant, id, metadata FROM mh_memory WHERE json_type(metadata, '$.source_ids') IN ('text', 'object') OR json_type(metadata, '$.promoted_from') IN ('text', 'object')";
+    for (tenant, id, metadata) in rows(c, unlisted, [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, value(&r.get::<_, String>(2)?)?)))? {
+        write_links(c, &tenant, &id, &metadata)?;
+    }
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mh_deletion_kept (
+           tenant TEXT NOT NULL, root_id TEXT NOT NULL, memory_id TEXT NOT NULL, undecided INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (root_id, memory_id)
+         ) WITHOUT ROWID;",
+    )?;
+    let promoted = "SELECT r.tenant, r.source_id, r.memory_id, m.metadata FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id WHERE r.via = 'promoted'";
+    let left = rows(c, promoted, [], |r| {
+        let (root, metadata) = (r.get::<_, String>(1)?, value(&r.get::<_, String>(3)?)?);
+        let unnamed = uuid::Uuid::parse_str(&root).is_ok() && !listed(&metadata, "promoted_from").contains(&root);
+        Ok(if unnamed { Some((r.get::<_, String>(0)?, root, r.get::<_, String>(2)?)) } else { None })
+    })?;
+    for (tenant, root, id) in left.iter().flatten() {
+        exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", [tenant, root, id])?;
+        exec(c, "DELETE FROM mh_source_ref WHERE memory_id = ?1 AND source_id = ?2 AND via = 'promoted'", [id, root])?;
+    }
+    // (Ids are canonical there; anything else is kept as it was written.)
+    let is_id = "r.source_id GLOB '????????-????-????-????-????????????' AND length(replace(r.source_id, '-', '')) = 32 AND replace(r.source_id, '-', '') NOT GLOB '*[^0-9a-f]*'";
+    c.execute_batch(&format!(
+        "WITH RECURSIVE below(tenant, root_id, memory_id) AS (
+           SELECT tenant, root_id, memory_id FROM mh_deletion_kept
+           UNION
+           SELECT r.tenant, r.source_id, r.memory_id FROM mh_source_ref r
+            WHERE {is_id} AND NOT EXISTS (SELECT 1 FROM mh_memory m WHERE m.id = r.source_id AND m.tenant = r.tenant)
+           UNION
+           SELECT b.tenant, b.root_id, r.memory_id FROM below b JOIN mh_source_ref r ON r.tenant = b.tenant AND r.source_id = b.memory_id AND r.via = 'promoted')
+         INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id)
+           SELECT b.tenant, b.root_id, b.memory_id FROM below b JOIN mh_memory m ON m.id = b.memory_id AND m.tenant = b.tenant
+            WHERE b.memory_id <> b.root_id AND NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = b.memory_id AND r.source_id = b.root_id);",
+    ))?;
     Ok(())
 }
 
@@ -514,6 +560,59 @@ mod tests {
         let e = SqliteStore::open(&path, "").unwrap().migrate(4, EMBEDDER).await.unwrap_err().to_string();
         assert!(e.contains("schema version 7") && e.contains("version 8 or later"), "{e}");
         assert!(snapshots(dir.path()).is_empty());
+    }
+
+    /// Version 18 adds two tables (G39): a version 17 file is copied and gets them, an open deletion
+    /// request is as it was, and a link an interrupted deletion left can be moved to another store.
+    #[tokio::test]
+    async fn a_version_17_file_gets_the_pending_erasures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memhouse.db");
+        let (id, root, between) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut kept = record("Kept by a hold below a record that is gone.");
+        kept.memory.metadata = serde_json::json!({ "promoted_from": [between.to_string(), "An-Origin"] });
+        let kept_id = kept.memory.id;
+        let mut after = record("Promoted from it since.");
+        after.memory.metadata = serde_json::json!({ "promoted_from": [kept_id.to_string()] });
+        let after_id = after.memory.id;
+        // Links that are one string, or the keys of an object: not indexed before.
+        let (mut single, mut keyed) = (record("Names one source."), record("Names its source as a key."));
+        single.memory.metadata = serde_json::json!({ "source_ids": root.to_string().to_uppercase() });
+        keyed.memory.metadata = serde_json::json!({ "promoted_from": { root.to_string().to_uppercase(): true } });
+        let named = [single.memory.id, keyed.memory.id];
+        {
+            let store = SqliteStore::open(&path, "").unwrap();
+            store.migrate(4, EMBEDDER).await.unwrap();
+            let mut other = record("Another tenant's, imported under the id of the one that is gone.");
+            (other.memory.id, other.memory.tenant) = (root, "globex".into());
+            store.insert(&[kept, other, after, single, keyed]).await.unwrap();
+            let link = "INSERT INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, 'acme', ?2, 'promoted')";
+            Connection::open(&path).unwrap().execute(link, [kept_id.to_string(), root.to_string()]).unwrap();
+            Connection::open(&path).unwrap().execute("DELETE FROM mh_source_ref WHERE memory_id IN (?1, ?2)", named.map(|id| id.to_string())).unwrap();
+            let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
+            Connection::open(&path).unwrap().execute(held, [id.to_string()]).unwrap();
+        }
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE mh_deletion_pending; DROP TABLE mh_deletion_kept; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';")
+            .unwrap();
+        let store = SqliteStore::open(&path, "").unwrap();
+        store.migrate(4, EMBEDDER).await.unwrap();
+        assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
+        assert_eq!(snapshots(dir.path()).len(), 1);
+        assert_eq!(store.deletion_get("acme", id).await.unwrap().map(|d| d.held), Some(2));
+        assert!(store.deletion_pending("acme", id, 10).await.unwrap().is_empty());
+        // The root's id is another record's by now, of another tenant: the link counts all the same.
+        let moved = store.migration_dump("deletion_kept", None, 10).await.unwrap();
+        let row = |root: Uuid, id: Uuid| serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": id, "undecided": false });
+        let expected = [row(root, kept_id), row(root, after_id), row(between, after_id)];
+        assert!(moved.len() == 3 && expected.iter().all(|r| moved.contains(r)), "{moved:?}");
+        // The later one is reached on its own: what it was promoted from may go another way.
+        Connection::open(&path).unwrap().execute("DELETE FROM mh_memory WHERE id = ?1", [kept_id.to_string()]).unwrap();
+        assert!(store.delete("acme", root, "ada").await.unwrap() && store.get("acme", after_id).await.unwrap().is_none());
+        for id in named {
+            assert!(store.get("acme", id).await.unwrap().is_none(), "a link that is not a list is followed since the upgrade");
+        }
     }
 
     #[test]

@@ -436,6 +436,37 @@ CREATE TABLE IF NOT EXISTS mh_deletion_request (
 CREATE INDEX IF NOT EXISTS mh_deletion_request_open_idx ON mh_deletion_request (tenant, status) WHERE status <> 'completed';
 CREATE INDEX IF NOT EXISTS mh_deletion_request_tenant_idx ON mh_deletion_request (tenant, requested_at DESC);
 
+-- What a legal hold keeps of a deletion request (G39, GOV-09): a record derived or promoted
+-- from one that was erased for the request. Identifiers only; gone with the record, or once the
+-- request completes.
+CREATE TABLE IF NOT EXISTS mh_deletion_pending (
+  tenant     TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  memory_id  TEXT NOT NULL,
+  root_id    TEXT NOT NULL,
+  noted_at   INTEGER NOT NULL,
+  PRIMARY KEY (request_id, memory_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
+-- What leads from an erased record to one a hold kept further below it, whose own links name
+-- records that went too. A deletion of the erased record follows it, and no other (`BELOW_SQL`).
+CREATE TABLE IF NOT EXISTS mh_deletion_kept (
+  tenant     TEXT NOT NULL,
+  root_id    TEXT NOT NULL,
+  memory_id  TEXT NOT NULL,
+  -- Moved from a Postgres database, where it was open whether the record is the one that was kept:
+  -- no deletion follows the row, and no request for `root_id` is completed over it.
+  undecided  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (root_id, memory_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
+-- With its record, whichever way that goes: an import may bring another record under the same id
+-- later, and no deletion must take that one.
+CREATE TRIGGER IF NOT EXISTS mh_memory_pending_ad AFTER DELETE ON mh_memory BEGIN
+  DELETE FROM mh_deletion_pending WHERE memory_id = OLD.id AND tenant = OLD.tenant;
+  DELETE FROM mh_deletion_kept WHERE memory_id = OLD.id AND tenant = OLD.tenant;
+END;
+
 -- Durable job runs (TR-WF-02): at most one unfinished run per tenant and job.
 CREATE TABLE IF NOT EXISTS mh_job_run (
   id          TEXT PRIMARY KEY,
