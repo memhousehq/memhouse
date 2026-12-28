@@ -774,10 +774,14 @@ impl Engine {
                 // transactions that erase.)
                 let stored = self.store.deletion_get(&d.tenant, d.id).await?;
                 anyhow::ensure!(stored.is_none_or(|s| s.status != DeletionStatus::Completed), "deletion request {} is completed", d.id);
-                let (n, counted) = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await?;
+                let scoped = self.execute_forget(&d.tenant, d.scope, &d.value, &d.actor, Some(&step)).await;
                 // Then what a hold kept of an earlier execution, and keeps no longer: the scope
-                // alone may not match it, since it went with a record that did.
-                let (more, more_counted) = self.erase_pending(d, &step).await?;
+                // alone may not match it, since it went with a record that did. Also when the first
+                // part failed (a policy that can't be read): what is noted needs nothing of it. The
+                // request stays open for the rest.
+                let pending = self.erase_pending(d, &step).await;
+                let (n, counted) = scoped?;
+                let (more, more_counted) = pending?;
                 anyhow::Ok((n + more, counted + more_counted))
             }
             .await;
@@ -1033,15 +1037,29 @@ impl Engine {
         // One pass per tenant at a time: two passes that shared a run could each close a step
         // with a count the other was still adding to. A store without durable state has one
         // process and no lease to take.
+        let tenant = &self.cfg.memory.tenant;
         if !self.store.keeps_state() {
-            return self.retention_pass(limits, None).await;
+            let result = self.retention_pass(limits, None).await;
+            self.deletions_after(tenant, &result).await;
+            return result;
         }
         let Some(lease) = self.lease_take(format!("retention.run.{}", self.cfg.memory.tenant)).await? else {
             return Ok(RetentionReport { busy: true, ..Default::default() });
         };
         let result = self.retention_pass(limits, Some(&lease)).await;
+        self.deletions_after(tenant, &result).await;
         self.lease_release(&lease).await;
         result
+    }
+
+    /// A retention pass that failed (its policy can't be read, say) did not come to the open
+    /// deletions, which it carries out last and which wait for nothing of it.
+    async fn deletions_after(&self, tenant: &str, pass: &anyhow::Result<RetentionReport>) {
+        if pass.is_err() {
+            if let Err(e) = self.resume_deletions_all(tenant).await {
+                tracing::warn!("the open deletions of tenant {tenant} could not be carried out; the next pass tries again: {e:#}");
+            }
+        }
     }
 
     async fn retention_pass(&self, limits: RetentionLimits, lease: Option<&RecoveryLease>) -> anyhow::Result<RetentionReport> {

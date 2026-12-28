@@ -428,6 +428,20 @@ impl SqliteStore {
         {
             return Ok(());
         }
+        // The sample of a new request was taken before this transaction: what another erasure has taken
+        // since is not this request's to answer for. (Not of a forget by id: that follows a root that is gone.)
+        let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = ?1)", [d.id.to_string()], |r| r.get(0))?;
+        let mut canaries = d.canaries.clone();
+        if !known && d.scope != ForgetScope::Record {
+            let mut there = tx.prepare("SELECT EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2)")?;
+            let mut kept = vec![];
+            for c in canaries {
+                if there.query_row(params![d.tenant, c.id.to_string()], |r| r.get(0))? {
+                    kept.push(c);
+                }
+            }
+            canaries = kept;
+        }
         let written = exec(
             &tx,
             "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \
@@ -447,7 +461,7 @@ impl SqliteStore {
                 d.deleted as i64,
                 d.held as i64,
                 d.executions as i64,
-                json(&d.canaries)?,
+                json(&canaries)?,
                 d.certificate.as_ref().map(json).transpose()?,
             ],
         )?;

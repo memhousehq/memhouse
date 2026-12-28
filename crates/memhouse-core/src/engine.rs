@@ -2295,8 +2295,11 @@ impl Engine {
             self.store.deletion_put(&d).await?;
             // An id is only given out for a request the store keeps: on a store without the
             // deletion workflow the erasure is carried out as before, without a certificate.
-            let durable = self.store.deletion_get(&tenant, d.id).await?.is_some();
-            if durable {
+            // As the store has it: an erasure that was under way may have taken some of the sample.
+            let stored = self.store.deletion_get(&tenant, d.id).await?;
+            let durable = stored.is_some();
+            if let Some(stored) = stored {
+                d = stored;
                 self.run_deletion(&mut d, None).await?;
             } else {
                 // No workflow, no certificate and no `deletion.certificate` event: such a

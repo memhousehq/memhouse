@@ -1719,6 +1719,25 @@ impl PgStore {
 
     pub(crate) async fn deletion_store(&self, d: &DeletionRequest, audit: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
+        let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = $1)").bind(d.id).fetch_one(&mut *tx).await?;
+        let new;
+        let d = if known {
+            d
+        } else {
+            // A new request waits for the erasures of the tenant that are under way, like `hold_put`. Each
+            // erasure then either has ended before the request, whose matches no longer hold what it took,
+            // or sees the request and notes under it what it leaves below a match (`mh_memory_pending_ad`).
+            sqlx::query(HOLD_GUARD_EXCLUSIVE).bind(&d.tenant).execute(&mut *tx).await?;
+            let mut d = d.clone();
+            if d.scope != ForgetScope::Record {
+                // Sampled before the wait: what is gone by now is not this request's to answer for.
+                let ids: Vec<Uuid> = d.canaries.iter().map(|c| c.id).collect();
+                let there: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM mh_memory WHERE tenant = $1 AND id = ANY($2)").bind(&d.tenant).bind(&ids).fetch_all(&mut *tx).await?;
+                d.canaries.retain(|c| there.contains(&c.id));
+            }
+            new = d;
+            &new
+        };
         let written = self.deletion_write(&mut tx, d).await?;
         // (Nothing is written, too, while a noted record is still there, or with a certificate that
         // counts less than the request: `mh_deletion_unfinished`.)
@@ -1958,6 +1977,8 @@ impl PgStore {
                 rep.known += 1;
                 continue;
             }
+            // An erasure like any other: a new deletion request waits for it (`deletion_store`).
+            sqlx::query(HOLD_GUARD_SHARED).bind(&e.tenant).execute(&mut *tx).await?;
             let removed = match e.scope.as_str() {
                 s if ledger_effect(s).is_some() => {
                     let reason = ledger_effect(s).flatten();
