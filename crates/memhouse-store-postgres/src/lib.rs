@@ -4515,11 +4515,17 @@ impl Store for PgStore {
         };
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         // As for a new promotion: the sources are locked, so a `forget` of one waits and then
-        // finds this record through the link added here. All of them, those it names already too, and before
-        // the record's own row: the order in which an erasure of one of them takes the locks.
-        let named: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT metadata -> 'promoted_from' FROM mh_memory WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?.flatten();
-        let before: Vec<Uuid> = named.iter().flat_map(|n| n.as_array()).flatten().filter_map(|n| n.as_str()?.parse().ok()).collect();
+        // finds this record through the link added here. All of them, those it names already in either
+        // link too (the trigger on the update locks the same), and before the record's own row: the
+        // order in which an erasure of one of them takes the locks.
+        let before: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT l.id FROM mh_memory m CROSS JOIN LATERAL (SELECT mh_memory_links(m.metadata -> 'promoted_from') UNION SELECT mh_memory_links(m.metadata -> 'source_ids')) AS l(id) \
+              WHERE m.tenant = $1 AND m.id = $2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
         let locked: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM mh_memory WHERE tenant = $1 AND id = ANY($2) ORDER BY id FOR SHARE")
             .bind(tenant)
             .bind(before.iter().chain(sources).copied().collect::<Vec<_>>())
