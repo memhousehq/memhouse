@@ -1739,8 +1739,10 @@ impl PgStore {
     /// with it, and an import may have brought another one under its id.
     ///
     /// The same for a record that the caller found by the scope of the request: whether it still matches.
-    /// (Not for a forget that names the id. And if there is no record any more, no other can be mistaken
-    /// for it: what the erasure finds below it was derived from the one the caller found.)
+    /// Not if there is none any more: another may come under its id at any moment, and what names the id
+    /// may be of such a one. Nothing is lost by that: whatever took the record the caller found has
+    /// noted under the request what it left below it (`mh_memory_pending_ad`). (Not for a forget that
+    /// names the id.)
     async fn still_meant(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, noted: bool, step: &DeletionStep<'_>) -> anyhow::Result<bool> {
         if !noted && step.scope == ForgetScope::Record {
             return Ok(true);
@@ -1748,13 +1750,13 @@ impl PgStore {
         // The locks of `delete_step`, in its order, before the record's own.
         sqlx::query(HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
         let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM mh_memory WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
-        let Some(subject) = subject else { return Ok(!noted) };
+        let Some(subject) = subject else { return Ok(false) };
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         // The note is looked for once the record is locked, by a statement of its own, which sees
         // what was committed until then.
         sqlx::query("SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).execute(&mut *tx).await?;
         if !noted {
-            let sql = format!("SELECT coalesce((SELECT coalesce({}, false) FROM mh_memory m WHERE m.tenant = $1 AND m.id = $3), true)", scope_condition(step.scope));
+            let sql = format!("SELECT coalesce((SELECT coalesce({}, false) FROM mh_memory m WHERE m.tenant = $1 AND m.id = $3), false)", scope_condition(step.scope));
             return Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(tenant).bind(step.value).bind(id).fetch_one(&mut *tx).await?);
         }
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2 AND memory_id = $3)")
