@@ -4342,7 +4342,8 @@ hosted checks; what changed:
     hold keeps the new one. So does what names the new one already: an import brings records in any
     order. On Postgres that erasure waits for a write under way. And before any erasure or retention
     takes a record that another open request noted, or that matches that request and waits for its hold,
-    what is left of what its deletion would reach is noted under that request.
+    what is left of what its deletion would reach is noted under that request. A record that a forget
+    found by source, user or agent is erased only if the one under its id still matches.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete

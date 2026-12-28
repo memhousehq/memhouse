@@ -826,6 +826,39 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             kept.len()
         ));
     }
+    // The record a request found by its scope was replaced under its id before the erasure came to it: the
+    // new one does not match, and neither it nor what a hold keeps below it is the request's.
+    for scope in [ForgetScope::Source, ForgetScope::User, ForgetScope::Agent, ForgetScope::Untrusted] {
+        let subject = format!("replaced:{}", scope.as_str());
+        let new = record(&t, &subject, MemoryKind::Semantic, words(&subject, 0), 0, |_| {});
+        let new_id = new.memory.id;
+        let low = record(&t, &subject, MemoryKind::Semantic, words(&subject, 1), 0, |m| (m.source, m.metadata) = (subject.clone(), from(new_id)));
+        e.store.insert(&[new, low]).await?;
+        let hold = e.hold_place(T, "source", &subject, "matter 2026-58", "counsel").await?;
+        let d = memhouse_core::governance::DeletionRequest {
+            id: Uuid::new_v4(),
+            tenant: T.into(),
+            scope,
+            value: format!("{subject}:gone"),
+            actor: "dpo".into(),
+            requested_at: Utc::now(),
+            status: DeletionStatus::Running,
+            completed_at: None,
+            deleted: 0,
+            held: 0,
+            executions: 0,
+            canaries: vec![],
+            certificate: None,
+        };
+        e.store.deletion_put(&d).await?;
+        let step = memhouse_core::governance::DeletionStep { request: d.id, scope, value: &d.value };
+        let done = e.store.erase_for(T, Erase::Record(new_id), "dpo", &step).await?;
+        let (left, noted) = (ids_of(&e, &subject).await?.len(), e.deletion_pending(T, d.id, 10).await?.len());
+        if done.is_none_or(|d| d.deleted != 0) || left != 2 || noted != 0 {
+            problems.push(format!("a record that took the id of one found by {}: {left} of it and what is below it left (2), {noted} noted (0)", scope.as_str()));
+        }
+        e.hold_release(T, hold.id, "counsel").await?;
+    }
     // A writer may spell the id of a source in any form an id is read in.
     for (n, form) in
         [|id: Uuid| id.braced().to_string(), |id: Uuid| id.simple().to_string(), |id: Uuid| id.urn().to_string(), |id: Uuid| id.to_string().to_uppercase()].into_iter().enumerate()

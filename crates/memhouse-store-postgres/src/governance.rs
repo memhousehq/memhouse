@@ -117,6 +117,7 @@ BEGIN
   DROP TRIGGER IF EXISTS mh_memory_consolidation_au ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_pending_ad ON mh_memory;
   DROP TRIGGER IF EXISTS mh_memory_pending_ai ON mh_memory;
+  DROP TRIGGER IF EXISTS mh_memory_pending_au ON mh_memory;
   ALTER TABLE mh_memory RENAME TO mh_memory_rest;
   -- Proves to ATTACH that every row belongs to the partition of rows without a month.
   ALTER TABLE mh_memory_rest ADD CONSTRAINT mh_memory_rest_epart CHECK (epart IS NULL);
@@ -304,17 +305,10 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 SELECT set_config('memhouse.scope', 'service', true);
 -- First, the ids in the links of records stored before are written the way a cascade looks for them, as
 -- a write puts them now (`canonical_links`): one in capitals or in braces was never found.
-UPDATE mh_memory m SET metadata = m.metadata || (
-    SELECT jsonb_object_agg(l.key, CASE jsonb_typeof(l.value)
-             WHEN 'string' THEN coalesce(to_jsonb(mh_link_id(l.value #>> '{}')), l.value)
-             WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' THEN coalesce(to_jsonb(mh_link_id(e.v #>> '{}')), e.v) ELSE e.v END ORDER BY e.n), '[]')
-                                  FROM jsonb_array_elements(l.value) WITH ORDINALITY AS e(v, n))
-             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(coalesce(mh_link_id(o.key)::text, o.key), o.value), '{}') FROM jsonb_each(l.value) AS o)
-             ELSE l.value END)
-      FROM jsonb_each(m.metadata) AS l
-     WHERE l.key IN ('source_ids', 'promoted_from'))
- WHERE EXISTS (SELECT 1 FROM jsonb_path_query(m.metadata, '$.source_ids') AS l(v) WHERE l.v::text ~ '[A-F{]|urn:|[0-9a-f]{32}')
-    OR EXISTS (SELECT 1 FROM jsonb_path_query(m.metadata, '$.promoted_from') AS l(v) WHERE l.v::text ~ '[A-F{]|urn:|[0-9a-f]{32}');
+-- (This runs at every start: a row that is right already is not written.)
+UPDATE mh_memory m SET metadata = mh_canonical_links(m.metadata)
+ WHERE (m.metadata ->> 'source_ids' ~ '[A-F{]|urn:|[0-9a-f]{32}' OR m.metadata ->> 'promoted_from' ~ '[A-F{]|urn:|[0-9a-f]{32}')
+   AND mh_canonical_links(m.metadata) <> m.metadata;
 WITH k AS MATERIALIZED (
   SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
     FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.')
@@ -444,6 +438,16 @@ CREATE OR REPLACE FUNCTION mh_link_id(name text) RETURNS uuid LANGUAGE sql IMMUT
   SELECT CASE WHEN name ~* '^([0-9a-f]{32}|((urn:uuid:)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})|\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\})$'
               THEN regexp_replace(name, '^urn:uuid:', '', 'i')::uuid END
 $$;
+-- The metadata with the ids in its links written as `canonical_links` writes them.
+CREATE OR REPLACE FUNCTION mh_canonical_links(metadata jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+  SELECT metadata || coalesce(jsonb_object_agg(l.key, CASE jsonb_typeof(l.value)
+             WHEN 'string' THEN coalesce(to_jsonb(mh_link_id(l.value #>> '{}')), l.value)
+             WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' THEN coalesce(to_jsonb(mh_link_id(e.v #>> '{}')), e.v) ELSE e.v END ORDER BY e.n), '[]')
+                                  FROM jsonb_array_elements(l.value) WITH ORDINALITY AS e(v, n))
+             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(coalesce(mh_link_id(o.key)::text, o.key), o.value), '{}') FROM jsonb_each(l.value) AS o)
+             ELSE l.value END), '{}')
+    FROM jsonb_each(metadata) AS l WHERE l.key IN ('source_ids', 'promoted_from')
+$$;
 -- The records a link of the metadata names. (An array, but a cascade also follows the keys of an
 -- object, or one string.)
 CREATE OR REPLACE FUNCTION mh_memory_links(link jsonb) RETURNS SETOF uuid LANGUAGE sql IMMUTABLE AS $$
@@ -505,8 +509,14 @@ BEGIN
   PERFORM set_config('memhouse.scope', scope, true);
   RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER mh_memory_pending_ai AFTER INSERT OR UPDATE OF metadata ON mh_memory
+CREATE OR REPLACE TRIGGER mh_memory_pending_ai AFTER INSERT ON mh_memory
   FOR EACH ROW WHEN (NEW.metadata ? 'source_ids' OR NEW.metadata ? 'promoted_from') EXECUTE FUNCTION mh_memory_pending_ai();
+-- An update only if it changes a link. It holds the record's lock already, and an erasure locks a source
+-- before what is below it: an update that waited for its sources without need (a confirmation) could
+-- wait for an erasure that waits for it. One that adds a link locks the sources first (`promotion_merge`).
+CREATE OR REPLACE TRIGGER mh_memory_pending_au AFTER UPDATE OF metadata ON mh_memory
+  FOR EACH ROW WHEN (NEW.metadata -> 'source_ids' IS DISTINCT FROM OLD.metadata -> 'source_ids' OR NEW.metadata -> 'promoted_from' IS DISTINCT FROM OLD.metadata -> 'promoted_from')
+  EXECUTE FUNCTION mh_memory_pending_ai();
 -- No process completes a request while a record noted under it is still there, whatever holds were
 -- released or placed since it looked. In the database, and not in the statement that completes,
 -- because a process of an earlier version that still runs during a rolling upgrade knows nothing
@@ -1727,18 +1737,29 @@ impl PgStore {
     /// Whether the record is still the one noted under the request; it then stays so until the
     /// transaction ends. The caller read the note earlier: the record may have gone since, its note
     /// with it, and an import may have brought another one under its id.
-    async fn still_noted(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, id: Uuid) -> anyhow::Result<bool> {
+    ///
+    /// The same for a record that the caller found by the scope of the request: whether it still matches.
+    /// (Not for a forget that names the id. And if there is no record any more, no other can be mistaken
+    /// for it: what the erasure finds below it was derived from the one the caller found.)
+    async fn still_meant(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, noted: bool, step: &DeletionStep<'_>) -> anyhow::Result<bool> {
+        if !noted && step.scope == ForgetScope::Record {
+            return Ok(true);
+        }
         // The locks of `delete_step`, in its order, before the record's own.
         sqlx::query(HOLD_GUARD_SHARED).bind(tenant).execute(&mut *tx).await?;
         let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM mh_memory WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
-        let Some(subject) = subject else { return Ok(false) };
+        let Some(subject) = subject else { return Ok(!noted) };
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         // The note is looked for once the record is locked, by a statement of its own, which sees
         // what was committed until then.
         sqlx::query("SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).execute(&mut *tx).await?;
+        if !noted {
+            let sql = format!("SELECT coalesce((SELECT coalesce({}, false) FROM mh_memory m WHERE m.tenant = $1 AND m.id = $3), true)", scope_condition(step.scope));
+            return Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(tenant).bind(step.value).bind(id).fetch_one(&mut *tx).await?);
+        }
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2 AND memory_id = $3)")
             .bind(tenant)
-            .bind(request)
+            .bind(step.request)
             .bind(id)
             .fetch_one(&mut *tx)
             .await?)
@@ -1763,7 +1784,7 @@ impl PgStore {
             Erase::Record(id) | Erase::Pending(id) => {
                 let mut tx = self.pool.begin().await?;
                 self.deletion_fence(&mut tx, tenant, step.request).await?;
-                if matches!(what, Erase::Pending(_)) && !self.still_noted(&mut tx, tenant, step.request, id).await? {
+                if !self.still_meant(&mut tx, tenant, id, matches!(what, Erase::Pending(_)), step).await? {
                     return Ok(Erasure { deleted: 0, complete: true, queued: false });
                 }
                 // The queue first: this waits for an insert of the record in progress, and the
