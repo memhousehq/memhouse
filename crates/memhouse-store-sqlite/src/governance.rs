@@ -4,7 +4,7 @@
 //! Row-level security and monthly partitions belong to the Postgres store: one file with one
 //! writer has neither a second connection to defend against nor partitions to drop.
 
-use crate::records::{audit_in, drop_jobs};
+use crate::records::{audit_in, drop_jobs, Below};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::Utc;
@@ -268,7 +268,7 @@ impl SqliteStore {
             // the ledger then says exactly what went (`record` rows): a `retention` row is
             // re-applied with the cascade, which would take the kept fact on a restore.
             let kept = self.held_facts(&tx, tenant, &ids)?;
-            let (fact_ids, _) = self.delete_dependents(&tx, tenant, &ids, true, false, true, None)?;
+            let (fact_ids, _) = self.delete_dependents(&tx, tenant, &ids, Below { facts: true, promotions: false, kept: false }, true, None)?;
             let facts = fact_ids.len();
             let subjects: HashSet<&str> = batch.iter().map(|b| b.1.as_str()).collect();
             // The jobs that read a purged record or a fact that went with it.
@@ -432,7 +432,7 @@ impl SqliteStore {
                 // (A forget by source, user or agent has taken its proposals out by then; a noted
                 // record is not the one the forget names.)
                 let queued = step.scope == ForgetScope::Record && matches!(what, Erase::Record(_)) && crate::intake::discard_record(&tx, tenant, id)? > 0;
-                let gone = self.delete_with(&tx, tenant, id, true, true, Some(step))?;
+                let gone = self.delete_with(&tx, tenant, id, true, true, Some(step), step.names(id))?;
                 if let Some(gone) = &gone {
                     crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
                 }

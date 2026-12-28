@@ -289,7 +289,7 @@ impl SqliteStore {
             } else {
                 exec(&tx, "DELETE FROM mh_consolidation WHERE tenant = ?1 AND summary_id = ?2", params![tenant, id.to_string()])?;
             }
-            if let Some(Gone { ids, .. }) = self.delete_with(&tx, tenant, *id, true, true, None)? {
+            if let Some(Gone { ids, .. }) = self.delete_with(&tx, tenant, *id, true, true, None, false)? {
                 // Exact rows: a replay after a restore removes these records and marks nothing.
                 // The events of a rejected one have ledger rows of their own.
                 ledger_deleted(&tx, tenant, *id, subject, &ids, true, AGENT)?;
@@ -313,7 +313,7 @@ impl SqliteStore {
             return Ok(Rollback::Held);
         }
         mark(&tx, tenant, id, KeepOut::RolledBack, Some(by), true)?;
-        if let Some(gone) = self.delete_with(&tx, tenant, id, true, true, None)? {
+        if let Some(gone) = self.delete_with(&tx, tenant, id, true, true, None, false)? {
             ledger_deleted(&tx, tenant, id, &subject, &gone.ids, gone.kept_held, by)?;
         }
         let mut detail = entry.detail.clone();

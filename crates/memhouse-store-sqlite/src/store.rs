@@ -883,7 +883,7 @@ impl Store for SqliteStore {
     async fn delete(&self, tenant: &str, id: Uuid, actor: &str) -> anyhow::Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let Some(gone) = self.delete_with(&tx, tenant, id, true, true, None)? else { return Ok(false) };
+        let Some(gone) = self.delete_with(&tx, tenant, id, true, true, None, true)? else { return Ok(false) };
         crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
         tx.commit()?;
         Ok(true)
