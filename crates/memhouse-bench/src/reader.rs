@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// A plan's longest short-term limit is 5 hours: after a little more than that without one
 /// successful call, the run stops.
-const LONGEST_WAIT: Duration = Duration::from_secs(6 * 3600);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(6 * 3600);
 /// Attempts of a call that fails for a reason of its own, as for an API endpoint.
 const ATTEMPTS: u32 = 5;
 /// The wait before such a call is made again.

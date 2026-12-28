@@ -52,6 +52,15 @@ async fn a_range_keeps_only_what_happened_inside_it() {
         assert_eq!(found(e.recall(ask(Some("2026-03-02"), None, mode)).await.unwrap()), "A Watered");
         assert_eq!(found(e.recall(ask(None, Some("2026-03-11"), mode)).await.unwrap()), "Repotted Watered");
     }
+    // Between two microseconds, a bound means the later one: an event at the first is before such an
+    // end and before such a start.
+    let just_after = "2026-03-01T00:00:00.0000005Z".parse().ok();
+    let found = |r: RecallResult| r.hits.iter().filter(|h| h.memory.content.starts_with("Repotted")).count();
+    for mode in [RetrievalMode::Hybrid, RetrievalMode::Keyword] {
+        let before = RecallRequest { occurred_to: just_after, ..ask(Some("2026-03-01"), None, mode) };
+        let after = RecallRequest { occurred_from: just_after, ..ask(None, None, mode) };
+        assert_eq!((found(e.recall(before).await.unwrap()), found(e.recall(after).await.unwrap())), (1, 0));
+    }
     let refused = e.recall(ask(Some("2026-03-10"), Some("2026-03-01"), RetrievalMode::Hybrid)).await.unwrap_err();
     assert!(format!("{refused:#}").contains("occurred_from must be before occurred_to"), "{refused:#}");
 }

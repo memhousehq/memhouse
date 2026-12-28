@@ -1202,9 +1202,21 @@ pub struct RecallRequest {
 
 impl RecallRequest {
     /// The event-time range asked for, as the `[start, end)` window a store filters by; none
-    /// when neither end is given.
+    /// when neither end is given. Event times are stored in whole microseconds, so a bound
+    /// between two of them means the later one, at either end: a store that cut it off instead
+    /// would leave out an event just before the end and let in one just before the start.
     pub fn occurred_range(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-        (self.occurred_from.is_some() || self.occurred_to.is_some()).then(|| (self.occurred_from.unwrap_or(EARLIEST), self.occurred_to.unwrap_or(LATEST)))
+        (self.occurred_from.is_some() || self.occurred_to.is_some()).then(|| (self.occurred_from.map_or(EARLIEST, whole_us), self.occurred_to.map_or(LATEST, whole_us)))
+    }
+}
+
+/// The first whole microsecond that is not before `t`.
+fn whole_us(t: DateTime<Utc>) -> DateTime<Utc> {
+    let cut = DateTime::from_timestamp_micros(t.timestamp_micros()).unwrap_or(t);
+    if cut < t {
+        cut + chrono::Duration::microseconds(1)
+    } else {
+        cut
     }
 }
 

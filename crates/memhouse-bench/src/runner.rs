@@ -24,8 +24,11 @@ pub const FETCH_K: usize = 100;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QaResult {
     pub answer: String,
+    /// Empty, and `correct` none, when the answer was not judged: a search it made was degraded, so
+    /// the run is refused, but what its calls took is still reported.
     pub judgement: String,
-    pub correct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correct: Option<bool>,
     #[serde(default)]
     pub answer_usage: LlmUsage,
     #[serde(default)]
@@ -190,6 +193,70 @@ impl Stop {
     }
 }
 
+/// The extraction of a run (`--enrich`), shared by all workers. Each item has its own sessions
+/// extracted, and no other: another run on the same database has another model and another sign-in.
+#[derive(Clone)]
+pub struct Extraction {
+    spend: Arc<memhouse_core::enrich::Spend>,
+    /// Sessions extracted at the same time.
+    at_once: Arc<tokio::sync::Semaphore>,
+    /// How long the run waits without one session finishing before it gives up.
+    patience: std::time::Duration,
+    /// When a session of any item last finished: with few permits, items wait for each other.
+    moved: Arc<Mutex<Instant>>,
+}
+
+impl Extraction {
+    pub fn new(at_once: usize, patience: std::time::Duration) -> Extraction {
+        Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, moved: Arc::new(Mutex::new(Instant::now())) }
+    }
+
+    /// Waits until no session of `subject` is left. One that is left when nothing has moved for
+    /// `patience` ends the item with an error: without its facts the item is not what the run measures.
+    async fn finished(&self, engine: &Engine, subject: &str) -> anyhow::Result<memhouse_core::types::EnrichStatus> {
+        let tenant = Some(engine.cfg.memory.tenant.clone());
+        let started = Instant::now();
+        let mut left = i64::MAX;
+        loop {
+            let st = engine.enrich_wait(tenant.clone(), subject, self.patience.min(std::time::Duration::from_secs(5))).await?;
+            let now = st.pending + st.running;
+            if now == 0 {
+                return Ok(st);
+            }
+            let mut moved = self.moved.lock().unwrap();
+            if now < left {
+                (left, *moved) = (now, Instant::now());
+            }
+            anyhow::ensure!(
+                started.max(*moved).elapsed() < self.patience,
+                "{now} sessions still wait for extraction and none has finished for {} minutes: the item is not scored. The same command goes on from the sessions already extracted",
+                self.patience.as_secs() / 60
+            );
+        }
+    }
+}
+
+/// Extracts the sessions of one item, one after the other.
+struct ItemExtraction {
+    engine: Engine,
+    subject: String,
+    of: Extraction,
+}
+
+#[async_trait::async_trait]
+impl memhouse_core::intake::Job for ItemExtraction {
+    fn name(&self) -> &'static str {
+        "extraction"
+    }
+    async fn run_once(&self) -> anyhow::Result<bool> {
+        if self.engine.chat.as_ref().is_some_and(|c| c.paused().is_some()) {
+            return Ok(false);
+        }
+        let _permit = self.of.at_once.acquire().await?;
+        self.engine.now().enrich_once_for(&self.engine.cfg.memory.tenant, &self.subject, &self.of.spend).await
+    }
+}
+
 #[derive(Clone)]
 pub struct RunSpec {
     pub dataset: String,
@@ -200,8 +267,8 @@ pub struct RunSpec {
     pub keep: bool,
     pub run_id: String,
     pub qa: Option<QaSetup>,
-    /// Wait for background enrichment of each item before asking its questions.
-    pub enrich: bool,
+    /// Extract facts from each item's sessions, and wait for them before asking its questions.
+    pub enrich: Option<Extraction>,
     /// Summarise each item's rounds after its questions, and ask them again.
     pub consolidate: Option<Spending>,
     /// `--evidence`: how many excerpts the comparison of ways to add evidence starts from.
@@ -460,11 +527,27 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     // the configuration that model came with, which knows the run's tenant and not the item's.
     let tenant = Some(engine.cfg.memory.tenant.clone());
     let subject = format!("bench:{}:{}", spec.run_id, item.conv_id);
+    let extraction: Vec<_> = spec
+        .enrich
+        .iter()
+        .flat_map(|of| {
+            use memhouse_core::intake::JobRunner;
+            let job = ItemExtraction { engine: engine.clone(), subject: subject.clone(), of: of.clone() };
+            // One worker: the sessions of a subject are extracted in their order.
+            memhouse_core::intake::LocalRunner::new(Default::default()).spawn(Arc::new(job), 1)
+        })
+        .collect();
     // A panic too ends the item with an error, after its conversation is removed.
     let result = std::panic::AssertUnwindSafe(replay(engine, spec, item, &subject)).catch_unwind().await.unwrap_or_else(|p| {
         let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
         Err(anyhow::anyhow!("panicked: {}", why.unwrap_or_default()))
     });
+    // Ended before the conversation is removed, so that nothing is written to it afterwards. An
+    // item that failed does not wait for a call that may itself wait for a plan's limit.
+    for w in extraction {
+        w.abort();
+        let _ = w.await;
+    }
     if !spec.keep {
         let of = engine.cfg.memory.tenant.clone();
         if let Err(why) = engine.reset_subject(tenant, &subject, Some("bench".into())).await {
@@ -503,7 +586,7 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
     }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    let enrich = if spec.enrich {
+    let enrich = if let Some(extraction) = &spec.enrich {
         let of = &engine.cfg.memory.tenant;
         let st = engine.store.enrich_status(of, Some(subject)).await?;
         let pending = st.pending + st.running;
@@ -524,19 +607,12 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
         }
         let t1 = Instant::now();
         let st = tokio::select! {
-            st = engine.enrich_wait(tenant.clone(), subject, std::time::Duration::from_secs(3600)) => st?,
+            st = extraction.finished(engine, subject) => st?,
             _ = spec.stop.wait() => anyhow::bail!("the run stopped at another item"),
         };
         let jobs = engine.store.enrich_outcomes(of, subject).await?;
         let facts = jobs.iter().map(|j| j.facts).sum();
-        Some(ItemEnrich {
-            jobs,
-            failed: st.failed + st.pending + st.running,
-            wait_ms: t1.elapsed().as_secs_f64() * 1000.0,
-            recall_during_ms: during,
-            pending_at_recall: pending,
-            facts,
-        })
+        Some(ItemEnrich { jobs, failed: st.failed, wait_ms: t1.elapsed().as_secs_f64() * 1000.0, recall_during_ms: during, pending_at_recall: pending, facts })
     } else {
         None
     };
@@ -686,24 +762,25 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                         a
                     };
                     // As above: a search that was degraded refuses the run, and no judge is paid for it.
-                    if !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0 {
+                    // What the answer took was spent all the same, and is reported.
+                    let judged = if !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0 {
                         None
                     } else {
                         let j =
                             setup.judge.complete("You are a careful, impartial grader.", &judge_prompt(&spec.dataset, q, judged(&a.text, setup.instructions.is_some()))).await?;
                         setup.spending.charge(j.usage.cost_usd)?;
-                        let correct = parse_judgement(&spec.dataset, &j.text);
-                        Some(QaResult {
-                            answer: a.text,
-                            judgement: j.text,
-                            correct,
-                            answer_usage: a.usage,
-                            judge_usage: j.usage,
-                            answer_turns: a.turns,
-                            answer_search_ms: a.search_ms,
-                            searches: a.searches,
-                        })
-                    }
+                        Some(j)
+                    };
+                    Some(QaResult {
+                        correct: judged.as_ref().map(|j| parse_judgement(&spec.dataset, &j.text)),
+                        judge_usage: judged.as_ref().map(|j| j.usage.clone()).unwrap_or_default(),
+                        judgement: judged.map(|j| j.text).unwrap_or_default(),
+                        answer: a.text,
+                        answer_usage: a.usage,
+                        answer_turns: a.turns,
+                        answer_search_ms: a.search_ms,
+                        searches: a.searches,
+                    })
                 }
             }
         };
@@ -799,9 +876,9 @@ async fn run_items(
                         e.1 += 1;
                     }
                 }
-                if let Some(qa) = &q.qa {
+                if let Some(correct) = q.qa.as_ref().and_then(|a| a.correct) {
                     let e = a.entry("qa/accuracy".into()).or_insert((0.0, 0));
-                    e.0 += qa.correct as u8 as f64;
+                    e.0 += correct as u8 as f64;
                     e.1 += 1;
                 }
             }
@@ -918,7 +995,7 @@ fn consolidation_tally(results: &[ItemResult], wall_secs: f64, concurrency: usiz
         .iter()
         .filter(|_| !incomplete)
         .flat_map(|(r, c)| r.questions.iter().zip(&c.questions))
-        .filter_map(|(a, b)| Some((a.qa.as_ref()?.correct, b.qa.as_ref()?.correct)))
+        .filter_map(|(a, b)| Some((a.qa.as_ref()?.correct?, b.qa.as_ref()?.correct?)))
         .collect();
     let change: Vec<f64> = pairs.iter().map(|(a, b)| *b as i32 as f64 - *a as i32 as f64).collect();
     let sum = |f: fn(&ItemConsolidated) -> u64| items.iter().map(|(_, c)| f(c)).sum();
@@ -1065,8 +1142,8 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, all
             per_metric.entry(k.clone()).or_default().push(*v);
             per_type.entry(q.qtype.clone()).or_default().entry(k.clone()).or_default().push(*v);
         }
-        if let Some(qa) = &q.qa {
-            let v = qa.correct as u8 as f64;
+        if let Some(correct) = q.qa.as_ref().and_then(|a| a.correct) {
+            let v = correct as u8 as f64;
             qa_all.push(v);
             let t = if q.abstention { "abstention".to_string() } else { q.qtype.clone() };
             qa_type.entry(t).or_default().push(v);
@@ -1111,7 +1188,7 @@ pub fn aggregate(results: &[ItemResult], wall_secs: f64, concurrency: usize, all
         let turns = |a: &'_ QaResult| if a.answer_turns.is_empty() { vec![a.answer_usage.clone()] } else { a.answer_turns.clone() };
         let turns: Vec<LlmUsage> = qa_qs.iter().flat_map(|(_, a)| turns(a)).collect();
         let answer = role_tally(turns.iter());
-        let judge = role_tally(qa_qs.iter().map(|(_, a)| &a.judge_usage));
+        let judge = role_tally(qa_qs.iter().filter(|(_, a)| a.correct.is_some()).map(|(_, a)| &a.judge_usage));
         LlmTally {
             questions: qa_qs.len(),
             unsearched: qa_qs.iter().filter(|(_, a)| a.searches.is_empty()).count(),
@@ -1219,7 +1296,7 @@ mod tests {
             qa: Some(QaResult {
                 answer: String::new(),
                 judgement: String::new(),
-                correct,
+                correct: Some(correct),
                 answer_usage: llm(0.5),
                 judge_usage: llm(0.25),
                 answer_turns: vec![],
@@ -1248,7 +1325,7 @@ mod tests {
         let qa = QaResult {
             answer: String::new(),
             judgement: String::new(),
-            correct: true,
+            correct: Some(true),
             answer_usage: LlmUsage { prompt_tokens: 30, ms: 600.0, attempts: 2, ..Default::default() },
             judge_usage: turn(50.0, 1),
             answer_turns: vec![turn(100.0, 1), turn(200.0, 2), turn(300.0, 1)],
@@ -1258,6 +1335,87 @@ mod tests {
         let t = aggregate(&[item(vec![QuestionResult { qa: Some(qa), ..question("a", 1.0, None, true) }])], 1.0, 1, false).llm.unwrap();
         assert_eq!((t.questions, t.unsearched, t.answer.calls, t.answer.retries, t.answer.prompt_tokens, t.judge.calls), (1, 1, 3, 1, 30, 1));
         assert_eq!((t.recall_plus_answer_latency.p50_ms, t.answer.latency.p50_ms), (2610.0, 200.0));
+    }
+
+    /// A search that was degraded refuses the run: the answer is not judged, and no quality is
+    /// claimed, but the calls that were made are in the report.
+    #[test]
+    fn an_answer_that_was_not_judged_still_counts_its_calls() {
+        let turn = LlmUsage { prompt_tokens: 10, cost_usd: Some(0.5), ms: 100.0, ..Default::default() };
+        let qa = QaResult {
+            answer: "2 lamps".into(),
+            judgement: String::new(),
+            correct: None,
+            answer_usage: LlmUsage { prompt_tokens: 20, cost_usd: Some(1.0), ms: 200.0, ..Default::default() },
+            judge_usage: Default::default(),
+            answer_turns: vec![turn.clone(), turn],
+            answer_search_ms: 30.0,
+            searches: vec![serde_json::json!({ "query": "lamps" })],
+        };
+        let q = QuestionResult { qa: Some(qa), ..question("a", 1.0, Some("late"), false) };
+        // An answer without a judgement is not read as a wrong one.
+        let line = serde_json::to_value(&q).unwrap();
+        assert!(line["qa"].get("correct").is_none(), "{line}");
+        for allow in [false, true] {
+            let a = aggregate(&[item(vec![q.clone()])], 1.0, 1, allow);
+            assert!(a.qa_accuracy.is_none() && a.qa_by_type.is_empty());
+            let t = a.llm.unwrap();
+            assert_eq!((t.questions, t.answer.calls, t.answer.prompt_tokens, t.judge.calls, t.total_cost_usd), (1, 2, 20, 0, 1.0));
+        }
+        // A file from before says true or false.
+        let old = serde_json::json!({ "answer": "x", "judgement": "yes", "correct": true });
+        assert_eq!(serde_json::from_value::<QaResult>(old).unwrap().correct, Some(true));
+    }
+
+    /// An engine that extracts with `chat`, over a store that already holds another run's session,
+    /// queued for extraction.
+    async fn extracting(chat: Arc<dyn memhouse_core::ChatModel>) -> Engine {
+        let mut e = engine(chat.clone()).await;
+        let mut cfg = (*e.cfg).clone();
+        cfg.enrich.enabled = true;
+        e.cfg = Arc::new(cfg);
+        let e = e.with_chat(Some(chat));
+        let messages = conversation(6).sessions[0].turns.iter().map(|t| Message { role: t.role.clone(), content: t.content.clone(), timestamp: None, id: None }).collect();
+        e.ingest(IngestRequest { subject: Some("bench:other:conv".into()), session_id: Some("s1".into()), messages, wait: true, ..Default::default() }).await.unwrap();
+        assert_eq!(left(&e, "bench:other:conv").await, 1);
+        e
+    }
+
+    async fn left(e: &Engine, subject: &str) -> i64 {
+        let st = e.store.enrich_status("bench", Some(subject)).await.unwrap();
+        st.pending + st.running
+    }
+
+    #[tokio::test]
+    async fn a_run_extracts_its_own_sessions_and_no_others() {
+        let chat = memhouse_conformance::fakes::PricedChat::extractor("stub:extractor", 10, 10, (0.5, 1.5));
+        let e = extracting(chat.clone()).await;
+        let spec = RunSpec { consolidate: None, keep: true, enrich: Some(Extraction::new(8, std::time::Duration::from_secs(60))), ..paired(None, None) };
+        let done = run_item(&e, &spec, conversation(6)).await.unwrap().enrich.unwrap();
+        assert!(done.jobs.len() == 1 && done.facts > 0 && done.failed == 0, "{done:?}");
+        // The other run's session waits for its own model and sign-in.
+        assert_eq!((chat.calls(), left(&e, "bench:other:conv").await, left(&e, "bench:r:conv").await), (1, 1, 0));
+    }
+
+    /// Without its facts an item is not what the run measures: it is not asked, and the run fails.
+    #[tokio::test]
+    async fn an_item_whose_extraction_does_not_finish_is_not_scored() {
+        struct Out;
+        #[async_trait::async_trait]
+        impl memhouse_core::ChatModel for Out {
+            fn id(&self) -> String {
+                "stub:out".into()
+            }
+            async fn chat(&self, _: &str, _: &str) -> anyhow::Result<(String, LlmUsage)> {
+                Err(memhouse_core::traits::ModelUnavailable { reason: "the plan's limit is reached".into(), retry_after: std::time::Duration::from_secs(3600) }.into())
+            }
+        }
+        let e = extracting(Arc::new(Out)).await;
+        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_millis(300))), ..paired(None, None) };
+        let err = run_item(&e, &spec, conversation(6)).await.unwrap_err();
+        assert!(err.to_string().contains("1 sessions still wait for extraction"), "{err:#}");
+        // The conversation is removed like that of any item that failed.
+        assert!(e.list(Some("bench".into()), Some("bench:r:conv".into()), None, 100, 0, true).await.unwrap().is_empty());
     }
 
     /// A second round that was refused leaves no comparison and fails the command, and the first
@@ -1271,7 +1429,7 @@ mod tests {
                 answer_search_ms: 0.0,
                 answer: String::new(),
                 judgement: String::new(),
-                correct: id == "a",
+                correct: Some(id == "a"),
                 answer_usage: Default::default(),
                 judge_usage: Default::default(),
             }),
@@ -1344,7 +1502,7 @@ mod tests {
             keep: false,
             run_id: "r".into(),
             qa,
-            enrich: false,
+            enrich: None,
             evidence: None,
             consolidate: Some(Spending::new(max_cost_usd)),
             allow_degraded: false,

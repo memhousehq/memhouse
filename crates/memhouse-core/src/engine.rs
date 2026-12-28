@@ -1292,7 +1292,7 @@ impl Engine {
         // A range the caller gives is a filter on every probe, inside the statement; the windows
         // read from the question are only a boost, and add nothing once the range is known.
         let range = req.occurred_range();
-        anyhow::ensure!(range.is_none_or(|(a, b)| a < b), error::invalid("occurred_from must be before occurred_to"));
+        anyhow::ensure!(req.occurred_from.zip(req.occurred_to).is_none_or(|(a, b)| a < b), error::invalid("occurred_from must be before occurred_to"));
         // For what a recall adds beside its search: working notes, preferences, commitments.
         let in_range = |m: &Memory| range.is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b));
         // MEM-01: inside a session, the session's working memory comes first, from the session

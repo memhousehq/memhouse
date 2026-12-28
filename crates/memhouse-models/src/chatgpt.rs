@@ -647,7 +647,9 @@ struct Answer {
 }
 
 /// Chat-completions messages as the Responses API takes them: the system text apart, a tool call
-/// and its output as items of their own.
+/// and its output as items of their own. The model's reasoning is not sent back: nothing is stored
+/// (`store: false`), and the plan's route takes a function call without the reasoning before it
+/// (seen in the benchmark's runs with `--answer-steps`, docs/benchmarks.md).
 fn as_items(messages: &[Value]) -> (String, Vec<Value>) {
     let (mut system, mut items) = (String::new(), vec![]);
     for m in messages {

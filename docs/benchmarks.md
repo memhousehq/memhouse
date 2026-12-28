@@ -537,9 +537,13 @@ A run can use your own ChatGPT plan: `--llm-provider chatgpt --answer-model gpt-
 --judge-model gpt-6-luna`, after `memhouse enrich use chatgpt`. It shares the plan's limits with
 your own work; `--plan-calls-per-hour` holds it back. `--enrich --enrich-provider chatgpt
 --enrich-model gpt-6-luna` extracts the facts on the plan as well. Such a run compares MemHouse with itself,
-not with results published for GPT-4o. Extraction on the plan has a benchmark database of its own,
-so that no other run's sessions are sent with your sign-in, and answers of the same model share its
-hourly cap and its queue. With `--search-first` the report says how many answers were given
+not with results published for GPT-4o. A run extracts the sessions of
+its own conversations and no others, also when another run shares its database, so no other run's
+sessions are sent with your sign-in. (A MemHouse server on that database takes any session from the
+queue: with `--database-url`, name a database that no server uses.) Answers of the same model share
+the extraction's hourly cap and its queue. An item with sessions still not extracted when none has
+finished for an hour (on a plan, seven) ends the run with an error and is not scored; the same
+command goes on from the sessions already extracted. With `--search-first` the report says how many answers were given
 without a search having run.
 
 **Result (2026-12-23), even half, `gpt-6-luna` as answer model and judge (commit 21039c5):**
