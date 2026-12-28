@@ -257,7 +257,7 @@ in `report.md`.
 | Dataset | Answer / judge model | Questions | **Accuracy** | Enrichment cost | QA cost |
 |---|---|---|---|---|---|
 | LongMemEval_S | gpt-4o / gpt-4o | 500 | **88.6** [85.8–91.2], [to be measured again](#why-the-longmemeval_s-score-will-be-measured-again) | $1.15 for the 14,344 sessions not yet extracted (about $1.90 for all 23,838) | $8.44 |
-| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.9** [82.1–85.7], [to be measured again](#why-the-locomo-score-will-be-measured-again) | about $0.03 (272 sessions) | $0.77 |
+| LoCoMo (categories 1–4) | gpt-4o-mini / gpt-4o-mini | 1,540 | **83.8** [81.9–85.5] (28 December 2026; [why it was measured again](#why-the-locomo-score-was-measured-again)) | about $0.04 (272 sessions) | $0.77 |
 
 Enrichment cost is paid once per extraction prompt: a rerun reads every extraction from the
 cache. The LoCoMo run is on the shipped answer instructions; the LongMemEval_S run was made
@@ -280,15 +280,17 @@ a run without them. That run will replace the LongMemEval_S figures on this page
 included. The examples do not come from LoCoMo, and the retrieval results use no answer
 instructions.
 
-#### Why the LoCoMo score will be measured again
+#### Why the LoCoMo score was measured again
 
 Found on 24 December 2026: two of the worked examples in the extraction instructions `facts-v2`,
 which made the facts of the 28 November run, repeat sentences of LoCoMo almost word for word (a
 flooded home, with its session date, and a camping trip planned for the next month). Those
 sentences are evidence for at least 4 of the 1,540 questions, at most 0.3 points; the effect of
-the examples on other questions is unknown until a run without them. `facts-v3` replaces them with
-sentences that occur in neither dataset, and also changes how vague times are dated (below), so
-the figure on this page is that of the earlier instructions.
+the examples on other questions was unknown. `facts-v3` replaced them with sentences that occur in
+neither dataset. The run of 28 December 2026, with `facts-v5` and dates worked out by rules, has
+none of those examples: 83.8, against 83.9 before. Its database was SQLite, that of the earlier
+run Postgres. The build was #89 before its review; the changes made in the review alter fewer than
+1 in 500 facts in a replay of saved extractions, and the score was not measured again after them.
 
 #### Dates in extracted facts: `facts-v2` against `facts-v3`
 
@@ -353,7 +355,7 @@ Published results with the same answer model (vendor-reported unless noted):
 | Zep (vendor; Mem0 measured 66.0) | 75.1 |
 | MemOS | 75.8 |
 | Hindsight (GPT-OSS-20B / -120B) | 83.2 |
-| **MemHouse** ([to be measured again](#why-the-locomo-score-will-be-measured-again)) | **83.9** |
+| **MemHouse** | **83.8** |
 | EverMemOS | 86.8 |
 | EverMemOS (GPT-4.1-mini) | 93.1 |
 
@@ -379,12 +381,12 @@ By question type:
 | abstention | 30 | 76.7 | 83.3 | 86.7 | 83.3 |
 | multi-session | 121 | 62.0 | 78.5 | 81.0 | 73.6 |
 
-| LoCoMo | n | first run | 1 November | 28 November, before | **now** |
-|---|---|---|---|---|---|
-| single-hop | 841 | 77.1 | 90.2 | 89.2 | 88.2 |
-| multi-hop | 282 | 59.6 | 79.8 | 75.9 | **81.2** |
-| temporal | 321 | 60.7 | 75.1 | 73.5 | **79.8** |
-| open-domain | 96 | 43.8 | 66.7 | 67.7 | 67.7 |
+| LoCoMo | n | first run | 1 November | 28 November, before | 28 November | **28 December** |
+|---|---|---|---|---|---|---|
+| single-hop | 841 | 77.1 | 90.2 | 89.2 | 88.2 | 87.9 |
+| multi-hop | 282 | 59.6 | 79.8 | 75.9 | 81.2 | **81.9** |
+| temporal | 321 | 60.7 | 75.1 | 73.5 | 79.8 | **79.4** |
+| open-domain | 96 | 43.8 | 66.7 | 67.7 | 67.7 | 67.7 |
 
 What this shows, and what it does not:
 
