@@ -289,6 +289,8 @@ month_names = [
 # "pred dvema tednoma", "pred tremi meseci"
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["par", "nekaj"]
+# Words beside a date that do not change it.
+beside = ["v", "dne", "na"]
 ago = ["pred\\s+{num}\\s+{unit}"]
 # "v zadnjem mesecu", "prejšnji teden", "v zadnjih treh mesecih"; "pred tednom"
 past = [

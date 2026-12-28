@@ -212,6 +212,11 @@ pub struct Time {
     /// with one is searched around its value; a statement with one is given no date.
     #[serde(default)]
     pub vague: Vec<String>,
+    /// Words that may stand beside a time and do not change it ("on", "the"). With any other
+    /// word beside it ("about") a time a user states is not taken as exact. English has rules
+    /// of its own for this.
+    #[serde(default)]
+    pub beside: Vec<String>,
     #[serde(default)]
     pub units: Units,
     /// Seven lists of patterns, Monday first.
@@ -369,6 +374,7 @@ pub(crate) enum Unit {
 pub(crate) struct TimeRules {
     pub numbers: HashMap<String, i64>,
     vague: HashSet<String>,
+    beside: HashSet<String>,
     units: Vec<(Unit, Regex)>,
     weekdays: Vec<Regex>,
     months: Vec<Regex>,
@@ -387,6 +393,13 @@ pub(crate) struct TimeRules {
 
 impl TimeRules {
     /// The exact count a number or number word names; none for "a few".
+    pub fn beside(&self, word: &str) -> bool {
+        self.beside.contains(word)
+    }
+    /// Whether a word is of time: a unit, a weekday, a month or "yesterday".
+    pub fn of_time(&self, word: &str) -> bool {
+        self.unit(word).is_some() || self.weekday(word).is_some() || self.month(word).is_some() || self.yesterday.as_ref().is_some_and(|y| y.re.is_match(word))
+    }
     pub fn exact(&self, s: &str) -> Option<i64> {
         self.num(s).filter(|_| !self.vague.contains(s))
     }
@@ -831,6 +844,7 @@ impl Pack {
         for (i, w) in t.vague.iter().enumerate().filter(|(_, w)| !t.numbers.contains_key(*w)) {
             c.err(format!("time.vague[{i}]"), format!("\"{w}\" is not one of time.numbers"));
         }
+        c.words("time.beside", &t.beside);
         // Longest first, so "a couple of" is tried before "a".
         let mut number_words: Vec<&String> = t.numbers.keys().collect();
         number_words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
@@ -847,6 +861,7 @@ impl Pack {
         TimeRules {
             numbers: t.numbers.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect(),
             vague: t.vague.iter().map(|w| w.to_lowercase()).collect(),
+            beside: t.beside.iter().map(|w| w.to_lowercase()).collect(),
             units,
             weekdays,
             months,

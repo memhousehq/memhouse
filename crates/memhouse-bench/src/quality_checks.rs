@@ -147,6 +147,11 @@ async fn say(e: &Engine, subject: &str, session: &str, day: &str, text: &str) ->
 async fn exchange(e: &Engine, subject: &str, session: &str, day: &str, text: &str, reply: Option<&str>) -> anyhow::Result<()> {
     let mut messages = vec![Message { role: "user".into(), content: text.into(), timestamp: None, id: Some(format!("{session}-m0")) }];
     messages.extend(reply.map(|r| Message { role: "assistant".into(), content: r.into(), timestamp: None, id: Some(format!("{session}-m1")) }));
+    read_session(e, subject, session, day, messages).await
+}
+
+/// Store a session and read it.
+async fn read_session(e: &Engine, subject: &str, session: &str, day: &str, messages: Vec<Message>) -> anyhow::Result<()> {
     e.ingest(IngestRequest {
         subject: Some(subject.into()),
         session_id: Some(session.into()),
@@ -388,6 +393,23 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
         }
         resolved += usize::from(got.is_some());
     }
+    // A date taken from another round than the ones the fact cites: that round is a source of
+    // the fact too, and erasing it erases the fact with the date.
+    let elsewhere =
+        vec![(format!("regatta {token}"), serde_json::json!([f("The user won the regatta on 11 July 2023.", "event", "last Tuesday", serde_json::json!("2023-07-11"))]))];
+    let user = |text: String, i: usize| Message { role: "user".into(), content: text, timestamp: None, id: Some(format!("s4-m{i}")) };
+    let messages = vec![user(format!("I won the regatta {token}!"), 0), user(format!("It was last Tuesday (note {token}), in the rain."), 1)];
+    read_session(&extracting(base, elsewhere), subject, "s4", "2023-07-15", messages).await?;
+    let held = e.list(None, Some(subject.into()), None, 500, 0, true).await?;
+    let source = held.iter().find(|m| m.content.contains("in the rain")).map(|m| m.id).ok_or_else(|| anyhow::anyhow!("the round with the date is not stored"))?;
+    match held.iter().find(|m| memhouse_core::pack::is_derived(m) && m.content.contains("regatta")) {
+        Some(m) if m.metadata["event_date"] == "2023-07-11" && m.metadata["source_ids"].as_array().is_some_and(|s| s.contains(&serde_json::json!(source.to_string()))) => {}
+        other => problems.push(format!("the round a date was taken from should be a source of the fact: {:?}", other.map(|m| &m.metadata))),
+    }
+    e.forget(None, source, Some("bench".into())).await?;
+    if let Some(m) = facts(&e, subject, true).await?.iter().find(|m| m.content.contains("regatta")) {
+        problems.push(format!("a fact outlived the round its date was taken from: {:?}", m.content));
+    }
     // The property itself, over everything the subject holds.
     let all = e.list(None, Some(subject.into()), None, 500, 0, true).await?;
     let mut dated = 0;
@@ -406,7 +428,7 @@ async fn event_dates(base: &Engine, subject: &str) -> Outcome {
     Ok(verdict(
         problems,
         format!("{dated} dated, {} left undated", all.len() - dated),
-        "resolved dates are stored as the event time with the day they were said beside them; a date after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; \"a few weeks ago\" stays in the user's words, and a date against or finer than the words is corrected",
+        "resolved dates are stored as the event time with the day they were said beside them; a date after the day it was said is not stored; an unresolved phrase leaves the event time unset; none is later than the day it was said; the assistant's \"three weeks ago\" dates nothing; a date without the user's words for it is not stored, and the fact is kept without it; \"a few weeks ago\" stays in the user's words, and a date against or finer than the words is corrected; erasing the round a date was taken from erases the fact",
     ))
 }
 

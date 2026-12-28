@@ -354,6 +354,8 @@ month_names = [
 ]
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["ett par", "några", "flera"]
+# Words beside a date that do not change it.
+beside = ["i", "den", "på"]
 ago = ["för\\s+{num}\\s+{unit}\\s+se(?:da)?n"]
 past = ["(?:senaste|sista|förra|föregående|gångna)\\s+(?:{num}\\s+)?{unit}"]
 # "förra månaden" and "förra året" are the previous calendar month and year; "den senaste

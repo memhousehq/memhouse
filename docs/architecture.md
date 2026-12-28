@@ -198,7 +198,8 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    without a call. The model returns short, self-contained facts (events, facts, preferences,
    plans), each with the rounds it came from. A fact about an event says when in its text, as
    an absolute date worked out from the time its round was said ("on 14 July 2023", never
-   "last Friday"), and returns that date; when the time cannot be worked out ("a while ago", "recently") it returns none. With each date the model copies the user's words that give it, and
+   "last Friday"), and returns that date; when the time cannot be worked out ("a while ago", "recently") it returns
+   none. With each date the model copies the user's words that give it, and
    MemHouse works the date out from those words again, by rules (`core/src/dating.rs`): a date
    stands only when the rules arrive at it. It is as precise as the words ("last month" is a
    month, "last week" its seven days), and it is corrected where the words have one meaning and
@@ -209,9 +210,14 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    text only. Dates in the text are read in the English forms the prompt asks for ("on 27 May 2023",
    "in the week of 22 May 2023"); when a refused date stands in another form or language, or the
    sentence needs it, the fact is not stored (its round still is).
+   The words are looked for in the rounds the fact cites, and then in the others of the session;
+   a round that a date was taken from becomes a source of the fact (`source_ids`), so erasing it
+   erases the fact. "Yesterday", said on two days, dates a fact only when one of them agrees with
+   the model's date. A time only the assistant's reply names dates no event.
    The session date is what a round without a time of its own is read against: in a session
-   that began on 10 July, "yesterday" in a round of 15 July is 14 July. A reply under a
-   speaker name other than `assistant` is not told from the user's words; such a round is
+   that began on 10 July, "yesterday" in a round of 15 July is 14 July. A line of the
+   user's own that begins with `assistant:` is stored with a space before it, so that it is not
+   taken for the reply. A reply under a speaker name other than `assistant` is not told from the user's words; such a round is
    shown no further than the part its vector is made from. The organisation's approved
    [terms](memory-types.md#taxonomic-memory) that the session names are listed by name, without
    their definitions, except those with a label or a scope.

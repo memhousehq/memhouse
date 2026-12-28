@@ -355,6 +355,8 @@ month_names = [
 ]
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["een paar", "enkele", "een aantal", "meerdere"]
+# Words beside a date that do not change it.
+beside = ["op", "in", "de"]
 ago = ["{num}\\s+{unit}\\s+geleden"]
 past = ["(?:afgelopen|voorbije|laatste|vorige?)\\s+(?:{num}\\s+)?{unit}"]
 # "vorige maand" and "vorig jaar" are the previous calendar month and year; "de afgelopen maand" is

@@ -290,6 +290,8 @@ month_names = [
 # "prije dva tjedna"
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["par", "nekoliko"]
+# Words beside a date that do not change it.
+beside = ["u", "na", "dana"]
 ago = ["prije\\s+{num}\\s+{unit}"]
 # "u posljednja tri mjeseca", "u posljednjih mjesec dana", "prošli tjedan"; "prije tjedan dana"
 # (no number) is read as the week up to now.

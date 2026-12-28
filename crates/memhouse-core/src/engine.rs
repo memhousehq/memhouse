@@ -2789,6 +2789,9 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
             }
             cur = Some(Round { text: String::new(), focus: None, timestamp: m.timestamp, refs: vec![], vector_chars: None, cut_text: None });
         }
+        // A line of the user's own that begins like a reply is set in by a space, so that the
+        // first line that does begin with "assistant:" is the reply (`user_words`).
+        let content = if role == "assistant" { m.content.clone() } else { m.content.trim().replace("\nassistant:", "\n assistant:") };
         let c = cur.as_mut().unwrap();
         if is_user && c.text.is_empty() && m.content.trim().chars().count() >= 20 {
             c.focus = Some(m.content.trim().to_string());
@@ -2802,12 +2805,12 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         // The vector's part ends where the first long reply used to be cut: for a round that
         // ends with that reply, the same characters as were stored, and so the same vector
         // (and cache key). Replies after it are in the text, not in the vector.
-        let head = if is_user { m.content.trim() } else { truncate_chars(&m.content, assistant_chars).trim() };
-        if c.vector_chars.is_none() && head.chars().count() < m.content.trim().chars().count() {
+        let head = if is_user { content.as_str() } else { truncate_chars(&content, assistant_chars).trim() };
+        if c.vector_chars.is_none() && head.chars().count() < content.trim().chars().count() {
             c.vector_chars = Some(c.text.chars().count() + head.chars().count());
         }
         cut.push_str(head);
-        c.text.push_str(m.content.trim());
+        c.text.push_str(content.trim());
         c.refs.push(r);
         if c.timestamp.is_none() {
             c.timestamp = m.timestamp;
@@ -2984,6 +2987,15 @@ mod tests {
         for given in [serde_json::json!({ "event_date": "2023-07-14" }), serde_json::json!({ "planned_for": "2023-08-02" })] {
             assert_eq!(inherited_metadata(&given), given);
         }
+    }
+
+    /// A line of the user's own that begins like a reply is not where the reply begins.
+    #[test]
+    fn the_users_words_end_where_the_reply_begins() {
+        let own = "My diary entry:\nassistant: I adopted a cat yesterday.";
+        let r = build_rounds(&[msg("user", own), msg("assistant", "Lovely!\nassistant: indeed")], 100);
+        assert_eq!(user_words(&r[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
+        assert_eq!(user_words(&build_rounds(&[msg("user", own)], 100)[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
     }
 
     #[test]

@@ -295,6 +295,8 @@ month_names = [
 # "hace dos semanas", "dos semanas atrás"
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["un par de", "unos", "unas", "algunos", "algunas", "varios", "varias"]
+# Words beside a date that do not change it.
+beside = ["el", "la", "en", "de", "del"]
 ago = ["hace\\s+{num}\\s+{unit}", "{num}\\s+{unit}\\s+atrás"]
 # "el último mes", "los últimos tres meses", "la semana pasada"
 past = [

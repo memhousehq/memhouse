@@ -289,6 +289,8 @@ month_names = [
 # "pred dvoma týždňami"
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["pár", "niekoľko", "niekoľkých", "niekoľkými"]
+# Words beside a date that do not change it.
+beside = ["v", "vo", "dňa"]
 ago = ["pred\\s+{num}\\s+{unit}"]
 # "za posledný mesiac", "minulý týždeň", "počas posledných troch mesiacov"; "pred týždňom"
 past = [

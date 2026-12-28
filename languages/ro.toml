@@ -364,6 +364,8 @@ month_names = [
 ]
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["câteva", "cateva", "câțiva", "câţiva", "cativa"]
+# Words beside a date that do not change it.
+beside = ["pe", "în", "in", "la", "data", "de"]
 ago = ["acum\\s+{num}\\s+(?:de\\s+)?{unit}", "(?:cu\\s+)?{num}\\s+(?:de\\s+)?{unit}\\s+[îi]n\\s+urm[ăa]"]
 past = ["ultim(?:a|ul|ele|ii)\\s+(?:{num}\\s+(?:de\\s+)?)?{unit}", "{unit}\\s+trecut(?:[ăa])?"]
 # "luna trecută" and "anul trecut" are the previous calendar month and year; "ultima lună" is the

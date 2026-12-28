@@ -251,6 +251,14 @@
           },
           "type": "array"
         },
+        "beside": {
+          "default": [],
+          "description": "Words that may stand beside a time and do not change it (\"on\", \"the\"). With any other\nword beside it (\"about\") a time a user states is not taken as exact. English has rules\nof its own for this.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "calendar": {
           "default": [],
           "description": "Patterns: a `past` phrase without a number that matches one of these means the previous\ncalendar month or year (\"last month\"), not the last thirty days.",
@@ -545,6 +553,7 @@
       "$ref": "#/$defs/Time",
       "default": {
         "ago": [],
+        "beside": [],
         "calendar": [],
         "in_month": [],
         "last_weekday": [],

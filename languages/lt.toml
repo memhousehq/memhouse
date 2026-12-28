@@ -322,6 +322,8 @@ month_names = [
 # "prieš dvi savaites"
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["porą", "kelis", "kelias", "keletą", "kelerius", "kelių"]
+# Words beside a date that do not change it.
+beside = ["dieną", "d"]
 ago = ["prieš\\s+{num}\\s+{unit}"]
 # "per pastarąjį mėnesį", "per pastaruosius tris mėnesius", "praėjusią savaitę"; and
 # "prieš savaitę" (a week ago, no number), read as the time since then.

@@ -359,13 +359,13 @@ fn plain(s: &str) -> String {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether the user said the words the extractor copied for a date (`facts-v4`), in any round of
-/// the session. The assistant's words do not count. This needs no list of time words, so it
+/// Whether the user said the words the extractor copied for a date (`facts-v4`), in these
+/// rounds. The assistant's words do not count. This needs no list of time words, so it
 /// holds in every language; what the words mean is worked out in [`settle`]. A quotation with a
 /// gap ("on Monday ... last week") is looked for part by part, and words left out without a mark
 /// are allowed within one sentence: "due in early April" stands on "due to give birth in early
 /// April".
-fn quoted<'a>(f: &'a ExtractedFact, rounds: &[Memory]) -> Option<&'a str> {
+fn quoted<'a>(f: &'a ExtractedFact, rounds: &[&Memory]) -> Option<&'a str> {
     let told = rounds.iter().map(|r| crate::engine::user_words(&r.content)).collect::<Vec<_>>().join("\n");
     let whole = plain(&told);
     let sentences: Vec<String> = told.split(['.', '!', '?', '\n']).map(plain).collect();
@@ -397,6 +397,30 @@ struct Settled {
     /// What became of the extractor's date: `kept`, `corrected`, `unresolved` or `unsupported`;
     /// nothing when it gave none.
     outcome: Option<&'static str>,
+    /// The rounds the fact stands on: those it cites, and one that a date in it was taken from.
+    /// They are its sources, so erasing any of them erases the fact.
+    sources: Vec<usize>,
+    /// When it was said: the latest of the sources.
+    said: Option<DateTime<Utc>>,
+}
+
+/// What the words quoted for a date turned out to mean.
+#[derive(Clone, Copy, PartialEq)]
+enum Meaning {
+    /// When it happened, or the day a plan is for.
+    Event(Range),
+    /// Still to come, for a fact that is not a plan.
+    Due(Range),
+    /// Something past that a plan speaks about: right in its text, but not when it is due.
+    About(Range),
+}
+
+impl Meaning {
+    fn range(&self) -> Range {
+        match self {
+            Meaning::Event(r) | Meaning::Due(r) | Meaning::About(r) => *r,
+        }
+    }
 }
 
 /// Check the dates of an extracted fact, in its field and in its text, against the user's
@@ -409,71 +433,129 @@ struct Settled {
 /// left out; in the text the user's own words take its place. `None` when the text cannot be
 /// told without a date nobody gave. Without a time it was said there is nothing to work a date
 /// out from: only a plan keeps the extractor's.
-fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], said: Option<DateTime<Utc>>, pack: impl Fn(&Memory) -> &'a crate::lang::Pack) -> Option<Settled> {
+fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTime<Utc>>, pack: impl Fn(&Memory) -> &'a crate::lang::Pack) -> Option<Settled> {
     let text = f.text.trim().to_string();
     let plan = f.kind.as_deref() == Some("plan");
     let given = f.date.as_deref().and_then(Range::parse);
-    let Some(said) = said else {
-        return Some(Settled { text, event: given.filter(|_| plan && quoted(f, rounds).is_some()), ..Default::default() });
+    let mut sources = cited(f, rounds.len());
+    if sources.is_empty() {
+        sources = (0..rounds.len()).collect();
+    }
+    sources.sort_unstable();
+    sources.dedup();
+    let others: Vec<usize> = (0..rounds.len()).filter(|i| !sources.contains(i)).collect();
+    let of = |list: &[usize]| list.iter().map(|i| &rounds[*i]).collect::<Vec<_>>();
+    let words_of = |i: usize| crate::engine::user_words(&rounds[i].content);
+    let Some(session_said) = said_at(&of(&sources), session_time) else {
+        let event = given.filter(|_| plan && quoted(f, &of(&sources)).is_some());
+        return Some(Settled { text, event, sources, ..Default::default() });
     };
-    let time = |r: &Memory| r.occurred_at.unwrap_or(said);
-    let quote = quoted(f, rounds);
+    let time = |i: usize| rounds[i].occurred_at.or(session_time).unwrap_or(session_said);
     let mut out = Settled::default();
     let mut about = None;
+    let mut quote = None;
     if let Some(given) = given {
-        out.outcome = Some("unsupported");
-        if let Some(q) = quote {
-            // The words count from the day they were said, which may not be the fact's.
-            let from = rounds.iter().find(|r| plain(crate::engine::user_words(&r.content)).contains(&plain(q))).unwrap_or(&rounds[0]);
-            let read = |ahead: bool| dating::resolve(pack(from), q, given, time(from), ahead);
-            let agrees = |r: &Range| r.agrees(&given);
-            out.outcome = Some("unresolved");
-            let (here, other) = (read(plan), read(!plan));
-            let found = match here {
-                // "On June 1st", dated the way the kind of fact speaks against: the words may
-                // as well mean the other year, and are left to speak for themselves.
-                Some(r) if !agrees(&r) && other.is_some_and(|o| agrees(&o)) => None,
-                None if !plan => {
-                    out.due = other;
-                    other
-                }
-                r => {
-                    out.event = r;
-                    r
+        let agrees = |r: &Range| r.agrees(&given);
+        // The rounds the words were said in: of those the fact cites, or else of the others. A
+        // quotation put together from several cited rounds counts from the day they share.
+        let said_in = |list: &[usize]| list.iter().copied().filter(|i| quoted(f, &[&rounds[*i]]).is_some()).collect::<Vec<_>>();
+        let found = [said_in(&sources), if quoted(f, &of(&sources)).is_some() { sources.clone() } else { vec![] }, said_in(&others)].into_iter().find(|l| !l.is_empty());
+        if let Some(from) = found {
+            let q = f.when.as_deref().unwrap_or_default();
+            quote = Some(q);
+            // What the words mean, said in one round.
+            let meaning = |i: usize| -> Option<Meaning> {
+                let read = |ahead: bool| dating::resolve(pack(&rounds[i]), q, given, time(i), ahead);
+                let (here, other) = (read(plan), read(!plan));
+                match here {
+                    // "On June 1st", dated the way the kind of fact speaks against: the words
+                    // may as well mean the other year, and are left to speak for themselves.
+                    Some(r) if !agrees(&r) && other.is_some_and(|o| agrees(&o)) => None,
+                    Some(r) => Some(Meaning::Event(r)),
+                    None if !plan => other.map(Meaning::Due),
+                    None => dating::only_past(pack(&rounds[i]), q, given, time(i)).then_some(Meaning::About(given)),
                 }
             };
-            if let Some(r) = found {
-                out.outcome = Some(if agrees(&r) { "kept" } else { "corrected" });
-            } else if plan && dating::only_past(pack(from), q, given, time(from)) {
-                // The date of what a plan speaks about: right in its text, but not when it is due.
-                out.outcome = Some("kept");
-                about = Some(given);
+            let all: Vec<(usize, Option<Meaning>)> = from.iter().map(|i| (*i, meaning(*i))).collect();
+            // "Yesterday", said on two days: the one that agrees with the extractor's date, if
+            // only one does, and otherwise neither.
+            let mut fits: Vec<_> = all.iter().filter(|(_, m)| m.is_some_and(|m| agrees(&m.range()))).collect();
+            if fits.is_empty() {
+                fits = all.iter().collect();
             }
-        } else if let Some(r) = rounds.iter().find_map(|r| dating::stated(pack(r), crate::engine::user_words(&r.content), given, time(r), plan)) {
-            (out.event, out.outcome) = (Some(r), Some("kept"));
+            let chosen = fits.first().filter(|first| fits.iter().all(|m| m.1 == first.1));
+            out.outcome = Some("unresolved");
+            if let Some(m) = chosen.and_then(|c| c.1) {
+                out.outcome = Some(if agrees(&m.range()) { "kept" } else { "corrected" });
+                match m {
+                    Meaning::Event(r) => out.event = Some(r),
+                    Meaning::Due(r) => out.due = Some(r),
+                    Meaning::About(r) => about = Some(r),
+                }
+            }
+            let from = chosen.map_or(from[0], |c| c.0);
+            if !sources.contains(&from) {
+                sources.push(from);
+            }
+        } else {
+            out.outcome = Some("unsupported");
+            let named = |list: &[usize]| list.iter().find_map(|i| dating::stated(pack(&rounds[*i]), words_of(*i), given, time(*i), plan).map(|r| (*i, r)));
+            if let Some((i, r)) = named(&sources).or_else(|| named(&others)) {
+                (out.event, out.outcome) = (Some(r), Some("kept"));
+                if !sources.contains(&i) {
+                    sources.push(i);
+                }
+            }
         }
     }
-    let mut known: Vec<(Range, bool)> = vec![];
-    for r in rounds {
-        let words = crate::engine::user_words(&r.content);
-        let said = dating::named_in(pack(r), words, time(r), false).into_iter().chain(dating::named_in(pack(r), &r.content[words.len()..], time(r), true));
-        known.extend(said);
-    }
+    // The times named in a round. What only the reply names is no time of an event, and for
+    // another fact it does not outweigh a date that was not confirmed.
+    let event = f.kind.as_deref() == Some("event");
+    let named = |i: usize| {
+        let (words, pack) = (words_of(i), pack(&rounds[i]));
+        let mut all = dating::named_in(pack, words, time(i), false);
+        if !event {
+            all.extend(dating::named_in(pack, &rounds[i].content[words.len()..], time(i), true).into_iter().map(|(r, _)| (r, false)));
+        }
+        all
+    };
+    let mut known: Vec<(Range, bool)> = sources.iter().flat_map(|i| named(*i)).collect();
     known.extend(out.event.into_iter().chain(out.due).chain(about).map(|r| (r, true)));
     // A date that was not confirmed stands nowhere, whatever else the user said, unless they
     // said it in full.
     let refused = given.filter(|_| out.outcome != Some("kept"));
     // Words that are not in the text yet, and few enough to be a time and not a sentence.
     let told = plain(&text);
-    let words = quote.filter(|q| plain(q).split(' ').count() <= 6 && !told.contains(&plain(q)) && dating::tells_when(q));
-    let (rewritten, unread) = dating::rewrite(&text, &known, refused, words.zip(given), said.date_naive(), f.kind.as_deref() != Some("event"))?;
+    let first = pack(&rounds[*sources.last()?]);
+    let words = quote.filter(|q| plain(q).split(' ').count() <= 6 && !told.contains(&plain(q)) && dating::tells_when(first, q));
+    let tell = |known: &[(Range, bool)], sources: &[usize]| {
+        let said = said_at(&of(sources), session_time).unwrap_or(session_said);
+        dating::rewrite(&text, known, refused, words.zip(given), said.date_naive(), !event)
+    };
+    let mut told = tell(&known, &sources);
+    // A date of the text that another round names: that round becomes a source as well.
+    for i in &others {
+        if sources.contains(i) || told.as_ref().is_some_and(|t| t.0 == text) {
+            continue;
+        }
+        let more: Vec<(Range, bool)> = known.iter().copied().chain(named(*i)).collect();
+        let with: Vec<usize> = sources.iter().copied().chain([*i]).collect();
+        if tell(&more, &sources) != told {
+            told = tell(&more, &with);
+            (known, sources) = (more, with);
+        }
+    }
+    let (rewritten, unread) = told?;
     // A date that does not stand, in a form or a language the text is not read in.
     if let Some(year) = refused.map(|g| g.start.format("%Y").to_string()) {
-        if unread.contains(&year) && !rounds.iter().any(|r| crate::engine::user_words(&r.content).contains(&year)) {
+        if unread.contains(&year) && !sources.iter().any(|i| words_of(*i).contains(&year)) {
             return None;
         }
     }
     out.text = rewritten;
+    sources.sort_unstable();
+    out.said = said_at(&of(&sources), session_time);
+    out.sources = sources;
     Some(out)
 }
 
@@ -865,26 +947,21 @@ impl Engine {
                 continue;
             }
             // Cited rounds (1-based); none or out of range means the whole session.
-            let mut src: Vec<&Memory> = cited(&f, rounds.len()).into_iter().map(|i| &rounds[i]).collect();
-            if src.is_empty() {
-                src = rounds.iter().collect();
-            }
-            let refs: Vec<String> = src.iter().filter_map(|r| r.turn_ref.clone()).collect();
-            // The event time: the date the extractor resolved, when it could and the date can
-            // be right. Without one the fact is dated by when it was said, and carries no
-            // event date: an unresolved "a while ago" is not given a guessed day (G38).
-            // A session's rounds may be days apart: the fact is judged against its own.
             let plan = f.kind.as_deref() == Some("plan");
-            let said = said_at(&src, session_time);
             // A date nobody stated is not kept, neither beside the text nor in it. The rest of
             // the fact is: a fact is dropped only when its text cannot be told without the date.
             let pack = |r: &Memory| -> &crate::lang::Pack { r.language.as_deref().and_then(|l| self.languages.pack(l)).unwrap_or(self.languages.default_pack()) };
-            let settled = settle(&f, rounds, said, pack);
+            let settled = settle(&f, rounds, session_time, pack);
             let outcome = settled.as_ref().map_or(Some("dropped"), |s| s.outcome);
             if let Some(outcome) = outcome {
                 crate::metrics::inc("memhouse_enrich_event_dates_total", &[("outcome", outcome)], 1.0);
             }
-            let Some(Settled { text, event, due, .. }) = settled else { continue };
+            // Without an event time the fact is dated by when it was said, and carries no event
+            // date: an unresolved "a while ago" is not given a guessed day (G38). A session's
+            // rounds may be days apart: the fact is judged against its own.
+            let Some(Settled { text, event, due, sources, said, .. }) = settled else { continue };
+            let src: Vec<&Memory> = sources.iter().map(|i| &rounds[*i]).collect();
+            let refs: Vec<String> = src.iter().filter_map(|r| r.turn_ref.clone()).collect();
             let Ok((content, redactions)) = self.redact(&policy, &text).await else { continue };
             let hash = content_hash(&format!("fact\u{1f}{}\u{1f}{}", job.session_id, content));
             if seen.contains(&hash) {
@@ -1159,7 +1236,7 @@ mod tests {
             round("user: Am Dienstag war ich beim Zahnarzt.\nassistant: Oh.", None),
             round("Red Desk: moved on the 3rd", None),
         ];
-        let said = |when: &str| quoted(&extracted("x", "event", when, ""), &rounds).is_some();
+        let said = |when: &str| quoted(&extracted("x", "event", when, ""), &rounds.iter().collect::<Vec<_>>()).is_some();
         for when in ["last Saturday", "\"Last  saturday,\"", "am Dienstag", "on the 3rd", "the regatta … last Saturday", "regatta ... great", "Dienstag beim Zahnarzt"] {
             assert!(said(when), "{when}");
         }
@@ -1214,6 +1291,9 @@ mod tests {
         assert_eq!(run("I got a dog, it was February 16th", f), want("The user got a dog on 16 February 2023.", "2023-02-16", ""));
         let f = extracted("The user got a dog in the week of 8 May 2023.", "event", "two weeks ago", "2023-05-08");
         assert_eq!(run("I got a dog", f), want("The user got a dog.", "", ""));
+        // A date only the reply names, in full: none of the user's event.
+        let f = extracted("The user got a dog on 3 March 2021.", "event", "", "2021-03-03");
+        assert_eq!(run("I got a dog", f), want("The user got a dog.", "", ""));
         // Still to come; and a day that may as well be past is left to the words.
         let f = extracted("The user has deadlines in the week of 5 June 2023.", "fact", "in the next two weeks", "2023-06-05");
         assert_eq!(run("I have deadlines in the next two weeks", f), want("The user has deadlines (\"in the next two weeks\", said on 26 May 2023).", "", "2023-05-26/2023-06-11"));
@@ -1249,6 +1329,25 @@ mod tests {
         let rounds = [first.clone(), Memory { content: "user: I went hiking yesterday".into(), ..second.clone() }];
         let hike = settle(&extracted("The user went hiking on 14 July 2023.", "event", "yesterday", "2023-07-14"), &rounds, session, |_| langs.default_pack()).unwrap();
         assert_eq!(hike.event.unwrap().stamp(), "2023-07-14");
+        // That round is a source of the fact, which is said by then, and goes with it.
+        let mut cites = extracted("The user went hiking on 14 July 2023.", "event", "yesterday", "2023-07-14");
+        cites.rounds = vec![serde_json::json!(1)];
+        let hike = settle(&cites, &rounds, session, |_| langs.default_pack()).unwrap();
+        assert_eq!((hike.event.unwrap().stamp(), hike.sources, hike.said), ("2023-07-14".into(), vec![0, 1], second.occurred_at));
+        // Said on two days: the day of the round the fact cites, whatever is said in another.
+        let both = [Memory { content: "user: I bought a bike yesterday".into(), ..first.clone() }, rounds[1].clone()];
+        cites.rounds = vec![serde_json::json!(2)];
+        let hike = settle(&cites, &both, session, |_| langs.default_pack()).unwrap();
+        assert_eq!((hike.event.unwrap().stamp(), hike.sources), ("2023-07-14".into(), vec![1]));
+        // Nothing cited, and a date that is neither: not certain.
+        let f = extracted("The user went hiking.", "event", "yesterday", "2023-07-12");
+        assert_eq!(settle(&f, &both, session, |_| langs.default_pack()).unwrap().event, None);
+        // A date in the text alone that another round names.
+        let named = [rounds[1].clone(), Memory { content: "user: The bike race is on 3 May 2023, you know".into(), ..second.clone() }];
+        let mut f = extracted("The user went hiking after the race of 3 May 2023.", "event", "", "");
+        f.rounds = vec![serde_json::json!(1)];
+        let hike = settle(&f, &named, session, |_| langs.default_pack()).unwrap();
+        assert_eq!((hike.text, hike.sources), (f.text.clone(), vec![0, 1]));
         // Several rounds, or none cited (the whole session): said by the latest of them.
         assert_eq!(said_at(&[&first, &second], session), second.occurred_at);
         // Rounds without a time of their own: the session's.

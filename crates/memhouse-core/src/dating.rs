@@ -122,7 +122,7 @@ static AGO_DAYS: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b({COUNT}) (weekend|{
 static NEXT: Lazy<Regex> = Lazy::new(|| re(r"\b(?:next|upcoming) (week|month|year)\b"));
 /// The day after the fourth Thursday of November; its sales run for longer.
 static BLACK_FRIDAY: Lazy<Regex> = Lazy::new(|| re(r"\bblack friday\b(?: (sales?|deals?|week|season))?"));
-static IN_UNITS: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(?:in|within) (?:(the next) )?({COUNT}) (day|week|month|year)s?\b")));
+static IN_UNITS: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(in|within) (?:(the next) )?({COUNT}) (day|week|month|year)s?\b")));
 static WITHIN: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b(?:the )?(?:next|coming) ({COUNT}) (day|week|month|year)s?\b")));
 
 /// Words that make a phrase mean something else than the time in it ("the week before last
@@ -454,9 +454,10 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
         add(shift(1, &c[1]), true, Sort::Relative, c.get(0).unwrap());
     }
     for c in IN_UNITS.captures_iter(&t) {
-        let Some(n) = count(&c[2]) else { continue };
-        let to = shift(n, &c[3]);
-        add(if c.get(1).is_some() { to.map(|r| Range { start: today, end: r.end }) } else { to }, true, Sort::Relative, c.get(0).unwrap());
+        let Some(n) = count(&c[3]) else { continue };
+        let to = shift(n, &c[4]);
+        // "Within two days" is any time until then.
+        add(if c.get(2).is_some() || &c[1] == "within" { to.map(|r| Range { start: today, end: r.end }) } else { to }, true, Sort::Relative, c.get(0).unwrap());
     }
     for c in WITHIN.captures_iter(&t) {
         let to = count(&c[1]).and_then(|n| shift(n, &c[2]));
@@ -484,7 +485,7 @@ fn readings(pack: &Pack, quote: &str, said: DateTime<Utc>, ahead: bool) -> (Vec<
         if PART_OF.is_match(&t) {
             found.retain(|f| f.sort == Sort::Named);
         }
-    } else if rest.split(' ').filter(|w| !w.is_empty()).count() > 2 {
+    } else if rest.split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && !pack.time.beside(w)) {
         return none;
     }
     let period = found.iter().find(|f| f.sort == Sort::Relative && f.ahead == ahead).map(|f| f.range);
@@ -545,13 +546,13 @@ pub(crate) fn only_past(pack: &Pack, quote: &str, given: Range, said: DateTime<U
 }
 
 /// Whether a quotation says something about when, so that it can stand where a date stood.
-pub(crate) fn tells_when(quote: &str) -> bool {
+pub(crate) fn tells_when(pack: &Pack, quote: &str) -> bool {
     static WHEN: Lazy<Regex> = Lazy::new(|| {
         re(&format!(
             r"\d|\b(?:ago|(?:day|week|weekend|month|year|decade|season|semester|night|morning|evening|afternoon|hour|holiday|summer|winter|spring|autumn|birthday)s?|fall|{WEEKDAY}|{MONTH}|today|tonight|yesterday|tomorrow|recently|lately|soon|earlier|later|eve|christmas|easter|thanksgiving|halloween)\b"
         ))
     });
-    WHEN.is_match(quote)
+    WHEN.is_match(quote) || quote.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && pack.time.of_time(w))
 }
 
 /// Every time a user's message names, in any reading; of a reply only the dates it names.
@@ -585,18 +586,24 @@ static WRITTEN: Lazy<Regex> = Lazy::new(|| {
     ))
 });
 /// Words after which the day a fact was said is true whatever it is about.
-static BOUND: Lazy<Regex> = Lazy::new(|| re(r"\b(?:as of|before|by|until|after|leading up to|ending|ending on|through)(?: the week of)? ?$"));
+static BOUND: Lazy<Regex> = Lazy::new(|| re(r"\b(?:as of|before|by|until|leading up to|ending|ending on|through)(?: the week of)? ?$"));
+/// "(10 May) to 14 May", and what stands before the second of them.
+static OPENS: Lazy<Regex> = Lazy::new(|| re(r"^,? ?(?:to|until|till|through|and|or|-|–) ?(?:\w+,? )?(?:\d|\p{L}+ \d)"));
+static CLOSES: Lazy<Regex> = Lazy::new(|| re(&format!(r"(?:\d|\b(?:{MONTH})),? ?(?:to|until|till|through|and|or|-|–) ?(?:\w+,? )?$")));
+/// "Soon after", which a plan is of the day it was made, and an event told that day is not.
+static SINCE: Lazy<Regex> = Lazy::new(|| re(r"(?:\b(?:soon|shortly|sometime|a while) )?\bafter ?$"));
 /// Words that need the date after them.
 static NEEDS: Lazy<Regex> = Lazy::new(|| re(r"\b(?:is|was|are|were|be|been|to|from|until|and|or|between|due|dated|set|scheduled|planned|than|of|for|after|before)$"));
 
 /// A fact's text with only the dates that stand: each one written in it must agree with one of
-/// `known`, the times the user's words name (and whether in full), or be the day the fact was said where the text
-/// only bounds it ("as of", "before"). Another is taken out, and the first one taken out gives
+/// `known`, the times the user's words name (and whether in full), or be the day the fact was
+/// said where the text only bounds it ("as of", "before"). Another is taken out, and the first one taken out gives
 /// its place to the user's own words, when there are any: 'The user got a dog ("a few weeks
 /// ago", said on 27 May 2023).' `None` when the sentence cannot be told without the date.
 ///
 /// A date that meets `refused`, the one the extractor gave and the words did not bear out, stands
-/// only when it was said in full. `state` says that the fact is no event: what holds "on" the day it was said holds "as of" it.
+/// only when it was said in full. `state` says that the fact is no event: what holds "on" the day
+/// it was said holds "as of" it.
 ///
 /// The second text is what was not read as a date, for the caller to look for one in it.
 pub(crate) fn rewrite(text: &str, known: &[(Range, bool)], refused: Option<Range>, quote: Option<(&str, Range)>, said: NaiveDate, state: bool) -> Option<(String, String)> {
@@ -617,16 +624,16 @@ pub(crate) fn rewrite(text: &str, known: &[(Range, bool)], refused: Option<Range
         let Some(range) = written(&c) else { continue };
         let before = &text[from..all.start()];
         let lead = c.name("prep").is_some() || c.name("yprep").is_some();
-        let bounded = BOUND.is_match(&text[from..c.name("prep").map_or(all.start(), |p| p.end())]) && range.holds(&Range::day(said));
+        let bounded = BOUND.is_match(&text[from..c.name("prep").map_or(all.start(), |p| p.end())]) && range.holds(&Range::day(said))
+            || (state && range == Range::day(said) && SINCE.is_match(&text[from..all.start()]));
         let weekday_right = c.name("wd").is_none_or(|w| weekday_of(w.as_str()) == Some(range.start.weekday()));
         let doubted = refused.is_some_and(|r| r.meets(&if form == Form::Week { Range::week(range.start) } else { range }));
         let agrees = known.iter().filter(|(_, whole)| *whole || !doubted).any(|(k, _)| match form {
             Form::Week => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(6) }) && Range::week(range.start).meets(k),
             Form::Weekend => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(1) }) && k.len() <= 2,
             Form::Plain => {
-                range.holds(k)
-                    || (k.len() > 1 && range.len() == 1 && (range.start == k.start || range.start == k.end) && !lead)
-                    || (range.len() > 1 && range.meets(k) && k.len() <= range.len())
+                // One end of a run of days written as two dates.
+                range.holds(k) || (range.len() == 1 && ((range.start == k.start && OPENS.is_match(&text[all.end()..])) || (range.start == k.end && CLOSES.is_match(before))))
             }
         });
         if bounded || (agrees && weekday_right) {
@@ -649,14 +656,16 @@ pub(crate) fn rewrite(text: &str, known: &[(Range, bool)], refused: Option<Range
         }
         match quote.take_if(|(given, _)| given.meets(&range)) {
             Some((_, q)) => {
-                out.push_str(before);
+                out.push_str(before.strip_suffix("as of ").unwrap_or(before));
                 out.push_str(&q);
                 from = all.end();
             }
             None => {
-                let trimmed = before.trim_end();
+                // An event told on a day did not happen after it: "after" goes with the day.
+                let since = SINCE.find(before).filter(|_| range == Range::day(said));
+                let trimmed = since.map_or(before, |m| &before[..m.start()]).trim_end();
                 let ends = after.is_empty() || !after.starts_with(' ');
-                if !(lead || trimmed.ends_with(',')) || before.ends_with('(') || (NEEDS.is_match(trimmed) && ends) {
+                if !(lead || since.is_some() || trimmed.ends_with(',')) || before.ends_with('(') || (NEEDS.is_match(trimmed) && ends) {
                     return None;
                 }
                 // Between two commas both go; before one, it stays.
@@ -752,6 +761,8 @@ mod tests {
             ("tomorrow", "2023-05-27", "2023-05-27"),
             ("next Friday", "2023-06-09", "2023-06-09"),
             ("this weekend", "2023-05-27", "2023-05-27/2023-05-28"),
+            ("within two days", "2023-05-27", "2023-05-26/2023-05-28"),
+            ("in two days", "2023-05-28", "2023-05-28"),
             ("in two weeks", "2023-06-05", "2023-06-05/2023-06-11"),
             ("next month", "2023-06", "2023-06"),
             ("in June", "2023-06", "2023-06"),
@@ -769,6 +780,9 @@ mod tests {
         let de = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec!["de".into()], default: "de".into(), packs_dir: String::new() }).unwrap();
         let get = |quote: &str, given: &str| resolve(de.default_pack(), quote, range(given), said, false).map(|r| r.stamp()).unwrap_or_default();
         assert_eq!((get("gestern", "2023-05-25"), get("vor zwei Wochen", "2023-05-08")), ("2023-05-25".into(), "2023-05-08/2023-05-14".into()));
+        // A word beside the time that is not known to leave it as it is: not exact.
+        assert_eq!((get("am 3. Mai", "2023-05-03"), get("ungefähr vor zwei Wochen", "2023-05-08")), ("2023-05-03".into(), String::new()));
+        assert!(tells_when(de.default_pack(), "vor ein paar Wochen") && !tells_when(de.default_pack(), "einen Hund"));
         assert_eq!((get("vor ein paar Wochen", "2023-05-01"), get("im letzten Sommer", "2022")), (String::new(), String::new()));
     }
 
@@ -792,12 +806,22 @@ mod tests {
             ("The wedding is on 27 May 2023.", None),
             ("The user has a ticket of 20 May 2023.", None),
             ("The user got a dog before 20 May 2023.", None),
+            // Told on that day, it was not after it.
+            ("The user got a dog soon after 27 May 2023.", Some("The user got a dog.")),
         ] {
             assert_eq!(run(text, &[], false).as_deref(), want, "{text}");
         }
+        let plan = "The user plans to get a dog soon after 27 May 2023.";
+        assert_eq!(run(plan, &[], true).unwrap(), plan);
         assert_eq!(run("The user is tired on 27 May 2023.", &[], true).unwrap(), "The user is tired as of 27 May 2023.");
         // As precise as the words, or less; the week of a day in it; the wrong weekday goes.
         assert_eq!(run("A dog on 12 April 2023.", &["2023-04"], false).unwrap(), "A dog.");
+        // The first day of a month is a day too; the ends of a run of days are its own.
+        assert_eq!(run("A bike, 1 April 2023, was bought.", &["2023-04"], false).unwrap(), "A bike was bought.");
+        assert_eq!(run("Rome from 12 to 16 May 2023.", &["2023-05-10/2023-05-14"], false), None);
+        for ends in ["Rome from 10 May 2023 to 14 May 2023.", "Rome from 10 May to 14 May 2023.", "Rome between May 10 and May 14, 2023."] {
+            assert_eq!(run(ends, &["2023-05-10/2023-05-14"], false).unwrap(), ends);
+        }
         for (text, known) in
             [("A dog in April 2023.", "2023-04-12"), ("A dog in the week of 15 May 2023.", "2023-05-15/2023-05-21"), ("Rome from 10 to 14 May 2023.", "2023-05-10/2023-05-14")]
         {
