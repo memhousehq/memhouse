@@ -385,13 +385,60 @@ CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memo
 -- Both go with their record, whichever way that goes: an import may bring another record under the
 -- same id later, and no deletion must take that one. (Dropping a partition fires no trigger:
 -- `drop_due_partitions` deletes them.)
+-- But first the notes are handed on. An open request that noted a record, or that matches it and waits for
+-- its hold, would have erased what is derived or promoted from it too. If another erasure or retention
+-- takes the record first, what led from the request to what is left below goes with it, and the request
+-- would be completed with that still there (GOV-09). So whatever is left of what a deletion of the
+-- record reaches (`delete_step`) is noted under the request. Not for the request that this transaction
+-- erases for: it notes what it leaves itself. (`mh_deletion_kept` needs no such step: what is promoted
+-- from a kept record has the same rows since it was written.)
+-- Once for a statement, because one statement may take a record and what is below it in any order.
 CREATE OR REPLACE FUNCTION mh_memory_pending_ad() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  scope_was text := coalesce(current_setting('memhouse.scope', true), '');
+  erasing uuid := nullif(current_setting('memhouse.erasing', true), '')::uuid;
 BEGIN
-  DELETE FROM mh_deletion_pending WHERE memory_id = OLD.id AND tenant = OLD.tenant;
-  DELETE FROM mh_deletion_kept WHERE memory_id = OLD.id AND tenant = OLD.tenant;
-  RETURN OLD;
+  IF NOT EXISTS (SELECT 1 FROM gone) THEN
+    RETURN NULL;
+  END IF;
+  -- What is left may be of another subject than the one row-level security narrows this session to.
+  PERFORM set_config('memhouse.scope', 'service', true);
+  -- (Each again until nothing is found, as in `mh_memory_pending_ai`.)
+  IF EXISTS (SELECT 1 FROM mh_deletion_request d WHERE d.tenant IN (SELECT DISTINCT tenant FROM gone) AND d.status <> 'completed' AND d.id IS DISTINCT FROM erasing) THEN
+  LOOP
+  WITH RECURSIVE claim AS (
+    SELECT g.tenant, p.request_id, g.id, p.root_id, p.noted_at FROM gone g JOIN mh_deletion_pending p ON p.tenant = g.tenant AND p.memory_id = g.id
+    UNION
+    SELECT g.tenant, d.id, g.id, g.id, now() FROM gone g JOIN mh_deletion_request d ON d.tenant = g.tenant AND d.status <> 'completed' AND CASE d.scope
+      WHEN 'record' THEN lower(d.value) = g.id::text
+      WHEN 'user' THEN d.value IN (g.prov_user, g.scope_user)
+      WHEN 'agent' THEN d.value IN (g.prov_agent, g.scope_agent)
+      WHEN 'source' THEN d.value = g.source
+      WHEN 'untrusted' THEN g.status = 'candidate' AND g.metadata ->> 'held' = 'untrusted_source' AND d.value IN ('*', g.source)
+      -- An erasure of a subject or of the tenant takes what matches it, and nothing below that.
+      ELSE false END
+  ), below AS (
+    SELECT tenant, request_id, id, root_id, noted_at, true AS facts FROM claim WHERE request_id IS DISTINCT FROM erasing
+    UNION
+    SELECT b.tenant, b.request_id, n.id, b.root_id, b.noted_at, false FROM below b CROSS JOIN LATERAL (
+      SELECT m.id FROM mh_memory m WHERE m.tenant = b.tenant
+         AND ((b.facts AND m.metadata -> 'source_ids' ? b.id::text) OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.id::text))
+      UNION ALL
+      SELECT g.id FROM gone g WHERE g.tenant = b.tenant
+         AND ((b.facts AND g.metadata -> 'source_ids' ? b.id::text) OR g.metadata -> 'promoted_from' ? b.id::text)) n)
+  INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at)
+    SELECT b.tenant, b.request_id, m.id, b.root_id, b.noted_at FROM below b JOIN mh_memory m ON m.tenant = b.tenant AND m.id = b.id
+    FOR UPDATE OF m
+    ON CONFLICT (request_id, memory_id) DO NOTHING;
+    EXIT WHEN NOT FOUND;
+  END LOOP;
+  END IF;
+  DELETE FROM mh_deletion_pending p USING gone g WHERE p.memory_id = g.id AND p.tenant = g.tenant;
+  DELETE FROM mh_deletion_kept k USING gone g WHERE k.memory_id = g.id AND k.tenant = g.tenant;
+  PERFORM set_config('memhouse.scope', scope_was, true);
+  RETURN NULL;
 END $$;
-CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EACH ROW EXECUTE FUNCTION mh_memory_pending_ad();
+CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory REFERENCING OLD TABLE AS gone FOR EACH STATEMENT EXECUTE FUNCTION mh_memory_pending_ad();
 -- The id a link spells, in any form an id is read in (`Uuid::parse_str`), or null.
 CREATE OR REPLACE FUNCTION mh_link_id(name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE WHEN name ~* '^([0-9a-f]{32}|((urn:uuid:)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})|\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\})$'
@@ -1339,6 +1386,13 @@ impl PgStore {
                 for child in ["mh_structured", "mh_code_ref", "mh_link"] {
                     sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {child} WHERE memory_id = ANY($1)"))).bind(&ids).execute(&mut *tx).await?;
                 }
+                // Where a deletion may be waiting for one of the rows, they go one by one after all: the
+                // trigger then hands on what the deletion would have erased below them (GOV-09).
+                sqlx::query("DELETE FROM mh_memory WHERE tenant = $1 AND id = ANY($2) AND EXISTS (SELECT 1 FROM mh_deletion_request WHERE tenant = $1 AND status <> 'completed')")
+                    .bind(tenant)
+                    .bind(&ids)
+                    .execute(&mut *tx)
+                    .await?;
                 sqlx::query("DELETE FROM mh_deletion_pending WHERE tenant = $1 AND memory_id = ANY($2)").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM mh_deletion_kept WHERE tenant = $1 AND memory_id = ANY($2)").bind(tenant).bind(&ids).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND (source_id = ANY($2) OR summary_id = ANY($2))").bind(tenant).bind(&ids).execute(&mut *tx).await?;
@@ -1665,6 +1719,8 @@ impl PgStore {
             .fetch_optional(&mut *tx)
             .await?;
         anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {request} is completed: nothing more is erased for it");
+        // What the erasures of this transaction leave is noted by them, not handed on (`mh_memory_pending_ad`).
+        sqlx::query("SELECT set_config('memhouse.erasing', $1, true)").bind(request.to_string()).execute(&mut *tx).await?;
         Ok(())
     }
 
