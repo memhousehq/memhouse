@@ -369,27 +369,35 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
     // An erasure locks a source, and then what is below it. A change that leaves the links as they are does not
     // wait for the source, and one that adds a link waits before it locks the record: neither can wait
     // for an erasure that waits for it.
-    let [old, more] = [0, 1].map(|n| record(t, "order", MemoryKind::Semantic, words("order", n), 0, |_| {}));
-    let (old_id, more_id) = (old.memory.id, more.memory.id);
-    let below =
-        record(t, "order", MemoryKind::Semantic, words("order", 2), 0, |m| m.metadata = json!({ "promoted_from": [old_id.to_string()], "promoted_from_kinds": ["semantic"] }));
-    let below_id = below.memory.id;
-    e.store.insert(&[old, more, below]).await?;
-    let mut tx = watch.begin().await?;
-    sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(old_id).execute(&mut *tx).await?;
-    let confirm = sqlx::query("UPDATE mh_memory SET metadata = metadata || '{\"confirmed_by\": \"bench\"}' WHERE id = $1").bind(below_id).execute(&mut writing);
-    let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), confirm).await.is_ok();
-    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "memory.promote".into(), subject: None, memory_id: None, detail: json!({}) };
-    let (sources, kinds) = ([more_id], ["semantic".to_string()]);
-    let mut merge = e.store.promotion_merge(T, below_id, &sources, &kinds, &[], &entry);
-    let waited = waits_for_a_lock(&mut look, "mh_memory", &mut merge).await?;
-    let free = sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE NOWAIT").bind(below_id).execute(&mut *tx).await.is_ok();
-    tx.rollback().await?;
-    let merged = waited && merge.await?;
-    if !confirmed || !waited || !free || !merged {
-        problems.push(format!(
-            "while an erasure has a source locked: a change of the record below that leaves its links was made {confirmed}; one that adds a link waited {waited} without a lock on the record {free}, and was then made {merged}"
-        ));
+    // (An imported promotion can name records in both links, also of another subject, whose erasure the
+    // subject's lock does not hold back.)
+    for link in ["promoted_from", "source_ids"] {
+        let subject = format!("order-{link}");
+        let [old, more] = [0, 1].map(|n| record(t, &subject, MemoryKind::Semantic, words(&subject, n), 0, |_| {}));
+        let evidence = record(t, &format!("{subject}-other"), MemoryKind::Episodic, words(&subject, 2), 0, |_| {});
+        let (old_id, more_id, evidence_id) = (old.memory.id, more.memory.id, evidence.memory.id);
+        let below = record(t, &subject, MemoryKind::Semantic, words(&subject, 3), 0, |m| {
+            m.metadata = json!({ "promoted_from": [old_id.to_string()], "promoted_from_kinds": ["semantic"], "source_ids": [evidence_id.to_string()] });
+        });
+        let below_id = below.memory.id;
+        e.store.insert(&[old, more, evidence, below]).await?;
+        let mut tx = watch.begin().await?;
+        let taken = if link == "source_ids" { evidence_id } else { old_id };
+        sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(taken).execute(&mut *tx).await?;
+        let confirm = sqlx::query("UPDATE mh_memory SET metadata = metadata || '{\"confirmed_by\": \"bench\"}' WHERE id = $1").bind(below_id).execute(&mut writing);
+        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), confirm).await.is_ok();
+        let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "memory.promote".into(), subject: None, memory_id: None, detail: json!({}) };
+        let (sources, kinds) = ([more_id], ["semantic".to_string()]);
+        let mut merge = e.store.promotion_merge(T, below_id, &sources, &kinds, &[], &entry);
+        let waited = waits_for_a_lock(&mut look, "mh_memory", &mut merge).await?;
+        let free = sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE NOWAIT").bind(below_id).execute(&mut *tx).await.is_ok();
+        tx.rollback().await?;
+        let merged = waited && merge.await?;
+        if !confirmed || !waited || !free || !merged {
+            problems.push(format!(
+                "while an erasure has a source locked ({link}): a change of the record below that leaves its links was made {confirmed}; one that adds a link waited {waited} without a lock on the record {free}, and was then made {merged}"
+            ));
+        }
     }
     writing.close().await?;
     watch.close().await?;
