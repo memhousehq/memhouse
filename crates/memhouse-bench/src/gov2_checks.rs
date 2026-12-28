@@ -1004,14 +1004,17 @@ async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow
 /// Two matches of one request, the second promoted from the first and so erased with it. What was derived
 /// from the second goes too, or is noted while a hold keeps it, and a replay of the ledger takes it as well.
 async fn match_below_a_match(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
-    for held in [false, true] {
-        let name = format!("chain-{held}");
+    // (A cascade follows a link that is a list, the keys of an object, or one string.)
+    let forms: [fn(String) -> serde_json::Value; 3] = [|id| json!([id]), |id| json!({ id: true }), |id| json!(id)];
+    for (n, held) in [(0, false), (0, true), (1, false), (2, false)] {
+        let name = format!("chain-{held}-{n}");
         let first = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| m.source = format!("{name}:gone"));
         let second = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| {
             (m.source, m.metadata) = (format!("{name}:gone"), json!({ "promoted_from": [first.memory.id.to_string()] }));
         });
         let mut fact = derived(t, &name, second.memory.id, words(&name, 2));
         fact.memory.source = name.clone();
+        fact.memory.metadata["source_ids"] = forms[n](second.memory.id.to_string());
         let (first_id, second_id, fact_id) = (first.memory.id, second.memory.id, fact.memory.id);
         e.store.insert(&[first, second, fact]).await?;
         let hold = if held { Some(e.hold_place(T, "source", &name, "matter 2026-61", "counsel").await?) } else { None };
@@ -1039,12 +1042,17 @@ async fn match_below_a_match(e: &Engine, t: &Memory, problems: &mut Vec<String>)
         let left = ids_of(e, &name).await?;
         let expected = if held { HashSet::from([fact_id]) } else { HashSet::new() };
         if left != expected || noted != expected.iter().copied().collect::<Vec<_>>() {
-            problems.push(format!("a match erased with another match (its fact held: {held}): {} records left, {} noted ({} each)", left.len(), noted.len(), expected.len()));
+            problems.push(format!(
+                "a match erased with another match (its fact held: {held}, link form {n}): {} records left, {} noted ({} each)",
+                left.len(),
+                noted.len(),
+                expected.len()
+            ));
         }
         let rows = e.store.ledger_export().await?;
         let exact: HashSet<Uuid> = rows.iter().filter(|l| l.scope == "record").filter_map(|l| l.memory_id).collect();
         if !held && ![first_id, second_id, fact_id].iter().all(|id| exact.contains(id)) {
-            problems.push("a match erased with another match: the ledger does not name each record that went, and a replay would leave the fact".into());
+            problems.push(format!("a match erased with another match (link form {n}): the ledger does not name each record that went, and a replay would leave the fact"));
         }
         if let Some(hold) = hold {
             e.hold_release(T, hold.id, "counsel").await?;
@@ -1692,8 +1700,11 @@ async fn retention_resume(base: &Engine, url: String) -> Outcome {
     // The pass is stopped after one batch of its rule: what a killed worker leaves.
     let first = e.retention_run(RetentionLimits { max_batches: Some(1) }).await?;
     let status = e.deletion(T, waiting).await?.status;
-    if status != DeletionStatus::Completed {
-        problems.push(format!("a deletion whose hold has ended is {status:?} after a retention pass that stopped at its limit"));
+    if status != DeletionStatus::Completed || first.deletions_completed != 1 {
+        problems.push(format!(
+            "a deletion whose hold has ended is {status:?} after a retention pass that stopped at its limit, and the pass reports {} completed (1)",
+            first.deletions_completed
+        ));
     }
     let mid = ids_of(&e, s).await?.len();
     // (Counted in the store: a listing is capped.)
