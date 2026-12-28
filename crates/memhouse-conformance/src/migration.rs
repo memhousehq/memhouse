@@ -36,6 +36,10 @@ pub struct Seeded {
     /// A record of each state, to look up on the other side.
     pub superseded: Uuid,
     pub successor: Uuid,
+    /// A forgotten record, the one a legal hold keeps two steps below it, and that hold.
+    pub kept_below: (Uuid, Uuid, Uuid),
+    /// An erased record of which it is undecided whether the held one of `kept_below` came from it.
+    pub undecided_root: Uuid,
     /// The start of the budget period the spend was seeded in.
     pub period_start: DateTime<Utc>,
 }
@@ -350,6 +354,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     anyhow::ensure!(store.delete(TENANT, deleted, "ada").await?, "the seeded record was not deleted");
     anyhow::ensure!(store.delete_subject(TENANT, &erased_subject, "dpo", true).await? == 2, "the seeded subject was not erased");
 
+    let open_request;
     // Legal holds and deletion requests (G22): a hold that still holds, one released; a deletion
     // completed with its certificate, and one a hold keeps back.
     {
@@ -387,7 +392,9 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             canaries: vec![Canary { id: deleted, subject: "user:ada".into(), vector_hashes: vec!["ab".repeat(32)] }],
             certificate: None,
         };
-        store.deletion_put(&request("court-import", DeletionStatus::Held)).await?;
+        let still_held = request("service-log", DeletionStatus::Held);
+        store.deletion_put(&still_held).await?;
+        open_request = still_held.id;
         let mut done = request("old-import", DeletionStatus::Running);
         store.deletion_put(&done).await?;
         let mut cert = DeletionCertificate {
@@ -626,6 +633,8 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         store.enrich_defer(waiting[0].id, waiting[0].attempts, end.trunc_subsecs(6), "the tenant's model budget for the period is used up", budget_at).await?;
     }
 
+    let kept_below;
+    let undecided_root = Uuid::new_v4();
     // Consolidation (G25, schema v16): a summary of two events, and an event that is kept out.
     {
         use memhouse_core::consolidation::{KeepOut, MARK, RECORD};
@@ -638,7 +647,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             ..crate::queue::memory(TENANT, "user:notes", content)
         };
         let event = |n: i64| {
-            let m = round(&format!("The boiler was serviced, visit {n}."), t(100 - n));
+            let m = Memory { source: "service-log".into(), ..round(&format!("The boiler was serviced, visit {n}."), t(100 - n)) };
             NewMemory { embedding: Some(vector(20 + n as u64)), ..NewMemory::new(m, hash_of(&format!("visit {n}"))) }
         };
         let events = [event(1), event(2), event(3)];
@@ -646,7 +655,7 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
         let of: Vec<Uuid> = events[..2].iter().map(|e| e.memory.id).collect();
         let mut m = round("The boiler was serviced twice.", t(6));
         m.metadata = json!({ "derived": true, "source_ids": of, MARK: { "record": RECORD, "sources": 2 } });
-        m.provenance.agent = Some("consolidate".into());
+        (m.source, m.provenance.agent) = ("service-log".into(), Some("consolidate".into()));
         let (summary, first) = (m.id, of[0]);
         let w = IntakeWrite {
             tenant: TENANT.into(),
@@ -674,9 +683,35 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             released_at: None,
         };
         store.legal_hold_put(&hold, &AuditEntry { actor: "counsel".into(), action: "hold.place".into(), ..audit.clone() }).await?;
-        anyhow::ensure!(store.delete(TENANT, first, "ada").await?, "the event was not deleted");
+        // Deleted for the open request (G39): the summary is noted under it, and the note moves.
+        let step = memhouse_core::governance::DeletionStep { request: open_request, scope: ForgetScope::Source, value: "service-log" };
+        anyhow::ensure!(store.erase_for(TENANT, memhouse_core::governance::Erase::Record(first), "ada", &step).await?.is_some(), "the store does not erase for a deletion request");
+        anyhow::ensure!(store.get(TENANT, first).await?.is_none(), "the event was not deleted");
+        let noted: Vec<Uuid> = store.deletion_pending(TENANT, open_request, 10).await?.iter().map(|p| p.memory_id).collect();
+        anyhow::ensure!(noted == [summary], "the held summary was not noted under the deletion request: {noted:?}");
         let kept = store.get(TENANT, summary).await?.map(|m| m.status);
         anyhow::ensure!(kept == Some(MemoryStatus::Expired), "the held summary of a deleted event is {kept:?}, not stored and withdrawn");
+        // Without a request, and further down: what the held record came from goes too, so that only
+        // the store's own link leads to it from the record that was forgotten.
+        let from = |of: Option<Uuid>, agent: &str, text: &str, n: u64| {
+            let mut m = round(text, t(7));
+            if let Some(of) = of {
+                m.metadata = json!({ "promoted_from": [of] });
+            }
+            m.provenance.agent = Some(agent.into());
+            NewMemory { embedding: Some(vector(n)), ..NewMemory::new(m, hash_of(text)) }
+        };
+        let root = from(None, "agent:notes", "The valve was changed.", 25);
+        let between = from(Some(root.memory.id), "agent:notes", "The boiler has a new valve.", 26);
+        let below = from(Some(between.memory.id), "consolidate", "The boiler was repaired once.", 27);
+        kept_below = (root.memory.id, below.memory.id, hold.id);
+        store.insert(&[root, between, below]).await?;
+        anyhow::ensure!(store.delete(TENANT, kept_below.0, "ada").await?, "the record was not deleted");
+        let (gone, kept) = (store.get(TENANT, kept_below.0).await?.is_none(), store.get(TENANT, kept_below.1).await?.is_some());
+        anyhow::ensure!(gone && kept, "forgetting a record with a held one below it: it is gone {gone}, the held one is there {kept}");
+        // What an upgrade could not decide: whether the held record was also kept below this one.
+        let row = json!({ "tenant": TENANT, "root_id": undecided_root, "memory_id": kept_below.1, "undecided": true });
+        anyhow::ensure!(store.migration_load("deletion_kept", &[row]).await? == 1, "the undecided row was not written");
     }
 
     // What a migration leaves behind.
@@ -686,7 +721,9 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
 
     Ok(Seeded {
         period_start: memhouse_core::economics::PeriodKind::Month.bounds(now).0,
-        records: rows.len() - 3 + 3,
+        records: rows.len() - 3 + 3 + 1,
+        kept_below,
+        undecided_root,
         deleted,
         erased_subject,
         gone_words: vec!["walnut".into(), "Balthazar".into(), "marzipan".into()],

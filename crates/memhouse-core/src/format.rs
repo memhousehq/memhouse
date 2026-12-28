@@ -18,7 +18,7 @@ pub const FORMAT: &str = "memhouse.memory";
 /// The format version this build writes. Version 1 files (before schema v2) are still read.
 pub const VERSION: u32 = 2;
 /// The logical schema version (TR-CORE-04, `docs/schema.md`), recorded by every store.
-pub const SCHEMA_VERSION: u32 = 17;
+pub const SCHEMA_VERSION: u32 = 18;
 /// Policy version given to records written before policies were recorded.
 pub const LEGACY_POLICY: &str = "legacy-v1";
 
@@ -462,6 +462,37 @@ pub async fn import(engine: &Engine, r: impl BufRead, actor: &str) -> anyhow::Re
     Ok(rep)
 }
 
+/// Writes the ids a record names as its sources the way the stores write ids. A cascade looks for
+/// them as text, so one in capitals would not be found (GOV-09).
+pub(crate) fn canonical_links(metadata: &mut serde_json::Value) {
+    for key in ["source_ids", "promoted_from"] {
+        let Some(link) = metadata.get_mut(key) else { continue };
+        // (A cascade on Postgres also follows the keys of an object.)
+        if let serde_json::Value::Object(names) = link {
+            let mut spelled: Vec<String> = names.keys().cloned().collect();
+            spelled.sort();
+            for name in spelled {
+                // Of two keys that spell one id, one gets this form and the other stays: together
+                // they would lose a value.
+                let id = Uuid::parse_str(&name).map(|id| id.to_string()).ok().filter(|id| !names.contains_key(id));
+                if let Some((id, value)) = id.and_then(|id| names.remove(&name).map(|v| (id, v))) {
+                    names.insert(id, value);
+                }
+            }
+            continue;
+        }
+        let names = match link {
+            serde_json::Value::Array(names) => names.as_mut_slice(),
+            name => std::slice::from_mut(name),
+        };
+        for name in names {
+            if let Some(id) = name.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+                *name = id.to_string().into();
+            }
+        }
+    }
+}
+
 async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportReport) -> anyhow::Result<()> {
     if recs.is_empty() {
         return Ok(());
@@ -489,6 +520,7 @@ async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportRe
         .zip(vecs)
         .map(|(mut record, v)| {
             record.alt_hash = None;
+            canonical_links(&mut record.metadata);
             ImportRow { record, embedding: Some(v), alt: None }
         })
         .collect();
@@ -505,6 +537,28 @@ async fn insert_records(engine: &Engine, recs: &[RecordLine], rep: &mut ImportRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_are_written_as_ids_are() {
+        let id = "3F2504E0-4F89-41D3-9A0C-0305E82C3301";
+        let mut m = serde_json::json!({ "promoted_from": [id, "An-Origin", 7], "source_ids": id, "note": id });
+        canonical_links(&mut m);
+        let low = id.to_lowercase();
+        assert_eq!(m, serde_json::json!({ "promoted_from": [low, "An-Origin", 7], "source_ids": low, "note": id }));
+        let mut m = serde_json::json!({ "promoted_from": { id: true, "An-Origin": 1 } });
+        canonical_links(&mut m);
+        assert_eq!(m, serde_json::json!({ "promoted_from": { low.as_str(): true, "An-Origin": 1 } }));
+        // Two keys that spell one id: one gets the form that is looked for, and no value is lost.
+        let braced = format!("{{{low}}}");
+        for (before, after) in [
+            (serde_json::json!({ id: 1, braced.as_str(): 2 }), serde_json::json!({ low.as_str(): 1, braced.as_str(): 2 })),
+            (serde_json::json!({ id: 1, low.as_str(): 2 }), serde_json::json!({ id: 1, low.as_str(): 2 })),
+        ] {
+            let mut m = serde_json::json!({ "source_ids": before });
+            canonical_links(&mut m);
+            assert_eq!(m["source_ids"], after);
+        }
+    }
 
     fn vectors_dir() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../memory-format/vectors")

@@ -277,41 +277,56 @@ impl memhouse_core::IntakeQueue for SqliteStore {
 
     async fn discard(&self, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
         let mut c = self.conn();
-        if scope == ForgetScope::Record {
-            // One record leaves its proposal; the other records stay queued (or kept for the operator).
-            let id: Uuid = value.parse()?;
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (n, subject) = drop_queued_record(&tx, tenant, id)?;
-            // A record that was only queued has no row for `Store::delete` to find, so its
-            // deletion is recorded here, with the removal: a backup taken while it was queued
-            // still holds it, and a restore re-applies the ledger (TR-WF-03). A stored record
-            // gets its ledger row from `delete`, which follows.
-            if let Some(subject) = subject {
-                let stored = first(&tx, "SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2", params![tenant, id.to_string()], |_| Ok(()))?.is_some();
-                if !stored {
-                    exec(
-                        &tx,
-                        "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'memory', 'intake.discard')",
-                        params![now(), tenant, subject, id.to_string()],
-                    )?;
-                }
-            }
-            // A promotion of this record that is still queued (or set aside with its content)
-            // goes with it (MEM-05): it is no longer readable by its id, and never written.
-            let promoted = drop_promotions_of(&tx, tenant, &HashSet::from([id]))?;
-            tx.commit()?;
-            return Ok(n + promoted);
-        }
-        let filter = match scope {
-            ForgetScope::Subject => "subject = ?2",
-            ForgetScope::Tenant => "?2 = ?2",
-            ForgetScope::User => "(acting_user = ?2 OR scope_user = ?2)",
-            ForgetScope::Agent => "(agent = ?2 OR scope_agent = ?2)",
-            ForgetScope::Source => "source = ?2",
-            // A queued write has not met the gate yet: none is held as untrusted.
-            ForgetScope::Untrusted => return Ok(0),
-            ForgetScope::Record => unreachable!("handled above"),
-        };
-        exec(&c, &format!("DELETE FROM mh_intake WHERE tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))"), [tenant, value])
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = discard_in(&tx, tenant, scope, value)?;
+        tx.commit()?;
+        Ok(n)
     }
+
+    async fn discard_for(&self, tenant: &str, scope: ForgetScope, value: &str, request: Uuid) -> anyhow::Result<u64> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::governance::deletion_fence(&tx, tenant, request)?;
+        let n = discard_in(&tx, tenant, scope, value)?;
+        tx.commit()?;
+        Ok(n)
+    }
+}
+
+/// `IntakeQueue::discard`, inside the caller's transaction.
+fn discard_in(c: &Connection, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64> {
+    if scope == ForgetScope::Record {
+        // One record leaves its proposal; the other records stay queued (or kept for the operator).
+        let id: Uuid = value.parse()?;
+        let (n, subject) = drop_queued_record(c, tenant, id)?;
+        // A record that was only queued has no row for `Store::delete` to find, so its
+        // deletion is recorded here, with the removal: a backup taken while it was queued
+        // still holds it, and a restore re-applies the ledger (TR-WF-03). A stored record
+        // gets its ledger row from `delete`, which follows.
+        if let Some(subject) = subject {
+            let stored = first(c, "SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2", params![tenant, id.to_string()], |_| Ok(()))?.is_some();
+            if !stored {
+                exec(
+                    c,
+                    "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'memory', 'intake.discard')",
+                    params![now(), tenant, subject, id.to_string()],
+                )?;
+            }
+        }
+        // A promotion of this record that is still queued (or set aside with its content)
+        // goes with it (MEM-05): it is no longer readable by its id, and never written.
+        let promoted = drop_promotions_of(c, tenant, &HashSet::from([id]))?;
+        return Ok(n + promoted);
+    }
+    let filter = match scope {
+        ForgetScope::Subject => "subject = ?2",
+        ForgetScope::Tenant => "?2 = ?2",
+        ForgetScope::User => "(acting_user = ?2 OR scope_user = ?2)",
+        ForgetScope::Agent => "(agent = ?2 OR scope_agent = ?2)",
+        ForgetScope::Source => "source = ?2",
+        // A queued write has not met the gate yet: none is held as untrusted.
+        ForgetScope::Untrusted => return Ok(0),
+        ForgetScope::Record => unreachable!("handled above"),
+    };
+    exec(c, &format!("DELETE FROM mh_intake WHERE tenant = ?1 AND {filter} AND (payload IS NOT NULL OR status IN ('pending', 'running'))"), [tenant, value])
 }

@@ -4,11 +4,14 @@
 //! Row-level security and monthly partitions belong to the Postgres store: one file with one
 //! writer has neither a second connection to defend against nor partitions to drop.
 
-use crate::records::{audit_in, drop_jobs};
+use crate::records::{audit_in, drop_jobs, Below};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::Utc;
-use memhouse_core::governance::{AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, JobRun, LegalHold, PurgeAge, PurgeOutcome, PurgeSpec, ScopeMatch, HELD_SQL};
+use memhouse_core::governance::{
+    AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LegalHold, PendingErasure, PurgeAge, PurgeOutcome, PurgeSpec,
+    ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
+};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
 use rusqlite::types::Value;
@@ -17,9 +20,12 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 /// The condition of a forget scope over the alias `m` (`?2` is the value).
-fn scope_condition(scope: ForgetScope) -> &'static str {
+pub(crate) fn scope_condition(scope: ForgetScope) -> &'static str {
     match scope {
-        ForgetScope::Record => "(m.id = ?2 OR m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id = ?2))",
+        ForgetScope::Record => {
+            "(m.id = ?2 OR m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id = ?2) \
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = ?1 AND k.root_id = ?2 AND k.undecided = 0))"
+        }
         ForgetScope::Subject => "m.subject = ?2",
         ForgetScope::Tenant => "?2 IS NOT NULL",
         ForgetScope::User => "(m.prov_user = ?2 OR m.scope_user = ?2)",
@@ -27,6 +33,20 @@ fn scope_condition(scope: ForgetScope) -> &'static str {
         ForgetScope::Source => "m.source = ?2",
         ForgetScope::Untrusted => "(m.status = 'candidate' AND json_extract(m.metadata, '$.held') = 'untrusted_source' AND (?2 = '*' OR m.source = ?2))",
     }
+}
+
+/// Whether the record, about to be deleted, counts for a deletion request: it matches the
+/// request's scope or was noted under it. (A forget by id counts one, whatever goes with the
+/// record: see `delete_with`.)
+pub(crate) fn counts_for(c: &Connection, tenant: &str, id: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<bool> {
+    let Some(step) = step else { return Ok(false) };
+    // (The record a forget by id names is the root of its cascade, and one whatever goes with it.)
+    let cond = if step.scope == ForgetScope::Record { "?2 IS NULL" } else { scope_condition(step.scope) };
+    let sql = format!(
+        "SELECT 1 FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?3 \
+         AND ({cond} OR EXISTS (SELECT 1 FROM mh_deletion_pending p WHERE p.request_id = ?4 AND p.memory_id = m.id))"
+    );
+    Ok(first(c, &sql, params![tenant, step.value, id, step.request.to_string()], |_| Ok(()))?.is_some())
 }
 
 /// The rows a `forget` by user, agent, source or untrusted source matches, over `m`.
@@ -70,6 +90,14 @@ fn deletion_of(r: &Row) -> anyhow::Result<DeletionRequest> {
         canaries: serde_json::from_str(&r.get::<_, String>("canaries")?)?,
         certificate: certificate.map(|c| serde_json::from_str(&c)).transpose()?,
     })
+}
+
+/// The first step of a transaction that erases for a request. An execution that goes on after
+/// another has completed the request would erase what was written since, which nobody asked to go.
+pub(crate) fn deletion_fence(c: &Connection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+    let status = first(c, "SELECT status FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, request.to_string().as_str()], |r| Ok(r.get::<_, String>(0)?))?;
+    anyhow::ensure!(status.as_deref() != Some("completed"), "deletion request {request} is completed: nothing more is erased for it");
+    Ok(())
 }
 
 fn audit(c: &Connection, tenant: &str, a: &AuditEntry) -> anyhow::Result<()> {
@@ -133,13 +161,14 @@ impl SqliteStore {
             }
             let ids: Vec<Uuid> = batch.iter().map(|b| uuid_of(&b.0)).collect::<anyhow::Result<_>>()?;
             let id_list = ids_json(&ids);
+            crate::records::hand_on(&tx, tenant, &id_list, None)?;
             exec(&tx, "DELETE FROM mh_memory WHERE tenant = ?1 AND id IN (SELECT value FROM json_each(?2))", [tenant, id_list.as_str()])?;
             self.purge_vectors(&tx, batch.iter().map(|b| (b.2.as_str(), b.4.as_str())), batch.iter().filter_map(|b| b.3.as_deref()))?;
             // Records promoted from them stay; a derived fact under a legal hold stays too, and
             // the ledger then says exactly what went (`record` rows): a `retention` row is
             // re-applied with the cascade, which would take the kept fact on a restore.
             let kept = self.held_facts(&tx, tenant, &ids)?;
-            let fact_ids = self.delete_dependents(&tx, tenant, &ids, true, false, true)?;
+            let (fact_ids, ..) = self.delete_dependents(&tx, tenant, &ids, Below { facts: true, promotions: false, kept: false }, true, None)?;
             let facts = fact_ids.len();
             let subjects: HashSet<&str> = batch.iter().map(|b| b.1.as_str()).collect();
             // The jobs that read a purged record or a fact that went with it.
@@ -254,7 +283,7 @@ impl SqliteStore {
         // A sum in the database: two executions each add their own count, neither overwrites.
         exec(
             &self.conn(),
-            "UPDATE mh_deletion_request SET deleted = deleted + ?3, executions = executions + 1 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
+            "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END, executions = executions + 1 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
             params![tenant, id.to_string(), deleted as i64],
         )?;
         self.deletion_one(tenant, id)
@@ -279,9 +308,141 @@ impl SqliteStore {
         Ok(n.max(0) as u64)
     }
 
+    /// `Store::erase_for`: one transaction for the erasure, the request's count and the notes.
+    pub(crate) fn erase_requested(&self, tenant: &str, what: Erase<'_>, actor: &str, step: &DeletionStep<'_>) -> anyhow::Result<Erasure> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        deletion_fence(&tx, tenant, step.request)?;
+        if let Erase::Pending(id) = what {
+            // The caller read the note earlier: the record may have gone since, its note with it,
+            // and an import may have brought another one under its id.
+            let noted: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = ?1 AND request_id = ?2 AND memory_id = ?3)",
+                params![tenant, step.request.to_string(), id.to_string()],
+                |r| r.get(0),
+            )?;
+            if !noted {
+                return Ok(Erasure { deleted: 0, complete: true });
+            }
+        }
+        if let (Erase::Record(id), true) = (what, step.scope != ForgetScope::Record) {
+            // The same for a record that the caller found by the scope of the request: one that is there
+            // under its id by now must match too. If none is, what names the id may be of another that had
+            // it since: whatever took the one the caller found has noted what it left (`hand_on`).
+            let meant: Option<bool> = first(
+                &tx,
+                &format!("SELECT coalesce({}, 0) FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?3", scope_condition(step.scope)),
+                params![tenant, step.value, id.to_string()],
+                |r| Ok(r.get(0)?),
+            )?;
+            if meant != Some(true) {
+                return Ok(Erasure { deleted: 0, complete: true });
+            }
+        }
+        let done = match what {
+            Erase::Record(id) | Erase::Pending(id) => {
+                let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step), step.names(id))? else {
+                    // What a hold keeps below it may have been noted.
+                    tx.commit()?;
+                    return Ok(Erasure { deleted: 0, complete: true });
+                };
+                crate::records::ledger_deleted(&tx, tenant, id, &gone.subject, &gone.ids, gone.kept_held, actor)?;
+                Erasure { deleted: gone.counted, complete: true }
+            }
+            Erase::Subject(subject) => Erasure { deleted: self.delete_subject_in(&tx, tenant, subject, actor, true)?, complete: true },
+            Erase::Tenant => {
+                let t = self.erase_tenant_and_note(&tx, tenant, actor)?;
+                Erasure { deleted: t.deleted, complete: t.complete }
+            }
+        };
+        if done.deleted > 0 {
+            exec(
+                &tx,
+                "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
+                params![tenant, step.request.to_string(), done.deleted as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(done)
+    }
+
+    /// A tenant's erasure with its ledger row, inside the caller's transaction.
+    pub(crate) fn erase_tenant_and_note(&self, c: &Connection, tenant: &str, actor: &str) -> anyhow::Result<TenantErasure> {
+        let (deleted, complete) = self.erase_tenant_in(c, tenant, Some(actor))?;
+        // Under a legal hold the tenant's own ledger row waits for the erasure to complete (GOV-09).
+        if complete {
+            exec(c, "INSERT INTO mh_deletion_ledger (at, tenant, scope, actor) VALUES (?1, ?2, 'tenant', ?3)", params![now(), tenant, actor])?;
+        }
+        Ok(TenantErasure { deleted, complete })
+    }
+
+    pub(crate) fn held_for(&self, tenant: &str, step: &DeletionStep<'_>) -> anyhow::Result<u64> {
+        let c = self.conn();
+        if active_holds(&c, tenant)? == 0 {
+            return Ok(0);
+        }
+        let cond = scope_condition(step.scope);
+        let sql = format!(
+            "SELECT count(*) FROM mh_memory m WHERE m.tenant = ?1 AND ({cond} OR m.id IN (SELECT p.memory_id FROM mh_deletion_pending p WHERE p.request_id = ?3)) AND {HELD_SQL}"
+        );
+        let n: i64 = first(&c, &sql, params![tenant, step.value, step.request.to_string()], |r| Ok(r.get(0)?))?.unwrap_or(0);
+        Ok(n.max(0) as u64)
+    }
+
+    pub(crate) fn pending_of(&self, tenant: &str, request: Uuid, limit: usize) -> anyhow::Result<Vec<PendingErasure>> {
+        rows(
+            &self.conn(),
+            &format!(
+                "SELECT memory_id, root_id, noted_at, holds FROM (SELECT p.memory_id, p.root_id, p.noted_at, \
+                   (SELECT json_group_array(id) FROM (SELECT h.id {HOLDS_OF_SQL} ORDER BY h.placed_at, h.id)) AS holds \
+                   FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2) \
+                 ORDER BY holds <> '[]', memory_id LIMIT ?3"
+            ),
+            params![tenant, request.to_string(), limit.min(i64::MAX as usize) as i64],
+            |r| {
+                Ok(PendingErasure {
+                    memory_id: uuid_of(&r.get::<_, String>(0)?)?,
+                    root_id: uuid_of(&r.get::<_, String>(1)?)?,
+                    noted_at: at(r.get(2)?),
+                    holds: serde_json::from_str(&r.get::<_, String>(3)?)?,
+                })
+            },
+        )
+    }
+
     pub(crate) fn deletion_store(&self, d: &DeletionRequest, a: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // No request is completed while a record noted under it is still there, whatever holds
+        // were released or placed since the caller looked; nor with a certificate that says less
+        // than the request, because another execution has counted an erasure since; nor while it is
+        // undecided whether a record is what a hold kept below the one that the request names.
+        if d.status == DeletionStatus::Completed
+            && tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM mh_deletion_pending p JOIN mh_memory m ON m.tenant = p.tenant AND m.id = p.memory_id WHERE p.tenant = ?1 AND p.request_id = ?2) \
+                   OR EXISTS (SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2 AND (deleted > ?3 OR executions > ?4)) \
+                   OR (?5 = 'record' AND EXISTS (SELECT 1 FROM mh_deletion_kept k JOIN mh_memory m ON m.tenant = k.tenant AND m.id = k.memory_id \
+                        WHERE k.tenant = ?1 AND k.root_id = lower(?6) AND k.undecided <> 0))",
+                params![d.tenant, d.id.to_string(), d.deleted as i64, d.executions as i64, d.scope.as_str(), d.value],
+                |r| r.get(0),
+            )?
+        {
+            return Ok(());
+        }
+        // The sample of a new request was taken before this transaction: what another erasure has taken
+        // since is not this request's to answer for. (Not of a forget by id: that follows a root that is gone.)
+        let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = ?1)", [d.id.to_string()], |r| r.get(0))?;
+        let mut canaries = d.canaries.clone();
+        if !known && d.scope != ForgetScope::Record {
+            let mut there = tx.prepare("SELECT EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2)")?;
+            let mut kept = vec![];
+            for c in canaries {
+                if there.query_row(params![d.tenant, c.id.to_string()], |r| r.get(0))? {
+                    kept.push(c);
+                }
+            }
+            canaries = kept;
+        }
         let written = exec(
             &tx,
             "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, completed_at, deleted, held, executions, canaries, certificate) \
@@ -301,10 +462,13 @@ impl SqliteStore {
                 d.deleted as i64,
                 d.held as i64,
                 d.executions as i64,
-                json(&d.canaries)?,
+                json(&canaries)?,
                 d.certificate.as_ref().map(json).transpose()?,
             ],
         )?;
+        if d.status == DeletionStatus::Completed {
+            exec(&tx, "DELETE FROM mh_deletion_pending WHERE tenant = ?1 AND request_id = ?2", params![d.tenant, d.id.to_string()])?;
+        }
         // The certificate's event is written with the completion, and only by the call that completes it.
         if let Some(a) = a.filter(|_| written > 0) {
             audit(&tx, &d.tenant, a)?;
