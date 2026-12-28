@@ -39,8 +39,9 @@ pub(crate) fn scope_condition(scope: ForgetScope) -> &'static str {
 /// request's scope or was noted under it. (A forget by id counts one, whatever goes with the
 /// record: see `delete_with`.)
 pub(crate) fn counts_for(c: &Connection, tenant: &str, id: &str, step: Option<&DeletionStep<'_>>) -> anyhow::Result<bool> {
-    let Some(step) = step.filter(|s| s.scope != ForgetScope::Record) else { return Ok(false) };
-    let cond = scope_condition(step.scope);
+    let Some(step) = step else { return Ok(false) };
+    // (The record a forget by id names is the root of its cascade, and one whatever goes with it.)
+    let cond = if step.scope == ForgetScope::Record { "?2 IS NULL" } else { scope_condition(step.scope) };
     let sql = format!(
         "SELECT 1 FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?3 \
          AND ({cond} OR EXISTS (SELECT 1 FROM mh_deletion_pending p WHERE p.request_id = ?4 AND p.memory_id = m.id))"
@@ -167,7 +168,7 @@ impl SqliteStore {
             // the ledger then says exactly what went (`record` rows): a `retention` row is
             // re-applied with the cascade, which would take the kept fact on a restore.
             let kept = self.held_facts(&tx, tenant, &ids)?;
-            let (fact_ids, _) = self.delete_dependents(&tx, tenant, &ids, Below { facts: true, promotions: false, kept: false }, true, None)?;
+            let (fact_ids, ..) = self.delete_dependents(&tx, tenant, &ids, Below { facts: true, promotions: false, kept: false }, true, None)?;
             let facts = fact_ids.len();
             let subjects: HashSet<&str> = batch.iter().map(|b| b.1.as_str()).collect();
             // The jobs that read a purged record or a fact that went with it.

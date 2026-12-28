@@ -3013,7 +3013,8 @@ hosted checks; what changed:
     - ~~a forget by source, user or agent does not come back for a record derived or promoted
       from what it deleted that a legal hold kept under another label
       ([governance.md](governance.md#legal-hold)); a forget by id does;~~ (settled by
-      [G39](#g39--erasure-that-survives-holds-restores-and-migration), 27 December 2026)
+      [G39](#g39--erasure-that-survives-holds-restores-and-migration), 27 December 2026, except for
+      requests that were already `held` before schema version 18)
     - the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
       restore of a backup taken before that deletion does not bring it back;
     - a forget that removes a record still only queued writes no ledger row, so a backup
@@ -4358,7 +4359,9 @@ hosted checks; what changed:
     was under way when a request came could not know of it: on Postgres a new request now waits for
     those to end, so each erasure either came before the request or notes what it leaves under it. What a
     request noted is erased once its hold ends also while the policy can't be read, which only the
-    rest of the request needs.
+    rest of the request needs. A completion waits for the erasures under way in the same way: one of
+    them may be handing the request what it leaves. And a match that goes as a promotion of another
+    match takes the facts derived from it along, as it would if it had come first.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Next: the ledger rows for held descendants and queue-only erasures, then row-level security

@@ -780,6 +780,11 @@ impl Engine {
                 // part failed (a policy that can't be read): what is noted needs nothing of it. The
                 // request stays open for the rest.
                 let pending = self.erase_pending(d, &step).await;
+                if scoped.is_err() || pending.is_err() {
+                    // Some of it may have been erased before the error, with what was below it.
+                    self.working.clear();
+                    self.deleted.notify_waiters();
+                }
                 let (n, counted) = scoped?;
                 let (more, more_counted) = pending?;
                 anyhow::Ok((n + more, counted + more_counted))
@@ -1052,10 +1057,10 @@ impl Engine {
         result
     }
 
-    /// A retention pass that failed (its policy can't be read, say) did not come to the open
-    /// deletions, which it carries out last and which wait for nothing of it.
+    /// A retention pass that failed (its policy can't be read, say) or stopped at its limit did not
+    /// come to the open deletions, which it carries out last and which wait for nothing of it.
     async fn deletions_after(&self, tenant: &str, pass: &anyhow::Result<RetentionReport>) {
-        if pass.is_err() {
+        if pass.as_ref().map_or(true, |r| !r.complete) {
             if let Err(e) = self.resume_deletions_all(tenant).await {
                 tracing::warn!("the open deletions of tenant {tenant} could not be carried out; the next pass tries again: {e:#}");
             }

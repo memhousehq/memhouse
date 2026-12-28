@@ -236,6 +236,50 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
         }
         e.hold_release(T, hold.id, "counsel").await?;
     }
+    // Another erasure takes a match that was written after the request looked for the last time, and hands
+    // the request what a hold keeps below it. The completion waits for its end, and then finds the note.
+    let late = record(t, "turns-late", MemoryKind::Episodic, words("turns-late", 0), 0, |m| m.source = "turns-late".into());
+    let below = record(t, "turns-late", MemoryKind::Semantic, words("turns-late", 1), 0, |m| {
+        (m.source, m.metadata) = ("turns-late-matter".into(), json!({ "promoted_from": [late.memory.id.to_string()] }));
+    });
+    let late_id = late.memory.id;
+    e.store.insert(&[late, below]).await?;
+    let hold = e.hold_place(T, "source", "turns-late-matter", "matter 2026-63", "counsel").await?;
+    let d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Source,
+        value: "turns-late".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let done = DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), ..d.clone() };
+    let mut tx = other.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM mh_memory WHERE id = $1").bind(late_id).execute(&mut *tx).await?;
+    let waited = {
+        let completion = e.store.deletion_put(&done);
+        tokio::pin!(completion);
+        let waited = waits_for_a_lock(&mut watch, "pg_advisory_xact_lock", &mut completion).await?;
+        tx.commit().await?;
+        if waited {
+            completion.await?;
+        }
+        waited
+    };
+    let (status, noted) = (e.deletion(T, d.id).await?.status, e.deletion_pending(T, d.id, 10).await?.len());
+    if !waited || status != DeletionStatus::Running || noted != 1 {
+        problems.push(format!("a completion while another erasure hands the request a record: it waited {waited}, the request is {status:?} (running) with {noted} noted (1)"));
+    }
+    e.hold_release(T, hold.id, "counsel").await?;
     // The record a request found by its source goes while its erasure waits for the lock on it, and another
     // that matches is there under its id. The erasure has no lock on that one, which could be replaced in
     // turn before it is deleted: it is left to the next pass.
@@ -515,8 +559,9 @@ pub(crate) async fn hold_ends_during_an_erasure(e: &Engine, url: &str, t: &Memor
         if tokio::time::timeout(std::time::Duration::from_millis(50), &mut erase).await.is_ok() {
             break;
         }
+        // (By its lock: the view cuts a long statement short.)
         let at_the_delete = "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
-                             WHERE l.relation = 'mh_memory'::regclass AND NOT l.granted AND a.query LIKE '%DELETE FROM mh_memory m%' AND a.query LIKE '%RECURSIVE dep%')";
+                             WHERE l.relation = 'mh_memory'::regclass AND NOT l.granted AND l.mode = 'RowExclusiveLock' AND a.query LIKE '%RECURSIVE dep%')";
         waited = sqlx::query_scalar(at_the_delete).fetch_one(&mut watch).await?;
         if waited {
             break;

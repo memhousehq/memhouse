@@ -404,7 +404,7 @@ impl SqliteStore {
         below: Below,
         respect_holds: bool,
         step: Option<&DeletionStep<'_>>,
-    ) -> anyhow::Result<(Vec<Uuid>, u64)> {
+    ) -> anyhow::Result<(Vec<Uuid>, Vec<Uuid>)> {
         // With `respect_holds`, a dependent an active legal hold matches stays (GOV-09).
         let found = rows(
             c,
@@ -416,16 +416,18 @@ impl SqliteStore {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
         )?;
         let mut ids = Vec::with_capacity(found.len());
-        let mut counted = 0;
+        let mut owed = vec![];
         hand_on(c, tenant, &serde_json::Value::from(found.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string(), step.map(|s| s.request))?;
         for (id, content, alt_hash, metadata) in &found {
-            counted += counts_for(c, tenant, id, step)? as u64;
+            if counts_for(c, tenant, id, step)? {
+                owed.push(uuid_of(id)?);
+            }
             exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
             // Both cached vectors, as a direct deletion drops them.
             self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
             ids.push(uuid_of(id)?);
         }
-        Ok((ids, counted))
+        Ok((ids, owed))
     }
 
     /// Delete one record with everything derived from it (see `Store::delete`), inside the
@@ -526,6 +528,10 @@ impl SqliteStore {
         // a procedure), with their cached vectors.
         let first_step = Below { facts: true, promotions, kept: by_id && promotions };
         let further = Below { facts: false, promotions: true, kept: false };
+        // One that the request asked for itself, and that goes here as a promotion of another, is followed
+        // like this one, with its facts: once it has gone, nothing else leads to them.
+        let of_owed = Below { facts: true, ..further };
+        let mut past_promotions = false;
         if subject.is_none() {
             subject = first(
                 c,
@@ -537,8 +543,8 @@ impl SqliteStore {
         let Some(subject) = subject else { return Ok(None) };
         let mut held = if respect_holds { self.held_dependents(c, tenant, &[id], first_step)? } else { vec![] };
         let mut kept: std::collections::BTreeSet<Uuid> = held.iter().copied().collect();
-        let (mut level, n) = self.delete_dependents(c, tenant, &[id], first_step, respect_holds, step)?;
-        counted += n;
+        let (mut level, mut owed) = self.delete_dependents(c, tenant, &[id], first_step, respect_holds, step)?;
+        counted += owed.len() as u64;
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::from([id]);
         loop {
             gone.extend(level.iter().copied());
@@ -549,13 +555,28 @@ impl SqliteStore {
             if frontier.is_empty() || !promotions {
                 break;
             }
-            held = if respect_holds { self.held_dependents(c, tenant, &frontier, further)? } else { vec![] };
+            let (asked, rest): (Vec<Uuid>, Vec<Uuid>) = frontier.into_iter().partition(|u| owed.contains(u));
+            held = vec![];
+            for (from, below) in [(&asked, of_owed), (&rest, further)] {
+                if respect_holds && !from.is_empty() {
+                    held.extend(self.held_dependents(c, tenant, from, below)?);
+                }
+            }
             // A record a hold keeps further down may lose its parents here, and with them
             // every link that leads to it from this record. It is linked to this record
             // itself, so that the deletion reaches it once its hold is released (GOV-09).
             kept.extend(held.iter().copied());
-            let (next, n) = self.delete_dependents(c, tenant, &frontier, further, respect_holds, step)?;
-            (level, counted) = (next, counted + n);
+            (level, owed) = (vec![], vec![]);
+            for (from, below) in [(&asked, of_owed), (&rest, further)] {
+                if from.is_empty() {
+                    continue;
+                }
+                let (next, of_these) = self.delete_dependents(c, tenant, from, below, respect_holds, step)?;
+                past_promotions |= below.facts && !next.is_empty();
+                level.extend(next);
+                owed.extend(of_these);
+            }
+            counted += owed.len() as u64;
         }
         // Also those that name this record themselves: what is promoted from one of them later has no
         // other way to it (`inherit_notes`).
@@ -599,7 +620,7 @@ impl SqliteStore {
         drop_jobs(c, &jobs, true)?;
         // A replay of the ledger could not tell either: it re-applies this one record by record.
         let not_followed = !by_id && first(c, "SELECT 1 FROM mh_deletion_kept WHERE tenant = ?1 AND root_id = ?2", [tenant, ids.as_str()], |_| Ok(()))?.is_some();
-        Ok(Some(Gone { subject, ids: gone, kept_held: !kept.is_empty() || not_followed, counted }))
+        Ok(Some(Gone { subject, ids: gone, kept_held: !kept.is_empty() || not_followed || past_promotions, counted }))
     }
 
     /// Erase a subject (see `Store::delete_subject`), inside the caller's transaction. Records
