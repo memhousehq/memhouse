@@ -259,7 +259,8 @@ pub const LEDGER_KEPT: &str = "kept";
 
 /// A ledger row for a deletion request a legal hold delays (G39): `memory_id` is the *request's*
 /// id, `detail` a [`RequestRow`]. Written when a hold first keeps something of the request, when a
-/// hold is placed or released while it is open, and when it completes; the newest one counts.
+/// hold is placed or released while it is open, when it completes, and when a hold that its rows
+/// have as active is released after that; the newest one counts.
 pub const LEDGER_REQUEST: &str = "request";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

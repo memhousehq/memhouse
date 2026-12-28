@@ -1568,7 +1568,7 @@ impl PgStore {
             .bind(h.placed_at)
             .execute(&mut *tx)
             .await?;
-        self.ledger_open_requests(&mut tx, &h.tenant).await?;
+        self.ledger_hold_changed(&mut tx, &h.tenant, None).await?;
         self.audit_in(&mut tx, &h.tenant, audit).await?;
         tx.commit().await?;
         Ok(())
@@ -1589,7 +1589,7 @@ impl PgStore {
         if n == 0 {
             return Ok(false);
         }
-        self.ledger_open_requests(&mut tx, tenant).await?;
+        self.ledger_hold_changed(&mut tx, tenant, Some(id)).await?;
         self.audit_in(&mut tx, tenant, audit).await?;
         tx.commit().await?;
         Ok(true)
@@ -1659,13 +1659,14 @@ impl PgStore {
             .bind(serde_json::to_value(KeptRow { request, root })?)
             .execute(&mut *tx)
             .await?;
-            self.ledger_request(tx, tenant, request, RequestRowWhen::First).await?;
+            self.ledger_request(tx, tenant, request, RequestRowWhen::First, None).await?;
         }
         Ok(())
     }
 
     /// Write the state of a deletion request, with the holds it may wait for, to the ledger.
-    async fn ledger_request(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, when: RequestRowWhen) -> anyhow::Result<()> {
+    /// `released` is a hold being released, which the row has whatever the two clocks say.
+    async fn ledger_request(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, when: RequestRowWhen, released: Option<Uuid>) -> anyhow::Result<()> {
         let row = sqlx::query("SELECT * FROM mh_deletion_request WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
         let Some(request) = row.as_ref().map(deletion_of).transpose()? else { return Ok(()) };
         let newest: Option<serde_json::Value> =
@@ -1677,9 +1678,10 @@ impl PgStore {
         if !when.due(newest.as_ref(), &request) {
             return Ok(());
         }
-        let holds = sqlx::query("SELECT * FROM mh_legal_hold WHERE tenant = $1 AND (released_at IS NULL OR released_at >= $2) ORDER BY placed_at, id")
+        let holds = sqlx::query("SELECT * FROM mh_legal_hold WHERE tenant = $1 AND (released_at IS NULL OR released_at >= $2 OR id = $3) ORDER BY placed_at, id")
             .bind(tenant)
             .bind(request.requested_at)
+            .bind(released)
             .fetch_all(&mut *tx)
             .await?;
         let holds = holds.iter().map(hold_of).collect::<anyhow::Result<Vec<_>>>()?;
@@ -1695,11 +1697,20 @@ impl PgStore {
     }
 
     /// A hold was placed or released: the open requests of the ledger may wait for other holds now.
-    async fn ledger_open_requests(&self, tx: &mut PgConnection, tenant: &str) -> anyhow::Result<()> {
-        let open: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM mh_deletion_request WHERE tenant = $1 AND status <> 'completed' ORDER BY requested_at, id").bind(tenant).fetch_all(&mut *tx).await?;
-        for id in open {
-            self.ledger_request(tx, tenant, id, RequestRowWhen::Known).await?;
+    /// A release is also written for the completed ones whose rows have the hold as active, or a
+    /// replay of those rows would place it again.
+    async fn ledger_hold_changed(&self, tx: &mut PgConnection, tenant: &str, released: Option<Uuid>) -> anyhow::Result<()> {
+        let requests: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT r.id FROM mh_deletion_request r WHERE r.tenant = $1 AND (r.status <> 'completed' OR EXISTS ( \
+               SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $1 AND l.memory_id = r.id AND l.scope = 'request' \
+                  AND l.detail -> 'holds' @> jsonb_build_array(jsonb_build_object('id', $2::text)))) ORDER BY r.requested_at, r.id",
+        )
+        .bind(tenant)
+        .bind(released.map(|id| id.to_string()))
+        .fetch_all(&mut *tx)
+        .await?;
+        for id in requests {
+            self.ledger_request(tx, tenant, id, RequestRowWhen::Known, released).await?;
         }
         Ok(())
     }
@@ -1967,9 +1978,9 @@ impl PgStore {
         };
         let written = self.deletion_write(&mut tx, d).await?;
         match d.status {
-            DeletionStatus::Held if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Changed).await?,
+            DeletionStatus::Held if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Changed, None).await?,
             // Only of a request a hold delayed: the ledger has it, and must not leave it open.
-            DeletionStatus::Completed if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Known).await?,
+            DeletionStatus::Completed if written > 0 => self.ledger_request(&mut tx, &d.tenant, d.id, RequestRowWhen::Known, None).await?,
             _ => {}
         }
         // (Nothing is written, too, while a noted record is still there, or with a certificate that

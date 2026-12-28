@@ -559,7 +559,8 @@ Two more kinds delete nothing either, and are about deletions a [legal hold](gov
 delays. `kept` names a record a hold kept below one that was erased, with the request it belongs to.
 `request` is a deletion request (its row's id is the request's, not a record's) with the tenant's holds
 since it was made, reasons included; it is written when a hold first delays the request, when what it
-deleted or what is held changes, when a hold is placed or released meanwhile, and when it completes.
+deleted or what is held changes, when a hold is placed or released meanwhile, when it completes, and
+when a hold it was written with is released after that.
 A replay puts the request, the kept records and those holds back, so the deletion waits for the same
 holds and is then carried out; a completed one comes back with its certificate, and the restored audit
 log gets its `deletion.certificate` event again. A build from before schema version 19 refuses a ledger
@@ -568,9 +569,9 @@ with such rows whole: restore with this version or a later one.
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
 holds as they were when the backup was taken, and those a delayed deletion may wait for (the `request`
-rows above). Reconcile the others with your hold history before
-serving, in both directions: a hold *placed* after the backup is missing (place it again), and
-a hold *released* after the backup is active again (release it again, or it keeps exempting
+rows above), as they were when the ledger was exported. Reconcile all of them with your hold history
+before serving, in both directions: a hold *placed* after the backup can be missing (place it again), and
+a hold *released* after the backup can be active again (release it again, or it keeps exempting
 its data from retention and deletion). `memhouse hold list` shows what the database has; the
 `hold.place` and `hold.release` events in your SIEM show what happened since.
 

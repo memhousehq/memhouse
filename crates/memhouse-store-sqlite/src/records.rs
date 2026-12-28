@@ -611,7 +611,7 @@ impl SqliteStore {
                 noted += new;
             }
             if noted > 0 {
-                ledger_request(c, tenant, step.request, RequestRowWhen::First)?;
+                ledger_request(c, tenant, step.request, RequestRowWhen::First, None)?;
             }
         }
         if gone.is_empty() {

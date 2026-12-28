@@ -110,7 +110,8 @@ fn active_holds(c: &Connection, tenant: &str) -> anyhow::Result<i64> {
 }
 
 /// Write the state of a deletion request, with the holds it may wait for, to the ledger.
-pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: RequestRowWhen) -> anyhow::Result<()> {
+/// `released` is a hold being released, which the row has whatever the clock says.
+pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: RequestRowWhen, released: Option<Uuid>) -> anyhow::Result<()> {
     let key = id.to_string();
     let Some(request) = first(c, "SELECT * FROM mh_deletion_request WHERE tenant = ?1 AND id = ?2", [tenant, key.as_str()], deletion_of)? else { return Ok(()) };
     let newest =
@@ -122,8 +123,8 @@ pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: Reque
     }
     let holds = rows(
         c,
-        "SELECT * FROM mh_legal_hold WHERE tenant = ?1 AND (released_at IS NULL OR released_at >= ?2) ORDER BY placed_at, id",
-        params![tenant, us(request.requested_at)],
+        "SELECT * FROM mh_legal_hold WHERE tenant = ?1 AND (released_at IS NULL OR released_at >= ?2 OR id = ?3) ORDER BY placed_at, id",
+        params![tenant, us(request.requested_at), released.map(|id| id.to_string())],
         hold_of,
     )?;
     let actor = request.actor.clone();
@@ -136,10 +137,19 @@ pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: Reque
 }
 
 /// A hold was placed or released: the open requests of the ledger may wait for other holds now.
-fn ledger_open_requests(c: &Connection, tenant: &str) -> anyhow::Result<()> {
-    let open = rows(c, "SELECT id FROM mh_deletion_request WHERE tenant = ?1 AND status <> 'completed' ORDER BY requested_at, id", [tenant], |r| uuid_of(&r.get::<_, String>(0)?))?;
-    for id in open {
-        ledger_request(c, tenant, id, RequestRowWhen::Known)?;
+/// A release is also written for the completed ones whose rows have the hold as active, or a
+/// replay of those rows would place it again.
+fn ledger_hold_changed(c: &Connection, tenant: &str, released: Option<Uuid>) -> anyhow::Result<()> {
+    let requests = rows(
+        c,
+        "SELECT r.id FROM mh_deletion_request r WHERE r.tenant = ?1 AND (r.status <> 'completed' OR EXISTS ( \
+           SELECT 1 FROM mh_deletion_ledger l, json_each(l.detail, '$.holds') h WHERE l.tenant = ?1 AND l.memory_id = r.id AND l.scope = 'request' \
+              AND json_extract(h.value, '$.id') = ?2)) ORDER BY r.requested_at, r.id",
+        params![tenant, released.map(|id| id.to_string())],
+        |r| uuid_of(&r.get::<_, String>(0)?),
+    )?;
+    for id in requests {
+        ledger_request(c, tenant, id, RequestRowWhen::Known, released)?;
     }
     Ok(())
 }
@@ -334,7 +344,7 @@ impl SqliteStore {
             "INSERT INTO mh_legal_hold (id, tenant, target_kind, target, reason, placed_by, placed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![h.id.to_string(), h.tenant, h.target_kind, h.target, h.reason, h.placed_by, us(h.placed_at)],
         )?;
-        ledger_open_requests(&tx, &h.tenant)?;
+        ledger_hold_changed(&tx, &h.tenant, None)?;
         audit(&tx, &h.tenant, a)?;
         Ok(tx.commit()?)
     }
@@ -350,7 +360,7 @@ impl SqliteStore {
         if n == 0 {
             return Ok(false);
         }
-        ledger_open_requests(&tx, tenant)?;
+        ledger_hold_changed(&tx, tenant, Some(id))?;
         audit(&tx, tenant, a)?;
         tx.commit()?;
         Ok(true)
@@ -534,9 +544,9 @@ impl SqliteStore {
         }
         let written = deletion_write(&tx, &d)?;
         match d.status {
-            DeletionStatus::Held if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Changed)?,
+            DeletionStatus::Held if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Changed, None)?,
             // Only of a request a hold delayed: the ledger has it, and must not leave it open.
-            DeletionStatus::Completed if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Known)?,
+            DeletionStatus::Completed if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Known, None)?,
             _ => {}
         }
         if d.status == DeletionStatus::Completed && written > 0 {
