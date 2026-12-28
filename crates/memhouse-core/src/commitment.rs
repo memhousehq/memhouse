@@ -422,6 +422,8 @@ pub struct CommitmentQuery {
     /// expired as due at or after this time, and accepted. Records of other statuses are not
     /// narrowed by it.
     pub overdue_since: Option<DateTime<Utc>>,
+    /// Whose event time is in this `[start, end)` range.
+    pub occurred: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// Only what comes after this [`position`] in the order: the next page.
     pub after: Option<(String, Uuid)>,
     pub limit: usize,

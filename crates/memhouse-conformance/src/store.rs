@@ -5,6 +5,7 @@
 
 use crate::fakes::{EchoExtractor, HashEmbedder};
 use crate::{unless, Report};
+use chrono::{DateTime, Utc};
 use memhouse_core::config::Config;
 use memhouse_core::enrich::Spend;
 use memhouse_core::traits::Store;
@@ -297,6 +298,48 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             Ok(unless(!listed.iter().any(|m| m.id == secret.id) && all.iter().any(|m| m.id == secret.id), || {
                 format!("with the label denied the record was listed: {}; without: {}", listed.iter().any(|m| m.id == secret.id), all.iter().any(|m| m.id == secret.id))
             }))
+        }
+        .await,
+    );
+
+    r.outcome(
+        "list_by_event_time",
+        "a list of an event-time range holds what happened from its start to before its end, chosen before the limit",
+        async {
+            let subject = "kit:store-when";
+            let day = |d: u32| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, d, 0, 0, 0).unwrap();
+            let mut ids = vec![];
+            for (d, content) in [(1, "The first crane was tested."), (5, "A forklift broke down."), (10, "Two lorries left for Riga.")] {
+                let made = e
+                    .remember(RememberRequest {
+                        subject: Some(subject.into()),
+                        content: content.into(),
+                        occurred_at: Some(day(d)),
+                        actor: Some("conformance".into()),
+                        wait: true,
+                        ..Default::default()
+                    })
+                    .await?;
+                ids.push(made.id);
+            }
+            let within = |a: DateTime<Utc>, b: DateTime<Utc>| {
+                let q = ListQuery { tenant: tenant.clone(), subject: Some(subject.into()), limit: 1, occurred: Some((a, b)), ..Default::default() };
+                let store = &store;
+                async move { anyhow::Ok(store.list(&q).await?.iter().map(|m| m.id).collect::<Vec<_>>()) }
+            };
+            // An open end is the first or the last time there is, whatever the store can hold.
+            let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+            // An end before all that is no error either.
+            let before = DateTime::from_timestamp(-210_866_803_201, 0).unwrap_or(first);
+            let got = [
+                within(day(1), day(5)).await?,
+                within(day(5), day(10)).await?,
+                within(day(2), day(5)).await?,
+                within(first, day(5)).await?,
+                within(day(5), last).await?,
+                within(first, before).await?,
+            ];
+            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![], vec![ids[0]], vec![ids[2]], vec![]], || format!("written {ids:?}, the ranges gave {got:?}")))
         }
         .await,
     );
@@ -1161,6 +1204,10 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let unlinked = ids(store.commitments(&q(&|q| q.unlinked = true)).await?);
             let due = ids(store.commitments(&q(&|q| q.due_before = Some(now))).await?);
             let one = ids(store.commitments(&q(&|q| q.limit = 1)).await?);
+            // The start is in the range, the end is not: records 1 and 2, not 3.
+            let ms = |n| now + chrono::Duration::milliseconds(n);
+            let open_ended = ids(store.commitments(&q(&|q| q.occurred = Some((DateTime::<Utc>::MIN_UTC, ms(3))))).await?);
+            let ranged = ids(store.commitments(&q(&|q| q.occurred = Some((ms(1), ms(3))))).await?);
             let other_tenant = ids(store.commitments(&CommitmentQuery { tenant: format!("{tenant}-other"), ..q(&|_| {}) }).await?);
             // Page by page, each from where the one before ended: every record once, in order.
             let mut paged = vec![];
@@ -1182,6 +1229,8 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && unlinked == [id(2)]
                 && due == [id(1), id(2)]
                 && one == [id(1)]
+                && ranged == [id(1), id(0)]
+                && open_ended == [id(1), id(0)]
                 && paged == all
                 && other_tenant.is_empty();
 
