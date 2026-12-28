@@ -290,6 +290,14 @@ month_names = [
   "listopadu", "prosinec", "prosince", "prosinci",
 ]
 # "před dvěma týdny"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["pár", "několik", "několika"]
+# Words beside a date that do not change it.
+beside = ["v", "ve", "dne", "den", "na", "za", "během", "měsíci", "roce"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["asi", "přibližně", "zhruba", "kolem", "okolo", "cca", "téměř", "skoro", "před", "po"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["přibližně", "zhruba", "cca"]
 ago = ["před\\s+{num}\\s+{unit}"]
 # "za poslední měsíc", "minulý týden", "během posledních tří měsíců"; "před týdnem"
 past = [

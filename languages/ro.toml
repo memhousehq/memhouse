@@ -362,6 +362,14 @@ month_names = [
   "ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "august", "septembrie",
   "octombrie", "noiembrie", "decembrie",
 ]
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["câteva", "cateva", "câțiva", "câţiva", "cativa"]
+# Words beside a date that do not change it.
+beside = ["pe", "în", "in", "la", "data", "datei", "de", "cursul", "timpul", "ziua", "luna", "anul"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["aproximativ", "circa", "vreo", "aproape", "jurul", "înainte", "inainte", "după", "dupa"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["aproximativ", "circa"]
 ago = ["acum\\s+{num}\\s+(?:de\\s+)?{unit}", "(?:cu\\s+)?{num}\\s+(?:de\\s+)?{unit}\\s+[îi]n\\s+urm[ăa]"]
 past = ["ultim(?:a|ul|ele|ii)\\s+(?:{num}\\s+(?:de\\s+)?)?{unit}", "{unit}\\s+trecut(?:[ăa])?"]
 # "luna trecută" and "anul trecut" are the previous calendar month and year; "ultima lună" is the
