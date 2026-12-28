@@ -244,6 +244,12 @@ month_names = [
 ]
 # "dhá sheachtain ó shin", "trí seachtaine ó shin". ("coicís ó shin", a fortnight ago, has no
 # number and unit to read; "sé" (six) is left out because it is also "he".)
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["cúpla", "roinnt"]
+# Words beside a date that do not change it.
+beside = ["ar", "i", "in", "an", "na", "de", "le", "mí", "lá", "bliain", "bhliain"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["thart", "timpeall", "beagnach", "roimh", "éis"]
 ago = ["{num}\\s+{unit}\\s+ó\\s+shin"]
 # "le mí anuas", "le trí mhí anuas", "an mhí seo caite"; and "seachtain ó shin" (a week ago, no
 # number), read as the time since then. The first two entries have no {unit}: they keep "an

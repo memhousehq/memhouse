@@ -8,6 +8,7 @@ pub mod classify;
 pub mod commitment;
 pub mod config;
 pub mod consolidation;
+mod dating;
 pub mod economics;
 pub mod engine;
 pub mod enrich;

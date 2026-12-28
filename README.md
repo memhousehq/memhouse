@@ -238,9 +238,9 @@ End-to-end answer accuracy with an LLM judge, with asynchronous enrichment on:
 | Benchmark | Answer model | MemHouse | Published (same answer model unless noted) | Enrichment cost |
 |---|---|---|---|---|
 | LongMemEval_S, 500 q | GPT-4o | **88.6** (to be measured again, see below) | Chronos 92.6, Redis 86.5, Emergence 86.0 (internal system), Mastra 84.2, Supermemory 81.6, Emergence 81.3 (public code), Zep 71.2 | about $1.90 for 23,838 sessions |
-| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** | EverMemOS 86.8, Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
+| LoCoMo, 1,540 q | GPT-4o-mini | **83.9** (to be measured again, see below) | EverMemOS 86.8, Hindsight 83.2 (other models), MemOS 75.8, Zep 75.1, Letta 74.0, Mem0 66.9 | $0.03 |
 
-The LongMemEval_S score will be measured again: the answer instructions of that run quoted details of four of its 500 questions as examples ([details](docs/benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)). Retrieval results use no answer instructions and are unaffected.
+The LoCoMo score will be measured again: two examples in the extraction instructions of that run repeated sentences of the benchmark ([details](docs/benchmarks.md#why-the-locomo-score-will-be-measured-again)). So will the LongMemEval_S score: the answer instructions of that run quoted details of four of its 500 questions as examples ([details](docs/benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)). Retrieval results use no answer instructions and are unaffected.
 
 Enrichment is optional and asynchronous: ingest stores rounds and queues a job; background workers ask a small model (`qwen/qwen3.7-flash`, ~$0.00008 per session) for dated facts, which pass the same write gate. Recall never waits for it. Every QA report records tokens, cost and latency with and without the LLM call.
 

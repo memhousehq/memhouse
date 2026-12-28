@@ -260,6 +260,17 @@ month_names = [
   "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
   "november", "december",
 ]
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["a couple of", "couple of", "a few", "few", "several"]
+# Words beside a date that do not change it.
+beside = ["the", "on", "in", "of"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = [
+  "about", "around", "approximately", "roughly", "circa", "ca", "nearly", "almost", "before",
+  "after",
+]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["ish"]
 ago = ["{num}\\s+{unit}\\s+ago"]
 past = ["(?:past|last|previous)\\s+(?:{num}\\s+)?{unit}"]
 # "last month" and "last year" are the previous calendar month and year.
