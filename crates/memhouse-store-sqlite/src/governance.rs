@@ -517,7 +517,21 @@ impl SqliteStore {
     pub(crate) fn deletion_store(&self, d: &DeletionRequest, a: Option<&AuditEntry>) -> anyhow::Result<()> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let written = deletion_write(&tx, d)?;
+        // The sample of a new request was taken before this transaction: what another erasure has taken
+        // since is not this request's to answer for. (Not of a forget by id: that follows a root that is gone.)
+        let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = ?1)", [d.id.to_string()], |r| r.get(0))?;
+        let mut d = d.clone();
+        if !known && d.scope != ForgetScope::Record {
+            let mut there = tx.prepare("SELECT EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?1 AND id = ?2)")?;
+            let mut kept = vec![];
+            for c in std::mem::take(&mut d.canaries) {
+                if there.query_row(params![d.tenant, c.id.to_string()], |r| r.get(0))? {
+                    kept.push(c);
+                }
+            }
+            d.canaries = kept;
+        }
+        let written = deletion_write(&tx, &d)?;
         match d.status {
             DeletionStatus::Held if written > 0 => ledger_request(&tx, &d.tenant, d.id, RequestRowWhen::Changed)?,
             // Only of a request a hold delayed: the ledger has it, and must not leave it open.

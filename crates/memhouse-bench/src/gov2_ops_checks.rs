@@ -434,6 +434,42 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
     if deleted != Some(0) || e.store.get(T, id).await?.is_none() {
         problems.push(format!("a record that took the place of one whose erasure waited for its lock ({waited}): {deleted:?} erased without a lock on it (0)"));
     }
+    // An erasure is under way that can't know of a request that comes meanwhile. The request waits for
+    // its end: what it took is then no match of the request, and not in its sample either.
+    let root = record(t, "turns-new", MemoryKind::Episodic, words("turns-new", 0), 0, |m| m.source = "turns-new".into());
+    let below = record(t, "turns-new-other", MemoryKind::Semantic, words("turns-new", 1), 0, |m| {
+        (m.source, m.metadata) = ("turns-new-matter".into(), json!({ "promoted_from": [root.memory.id.to_string()] }));
+    });
+    let (root_id, below_id) = (root.memory.id, below.memory.id);
+    e.store.insert(&[root, below]).await?;
+    let hold = e.hold_place(T, "source", "turns-new-matter", "matter 2026-60", "counsel").await?;
+    let mut tx = other.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM mh_memory WHERE id = $1").bind(root_id).execute(&mut *tx).await?;
+    let forget = e.forget_by(ForgetRequest { tenant: Some(T.into()), source: Some("turns-new".into()), actor: Some("dpo".into()), ..Default::default() });
+    tokio::pin!(forget);
+    let waited = waits_for_a_lock(&mut watch, "pg_advisory_xact_lock", &mut forget).await?;
+    let unknown: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM mh_deletion_request WHERE value = 'turns-new')").fetch_one(&mut watch).await?;
+    tx.commit().await?;
+    let d = if waited {
+        let done = forget.await?;
+        Some(e.deletion(T, done.deletion_id.unwrap_or_default()).await?)
+    } else {
+        // (It waits elsewhere, for the record, with locks of its own.)
+        let _ = forget.await;
+        None
+    };
+    if !waited
+        || !unknown
+        || d.as_ref().is_none_or(|d| d.status != DeletionStatus::Completed || !d.canaries.is_empty() || d.deleted != 0)
+        || e.store.get(T, below_id).await?.is_none()
+    {
+        problems.push(format!(
+            "a forget that came during an erasure of its only match: it waited {waited}, stored only after that {unknown}, {:?} (completed, with nothing in its sample and nothing deleted)",
+            d.map(|d| (d.status, d.canaries.len(), d.deleted))
+        ));
+    }
+    e.hold_release(T, hold.id, "counsel").await?;
     other.close().await?;
     watch.close().await?;
     Ok(())
