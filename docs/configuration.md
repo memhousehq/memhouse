@@ -111,7 +111,6 @@ window_top = 3
 window_top_weight = 1.0
 list_extra = 0                         # more memories for a count or list question (0 = off)
 context_whole_rounds = 3
-context_lead_facts = 0                 # best-ranked facts shown apart in the answer context (0 = off)
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
 working_cache_sessions = 1000
@@ -379,7 +378,6 @@ restart, and can only tighten governance.
 | `working_cache_items` | 50 | working-memory records kept per session, newest first; older ones are found by search |
 | `subquery_weight` | 0.0 | weight of "A or B" sub-query probes (off: added noise on LongMemEval) |
 | `context_whole_rounds` | 3 | in the `context` block of a recall, the best-ranked excerpts given whole; a long reply in an excerpt below them is cut where its round's vector ends and marked `[…]`. 0 gives every excerpt whole; the hits always carry the whole text |
-| `context_lead_facts` | 0 | in the `context` block of a recall, the best-ranked extracted facts shown first, under a heading of their own; the other facts follow, each part oldest first. Changes only a block with more facts than this. 0 gives one list by date |
 | `recall_timeout_ms` | 450 | retrieval (policy read, query embedding, search, exact probe) that fails or takes longer answers an empty result flagged `degraded` instead of an error (PERF-07): the default leaves room to answer within 500 ms; 0 waits as long as it takes. Reranking, when on, is not part of it: it has [`[rerank] timeout_ms`](#rerank) |
 
 How the weights combine in fusion:

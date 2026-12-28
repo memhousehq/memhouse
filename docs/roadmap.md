@@ -4298,16 +4298,13 @@ hosted checks; what changed:
   model reads it, and questions whose key or judgement is doubtful. The other 250 questions are
   unused. A new score with GPT-4o and the corrected answer instructions needs a paid run.
 
-- **Progress (2026-12-28): the closest facts first (off by default, answers not measured yet).** The
-  saved answers of the two plain runs above were read again for the multi-session questions, the
-  weakest type (44 and 42 of 61). Most wrong answers are undercounts. The facts read from a labelled
-  message were nearly always there, and near the top: ranked again by similarity to the question
-  (an approximation of recall's own order), 93% of those found have their best fact among the first
-  10 of 50, for the questions answered wrong as well. But the answer context puts the 50 in order of
-  date, where the ranking is lost, and the model passes over some. `[memory] context_lead_facts` (`--context-lead-facts` in a
-  benchmark run) shows the best-ranked facts first, apart from the others. The rule by which it is
-  kept is fixed before the runs
-  ([benchmarks.md](benchmarks.md#the-closest-facts-first---context-lead-facts)).
+- **Progress (2026-12-28): the closest facts first, tried and not kept.** The saved answers to the
+  multi-session questions were read again: mostly undercounts, with the needed facts in the context
+  and, by an approximate ranking, 93% of those found among the 10 closest of 50. Putting the 15
+  best-ranked facts first, instead of all 50 by date, changed nothing measurable: −2.3 points on
+  59 multi-session questions (95% interval −8.5 to +4.0) and −0.4 on all 241 (−3.0 to +2.2), three
+  runs each with `gpt-6-luna` ([results](benchmarks.md#tried-and-not-kept-the-closest-facts-first)).
+  The setting was taken out again. The multi-session deliverable stays open.
 
 #### G39 — Erasure that survives holds, restores and migration
 

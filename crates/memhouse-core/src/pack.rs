@@ -284,22 +284,19 @@ pub fn render(subject: &str, hits: &[Hit], format: RenderFormat, how: &Rendering
 }
 
 /// What rendering reads besides the hits: the language packs (the time phrases an excerpt's
-/// relative dates are resolved with), `memory.context_whole_rounds` and
-/// `memory.context_lead_facts`.
+/// relative dates are resolved with) and `memory.context_whole_rounds`.
 #[derive(Clone, Copy)]
 pub struct Rendering<'a> {
     pub langs: &'a Languages,
     /// How many of the best-ranked excerpts the `context` block gives whole (0: all).
     pub whole_rounds: usize,
-    /// How many of the best-ranked facts the `context` block sets apart, before the others (0: none).
-    pub lead_facts: usize,
 }
 
 impl Rendering<'static> {
     /// English, every excerpt whole: for the forms that read neither, and for tests.
     pub fn plain() -> Rendering<'static> {
         static ENGLISH: once_cell::sync::Lazy<std::sync::Arc<Languages>> = once_cell::sync::Lazy::new(Languages::english);
-        Rendering { langs: &ENGLISH, whole_rounds: 0, lead_facts: 0 }
+        Rendering { langs: &ENGLISH, whole_rounds: 0 }
     }
 }
 
@@ -336,9 +333,6 @@ fn sources(m: &Memory) -> Vec<uuid::Uuid> {
 /// - Extracted facts first, oldest first, each with the day it was said and, when it is known
 ///   and differs, the day of the event it is about ("went hiking last Friday", said on a
 ///   Saturday, is an event of the Friday).
-/// - With `lead_facts`, that many of the best-ranked facts come first, under a heading of their
-///   own, and the others after them, each part oldest first: in one long list by date, a reader
-///   passes over a fact that ranks among the best (G26).
 /// - Of facts that state the same thing at different times, the earlier ones are marked as
 ///   earlier, with the day of the latest statement, so a value that changed is not read as
 ///   current ([`earlier_statements`]).
@@ -361,9 +355,6 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
     let mut facts: Vec<&Hit> = hits.iter().filter(|h| is_derived(&h.memory)).collect();
     let mut excerpts: Vec<&Hit> = hits.iter().filter(|h| !is_derived(&h.memory)).collect();
     let when = |m: &Memory| m.occurred_at.unwrap_or(m.created_at);
-    // Taken in rank order, the order of `hits`, before the facts are sorted by date. With no more
-    // facts than that there is nothing to set them apart from.
-    let lead: HashSet<uuid::Uuid> = if facts.len() > how.lead_facts { facts.iter().take(how.lead_facts).map(|h| h.memory.id).collect() } else { HashSet::new() };
     facts.sort_by_key(|h| (when(&h.memory), h.memory.id));
     // Rank order is the order of `hits`; the excerpts are then shown oldest first.
     let whole = shown_whole(hits, how);
@@ -372,29 +363,27 @@ pub fn render_context(subject: &str, hits: &[Hit], how: &Rendering) -> String {
     let earlier = earlier_statements(&facts);
     let mut out: Vec<String> = vec![];
     if !facts.is_empty() {
-        let line = |h: &&Hit| {
-            let m = &h.memory;
-            let said = said_date(m).unwrap_or_else(|| when(m).date_naive()).format("%Y-%m-%d").to_string();
-            let planned = m.metadata.get("planned_for").and_then(|v| v.as_str());
-            let dates = match (planned, event_date(m)) {
-                (Some(p), _) => format!("planned for {p}; said {said}"),
-                (None, Some(e)) if e != said => format!("event {e}; said {said}"),
-                _ => format!("said {said}"),
-            };
-            let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default() + org_mark(h);
-            let old = earlier.get(&m.id).map(|d| format!("; earlier statement, see the one said {d}")).unwrap_or_default();
-            let mut from: Vec<usize> = sources(m).iter().filter_map(|id| number.get(id).copied()).collect();
-            from.sort();
-            from.dedup();
-            let from = if from.is_empty() { String::new() } else { format!(" (from excerpt {})", from.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")) };
-            format!("- [{dates}{held}{old}] {}{from}", m.content.replace('\n', " "))
-        };
-        let (first, others): (Vec<&Hit>, Vec<&Hit>) = facts.iter().partition(|h| lead.contains(&h.memory.id));
-        if !first.is_empty() {
-            out.push(format!("Facts closest to the question, extracted from the conversations (oldest first):\n{}", first.iter().map(line).collect::<Vec<_>>().join("\n")));
-        }
-        let heading = if first.is_empty() { "Facts" } else { "Other facts" };
-        out.push(format!("{heading} extracted from the conversations (oldest first):\n{}", others.iter().map(line).collect::<Vec<_>>().join("\n")));
+        let lines: Vec<String> = facts
+            .iter()
+            .map(|h| {
+                let m = &h.memory;
+                let said = said_date(m).unwrap_or_else(|| when(m).date_naive()).format("%Y-%m-%d").to_string();
+                let planned = m.metadata.get("planned_for").and_then(|v| v.as_str());
+                let dates = match (planned, event_date(m)) {
+                    (Some(p), _) => format!("planned for {p}; said {said}"),
+                    (None, Some(e)) if e != said => format!("event {e}; said {said}"),
+                    _ => format!("said {said}"),
+                };
+                let held = standing(m).map(|s| format!("; {s}")).unwrap_or_default() + org_mark(h);
+                let old = earlier.get(&m.id).map(|d| format!("; earlier statement, see the one said {d}")).unwrap_or_default();
+                let mut from: Vec<usize> = sources(m).iter().filter_map(|id| number.get(id).copied()).collect();
+                from.sort();
+                from.dedup();
+                let from = if from.is_empty() { String::new() } else { format!(" (from excerpt {})", from.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")) };
+                format!("- [{dates}{held}{old}] {}{from}", m.content.replace('\n', " "))
+            })
+            .collect();
+        out.push(format!("Facts extracted from the conversations (oldest first):\n{}", lines.join("\n")));
     }
     if !excerpts.is_empty() {
         let blocks: Vec<String> = excerpts
@@ -655,7 +644,7 @@ mod tests {
     #[test]
     fn a_derived_fact_of_the_org_partition_says_whose_it_is() {
         let langs = crate::lang::Languages::english();
-        let how = Rendering { langs: &langs, whole_rounds: 0, lead_facts: 0 };
+        let how = Rendering { langs: &langs, whole_rounds: 0 };
         let mut own = hit("The customer has a Falcon router.", 1.0);
         let mut org = hit("Falcon routers are reset with the red button.", 0.9);
         own.memory.metadata = serde_json::json!({ "derived": true });
@@ -960,29 +949,6 @@ mod tests {
         assert_eq!(render("user:1", &two, RenderFormat::Context, &Rendering::plain()).matches("Zyx Bakery").count(), 2);
         assert_eq!(RenderFormat::parse("context"), Some(RenderFormat::Context));
         assert!(!render("user:1", &[], RenderFormat::Context, &Rendering::plain()).is_empty());
-    }
-
-    /// G26: the best-ranked facts are set apart, each part oldest first; no fact is lost or shown
-    /// twice, and the marks still look at all of them.
-    #[test]
-    fn the_answer_context_sets_the_closest_facts_apart() {
-        let old = fact("The user's commute takes 45 minutes.", "2023-03-02", None, [1.0, 0.0]);
-        let new = fact("The user's commute now takes 30 minutes.", "2023-06-10", None, [0.98, 0.2]);
-        let hike = fact("The user went hiking on 14 July 2023.", "2023-07-15", Some("2023-07-14"), [0.0, 1.0]);
-        let cat = fact("The user adopted a cat.", "2023-01-05", None, [0.0, 1.0]);
-        // Rank order: neither by date nor by its reverse.
-        let hits = [hike, old, new, cat];
-        let shown = |lead_facts: usize| render("user:1", &hits, RenderFormat::Context, &Rendering { lead_facts, ..Rendering::plain() });
-        let block = shown(2);
-        let at = |s: &str| block.find(s).unwrap_or_else(|| panic!("{s} not in {block}"));
-        let order = ["Facts closest to the question", "45 minutes", "went hiking", "Other facts extracted", "adopted a cat", "30 minutes"].map(at);
-        assert!(order.is_sorted(), "{block}");
-        assert_eq!(block.lines().filter(|l| l.starts_with("- [")).count(), 4, "{block}");
-        // The later statement is among the others, and still marks the earlier one.
-        assert!(block.contains("- [said 2023-03-02; earlier statement, see the one said 2023-06-10]"), "{block}");
-        // Off, or with nothing to set them apart from: one list, as before.
-        assert_eq!(shown(4), shown(0));
-        assert!(shown(0).starts_with("Facts extracted from the conversations (oldest first):\n") && !shown(0).contains("closest"));
     }
 
     proptest! {

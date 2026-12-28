@@ -11,8 +11,6 @@ A new implementation in Rust on Postgres + pgvector. It replaces the Elixir impl
 [memhousehq/archive-memhouse](https://github.com/memhousehq/archive-memhouse); there is no upgrade
 path from 0.x data other than export and import.
 
-- `[memory] context_lead_facts` (off by default) shows the facts closest to the question first in
-  the answer context, apart from the others.
 - `occurred_from` and `occurred_to` on a recall look inside a period; the MCP `recall` tool takes
   them and `mode`, and tells an agent when to recall again (API 1.18.0).
 - Write gate with redaction and injection quarantine, deduplication, supersession, validity

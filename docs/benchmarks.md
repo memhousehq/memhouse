@@ -669,23 +669,28 @@ that extracts them was not available).
   explanation held the answer. Asked again about the same refusal it often decides otherwise, which
   moves a run by up to 4 questions: compare the score without accepted refusals too.
 
-### The closest facts first (`--context-lead-facts`)
+### Tried and not kept: the closest facts first
 
-`[memory] context_lead_facts` sets the best-ranked facts apart from the others in the answer
-context; the same facts are given either way. Fixed on 28 December 2026, before the first run:
+28 December 2026. Multi-session questions are the weakest type, and most of their wrong answers are
+undercounts, although the needed facts are nearly always in the context. It lists 50 facts in order
+of date. A trial setting put the 15 best-ranked ones first, under a heading of their own (built in
+commit 18af41b, taken out again). What was compared and the rule for keeping it were fixed before
+the first run: three runs of each on the even half of LongMemEval_S, and the odd half only if the
+multi-session questions gained.
 
-- **What is compared.** `--context-lead-facts 15` against 0 on one build, with the same stored
-  facts, 50 facts and 10 excerpts. No other value is tried on these questions.
-- **Which questions.** Those whose conversations all have stored facts, so that nothing is extracted
-  again: 241 of the 250 of the even half (59 of its 61 multi-session questions; 9 questions have one
-  session each that was never extracted). The odd half follows the same rule.
-- **Runs.** Three of each on the even half of LongMemEval_S. Only if the multi-session questions
-  gain there and the whole half does not lose, three of each on the odd half, once.
-- **When it becomes the default.** Over both halves, the 95% bootstrap interval (by question, over
-  the mean of its three runs) of the gain on multi-session questions is above zero, and all
-  questions together are not down by more than one point. Otherwise it stays off, and the result is
-  recorded here.
-- **The odd half** was not read for this change; the wrong answers of the even half were.
+They did not. `gpt-6-luna` as answer model and judge, one build, the same stored facts, 241
+questions (9 of the 250 have a session that was never extracted). The checked prompts of the two
+sides differed only in the order of the facts and the headings. Right answers, mean of three runs:
+
+| Questions | By date | Closest 15 first | Difference (95% bootstrap interval, by question) |
+|---|---|---|---|
+| Multi-session (59) | 66.1% | 63.8% | −2.3 points (−8.5 to +4.0) |
+| All (241) | 81.3% | 80.9% | −0.4 points (−3.0 to +2.2) |
+| Multi-session, accepted refusals as wrong | 65.5% | 63.3% | −2.3 points (−7.9 to +3.4) |
+| All, accepted refusals as wrong | 79.7% | 79.3% | −0.4 points (−3.0 to +2.2) |
+
+A gain of up to about 4 points on multi-session questions is not ruled out, but nothing points to
+one. The odd half was not run and stays unused.
 
 ## Synthetic timeline suites
 

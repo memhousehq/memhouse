@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn a_shortened_excerpt_can_still_be_found() {
         let langs = memhouse_core::lang::Languages::load(&Default::default()).unwrap();
-        let how = Rendering { langs: &langs, whole_rounds: 1, lead_facts: 0 };
+        let how = Rendering { langs: &langs, whole_rounds: 1 };
         let hit = |text: &str| -> Hit {
             let now = "2026-03-01T00:00:00Z";
             serde_json::from_value(json!({ "score": 1.0, "memory": {

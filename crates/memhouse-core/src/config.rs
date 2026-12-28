@@ -1108,11 +1108,6 @@ pub struct MemoryConfig {
     /// block holds more, shorter evidence. 0 gives every excerpt whole. The hits themselves
     /// always carry the whole text.
     pub context_whole_rounds: usize,
-    /// In the `context` block, this many of the best-ranked extracted facts are set apart under a
-    /// heading of their own, before the others: in one long list by date, a reader passes over
-    /// facts that rank among the best. Changes only a block with more facts than this. 0 = off,
-    /// one list.
-    pub context_lead_facts: usize,
     /// Retrieval that fails or takes longer than this (milliseconds) answers with an empty
     /// result flagged `degraded` instead of an error (PERF-07). 0 waits as long as it takes.
     pub recall_timeout_ms: u64,
@@ -1155,7 +1150,6 @@ impl Default for MemoryConfig {
             subquery_weight: 0.0,
             template: None,
             context_whole_rounds: 3,
-            context_lead_facts: 0,
             recall_timeout_ms: 450,
             working_cache_secs: 5,
             working_cache_sessions: 1000,
