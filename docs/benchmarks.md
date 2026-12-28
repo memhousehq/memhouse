@@ -676,6 +676,9 @@ context; the same facts are given either way. Fixed on 28 December 2026, before 
 
 - **What is compared.** `--context-lead-facts 15` against 0 on one build, with the same stored
   facts, 50 facts and 10 excerpts. No other value is tried on these questions.
+- **Which questions.** Those whose conversations all have stored facts, so that nothing is extracted
+  again: 241 of the 250 of the even half (59 of its 61 multi-session questions; 9 questions have one
+  session each that was never extracted). The odd half follows the same rule.
 - **Runs.** Three of each on the even half of LongMemEval_S. Only if the multi-session questions
   gain there and the whole half does not lose, three of each on the odd half, once.
 - **When it becomes the default.** Over both halves, the 95% bootstrap interval (by question, over
