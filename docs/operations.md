@@ -1020,7 +1020,9 @@ before the first new one starts, instead of rolling. While old and new processes
 place no hold and forget nothing.
 On Postgres that start also takes over which records a hold kept below an erased one (kept as lists of
 ids before), in one transaction with the new schema version: an upgrade that is interrupted leaves the
-lists where the old version finds them. A list that an old process writes after that is taken over as it
+lists where the old version finds them. Start the new version again then, not the old one: the triggers
+may be there already, and with them a request that the old version carries on can stay open, since it does
+not know what was noted for it. The new version completes it. A list that an old process writes after that is taken over as it
 is written. Of some records it can't tell whether they are the ones that were kept, or others with the
 same id. They are taken over as undecided: a warning in the log names each at every start, a `forget` of
 the erased record does not take them, and a deletion request for it is not completed. Decide on each:
