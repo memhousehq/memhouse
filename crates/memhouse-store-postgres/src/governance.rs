@@ -300,6 +300,18 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- or waits, and its trigger then finds the row written here.)
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
+-- First, the ids in the links of records stored before are written the way a cascade looks for them, as
+-- an import writes them now (`canonical_links`): one in capitals was never found.
+UPDATE mh_memory m SET metadata = m.metadata || (
+    SELECT jsonb_object_agg(l.key, CASE jsonb_typeof(l.value)
+             WHEN 'string' THEN CASE WHEN l.value #>> '{}' ~* id.form THEN to_jsonb(lower(l.value #>> '{}')) ELSE l.value END
+             WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' AND e.v #>> '{}' ~* id.form THEN to_jsonb(lower(e.v #>> '{}')) ELSE e.v END ORDER BY e.n), '[]')
+                                  FROM jsonb_array_elements(l.value) WITH ORDINALITY AS e(v, n))
+             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(CASE WHEN o.key ~* id.form THEN lower(o.key) ELSE o.key END, o.value), '{}') FROM jsonb_each(l.value) AS o)
+             ELSE l.value END)
+      FROM jsonb_each(m.metadata) AS l, (VALUES ('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')) AS id(form)
+     WHERE l.key IN ('source_ids', 'promoted_from'))
+ WHERE (m.metadata ? 'source_ids' AND (m.metadata -> 'source_ids')::text ~ '[A-F]') OR (m.metadata ? 'promoted_from' AND (m.metadata -> 'promoted_from')::text ~ '[A-F]');
 WITH k AS MATERIALIZED (
   SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
     FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.')
