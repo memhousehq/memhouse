@@ -1001,44 +1001,59 @@ async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow
     Ok(())
 }
 
+/// The forms of a link that a cascade follows: a list of ids, the keys of an object, one string.
+pub(crate) const LINK_FORMS: [fn(String) -> serde_json::Value; 3] = [|id| json!([id]), |id| json!({ id: true }), |id| json!(id)];
+
+/// Two records of the source `<name>:gone`, the second promoted from the first, and a fact of another
+/// source derived from the second, which it names in the given form.
+pub(crate) fn chain_of_matches(t: &Memory, name: &str, form: usize) -> [NewMemory; 3] {
+    let first = record(t, name, MemoryKind::Episodic, words(name, 0), 0, |m| m.source = format!("{name}:gone"));
+    let second = record(t, name, MemoryKind::Semantic, words(name, 1), 0, |m| {
+        (m.source, m.metadata) = (format!("{name}:gone"), json!({ "promoted_from": [first.memory.id.to_string()] }));
+    });
+    let mut fact = derived(t, name, second.memory.id, words(name, 2));
+    fact.memory.source = name.into();
+    fact.memory.metadata["source_ids"] = LINK_FORMS[form](second.memory.id.to_string());
+    [first, second, fact]
+}
+
+/// A forget of the source, stopped before its certificate. The first match is erased before the second is
+/// come to, as in a batch of both.
+pub(crate) async fn forget_matches(e: &Engine, name: &str, matches: [Uuid; 2]) -> anyhow::Result<Uuid> {
+    let d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Source,
+        value: format!("{name}:gone"),
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::minutes(30),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+    for id in matches {
+        e.store.erase_for(T, Erase::Record(id), "dpo", &step).await?;
+    }
+    Ok(d.id)
+}
+
 /// Two matches of one request, the second promoted from the first and so erased with it. What was derived
 /// from the second goes too, or is noted while a hold keeps it, and a replay of the ledger takes it as well.
 async fn match_below_a_match(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
-    // (A cascade follows a link that is a list, the keys of an object, or one string.)
-    let forms: [fn(String) -> serde_json::Value; 3] = [|id| json!([id]), |id| json!({ id: true }), |id| json!(id)];
     for (n, held) in [(0, false), (0, true), (1, false), (2, false)] {
         let name = format!("chain-{held}-{n}");
-        let first = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| m.source = format!("{name}:gone"));
-        let second = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| {
-            (m.source, m.metadata) = (format!("{name}:gone"), json!({ "promoted_from": [first.memory.id.to_string()] }));
-        });
-        let mut fact = derived(t, &name, second.memory.id, words(&name, 2));
-        fact.memory.source = name.clone();
-        fact.memory.metadata["source_ids"] = forms[n](second.memory.id.to_string());
+        let [first, second, fact] = chain_of_matches(t, &name, n);
         let (first_id, second_id, fact_id) = (first.memory.id, second.memory.id, fact.memory.id);
         e.store.insert(&[first, second, fact]).await?;
         let hold = if held { Some(e.hold_place(T, "source", &name, "matter 2026-61", "counsel").await?) } else { None };
-        // The first is erased before the second is come to, as in a batch of both.
-        let d = DeletionRequest {
-            id: Uuid::new_v4(),
-            tenant: T.into(),
-            scope: ForgetScope::Source,
-            value: format!("{name}:gone"),
-            actor: "dpo".into(),
-            requested_at: Utc::now() - chrono::Duration::minutes(30),
-            status: DeletionStatus::Running,
-            completed_at: None,
-            deleted: 0,
-            held: 0,
-            executions: 0,
-            canaries: vec![],
-            certificate: None,
-        };
-        e.store.deletion_put(&d).await?;
-        let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
-        e.store.erase_for(T, Erase::Record(first_id), "dpo", &step).await?;
-        e.store.erase_for(T, Erase::Record(second_id), "dpo", &step).await?;
-        let noted: Vec<Uuid> = e.deletion_pending(T, d.id, 10).await?.iter().map(|p| p.memory_id).collect();
+        let request = forget_matches(e, &name, [first_id, second_id]).await?;
+        let noted: Vec<Uuid> = e.deletion_pending(T, request, 10).await?.iter().map(|p| p.memory_id).collect();
         let left = ids_of(e, &name).await?;
         let expected = if held { HashSet::from([fact_id]) } else { HashSet::new() };
         if left != expected || noted != expected.iter().copied().collect::<Vec<_>>() {
@@ -1058,7 +1073,7 @@ async fn match_below_a_match(e: &Engine, t: &Memory, problems: &mut Vec<String>)
             e.hold_release(T, hold.id, "counsel").await?;
         }
         e.resume_deletions_all(T).await?;
-        let after = e.deletion(T, d.id).await?;
+        let after = e.deletion(T, request).await?;
         if !ids_of(e, &name).await?.is_empty() || (after.status, after.deleted) != (DeletionStatus::Completed, 2 + held as u64) {
             problems.push(format!("a match erased with another match (its fact held: {held}): in the end {:?} with {} deleted", after.status, after.deleted));
         }
