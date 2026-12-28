@@ -658,10 +658,14 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
         let first_id = first.memory.id;
         let noted = record(&t, &subject, MemoryKind::Semantic, words("later", 1), 0, |m| (m.source, m.metadata) = (old.clone(), from(first_id)));
         let noted_id = noted.memory.id;
-        let later = record(&t, &subject, MemoryKind::Procedural, words("later", 2), 0, |m| (m.source, m.metadata) = (new.clone(), from(noted_id)));
+        let later =
+            record(&t, &subject, MemoryKind::Procedural, words("later", 2), 0, |m| (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": noted_id.to_string() })));
         let later_id = later.memory.id;
-        // And one below that, which is there first: an import brings records in any order.
-        let last = record(&t, &subject, MemoryKind::Procedural, words("later", 3), 0, |m| (m.source, m.metadata) = (new.clone(), from(later_id)));
+        // And one below that, which is there first: an import brings records in any order. (Their links are
+        // one string and the keys of an object: a deletion follows those as it does a list.)
+        let last = record(&t, &subject, MemoryKind::Procedural, words("later", 3), 0, |m| {
+            (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": { later_id.to_string(): true } }))
+        });
         let last_id = last.memory.id;
         e.store.insert(&[first, noted]).await?;
         let h_old = e.hold_place(T, "source", &old, "matter 2026-45", "counsel").await?;
