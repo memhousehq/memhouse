@@ -449,8 +449,7 @@ CREATE TABLE IF NOT EXISTS mh_deletion_pending (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_deletion_pending_memory_idx ON mh_deletion_pending (memory_id);
 -- What leads from an erased record to one a hold kept further below it, whose own links name
--- records that went too. A deletion follows `mh_source_ref`, so each row has a link there; this table
--- says which links a hold left, and a migration moves it.
+-- records that went too. A deletion of the erased record follows it, and no other (`BELOW_SQL`).
 CREATE TABLE IF NOT EXISTS mh_deletion_kept (
   tenant     TEXT NOT NULL,
   root_id    TEXT NOT NULL,
@@ -461,12 +460,6 @@ CREATE TABLE IF NOT EXISTS mh_deletion_kept (
   PRIMARY KEY (root_id, memory_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_deletion_kept_memory_idx ON mh_deletion_kept (memory_id);
-CREATE TRIGGER IF NOT EXISTS mh_deletion_kept_ai AFTER INSERT ON mh_deletion_kept WHEN NEW.undecided = 0 BEGIN
-  INSERT INTO mh_source_ref (memory_id, tenant, source_id, via)
-    SELECT m.id, m.tenant, NEW.root_id, 'promoted' FROM mh_memory m
-     WHERE m.id = NEW.memory_id AND m.tenant = NEW.tenant
-       AND NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = m.id AND r.source_id = NEW.root_id AND r.via = 'promoted');
-END;
 -- With its record, whichever way that goes: an import may bring another record under the same id
 -- later, and no deletion must take that one.
 CREATE TRIGGER IF NOT EXISTS mh_memory_pending_ad AFTER DELETE ON mh_memory BEGIN

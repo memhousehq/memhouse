@@ -686,6 +686,29 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             ));
         }
     }
+    // The id of an erased record is another one's by now, and a hold keeps that one below a second
+    // erased record: a forget of the second doesn't go on to what was kept below the first.
+    let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+    let top = record(&t, "twice", MemoryKind::Episodic, words("twice", 0), 0, |_| {});
+    let top_id = top.memory.id;
+    let mid = record(&t, "twice", MemoryKind::Semantic, words("twice", 1), 0, |m| m.metadata = from(top_id));
+    let low = record(&t, "twice", MemoryKind::Procedural, words("twice", 2), 0, |m| (m.source, m.metadata) = ("twice-low".into(), from(mid.memory.id)));
+    let low_id = low.memory.id;
+    e.store.insert(&[top, mid, low]).await?;
+    let h_low = e.hold_place(T, "source", "twice-low", "matter 2026-50", "counsel").await?;
+    e.store.delete(T, top_id, "bench").await?;
+    let second = record(&t, "twice", MemoryKind::Episodic, words("twice", 3), 0, |_| {});
+    let second_id = second.memory.id;
+    let again = record(&t, "twice", MemoryKind::Semantic, words("twice", 4), 0, |m| (m.id, m.source, m.metadata) = (top_id, "twice-again".into(), from(second_id)));
+    e.store.insert(&[second, again]).await?;
+    e.hold_place(T, "source", "twice-again", "matter 2026-51", "counsel").await?;
+    e.store.delete(T, second_id, "bench").await?;
+    e.hold_release(T, h_low.id, "counsel").await?;
+    e.store.delete(T, second_id, "bench").await?;
+    let left = ids_of(&e, "twice").await?;
+    if left != HashSet::from([top_id, low_id]) {
+        problems.push(format!("a forget above a record that has the id of an erased one: {} records left (that one and what was kept below the erased one)", left.len()));
+    }
     // An earlier version erased the record and noted nothing: the request it left open notes the held
     // record below it when it goes on, though it erases nothing now, and is not completed before.
     let root = Uuid::new_v4();

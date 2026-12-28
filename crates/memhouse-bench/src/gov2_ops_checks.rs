@@ -470,6 +470,11 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let other_ids: Vec<Uuid> = others.iter().map(|r| r.memory.id).collect();
     sqlx::query(ledger).bind(T).bind([other_ids[2]]).execute(&mut c).await?;
     e.store.insert(&[near, last, keyed, going]).await?;
+    // And what an earlier version stored with the id in capitals, in each form of a link: found since the upgrade.
+    let capitals = root.to_string().to_uppercase();
+    let links = [json!({ "promoted_from": [7, capitals] }), json!({ "promoted_from": { capitals.as_str(): true } }), json!({ "source_ids": capitals })];
+    let capital = |(n, link): (usize, serde_json::Value)| record(t, "listed", MemoryKind::Semantic, words("listed", 11 + n), 0, |m| m.metadata = link);
+    e.store.insert(&links.into_iter().enumerate().map(capital).collect::<Vec<_>>()).await?;
     e.store.insert(&others).await?;
     // Written before the upgrade: the trigger for later ones was not there.
     let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
