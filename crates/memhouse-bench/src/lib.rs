@@ -327,6 +327,9 @@ pub struct RunArgs {
     pub no_analysis: bool,
     #[arg(long)]
     pub window_weight: Option<f32>,
+    /// Weight of the probe over facts about a category the question names (`memory.category_weight`)
+    #[arg(long)]
+    pub category_weight: Option<f32>,
     /// Extra weight for the top N hits of the time-window probe: --window-top N --window-top-weight W
     #[arg(long)]
     pub window_top: Option<usize>,
@@ -590,6 +593,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     }
     if let Some(w) = args.window_weight {
         cfg.memory.window_weight = w;
+    }
+    if let Some(w) = args.category_weight {
+        cfg.memory.category_weight = w;
     }
     if let Some(n) = args.window_top {
         cfg.memory.window_top = n;

@@ -299,6 +299,14 @@ pub struct Query {
     /// total", "list all").
     #[serde(default)]
     pub list: Vec<String>,
+    /// Templates: a question that contains one asks for things of a category ("which cities").
+    /// Placeholder: `{category}`, any of the category's patterns in `categories`.
+    #[serde(default)]
+    pub category: Vec<String>,
+    /// Patterns: the words that name each category of an extracted fact, by the category's
+    /// English name (`place`, `book`, …).
+    #[serde(default)]
+    pub categories: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The injection phrases (QUAL-02): text that reads as an instruction aimed at the agent.
@@ -481,6 +489,8 @@ pub(crate) struct QueryRules {
     pub lead: Option<Regex>,
     pub article: Option<Regex>,
     pub list: Option<Regex>,
+    /// By category: the question asks for things of it.
+    pub categories: Vec<(String, Regex)>,
 }
 
 /// A pack compiled to patterns.
@@ -953,6 +963,18 @@ impl Pack {
         let lead = c.patterns("query.lead", &q.lead);
         let article = c.patterns("query.article", &q.article);
         let list = c.word_group("query.list", &q.list);
+        let mut categories = vec![];
+        for (name, words) in &q.categories {
+            let at = format!("query.categories.{name}");
+            if !crate::category::is_known(name) {
+                c.err(&at, format!("{name} is not a category (they are: {})", crate::category::CATEGORIES.map(|(n, _)| n).join(", ")));
+                continue;
+            }
+            let fill = HashMap::from([("category", c.patterns(&at, words).join("|"))]);
+            if let Some(t) = c.templates("query.category", &q.category, &["category"], &fill) {
+                categories.push((name.clone(), t.re));
+            }
+        }
         let clause = c.joined("query.clause", &clause, |all| format!(r"(?i)\s+(?:{all})\s+"));
         let lead = c.joined("query.lead", &lead, |all| format!(r"(?i)^(?:{all})\b\s*"));
         QueryRules {
@@ -970,6 +992,7 @@ impl Pack {
                 c.joined("query.article", &forms, |all| format!("(?i)^(?:{all})"))
             },
             list,
+            categories,
         }
     }
 

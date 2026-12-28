@@ -90,6 +90,9 @@ struct ExtractedFact {
     date: Option<String>,
     #[serde(default)]
     rounds: Vec<serde_json::Value>,
+    /// What the fact is about, as the model named it ([`crate::category::tags`] reads it).
+    #[serde(default)]
+    categories: serde_json::Value,
 }
 
 /// Process-wide enrichment spend, so `max_cost_usd` holds across workers.
@@ -774,7 +777,9 @@ impl Engine {
             vec![]
         });
         let glossary = crate::terms::glossary(&terms);
-        let prompt = format!("{INSTRUCTIONS}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
+        // Switched off, the prompt is as it was, for the same reason.
+        let categories = if cfg.categories { crate::category::instructions() } else { String::new() };
+        let prompt = format!("{INSTRUCTIONS}{categories}{any_language}{glossary}\n\nSession date: {date_line}\n\nConversation:\n{text}");
         outcome.rounds = rounds.len();
         outcome.tier = "small".into();
         // A tenant at its storage quota has no room for facts: the job waits an hour without
@@ -1047,7 +1052,7 @@ impl Engine {
                 valid_to: None,
                 supersedes: None,
                 labels: vec![],
-                tags: vec![],
+                tags: if self.cfg.enrich.categories { crate::category::tags(&f.categories) } else { vec![] },
                 source: format!("enrich:{model}"),
                 confidence,
                 metadata,
@@ -1264,7 +1269,7 @@ mod tests {
 
     fn extracted(text: &str, kind: &str, when: &str, date: &str) -> ExtractedFact {
         let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
-        ExtractedFact { text: text.into(), kind: some(kind), when: some(when), date: some(date), rounds: vec![] }
+        ExtractedFact { text: text.into(), kind: some(kind), when: some(when), date: some(date), rounds: vec![], categories: serde_json::Value::Null }
     }
 
     /// `facts-v4`: a date stands only on words the user said, in any round and any language.
