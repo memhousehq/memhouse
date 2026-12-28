@@ -173,6 +173,7 @@ pub async fn ask(
     mut charge: impl FnMut(&LlmUsage) -> anyhow::Result<()>,
 ) -> anyhow::Result<(Asked, Option<String>)> {
     let tools = recall_tool();
+    let account = Default::default();
     let mut messages = vec![json!({"role": "system", "content": format!("{system}\n\n{}", pack::SEARCH_INSTRUCTIONS)}), json!({"role": "user", "content": user})];
     let mut asked = Asked { text: String::new(), usage: LlmUsage::default(), turns: vec![], searches: vec![], search_ms: 0.0 };
     let mut degraded = None;
@@ -182,7 +183,7 @@ pub async fn ask(
             _ if search_first && asked.searches.is_empty() => ToolCalls::Must,
             _ => ToolCalls::May,
         };
-        let t = llm.converse(&messages, &tools, calls).await?;
+        let t = llm.converse(&messages, &tools, calls, &account).await?;
         charge(&t.usage)?;
         add(&mut asked.usage, &t.usage);
         asked.turns.push(t.usage.clone());

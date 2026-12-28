@@ -202,13 +202,16 @@ pub struct Extraction {
     at_once: Arc<tokio::sync::Semaphore>,
     /// How long the run waits without one session finishing before it gives up.
     patience: std::time::Duration,
+    /// The model is on a ChatGPT plan: a call may wait for hours for the plan's limit, and takes
+    /// next to nothing from a tenant's budget.
+    on_plan: bool,
     /// When a session of any item last finished: with few permits, items wait for each other.
     moved: Arc<Mutex<Instant>>,
 }
 
 impl Extraction {
-    pub fn new(at_once: usize, patience: std::time::Duration) -> Extraction {
-        Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, moved: Arc::new(Mutex::new(Instant::now())) }
+    pub fn new(at_once: usize, patience: std::time::Duration, on_plan: bool) -> Extraction {
+        Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, on_plan, moved: Arc::new(Mutex::new(Instant::now())) }
     }
 
     /// Waits until every session of `subject` is extracted. Without the facts of all of them an item
@@ -221,7 +224,7 @@ impl Extraction {
             let st = engine.store.enrich_status(&engine.cfg.memory.tenant, Some(subject)).await?;
             anyhow::ensure!(
                 st.failed == 0,
-                "{} sessions could not be extracted (memhouse's log says why): the item is not scored. The same command goes on from the sessions already extracted",
+                "{} sessions could not be extracted (memhouse's log says why): the item is not scored. A run started again extracts only what has not been extracted yet",
                 st.failed
             );
             // One that a budget or a quota put back is not extracted either.
@@ -238,7 +241,7 @@ impl Extraction {
             }
             anyhow::ensure!(
                 started.max(moved).elapsed() < self.patience,
-                "{now} sessions still wait for extraction and none has finished for {} minutes: the item is not scored. The same command goes on from the sessions already extracted",
+                "{now} sessions still wait for extraction and none has finished for {} minutes: the item is not scored. A run started again extracts only what has not been extracted yet",
                 self.patience.as_secs() / 60
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -251,6 +254,7 @@ struct ItemExtraction {
     engine: Engine,
     subject: String,
     of: Extraction,
+    stop: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -263,6 +267,10 @@ impl memhouse_core::intake::Job for ItemExtraction {
             return Ok(false);
         }
         let _permit = self.of.at_once.acquire().await?;
+        // The item may have ended while this waited for its turn.
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         self.engine.now().enrich_once_for(&self.engine.cfg.memory.tenant, &self.subject, &self.of.spend).await
     }
 }
@@ -537,14 +545,15 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
     // the configuration that model came with, which knows the run's tenant and not the item's.
     let tenant = Some(engine.cfg.memory.tenant.clone());
     let subject = format!("bench:{}:{}", spec.run_id, item.conv_id);
+    let ended = Arc::new(AtomicBool::new(false));
     let extraction: Vec<_> = spec
         .enrich
         .iter()
         .flat_map(|of| {
             use memhouse_core::intake::JobRunner;
-            let job = ItemExtraction { engine: engine.clone(), subject: subject.clone(), of: of.clone() };
+            let job = ItemExtraction { engine: engine.clone(), subject: subject.clone(), of: of.clone(), stop: ended.clone() };
             // One worker: the sessions of a subject are extracted in their order.
-            memhouse_core::intake::LocalRunner::new(Default::default()).spawn(Arc::new(job), 1)
+            memhouse_core::intake::LocalRunner::new(ended.clone()).spawn(Arc::new(job), 1)
         })
         .collect();
     // A panic too ends the item with an error, after its conversation is removed.
@@ -552,10 +561,14 @@ async fn run_item(engine: &Engine, spec: &RunSpec, item: Item) -> anyhow::Result
         let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
         Err(anyhow::anyhow!("panicked: {}", why.unwrap_or_default()))
     });
-    // Ended before the conversation is removed, so that nothing is written to it afterwards. An
-    // item that failed does not wait for a call that may itself wait for a plan's limit.
+    // Ended before the conversation is removed, so that nothing is written to it afterwards. A
+    // call that is out comes back first, so what it reserved of a tenant's budget is settled;
+    // only one on a plan is cut off, which may itself wait for hours.
+    ended.store(true, Ordering::Relaxed);
     for w in extraction {
-        w.abort();
+        if spec.enrich.as_ref().is_some_and(|of| of.on_plan) {
+            w.abort();
+        }
         let _ = w.await;
     }
     if !spec.keep {
@@ -592,6 +605,8 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
                 ..Default::default()
             })
             .await?;
+        // Not stored yet, and so not queued for extraction either: nothing below would miss it.
+        anyhow::ensure!(!r.queued, "session {} was not stored in time: the item is not scored", s.id);
         rounds += r.stored + r.quarantined;
     }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -628,16 +643,25 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
         None
     };
 
-    let questions = ask(engine, spec, &item, subject).await?;
+    let questions = ask_unless_stopped(engine, spec, &item, subject).await?;
     let consolidated = match &spec.consolidate {
         None => None,
         Some(spending) => {
             let mut c = consolidate_item(engine, spending, &spec.stop).await?;
-            c.questions = ask(engine, spec, &item, subject).await?;
+            c.questions = ask_unless_stopped(engine, spec, &item, subject).await?;
             Some(c)
         }
     };
     Ok(ItemResult { conv_id: item.conv_id, sessions: item.sessions.len(), rounds, ingest_ms, questions, enrich, consolidated })
+}
+
+/// A call may wait for hours for a plan's limit: a run that stopped does not wait for it, and makes
+/// no call afterwards.
+async fn ask_unless_stopped(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> anyhow::Result<Vec<QuestionResult>> {
+    tokio::select! {
+        asked = ask(engine, spec, item, subject) => asked,
+        _ = spec.stop.wait() => anyhow::bail!("the run stopped at another item"),
+    }
 }
 
 /// Recall for every question of an item, score it and, in a QA run, have it answered and judged.
@@ -1401,7 +1425,7 @@ mod tests {
     async fn a_run_extracts_its_own_sessions_and_no_others() {
         let chat = memhouse_conformance::fakes::PricedChat::extractor("stub:extractor", 10, 10, (0.5, 1.5));
         let e = extracting(chat.clone()).await;
-        let spec = RunSpec { consolidate: None, keep: true, enrich: Some(Extraction::new(8, std::time::Duration::from_secs(60))), ..paired(None, None) };
+        let spec = RunSpec { consolidate: None, keep: true, enrich: Some(Extraction::new(8, std::time::Duration::from_secs(60), false)), ..paired(None, None) };
         let begun = Instant::now();
         let done = run_item(&e, &spec, conversation(6)).await.unwrap().enrich.unwrap();
         assert!(done.jobs.len() == 1 && done.facts > 0 && done.failed == 0, "{done:?}");
@@ -1420,7 +1444,7 @@ mod tests {
         let mut cfg = (*e.cfg).clone();
         cfg.enrich.max_attempts = 1;
         e.cfg = Arc::new(cfg);
-        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_secs(60))), ..paired(None, None) };
+        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_secs(60), false)), ..paired(None, None) };
         let err = run_item(&e, &spec, conversation(6)).await.unwrap_err();
         assert!(err.to_string().contains("1 sessions could not be extracted"), "{err:#}");
     }
@@ -1439,7 +1463,7 @@ mod tests {
             }
         }
         let e = extracting(Arc::new(Out)).await;
-        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_millis(300))), ..paired(None, None) };
+        let spec = RunSpec { consolidate: None, enrich: Some(Extraction::new(1, std::time::Duration::from_millis(300), false)), ..paired(None, None) };
         let err = run_item(&e, &spec, conversation(6)).await.unwrap_err();
         assert!(err.to_string().contains("1 sessions still wait for extraction"), "{err:#}");
         // The conversation is removed like that of any item that failed.
@@ -1633,6 +1657,40 @@ mod tests {
         let err = run_item(&engine(chat).await, &paired(None, Some(0.7)), it).await.unwrap_err();
         assert!(err.to_string().contains("--max-cost-usd 0.7"), "{err:#}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Another item failed while this one's model waits for its plan's limit: the item ends now.
+    #[tokio::test]
+    async fn a_run_that_stopped_does_not_wait_for_a_model() {
+        // Accepts a request and never answers it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let llm = memhouse_models::Llm::new(&memhouse_core::config::LlmConfig { api_key_env: None, base_url, ..Default::default() }).unwrap();
+        let qa = QaSetup {
+            answer_steps: 0,
+            search_first: false,
+            instructions: None,
+            answer: Reader::Api(Box::new(llm.clone())),
+            judge: Reader::Api(Box::new(llm)),
+            answer_k: 10,
+            answer_facts: 0,
+            prompt_version: 3,
+            spending: Spending::new(None),
+            dry_run: None,
+        };
+        let e = engine(memhouse_conformance::fakes::PricedChat::summariser()).await;
+        let spec = RunSpec { consolidate: None, ..paired(Some(qa), None) };
+        let other = async {
+            let _asked = listener.accept().await.unwrap();
+            spec.stop.set();
+            std::future::pending::<()>().await
+        };
+        let err = tokio::select! {
+            r = tokio::time::timeout(std::time::Duration::from_secs(20), run_item(&e, &spec, conversation(2))) => r.expect("it ends").unwrap_err(),
+            _ = other => unreachable!(),
+        };
+        assert!(err.to_string().contains("stopped at another item"), "{err:#}");
+        assert!(e.list(Some("bench".into()), Some("bench:r:conv".into()), None, 100, 0, true).await.unwrap().is_empty());
     }
 
     #[tokio::test]

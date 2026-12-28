@@ -250,7 +250,7 @@ pub struct RunArgs {
     pub enrich_model: String,
     /// openai, or chatgpt: extract on your own ChatGPT plan, like `--llm-provider chatgpt`. Give a
     /// model of the plan with `--enrich-model`; `--plan-calls-per-hour` holds it back too. The
-    /// answers are kept, so a run that met the plan's limit goes on where it stopped. One session
+    /// answers are kept, so a run started again asks only for what is missing. One session
     /// at a time. A run extracts its own sessions only, also when another run shares its database.
     /// Default: what `[enrich.llm]` says
     #[arg(long, value_parser = ["openai", "chatgpt"])]
@@ -940,8 +940,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             qa,
             // On the plan one session at a time, and a wait as long as the plan's own limits last.
             enrich: args.enrich.then(|| match extractor {
-                Some(_) => runner::Extraction::new(1, reader::LONGEST_WAIT + hour),
-                None => runner::Extraction::new(args.enrich_workers, hour),
+                Some(_) => runner::Extraction::new(1, reader::LONGEST_WAIT + hour, true),
+                None => runner::Extraction::new(args.enrich_workers, hour, false),
             }),
             consolidate: args.consolidate.then_some(spending),
             evidence: args.evidence.then_some(args.answer_k),

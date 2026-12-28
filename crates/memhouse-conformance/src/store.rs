@@ -5,6 +5,7 @@
 
 use crate::fakes::{EchoExtractor, HashEmbedder};
 use crate::{unless, Report};
+use chrono::{DateTime, Utc};
 use memhouse_core::config::Config;
 use memhouse_core::enrich::Spend;
 use memhouse_core::traits::Store;
@@ -321,13 +322,15 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                     .await?;
                 ids.push(made.id);
             }
-            let within = |a: u32, b: u32| {
-                let q = ListQuery { tenant: tenant.clone(), subject: Some(subject.into()), limit: 1, occurred: Some((day(a), day(b))), ..Default::default() };
+            let within = |a: DateTime<Utc>, b: DateTime<Utc>| {
+                let q = ListQuery { tenant: tenant.clone(), subject: Some(subject.into()), limit: 1, occurred: Some((a, b)), ..Default::default() };
                 let store = &store;
                 async move { anyhow::Ok(store.list(&q).await?.iter().map(|m| m.id).collect::<Vec<_>>()) }
             };
-            let got = [within(1, 5).await?, within(5, 10).await?, within(2, 5).await?];
-            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![]], || format!("written {ids:?}, the three ranges gave {got:?}")))
+            // An open end is the first or the last time there is, whatever the store can hold.
+            let (first, last) = (DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC);
+            let got = [within(day(1), day(5)).await?, within(day(5), day(10)).await?, within(day(2), day(5)).await?, within(first, day(5)).await?, within(day(5), last).await?];
+            Ok(unless(got == [vec![ids[0]], vec![ids[1]], vec![], vec![ids[0]], vec![ids[2]]], || format!("written {ids:?}, the ranges gave {got:?}")))
         }
         .await,
     );
@@ -1194,6 +1197,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             let one = ids(store.commitments(&q(&|q| q.limit = 1)).await?);
             // The start is in the range, the end is not: records 1 and 2, not 3.
             let ms = |n| now + chrono::Duration::milliseconds(n);
+            let open_ended = ids(store.commitments(&q(&|q| q.occurred = Some((DateTime::<Utc>::MIN_UTC, ms(3))))).await?);
             let ranged = ids(store.commitments(&q(&|q| q.occurred = Some((ms(1), ms(3))))).await?);
             let other_tenant = ids(store.commitments(&CommitmentQuery { tenant: format!("{tenant}-other"), ..q(&|_| {}) }).await?);
             // Page by page, each from where the one before ended: every record once, in order.
@@ -1217,6 +1221,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 && due == [id(1), id(2)]
                 && one == [id(1)]
                 && ranged == [id(1), id(0)]
+                && open_ended == [id(1), id(0)]
                 && paged == all
                 && other_tenant.is_empty();
 

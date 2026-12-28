@@ -62,18 +62,24 @@ async fn a_range_keeps_only_what_happened_inside_it() {
         assert_eq!((found(e.recall(before).await.unwrap()), found(e.recall(after).await.unwrap())), (1, 0));
     }
     // A range without an end has none, and an end at the last time there is is no overflow.
-    let last = RememberRequest {
-        content: "The fern outlives the calendar.".into(),
-        subject: Some("user:ada".into()),
-        occurred_at: "9999-12-31T23:59:59.5Z".parse().ok(),
-        wait: true,
-        ..Default::default()
-    };
-    e.remember(last).await.unwrap();
+    let ends = [
+        ("The fern outlives the calendar.", "9999-12-31T23:59:59.5Z".parse().ok()),
+        ("The very last fern withers.", "9999-12-31T23:59:59.999999Z".parse().ok()),
+        // Before the first time Postgres can hold; SQLite holds it.
+        ("The first fern unrolls.", DateTime::from_timestamp(-210_866_803_201, 0)),
+    ];
+    for (content, occurred_at) in ends {
+        assert!(occurred_at.is_some());
+        e.remember(RememberRequest { content: content.into(), subject: Some("user:ada".into()), occurred_at, wait: true, ..Default::default() }).await.unwrap();
+    }
     for to in [None, Some(DateTime::<Utc>::MAX_UTC)] {
         let r = e.recall(RecallRequest { occurred_to: to, ..ask(Some("2026-03-02"), None, RetrievalMode::Hybrid) }).await.unwrap();
-        assert!(r.hits.iter().any(|h| h.memory.content.starts_with("The fern outlives")), "{to:?}: {:?}", r.degraded);
+        for (content, _) in &ends[..2] {
+            assert!(r.hits.iter().any(|h| h.memory.content == *content), "{content} {to:?}: {:?}", r.degraded);
+        }
     }
+    let r = e.recall(ask(None, Some("2026-03-02"), RetrievalMode::Hybrid)).await.unwrap();
+    assert!(r.hits.iter().any(|h| h.memory.content == ends[2].0), "{:?}", r.degraded);
     let refused = e.recall(ask(Some("2026-03-10"), Some("2026-03-01"), RetrievalMode::Hybrid)).await.unwrap_err();
     assert!(format!("{refused:#}").contains("occurred_from must be before occurred_to"), "{refused:#}");
 }

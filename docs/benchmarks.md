@@ -543,8 +543,8 @@ sessions are sent with your sign-in. (A MemHouse server on that database takes a
 queue: with `--database-url`, name a database that no server uses.) Answers of the same model share
 the extraction's hourly cap and its queue. An item with a session that could not be
 extracted, or with some still waiting when none has finished for an hour (on a plan, seven), ends
-the run with an error and is not scored; the same command goes on from the sessions already
-extracted. Without `--plan-calls-per-hour` the extraction keeps the cap of your configuration
+the run with an error and is not scored. The command given again is a new run, with nothing of the
+old one's results, but the model's answers are kept: only sessions not extracted yet are sent. Without `--plan-calls-per-hour` the extraction keeps the cap of your configuration
 (`max_calls_per_hour`), and a configured large model (`[enrich] escalate`) is not used. With `--search-first` the report says how many answers were given
 without a search having run.
 

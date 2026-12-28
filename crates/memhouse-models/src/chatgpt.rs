@@ -27,7 +27,7 @@ use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -88,6 +88,9 @@ struct Access {
     token: String,
     subject: Option<String>,
 }
+
+/// The account whose turns a conversation is made of; empty until its first turn.
+pub type ConversationAccount = OnceLock<Option<String>>;
 
 /// Why no access token can be had.
 enum TokenError {
@@ -531,8 +534,10 @@ impl ChatGpt {
     /// One turn of a conversation in which the model may call `tools`, in the shape of
     /// [`crate::Llm::converse`]: messages, tools and the answer are those of chat completions,
     /// written here as the Responses API's items. For MemHouse's own benchmark, which its owner
-    /// starts by hand; the consent and the limits are those of every other call.
-    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: crate::ToolCalls) -> anyhow::Result<crate::Turn> {
+    /// starts by hand; the consent and the limits are those of every other call. The first turn
+    /// sets `account`, the same cell for the whole conversation: once another account is signed
+    /// in, no further turn is sent, since it would carry what was said under the first.
+    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: crate::ToolCalls, account: &ConversationAccount) -> anyhow::Result<crate::Turn> {
         self.throttle.admit("chatgpt")?;
         let start = Instant::now();
         let mut body = self.body("", "");
@@ -549,7 +554,7 @@ impl ChatGpt {
             })
             .collect();
         body["tool_choice"] = calls.as_str().into();
-        let a = self.call(body).await?;
+        let a = self.call(body, Some(account)).await?;
         self.throttle.succeeded();
         let mut message = json!({ "role": "assistant", "content": a.text });
         if !a.calls.is_empty() {
@@ -558,7 +563,7 @@ impl ChatGpt {
         Ok(crate::Turn { message, usage: LlmUsage { ms: start.elapsed().as_secs_f64() * 1000.0, ..a.usage } })
     }
 
-    async fn call(&self, body: Value) -> anyhow::Result<Answer> {
+    async fn call(&self, body: Value, conversation: Option<&ConversationAccount>) -> anyhow::Result<Answer> {
         // One deadline for the whole call: renewing the token, the request and its repetition.
         let deadline = tokio::time::Instant::now() + self.timeout;
         let mut refused: Option<Access> = None;
@@ -567,6 +572,9 @@ impl ChatGpt {
             if refused.as_ref().is_some_and(|r| r.subject != access.subject) {
                 // The text was on its way under one account; another gets it as a call of its own.
                 return Err(self.throttle.back_off("the ChatGPT account was changed during a call".into()));
+            }
+            if let Some(account) = conversation {
+                anyhow::ensure!(*account.get_or_init(|| access.subject.clone()) == access.subject, "the ChatGPT account was changed during a conversation");
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             let sent = self.account.http.post(format!("{}/responses", self.account.api)).timeout(left).bearer_auth(&access.token).json(&body).send().await;
@@ -729,7 +737,7 @@ impl ChatModel for ChatGpt {
     async fn chat(&self, system: &str, user: &str) -> anyhow::Result<(String, LlmUsage)> {
         self.throttle.admit("chatgpt")?;
         let start = Instant::now();
-        let Answer { text, mut usage, .. } = self.call(self.body(system, user)).await?;
+        let Answer { text, mut usage, .. } = self.call(self.body(system, user), None).await?;
         // This request offers no tools, so nothing but text can be an answer.
         anyhow::ensure!(!text.trim().is_empty(), "chatgpt failed (empty_answer) without an answer");
         self.throttle.succeeded();

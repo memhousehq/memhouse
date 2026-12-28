@@ -1221,9 +1221,9 @@ fn whole_us(t: DateTime<Utc>) -> DateTime<Utc> {
     }
 }
 
-/// The open ends of an event-time range: the first time Postgres can hold (4714-11-24 BC) and the
-/// last one there is.
-const EARLIEST: DateTime<Utc> = DateTime::from_timestamp(-210_866_803_200, 0).unwrap();
+/// The open ends of an event-time range: the first and the last time there is. A store that can't
+/// hold them takes its own first and last instead.
+const EARLIEST: DateTime<Utc> = DateTime::<Utc>::MIN_UTC;
 const LATEST: DateTime<Utc> = DateTime::<Utc>::MAX_UTC;
 
 /// An exact structured-record query inside a recall (HYB-02, HYB-03).

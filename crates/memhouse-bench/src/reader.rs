@@ -8,7 +8,7 @@ use memhouse_core::config::LlmConfig;
 use memhouse_core::economics::Pricing;
 use memhouse_core::traits::{ChatModel, ModelUnavailable};
 use memhouse_core::types::LlmUsage;
-use memhouse_models::chatgpt::ChatGpt;
+use memhouse_models::chatgpt::{ChatGpt, ConversationAccount};
 use memhouse_models::{Completion, Llm, ToolCalls, Turn};
 use serde_json::Value;
 use std::sync::Arc;
@@ -59,11 +59,11 @@ impl Reader {
         }
     }
 
-    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: ToolCalls) -> anyhow::Result<Turn> {
+    pub async fn converse(&self, messages: &[Value], tools: &Value, calls: ToolCalls, account: &ConversationAccount) -> anyhow::Result<Turn> {
         match self {
             Reader::Api(l) => l.converse(messages, tools, calls).await,
             Reader::Plan { chat, turn } => {
-                let (t, made) = patient(turn, || chat.paused(), || chat.converse(messages, tools, calls)).await?;
+                let (t, made) = patient(turn, || chat.paused(), || chat.converse(messages, tools, calls, account)).await?;
                 Ok(Turn { usage: made.of(t.usage), ..t })
             }
         }
