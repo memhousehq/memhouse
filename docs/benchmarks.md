@@ -511,9 +511,9 @@ only without. How to read it:
   run to run. It treats the questions as independent, though they come from only 10 conversations.
 - 315 summaries cover the 5,573 rounds that could be summarised; 24 were refused, and 309 rounds
   stayed without one. No call failed.
-- The build (506ccfb) also held a change to how extracted facts are dated that was still in review
-  (pull request 89), so the column without summaries is not comparable with other LoCoMo figures
-  on this page.
+- The column without summaries is the LoCoMo score at the top of this page. The build (506ccfb) was
+  that of pull request 89 before its review;
+  [what the review changed](#why-the-locomo-score-was-measured-again) was not scored again.
 
 An earlier paid run (24 December 2026, $1.47) is not used: an error, corrected since, kept the
 summaries from the answer model.
