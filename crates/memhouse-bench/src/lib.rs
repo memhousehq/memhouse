@@ -255,6 +255,15 @@ pub struct RunArgs {
     /// Default: what `[enrich.llm]` says
     #[arg(long, value_parser = ["openai", "chatgpt"])]
     pub enrich_provider: Option<String>,
+    /// What one extraction call reads: rounds:<n> of one session (rounds:1 is what an agent's hook
+    /// sends after a turn), or tokens:<n> of consecutive rounds, across sessions.
+    /// Default: one ingested session
+    #[arg(long, requires = "enrich")]
+    pub enrich_chunk: Option<runner::Chunk>,
+    /// Tokens an extraction may answer with (default: `[enrich.llm] max_tokens`): a larger chunk
+    /// holds more facts, and an answer cut at the limit loses the last ones
+    #[arg(long, requires = "enrich")]
+    pub enrich_max_tokens: Option<u32>,
     #[arg(long, default_value_t = 8)]
     pub enrich_workers: usize,
     /// Stop enrichment LLM calls once they have cost this much (USD)
@@ -615,6 +624,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             extract_on_plan_alone(&mut cfg.enrich, args.plan_calls_per_hour);
         }
         cfg.enrich.workers = args.enrich_workers;
+        if let Some(n) = args.enrich_max_tokens {
+            cfg.enrich.llm.max_tokens = n;
+        }
         cfg.enrich.max_cost_usd = args.enrich_max_cost_usd;
         if let Some(large) = &args.enrich_large_model {
             cfg.enrich.escalate = true;
@@ -811,6 +823,10 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             search_first: args.search_first,
             answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
             enrich_model: args.enrich.then(|| if on_plan(&cfg.enrich.llm) { format!("{}:{}", cfg.enrich.llm.provider, args.enrich_model) } else { args.enrich_model.clone() }),
+            enrich_chunk: args.enrich_chunk.map(|c| match c {
+                runner::Chunk::Rounds(n) => format!("{n} rounds"),
+                runner::Chunk::Tokens(n) => format!("up to {n} tokens"),
+            }),
             host: host_info(),
         },
         results: None,
@@ -939,9 +955,13 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             run_id: run_id.clone(),
             qa,
             // On the plan one session at a time, and a wait as long as the plan's own limits last.
-            enrich: args.enrich.then(|| match extractor {
-                Some(_) => runner::Extraction::new(1, reader::LONGEST_WAIT + hour),
-                None => runner::Extraction::new(args.enrich_workers, hour),
+            enrich: args.enrich.then(|| {
+                let mut of = match extractor {
+                    Some(_) => runner::Extraction::new(1, reader::LONGEST_WAIT + hour),
+                    None => runner::Extraction::new(args.enrich_workers, hour),
+                };
+                of.chunk = args.enrich_chunk;
+                of
             }),
             consolidate: args.consolidate.then_some(spending),
             evidence: args.evidence.then_some(args.answer_k),

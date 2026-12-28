@@ -423,6 +423,29 @@ of the write gate with real models, and a suite replayed as ingested conversatio
 extractor. Each needs a paid run; none has been made since these were built, and the QA
 results above are from before them.
 
+### How much one extraction call reads (`--enrich-chunk`)
+
+Extraction makes one model call for each `ingest`. The benchmarks ingest whole sessions, while the
+Claude Code and Codex hooks send one turn at a time, so a turn is read without the ones before it
+and every call repeats the instructions (about 1,200 tokens). `--enrich-chunk rounds:<n>` or
+`tokens:<n>` changes what one call reads; the stored rounds are the same in every run. Rounds of
+several days in one call are shown under a date line for each day.
+
+**Not measured yet.** The comparison, fixed on 28 December 2026 before any run:
+
+- **Sizes:** one turn (LoCoMo: `rounds:2`; LongMemEval: `rounds:1`), one session, and
+  `tokens:2000`, `tokens:8000` and `tokens:40000` (a whole LoCoMo conversation, about 27,000 tokens).
+  All with `qwen/qwen3.7-flash`, prompt `facts-v5` and `--enrich-max-tokens 16000`, so that a
+  large chunk's answer is not cut.
+- **Questions:** all 1,540 of LoCoMo, answered and judged by `gpt-4o-mini`. As a check on
+  conversations with an assistant: one turn, one session and `tokens:8000` on every eighth
+  question of LongMemEval_S (63).
+- **Reported for each size:** calls, tokens, cost, facts, the share of the labelled evidence
+  messages that a fact cites (`facts/evidence_cited`), retrieval and right answers.
+- **Rule:** a size is as good as one turn when the 95% interval of the paired difference in right
+  answers lies above -2 points on LoCoMo. Of the sizes that are as good, the one with the fewest
+  input tokens is proposed for the product. LongMemEval's 63 questions are too few to decide.
+
 ### First QA runs (no enrichment, answer prompt v1)
 
 | Dataset | Answer / judge model | Accuracy | Tokens (prompt + completion) | Cost |

@@ -156,6 +156,11 @@ impl Spend {
     }
 }
 
+/// A date as the extractor is given it.
+fn day_line(t: Option<DateTime<Utc>>) -> String {
+    t.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into())
+}
+
 /// Render a session for the extractor: rounds numbered from 1, user text in full, assistant
 /// replies cut to `assistant_chars`. Returns the text and the total user characters.
 ///
@@ -176,7 +181,14 @@ impl Spend {
 fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &str) -> Vec<crate::query::EventDate>) -> (String, usize) {
     let mut out = String::new();
     let mut user_chars = 0;
+    // Rounds of several days read together: each day opens with its own date line, since a
+    // relative phrase counts from the day it was said. Rounds of one day are shown as before.
+    let day = |r: &Memory| r.occurred_at.map(|t| t.date_naive());
+    let many_days = rounds.iter().any(|r| day(r) != day(&rounds[0]));
     for (i, r) in rounds.iter().enumerate() {
+        if many_days && (i == 0 || day(r) != day(&rounds[i - 1])) {
+            out.push_str(&format!("[Session date: {}]\n", day_line(r.occurred_at)));
+        }
         out.push_str(&format!("[round {}]\n", i + 1));
         let (user, assistant) = match crate::engine::reply_at(&r.content) {
             Some(p) if p > 0 => (&r.content[..p - 1], Some(&r.content[p..])),
@@ -765,7 +777,8 @@ impl Engine {
             crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", "rules")], 1.0);
             return Ok((None, outcome));
         }
-        let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
+        let days: std::collections::HashSet<_> = rounds.iter().map(|r| r.occurred_at.map(|t| t.date_naive())).collect();
+        let date_line = if days.len() > 1 { "given above the rounds of each day, and it holds for those rounds".to_string() } else { day_line(session_time) };
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
         // They help a fact keep a name; the session is extracted without them when they cannot be read.
@@ -1040,7 +1053,8 @@ impl Engine {
                 kind,
                 status: MemoryStatus::Candidate,
                 content,
-                session_id: Some(job.session_id.clone()),
+                // The conversation it was said in: a job may hold rounds of several.
+                session_id: src.first().and_then(|r| r.session_id.clone()).or_else(|| Some(job.session_id.clone())),
                 turn_ref: Some(refs.join(",")).filter(|r| !r.is_empty()),
                 occurred_at: when,
                 valid_from: when.unwrap_or(now),
@@ -1202,6 +1216,14 @@ mod tests {
             "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
         );
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+        // Rounds of several days: each day has its own date line, and one day needs none.
+        let mut later = round("user: I sold the bike yesterday.");
+        later.occurred_at = Some("2023-12-20T10:00:00Z".parse().unwrap());
+        let (text, _) = render(&[round("user: I like tea."), round("user: And jam."), later], 300, resolve);
+        assert_eq!(
+            text,
+            "[Session date: 2023-12-17 (Sunday)]\n[round 1]\nuser: I like tea.\n[round 2]\nuser: And jam.\n[Session date: 2023-12-20 (Wednesday)]\n[round 3]\nuser: I sold the bike yesterday.\n(dates: \"yesterday\" = 2023-12-19 (Tue))\n"
+        );
         // What a term is looked for in has neither the marks nor the speakers.
         let talk = [round("user: My round trip.\nassistant: Dates: none."), round("Red Desk: hello")];
         assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\n.\nhello\n.\n");

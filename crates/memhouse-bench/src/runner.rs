@@ -246,6 +246,50 @@ impl memhouse_core::ChatModel for UntilStopped {
     }
 }
 
+/// What one extraction call reads (`--enrich-chunk`), when not one ingested session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Chunk {
+    /// This many rounds of one session: `rounds:1` is what an agent's hook sends after a turn.
+    Rounds(usize),
+    /// Rounds in their order, of one session or several, up to about this many tokens.
+    Tokens(usize),
+}
+
+impl std::str::FromStr for Chunk {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Chunk, String> {
+        let bad = || format!("{s:?} is not rounds:<n> or tokens:<n>");
+        let (unit, n) = s.split_once(':').ok_or_else(bad)?;
+        let n = n.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
+        match unit {
+            "rounds" => Ok(Chunk::Rounds(n)),
+            "tokens" => Ok(Chunk::Tokens(n)),
+            _ => Err(bad()),
+        }
+    }
+}
+
+/// The rounds of each extraction call: `rounds` are the item's, in order, each with its session
+/// and its size in tokens. A round is never cut; one larger than the limit has a call of its own.
+fn chunks(rounds: &[(uuid::Uuid, String, usize)], by: Chunk) -> Vec<(String, Vec<uuid::Uuid>)> {
+    let mut out: Vec<(String, Vec<uuid::Uuid>)> = vec![];
+    let mut size = 0;
+    for (id, session, tokens) in rounds {
+        let fits = out.last().is_some_and(|(s, ids)| match by {
+            Chunk::Rounds(n) => s == session && ids.len() < n,
+            Chunk::Tokens(n) => size + tokens <= n,
+        });
+        if fits {
+            out.last_mut().expect("it fits").1.push(*id);
+            size += tokens;
+        } else {
+            out.push((session.clone(), vec![*id]));
+            size = *tokens;
+        }
+    }
+    out
+}
+
 /// The extraction of a run (`--enrich`), shared by all workers. Each item has its own sessions
 /// extracted, and no other: another run on the same database has another model and another sign-in.
 #[derive(Clone)]
@@ -257,11 +301,13 @@ pub struct Extraction {
     patience: std::time::Duration,
     /// When a session of any item last finished: with few permits, items wait for each other.
     moved: Arc<Mutex<Instant>>,
+    /// `--enrich-chunk`; one call for each ingested session when not given.
+    pub chunk: Option<Chunk>,
 }
 
 impl Extraction {
     pub fn new(at_once: usize, patience: std::time::Duration) -> Extraction {
-        Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, moved: Arc::new(Mutex::new(Instant::now())) }
+        Extraction { spend: Default::default(), at_once: Arc::new(tokio::sync::Semaphore::new(at_once.max(1))), patience, moved: Arc::new(Mutex::new(Instant::now())), chunk: None }
     }
 
     /// Waits until every session of `subject` is extracted. Without the facts of all of them an item
@@ -642,10 +688,20 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
     let tenant = Some(engine.cfg.memory.tenant.clone());
     let t0 = Instant::now();
     let mut rounds = 0;
+    // With `--enrich-chunk` ingest queues no extraction: the jobs are made below, over the same
+    // stored rounds, so runs differ only in what one call reads.
+    let chunk = spec.enrich.as_ref().and_then(|e| e.chunk);
+    let mut quiet = engine.clone();
+    if chunk.is_some() {
+        let mut cfg = (*engine.cfg).clone();
+        cfg.enrich.enabled = false;
+        quiet.cfg = Arc::new(cfg);
+    }
+    let mut stored = vec![];
     for s in &item.sessions {
         spec.stop.check()?;
         let messages = s.turns.iter().map(|t| Message { role: t.role.clone(), content: t.content.clone(), timestamp: s.date, id: Some(t.ref_id.clone()) }).collect();
-        let r = engine
+        let r = quiet
             .ingest(IngestRequest {
                 tenant: tenant.clone(),
                 subject: Some(subject.to_string()),
@@ -662,6 +718,19 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
         // Not stored yet, and so not queued for extraction either: nothing below would miss it.
         anyhow::ensure!(!r.queued, "session {} was not stored in time: the item is not scored", s.id);
         rounds += r.stored + r.quarantined;
+        stored.extend(r.ids);
+    }
+    if let Some(by) = chunk {
+        let of = &engine.cfg.memory.tenant;
+        let by_id: HashMap<_, _> = engine.store.get_many(of, &stored).await?.into_iter().map(|m| (m.id, m)).collect();
+        let shown = |m: &Memory| {
+            let reply = memhouse_core::engine::reply_at(&m.content).map_or(0, |p| m.content.len() - p);
+            memhouse_core::pack::approx_tokens(&m.content[..m.content.len() - reply]) + reply.min(engine.cfg.enrich.assistant_chars) / 4
+        };
+        let sized: Vec<_> = stored.iter().filter_map(|id| by_id.get(id)).map(|m| (m.id, m.session_id.clone().unwrap_or_default(), shown(m))).collect();
+        for (session, ids) in chunks(&sized, by) {
+            engine.store.enrich_enqueue(of, subject, &session, &ids).await?;
+        }
     }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -745,6 +814,21 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
     } else {
         vec![]
     };
+    // How much of what a question needs was made into facts at all, whatever their rank.
+    let fact_refs: HashSet<String> = if spec.enrich.is_some() {
+        let all = ListQuery {
+            tenant: engine.cfg.memory.tenant.clone(),
+            subject: Some(subject.to_string()),
+            kinds: Some(vec![MemoryKind::Semantic, MemoryKind::Preference, MemoryKind::Commitment]),
+            // A fact that a later one replaced was extracted all the same.
+            include_inactive: true,
+            limit: 100_000,
+            ..Default::default()
+        };
+        engine.store.list(&all).await?.iter().filter_map(|m| m.turn_ref.as_deref()).flat_map(|t| t.split(',')).map(String::from).collect()
+    } else {
+        HashSet::new()
+    };
     for q in &item.questions {
         spec.stop.check()?;
         let r = engine
@@ -773,6 +857,10 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
         // once one is seen the run will be refused: no more is spent on answers for it.
         let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
         let mut metrics = if q.abstention || (degraded.is_some() && !spec.allow_degraded) { BTreeMap::new() } else { score(q, &r.hits) };
+        if spec.enrich.is_some() && !metrics.is_empty() && !q.evidence_turns.is_empty() {
+            let found = q.evidence_turns.iter().filter(|t| fact_refs.contains(*t)).count();
+            metrics.insert("facts/evidence_cited".into(), found as f64 / q.evidence_turns.len() as f64);
+        }
         if let Some(k) = compared(q).filter(|_| !metrics.is_empty()) {
             metrics.extend(crate::evidence::coverage(q, &r.hits, &crate::evidence::Stored { rounds: &rounds, said: &said }, k, engine.cfg.memory.context_whole_rounds));
         }
@@ -1350,6 +1438,20 @@ mod tests {
 
     fn item(questions: Vec<QuestionResult>) -> ItemResult {
         ItemResult { conv_id: "c".into(), sessions: 1, rounds: 2, ingest_ms: 1.0, questions, enrich: None, consolidated: None }
+    }
+
+    #[test]
+    fn a_chunk_holds_whole_rounds_in_their_order() {
+        let ids: Vec<uuid::Uuid> = (0..5).map(|_| uuid::Uuid::now_v7()).collect();
+        let rounds: Vec<_> = [("a", 10), ("a", 10), ("a", 90), ("b", 10), ("b", 10)].iter().zip(&ids).map(|((s, n), id)| (*id, s.to_string(), *n)).collect();
+        let sizes = |by: &str| chunks(&rounds, by.parse().unwrap()).iter().map(|(s, r)| (s.clone(), r.len())).collect::<Vec<_>>();
+        let of = |l: &[(&str, usize)]| l.iter().map(|(s, n)| (s.to_string(), *n)).collect::<Vec<_>>();
+        assert_eq!(sizes("rounds:1").len(), 5);
+        assert_eq!(sizes("rounds:2"), of(&[("a", 2), ("a", 1), ("b", 2)]));
+        assert_eq!(sizes("tokens:50"), of(&[("a", 2), ("a", 1), ("b", 2)]));
+        assert_eq!(sizes("tokens:1000"), of(&[("a", 5)]));
+        assert_eq!(chunks(&rounds, Chunk::Tokens(25)).into_iter().flat_map(|c| c.1).collect::<Vec<_>>(), ids);
+        assert!("rounds:0".parse::<Chunk>().is_err() && "turns".parse::<Chunk>().is_err());
     }
 
     #[test]

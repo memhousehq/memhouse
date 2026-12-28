@@ -48,6 +48,9 @@ pub struct RunConfig {
     pub answer_instructions: Option<String>,
     #[serde(default)]
     pub enrich_model: Option<String>,
+    /// What one extraction call read, when not one session (`--enrich-chunk`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub enrich_chunk: Option<String>,
     pub host: String,
 }
 
@@ -106,7 +109,10 @@ pub fn markdown(s: &Summary) -> String {
             o,
             "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}{}) |",
             c.answer_k.unwrap_or(0),
-            c.enrich_model.as_ref().map(|e| format!(" + facts from `{e}`")).unwrap_or_default(),
+            c.enrich_model
+                .as_ref()
+                .map(|e| format!(" + facts from `{e}`{}", c.enrich_chunk.as_ref().map(|k| format!(" in chunks of {k}")).unwrap_or_default()))
+                .unwrap_or_default(),
             c.answer_prompt.unwrap_or(1),
             c.answer_instructions.as_ref().map(|h| format!(", instructions on trial {h}")).unwrap_or_default(),
             c.answer_steps.map(|n| format!(", up to {n} turns of further searches{}", if c.search_first { ", at least one" } else { "" })).unwrap_or_default()
