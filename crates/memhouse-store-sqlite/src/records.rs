@@ -92,29 +92,48 @@ pub(crate) fn write_rows_of<'a>(lines: &'a [RecordLine], records: &'a [NewMemory
     lines.iter().zip(records).map(|(r, n)| WriteRow { r, embedding: n.embedding.as_deref(), alt: n.alt.as_ref().map(|(_, v)| v.as_slice()) }).collect()
 }
 
-/// The ids in one of the metadata lists a deletion follows (`source_ids`, `promoted_from`).
+/// The ids in one of the metadata links a deletion follows (`source_ids`, `promoted_from`): a list, the
+/// keys of an object or one string, as on Postgres (`mh_memory_links`).
 /// An id is indexed in the form a deletion looks it up by (`Uuid`'s lower-case text), however
 /// the metadata spells it.
-fn listed(metadata: &serde_json::Value, key: &str) -> Vec<String> {
+pub(crate) fn listed(metadata: &serde_json::Value, key: &str) -> Vec<String> {
     let canonical = |s: &str| Uuid::parse_str(s).map_or_else(|_| s.to_string(), |u| u.to_string());
-    metadata.get(key).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(canonical)).collect()
+    match metadata.get(key) {
+        Some(serde_json::Value::Array(names)) => names.iter().filter_map(|v| v.as_str().map(canonical)).collect(),
+        Some(serde_json::Value::Object(names)) => names.keys().map(|k| canonical(k)).collect(),
+        Some(serde_json::Value::String(name)) => vec![canonical(name)],
+        _ => vec![],
+    }
 }
 
 /// Index the sources a record's metadata names (see `mh_source_ref`).
 pub(crate) fn index_sources(c: &Connection, tenant: &str, id: &str, metadata: &serde_json::Value) -> anyhow::Result<()> {
+    write_links(c, tenant, id, metadata)?;
+    inherit_notes(c, tenant, id)
+}
+
+pub(crate) fn write_links(c: &Connection, tenant: &str, id: &str, metadata: &serde_json::Value) -> anyhow::Result<()> {
     for (key, via) in [("source_ids", "source"), ("promoted_from", "promoted")] {
         for source in listed(metadata, key) {
             exec(c, "INSERT OR IGNORE INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, ?2, ?3, ?4)", params![id, tenant, source, via])?;
         }
     }
-    inherit_notes(c, tenant, id)
+    Ok(())
 }
+
+/// The records a deletion of `?2` (a JSON list of ids) goes on to, over the alias `m` (`?1` is the tenant): with `?3`
+/// what was derived from them, with `?4` what was promoted from them. With both, which is the first
+/// step of an erasure, also what an earlier erasure of them left under a legal hold: like Postgres, it follows
+/// `mh_deletion_kept` from the record it erases and from no other. The id of an erased record may be another one's by
+/// now, and what was once kept below the first is not below that one.
+const BELOW_SQL: &str = "(m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id IN (SELECT value FROM json_each(?2)) \
+       AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted'))) \
+    OR (?3 AND ?4 AND m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = ?1 AND k.root_id IN (SELECT value FROM json_each(?2)) AND k.undecided = 0)))";
 
 /// What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
 /// with it what names it already (an import brings records in any order). Another erasure may take the
 /// noted record while a hold keeps the new one: the note goes with its record, and the request would
-/// then be completed with the new one still there (GOV-09). Not a trigger on the links: a migration
-/// writes those of `mh_deletion_kept` as they were, and nothing is to follow from them.
+/// then be completed with the new one still there (GOV-09).
 fn inherit_notes(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<()> {
     let noted = first(
         c,
@@ -347,9 +366,7 @@ impl SqliteStore {
         let found = rows(
             c,
             &format!(
-                "SELECT DISTINCT m.id, m.content, m.alt_hash, m.metadata FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id \
-                 WHERE r.tenant = ?1 AND m.tenant = ?1 AND r.source_id IN (SELECT value FROM json_each(?2)) \
-                   AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted')) AND (NOT ?5 OR NOT {})",
+                "SELECT m.id, m.content, m.alt_hash, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} AND (NOT ?5 OR NOT {})",
                 memhouse_core::governance::HELD_SQL
             ),
             params![tenant, ids_json(sources), facts, promotions, respect_holds],
@@ -382,11 +399,7 @@ impl SqliteStore {
     fn held_dependents(&self, c: &Connection, tenant: &str, sources: &[Uuid], facts: bool, promotions: bool) -> anyhow::Result<Vec<Uuid>> {
         rows(
             c,
-            &format!(
-                "SELECT DISTINCT m.id FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id WHERE r.tenant = ?1 AND m.tenant = ?1 \
-                 AND r.source_id IN (SELECT value FROM json_each(?2)) AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted')) AND {}",
-                memhouse_core::governance::HELD_SQL
-            ),
+            &format!("SELECT m.id FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} AND {}", memhouse_core::governance::HELD_SQL),
             params![tenant, ids_json(sources), facts, promotions],
             |r| Ok(r.get::<_, String>(0)?),
         )?
@@ -463,13 +476,10 @@ impl SqliteStore {
         // so does everything promoted from those in turn (a note promoted to a fact, the fact to
         // a procedure), with their cached vectors.
         if subject.is_none() {
-            subject = first(
-                c,
-                "SELECT m.subject FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id WHERE r.tenant = ?1 AND m.tenant = ?1 AND r.source_id = ?2 \
-                 AND (r.via = 'source' OR (?3 AND r.via = 'promoted')) LIMIT 1",
-                params![tenant, ids, promotions],
-                |r| Ok(r.get::<_, String>(0)?),
-            )?;
+            subject =
+                first(c, &format!("SELECT m.subject FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} LIMIT 1"), params![tenant, ids_json(&[id]), true, promotions], |r| {
+                    Ok(r.get::<_, String>(0)?)
+                })?;
         }
         let Some(subject) = subject else { return Ok(None) };
         let mut held = if respect_holds { self.held_dependents(c, tenant, &[id], true, promotions)? } else { vec![] };

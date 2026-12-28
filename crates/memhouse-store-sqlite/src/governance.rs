@@ -23,7 +23,10 @@ use uuid::Uuid;
 /// The condition of a forget scope over the alias `m` (`?2` is the value).
 fn scope_condition(scope: ForgetScope) -> &'static str {
     match scope {
-        ForgetScope::Record => "(m.id = ?2 OR m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id = ?2))",
+        ForgetScope::Record => {
+            "(m.id = ?2 OR m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id = ?2) \
+              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = ?1 AND k.root_id = ?2 AND k.undecided = 0))"
+        }
         ForgetScope::Subject => "m.subject = ?2",
         ForgetScope::Tenant => "?2 IS NOT NULL",
         ForgetScope::User => "(m.prov_user = ?2 OR m.scope_user = ?2)",
