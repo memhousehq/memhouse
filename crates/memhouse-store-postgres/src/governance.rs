@@ -1753,10 +1753,13 @@ impl PgStore {
         let Some(subject) = subject else { return Ok(false) };
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
         // The note is looked for once the record is locked, by a statement of its own, which sees
-        // what was committed until then.
-        sqlx::query("SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).execute(&mut *tx).await?;
+        // what was committed until then. If the record has gone meanwhile there is nothing locked, and
+        // that statement could see one that can still be replaced before `delete_step`: a later pass takes it.
+        if sqlx::query("SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).fetch_optional(&mut *tx).await?.is_none() {
+            return Ok(false);
+        }
         if !noted {
-            let sql = format!("SELECT coalesce((SELECT coalesce({}, false) FROM mh_memory m WHERE m.tenant = $1 AND m.id = $3), false)", scope_condition(step.scope));
+            let sql = format!("SELECT coalesce({}, false) FROM mh_memory m WHERE m.tenant = $1 AND m.id = $3", scope_condition(step.scope));
             return Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(tenant).bind(step.value).bind(id).fetch_one(&mut *tx).await?);
         }
         Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_pending WHERE tenant = $1 AND request_id = $2 AND memory_id = $3)")

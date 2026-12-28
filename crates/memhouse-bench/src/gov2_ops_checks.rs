@@ -415,6 +415,25 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
         }
         e.hold_release(T, hold.id, "counsel").await?;
     }
+    // The record a request found by its source goes while its erasure waits for the lock on it, and another
+    // that matches is there under its id. The erasure has no lock on that one, which could be replaced in
+    // turn before it is deleted: it is left to the next pass.
+    let [first, next] = [0, 1].map(|n| record(t, "turns", MemoryKind::Semantic, words("turns-gone", n), 0, |m| m.source = "turns-gone".into()));
+    let (id, next_id) = (first.memory.id, next.memory.id);
+    e.store.insert(&[first, next]).await?;
+    let (request, value) = (Uuid::new_v4(), "turns-gone".to_string());
+    let step = DeletionStep { request, scope: ForgetScope::Source, value: &value };
+    let mut tx = other.begin().await?;
+    for (from, to) in [(id, Uuid::new_v4()), (next_id, id)] {
+        sqlx::query("UPDATE mh_memory SET id = $2 WHERE id = $1").bind(from).bind(to).execute(&mut *tx).await?;
+    }
+    let mut erase = e.store.erase_for(T, Erase::Record(id), "dpo", &step);
+    let waited = waits_for_a_lock(&mut watch, "FROM mh_memory", &mut erase).await?;
+    tx.commit().await?;
+    let deleted = if waited { erase.await?.map(|d| d.deleted) } else { None };
+    if deleted != Some(0) || e.store.get(T, id).await?.is_none() {
+        problems.push(format!("a record that took the place of one whose erasure waited for its lock ({waited}): {deleted:?} erased without a lock on it (0)"));
+    }
     other.close().await?;
     watch.close().await?;
     Ok(())
