@@ -313,6 +313,14 @@ month_names = [
   "marraskuun", "marraskuuta", "joulukuu", "joulukuussa", "joulukuun", "joulukuuta",
 ]
 # "kaksi viikkoa sitten": the postposition follows.
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["pari", "parin", "muutama", "muutaman"]
+# Words beside a date that do not change it.
+beside = ["aikana", "vuonna", "päivänä"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["noin", "suunnilleen", "tienoilla", "lähes", "melkein", "ennen", "jälkeen"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["tienoilla", "jälkeen", "suunnilleen"]
 ago = ["{num}\\s+{unit}\\s+(?:sitten|takaperin)"]
 # "viimeisen kolmen kuukauden aikana", "viime viikolla"
 past = ["(?:viime|viimeisen|viimeisten|viimeisimmän|kuluneen|kuluneiden|edellisen|edellisellä|edellisenä|menneen)\\s+(?:{num}\\s+)?{unit}"]

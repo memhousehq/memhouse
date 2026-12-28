@@ -208,6 +208,25 @@ pub struct Time {
     /// Number words and their value ("a" = 1, "a couple of" = 2).
     #[serde(default)]
     pub numbers: BTreeMap<String, i64>,
+    /// Words: those of `numbers` that name no exact count ("a few", "several"). A question
+    /// with one is searched around its value; a statement with one is given no date.
+    #[serde(default)]
+    pub vague: Vec<String>,
+    /// Words that may stand beside a time and do not change it ("on", "the"). With any other
+    /// word beside it ("about") a time a user states is not taken as exact. English has rules
+    /// of its own for this.
+    #[serde(default)]
+    pub beside: Vec<String>,
+    /// Words that make the time beside them no exact one ("about", "around", "before",
+    /// "after"): "around 3 May" does not date an event on 3 May.
+    /// After a time such a word counts only when nothing follows it ("3 May before lunch" is on
+    /// 3 May). Accents may be left out in the user's text.
+    #[serde(default)]
+    pub loose: Vec<String>,
+    /// Words that make the time before them no exact one, whatever follows ("3 mars environ",
+    /// "március 3 után").
+    #[serde(default)]
+    pub loose_after: Vec<String>,
     #[serde(default)]
     pub units: Units,
     /// Seven lists of patterns, Monday first.
@@ -360,10 +379,47 @@ pub(crate) enum Unit {
     Year,
 }
 
+/// A word in lower case without its accents, as many type it: "înainte" and "inainte".
+fn unaccented(word: &str) -> String {
+    const PLAIN: [(&str, char); 25] = [
+        ("áàâäãåāăą", 'a'),
+        ("çćčċ", 'c'),
+        ("ďđð", 'd'),
+        ("éèêëēėęě", 'e'),
+        ("ģġğ", 'g'),
+        ("ħ", 'h'),
+        ("íìîïīįı", 'i'),
+        ("ķ", 'k'),
+        ("ļľĺł", 'l'),
+        ("ńñňņ", 'n'),
+        ("óòôöõőøō", 'o'),
+        ("ŕřŗ", 'r'),
+        ("śšşș", 's'),
+        ("ťţț", 't'),
+        ("úùûüūůűų", 'u'),
+        ("ýÿ", 'y'),
+        ("źžż", 'z'),
+        ("έ", 'ε'),
+        ("ή", 'η'),
+        ("ίϊΐ", 'ι'),
+        ("ό", 'ο'),
+        ("ύϋΰ", 'υ'),
+        ("ώ", 'ω'),
+        ("ά", 'α'),
+        ("ς", 'σ'),
+    ];
+    let plain = |c: char| PLAIN.iter().find(|(from, _)| from.contains(c)).map_or(c, |(_, to)| *to);
+    word.to_lowercase().chars().map(plain).collect()
+}
+
 /// The compiled time phrases of a pack.
 #[derive(Default)]
 pub(crate) struct TimeRules {
     pub numbers: HashMap<String, i64>,
+    vague: HashSet<String>,
+    beside: HashSet<String>,
+    loose: HashSet<String>,
+    loose_after: HashSet<String>,
     units: Vec<(Unit, Regex)>,
     weekdays: Vec<Regex>,
     months: Vec<Regex>,
@@ -381,6 +437,23 @@ pub(crate) struct TimeRules {
 }
 
 impl TimeRules {
+    pub fn beside(&self, word: &str) -> bool {
+        self.beside.contains(word)
+    }
+    pub fn loose(&self, word: &str) -> bool {
+        self.loose.contains(&unaccented(word))
+    }
+    pub fn loose_after(&self, word: &str) -> bool {
+        self.loose_after.contains(&unaccented(word))
+    }
+    /// Whether a word is of time: a unit, a weekday, a month or "yesterday".
+    pub fn of_time(&self, word: &str) -> bool {
+        self.unit(word).is_some() || self.weekday(word).is_some() || self.month(word).is_some() || self.yesterday.as_ref().is_some_and(|y| y.re.is_match(word))
+    }
+    /// The exact count a number or number word names; none for "a few".
+    pub fn exact(&self, s: &str) -> Option<i64> {
+        self.num(s).filter(|_| !self.vague.contains(s))
+    }
     pub fn num(&self, s: &str) -> Option<i64> {
         self.numbers.get(s).copied().or_else(|| s.parse().ok())
     }
@@ -819,6 +892,12 @@ impl Pack {
         };
         let (weekdays, weekday_forms) = named(c, "time.weekdays", &t.weekdays, 7, "weekdays");
         let (months, month_forms) = named(c, "time.months", &t.months, 12, "months");
+        for (i, w) in t.vague.iter().enumerate().filter(|(_, w)| !t.numbers.contains_key(*w)) {
+            c.err(format!("time.vague[{i}]"), format!("\"{w}\" is not one of time.numbers"));
+        }
+        c.words("time.beside", &t.beside);
+        c.words("time.loose", &t.loose);
+        c.words("time.loose_after", &t.loose_after);
         // Longest first, so "a couple of" is tried before "a".
         let mut number_words: Vec<&String> = t.numbers.keys().collect();
         number_words.sort_by_key(|w| std::cmp::Reverse(w.chars().count()));
@@ -834,6 +913,10 @@ impl Pack {
         };
         TimeRules {
             numbers: t.numbers.iter().map(|(k, v)| (k.to_lowercase(), *v)).collect(),
+            vague: t.vague.iter().map(|w| w.to_lowercase()).collect(),
+            beside: t.beside.iter().map(|w| w.to_lowercase()).collect(),
+            loose: t.loose.iter().map(|w| unaccented(w)).collect(),
+            loose_after: t.loose_after.iter().map(|w| unaccented(w)).collect(),
             units,
             weekdays,
             months,
