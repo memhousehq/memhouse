@@ -18,6 +18,7 @@ memhouse-models.workspace = true
 memhouse-providers.workspace = true
 memhouse-conformance.workspace = true
 anyhow.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -54,3 +55,7 @@ required-features = ["spike"]
 [[example]]
 name = "spike_lite_profile"
 required-features = ["spike"]
+
+[dev-dependencies]
+# Paused time, for the test of a plan limit that is waited out.
+tokio = { workspace = true, features = ["test-util"] }

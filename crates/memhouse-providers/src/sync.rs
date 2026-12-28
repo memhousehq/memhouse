@@ -1325,6 +1325,7 @@ impl Syncer {
                         tags: None,
                         live_at: None,
                         fresh_only: false,
+                        occurred: None,
                     })
                     .await?;
                 let n = page.len();
