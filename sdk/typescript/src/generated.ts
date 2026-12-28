@@ -676,9 +676,10 @@ export interface ForgetResult {
   deletion_id?: string | null;
   dry_run?: boolean;
   /**
-   * Records the request matches that a legal hold keeps (GOV-09). The request stays open
-   * while any hold that applies to them is active, and they are deleted when the last one
-   * is released.
+   * Records the request matches that a legal hold keeps (GOV-09), and those a hold keeps among
+   * what was derived or promoted from the records it erased (a dry run erases nothing, so it
+   * counts only those that match). The request stays open while any hold that applies to them
+   * is active, and they are deleted when the last one is released.
    */
   held?: number;
   scope: ForgetScope;

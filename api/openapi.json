@@ -1465,7 +1465,7 @@
           },
           "held": {
             "default": 0,
-            "description": "Records the request matches that a legal hold keeps (GOV-09). The request stays open\nwhile any hold that applies to them is active, and they are deleted when the last one\nis released.",
+            "description": "Records the request matches that a legal hold keeps (GOV-09), and those a hold keeps among\nwhat was derived or promoted from the records it erased (a dry run erases nothing, so it\ncounts only those that match). The request stays open while any hold that applies to them\nis active, and they are deleted when the last one is released.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
