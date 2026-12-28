@@ -151,12 +151,28 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
     )
 }
 
+/// Whether `running` comes to wait for a lock of another transaction, in a statement that names
+/// `statement`; false if it ends first, or does not come to it within ten seconds. That it takes long
+/// says nothing: it may not have come to the lock yet.
+async fn waits_for_a_lock<F: std::future::Future + Unpin>(watch: &mut sqlx::PgConnection, statement: &str, running: &mut F) -> anyhow::Result<bool> {
+    for _ in 0..200 {
+        if tokio::time::timeout(std::time::Duration::from_millis(50), &mut *running).await.is_ok() {
+            return Ok(false);
+        }
+        let at_a_lock = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%' || $1 || '%')";
+        if sqlx::query_scalar(at_a_lock).bind(statement).fetch_one(&mut *watch).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Postgres runs an erasure for a request and its completion on two connections. Whichever comes
 /// first, the other waits for it: no completion misses a record being noted, and nothing is erased
 /// or noted for a request being completed. (Lite has one writer at a time.)
 pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     use sqlx::Connection;
-    let mut other = sqlx::PgConnection::connect(url).await?;
+    let (mut other, mut watch) = (sqlx::PgConnection::connect(url).await?, sqlx::PgConnection::connect(url).await?);
     for completion_first in [true, false] {
         let source = format!("turns-{completion_first}");
         let root = record(t, "turns", MemoryKind::Semantic, words(&source, 0), 0, |m| m.source = source.clone());
@@ -206,7 +222,7 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
             }
         };
         tokio::pin!(second);
-        let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut second).await.is_err();
+        let waited = waits_for_a_lock(&mut watch, "mh_deletion_request", &mut second).await?;
         tx.commit().await?;
         let answered = if waited { second.await.is_ok() } else { false };
         let (root_there, noted) = (e.store.get(T, root_id).await?.is_some(), e.deletion_pending(T, d.id, 10).await?.len());
@@ -221,6 +237,7 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
         e.hold_release(T, hold.id, "counsel").await?;
     }
     other.close().await?;
+    watch.close().await?;
     Ok(())
 }
 
@@ -230,6 +247,7 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
 pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
     use sqlx::Connection;
     let (mut writing, mut watch) = (sqlx::PgConnection::connect(url).await?, sqlx::PgConnection::connect(url).await?);
+    let mut look = sqlx::PgConnection::connect(url).await?;
     for by_subject in [true, false] {
         let name = format!("writes-{by_subject}");
         let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
@@ -326,7 +344,7 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
             sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(kept_id).execute(&mut *tx).await?;
             let write = link().execute(&mut writing);
             tokio::pin!(write);
-            waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut write).await.is_err();
+            waited = waits_for_a_lock(&mut look, "UPDATE mh_memory", &mut write).await?;
             sqlx::query("INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES ($1, $2, $3, $4, now())")
                 .bind(T)
                 .bind(request)
@@ -348,8 +366,34 @@ pub(crate) async fn a_new_descendant_and_an_erasure_take_turns(e: &Engine, url: 
         }
         e.hold_release(T, hold.id, "counsel").await?;
     }
+    // An erasure locks a source, and then what is below it. A change that leaves the links as they are does not
+    // wait for the source, and one that adds a link waits before it locks the record: neither can wait
+    // for an erasure that waits for it.
+    let [old, more] = [0, 1].map(|n| record(t, "order", MemoryKind::Semantic, words("order", n), 0, |_| {}));
+    let (old_id, more_id) = (old.memory.id, more.memory.id);
+    let below =
+        record(t, "order", MemoryKind::Semantic, words("order", 2), 0, |m| m.metadata = json!({ "promoted_from": [old_id.to_string()], "promoted_from_kinds": ["semantic"] }));
+    let below_id = below.memory.id;
+    e.store.insert(&[old, more, below]).await?;
+    let mut tx = watch.begin().await?;
+    sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE").bind(old_id).execute(&mut *tx).await?;
+    let confirm = sqlx::query("UPDATE mh_memory SET metadata = metadata || '{\"confirmed_by\": \"bench\"}' WHERE id = $1").bind(below_id).execute(&mut writing);
+    let confirmed = tokio::time::timeout(std::time::Duration::from_secs(10), confirm).await.is_ok();
+    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "memory.promote".into(), subject: None, memory_id: None, detail: json!({}) };
+    let (sources, kinds) = ([more_id], ["semantic".to_string()]);
+    let mut merge = e.store.promotion_merge(T, below_id, &sources, &kinds, &[], &entry);
+    let waited = waits_for_a_lock(&mut look, "mh_memory", &mut merge).await?;
+    let free = sqlx::query("SELECT 1 FROM mh_memory WHERE id = $1 FOR UPDATE NOWAIT").bind(below_id).execute(&mut *tx).await.is_ok();
+    tx.rollback().await?;
+    let merged = waited && merge.await?;
+    if !confirmed || !waited || !free || !merged {
+        problems.push(format!(
+            "while an erasure has a source locked: a change of the record below that leaves its links was made {confirmed}; one that adds a link waited {waited} without a lock on the record {free}, and was then made {merged}"
+        ));
+    }
     writing.close().await?;
     watch.close().await?;
+    look.close().await?;
     Ok(())
 }
 
@@ -585,8 +629,15 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(json!([late_id, Uuid::new_v4()]).to_string()).execute(&mut c).await?;
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(late_root).fetch_one(&mut c).await?;
     // The list goes at the next start. The process that wrote it then finds nothing below the root, but
-    // can't complete the request it left open.
+    // can't complete the request it left open. (That start writes no record whose links are right already.)
+    let objects = "SELECT array_agg(xmin::text ORDER BY id) FROM mh_memory WHERE jsonb_typeof(metadata -> 'promoted_from') = 'object'";
+    e.store.insert(&[record(t, "listed-keys", MemoryKind::Semantic, words("listed", 17), 0, |m| m.metadata = json!({ "promoted_from": { late_id.to_string(): true } }))]).await?;
+    let before: Vec<String> = sqlx::query_scalar(objects).fetch_one(&mut c).await?;
     engine_on(e, url, PgOptions::default(), |_| {}).await?;
+    let after: Vec<String> = sqlx::query_scalar(objects).fetch_one(&mut c).await?;
+    if before != after {
+        problems.push(format!("a start wrote records again whose links were right already: {} of them", before.iter().filter(|x| !after.contains(x)).count()));
+    }
     let open = Uuid::new_v4();
     sqlx::query(request).bind(open).bind(T).bind(late_root.to_string()).execute(&mut c).await?;
     let early = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();

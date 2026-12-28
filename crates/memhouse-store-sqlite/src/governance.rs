@@ -324,6 +324,19 @@ impl SqliteStore {
                 return Ok(Erasure { deleted: 0, complete: true });
             }
         }
+        if let (Erase::Record(id), true) = (what, step.scope != ForgetScope::Record) {
+            // The same for a record that the caller found by the scope of the request: one that is there
+            // under its id by now must match too. (If none is, no other can be mistaken for it.)
+            let meant: Option<bool> = first(
+                &tx,
+                &format!("SELECT coalesce({}, 0) FROM mh_memory m WHERE m.tenant = ?1 AND m.id = ?3", scope_condition(step.scope)),
+                params![tenant, step.value, id.to_string()],
+                |r| Ok(r.get(0)?),
+            )?;
+            if meant == Some(false) {
+                return Ok(Erasure { deleted: 0, complete: true });
+            }
+        }
         let done = match what {
             Erase::Record(id) | Erase::Pending(id) => {
                 let Some(gone) = self.delete_with(&tx, tenant, id, true, true, Some(step), step.names(id))? else {

@@ -4531,18 +4531,22 @@ impl Store for PgStore {
             return Ok(false);
         };
         sqlx::query(SUBJECT_LOCK_SQL).bind(tenant).bind(&subject).execute(&mut *tx).await?;
+        // As for a new promotion: the sources are locked, so a `forget` of one waits and then
+        // finds this record through the link added here. All of them, those it names already too, and before
+        // the record's own row: the order in which an erasure of one of them takes the locks.
+        let named: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT metadata -> 'promoted_from' FROM mh_memory WHERE tenant = $1 AND id = $2").bind(tenant).bind(id).fetch_optional(&mut *tx).await?.flatten();
+        let before: Vec<Uuid> = named.iter().flat_map(|n| n.as_array()).flatten().filter_map(|n| n.as_str()?.parse().ok()).collect();
+        let locked: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM mh_memory WHERE tenant = $1 AND id = ANY($2) ORDER BY id FOR SHARE")
+            .bind(tenant)
+            .bind(before.iter().chain(sources).copied().collect::<Vec<_>>())
+            .fetch_all(&mut *tx)
+            .await?;
+        anyhow::ensure!(sources.iter().all(|s| locked.contains(s)), "a source of a promotion was deleted while it was being written");
         // It must (still) be a promotion.
         let row: Option<(serde_json::Value, Vec<String>)> =
             sqlx::query_as("SELECT metadata, labels FROM mh_memory WHERE tenant = $1 AND id = $2 FOR UPDATE").bind(tenant).bind(id).fetch_optional(&mut *tx).await?;
         let Some((mut metadata, mut all_labels)) = row.filter(|(m, _)| m.get("promoted_from").is_some_and(|f| f.is_array())) else { return Ok(false) };
-        // As for a new promotion: the sources are locked, so a `forget` of one waits and then
-        // finds this record through the link added here.
-        let there: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = ANY($2) FOR SHARE) s")
-            .bind(tenant)
-            .bind(sources)
-            .fetch_one(&mut *tx)
-            .await?;
-        anyhow::ensure!(there as usize == sources.len(), "a source of a promotion was deleted while it was being written");
         // Sources and their kinds are parallel lists: merged as pairs, a source once.
         let strings = |v: Option<&serde_json::Value>| -> Vec<String> { v.and_then(|a| a.as_array()).into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
         let mut from = strings(metadata.get("promoted_from"));
