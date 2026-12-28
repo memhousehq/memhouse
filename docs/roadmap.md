@@ -4341,7 +4341,9 @@ hosted checks; what changed:
     erasure under way, as its placing did. A record derived or promoted from a noted one comes under
     the same notes when it is written: another erasure may take the noted record, and its note, while a
     hold keeps the new one. So does what names the new one already: an import brings records in any
-    order. On Postgres that erasure waits for a write under way.
+    order. On Postgres that erasure waits for a write under way. And before any erasure or retention
+    takes a record that another open request noted, or that matches that request and waits for its hold,
+    what is left of what its deletion would reach is noted under that request.
   - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
     Postgres, 124 on Lite; `min_checks` is 129, set by hand.
   - Next: the ledger rows for held descendants and queue-only erasures, then row-level security

@@ -183,6 +183,41 @@ fn inherit_notes(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Before the records `ids` go: the open requests that noted one of them, or that match one and wait for
+/// its hold, are handed what a deletion of it would reach below it (GOV-09). Another erasure or retention may take a record that such a request waits for, and
+/// what led from the request to what is left goes with it: the request would be completed with that
+/// still there. Not for `erasing`, the request the records go for, which notes what it leaves itself.
+/// (A trigger on Postgres, `mh_memory_pending_ad`. What goes too in the end loses its notes with it.)
+pub(crate) fn hand_on(c: &Connection, tenant: &str, ids: &str, erasing: Option<Uuid>) -> anyhow::Result<()> {
+    let erasing = erasing.map(|r| r.to_string());
+    let open = "SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND status <> 'completed' AND id IS NOT ?2";
+    if first(c, open, params![tenant, erasing], |_| Ok(()))?.is_some() {
+        let matched: String = [ForgetScope::Record, ForgetScope::User, ForgetScope::Agent, ForgetScope::Source, ForgetScope::Untrusted]
+            .iter()
+            // (An erasure of a subject or of the tenant takes what matches it, and nothing below that.)
+            .map(|s| {
+                let cond = if *s == ForgetScope::Record { "m.id = lower(d.value)".to_string() } else { crate::governance::scope_condition(*s).replace("?2", "d.value") };
+                format!(" OR (d.scope = '{}' AND {cond})", s.as_str())
+            })
+            .collect();
+        exec(
+            c,
+            &format!(
+                "WITH RECURSIVE claim(request_id, id, root_id, noted_at) AS ( \
+                   SELECT p.request_id, p.memory_id, p.root_id, p.noted_at FROM mh_deletion_pending p WHERE p.tenant = ?1 AND p.memory_id IN (SELECT value FROM json_each(?2)) \
+                   UNION SELECT d.id, m.id, m.id, ?4 FROM mh_deletion_request d JOIN mh_memory m ON m.tenant = d.tenant \
+                     WHERE d.tenant = ?1 AND d.status <> 'completed' AND m.id IN (SELECT value FROM json_each(?2)) AND (0{matched})), \
+                 below(request_id, id, root_id, noted_at, facts) AS ( \
+                   SELECT request_id, id, root_id, noted_at, 1 FROM claim WHERE request_id IS NOT ?3 \
+                   UNION SELECT b.request_id, r.memory_id, b.root_id, b.noted_at, 0 FROM below b JOIN mh_source_ref r ON r.tenant = ?1 AND r.source_id = b.id AND (b.facts OR r.via = 'promoted')) \
+                 INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) SELECT ?1, request_id, id, root_id, noted_at FROM below WHERE NOT facts"
+            ),
+            params![tenant, ids, erasing, now()],
+        )?;
+    }
+    Ok(())
+}
+
 /// Remove enrichment jobs and, with `purge`, the cached extraction of each.
 pub(crate) fn drop_jobs(c: &Connection, jobs: &[(i64, Option<String>)], purge: bool) -> anyhow::Result<()> {
     for (id, cache_key) in jobs {
@@ -382,6 +417,7 @@ impl SqliteStore {
         )?;
         let mut ids = Vec::with_capacity(found.len());
         let mut counted = 0;
+        hand_on(c, tenant, &serde_json::Value::from(found.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string(), step.map(|s| s.request))?;
         for (id, content, alt_hash, metadata) in &found {
             counted += counts_for(c, tenant, id, step)? as u64;
             exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
@@ -426,6 +462,7 @@ impl SqliteStore {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
         })?;
         let Some((subject, content, alt_hash, metadata)) = row else { return Ok(0) };
+        hand_on(c, tenant, &ids_json(&[id]), None)?;
         exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
         if purge_cache {
             self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
@@ -475,6 +512,7 @@ impl SqliteStore {
                     crate::consolidation::forgotten(c, tenant, id, !respect_holds)?;
                 }
                 counted += counts_for(c, tenant, &ids, step)? as u64;
+                hand_on(c, tenant, &ids_json(&[id]), step.map(|s| s.request))?;
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).
                 self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
@@ -583,6 +621,8 @@ impl SqliteStore {
                 self.purge_vectors(c, free.iter().map(|f| (f.1.as_str(), f.3.as_str())), free.iter().filter_map(|f| f.2.as_deref()))?;
             }
             let at = now();
+            let id_list = serde_json::Value::from(free.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string();
+            hand_on(c, tenant, &id_list, None)?;
             for (id, ..) in &free {
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
                 exec(
@@ -593,7 +633,6 @@ impl SqliteStore {
                     params![at, tenant, subject, id, actor, if purge_cache { "record" } else { "record-reset" }],
                 )?;
             }
-            let id_list = serde_json::Value::from(free.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string();
             let jobs = rows(
                 c,
                 "SELECT j.id, j.cache_key FROM mh_enrich_job j WHERE j.tenant = ?1 AND j.subject = ?2 \
@@ -625,6 +664,8 @@ impl SqliteStore {
             })?;
             self.purge_vectors(c, held.iter().map(|(t, _, m)| (t.as_str(), m.as_str())), held.iter().filter_map(|(_, h, _)| h.as_deref()))?;
         }
+        let going = rows(c, "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject], |r| Ok(r.get::<_, String>(0)?))?;
+        hand_on(c, tenant, &serde_json::Value::from(going).to_string(), None)?;
         let n = exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject])?;
         // Links held by the subject and links to it from others, and remembered responses.
         exec(c, "DELETE FROM mh_link WHERE tenant = ?1 AND (subject = ?2 OR linked_subject = ?2)", params![tenant, subject])?;

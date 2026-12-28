@@ -450,7 +450,8 @@ memhouse hold release 0193a702-…
   forget by record, user, agent or source erases what derives from its matches too. Where a hold
   keeps such a record, it is noted under the request, counted under `held`, listed with its
   holds by `memhouse deletion pending <id>`, and erased when no hold keeps it any more, also
-  when it matches the request by no field of its own. (A dry run counts only what matches the
+  when it matches the request by no field of its own. If another erasure or retention takes a
+  record the request waits for, what that leaves below it stays with the request too. (A dry run counts only what matches the
   request itself. A request that was already `held` before schema version 18 keeps what it
   had: a forget by id comes back for such records, one by user, agent or source does not.)
 - Every placement and release is audited (`hold.place`, `hold.release`), as is the first time

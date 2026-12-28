@@ -20,7 +20,7 @@ use std::collections::HashSet;
 use uuid::Uuid;
 
 /// The condition of a forget scope over the alias `m` (`?2` is the value).
-fn scope_condition(scope: ForgetScope) -> &'static str {
+pub(crate) fn scope_condition(scope: ForgetScope) -> &'static str {
     match scope {
         ForgetScope::Record => {
             "(m.id = ?2 OR m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id = ?2) \
@@ -160,6 +160,7 @@ impl SqliteStore {
             }
             let ids: Vec<Uuid> = batch.iter().map(|b| uuid_of(&b.0)).collect::<anyhow::Result<_>>()?;
             let id_list = ids_json(&ids);
+            crate::records::hand_on(&tx, tenant, &id_list, None)?;
             exec(&tx, "DELETE FROM mh_memory WHERE tenant = ?1 AND id IN (SELECT value FROM json_each(?2))", [tenant, id_list.as_str()])?;
             self.purge_vectors(&tx, batch.iter().map(|b| (b.2.as_str(), b.4.as_str())), batch.iter().filter_map(|b| b.3.as_deref()))?;
             // Records promoted from them stay; a derived fact under a legal hold stays too, and

@@ -690,6 +690,50 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
             ));
         }
     }
+    // Another erasure takes a record that a request waits for, noted under it or matching it itself, and what
+    // was derived from it: a promotion of that, under a hold of its own, stays within reach of the request.
+    for (noted, whole_subject) in [(true, false), (true, true), (false, false), (false, true)] {
+        let subject = format!("overtaken:{noted}:{whole_subject}");
+        let (gone, new) = (format!("{subject}:gone"), format!("{subject}:matter-2"));
+        let first = record(&t, &subject, MemoryKind::Episodic, words(&subject, 0), 0, |m| m.source = gone.clone());
+        let first_id = first.memory.id;
+        let waits = record(&t, &subject, MemoryKind::Semantic, words(&subject, 1), 0, |m| {
+            m.provenance.user = Some(subject.clone());
+            (m.source, m.metadata) = if noted { (format!("{subject}:own"), json!({ "promoted_from": [first_id.to_string()] })) } else { (gone.clone(), json!({})) };
+        });
+        let waits_id = waits.memory.id;
+        let mut fact = derived(&t, &subject, waits_id, words(&subject, 2));
+        (fact.memory.source, fact.memory.provenance.user, fact.memory.provenance.agent) = (format!("{subject}:own"), None, None);
+        let low = record(&t, &format!("{subject}:low"), MemoryKind::Procedural, words(&subject, 3), 0, |m| {
+            (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": [fact.memory.id.to_string()] }))
+        });
+        let low_id = low.memory.id;
+        e.store.insert(&[first, waits, fact]).await?;
+        let h_old = e.hold_place(T, "user", &subject, "matter 2026-56", "counsel").await?;
+        let h_new = e.hold_place(T, "source", &new, "matter 2026-57", "counsel").await?;
+        let Some(request) = e.forget_by(forget(|r| r.source = Some(gone.clone()))).await?.deletion_id else { anyhow::bail!("a forget by source answered without a deletion id") };
+        e.store.insert(&[low]).await?;
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_old.id, "counsel", &entry).await?;
+        if whole_subject {
+            e.store.delete_subject(T, &subject, "bench", true).await?;
+        } else {
+            e.store.delete(T, waits_id, "bench").await?;
+        }
+        let above = ids_of(&e, &subject).await?.len();
+        let low_of = format!("{subject}:low");
+        let kept = ids_of(&e, &low_of).await?;
+        let refused = completion_refused(&e, request, 1).await?;
+        e.store.legal_hold_release(T, h_new.id, "counsel", &entry).await?;
+        e.retention_run(Default::default()).await?;
+        let (done, left) = (e.deletion(T, request).await?.status, ids_of(&e, &low_of).await?.len());
+        if above != 0 || kept != HashSet::from([low_id]) || !refused || done != DeletionStatus::Completed || left != 0 {
+            problems.push(format!(
+                "a record the request waited for (noted: {noted}) went with an erasure of its own (of the subject: {whole_subject}): {above} left of it (0), {} below under a hold (1), completion refused {refused}; released, {done:?} with {left} left (0)",
+                kept.len()
+            ));
+        }
+    }
     // The id of an erased record is another one's by now, and a hold keeps that one below a second
     // erased record: a forget of the second doesn't go on to what was kept below the first.
     let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
