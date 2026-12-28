@@ -50,10 +50,10 @@ pub fn resolve(visible: Vec<Memory>, key: Option<&str>) -> Vec<EffectivePreferen
 
 /// In a recall's hits, a keyed preference that is overridden gives its place to the one that
 /// applies (once), and is listed in `overridden` for the explanation. A winner outside the
-/// recall's own tag filter takes no place: the overridden hit just goes.
+/// recall's own filters (`asked_for`: its tags and event-time range) takes no place: the overridden hit just goes.
 /// With `keep_exact` (the request gave its own exact query, HYB-02) a hit matched exactly stays
 /// as it is: it is what was asked for.
-pub(crate) fn apply_overrides(hits: &mut Vec<Hit>, effective: &[EffectivePreference], tags: Option<&[String]>, keep_exact: bool, overridden: &mut Vec<ExcludedRecord>) {
+pub(crate) fn apply_overrides(hits: &mut Vec<Hit>, effective: &[EffectivePreference], asked_for: impl Fn(&Memory) -> bool, keep_exact: bool, overridden: &mut Vec<ExcludedRecord>) {
     let winners: HashMap<&str, &EffectivePreference> = effective.iter().filter_map(|e| e.key.as_deref().map(|k| (k, e))).collect();
     let present: HashSet<Uuid> = hits.iter().map(|h| h.memory.id).collect();
     let mut placed: HashSet<Uuid> = HashSet::new();
@@ -78,8 +78,7 @@ pub(crate) fn apply_overrides(hits: &mut Vec<Hit>, effective: &[EffectivePrefere
             detail: format!("the same preference is set at the {} level ({})", w.level.as_str(), w.memory.id),
         });
         // The winner keeps its own place if it was found; otherwise it takes this one, once.
-        let filtered_out = tags.is_some_and(|t| !t.iter().any(|x| w.memory.tags.contains(x)));
-        if filtered_out || present.contains(&w.memory.id) || !placed.insert(w.memory.id) {
+        if !asked_for(&w.memory) || present.contains(&w.memory.id) || !placed.insert(w.memory.id) {
             continue;
         }
         h.memory = w.memory.clone();
@@ -207,7 +206,7 @@ mod tests {
         // In a recall the overridden hit gives its place to the winner, once.
         let mut hits = vec![hit(&org, 3.0), hit(&tone, 2.0), hit(&team, 1.0)];
         let mut cut = vec![];
-        apply_overrides(&mut hits, &all, None, false, &mut cut);
+        apply_overrides(&mut hits, &all, |_| true, false, &mut cut);
         assert_eq!(hits.iter().map(|h| h.memory.id).collect::<Vec<_>>(), vec![user.id, tone.id]);
         assert!(cut.len() == 2 && cut.iter().all(|c| c.reason == ExclusionReason::Overridden));
         // A match of the request's own exact query stays, overridden or not; one found by an
@@ -216,15 +215,15 @@ mod tests {
         asked.exact = true;
         let mut hits = vec![asked.clone()];
         let mut cut = vec![];
-        apply_overrides(&mut hits, &all, None, true, &mut cut);
+        apply_overrides(&mut hits, &all, |_| true, true, &mut cut);
         assert!(hits.len() == 1 && hits[0].memory.id == org.id && cut.is_empty());
         let mut hits = vec![asked];
-        apply_overrides(&mut hits, &all, None, false, &mut cut);
+        apply_overrides(&mut hits, &all, |_| true, false, &mut cut);
         assert!(hits.len() == 1 && hits[0].memory.id == user.id && cut.len() == 1);
-        // A winner without the recall's tag takes no place; the overridden hit still goes.
+        // A winner outside the recall's filters takes no place; the overridden hit still goes.
         let mut hits = vec![hit(&org, 3.0), hit(&tone, 2.0)];
         let mut cut = vec![];
-        apply_overrides(&mut hits, &all, Some(&["billing".to_string()]), false, &mut cut);
+        apply_overrides(&mut hits, &all, |m| m.tags.iter().any(|t| t == "billing"), false, &mut cut);
         assert_eq!(hits.iter().map(|h| h.memory.id).collect::<Vec<_>>(), vec![tone.id]);
         assert_eq!(cut.len(), 1);
     }

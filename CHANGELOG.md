@@ -11,6 +11,8 @@ A new implementation in Rust on Postgres + pgvector. It replaces the Elixir impl
 [memhousehq/archive-memhouse](https://github.com/memhousehq/archive-memhouse); there is no upgrade
 path from 0.x data other than export and import.
 
+- `occurred_from` and `occurred_to` on a recall look inside a period; the MCP `recall` tool takes
+  them and `mode`, and tells an agent when to recall again (API 1.18.0).
 - Write gate with redaction and injection quarantine, deduplication, supersession, validity
   windows and `as_of` recall.
 - Hybrid recall (BM25 and vectors, weighted RRF, optional cross-encoder, token budget) with a
@@ -232,13 +234,21 @@ path from 0.x data other than export and import.
 - Event dates (API 1.13.0, extraction prompt `facts-v2`): a fact extracted from "we went hiking
   last Friday" says "on 14 July 2023" in its text and carries that day as its event time and as
   `metadata.event_date`, with the time it was said (its round's) in `observed_at`. An event is
-  never dated after the day it was said: a fact the extractor dates later is not stored. A
+  never dated after the day it was said: such a date is left out. A
   time that cannot be worked out leaves `metadata.event_date` absent; `occurred_at` is then
   the time the fact was said, as before, so it is `metadata.event_date`, not `occurred_at`,
   that says a date was resolved. The rules resolve the same phrases without a model, for
   statements written directly and for the excerpts of a `context` block. A revision that names
   no metadata is dated by its own text, not by the text it replaces. A fact from a session
-  that carries no time at all gets no event date.
+  that carries no time at all gets no event date. Relative times are resolved from the user's
+  words only: a reply that says "three weeks ago" does not date what the user did.
+  Extraction prompt `facts-v5` tells the model the same, and gives no date to "recently",
+  "lately" or "just", which it often made the week before. The model copies the user's words
+  behind every date, and rules work the date out from those words again: a date that differs is
+  corrected or left out, and one nobody stated is cut out of the fact's text. "A few weeks ago"
+  is no longer counted as three weeks, in any language: such words stay in the fact as they were
+  said (language packs have a new list, `[time] vague`). Sessions extracted before keep their
+  facts; a session extracted again is not served from the cache.
 - Long replies are stored whole: an ingested round keeps every reply in full (before, the text
   past `[memory] assistant_chars` was stored nowhere), up to the policy's limit for one record
   (`write_gate.max_content_chars`: a round longer than that is still cut there, and what is

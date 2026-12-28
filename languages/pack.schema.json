@@ -251,6 +251,14 @@
           },
           "type": "array"
         },
+        "beside": {
+          "default": [],
+          "description": "Words that may stand beside a time and do not change it (\"on\", \"the\"). With any other\nword beside it (\"about\") a time a user states is not taken as exact. English has rules\nof its own for this.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "calendar": {
           "default": [],
           "description": "Patterns: a `past` phrase without a number that matches one of these means the previous\ncalendar month or year (\"last month\"), not the last thirty days.",
@@ -278,6 +286,22 @@
         "last_weekend": {
           "default": [],
           "description": "\"last weekend\".",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "loose": {
+          "default": [],
+          "description": "Words that make the time beside them no exact one (\"about\", \"around\", \"before\",\n\"after\"): \"around 3 May\" does not date an event on 3 May.\nAfter a time such a word counts only when nothing follows it (\"3 May before lunch\" is on\n3 May). Accents may be left out in the user's text.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "loose_after": {
+          "default": [],
+          "description": "Words that make the time before them no exact one, whatever follows (\"3 mars environ\",\n\"március 3 után\").",
           "items": {
             "type": "string"
           },
@@ -351,6 +375,14 @@
             "week": [],
             "year": []
           }
+        },
+        "vague": {
+          "default": [],
+          "description": "Words: those of `numbers` that name no exact count (\"a few\", \"several\"). A question\nwith one is searched around its value; a statement with one is given no date.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "weekdays": {
           "default": [],
@@ -537,10 +569,13 @@
       "$ref": "#/$defs/Time",
       "default": {
         "ago": [],
+        "beside": [],
         "calendar": [],
         "in_month": [],
         "last_weekday": [],
         "last_weekend": [],
+        "loose": [],
+        "loose_after": [],
         "month_names": [],
         "months": [],
         "number_suffixes": [],
@@ -554,6 +589,7 @@
           "week": [],
           "year": []
         },
+        "vague": [],
         "weekdays": [],
         "yesterday": []
       }

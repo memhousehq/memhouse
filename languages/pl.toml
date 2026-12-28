@@ -300,6 +300,12 @@ month_names = [
   "grudzień", "grudnia", "grudniu",
 ]
 # "dwa tygodnie temu", "przed dwoma tygodniami"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["parę", "paru", "paroma", "kilka", "kilku", "kilkoma"]
+# Words beside a date that do not change it.
+beside = ["w", "we", "dnia", "dniu", "ciągu", "podczas", "przez", "miesiącu", "roku", "r"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["około", "mniej", "więcej", "prawie", "niemal", "przed", "po"]
 ago = ["{num}\\s+{unit}\\s+temu", "przed\\s+{num}\\s+{unit}"]
 # "w ciągu ostatniego miesiąca", "w zeszłym tygodniu", "ostatnie trzy miesiące"; "przed tygodniem"
 past = [

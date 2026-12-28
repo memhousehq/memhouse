@@ -11,7 +11,10 @@ use crate::query;
 use crate::traits::{ChatModel, EmbedKind, Embedder, Reranker, Store};
 use crate::types::*;
 use chrono::Utc;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -636,7 +639,10 @@ impl Engine {
             let reader = crate::preference::Reader { scope: &oq.scope, denied_labels: &oq.denied_labels, shared_agents: &oq.shared_agents, include_stale: oq.include_stale };
             let effective = self.effective_preferences(&oq.tenant, &oq.subject, None, &reader).await?;
             *statements += 1;
-            crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), false, overridden);
+            let asked_for = |m: &Memory| {
+                req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x))) && req.occurred_range().is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b))
+            };
+            crate::preference::apply_overrides(&mut hits, &effective, asked_for, false, overridden);
         }
         Ok(hits)
     }
@@ -957,12 +963,12 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .map(|(i, m)| Round {
-                    text: format!("{}: {}", m.role, m.content.trim()),
+                    text: format!("{}: {}", m.role, own_lines(m)),
                     focus: None,
                     timestamp: m.timestamp,
                     refs: vec![m.id.clone().unwrap_or_else(|| i.to_string())],
                     vector_chars: None,
-                    cut_text: None,
+                    cut_text: (own_lines(m) != m.content.trim()).then(|| format!("{}: {}", m.role, m.content.trim())),
                 })
                 .collect()
         } else {
@@ -1286,6 +1292,12 @@ impl Engine {
         let use_rerank = req.rerank.unwrap_or(self.cfg.rerank.enabled) && self.reranker.is_some();
         let now = req.reference_time.or(req.as_of).unwrap_or_else(Utc::now);
         let scope = req.scope.clone().unwrap_or_default();
+        // A range the caller gives is a filter on every probe, inside the statement; the windows
+        // read from the question are only a boost, and add nothing once the range is known.
+        let range = req.occurred_range();
+        anyhow::ensure!(req.occurred_from.zip(req.occurred_to).is_none_or(|(a, b)| a < b), error::invalid("occurred_from must be before occurred_to"));
+        // For what a recall adds beside its search: working notes, preferences, commitments.
+        let in_range = |m: &Memory| range.is_none_or(|(a, b)| m.occurred_at.is_some_and(|t| a <= t && t < b));
         // MEM-01: inside a session, the session's working memory comes first, from the session
         // cache. A recall of working memory alone is answered from it entirely (PERF-05).
         let session_first = scope.session.clone().filter(|s| {
@@ -1305,7 +1317,7 @@ impl Engine {
         let plan = if let Some(lang) = lang {
             let mut p = query::analyze_detected(&lang, &req.query, now);
             // A probe with no weight is not run at all.
-            if rank.window_weight <= 0.0 {
+            if rank.window_weight <= 0.0 || range.is_some() {
                 p.windows.clear();
             }
             if rank.subquery_weight <= 0.0 {
@@ -1358,6 +1370,7 @@ impl Engine {
                         && m.valid_to.is_none_or(|t| t > now_valid)
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
                         && (include_stale || m.stale_since.is_none())
+                        && in_range(m)
                 };
                 let mut mine: Vec<Memory> = items.into_iter().filter(visible).collect();
                 let mut statements = usize::from(loaded);
@@ -1382,6 +1395,7 @@ impl Engine {
                             // Stale notes are left out by the statement too, or the newest
                             // of them would use up its limit (TPL-04).
                             fresh_only: !include_stale,
+                            occurred: range,
                             ..Default::default()
                         };
                         // Every filter is in the statement, before its limit: however many
@@ -1417,7 +1431,7 @@ impl Engine {
             rrf_k: rank.rrf_k,
             keyword_weight: rank.keyword_weight,
             vector_weight: rank.vector_weight,
-            windows: vec![],
+            windows: range.into_iter().collect(),
             scope: scope.clone(),
             include_candidates: req.include_candidates,
             shared_agents: ctx.shared_agents.clone(),
@@ -1706,7 +1720,8 @@ impl Engine {
             let reader = crate::preference::Reader { scope: &scope, denied_labels: &ctx.denied_labels, shared_agents: &ctx.shared_agents, include_stale };
             let effective = within(*deadline, self.effective_preferences(&tenant, &subject, None, &reader).instrument(tracing::info_span!("recall.preferences"))).await?;
             statements += 1;
-            crate::preference::apply_overrides(&mut hits, &effective, req.tags.as_deref(), req.exact.is_some(), &mut overridden);
+            let tagged = |m: &Memory| req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)));
+            crate::preference::apply_overrides(&mut hits, &effective, |m| tagged(m) && in_range(m), req.exact.is_some(), &mut overridden);
         }
         if !session_hits.is_empty() {
             // A mixed recall keeps at least half its places for ranked memories.
@@ -1753,6 +1768,7 @@ impl Engine {
                 subject: Some(subject.clone()),
                 statuses: vec![MemoryStatus::Candidate, MemoryStatus::Expired],
                 overdue_since: Some(present - chrono::Duration::days(crate::commitment::OVERDUE_RECALL_DAYS)),
+                occurred: range,
                 limit: 100,
                 ..Default::default()
             };
@@ -1768,6 +1784,7 @@ impl Engine {
                         && scope.sees(&m.scope, m.kind, &ctx.shared_agents)
                         && (include_stale || m.stale_since.is_none())
                         && req.tags.as_ref().is_none_or(|t| t.iter().any(|x| m.tags.contains(x)))
+                        && in_range(m)
                         && match crate::commitment::state(m) {
                             // Neither is a wording that no review put in use.
                             Some(crate::commitment::CommitmentState::Open) => {
@@ -1934,6 +1951,8 @@ impl Engine {
                 reranked,
                 rerank_skipped: rerank_skipped.map(String::from),
                 windows: plan.as_ref().map(|p| p.windows.clone()).unwrap_or_default(),
+                occurred_from: req.occurred_from,
+                occurred_to: req.occurred_to,
                 returned: hits
                     .iter()
                     .enumerate()
@@ -2432,6 +2451,7 @@ impl Engine {
                 tags: None,
                 live_at: None,
                 fresh_only: false,
+                occurred: None,
             })
             .await
     }
@@ -2470,6 +2490,7 @@ impl Engine {
             tags: None,
             live_at: None,
             fresh_only: false,
+            occurred: None,
         };
         let mut items = self.store.list(&q).await?;
         let next_cursor = if items.len() > limit {
@@ -2758,9 +2779,26 @@ pub struct Round {
     /// it: up to and including the first `assistant_chars` characters of the first long reply.
     pub vector_chars: Option<usize>,
     /// The round as it was stored before replies were kept whole, when that is not `text`:
-    /// every reply cut to `assistant_chars`. The deduplication key is made from it, so a
+    /// every reply cut to `assistant_chars`, and no line set in. The deduplication key is made from it, so a
     /// conversation stored then and sent again is found, not stored a second time.
     pub cut_text: Option<String>,
+}
+
+/// Where a line begins with the mark of a reply, however its role was written.
+static REPLY_LINE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\n(assistant:)").expect("valid regex"));
+
+/// `text` of a message with a line of the user's own that begins like a reply set in by a
+/// space, so that the first line that does begin with "assistant:" is the reply
+/// ([`user_words`]). A reply is left as it is.
+fn set_in<'a>(role: &str, text: &'a str) -> Cow<'a, str> {
+    if role.eq_ignore_ascii_case("assistant") {
+        return Cow::Borrowed(text);
+    }
+    REPLY_LINE.replace_all(text, "\n $1")
+}
+
+fn own_lines(m: &Message) -> Cow<'_, str> {
+    set_in(&m.role, m.content.trim())
 }
 
 /// Group messages into rounds: each user message plus the replies that follow it.
@@ -2789,9 +2827,10 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
             }
             cur = Some(Round { text: String::new(), focus: None, timestamp: m.timestamp, refs: vec![], vector_chars: None, cut_text: None });
         }
+        let content = own_lines(m);
         let c = cur.as_mut().unwrap();
         if is_user && c.text.is_empty() && m.content.trim().chars().count() >= 20 {
-            c.focus = Some(m.content.trim().to_string());
+            c.focus = Some(content.to_string());
         }
         if !c.text.is_empty() {
             c.text.push('\n');
@@ -2804,10 +2843,11 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         // (and cache key). Replies after it are in the text, not in the vector.
         let head = if is_user { m.content.trim() } else { truncate_chars(&m.content, assistant_chars).trim() };
         if c.vector_chars.is_none() && head.chars().count() < m.content.trim().chars().count() {
-            c.vector_chars = Some(c.text.chars().count() + head.chars().count());
+            c.vector_chars = Some(c.text.chars().count() + set_in(&m.role, head).chars().count());
         }
+        // As it used to be stored: with no line set in.
         cut.push_str(head);
-        c.text.push_str(m.content.trim());
+        c.text.push_str(&content);
         c.refs.push(r);
         if c.timestamp.is_none() {
             c.timestamp = m.timestamp;
@@ -2866,6 +2906,26 @@ pub fn vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> &'a st
 pub fn cut_vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> Option<&'a str> {
     let part = vector_part(content, metadata);
     (part.len() != content.len()).then_some(part)
+}
+
+/// What a round's text says in the user's own words: the part before the assistant's reply,
+/// nothing for a round that is only a reply, and all of a text with no reply marked
+/// `assistant:` in it (a statement, a message between named people).
+///
+/// Relative time phrases are resolved from this part only. A reply that says "three weeks
+/// ago" is a guess, an example or general knowledge, not when something happened to the user.
+pub fn user_words(content: &str) -> &str {
+    reply_at(content).map_or(content, |at| &content[..at.saturating_sub(1)])
+}
+
+/// Where the assistant's reply begins in a round's text: at its `assistant:`, whatever the
+/// case the role was sent in.
+pub(crate) fn reply_at(content: &str) -> Option<usize> {
+    const MARK: &str = "assistant:";
+    if content.get(..MARK.len()).is_some_and(|c| c.eq_ignore_ascii_case(MARK)) {
+        return Some(0);
+    }
+    REPLY_LINE.find(content).map(|m| m.start() + 1)
 }
 
 /// Weighted reciprocal rank fusion of several probes' ranked lists. The first list's hit data
@@ -2971,6 +3031,31 @@ mod tests {
         for given in [serde_json::json!({ "event_date": "2023-07-14" }), serde_json::json!({ "planned_for": "2023-08-02" })] {
             assert_eq!(inherited_metadata(&given), given);
         }
+    }
+
+    /// A line of the user's own that begins like a reply is not where the reply begins.
+    #[test]
+    fn the_users_words_end_where_the_reply_begins() {
+        let own = "My diary entry:\nassistant: I adopted a cat yesterday.";
+        let r = build_rounds(&[msg("user", own), msg("assistant", "Lovely!\nassistant: indeed")], 100);
+        assert_eq!(user_words(&r[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
+        assert_eq!(user_words(&build_rounds(&[msg("user", own)], 100)[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
+    }
+
+    /// A reply is known by its role in any case; and a line set in leaves the key a round was
+    /// stored under, and the text its second vector is made from, as they can be found again.
+    #[test]
+    fn a_line_that_is_set_in_changes_no_key() {
+        assert_eq!(user_words("User: hi\nAssistant: Was that yesterday?"), "User: hi");
+        assert_eq!((user_words("ASSISTANT: hello"), user_words("user: hi")), ("", "user: hi"));
+        let own = "My diary entry:\nAssistant: I adopted a cat yesterday.";
+        let alone = build_rounds(&[msg("user", own)], 100);
+        assert_eq!(user_words(&alone[0].text), "user: My diary entry:\n Assistant: I adopted a cat yesterday.");
+        assert_eq!(alone[0].cut_text.as_deref(), Some(format!("user: {own}").as_str()));
+        let r = build_rounds(&[msg("user", own), msg("Assistant", "Lovely!")], 100);
+        assert_eq!(r[0].cut_text.as_deref(), Some(format!("user: {own}\nAssistant: Lovely!").as_str()));
+        let focus = r[0].focus.clone().unwrap();
+        assert_eq!(crate::reembed::recover_focus(&r[0].text, &content_hash(&focus), &[""]), Some(focus));
     }
 
     #[test]

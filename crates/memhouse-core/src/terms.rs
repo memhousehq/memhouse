@@ -224,7 +224,6 @@ pub(crate) fn probe(q: &SearchQuery, haystack: &str) -> SearchQuery {
     SearchQuery {
         text: haystack.to_string(),
         embedding: None,
-        windows: vec![],
         limit: READ_MAX,
         // A term nobody approved is not in use, whatever else the reader asks to see.
         include_candidates: false,

@@ -152,7 +152,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - docs: API, configuration, operations, governance, policy, development, architecture, benchmarks.
 
 Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o;
-[to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)), LoCoMo QA **83.9**
+[to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)), LoCoMo QA **83.9** ([to be measured again](benchmarks.md#why-the-locomo-score-will-be-measured-again))
 (GPT-4o-mini), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
 
 **What diverged from plan v1:** v1 built *Lite first* (an embedded store). The code went Postgres
@@ -263,7 +263,7 @@ including the governance suite.
 | | replay time per conversation | 641 ms | above 1,800 ms |
 | LoCoMo + enrich (T2) | round recall_all@10 | 66.1 (28 November 2026, G38) | drops by more than 1.0 |
 | | session recall_all@5 | 80.9 (28 November 2026, G38) | drops by more than 1.0 |
-| LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38) | drops by more than 1.5 |
+| LoCoMo QA (T3) | accuracy, GPT-4o-mini, answer prompt 3 | 83.9 (82.1–85.7) (28 November 2026, G38; [to be measured again](benchmarks.md#why-the-locomo-score-will-be-measured-again)) | drops by more than 1.5 |
 | LongMemEval_S QA (T4) | accuracy, GPT-4o, answer prompt 3 | 88.6 (85.8–91.2) (28 November 2026, G38; [to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)) | drops by more than 2.0 |
 
 The values and thresholds live in `bench/baselines.json`; `memhouse bench guard` applies them.
@@ -4293,6 +4293,16 @@ hosted checks; what changed:
   candidate failures it was meant to repair stay: all evidence rounds are in the top 50 for 83.3%
   with either. A recall takes 147 ms instead of 104 (p50) and the database is 2.5 times as large, so the
   default stays and the larger model is an option.
+
+- **Progress (2026-12-27): why the gap to the best published score remains so far.** Recall can look
+  inside a period of event time, and the benchmark can let the answer model search again, run on a
+  ChatGPT plan and try an answer wording. On 250 LongMemEval_S questions with `gpt-6-luna`, eight
+  changes were tried and none beat the present configuration: further searches, a softer refusal
+  rule, the person's own words beside a fact, 20 excerpts, notes before the answer, facts from
+  another extractor, approximate event dates, a second look at refusals ([results](benchmarks.md#answering-with-further-searches---answer-steps)).
+  The answer context already holds 98% of the labelled evidence; what is left is mostly how the answer
+  model reads it, and questions whose key or judgement is doubtful. The other 250 questions are
+  unused. A new score with GPT-4o and the corrected answer instructions needs a paid run.
 
 #### G39 — Erasure that survives holds, restores and migration
 

@@ -334,6 +334,17 @@ month_names = [
   "δεκεμβρίου", "δεκέμβρης", "δεκέμβρη",
 ]
 # "πριν από δύο εβδομάδες", "πριν δύο εβδομάδες", "δύο εβδομάδες πριν"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["μερικές", "μερικούς", "μερικά", "κάποιες", "λίγες", "λίγους", "λίγα"]
+# Words beside a date that do not change it.
+beside = [
+  "στις", "στη", "στην", "στον", "στο", "το", "τον", "την", "τη", "του", "η", "ο", "οι", "τις",
+  "τους", "τα", "της", "κατά", "διάρκεια", "μήνα", "έτος",
+]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["περίπου", "γύρω", "σχεδόν", "κοντά", "πριν", "μετά"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["περίπου"]
 ago = ["πριν\\s+(?:απ[οό]\\s+)?{num}\\s+{unit}", "{num}\\s+{unit}\\s+πριν"]
 # "τον τελευταίο μήνα", "τις τελευταίες τρεις εβδομάδες", "την περασμένη εβδομάδα", "τον μήνα
 # που πέρασε"
