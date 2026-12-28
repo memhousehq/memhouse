@@ -230,11 +230,29 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     let ([_, _, open_low], [closed_top, ..]) = (ids(&open), ids(&closed));
     e.store.insert(&open).await?;
     e.store.insert(&closed).await?;
+    // The same in a tenant that has no other deletion.
+    let late = "dr-late";
+    let of_late = chain(20, "dr:late").map(|mut m| {
+        m.memory.tenant = late.into();
+        m
+    });
+    e.store.insert(&of_late).await?;
     let by_id = queued(&t, "dr:queue", "dr-app", words("dr-queued", 0));
     let by_source = queued(&t, "dr:queue", "dr-queue-import", words("dr-queued", 1));
-    let stays = queued(&t, "dr:queue", "dr-app", words("dr-queued", 2));
-    let [by_id_record, by_source_record, stays_record] = [&by_id, &by_source, &stays].map(|p| p.records[0].memory.id);
-    for p in [&by_id, &by_source, &stays] {
+    let by_subject = queued(&t, "dr:queue-subject", "dr-app", words("dr-queued", 2));
+    let mut by_user = queued(&t, "dr:queue", "dr-app", words("dr-queued", 3));
+    by_user.user = Some("dr-user".into());
+    by_user.records[0].memory.scope.user = Some("dr-user".into());
+    let mut by_agent = queued(&t, "dr:queue", "dr-app", words("dr-queued", 4));
+    by_agent.records[0].memory.scope.agent = Some("dr-agent".into());
+    let mut by_tenant = queued(&t, "dr:queue", "dr-app", words("dr-queued", 5));
+    by_tenant.tenant = "dr-tenant".into();
+    by_tenant.records[0].memory.tenant = "dr-tenant".into();
+    let stays = queued(&t, "dr:queue", "dr-app", words("dr-queued", 6));
+    let writes = [&by_id, &by_source, &by_subject, &by_user, &by_agent, &by_tenant, &stays];
+    let queue_of = writes.map(|p| (p.tenant.clone(), p.records[0].memory.id));
+    let by_id_record = queue_of[0].1;
+    for p in writes {
         e.intake.enqueue(p).await?;
     }
 
@@ -254,8 +272,18 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     if (waits.deleted, waits.held, finished.deleted, finished.held) != (1, 1, 1, 1) || !ids_of(&e, "dr:closed").await?.is_empty() {
         problems.push(format!("on the live database: ({}, {}) and ({}, {}) deleted and held ((1, 1) twice expected)", waits.deleted, waits.held, finished.deleted, finished.held));
     }
-    // Two of three queued writes are forgotten before they are stored: one by its id, where the
-    // process dies right after, and one by its source.
+    // A hold that did not delay a deletion but was there meanwhile is released after its end.
+    let delays = e.hold_place(late, "source", "dr-matter-20", "matter 2026-54", "counsel").await?;
+    let outlives = e.hold_place(late, "subject", "dr:elsewhere", "matter 2026-55", "counsel").await?;
+    let ended = e.forget_by(ForgetRequest { tenant: Some(late.into()), id: Some(of_late[0].memory.id), actor: Some("dpo".into()), ..Default::default() }).await?;
+    e.hold_release(late, delays.id, "counsel").await?;
+    let Some(ended_id) = ended.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    if (ended.held, e.deletion(late, ended_id).await?.status) != (1, DeletionStatus::Completed) {
+        problems.push("a deletion delayed by one of two holds did not end with that hold".into());
+    }
+    e.hold_release(late, outlives.id, "counsel").await?;
+    // All queued writes but one are forgotten before they are stored: one by its id, where the
+    // process dies right after, and one by each other scope.
     let died = DeletionRequest {
         id: Uuid::new_v4(),
         tenant: T.into(),
@@ -279,19 +307,28 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     if certified != Some((true, 1)) {
         problems.push(format!("a queued record forgotten by id, the process stopped after it: certificate {certified:?} ((true, 1) expected)"));
     }
-    e.forget_by(ForgetRequest { source: Some("dr-queue-import".into()), actor: Some("dpo".into()), ..Default::default() }).await?;
+    let by = || ForgetRequest { actor: Some("dpo".into()), ..Default::default() };
+    for forget in [
+        ForgetRequest { source: Some("dr-queue-import".into()), ..by() },
+        ForgetRequest { subject: Some("dr:queue-subject".into()), ..by() },
+        ForgetRequest { user: Some("dr-user".into()), ..by() },
+        ForgetRequest { agent: Some("dr-agent".into()), ..by() },
+        ForgetRequest { tenant: Some("dr-tenant".into()), all: true, confirm: Some("dr-tenant".into()), ..by() },
+    ] {
+        e.forget_by(forget).await?;
+    }
     let ledger = e.store.ledger_export().await?;
 
     let r = engine_on(base, &backup.url, PgOptions::default(), |_| {}).await?;
     r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
     let again = r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
-    // The queue: what was forgotten is gone from it, the third write is still there.
+    // The queue: what was forgotten is gone from it, the last write is still there.
     let mut in_queue = vec![];
-    for id in [by_id_record, by_source_record, stays_record] {
-        in_queue.push(r.intake.pending(T, id).await?.is_some());
+    for (tenant, id) in &queue_of {
+        in_queue.push(r.intake.pending(tenant, *id).await?.is_some());
     }
-    if in_queue != [false, false, true] {
-        problems.push(format!("after the restore, in the queue (forgotten by id, forgotten by source, untouched): {in_queue:?}, expected [false, false, true]"));
+    if in_queue != [false, false, false, false, false, false, true] {
+        problems.push(format!("after the restore, in the queue (forgotten by id, source, subject, user, agent and tenant, untouched): {in_queue:?}, expected only the last"));
     }
     // A retention pass changes nothing: both holds are there, also the one placed later.
     r.retention_run(Default::default()).await?;
@@ -325,6 +362,10 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
             done.status
         ));
     }
+    let active = r.store.legal_holds(late, true).await?.len();
+    if active != 0 || r.store.legal_hold_get(late, outlives.id).await?.is_none() {
+        problems.push(format!("after the restore {active} holds are active again that were released, one of them after the deletion had ended (0 expected, and that one known)"));
+    }
     // The holds are released in the restored database: the deletion is carried out there.
     r.hold_release(T, first.id, "counsel").await?;
     let still = ids_of(&r, "dr:open").await?.len();
@@ -344,7 +385,7 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     verdict(
         problems,
         format!(
-            "{} ledger rows re-applied: 2 of 3 queued writes gone, 1 delayed deletion held by 2 holds and finished after their release, 1 finished deletion with its certificate",
+            "{} ledger rows re-applied: 6 of 7 queued writes gone, 1 delayed deletion held by 2 holds and finished after their release, 1 finished deletion with its certificate",
             ledger.len()
         ),
         "no queued record that was forgotten comes back; a deletion a hold delays waits in the restored database for the same holds, and is then carried out and certified",
