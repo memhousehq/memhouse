@@ -150,6 +150,8 @@ pub(crate) const ENGINE_METADATA: &[(&str, Option<Op>)] = &[
 
 /// Remove from a write's metadata every key of [`ENGINE_METADATA`] that its operation does
 /// not carry: at admission, before the metadata is hashed, compared or queued.
+///
+/// The ids it names as its sources are then written the way a deletion looks for them (GOV-09).
 pub(crate) fn drop_engine_metadata(metadata: &mut serde_json::Value, op: Op) {
     if let Some(o) = metadata.as_object_mut() {
         for (key, by) in ENGINE_METADATA {
@@ -158,6 +160,7 @@ pub(crate) fn drop_engine_metadata(metadata: &mut serde_json::Value, op: Op) {
             }
         }
     }
+    crate::format::canonical_links(metadata);
 }
 
 impl Proposal {

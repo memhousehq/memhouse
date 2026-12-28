@@ -167,7 +167,8 @@ pub(crate) struct Deleted {
     pub subject: String,
     /// The ids that went: the record, if it was still there, and its dependents.
     pub ids: Vec<Uuid>,
-    /// A dependent stayed because a legal hold matches it.
+    /// A dependent stayed because a legal hold matches it, or one that was kept below an earlier record
+    /// with this id was not followed: a replay re-applies what went record by record.
     pub kept_held: bool,
     /// How many of them count for the deletion request it was made for; 0 without one.
     pub counted: u64,
@@ -302,17 +303,18 @@ pub(crate) const SCHEMA_V18_LISTS: &str = r#"
 -- (Every tenant's records are looked at, also where row-level security is on.)
 SELECT set_config('memhouse.scope', 'service', true);
 -- First, the ids in the links of records stored before are written the way a cascade looks for them, as
--- an import writes them now (`canonical_links`): one in capitals was never found.
+-- a write puts them now (`canonical_links`): one in capitals or in braces was never found.
 UPDATE mh_memory m SET metadata = m.metadata || (
     SELECT jsonb_object_agg(l.key, CASE jsonb_typeof(l.value)
-             WHEN 'string' THEN CASE WHEN l.value #>> '{}' ~* id.form THEN to_jsonb(lower(l.value #>> '{}')) ELSE l.value END
-             WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' AND e.v #>> '{}' ~* id.form THEN to_jsonb(lower(e.v #>> '{}')) ELSE e.v END ORDER BY e.n), '[]')
+             WHEN 'string' THEN coalesce(to_jsonb(mh_link_id(l.value #>> '{}')), l.value)
+             WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' THEN coalesce(to_jsonb(mh_link_id(e.v #>> '{}')), e.v) ELSE e.v END ORDER BY e.n), '[]')
                                   FROM jsonb_array_elements(l.value) WITH ORDINALITY AS e(v, n))
-             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(CASE WHEN o.key ~* id.form THEN lower(o.key) ELSE o.key END, o.value), '{}') FROM jsonb_each(l.value) AS o)
+             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(coalesce(mh_link_id(o.key)::text, o.key), o.value), '{}') FROM jsonb_each(l.value) AS o)
              ELSE l.value END)
-      FROM jsonb_each(m.metadata) AS l, (VALUES ('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')) AS id(form)
+      FROM jsonb_each(m.metadata) AS l
      WHERE l.key IN ('source_ids', 'promoted_from'))
- WHERE (m.metadata ? 'source_ids' AND (m.metadata -> 'source_ids')::text ~ '[A-F]') OR (m.metadata ? 'promoted_from' AND (m.metadata -> 'promoted_from')::text ~ '[A-F]');
+ WHERE EXISTS (SELECT 1 FROM jsonb_path_query(m.metadata, '$.source_ids') AS l(v) WHERE l.v::text ~ '[A-F{]|urn:|[0-9a-f]{32}')
+    OR EXISTS (SELECT 1 FROM jsonb_path_query(m.metadata, '$.promoted_from') AS l(v) WHERE l.v::text ~ '[A-F{]|urn:|[0-9a-f]{32}');
 WITH k AS MATERIALIZED (
   SELECT substr(key, 21, length(key) - 57) AS tenant, right(key, 36)::uuid AS root_id, jsonb_array_elements_text(value::jsonb)::uuid AS memory_id
     FROM mh_meta WHERE left(key, 20) = 'state.deletion.kept.')
@@ -390,15 +392,20 @@ BEGIN
   RETURN OLD;
 END $$;
 CREATE OR REPLACE TRIGGER mh_memory_pending_ad AFTER DELETE ON mh_memory FOR EACH ROW EXECUTE FUNCTION mh_memory_pending_ad();
+-- The id a link spells, in any form an id is read in (`Uuid::parse_str`), or null.
+CREATE OR REPLACE FUNCTION mh_link_id(name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE WHEN name ~* '^([0-9a-f]{32}|((urn:uuid:)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})|\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\})$'
+              THEN regexp_replace(name, '^urn:uuid:', '', 'i')::uuid END
+$$;
 -- The records a link of the metadata names. (An array, but a cascade also follows the keys of an
 -- object, or one string.)
 CREATE OR REPLACE FUNCTION mh_memory_links(link jsonb) RETURNS SETOF uuid LANGUAGE sql IMMUTABLE AS $$
-  SELECT named.id::uuid FROM jsonb_array_elements_text(CASE jsonb_typeof(link)
+  SELECT mh_link_id(named.id) FROM jsonb_array_elements_text(CASE jsonb_typeof(link)
       WHEN 'array' THEN link
       WHEN 'object' THEN (SELECT coalesce(jsonb_agg(key), '[]') FROM jsonb_object_keys(link) AS key)
       WHEN 'string' THEN jsonb_build_array(link)
       ELSE '[]' END) AS named(id)
-   WHERE named.id ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+   WHERE mh_link_id(named.id) IS NOT NULL
 $$;
 -- What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
 -- with it what names it already (an import brings records in any order). Another erasure may take the
@@ -440,11 +447,12 @@ BEGIN
     UNION
     SELECT m.id FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.id::text)
   INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
-    SELECT k.tenant, k.root_id, m.id, k.undecided FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
-      JOIN mh_deletion_kept k ON k.tenant = NEW.tenant AND k.memory_id = ANY(promoted) AND k.memory_id <> m.id AND k.root_id <> m.id
-     ORDER BY k.undecided
+    SELECT NEW.tenant, k.root_id, m.id, k.undecided FROM below b JOIN mh_memory m ON m.tenant = NEW.tenant AND m.id = b.id
+      JOIN (SELECT root_id, bool_and(undecided) AS undecided FROM mh_deletion_kept WHERE tenant = NEW.tenant AND memory_id = ANY(promoted) GROUP BY root_id) k
+        ON k.root_id <> m.id
     FOR UPDATE OF m
-    ON CONFLICT (root_id, memory_id) DO NOTHING;
+    -- (It is decided now, if one way that leads to it is.)
+    ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false WHERE mh_deletion_kept.undecided AND NOT EXCLUDED.undecided;
     EXIT WHEN NOT FOUND;
   END LOOP;
   PERFORM set_config('memhouse.scope', scope, true);
@@ -701,12 +709,15 @@ impl PgStore {
     /// deletion a hold interrupted is finished this way). Returns the subject and how many
     /// records went, or none when nothing did.
     pub(crate) async fn delete_in(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, promotions: bool, respect_holds: bool) -> anyhow::Result<Option<Deleted>> {
-        self.delete_step(tx, tenant, id, promotions, respect_holds, None).await
+        self.delete_step(tx, tenant, id, promotions, respect_holds, None, true).await
     }
 
     /// `delete_in` for a deletion request (G39): says how many of the records that went count
-    /// for it, and notes under it what a hold kept below them.
-    async fn delete_step(
+    /// for it, and notes under it what a hold kept below them. What a hold kept below an erased record is followed only by a forget that names
+    /// its id (`by_id`): a record that goes for another reason, because its source is erased or its own hold
+    /// ended, may have the id of that one by now, and what was kept below the first is not below it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delete_step(
         &self,
         tx: &mut PgConnection,
         tenant: &str,
@@ -714,6 +725,7 @@ impl PgStore {
         promotions: bool,
         respect_holds: bool,
         step: Option<&DeletionStep<'_>>,
+        by_id: bool,
     ) -> anyhow::Result<Option<Deleted>> {
         let (step_value, step_request) = (step.map(|s| s.value), step.map(|s| s.request));
         let mut counted = 0;
@@ -729,12 +741,12 @@ impl PgStore {
         // Descendants an earlier, interrupted deletion of this record left under a legal hold.
         // Their parents went then, so no link leads from this record to them any more: they
         // are in `mh_deletion_kept` as long as they are there (GOV-09).
-        let dependents_of = if promotions {
-            "(m.metadata -> 'source_ids' ? $2 OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2) \
-              OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided))"
-        } else {
-            "(m.metadata -> 'source_ids' ? $2 OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided))"
-        };
+        let promoted = if promotions { "OR (m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? $2)" } else { "" };
+        let kept = if by_id { "OR m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = $1 AND k.root_id = ($2::text)::uuid AND NOT k.undecided)" } else { "" };
+        let dependents_of = format!("(m.metadata -> 'source_ids' ? $2 {promoted} {kept})");
+        // A replay of the ledger could not tell either: it re-applies this one record by record.
+        let not_followed: bool =
+            !by_id && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_kept WHERE tenant = $1 AND root_id = $2)").bind(tenant).bind(id).fetch_one(&mut *tx).await?;
         let subject = match &found {
             Some((_, true)) if respect_holds => return Ok(None),
             Some((s, _)) => s.clone(),
@@ -902,7 +914,7 @@ impl PgStore {
         .bind(&read)
         .execute(&mut *tx)
         .await?;
-        Ok(Some(Deleted { subject, ids: removed, kept_held, counted }))
+        Ok(Some(Deleted { subject, ids: removed, kept_held: kept_held || not_followed, counted }))
     }
 
     /// Delete exactly one record and nothing it led to: how a ledger row of scope `record`
@@ -1702,7 +1714,7 @@ impl PgStore {
                 // delete then sees what it wrote. (A forget by source, user or agent has taken
                 // its proposals out by then; a noted record is not the one the forget names.)
                 let queued = step.scope == ForgetScope::Record && matches!(what, Erase::Record(_)) && self.discard_record(&mut tx, tenant, id).await? > 0;
-                let deleted = self.delete_step(&mut tx, tenant, id, true, true, Some(step)).await?;
+                let deleted = self.delete_step(&mut tx, tenant, id, true, true, Some(step), step.names(id)).await?;
                 if let Some(d) = &deleted {
                     self.ledger_deleted(&mut tx, tenant, id, d, actor).await?;
                 }

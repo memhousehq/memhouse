@@ -721,6 +721,81 @@ async fn held_descendant(base: &Engine, url: String) -> Outcome {
     if left != HashSet::from([top_id, low_id]) {
         problems.push(format!("a forget above a record that has the id of an erased one: {} records left (that one and what was kept below the erased one)", left.len()));
     }
+    // Nor does an erasure that comes to such a record on another way: by its source, or because a hold ended.
+    for noted in [true, false] {
+        let (s, source) = (format!("reused:{noted}"), format!("reused-source:{noted}"));
+        let (low_source, new_source) = (format!("{source}:low"), format!("{source}:new"));
+        let top = record(&t, &s, MemoryKind::Episodic, words(&s, 0), 0, |_| {});
+        let top_id = top.memory.id;
+        let mid = record(&t, &s, MemoryKind::Semantic, words(&s, 2), 0, |m| m.metadata = from(top_id));
+        // (It names only a record that goes too: to one with the id itself any erasure of that id leads.)
+        let below = record(&t, &s, MemoryKind::Procedural, words(&s, 3), 0, |m| (m.source, m.metadata) = (low_source.clone(), from(mid.memory.id)));
+        let below_id = below.memory.id;
+        e.store.insert(&[top, mid, below]).await?;
+        let h_low = e.hold_place(T, "source", &low_source, "matter 2026-52", "counsel").await?;
+        e.store.delete(T, top_id, "bench").await?;
+        let parent = record(&t, &s, MemoryKind::Episodic, words(&s, 4), 0, |m| m.source = source.clone());
+        let new = record(&t, &s, MemoryKind::Semantic, words(&s, 5), 0, |m| {
+            (m.id, m.source) = (top_id, if noted { new_source.clone() } else { source.clone() });
+            m.metadata = if noted { from(parent.memory.id) } else { json!({}) };
+        });
+        e.store.insert(&[parent, new]).await?;
+        let h_new = e.hold_place(T, "source", &new_source, "matter 2026-53", "counsel").await?;
+        e.hold_release(T, h_low.id, "counsel").await?;
+        let request = e.forget_by(forget(|r| r.source = Some(source.clone()))).await?.deletion_id;
+        e.hold_release(T, h_new.id, "counsel").await?;
+        let done = match request {
+            Some(id) => e.deletion(T, id).await?.status,
+            None => anyhow::bail!("a forget by source answered without a deletion id"),
+        };
+        let left = ids_of(&e, &s).await?;
+        if done != DeletionStatus::Completed || left != HashSet::from([below_id]) {
+            problems.push(format!(
+                "a forget by source that comes to a record with the id of an erased one (noted under a hold: {noted}): {done:?}, {} records left (the one kept below the erased one)",
+                left.len()
+            ));
+        }
+    }
+    // It was undecided whether a record came from the erased one, and an import then brings what lies between:
+    // the record is within reach of a forget of the erased one from then on, whatever goes meanwhile.
+    let [root, near, between, far] = [0, 1, 2, 3].map(|n| record(&t, "decided", MemoryKind::Semantic, words("decided", n), 0, |m| m.source = format!("decided-{n}")));
+    let (root_id, near_id, between_id, far_id) = (root.memory.id, near.memory.id, between.memory.id, far.memory.id);
+    let named = |mut r: NewMemory, of: Uuid| {
+        r.memory.metadata = from(of);
+        r
+    };
+    e.store.insert(&[root, named(near, root_id), named(far, between_id)]).await?;
+    let h_near = e.hold_place(T, "source", "decided-1", "matter 2026-54", "counsel").await?;
+    let h_far = e.hold_place(T, "source", "decided-3", "matter 2026-55", "counsel").await?;
+    e.store.delete(T, root_id, "bench").await?;
+    e.store.migration_load("deletion_kept", &[json!({ "tenant": T, "root_id": root_id, "memory_id": far_id, "undecided": true })]).await?;
+    e.store.insert(&[named(between, near_id)]).await?;
+    e.hold_release(T, h_near.id, "counsel").await?;
+    e.store.delete(T, near_id, "bench").await?;
+    let kept = ids_of(&e, "decided").await?;
+    e.hold_release(T, h_far.id, "counsel").await?;
+    e.store.delete(T, root_id, "bench").await?;
+    let left = ids_of(&e, "decided").await?.len();
+    if kept != HashSet::from([far_id]) || left != 0 {
+        problems.push(format!(
+            "a record of undecided origin, whose origin an import then shows: {} kept under its hold (1), {left} left after a forget of the erased record (0)",
+            kept.len()
+        ));
+    }
+    // A writer may spell the id of a source in any form an id is read in.
+    for (n, form) in
+        [|id: Uuid| id.braced().to_string(), |id: Uuid| id.simple().to_string(), |id: Uuid| id.urn().to_string(), |id: Uuid| id.to_string().to_uppercase()].into_iter().enumerate()
+    {
+        let source = e.remember(remember("spelled", &format!("The source is {}", words("spelled", n)))).await?.id;
+        let mut r = remember("spelled", &format!("It follows that {}", words("follows", n)));
+        r.metadata = Some(json!({ "source_ids": [form(source)] }));
+        e.remember(r).await?;
+        e.store.delete(T, source, "bench").await?;
+        let left = ids_of(&e, "spelled").await?.len();
+        if left != 0 {
+            problems.push(format!("a record that names its source as {}: {left} records left after a forget of the source (0)", form(source)));
+        }
+    }
     // An earlier version erased the record and noted nothing: the request it left open notes the held
     // record below it when it goes on, though it erases nothing now, and is not completed before.
     let root = Uuid::new_v4();

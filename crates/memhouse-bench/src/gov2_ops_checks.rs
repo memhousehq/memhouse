@@ -654,7 +654,7 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     e.store.insert(&[near, last, keyed, going, chained]).await?;
     // And what an earlier version stored with the id in capitals, in each form of a link: found since the upgrade.
     let capitals = root.to_string().to_uppercase();
-    let links = [json!({ "promoted_from": [7, capitals] }), json!({ "promoted_from": { capitals.as_str(): true } }), json!({ "source_ids": capitals })];
+    let links = [json!({ "promoted_from": [7, capitals] }), json!({ "promoted_from": { capitals.as_str(): true } }), json!({ "source_ids": format!("{{{capitals}}}") })];
     let capital = |(n, link): (usize, serde_json::Value)| record(t, "listed", MemoryKind::Semantic, words("listed", 11 + n), 0, |m| m.metadata = link);
     e.store.insert(&links.into_iter().enumerate().map(capital).collect::<Vec<_>>()).await?;
     e.store.insert(&others).await?;

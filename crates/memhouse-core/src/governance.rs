@@ -403,6 +403,13 @@ pub struct DeletionStep<'a> {
     pub value: &'a str,
 }
 
+impl DeletionStep<'_> {
+    /// Whether the request is a forget of this very id, and not one that comes to its record.
+    pub fn names(&self, id: Uuid) -> bool {
+        self.scope == ForgetScope::Record && Uuid::parse_str(self.value).is_ok_and(|v| v == id)
+    }
+}
+
 /// What such an erasure did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Erasure {
