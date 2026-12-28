@@ -1446,7 +1446,7 @@
       "ForgetResult": {
         "properties": {
           "deleted": {
-            "description": "Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted\nunder `held`, not here). Facts derived from them are deleted too and are not counted\nunless they match themselves.",
+            "description": "Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted\nunder `held`, not here). Facts derived from them are deleted too and are not counted\nunless they match themselves, or a hold kept them back and ended before the request did:\nthen they count when they are deleted. A forget by id counts one in all.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

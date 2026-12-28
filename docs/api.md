@@ -676,7 +676,8 @@ curl -s localhost:7077/v1/forget ... -d '{"id":"01a19ad2-9a38-70b6-a1d9-3703432b
 
 `deleted` counts the records that matched. Facts derived from them go too, and are counted only
 if they match themselves (an extracted fact inherits its round's user and scope, so a `user`
-forget counts them). A revision written by someone else is not the user's record: forget it by
+forget counts them), or if a legal hold kept them back and ended before the request did: then
+they count when they are deleted. A forget by `id` counts one in all. A revision written by someone else is not the user's record: forget it by
 `id` or with its subject. The governance check `forget_scopes` runs every mode on seeded data and
 checks that nothing that matched remains in any representation. See
 [governance.md](governance.md#deletion-and-the-right-to-erasure).
