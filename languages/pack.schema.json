@@ -291,6 +291,14 @@
           },
           "type": "array"
         },
+        "loose": {
+          "default": [],
+          "description": "Words that make the time beside them no exact one (\"about\", \"around\", \"before\",\n\"after\"): \"around 3 May\" does not date an event on 3 May.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "month_names": {
           "default": [],
           "description": "Words: the month names in every form, left out when two statements' values are compared.",
@@ -558,6 +566,7 @@
         "in_month": [],
         "last_weekday": [],
         "last_weekend": [],
+        "loose": [],
         "month_names": [],
         "months": [],
         "number_suffixes": [],

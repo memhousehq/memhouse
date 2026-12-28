@@ -298,7 +298,12 @@ month_names = [
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["um par de", "uns", "umas", "alguns", "algumas", "vários", "várias"]
 # Words beside a date that do not change it.
-beside = ["em", "no", "na", "o", "a", "de", "do", "da"]
+beside = [
+  "em", "no", "na", "nos", "nas", "o", "a", "os", "as", "de", "do", "da", "dos", "das", "durante",
+  "dia", "mês", "ano",
+]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["aproximadamente", "cerca", "volta", "quase", "antes", "depois", "após"]
 ago = ["(?:há|faz)\\s+{num}\\s+{unit}", "{num}\\s+{unit}\\s+atrás"]
 # "o último mês", "os últimos três meses", "a semana passada"
 past = [

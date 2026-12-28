@@ -214,6 +214,8 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    a round that a date was taken from becomes a source of the fact (`source_ids`), so erasing it
    erases the fact. "Yesterday", said on two days, dates a fact only when one of them agrees with
    the model's date. A time only the assistant's reply names dates no event.
+   A time from one date to another ("Jan 2015 - May 2017") is stored whole, not as its first
+   day. "Around 3 May" and "before 3 May" date nothing, and stand in the text only as said.
    The session date is what a round without a time of its own is read against: in a session
    that began on 10 July, "yesterday" in a round of 15 July is 14 July. A line of the
    user's own that begins with `assistant:` is stored with a space before it, so that it is not

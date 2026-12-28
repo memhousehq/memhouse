@@ -229,6 +229,7 @@ Two kinds of list appear:
 | `[time]` | `numbers` | table | number words in time phrases ("a couple of" = 2) |
 | | `vague` | words | those of `numbers` that name no exact count ("a few"): a statement with one is given no date |
 | | `beside` | words | those that may stand beside a time and do not change it ("on", "the"): with any other word beside it ("about") a time the user states is not taken as exact; English has rules of its own |
+| | `loose` | words | those that make the time beside them no exact one ("about", "around", "before", "after"): "around 3 May" dates no event on 3 May |
 | | `units.day`, `.week`, `.month`, `.year` | patterns | every form of each unit |
 | | `weekdays` | 7 lists of patterns | Monday first |
 | | `months` | 12 lists of patterns | January first |

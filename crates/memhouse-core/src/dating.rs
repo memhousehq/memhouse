@@ -86,6 +86,16 @@ struct Time {
     at: (usize, usize),
 }
 
+/// A date the user, or a reply, named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub range: Range,
+    /// Said with its year, which leaves nothing to work out.
+    pub whole: bool,
+    /// Said as no exact time: "around 3 May", "before 3 May".
+    pub loose: bool,
+}
+
 const MONTH: &str = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
 const WEEKDAY: &str = "monday|tuesday|wednesday|thursday|friday|saturday|sunday";
 const COUNT: &str = r"\d{1,3}|an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve";
@@ -110,6 +120,10 @@ static MONTH_YEAR: Lazy<Regex> = Lazy::new(|| re(&format!(r"\b({MONTH})\.?(?: of
 static ISO: Lazy<Regex> = Lazy::new(|| re(r"\b(\d{4})-(\d{2})(?:-(\d{2}))?\b"));
 static SLASHED: Lazy<Regex> = Lazy::new(|| re(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?\b"));
 static MONTH_SLASH: Lazy<Regex> = Lazy::new(|| re(r"\b(\d{1,2})/((?:19|20)\d{2})\b"));
+/// Between the two ends of a time: "3 June to 5 June".
+static JOINS: Lazy<Regex> = Lazy::new(|| re(r"^ ?(?:to|until|till|through|-|–) ?(?:the )?$"));
+static AND: Lazy<Regex> = Lazy::new(|| re(r"^ ?(?:to|until|till|through|and|or|&|-|–) ?(?:the |on )?$"));
+static FEW: Lazy<Regex> = Lazy::new(|| re(r"^[^.,;\n\S]*(?:[^.,;\s]+\s+){0,3}$"));
 static YEAR: Lazy<Regex> = Lazy::new(|| re(r"\b((?:18|19|20)\d{2})(s)?\b"));
 static ORDINAL: Lazy<Regex> = Lazy::new(|| re(r"\bon the (\d{1,2})(?:st|nd|rd|th)(?:$|\s*[,.;:!?)\n]|\s+of (?:this|last|next) month)"));
 static DAY_BEFORE: Lazy<Regex> = Lazy::new(|| re(r"\b(?:the )?day (before yesterday|after tomorrow)\b"));
@@ -466,6 +480,20 @@ fn times(pack: &Pack, text: &str, said: DateTime<Utc>) -> Vec<Time> {
     out
 }
 
+/// Whether nothing but a word that joins them is between two times, the first one first.
+fn joined(t: &str, a: &Time, b: &Time, by: &Regex) -> bool {
+    a.at.1 <= b.at.0 && t.get(a.at.1..b.at.0).is_some_and(|w| by.is_match(w))
+}
+
+/// "From 3 June to 5 June", "Jan 2015 - May 2017": the whole time, when a quotation says no more.
+fn from_to(t: &str, found: &[Time], ahead: bool) -> Option<Range> {
+    let named = || found.iter().filter(|f| f.sort == Sort::Named && f.ahead == ahead);
+    let (a, b) = named().find_map(|a| named().find(|b| joined(t, a, b, &JOINS)).map(|b| (a, b)))?;
+    let around = format!("{} {}", t.get(..a.at.0)?, t.get(b.at.1..)?);
+    let bare = around.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).all(|w| ["from", "over", "during", "in", "on", "the"].contains(&w));
+    (bare && a.range.len() <= 366 && a.range.start <= b.range.end).then_some(Range { start: a.range.start, end: b.range.end })
+}
+
 /// What a quotation can mean as a time that is past, or as one to come, and whether that is
 /// beyond doubt: a phrase counted from the day it was said is, but "on the 10th" may be of a
 /// month named before it. Nothing when the words name no exact time, or say something about
@@ -479,6 +507,9 @@ fn readings(pack: &Pack, quote: &str, said: DateTime<Utc>, ahead: bool) -> (Vec<
     rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
     let english = pack.code() == "en";
     if english {
+        if let Some(whole) = from_to(&t, &found, ahead) {
+            return (vec![whole], false);
+        }
         if TURNS.is_match(&rest) {
             return none;
         }
@@ -511,10 +542,18 @@ fn readings(pack: &Pack, quote: &str, said: DateTime<Utc>, ahead: bool) -> (Vec<
         }
     }
     if found.iter().any(|f| f.sort == Sort::Named) {
-        // "Saturday, April 17th" is the 17th; "in May 2023" is not all of 2023.
+        // "Saturday, April 17th" is the 17th; "in May 2023" is not all of 2023. What is left has
+        // to be one date, however often it is said and read: "3 June and 5 June" is neither. In
+        // English two dates with more said between them may be of two things, and the
+        // extractor's date tells which is meant.
         found.retain(|f| f.sort == Sort::Named);
         let shortest = found.iter().map(|f| f.range.len()).min().unwrap_or(1);
         found.retain(|f| f.range.len() == shortest);
+        let same = |a: &Time, b: &Time| a.at.0 < b.at.1 && b.at.0 < a.at.1;
+        let one = |a: &Time, b: &Time| found.iter().any(|x| same(x, a) && found.iter().any(|y| same(y, b) && y.range == x.range));
+        if found.iter().any(|a| found.iter().any(|b| !one(a, b) && (!english || joined(&t, a, b, &AND)))) {
+            return none;
+        }
     }
     let sure = found.iter().all(|f| f.sort == Sort::Relative);
     let mut out: Vec<Range> = vec![];
@@ -539,10 +578,13 @@ pub(crate) fn resolve(pack: &Pack, quote: &str, given: Range, said: DateTime<Utc
     }
 }
 
-/// Whether the words can only mean a time that is past, and it is the one the extractor gave:
-/// "since I saw it last month", quoted for something still planned.
-pub(crate) fn only_past(pack: &Pack, quote: &str, given: Range, said: DateTime<Utc>) -> bool {
-    readings(pack, quote, said, true).0.is_empty() && readings(pack, quote, said, false).0.iter().any(|r| r.agrees(&given))
+/// The time the words name when it can only be one that is past, and is the one the extractor
+/// gave: "since I saw it last month", quoted for something still planned.
+pub(crate) fn only_past(pack: &Pack, quote: &str, given: Range, said: DateTime<Utc>) -> Option<Range> {
+    if !readings(pack, quote, said, true).0.is_empty() {
+        return None;
+    }
+    readings(pack, quote, said, false).0.into_iter().filter(|r| r.agrees(&given)).min_by_key(|r| r.len())
 }
 
 /// Whether a quotation says something about when, so that it can stand where a date stood.
@@ -555,18 +597,44 @@ pub(crate) fn tells_when(pack: &Pack, quote: &str) -> bool {
     WHEN.is_match(quote) || quote.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| !w.is_empty() && pack.time.of_time(w))
 }
 
-/// Every time a user's message names, in any reading; of a reply only the dates it names.
-///
-/// The second is whether it was said with its year, which leaves nothing to work out.
-pub(crate) fn named_in(pack: &Pack, text: &str, said: DateTime<Utc>, reply: bool) -> Vec<(Range, bool)> {
-    let lower = text.to_lowercase();
-    let whole = |t: &Time| t.sort == Sort::Named && lower.get(t.at.0..t.at.1).is_some_and(|p| YEAR.is_match(p));
-    times(pack, text, said).into_iter().filter(|t| !reply || t.sort == Sort::Named).map(|t| (t.range, whole(&t))).collect()
+/// Whether a word beside a time in lower-case `text` makes it no exact one: "around 3 May",
+/// "shortly before the 3rd of May", "3 May or so".
+fn loose(pack: &Pack, text: &str, at: (usize, usize)) -> bool {
+    let (Some(before), Some(after)) = (text.get(..at.0), text.get(at.1..)) else { return false };
+    let ends = |c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '(' | ')' | '\n');
+    let split = |c: char| !c.is_alphanumeric();
+    let before = before.rsplit(ends).next().unwrap_or_default();
+    let mut left = before.rsplit(split).filter(|w| !w.is_empty()).skip_while(|w| pack.time.beside(w));
+    if left.next().is_some_and(|w| pack.time.loose(w)) {
+        return true;
+    }
+    let after = after.split(ends).next().unwrap_or_default();
+    let mut right = after.split(split).filter(|w| !w.is_empty());
+    match (right.next(), right.next()) {
+        // "On 3 May before lunch" is on 3 May; "3 May approximately" is not.
+        (Some(w), next) if pack.code() == "en" => (next.is_none() && pack.time.loose(w)) || w == "ish" || (w == "or" && next == Some("so")),
+        (Some(w), _) => pack.time.loose(w),
+        _ => false,
+    }
 }
 
-/// A date the user said by its name, which needs no quotation.
+/// Every time a user's message names, in any reading; of a reply only the dates it names.
+pub(crate) fn named_in(pack: &Pack, text: &str, said: DateTime<Utc>, reply: bool) -> Vec<Known> {
+    let lower = text.to_lowercase();
+    let whole = |t: &Time| t.sort == Sort::Named && lower.get(t.at.0..t.at.1).is_some_and(|p| YEAR.is_match(p));
+    let known = |t: Time| Known { range: t.range, whole: whole(&t), loose: loose(pack, &lower, t.at) };
+    times(pack, text, said).into_iter().filter(|t| !reply || t.sort == Sort::Named).map(known).collect()
+}
+
+/// A date the user said by its name, which needs no quotation: an exact one, and no end of a
+/// longer time ("3 June to 5 June").
 pub(crate) fn stated(pack: &Pack, text: &str, given: Range, said: DateTime<Utc>, ahead: bool) -> Option<Range> {
-    let named = times(pack, text, said).into_iter().filter(|t| t.sort == Sort::Named && t.ahead == ahead).map(|t| t.range);
+    let lower = text.to_lowercase();
+    let all: Vec<Time> = times(pack, text, said).into_iter().filter(|t| t.sort == Sort::Named).collect();
+    // What joins two dates: the word for it in English, any few words in another language.
+    let by: &Regex = if pack.code() == "en" { &JOINS } else { &FEW };
+    let end = |t: &Time| all.iter().any(|o| o.range.len() == t.range.len() && (joined(&lower, t, o, by) || joined(&lower, o, t, by)));
+    let named = all.iter().filter(|t| t.ahead == ahead && !loose(pack, &lower, t.at) && !end(t)).map(|t| t.range);
     named.filter(|r| *r == given || (r.len() > 366 && r.holds(&given))).min_by_key(|r| r.len())
 }
 
@@ -592,11 +660,13 @@ static OPENS: Lazy<Regex> = Lazy::new(|| re(r"^,? ?(?:to|until|till|through|and|
 static CLOSES: Lazy<Regex> = Lazy::new(|| re(&format!(r"(?:\d|\b(?:{MONTH})),? ?(?:to|until|till|through|and|or|-|–) ?(?:\w+,? )?$")));
 /// "Soon after", which a plan is of the day it was made, and an event told that day is not.
 static SINCE: Lazy<Regex> = Lazy::new(|| re(r"(?:\b(?:soon|shortly|sometime|a while) )?\bafter ?$"));
+/// Words that say a date is no exact one, before it.
+static ABOUT: Lazy<Regex> = Lazy::new(|| re(r"\b(?:about|around|approximately|roughly|circa|nearly|almost|before|after)(?: the)? ?$"));
 /// Words that need the date after them.
 static NEEDS: Lazy<Regex> = Lazy::new(|| re(r"\b(?:is|was|are|were|be|been|to|from|until|and|or|between|due|dated|set|scheduled|planned|than|of|for|after|before)$"));
 
 /// A fact's text with only the dates that stand: each one written in it must agree with one of
-/// `known`, the times the user's words name (and whether in full), or be the day the fact was
+/// `known`, the times the user's words name (and whether in full, or as no exact time), or be the day the fact was
 /// said where the text only bounds it ("as of", "before"). Another is taken out, and the first one taken out gives
 /// its place to the user's own words, when there are any: 'The user got a dog ("a few weeks
 /// ago", said on 27 May 2023).' `None` when the sentence cannot be told without the date.
@@ -606,7 +676,7 @@ static NEEDS: Lazy<Regex> = Lazy::new(|| re(r"\b(?:is|was|are|were|be|been|to|fr
 /// it was said holds "as of" it.
 ///
 /// The second text is what was not read as a date, for the caller to look for one in it.
-pub(crate) fn rewrite(text: &str, known: &[(Range, bool)], refused: Option<Range>, quote: Option<(&str, Range)>, said: NaiveDate, state: bool) -> Option<(String, String)> {
+pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote: Option<(&str, Range)>, said: NaiveDate, state: bool) -> Option<(String, String)> {
     let mut quote = quote.map(|(q, given)| (given, format!("(\"{}\", said on {})", q.trim().trim_matches(['"', '.', ',', ' ']), said.format("%-d %B %Y"))));
     let mut out = String::new();
     let mut unread = String::new();
@@ -624,11 +694,12 @@ pub(crate) fn rewrite(text: &str, known: &[(Range, bool)], refused: Option<Range
         let Some(range) = written(&c) else { continue };
         let before = &text[from..all.start()];
         let lead = c.name("prep").is_some() || c.name("yprep").is_some();
-        let bounded = BOUND.is_match(&text[from..c.name("prep").map_or(all.start(), |p| p.end())]) && range.holds(&Range::day(said))
-            || (state && range == Range::day(said) && SINCE.is_match(&text[from..all.start()]));
+        let lead_in = &text[from..c.name("prep").map_or(all.start(), |p| p.end())];
+        let about = ABOUT.is_match(lead_in);
+        let bounded = BOUND.is_match(lead_in) && range.holds(&Range::day(said)) || (state && range == Range::day(said) && SINCE.is_match(&text[from..all.start()]));
         let weekday_right = c.name("wd").is_none_or(|w| weekday_of(w.as_str()) == Some(range.start.weekday()));
         let doubted = refused.is_some_and(|r| r.meets(&if form == Form::Week { Range::week(range.start) } else { range }));
-        let agrees = known.iter().filter(|(_, whole)| *whole || !doubted).any(|(k, _)| match form {
+        let agrees = known.iter().filter(|k| (k.whole || !doubted) && (about || !k.loose)).any(|Known { range: k, .. }| match form {
             Form::Week => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(6) }) && Range::week(range.start).meets(k),
             Form::Weekend => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(1) }) && k.len() <= 2,
             Form::Plain => {
@@ -751,6 +822,11 @@ mod tests {
             ("for the past month", "2023-05-26", ""),
             ("on a Saturday", "2023-05-20", ""),
             ("just", "2023-05-26", ""),
+            // Two dates are the ends of a time, and neither is it.
+            ("3 March and 5 March", "2023-03-03", ""),
+            ("from 3 March to 5 March", "2023-03-03", "2023-03-03/2023-03-05"),
+            ("Jan 2015 - May 2017", "2015-01", "2015-01-01/2017-05-31"),
+            ("ordered it on January 25th and it came on January 30th", "2023-01-25", "2023-01-25"),
             // The extractor's day is of another month: which one is not certain.
             ("on the 10th", "2023-04-10", ""),
             ("on Friday", "2023-05-26", ""),
@@ -774,8 +850,8 @@ mod tests {
             assert_eq!(get(quote, given, true), want, "{quote}");
         }
         let past = |quote: &str, given: &str| only_past(en.default_pack(), quote, range(given), said);
-        assert!(past("last month", "2023-04") && past("May 6th, 2023", "2023-05-06"));
-        assert!(!past("on Thursday", "2023-05-25") && !past("last month", "2023-03"));
+        assert_eq!((past("last month", "2023-04-12"), past("May 6th, 2023", "2023-05-06")), (Some(range("2023-04")), Some(range("2023-05-06"))));
+        assert_eq!((past("on Thursday", "2023-05-25"), past("last month", "2023-03")), (None, None));
         // The packs carry the same rules: counts, vague counts and months.
         let de = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec!["de".into()], default: "de".into(), packs_dir: String::new() }).unwrap();
         let get = |quote: &str, given: &str| resolve(de.default_pack(), quote, range(given), said, false).map(|r| r.stamp()).unwrap_or_default();
@@ -786,11 +862,54 @@ mod tests {
         assert_eq!((get("vor ein paar Wochen", "2023-05-01"), get("im letzten Sommer", "2022")), (String::new(), String::new()));
     }
 
+    /// Every pack reads its own phrases with the small words that go with them, and takes no
+    /// date that was said as about or before a day. Said on Friday 26 May 2023.
+    #[test]
+    fn a_date_is_read_with_the_words_beside_it() {
+        let said: DateTime<Utc> = "2023-05-26T10:00:00Z".parse().unwrap();
+        let cases = [
+            ("cs", "za poslední měsíc", "2023-05-10", true),
+            ("es", "durante el mes pasado", "2023-04", true),
+            ("fr", "l'année dernière", "2022", true),
+            ("fr", "au mois de mars", "2023-03", true),
+            ("it", "la settimana scorsa", "2023-05-15", true),
+            ("mt", "ix-xahar li għadda", "2023-04", true),
+            ("mt", "is-sena li għaddiet", "2022", true),
+            ("pt", "no dia 3 de março", "2023-03-03", true),
+            ("pl", "w dniu 3 marca", "2023-03-03", true),
+            ("nl", "het afgelopen jaar", "2023-01", true),
+            ("nl", "het afgelopen weekend", "2023-05-20", true),
+            ("de", "im Jahr 2021", "2021", true),
+            ("fr", "du 3 mars au 5 mars en 2023", "2023-03-03", false),
+            ("de", "vom 3. März bis 5. März", "2023-03-03", false),
+            ("de", "etwa am 3. März", "2023-03-03", false),
+            ("fr", "vers le 3 mars", "2023-03-03", false),
+            ("hu", "március 3 előtt", "2023-03-03", false),
+        ];
+        for (code, quote, given, stands) in cases {
+            let langs = crate::lang::Languages::load(&crate::config::LanguageConfig { enabled: vec![code.into()], default: code.into(), packs_dir: String::new() }).unwrap();
+            let pack = langs.default_pack();
+            let got = resolve(pack, quote, range(given), said, false);
+            assert_eq!(got.is_some(), stands, "{code}: {quote}: {got:?}");
+            if !stands {
+                assert_eq!(stated(pack, quote, range(given), said, false), None, "{code}: {quote}");
+            }
+        }
+        let en = crate::lang::Languages::english();
+        let by_name = |text: &str| stated(en.default_pack(), text, range("2023-05-03"), said, false).is_some();
+        assert!(by_name("I got a dog on 3 May 2023 before lunch") && by_name("It was 3 May, about a dog"));
+        for not in ["I got it around 3 May 2023", "shortly before the 3rd of May", "3 May or so", "from 3 May 2023 to 5 May 2023"] {
+            assert!(!by_name(not), "{not}");
+        }
+    }
+
     /// In a text, only the dates among the known ones stay. Said on 27 May 2023.
     #[test]
     fn a_text_keeps_only_dates_that_stand() {
         let said = NaiveDate::from_ymd_opt(2023, 5, 27).unwrap();
-        let run = |text: &str, known: &[&str], state: bool| rewrite(text, &known.iter().map(|k| (range(k), false)).collect::<Vec<_>>(), None, None, said, state).map(|(t, _)| t);
+        let run = |text: &str, known: &[&str], state: bool| {
+            rewrite(text, &known.iter().map(|k| Known { range: range(k), whole: false, loose: false }).collect::<Vec<_>>(), None, None, said, state).map(|(t, _)| t)
+        };
         for (text, want) in [
             ("On 20 May 2023, the user asked for a loan.", Some("The user asked for a loan.")),
             ("The user, on May 20, 2023, sold a desk.", Some("The user sold a desk.")),

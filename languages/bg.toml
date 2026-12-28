@@ -285,7 +285,9 @@ month_names = [
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["няколко"]
 # Words beside a date that do not change it.
-beside = ["на", "в", "във", "през"]
+beside = ["на", "в", "във", "през", "по", "време", "месец", "година", "г", "ден"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["около", "приблизително", "почти", "към", "преди", "след"]
 ago = ["преди\\s+{num}\\s+{unit}"]
 # "през последните три месеца", "миналата седмица"; "преди седмица" (no number) is read as the
 # week up to now.

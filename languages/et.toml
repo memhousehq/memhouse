@@ -295,6 +295,10 @@ month_names = [
 # "kaks nädalat tagasi": the postposition follows.
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["paar", "paari", "mõni", "mõne", "mitu", "mitme"]
+# Words beside a date that do not change it.
+beside = ["jooksul", "aastal", "kuul", "päeval", "kuupäeval"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["umbes", "ligikaudu", "paiku", "peaaegu", "enne", "pärast"]
 ago = ["{num}\\s+{unit}\\s+(?:tagasi|eest)"]
 # "viimase kolme kuu jooksul", "eelmisel nädalal"
 past = ["(?:viimase|viimaste|viimasel|viimastel|eelmi(?:sel|se|ne)|möödunud|läinud)\\s+(?:{num}\\s+)?{unit}"]

@@ -340,7 +340,12 @@ month_names = [
 # Counts that name no exact time: "a few weeks ago" dates nothing.
 vague = ["ftit"]
 # Words beside a date that do not change it.
-beside = ["fi", "f", "fil", "il", "l", "ta"]
+beside = [
+  "fi", "f", "fil", "fl", "fit", "fid", "fir", "fis", "fix", "fin", "fiż", "fiċ", "il", "l", "ix",
+  "is", "it", "id", "ir", "in", "iż", "iċ", "ta", "matul",
+]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["madwar", "kważi", "qabel", "wara"]
 ago = ["{num}\\s+{unit}\\s+ilu", "{unit}{num}\\s+ilu"]
 # "f'dan l-aħħar xahar", "fl-aħħar tliet xhur", "fl-aħħar ġimagħtejn", "ix-xahar li għadda"; and
 # "ġimgħa ilu" (a week ago, no number), read as the time since then. The first two entries have
