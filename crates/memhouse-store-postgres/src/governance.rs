@@ -463,13 +463,17 @@ CREATE OR REPLACE FUNCTION mh_link_id(name text) RETURNS uuid LANGUAGE sql IMMUT
   SELECT CASE WHEN name ~* '^([0-9a-f]{32}|((urn:uuid:)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})|\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\})$'
               THEN regexp_replace(name, '^urn:uuid:', '', 'i')::uuid END
 $$;
--- The metadata with the ids in its links written as `canonical_links` writes them.
+-- The metadata with the ids in its links written as `canonical_links` writes them. Of two keys that
+-- spell one id, one gets that form and the other stays: together they would lose a value.
 CREATE OR REPLACE FUNCTION mh_canonical_links(metadata jsonb) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
   SELECT metadata || coalesce(jsonb_object_agg(l.key, CASE jsonb_typeof(l.value)
              WHEN 'string' THEN coalesce(to_jsonb(mh_link_id(l.value #>> '{}')), l.value)
              WHEN 'array' THEN (SELECT coalesce(jsonb_agg(CASE WHEN jsonb_typeof(e.v) = 'string' THEN coalesce(to_jsonb(mh_link_id(e.v #>> '{}')), e.v) ELSE e.v END ORDER BY e.n), '[]')
                                   FROM jsonb_array_elements(l.value) WITH ORDINALITY AS e(v, n))
-             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(coalesce(mh_link_id(o.key)::text, o.key), o.value), '{}') FROM jsonb_each(l.value) AS o)
+             WHEN 'object' THEN (SELECT coalesce(jsonb_object_agg(CASE WHEN o.n = 1 THEN coalesce(o.id::text, o.key) ELSE o.key END, o.value), '{}')
+                                   FROM (SELECT e.key, e.value, mh_link_id(e.key) AS id,
+                                                row_number() OVER (PARTITION BY mh_link_id(e.key) ORDER BY e.key = mh_link_id(e.key)::text DESC, e.key COLLATE "C") AS n
+                                           FROM jsonb_each(l.value) AS e) AS o)
              ELSE l.value END), '{}')
     FROM jsonb_each(metadata) AS l WHERE l.key IN ('source_ids', 'promoted_from')
 $$;
@@ -900,7 +904,7 @@ impl PgStore {
             format!("WITH RECURSIVE dep(id, owed) AS (SELECT m.id, {} FROM mh_memory m WHERE m.tenant = $1 AND {dependents_of} {recurse})", owed_condition(step, 3, respect_holds));
         // Locked first, and looked for again until there is no more: what is being written from one of
         // these holds a lock on it (`mh_memory_pending_ai`), and has committed when this one is given.
-        let mut below: Vec<Uuid> = vec![];
+        let mut below: HashSet<Uuid> = HashSet::new();
         loop {
             let found: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "{dep} SELECT m.id FROM mh_memory m WHERE m.tenant = $1 AND m.id IN (SELECT id FROM dep) ORDER BY m.id FOR UPDATE"
@@ -914,7 +918,7 @@ impl PgStore {
             if found.iter().all(|f| below.contains(f)) {
                 break;
             }
-            below = found;
+            below = found.into_iter().collect();
         }
         let keep_held = if respect_holds { format!("AND NOT {HELD_SQL}") } else { String::new() };
         let held_below: Vec<Uuid> = if respect_holds {
@@ -944,7 +948,8 @@ impl PgStore {
         // whatever went between it and the record. Not a record that went after all, because its
         // hold ended between the two statements: only a process of an earlier version can end one
         // then (see `hold_release`), but a row without its record could lead to another with its id.
-        let held_below: Vec<Uuid> = held_below.into_iter().filter(|i| !removed.contains(i)).collect();
+        let gone: HashSet<Uuid> = removed.iter().copied().collect();
+        let held_below: Vec<Uuid> = held_below.into_iter().filter(|i| !gone.contains(i)).collect();
         let kept_held = !held_below.is_empty();
         // A replay of the ledger knows of no request, and would not come past a promotion to its facts.
         let owed: std::collections::HashSet<String> = dependents.iter().filter(|(.., counts)| *counts).map(|(d, ..)| d.to_string()).collect();

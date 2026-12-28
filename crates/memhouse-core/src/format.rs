@@ -469,8 +469,16 @@ pub(crate) fn canonical_links(metadata: &mut serde_json::Value) {
         let Some(link) = metadata.get_mut(key) else { continue };
         // (A cascade on Postgres also follows the keys of an object.)
         if let serde_json::Value::Object(names) = link {
-            let canonical = |name: String| Uuid::parse_str(&name).map_or(name, |id| id.to_string());
-            *names = std::mem::take(names).into_iter().map(|(name, v)| (canonical(name), v)).collect();
+            let mut spelled: Vec<String> = names.keys().cloned().collect();
+            spelled.sort();
+            for name in spelled {
+                // Of two keys that spell one id, one gets this form and the other stays: together
+                // they would lose a value.
+                let id = Uuid::parse_str(&name).map(|id| id.to_string()).ok().filter(|id| !names.contains_key(id));
+                if let Some((id, value)) = id.and_then(|id| names.remove(&name).map(|v| (id, v))) {
+                    names.insert(id, value);
+                }
+            }
             continue;
         }
         let names = match link {
@@ -540,6 +548,16 @@ mod tests {
         let mut m = serde_json::json!({ "promoted_from": { id: true, "An-Origin": 1 } });
         canonical_links(&mut m);
         assert_eq!(m, serde_json::json!({ "promoted_from": { low.as_str(): true, "An-Origin": 1 } }));
+        // Two keys that spell one id: one gets the form that is looked for, and no value is lost.
+        let braced = format!("{{{low}}}");
+        for (before, after) in [
+            (serde_json::json!({ id: 1, braced.as_str(): 2 }), serde_json::json!({ low.as_str(): 1, braced.as_str(): 2 })),
+            (serde_json::json!({ id: 1, low.as_str(): 2 }), serde_json::json!({ id: 1, low.as_str(): 2 })),
+        ] {
+            let mut m = serde_json::json!({ "source_ids": before });
+            canonical_links(&mut m);
+            assert_eq!(m["source_ids"], after);
+        }
     }
 
     fn vectors_dir() -> std::path::PathBuf {
