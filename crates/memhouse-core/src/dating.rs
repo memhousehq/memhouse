@@ -698,7 +698,13 @@ pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote
         let about = ABOUT.is_match(lead_in);
         let bounded = BOUND.is_match(lead_in) && range.holds(&Range::day(said)) || (state && range == Range::day(said) && SINCE.is_match(&text[from..all.start()]));
         let weekday_right = c.name("wd").is_none_or(|w| weekday_of(w.as_str()) == Some(range.start.weekday()));
-        let doubted = refused.is_some_and(|r| r.meets(&if form == Form::Week { Range::week(range.start) } else { range }));
+        // All the days it writes: a weekend is named by its Saturday.
+        let span = match form {
+            Form::Week => Range::week(range.start),
+            Form::Weekend => Range { start: range.start, end: range.start + Duration::days(1) },
+            Form::Plain => range,
+        };
+        let doubted = refused.is_some_and(|r| r.meets(&span));
         let agrees = known.iter().filter(|k| (k.whole || !doubted) && (about || !k.loose)).any(|Known { range: k, .. }| match form {
             Form::Week => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(6) }) && Range::week(range.start).meets(k),
             Form::Weekend => k.len() <= 7 && k.meets(&Range { start: range.start, end: range.start + Duration::days(1) }) && k.len() <= 2,
@@ -725,7 +731,7 @@ pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote
             from = all.end();
             continue;
         }
-        match quote.take_if(|(given, _)| given.meets(&range)) {
+        match quote.take_if(|(given, _)| given.meets(&span)) {
             Some((_, q)) => {
                 out.push_str(before.strip_suffix("as of ").unwrap_or(before));
                 out.push_str(&q);
@@ -755,6 +761,11 @@ pub(crate) fn rewrite(text: &str, known: &[Known], refused: Option<Range>, quote
     let mut chars = out.chars();
     unread.push_str(&text[read..]);
     chars.next().map(|c| (c.to_uppercase().chain(chars).collect(), unread))
+}
+
+/// Whether a fact's text writes a date.
+pub(crate) fn dated(text: &str) -> bool {
+    WRITTEN.is_match(text)
 }
 
 /// The days a date written in a fact covers.

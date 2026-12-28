@@ -571,6 +571,14 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
         }
     }
     out.text = rewritten;
+    // A round without a time of its own is read against the session's, which is that of the
+    // first round that has one: a date worked out so stands on that round too.
+    let has_date = out.event.or(out.due).is_some() || dating::dated(&out.text);
+    if has_date && sources.iter().any(|i| rounds[*i].occurred_at.is_none()) {
+        if let Some(clock) = rounds.iter().position(|r| r.occurred_at.is_some()).filter(|c| !sources.contains(c)) {
+            sources.push(clock);
+        }
+    }
     sources.sort_unstable();
     out.said = said_at(&of(&sources), session_time);
     out.sources = sources;
@@ -1334,6 +1342,10 @@ mod tests {
             let f = extracted("The user got a dog around 3 May 2023.", "event", when, "2023-05-03");
             assert_eq!(run("I got a dog around 3 May 2023", f), want("The user got a dog around 3 May 2023.", "", ""));
         }
+        // The Sunday only the reply names does not stand as the weekend it is in.
+        let r = [round("user: I may see a show\nassistant: On 28 May 2023?", at)];
+        let f = extracted("The user may see a show on the weekend of 27 May 2023.", "fact", "", "2023-05-28");
+        assert_eq!(settle(&f, &r, r[0].occurred_at, |_| langs.default_pack()).unwrap().text, "The user may see a show.");
         // Part of another word is no quotation.
         let f = extracted("The user joined a band in March 2023.", "event", "March", "2023-03");
         assert_eq!(run("I joined a marching band", f), want("The user joined a band.", "", ""));
@@ -1387,6 +1399,15 @@ mod tests {
         f.rounds = vec![serde_json::json!(1)];
         let trains = settle(&f, &named, session, |_| langs.default_pack()).unwrap();
         assert_eq!((trains.text, trains.sources), (f.text.clone(), vec![0, 1]));
+        // A round with no time of its own is read against the session's: the round that gives
+        // that time is a source of the date, and of no fact without one.
+        let borrowed = [first.clone(), Memory { content: "user: I went hiking yesterday, I like it".into(), ..undated.clone() }];
+        for (text, when, date, sources) in [("The user went hiking on 9 July 2023.", "yesterday", "2023-07-09", vec![0, 1]), ("The user likes hiking.", "", "", vec![1])] {
+            let mut f = extracted(text, "event", when, date);
+            f.rounds = vec![serde_json::json!(2)];
+            let s = settle(&f, &borrowed, session, |_| langs.default_pack()).unwrap();
+            assert_eq!((s.text.as_str(), s.sources), (text, sources));
+        }
         // Several rounds, or none cited (the whole session): said by the latest of them.
         assert_eq!(said_at(&[&first, &second], session), second.occurred_at);
         // Rounds without a time of their own: the session's.

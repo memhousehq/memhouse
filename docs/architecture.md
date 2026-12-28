@@ -212,7 +212,7 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
    sentence needs it, the fact is not stored (its round still is).
    The words are looked for in the rounds the fact cites, and then in the others of the session;
    a round that a date was taken from becomes a source of the fact (`source_ids`), so erasing it
-   erases the fact. "Yesterday", said on two days, dates a fact only when one of them agrees with
+   erases the fact; so does the round whose time a round without one was read against. "Yesterday", said on two days, dates a fact only when one of them agrees with
    the model's date. A time only the assistant's reply names dates no event.
    A time from one date to another ("Jan 2015 - May 2017") is stored whole, not as its first
    day. "Around 3 May" and "before 3 May" date nothing, and stand in the text only as said.
