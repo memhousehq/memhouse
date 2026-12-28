@@ -153,7 +153,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 
 Published results (28 November 2026): LongMemEval_S QA **88.6** (GPT-4o;
 [to be measured again](benchmarks.md#why-the-longmemeval_s-score-will-be-measured-again)), LoCoMo QA **83.8**
-(GPT-4o-mini), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
+(GPT-4o-mini; 28 December 2026), recall p50 37 ms on a laptop ([benchmarks.md](benchmarks.md)).
 
 **What diverged from plan v1:** v1 built *Lite first* (an embedded store). The code went Postgres
 first. Plan v2 keeps that: the Lite store comes after the logical schema, API and conformance kit
