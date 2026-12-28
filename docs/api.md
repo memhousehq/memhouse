@@ -401,6 +401,10 @@ user: We went hiking last Friday and I got back yesterday.
 (said on 2023-07-15: "yesterday" = 2023-07-14 (Fri); "last friday" = 2023-07-14 (Fri))
 ```
 
+- **The closest facts first.** With [`[memory] context_lead_facts`](configuration.md#memory) (off by
+  default) a block with more facts than that begins with the best-ranked ones, under the heading
+  "Facts closest to the question", and the others follow under "Other facts". Each part is in
+  order of date.
 - **Dates.** A fact has the day it was said and, when its extraction resolved one, the day of
   the event it is about (`metadata.event_date`; a plan has `planned for`). An excerpt is dated by
   its conversation; the relative time phrases in it that can be resolved exactly are resolved

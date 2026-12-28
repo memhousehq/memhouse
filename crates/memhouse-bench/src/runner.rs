@@ -435,6 +435,12 @@ fn judged(text: &str, notes: bool) -> &str {
     at.map_or(text, |i| &text[i..])
 }
 
+/// The answer context as this engine's configuration writes it.
+fn rendering(engine: &Engine) -> memhouse_core::pack::Rendering<'_> {
+    let m = &engine.cfg.memory;
+    memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: m.context_whole_rounds, lead_facts: m.context_lead_facts }
+}
+
 fn answer_prompt(q: &Question, hits: &[Hit], setup: &QaSetup, plan: Option<&memhouse_core::query::QueryPlan>, how: &memhouse_core::pack::Rendering) -> (String, String) {
     let (k, n_facts, version, trial) = (setup.answer_k, setup.answer_facts, setup.prompt_version, setup.instructions.as_deref());
     let (mut ctx, mut facts) = given(hits, k, n_facts);
@@ -814,13 +820,7 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                 // Asked again after the facts recall: if that was the degraded one, the run
                 // will be refused, and this question's answer and judgement are not paid for.
                 let refused = !spec.allow_degraded && spec.degraded.load(Ordering::Relaxed) > 0;
-                let (sys, user) = answer_prompt(
-                    q,
-                    &hits,
-                    setup,
-                    r.plan.as_ref(),
-                    &memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds },
-                );
+                let (sys, user) = answer_prompt(q, &hits, setup, r.plan.as_ref(), &rendering(engine));
                 if !refused {
                     summaries_shown = given(&hits, setup.answer_k, 0).0.iter().filter(|h| is_summary(&h.memory)).count();
                 }
@@ -843,7 +843,7 @@ async fn ask(engine: &Engine, spec: &RunSpec, item: &Item, subject: &str) -> any
                         // What the model was already given, so a search returns only what is new.
                         let (rounds, facts) = given(&hits, setup.answer_k, setup.answer_facts);
                         let search = crate::agent::Search { engine, subject, reference_time: q.date, rerank: spec.rerank, stop: &spec.stop, account: &account };
-                        let how = memhouse_core::pack::Rendering { langs: &engine.languages, whole_rounds: engine.cfg.memory.context_whole_rounds };
+                        let how = rendering(engine);
                         let first: Vec<Hit> = facts.into_iter().chain(rounds).cloned().collect();
                         let mut shown = crate::agent::Shown::new();
                         crate::agent::note(&mut shown, &first, &how);

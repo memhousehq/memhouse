@@ -669,6 +669,21 @@ that extracts them was not available).
   explanation held the answer. Asked again about the same refusal it often decides otherwise, which
   moves a run by up to 4 questions: compare the score without accepted refusals too.
 
+### The closest facts first (`--context-lead-facts`)
+
+`[memory] context_lead_facts` sets the best-ranked facts apart from the others in the answer
+context; the same facts are given either way. Fixed on 28 December 2026, before the first run:
+
+- **What is compared.** `--context-lead-facts 15` against 0 on one build, with the same stored
+  facts, 50 facts and 10 excerpts. No other value is tried on these questions.
+- **Runs.** Three of each on the even half of LongMemEval_S. Only if the multi-session questions
+  gain there and the whole half does not lose, three of each on the odd half, once.
+- **When it becomes the default.** Over both halves, the 95% bootstrap interval (by question, over
+  the mean of its three runs) of the gain on multi-session questions is above zero, and all
+  questions together are not down by more than one point. Otherwise it stays off, and the result is
+  recorded here.
+- **The odd half** was not read for this change; the wrong answers of the even half were.
+
 ## Synthetic timeline suites
 
 MemHouse's own suites: scripted conversations with ground truth at every checkpoint, replayed

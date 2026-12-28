@@ -304,6 +304,10 @@ pub struct RunArgs {
     /// best-ranked excerpts the answer model is given whole (0 = all)
     #[arg(long)]
     pub context_whole_rounds: Option<usize>,
+    /// `[memory] context_lead_facts` for this run: with --answer-prompt 3, how many of the
+    /// best-ranked facts the answer model is given first, apart from the others (0 = one list)
+    #[arg(long)]
+    pub context_lead_facts: Option<usize>,
     /// Derived facts given to the answer model, besides --answer-k rounds
     #[arg(long, default_value_t = 50)]
     pub answer_facts: usize,
@@ -588,6 +592,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     if let Some(n) = args.context_whole_rounds {
         cfg.memory.context_whole_rounds = n;
     }
+    if let Some(n) = args.context_lead_facts {
+        cfg.memory.context_lead_facts = n;
+    }
     if let Some(w) = args.window_weight {
         cfg.memory.window_weight = w;
     }
@@ -809,6 +816,7 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             answer_prompt: qa.as_ref().map(|q| q.prompt_version),
             answer_steps: qa.as_ref().map(|q| q.answer_steps).filter(|n| *n > 0),
             search_first: args.search_first,
+            context_lead_facts: qa.as_ref().filter(|q| q.prompt_version >= 3).map(|_| cfg.memory.context_lead_facts).filter(|n| *n > 0),
             answer_instructions: trial.as_ref().map(|t| memhouse_core::engine::content_hash(t)[..12].to_string()),
             enrich_model: args.enrich.then(|| if on_plan(&cfg.enrich.llm) { format!("{}:{}", cfg.enrich.llm.provider, args.enrich_model) } else { args.enrich_model.clone() }),
             host: host_info(),
