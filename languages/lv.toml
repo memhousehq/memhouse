@@ -272,6 +272,14 @@ month_names = [
   "decembra",
 ]
 # "pirms divām nedēļām"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["pāris", "dažām", "dažiem", "dažas", "daži", "dažu"]
+# Words beside a date that do not change it.
+beside = ["gada", "gadā", "laikā", "datumā", "dienā"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["aptuveni", "apmēram", "ap", "gandrīz", "pirms", "pēc"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["aptuveni", "apmēram"]
 ago = ["pirms\\s+{num}\\s+{unit}"]
 # "pēdējā mēneša laikā", "pēdējo trīs mēnešu laikā", "pagājušajā nedēļā", "pagājušogad"; and
 # "pirms nedēļas" (a week ago, no number), read as the time since then. The first entry has no

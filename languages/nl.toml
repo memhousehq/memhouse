@@ -353,6 +353,14 @@ month_names = [
   "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september",
   "oktober", "november", "december",
 ]
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["een paar", "enkele", "een aantal", "meerdere"]
+# Words beside a date that do not change it.
+beside = ["op", "in", "de", "het", "tijdens", "gedurende", "dag", "maand", "jaar"]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["ongeveer", "circa", "rond", "omstreeks", "bijna", "voor", "vóór", "na"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["ongeveer", "circa"]
 ago = ["{num}\\s+{unit}\\s+geleden"]
 past = ["(?:afgelopen|voorbije|laatste|vorige?)\\s+(?:{num}\\s+)?{unit}"]
 # "vorige maand" and "vorig jaar" are the previous calendar month and year; "de afgelopen maand" is

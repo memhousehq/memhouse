@@ -12,7 +12,10 @@ use crate::query;
 use crate::traits::{ChatModel, EmbedKind, Embedder, Reranker, Store};
 use crate::types::*;
 use chrono::Utc;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -961,12 +964,12 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .map(|(i, m)| Round {
-                    text: format!("{}: {}", m.role, m.content.trim()),
+                    text: format!("{}: {}", m.role, own_lines(m)),
                     focus: None,
                     timestamp: m.timestamp,
                     refs: vec![m.id.clone().unwrap_or_else(|| i.to_string())],
                     vector_chars: None,
-                    cut_text: None,
+                    cut_text: (own_lines(m) != m.content.trim()).then(|| format!("{}: {}", m.role, m.content.trim())),
                 })
                 .collect()
         } else {
@@ -2832,9 +2835,26 @@ pub struct Round {
     /// it: up to and including the first `assistant_chars` characters of the first long reply.
     pub vector_chars: Option<usize>,
     /// The round as it was stored before replies were kept whole, when that is not `text`:
-    /// every reply cut to `assistant_chars`. The deduplication key is made from it, so a
+    /// every reply cut to `assistant_chars`, and no line set in. The deduplication key is made from it, so a
     /// conversation stored then and sent again is found, not stored a second time.
     pub cut_text: Option<String>,
+}
+
+/// Where a line begins with the mark of a reply, however its role was written.
+static REPLY_LINE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\n(assistant:)").expect("valid regex"));
+
+/// `text` of a message with a line of the user's own that begins like a reply set in by a
+/// space, so that the first line that does begin with "assistant:" is the reply
+/// ([`user_words`]). A reply is left as it is.
+fn set_in<'a>(role: &str, text: &'a str) -> Cow<'a, str> {
+    if role.eq_ignore_ascii_case("assistant") {
+        return Cow::Borrowed(text);
+    }
+    REPLY_LINE.replace_all(text, "\n $1")
+}
+
+fn own_lines(m: &Message) -> Cow<'_, str> {
+    set_in(&m.role, m.content.trim())
 }
 
 /// Group messages into rounds: each user message plus the replies that follow it.
@@ -2863,9 +2883,10 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
             }
             cur = Some(Round { text: String::new(), focus: None, timestamp: m.timestamp, refs: vec![], vector_chars: None, cut_text: None });
         }
+        let content = own_lines(m);
         let c = cur.as_mut().unwrap();
         if is_user && c.text.is_empty() && m.content.trim().chars().count() >= 20 {
-            c.focus = Some(m.content.trim().to_string());
+            c.focus = Some(content.to_string());
         }
         if !c.text.is_empty() {
             c.text.push('\n');
@@ -2878,10 +2899,11 @@ pub fn build_rounds(messages: &[Message], assistant_chars: usize) -> Vec<Round> 
         // (and cache key). Replies after it are in the text, not in the vector.
         let head = if is_user { m.content.trim() } else { truncate_chars(&m.content, assistant_chars).trim() };
         if c.vector_chars.is_none() && head.chars().count() < m.content.trim().chars().count() {
-            c.vector_chars = Some(c.text.chars().count() + head.chars().count());
+            c.vector_chars = Some(c.text.chars().count() + set_in(&m.role, head).chars().count());
         }
+        // As it used to be stored: with no line set in.
         cut.push_str(head);
-        c.text.push_str(m.content.trim());
+        c.text.push_str(&content);
         c.refs.push(r);
         if c.timestamp.is_none() {
             c.timestamp = m.timestamp;
@@ -2940,6 +2962,26 @@ pub fn vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> &'a st
 pub fn cut_vector_part<'a>(content: &'a str, metadata: &serde_json::Value) -> Option<&'a str> {
     let part = vector_part(content, metadata);
     (part.len() != content.len()).then_some(part)
+}
+
+/// What a round's text says in the user's own words: the part before the assistant's reply,
+/// nothing for a round that is only a reply, and all of a text with no reply marked
+/// `assistant:` in it (a statement, a message between named people).
+///
+/// Relative time phrases are resolved from this part only. A reply that says "three weeks
+/// ago" is a guess, an example or general knowledge, not when something happened to the user.
+pub fn user_words(content: &str) -> &str {
+    reply_at(content).map_or(content, |at| &content[..at.saturating_sub(1)])
+}
+
+/// Where the assistant's reply begins in a round's text: at its `assistant:`, whatever the
+/// case the role was sent in.
+pub(crate) fn reply_at(content: &str) -> Option<usize> {
+    const MARK: &str = "assistant:";
+    if content.get(..MARK.len()).is_some_and(|c| c.eq_ignore_ascii_case(MARK)) {
+        return Some(0);
+    }
+    REPLY_LINE.find(content).map(|m| m.start() + 1)
 }
 
 /// Weighted reciprocal rank fusion of several probes' ranked lists. The first list's hit data
@@ -3045,6 +3087,31 @@ mod tests {
         for given in [serde_json::json!({ "event_date": "2023-07-14" }), serde_json::json!({ "planned_for": "2023-08-02" })] {
             assert_eq!(inherited_metadata(&given), given);
         }
+    }
+
+    /// A line of the user's own that begins like a reply is not where the reply begins.
+    #[test]
+    fn the_users_words_end_where_the_reply_begins() {
+        let own = "My diary entry:\nassistant: I adopted a cat yesterday.";
+        let r = build_rounds(&[msg("user", own), msg("assistant", "Lovely!\nassistant: indeed")], 100);
+        assert_eq!(user_words(&r[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
+        assert_eq!(user_words(&build_rounds(&[msg("user", own)], 100)[0].text), "user: My diary entry:\n assistant: I adopted a cat yesterday.");
+    }
+
+    /// A reply is known by its role in any case; and a line set in leaves the key a round was
+    /// stored under, and the text its second vector is made from, as they can be found again.
+    #[test]
+    fn a_line_that_is_set_in_changes_no_key() {
+        assert_eq!(user_words("User: hi\nAssistant: Was that yesterday?"), "User: hi");
+        assert_eq!((user_words("ASSISTANT: hello"), user_words("user: hi")), ("", "user: hi"));
+        let own = "My diary entry:\nAssistant: I adopted a cat yesterday.";
+        let alone = build_rounds(&[msg("user", own)], 100);
+        assert_eq!(user_words(&alone[0].text), "user: My diary entry:\n Assistant: I adopted a cat yesterday.");
+        assert_eq!(alone[0].cut_text.as_deref(), Some(format!("user: {own}").as_str()));
+        let r = build_rounds(&[msg("user", own), msg("Assistant", "Lovely!")], 100);
+        assert_eq!(r[0].cut_text.as_deref(), Some(format!("user: {own}\nAssistant: Lovely!").as_str()));
+        let focus = r[0].focus.clone().unwrap();
+        assert_eq!(crate::reembed::recover_focus(&r[0].text, &content_hash(&focus), &[""]), Some(focus));
     }
 
     #[test]

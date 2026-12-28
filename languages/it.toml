@@ -283,6 +283,17 @@ month_names = [
   "ottobre", "novembre", "dicembre",
 ]
 # "due settimane fa"
+# Counts that name no exact time: "a few weeks ago" dates nothing.
+vague = ["un paio di", "qualche", "alcuni", "alcune", "diversi", "diverse"]
+# Words beside a date that do not change it.
+beside = [
+  "il", "lo", "l", "la", "i", "gli", "le", "in", "nel", "nell", "nella", "nello", "nei", "negli",
+  "nelle", "a", "di", "del", "dell", "della", "durante", "corso", "giorno", "mese", "anno",
+]
+# Words that make the date beside them no exact one ("about", "before").
+loose = ["circa", "verso", "intorno", "attorno", "quasi", "approssimativamente", "prima", "dopo"]
+# Those that say so of the date before them, whatever follows.
+loose_after = ["circa", "approssimativamente"]
 ago = ["{num}\\s+{unit}\\s+fa"]
 # "nell'ultimo mese", "gli ultimi tre mesi", "la settimana scorsa"
 past = [
