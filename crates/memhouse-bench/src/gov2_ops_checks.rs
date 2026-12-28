@@ -223,6 +223,11 @@ pub(crate) async fn completion_and_erasure_take_turns(e: &Engine, url: &str, t: 
         };
         tokio::pin!(second);
         let waited = waits_for_a_lock(&mut watch, "mh_deletion_request", &mut second).await?;
+        // An erasure for the request takes the guard after its row: whoever waits for the row must not have it.
+        let guard_free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).fetch_one(&mut *tx).await?;
+        if !guard_free {
+            problems.push(format!("the other waits for the request's row with the tenant's guard in its hands (a completion first: {completion_first}): an erasure for the request would wait for it in turn"));
+        }
         tx.commit().await?;
         let answered = if waited { second.await.is_ok() } else { false };
         let (root_there, noted) = (e.store.get(T, root_id).await?.is_some(), e.deletion_pending(T, d.id, 10).await?.len());
@@ -729,13 +734,22 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     if completed != [0, 0, 0, 0, 0, 0, 1] || !spared {
         problems.push(format!("a request for a record with six undecided ones: completed {completed:?} times with 6, 5, 4, 3, 2, 1 and 0 of them ([0, 0, 0, 0, 0, 0, 1]); the one that is another record is there {spared}"));
     }
-    // By a process of the earlier version that still runs.
-    let late_root = Uuid::new_v4();
-    let late = record(t, "listed-late", MemoryKind::Semantic, words("listed", 6), 0, |m| m.metadata = from(Uuid::new_v4()));
+    // By a process of the earlier version that still runs. It erases the root and a record between that and
+    // the first kept one, from which the second was promoted, and writes the ledger last. A third id of its list is another record's by now.
+    let (late_root, late_between) = (Uuid::new_v4(), Uuid::new_v4());
+    let late = record(t, "listed-late", MemoryKind::Semantic, words("listed", 6), 0, |m| m.metadata = from(late_between));
     let late_id = late.memory.id;
-    e.store.insert(&[late]).await?;
-    sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(json!([late_id, Uuid::new_v4()]).to_string()).execute(&mut c).await?;
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_deletion_kept WHERE root_id = $1").bind(late_root).fetch_one(&mut c).await?;
+    let later = record(t, "listed-late", MemoryKind::Semantic, words("listed", 18), 0, |m| m.metadata = from(late_id));
+    let reused = record(t, "listed-late", MemoryKind::Semantic, words("listed", 19), 0, |m| m.metadata = from(later_id));
+    let (promoted_id, reused_id) = (later.memory.id, reused.memory.id);
+    e.store.insert(&[late, later, reused]).await?;
+    let mut tx = c.begin().await?;
+    let ids = json!([late_id, promoted_id, reused_id, Uuid::new_v4()]).to_string();
+    sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(ids).execute(&mut *tx).await?;
+    sqlx::query(ledger).bind(T).bind([late_root, late_between]).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let decided: i64 = sqlx::query_scalar(count).bind(late_root).bind(false).fetch_one(&mut c).await?;
+    let doubtful: Vec<Uuid> = sqlx::query_scalar("SELECT memory_id FROM mh_deletion_kept WHERE root_id = $1 AND undecided").bind(late_root).fetch_all(&mut c).await?;
     // The list goes at the next start. The process that wrote it then finds nothing below the root, but
     // can't complete the request it left open. (That start writes no record whose links are right already.)
     let objects = "SELECT array_agg(xmin::text ORDER BY id) FROM mh_memory WHERE jsonb_typeof(metadata -> 'promoted_from') = 'object'";
@@ -749,10 +763,17 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let open = Uuid::new_v4();
     sqlx::query(request).bind(open).bind(T).bind(late_root.to_string()).execute(&mut c).await?;
     let early = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
-    let reached = e.store.delete(T, late_root, "bench").await? && e.store.get(T, late_id).await?.is_none();
+    let reached = e.store.delete(T, late_root, "bench").await? && e.store.get(T, late_id).await?.is_none() && e.store.get(T, promoted_id).await?.is_none();
+    let spared = e.store.get(T, reused_id).await?.is_some();
+    let doubted = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
+    // An operator has looked: it is another record.
+    sqlx::query("DELETE FROM mh_deletion_kept WHERE root_id = $1 AND undecided").bind(late_root).execute(&mut c).await?;
     let done = sqlx::query(complete).bind(open).execute(&mut c).await?.rows_affected();
-    if rows != 1 || !reached || (early, done) != (0, 1) {
-        problems.push(format!("a list of kept ids written after the upgrade: {rows} rows taken into the table (1), a forget of the root reached the record {reached}; the request was completed {early} times before that (0) and {done} after (1)"));
+    if decided != 2 || doubtful != [reused_id] || !reached || !spared || (early, doubted, done) != (0, 0, 1) {
+        problems.push(format!(
+            "a list of kept ids written after the upgrade: {decided} rows taken into the table (2) and {} undecided (1), a forget of the root reached both records {reached} and left another one {spared}; the request was completed {early} times before that (0), {doubted} while one was undecided (0) and {done} after (1)",
+            doubtful.len()
+        ));
     }
     c.close().await?;
     Ok(())

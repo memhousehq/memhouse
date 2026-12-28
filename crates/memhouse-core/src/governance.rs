@@ -567,6 +567,13 @@ pub struct RetentionReport {
     pub commitments_expired: u64,
 }
 
+impl RetentionReport {
+    fn count_deletions(&mut self, resumed: &[DeletionRequest], failed: &[String]) {
+        self.deletions_completed = resumed.iter().filter(|d| d.status == DeletionStatus::Completed).count() as u64;
+        self.deletions_failed = failed.len() as u64;
+    }
+}
+
 impl Engine {
     fn producer() -> String {
         format!("memhouse {}", env!("CARGO_PKG_VERSION"))
@@ -1044,26 +1051,32 @@ impl Engine {
         // process and no lease to take.
         let tenant = &self.cfg.memory.tenant;
         if !self.store.keeps_state() {
-            let result = self.retention_pass(limits, None).await;
-            self.deletions_after(tenant, &result).await;
+            let mut result = self.retention_pass(limits, None).await;
+            self.deletions_after(tenant, &mut result).await;
             return result;
         }
         let Some(lease) = self.lease_take(format!("retention.run.{}", self.cfg.memory.tenant)).await? else {
             return Ok(RetentionReport { busy: true, ..Default::default() });
         };
-        let result = self.retention_pass(limits, Some(&lease)).await;
-        self.deletions_after(tenant, &result).await;
+        let mut result = self.retention_pass(limits, Some(&lease)).await;
+        self.deletions_after(tenant, &mut result).await;
         self.lease_release(&lease).await;
         result
     }
 
     /// A retention pass that failed (its policy can't be read, say) or stopped at its limit did not
     /// come to the open deletions, which it carries out last and which wait for nothing of it.
-    async fn deletions_after(&self, tenant: &str, pass: &anyhow::Result<RetentionReport>) {
-        if pass.as_ref().map_or(true, |r| !r.complete) {
-            if let Err(e) = self.resume_deletions_all(tenant).await {
-                tracing::warn!("the open deletions of tenant {tenant} could not be carried out; the next pass tries again: {e:#}");
+    async fn deletions_after(&self, tenant: &str, pass: &mut anyhow::Result<RetentionReport>) {
+        if pass.as_ref().is_ok_and(|r| r.complete) {
+            return;
+        }
+        match self.resume_deletions_all(tenant).await {
+            Ok((resumed, failed)) => {
+                if let Ok(report) = pass {
+                    report.count_deletions(&resumed, &failed);
+                }
             }
+            Err(e) => tracing::warn!("the open deletions of tenant {tenant} could not be carried out; the next pass tries again: {e:#}"),
         }
     }
 
@@ -1155,8 +1168,7 @@ impl Engine {
         }
         self.store.job_finish(run.id).await?;
         let (resumed, failed) = self.resume_deletions_all(&tenant).await?;
-        report.deletions_completed = resumed.iter().filter(|d| d.status == DeletionStatus::Completed).count() as u64;
-        report.deletions_failed = failed.len() as u64;
+        report.count_deletions(&resumed, &failed);
         if report.expired + report.purged + report.deletions_completed + report.commitments_expired > 0 {
             self.working.clear();
         }

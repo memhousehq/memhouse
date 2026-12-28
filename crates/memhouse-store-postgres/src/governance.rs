@@ -262,25 +262,52 @@ fn deletion_of(r: &sqlx::postgres::PgRow) -> anyhow::Result<DeletionRequest> {
 }
 
 /// A process of an earlier version that still runs keeps writing the lists that `mh_deletion_kept`
-/// replaces (`SCHEMA_V18_LISTS`). What it writes is taken into the table in its own transaction:
-/// the ids are those of records it has just found under a hold, so none is another record's. The
+/// replaces (`SCHEMA_V18_LISTS`). What it writes is taken into the table in its own transaction. It
+/// follows the ids of its last list whatever has them by now, so an id of the list proves no more here than there: known
+/// to be below the root is a record that names it, or another one erased in the same transaction (whose
+/// ledger rows come after the list, so this runs when the transaction commits), and what was promoted from
+/// such a one. Any other is `undecided`. The
 /// list stays for that process to read, and the next start removes it. Installed once, and
 /// before the lists are taken over, so that no list falls between the two.
 pub(crate) const SCHEMA_V18_HANDOFF: &str = r#"
 CREATE OR REPLACE FUNCTION mh_deletion_kept_list() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  of_tenant text := substr(NEW.key, 21, length(NEW.key) - 57);
+  root uuid := right(NEW.key, 36)::uuid;
+  scope_was text := coalesce(current_setting('memhouse.scope', true), '');
 BEGIN
-  INSERT INTO mh_deletion_kept (tenant, root_id, memory_id)
-    SELECT m.tenant, right(NEW.key, 36)::uuid, m.id
+  PERFORM set_config('memhouse.scope', 'service', true);
+  INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
+    SELECT m.tenant, root, m.id,
+           EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = m.id)
+           OR NOT EXISTS (
+             SELECT 1 FROM (SELECT mh_memory_links(m.metadata -> 'source_ids') UNION SELECT mh_memory_links(m.metadata -> 'promoted_from')) AS named(id)
+              WHERE named.id = root
+                 OR EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = m.tenant AND l.memory_id = named.id AND l.xmin = pg_current_xact_id()::xid))
       FROM jsonb_array_elements_text(NEW.value::jsonb) AS t(id) JOIN mh_memory m ON m.id = t.id::uuid
-     WHERE m.tenant = substr(NEW.key, 21, length(NEW.key) - 57)
+     WHERE m.tenant = of_tenant
      FOR KEY SHARE OF m
-    ON CONFLICT (root_id, memory_id) DO NOTHING;
+    ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false WHERE mh_deletion_kept.undecided AND NOT EXCLUDED.undecided;
+  LOOP
+    WITH RECURSIVE below(memory_id, undecided) AS (
+      SELECT k.memory_id, k.undecided FROM mh_deletion_kept k WHERE k.tenant = of_tenant AND k.root_id = root
+      UNION
+      SELECT m.id, b.undecided FROM below b JOIN mh_memory m ON m.tenant = of_tenant AND m.metadata ? 'promoted_from' AND m.metadata -> 'promoted_from' ? b.memory_id::text)
+    INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided)
+      SELECT of_tenant, root, m.id, b.undecided
+        FROM (SELECT memory_id, bool_and(undecided) AS undecided FROM below GROUP BY memory_id) b JOIN mh_memory m ON m.tenant = of_tenant AND m.id = b.memory_id
+       WHERE m.id <> root
+      FOR KEY SHARE OF m
+      ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false WHERE mh_deletion_kept.undecided AND NOT EXCLUDED.undecided;
+    EXIT WHEN NOT FOUND;
+  END LOOP;
+  PERFORM set_config('memhouse.scope', scope_was, true);
   RETURN NULL;
 END $$;
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'mh_meta'::regclass AND tgname = 'mh_deletion_kept_list') THEN
-    CREATE TRIGGER mh_deletion_kept_list AFTER INSERT OR UPDATE ON mh_meta FOR EACH ROW
+    CREATE CONSTRAINT TRIGGER mh_deletion_kept_list AFTER INSERT OR UPDATE ON mh_meta DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
       WHEN (left(NEW.key, 20) = 'state.deletion.kept.') EXECUTE FUNCTION mh_deletion_kept_list();
   END IF;
 END $$;
@@ -557,6 +584,12 @@ fn counted_condition(step: Option<&DeletionStep<'_>>, n: usize) -> String {
         cond.replace("$2", &format!("${n}::text")),
         n + 1
     )
+}
+
+/// The ids a link of the metadata names, in each form that a cascade follows (`mh_memory_links`).
+fn link_names(link: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let listed = link.as_array().into_iter().flatten().filter_map(|v| v.as_str());
+    listed.chain(link.as_object().into_iter().flat_map(|o| o.keys().map(String::as_str))).chain(link.as_str())
 }
 
 /// Whether the request asked for the row `m` itself and it goes now (parameters as `counted_condition`).
@@ -915,7 +948,7 @@ impl PgStore {
         let kept_held = !held_below.is_empty();
         // A replay of the ledger knows of no request, and would not come past a promotion to its facts.
         let owed: std::collections::HashSet<String> = dependents.iter().filter(|(.., counts)| *counts).map(|(d, ..)| d.to_string()).collect();
-        let past_promotions = dependents.iter().any(|(.., m, _)| m["source_ids"].as_array().is_some_and(|s| s.iter().any(|s| s.as_str().is_some_and(|s| owed.contains(s)))));
+        let past_promotions = dependents.iter().any(|(.., m, _)| link_names(&m["source_ids"]).any(|s| owed.contains(s)));
         if kept_held {
             sqlx::query("INSERT INTO mh_deletion_kept (tenant, root_id, memory_id) SELECT $1, $2, i FROM unnest($3::uuid[]) AS t(i) ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = false")
                 .bind(tenant)
@@ -1738,7 +1771,8 @@ impl PgStore {
         if d.status == DeletionStatus::Completed {
             // Another erasure under way may be handing this request what it leaves (`mh_memory_pending_ad`),
             // which nothing sees before that commits. One that starts later finds the request completed.
-            // Before the request's row is locked: an erasure for it locks that first, then the guard.
+            // The request's row first, as an erasure for it does (`deletion_fence`).
+            sqlx::query("SELECT 1 FROM mh_deletion_request WHERE tenant = $1 AND id = $2 FOR NO KEY UPDATE").bind(&d.tenant).bind(d.id).execute(&mut *tx).await?;
             sqlx::query(HOLD_GUARD_EXCLUSIVE).bind(&d.tenant).execute(&mut *tx).await?;
         }
         let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mh_deletion_request WHERE id = $1)").bind(d.id).fetch_one(&mut *tx).await?;
