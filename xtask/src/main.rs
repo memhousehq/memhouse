@@ -92,6 +92,11 @@ fn workspace_root() -> PathBuf {
 }
 
 fn ci(root: &Path, args: &[String]) -> Result<(), String> {
+    // As the pre-push hook, in a linked worktree, this has a `GIT_DIR` that every step would inherit:
+    // a test that calls `git init` in a directory of its own then changes the pushed repository.
+    for name in GIT_REPOSITORY_ENV {
+        std::env::remove_var(name);
+    }
     let mut tier = "1".to_string();
     let (mut skip_sources, mut skip_build, mut only_ee) = (false, false, false);
     let (mut fix, mut skip_e2e, mut skip_guard, mut skip_latency) = (false, false, false, false);
@@ -246,6 +251,21 @@ fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|f| f.is_file()))
 }
 
+/// What names the repository to git in place of the directory it runs in. git sets these for the
+/// hooks it calls, and the pre-push hook runs everything here. (As `GIT_REPOSITORY_ENV` in memhouse-server.)
+const GIT_REPOSITORY_ENV: [&str; 8] =
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"];
+
+/// git for the repository at `repo`, whatever repository the environment names.
+fn git_at(repo: &Path) -> Command {
+    let mut git = Command::new("git");
+    for name in GIT_REPOSITORY_ENV {
+        git.env_remove(name);
+    }
+    git.current_dir(repo);
+    git
+}
+
 /// Tracked and untracked-but-not-ignored files, relative to `repo`.
 fn files(repo: &Path) -> Result<Vec<String>, String> {
     Ok(entries(repo)?.into_iter().filter(|f| repo.join(f).is_file()).collect())
@@ -254,7 +274,7 @@ fn files(repo: &Path) -> Result<Vec<String>, String> {
 /// What git lists, also what is not a file to read: a symbolic link to a directory.
 fn entries(repo: &Path) -> Result<Vec<String>, String> {
     // `-z`: otherwise git quotes a name that isn't ASCII, and no file has the quoted name.
-    let out = Command::new("git").args(["ls-files", "-coz", "--exclude-standard"]).current_dir(repo).output().map_err(|e| format!("git: {e}"))?;
+    let out = git_at(repo).args(["ls-files", "-coz", "--exclude-standard"]).output().map_err(|e| format!("git: {e}"))?;
     // Outside a repository git answers with an error and no files: every check over "no files"
     // would then pass, and the site would be written without a page.
     if !out.status.success() {

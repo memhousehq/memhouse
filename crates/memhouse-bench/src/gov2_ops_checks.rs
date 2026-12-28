@@ -726,7 +726,9 @@ pub(crate) async fn hold_ends_during_an_erasure(e: &Engine, url: &str, t: &Memor
     sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(T).execute(&mut *tx).await?;
     let release = e.hold_release(T, hold.id, "counsel");
     tokio::pin!(release);
-    let waited = tokio::time::timeout(std::time::Duration::from_millis(300), &mut release).await.is_err();
+    let mut watch = sqlx::PgConnection::connect(url).await?;
+    let waited = waits_for_a_lock(&mut watch, "pg_advisory_xact_lock(7270005", &mut release).await?;
+    watch.close().await?;
     tx.commit().await?;
     if waited {
         release.await?;
@@ -835,6 +837,17 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let links = [json!({ "promoted_from": [7, capitals] }), json!({ "promoted_from": { capitals.as_str(): true } }), json!({ "source_ids": format!("{{{capitals}}}") })];
     let capital = |(n, link): (usize, serde_json::Value)| record(t, "listed", MemoryKind::Semantic, words("listed", 11 + n), 0, |m| m.metadata = link);
     e.store.insert(&links.into_iter().enumerate().map(capital).collect::<Vec<_>>()).await?;
+    // Two keys that spell one id: one gets the form that is looked for, and no value is lost.
+    let (low, braced) = (root.to_string(), root.braced().to_string());
+    for (before, after) in [
+        (json!({ capitals.as_str(): 1, braced.as_str(): 2, "x": 3, "y": 4 }), json!({ low.as_str(): 1, braced.as_str(): 2, "x": 3, "y": 4 })),
+        (json!({ capitals.as_str(): 1, low.as_str(): 2 }), json!({ capitals.as_str(): 1, low.as_str(): 2 })),
+    ] {
+        let written: serde_json::Value = sqlx::query_scalar("SELECT mh_canonical_links($1)").bind(json!({ "source_ids": before.clone() })).fetch_one(&mut c).await?;
+        if written["source_ids"] != after {
+            problems.push(format!("the upgrade writes the keys of a link {before} as {}", written["source_ids"]));
+        }
+    }
     e.store.insert(&others).await?;
     // A ledger row that says a hold kept the record is no erasure of it.
     let kept_row = "INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor, detail) VALUES ($1, 'listed', $2, 'kept', 'bench', $3)";
