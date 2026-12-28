@@ -174,7 +174,7 @@ mod tests {
         std::fs::create_dir_all(root.join("ee/crates/café")).unwrap();
         std::fs::write(root.join("ee/crates/café/Cargo.toml"), "").unwrap();
         std::os::unix::fs::symlink("ee", root.join("alias")).unwrap();
-        let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+        let git = crate::git_at(&root).args(["init", "-q"]).status();
         let mut listed = crate::entries(&root);
         std::fs::remove_dir_all(&root).unwrap();
         assert!(git.unwrap().success());
