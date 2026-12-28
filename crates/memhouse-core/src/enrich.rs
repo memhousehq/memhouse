@@ -531,22 +531,22 @@ fn settle<'a>(f: &ExtractedFact, rounds: &[Memory], session_time: Option<DateTim
             }
         }
     }
-    // The times named in a round. What only the reply names is no time of an event, and for
-    // another fact it does not outweigh a date that was not confirmed.
+    // A date that was not confirmed stands nowhere, whatever else the user said, unless they
+    // said it in full.
+    let refused = given.filter(|_| out.outcome != Some("kept"));
+    // The times named in a round. What only the reply names is no time of an event, nor of
+    // another fact whose date the user's words did not confirm.
     let event = f.kind.as_deref() == Some("event");
     let named = |i: usize| {
         let (words, pack) = (words_of(i), pack(&rounds[i]));
         let mut all = dating::named_in(pack, words, time(i), false);
-        if !event {
-            all.extend(dating::named_in(pack, &rounds[i].content[words.len()..], time(i), true).into_iter().map(|k| Known { whole: false, ..k }));
+        if !event && refused.is_none() {
+            all.extend(dating::named_in(pack, &rounds[i].content[words.len()..], time(i), true));
         }
         all
     };
     let mut known: Vec<Known> = sources.iter().flat_map(|i| named(*i)).collect();
     known.extend(out.event.into_iter().chain(out.due).chain(about).map(|range| Known { range, whole: true, loose: false }));
-    // A date that was not confirmed stands nowhere, whatever else the user said, unless they
-    // said it in full.
-    let refused = given.filter(|_| out.outcome != Some("kept"));
     // Words that are not in the text yet, and few enough to be a time and not a sentence.
     let told = plain(&text);
     let first = pack(&rounds[*sources.last()?]);
@@ -1352,6 +1352,9 @@ mod tests {
         // The Sunday only the reply names does not stand as the weekend it is in.
         let r = [round("user: I may see a show\nassistant: On 28 May 2023?", at)];
         let f = extracted("The user may see a show on the weekend of 27 May 2023.", "fact", "", "2023-05-28");
+        assert_eq!(settle(&f, &r, r[0].occurred_at, |_| langs.default_pack()).unwrap().text, "The user may see a show.");
+        // Nor does a day of the reply other than the one given for the fact.
+        let f = extracted("The user may see a show on 28 May 2023.", "fact", "", "2023-05-30");
         assert_eq!(settle(&f, &r, r[0].occurred_at, |_| langs.default_pack()).unwrap().text, "The user may see a show.");
         // Part of another word is no quotation.
         let f = extracted("The user joined a band in March 2023.", "event", "March", "2023-03");
