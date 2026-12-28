@@ -2011,6 +2011,11 @@ export interface RecallRecord {
   k: number;
   kinds?: MemoryKind[] | null;
   mode: RetrievalMode;
+  /**
+   * The event-time range the request asked for (`occurred_from`, `occurred_to`).
+   */
+  occurred_from?: string | null;
+  occurred_to?: string | null;
   policy_version: string;
   /**
    * The principal that recalled.
@@ -2083,7 +2088,21 @@ export interface RecallRequest {
    * Only these kinds.
    */
   kinds?: MemoryKind[] | null;
+  /**
+   * `hybrid` (the default: meaning and words), `dense` (meaning only) or `keyword` (the words
+   * of the query only, for names and exact phrases).
+   */
   mode?: RetrievalMode | null;
+  /**
+   * Only memories whose event time (`occurred_at`) is at or after this time. A statement written
+   * without one has the time it was written; a conversation ingested without dates has none,
+   * and a range leaves it out.
+   */
+  occurred_from?: string | null;
+  /**
+   * Only memories whose event time is before this time (exclusive).
+   */
+  occurred_to?: string | null;
   /**
    * Files the task at hand touches (repository paths). A procedure linked to one of them
    * matches the task whatever the query says (task-matched retrieval, MEM-02).
