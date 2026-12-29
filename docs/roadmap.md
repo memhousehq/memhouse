@@ -4343,6 +4343,19 @@ hosted checks; what changed:
   model reads it, and questions whose key or judgement is doubtful. The other 250 questions are
   unused. A new score with GPT-4o and the corrected answer instructions needs a paid run.
 
+- **Progress (2026-12-28): categories of extracted facts, built and switched off.** With
+  `[enrich] categories` the extractor names what each fact is about, from a closed list of 20, kept as
+  tags (`about:place`); with `[memory] category_weight` a question that names a category ("which cities
+  has she visited") gets one more probe over the facts with its tag, inside the same search statement on
+  Postgres. Off, neither the prompt nor a recall changes. Only the English pack names categories so far:
+  the other 23 follow if the gain holds. A trial outside MemHouse gave a reason to build it, not a
+  result: a small copy of the search on LoCoMo, with the observations that come with the dataset as facts
+  and `bge-small`. On its 166 multi-hop questions that name a category, the 10 best excerpts held 46.3% of
+  the evidence without the probe, 52.6% with tags guessed by vector similarity, and 57.5% when the evidence
+  was always tagged right, which no extractor will reach. On 244 single-hop questions guessed tags cost
+  2 points (74.2% to 72.1%). So it depends on how well the extractor tags, which needs a run with a model
+  (a few cents on LoCoMo). The box stays open until then.
+
 #### G39 — Erasure that survives holds, restores and migration
 
 - [x] **Done** (29 December 2026)

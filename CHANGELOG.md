@@ -4,6 +4,14 @@
 All notable changes to MemHouse. Versions follow [Semantic Versioning](https://semver.org/); the
 REST and MCP API has its own version and stability policy ([docs/api-stability.md](docs/api-stability.md)).
 
+## Unreleased
+
+- **What a fact is about.** With `[enrich] categories` the extractor names it from a closed list of
+  20 categories, kept as tags such as `about:place`. With `[memory] category_weight` a question that
+  names a category ("which cities has she visited") gets one more search over the facts with its tag.
+  Both are off by default, the gain is not measured yet, and only the English language pack names
+  categories so far ([docs/configuration.md](docs/configuration.md#memory)).
+
 ## 2.0.0
 
 A new implementation in Rust on Postgres + pgvector. It replaces the Elixir implementation

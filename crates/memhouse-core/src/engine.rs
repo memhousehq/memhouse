@@ -1315,6 +1315,12 @@ impl Engine {
         // than another question (`ranking.list_extra`). A caller that names `k` gets that many.
         let list_extra = lang.as_ref().filter(|l| rank.list_extra > 0 && query::asks_for_list(&l.pack, &req.query)).map_or(0, |_| rank.list_extra);
         let k = req.k.unwrap_or(rank.default_k.saturating_add(list_extra)).clamp(1, 200);
+        // One more probe over the facts about what the question asks for (G26). A caller that filters
+        // by tags has said which: the probe would widen that.
+        let about: Vec<String> = match &lang {
+            Some(l) if self.cfg.memory.category_weight > 0.0 && req.tags.is_none() => query::categories(&l.pack, &req.query).iter().map(|c| crate::category::tag(c)).collect(),
+            _ => vec![],
+        };
         let plan = if let Some(lang) = lang {
             let mut p = query::analyze_detected(&lang, &req.query, now);
             // A probe with no weight is not run at all.
@@ -1461,6 +1467,13 @@ impl Engine {
                 s.limit = fused_limit;
                 probes.push((s, rank.subquery_weight));
             }
+        }
+        // After the windows, whose probe is the first one where there is any (the fusion below).
+        if !about.is_empty() {
+            let mut a = q.clone();
+            a.tags = Some(about);
+            a.limit = fused_limit;
+            probes.push((a, self.cfg.memory.category_weight));
         }
         // TPL-02, the org partition: the same query in each subject of the organisation's
         // knowledge this reader may recall, in the same statement as the other probes. The
