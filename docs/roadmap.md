@@ -4298,7 +4298,7 @@ hosted checks; what changed:
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
   - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
-  - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
+  - [x] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures) ([results](benchmarks.md#a-larger-embedding-model-on-longmemeval_m), 27 December 2026)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
 - **Progress (2026-12-23):** started while G25's last pull requests are in review. The
@@ -4326,6 +4326,12 @@ hosted checks; what changed:
   process does not know, or that governance now forbids, runs without that setting and keeps its other
   limits (POL-04), except its retention, for which governance's runs meanwhile. A team's or an agent's layer
   is merged over what is kept. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
+  **Larger embedder (27 December 2026):** `bge-base-en-v1.5` against `bge-small-en-v1.5` on every
+  tenth question of LongMemEval_M (48 scored) ranks better (session NDCG@10 85.9 against 82.3,
+  paired 95% range of the difference +1.2 to +6.4), but recall differs by one question, and the
+  candidate failures it was meant to repair stay: all evidence rounds are in the top 50 for 83.3%
+  with either. A recall takes 147 ms instead of 104 (p50) and the database is 2.5 times as large, so the
+  default stays and the larger model is an option.
 
 - **Progress (2026-12-27): why the gap to the best published score remains so far.** Recall can look
   inside a period of event time, and the benchmark can let the answer model search again, run on a
