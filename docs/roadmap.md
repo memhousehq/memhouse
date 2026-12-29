@@ -4400,7 +4400,8 @@ hosted checks; what changed:
     leaves the policies in place, but such a process converted the memory table to a new parent
     without them, and made a month's partition without them. Then every row could be read through the
     table, or the month's by the partition's name. Both now follow the table, not the option. The
-    check fails without the fix.
+    check fails without the fix where the suite's login is not bound by the policies, as in CI; a
+    login that is bound needs the option on, so there it does not show this.
   - Lease fencing in the deletes is settled by the request's own row (see the review above): while the
     request is open a late step does no harm, since it erases what was asked for and counts it in the
     same transaction. One step is only checked just before it, not within: the removal of queued

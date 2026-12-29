@@ -702,6 +702,9 @@ impl PgStore {
             // One transaction: either the table is partitioned with its indexes and triggers,
             // or it is as it was.
             let mut tx = self.pool.begin().await?;
+            // Locked before it is asked: a process that turns the policies on meanwhile waits, and
+            // then finds the new parent.
+            sqlx::raw_sql("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await?;
             let secured = Self::memory_is_secured(&mut tx).await?;
             sqlx::raw_sql(PARTITION_DDL).execute(&mut *tx).await?;
             if secured {
@@ -748,16 +751,17 @@ impl PgStore {
         .await?;
         let mut tables: Vec<(String, &str)> = RLS_TABLES.iter().map(|t| (t.to_string(), RLS_USING)).collect();
         tables.extend(RLS_SERVICE_TABLES.iter().map(|t| (t.to_string(), RLS_SERVICE_USING)));
-        // A partition can be read by its own name: it carries the policy too.
-        for p in self.partitions().await? {
-            tables.push((p, RLS_USING));
-        }
         if self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
             tables.push(("mh_memory_rest".into(), RLS_USING));
         }
         let mut c = self.pool.acquire().await?;
         for (table, using) in tables {
             self.rls_on(&mut c, &table, using).await?;
+        }
+        // A partition can be read by its own name: it carries the policy too. Listed when the
+        // parent has it: one that another process makes from then on follows the parent.
+        for p in self.partitions().await? {
+            self.rls_on(&mut c, &p, RLS_USING).await?;
         }
         sqlx::query("INSERT INTO mh_meta (key, value) VALUES ('rls_version', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
             .bind(RLS_VERSION)

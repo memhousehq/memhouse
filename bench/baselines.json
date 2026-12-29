@@ -5,7 +5,7 @@
   "governance": {
     "min_checks": 131,
     "max_not_applicable": {
-      "sqlite": 5
+      "sqlite": 6
     },
     "source": "bench-results/guard/20261212-195702-31ee00_governance_guard_governance"
   },

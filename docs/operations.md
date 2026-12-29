@@ -656,7 +656,10 @@ What to know before turning it on:
 - **With monthly partitions** (below) the two options can be turned on in either order. The
   policies are on the table, on every partition by its own name and on each new month's. That holds
   also where the option is off by now, or off in the process that converts the table or makes a
-  month's partition.
+  month's partition. **Upgrading:** before this release such a process left the converted table, or
+  the month's partition, without the policies, and an upgrade alone does not add them. If the two
+  options were ever used together, start this release once with `row_level_security` on: a start
+  with the option on installs what is missing.
 - Turning the option off again leaves the policies in place; remove them with
   `ALTER TABLE … DISABLE ROW LEVEL SECURITY` on the tables above.
 
