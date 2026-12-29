@@ -28,6 +28,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 16, what: "summaries of old episodic memory", run: add_consolidation },
     Step { to: 17, what: "policy layers", run: add_policy_layers },
     Step { to: 18, what: "what a legal hold keeps of a deletion request", run: add_deletion_pending },
+    Step { to: 19, what: "the detail of a deletion-ledger row", run: add_ledger_detail },
 ];
 
 /// The oldest version the steps start from.
@@ -169,6 +170,15 @@ fn add_deletion_pending(c: &Connection) -> anyhow::Result<()> {
            SELECT b.tenant, b.root_id, b.memory_id FROM below b JOIN mh_memory m ON m.id = b.memory_id AND m.tenant = b.tenant
             WHERE b.memory_id <> b.root_id AND NOT EXISTS (SELECT 1 FROM mh_source_ref r WHERE r.memory_id = b.memory_id AND r.source_id = b.root_id);",
     ))?;
+    Ok(())
+}
+
+/// Version 19 (G39, TR-WF-03): what a ledger row needs beside its ids, absent on every row from
+/// before. `schema::DDL`, run after the steps, creates the index of the rows of one request.
+fn add_ledger_detail(c: &Connection) -> anyhow::Result<()> {
+    if !has_column(c, "mh_deletion_ledger", "detail")? {
+        exec(c, "ALTER TABLE mh_deletion_ledger ADD COLUMN detail TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -562,8 +572,9 @@ mod tests {
         assert!(snapshots(dir.path()).is_empty());
     }
 
-    /// Version 18 adds two tables (G39): a version 17 file is copied and gets them, an open deletion
-    /// request is as it was, and a link an interrupted deletion left can be moved to another store.
+    /// Version 18 adds two tables and version 19 one column (G39): a version 17 file is copied and gets
+    /// them, an open deletion request is as it was, the ledger is read, and a link an interrupted
+    /// deletion left can be moved to another store.
     #[tokio::test]
     async fn a_version_17_file_gets_the_pending_erasures() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,16 +603,14 @@ mod tests {
             let held = "INSERT INTO mh_deletion_request (id, tenant, scope, value, actor, requested_at, status, held) VALUES (?1, 'acme', 'source', 'crm', 'dpo', 1, 'held', 2)";
             Connection::open(&path).unwrap().execute(held, [id.to_string()]).unwrap();
         }
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch("DROP TABLE mh_deletion_pending; DROP TABLE mh_deletion_kept; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';")
-            .unwrap();
+        Connection::open(&path).unwrap().execute_batch("DROP TRIGGER mh_memory_pending_ad; DROP TABLE mh_deletion_pending; DROP TABLE mh_deletion_kept; DROP INDEX mh_deletion_ledger_request_idx; ALTER TABLE mh_deletion_ledger DROP COLUMN detail; UPDATE mh_meta SET value = '17' WHERE key = 'schema_version';").unwrap();
         let store = SqliteStore::open(&path, "").unwrap();
         store.migrate(4, EMBEDDER).await.unwrap();
         assert_eq!(version_of(&path), crate::SCHEMA_VERSION.to_string());
         assert_eq!(snapshots(dir.path()).len(), 1);
         assert_eq!(store.deletion_get("acme", id).await.unwrap().map(|d| d.held), Some(2));
         assert!(store.deletion_pending("acme", id, 10).await.unwrap().is_empty());
+        assert!(store.delete("acme", id, "dpo").await.is_ok() && store.ledger().unwrap().is_empty());
         // The root's id is another record's by now, of another tenant: the link counts all the same.
         let moved = store.migration_dump("deletion_kept", None, 10).await.unwrap();
         let row = |root: Uuid, id: Uuid| serde_json::json!({ "tenant": "acme", "root_id": root, "memory_id": id, "undecided": false });

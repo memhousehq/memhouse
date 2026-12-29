@@ -178,7 +178,7 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "deletion_ledger",
-        cols: &[("id", Int), ("at", Time), ("tenant", Text), ("subject", Text), ("memory_id", Uuid), ("scope", Text), ("actor", Text)],
+        cols: &[("id", Int), ("at", Time), ("tenant", Text), ("subject", Text), ("memory_id", Uuid), ("scope", Text), ("actor", Text), ("detail", Json)],
         key: &["id"],
         serial: true,
     },

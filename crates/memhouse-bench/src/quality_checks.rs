@@ -670,6 +670,7 @@ async fn part_vectors_go(e: &Engine, template: &Memory, token: &str) -> anyhow::
             memory_id: Some(replay_id),
             scope: "record".into(),
             actor: "bench".into(),
+            detail: None,
         };
         e.store.ledger_apply(&[row], "bench", &tenant, serde_json::json!({})).await?;
         hold = Some(e.hold_place(&tenant, "source", &held_source, "governance suite, G38", "bench").await?.id);

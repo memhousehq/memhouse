@@ -18,6 +18,8 @@
 //!   resume without duplicate effects;
 //! - `restore_replay` (TR-WF-03): a restored database is refused until the deletion ledger is
 //!   re-applied, and nothing deleted comes back;
+//! - `restore_keeps_erasures` (TR-WF-03, G39): so do deletions a hold delays and those of queued
+//!   records;
 //! - `rls_bypass` (TR-DB-03): a direct connection reads nothing outside its session settings;
 //! - `episodic_partitions` (TR-DB-04): retention drops whole monthly partitions;
 //! - `audit_anchor` (GOV-12): anchors kept outside the database expose a rewritten log;
@@ -100,6 +102,12 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "TR-WF-03 (G22)",
             "A database restored from a backup is refused by the restore guard, has the deletion ledger re-applied (nothing deleted since the backup is left, a second replay changes nothing), and is then accepted",
             crate::gov2_ops_checks::restore_replay(engine).await,
+        ),
+        (
+            "restore_keeps_erasures",
+            "TR-WF-03 / GOV-09 (G39)",
+            "A restore from before the deletions does not bring back a record forgotten while it was only queued, and a deletion that a legal hold delays waits there for the same holds and is carried out when they are released",
+            crate::gov2_ops_checks::restore_keeps_erasures(engine).await,
         ),
         (
             "rls_bypass",
@@ -1341,6 +1349,7 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
     }
     if !e.is_lite() {
         crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::a_replay_takes_locks_in_one_order(&e, &url, &mut problems).await?;
         crate::gov2_ops_checks::a_new_descendant_and_an_erasure_take_turns(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::hold_ends_during_an_erasure(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;
