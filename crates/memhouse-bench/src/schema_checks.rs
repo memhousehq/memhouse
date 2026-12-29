@@ -378,6 +378,12 @@ async fn upgrade_in(base: &Engine, url1: &str, url2: &str) -> Outcome {
     if vectors_before != vectors_after {
         problems.push("vectors changed during the upgrade".into());
     }
+    // DEP-08: replicas that start together on an empty database wait for each other's migration.
+    let started = futures::future::join_all((0..4).map(|_| stub_engine(base, url2, id, dim, "", true))).await;
+    for e in started.iter().filter_map(|r| r.as_ref().err()) {
+        problems.push(format!("one of 4 processes that started together on an empty database failed: {e:#}"));
+    }
+    drop(started);
     let imported = stub_engine(base, url2, id, dim, "", true).await?;
     let rep = format::import(&imported, std::io::Cursor::new(V1_EXPORT), "bench").await?;
     let (a, b) = (export_lines(&upgraded).await?, export_lines(&imported).await?);

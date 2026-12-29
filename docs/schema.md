@@ -548,3 +548,8 @@ On the first start of a v2 binary against a v1 database:
 
 The same rules turn a v1 export into v2 records on import, so upgrading a v1 database and
 importing its v1 export give identical v2 exports (governance check `schema_upgrade`).
+
+On Postgres one process migrates at a time: those that start with it, on an empty database or an older
+one, wait until it is done (an advisory lock on a connection of its own; the same check). They ask
+for the lock five times a second and keep no transaction open in between, so behind a pooler in
+transaction mode two server connections are enough, however many processes start.

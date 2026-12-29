@@ -4,7 +4,6 @@
 class Memhouse < Formula
   desc "Governed memory service for AI agents"
   homepage "https://github.com/memhousehq/memhouse"
-  version "@VERSION@"
   license "Apache-2.0"
 
   on_macos do

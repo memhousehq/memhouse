@@ -5,14 +5,16 @@ For maintainers: how MemHouse is versioned, what a release publishes, how to cut
 has to be set up once before the first. Users who want to check a release:
 [supply chain](security/supply-chain.md).
 
-> **Status (30 November 2026).** The workflow has run on GitHub for three release candidates.
+> **History.** The workflow ran on GitHub for three release candidates before 2.0.0.
 > v2.0.0-rc.1 failed while assembling, before anything was signed or published. v2.0.0-rc.2
-> published to PyPI, the container image, the Helm chart and two of the eight crates; its npm
+> published to PyPI, the container image, the Helm chart and two of the crates; its npm
 > and crates.io jobs failed, so its GitHub release was never made. v2.0.0-rc.3 published
 > everything a pre-release publishes: crates.io, PyPI, npm (`next`), the image and chart, and
-> the GitHub pre-release; the documentation site is not deployed for a pre-release. 2.0.0
-> itself has not been released, and the Homebrew tap of the [one-time setup](#one-time-setup)
-> does not exist yet.
+> the GitHub pre-release; the documentation site is not deployed for a pre-release.
+>
+> **A crate added since the last release** needs its name first: `memhouse-providers` came after
+> 2.0.0-rc.3, so the crates.io step of the [one-time setup](#one-time-setup) applies to it
+> before 2.0.0, and to every new crate after it.
 
 ## Contents
 
@@ -58,7 +60,7 @@ has to be set up once before the first. Users who want to check a release:
 | `SHA256SUMS`, Sigstore bundles, the provenance and SBOM attestations, two CycloneDX SBOMs | GitHub release (attestations also in the repository's attestation store) | keyless signing with the workflow's OIDC identity |
 | Container image, `linux/amd64` and `linux/arm64` | `ghcr.io/memhousehq/memhouse` | workflow token; signed and attested by digest |
 | Helm chart | `oci://ghcr.io/memhousehq/charts/memhouse` | workflow token; signed by digest |
-| Eight crates | crates.io | trusted publishing (OIDC) |
+| Nine crates | crates.io | trusted publishing (OIDC) |
 | `memhouse` (sdist, wheel), `memhouse-lite` (three wheels) | PyPI | trusted publishing (OIDC) |
 | `@memhouse/sdk`, `@memhouse/lite` | npm | trusted publishing (OIDC) |
 | Documentation site | GitHub Pages, when turned on | Pages deployment (OIDC) |
@@ -172,7 +174,8 @@ credential, so none of it involves giving it one. Do it in this order.
 - [ ] **Container registry.** The first release creates the packages
       `ghcr.io/memhousehq/memhouse` and `ghcr.io/memhousehq/charts/memhouse`. Afterwards set
       each to public and connect it to this repository (organisation settings, Packages), and
-      check that the organisation lets this repository's workflows create packages.
+      check that the organisation lets this repository's workflows create packages. Until they are
+      public, `docker pull` and `helm install` answer `unauthorized` to everyone else.
 - [ ] **crates.io.** Trusted publishing cannot make a crate's first release, so the nine
       names (`memhouse-core`, `memhouse-store-postgres`, `memhouse-store-sqlite`,
       `memhouse-models`, `memhouse-conformance`, `memhouse-providers`, `memhouse-server`,

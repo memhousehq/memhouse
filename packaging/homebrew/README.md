@@ -36,6 +36,8 @@ and arm64, with the README, the changelog and the notice. A formula rather than 
 formula's download is not quarantined by macOS, and the binary is not notarised. There is no
 release binary for Intel Macs ([platforms](../../docs/install.md#platforms)).
 
-The template has not been installed through Homebrew yet: the tap does not exist, and only
-pre-releases have been published. `ruby -c` accepts the generated file; `brew audit --strict` and
-`brew test` on the first real formula are part of the first release.
+The formula of 2.0.0-rc.3 was installed with Homebrew 7 on Linux x86_64 on 29 December 2026, from a
+local tap, and passed `brew test`; the formula this template makes for 2.0.0 passes
+`brew audit --strict`. It names no `version`: Homebrew reads it from the address, and the audit
+refuses it twice. Homebrew loads a formula of a tap outside its own organisation only when it is
+trusted: `brew install memhousehq/tap/memhouse`, by its full name, trusts this one.
