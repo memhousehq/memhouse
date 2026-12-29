@@ -555,13 +555,15 @@ event was kept out of [consolidation](consolidation.md#rollback) because its sum
 `rolled_back`, `forgotten` or `refused`, because the model's answer was `unusable`, or that it was
 `allowed` again, and a replay sets the same mark.
 
-Two more kinds delete nothing either, and are about deletions a [legal hold](governance.md#legal-hold)
-delays. `kept` names a record a hold kept below one that was erased, with the request it belongs to.
+Three more kinds delete nothing either, and are about deletions a [legal hold](governance.md#legal-hold)
+delays. `kept` names a record that waits for the deletion, with the request it belongs to: one a hold kept below
+an erased one, one that another erasure or retention left there, or one derived from such a record since.
 `request` is a deletion request (its row's id is the request's, not a record's) with the tenant's holds
 since it was made, reasons included; it is written when a hold first delays the request, when what it
 deleted or what is held changes, when a hold is placed or released meanwhile, when it completes, and
-when a hold it was written with is released after that.
-A replay puts the request, the kept records and those holds back, so the deletion waits for the same
+when a hold it was written with is released after that. `request-count` is what such a request had
+deleted after each erasure (its row's id is the request's too).
+A replay puts the request, its count, the kept records and those holds back, so the deletion waits for the same
 holds and is then carried out; a completed one comes back with its certificate, and the restored audit
 log gets its `deletion.certificate` event again. A build from before schema version 19 refuses a ledger
 with such rows whole: restore with this version or a later one.

@@ -139,6 +139,28 @@ const BELOW_SQL: &str = "(m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE
        AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted'))) \
     OR (?5 AND m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = ?1 AND k.root_id IN (SELECT value FROM json_each(?2)) AND k.undecided = 0)))";
 
+/// Write notes with `insert`, a statement into `mh_deletion_pending`. Each new one goes to the ledger
+/// too, and so does its request, if the ledger has nothing of it yet: a backup taken before knows
+/// neither (TR-WF-03). (A trigger on Postgres, `mh_deletion_pending_ledger`.)
+fn note(c: &Connection, tenant: &str, insert: &str, params: impl rusqlite::Params) -> anyhow::Result<()> {
+    let id = |r: &rusqlite::Row, n: usize| uuid_of(&r.get::<_, String>(n)?);
+    let noted = rows(c, &format!("{insert} RETURNING request_id, memory_id, root_id"), params, |r| Ok((id(r, 0)?, id(r, 1)?, id(r, 2)?)))?;
+    let at = now();
+    for (n, (request, below, root)) in noted.iter().enumerate() {
+        // (Times that differ: a replay tells rows apart by them.)
+        exec(
+            c,
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
+             SELECT ?1, m.tenant, m.subject, m.id, ?4, 'deletion', ?5 FROM mh_memory m WHERE m.tenant = ?2 AND m.id = ?3",
+            params![at + n as i64, tenant, below.to_string(), LEDGER_KEPT, json(&KeptRow { request: *request, root: *root })?],
+        )?;
+    }
+    for request in noted.iter().map(|n| n.0).collect::<std::collections::HashSet<_>>() {
+        ledger_request(c, tenant, request, RequestRowWhen::First, None)?;
+    }
+    Ok(())
+}
+
 /// What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
 /// with it what names it already (an import brings records in any order). Another erasure may take the
 /// noted record while a hold keeps the new one: the note goes with its record, and the request would
@@ -160,8 +182,9 @@ fn inherit_notes(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<()> {
              named(id) AS (SELECT DISTINCT r.source_id FROM mh_source_ref r WHERE r.memory_id = ?1 AND r.tenant = ?2 {promoted})"
         )
     };
-    exec(
+    note(
         c,
+        tenant,
         &format!(
             "{} INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) \
              SELECT p.tenant, p.request_id, b.id, p.root_id, p.noted_at FROM below b JOIN named n JOIN mh_deletion_pending p ON p.memory_id = n.id AND p.tenant = ?2 WHERE p.memory_id <> b.id",
@@ -200,8 +223,9 @@ pub(crate) fn hand_on(c: &Connection, tenant: &str, ids: &str, erasing: Option<U
                 format!(" OR (d.scope = '{}' AND {cond})", s.as_str())
             })
             .collect();
-        exec(
+        note(
             c,
+            tenant,
             &format!(
                 "WITH RECURSIVE claim(request_id, id, root_id, noted_at) AS ( \
                    SELECT p.request_id, p.memory_id, p.root_id, p.noted_at FROM mh_deletion_pending p WHERE p.tenant = ?1 AND p.memory_id IN (SELECT value FROM json_each(?2)) \
@@ -591,27 +615,13 @@ impl SqliteStore {
             // By any forget, not only one by id: what a hold keeps here may match the request
             // by no field of its own, and with this record goes what led to it (GOV-09). Also when
             // nothing goes this time: an earlier version erased the record and noted nothing.
-            let mut noted = 0;
             for below in &kept {
-                let new = exec(
+                note(
                     c,
+                    tenant,
                     "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![tenant, step.request.to_string(), below.to_string(), ids, now()],
                 )?;
-                if new > 0 {
-                    // In the ledger too: a backup taken before this erasure knows neither the
-                    // request nor what a hold kept of it (TR-WF-03).
-                    exec(
-                        c,
-                        "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
-                         SELECT ?1, m.tenant, m.subject, m.id, ?4, 'deletion', ?5 FROM mh_memory m WHERE m.tenant = ?2 AND m.id = ?3",
-                        params![now(), tenant, below.to_string(), LEDGER_KEPT, json(&KeptRow { request: step.request, root: id })?],
-                    )?;
-                }
-                noted += new;
-            }
-            if noted > 0 {
-                ledger_request(c, tenant, step.request, RequestRowWhen::First, None)?;
             }
         }
         if gone.is_empty() {

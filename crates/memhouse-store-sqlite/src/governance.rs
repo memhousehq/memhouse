@@ -12,7 +12,7 @@ use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LegalHold, PendingErasure, PurgeAge, PurgeOutcome, PurgeSpec,
     ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
 };
-use memhouse_core::governance::{LedgerEntry, RequestRow, RequestRowWhen, LEDGER_REQUEST};
+use memhouse_core::governance::{LedgerEntry, RequestRow, RequestRowWhen, LEDGER_COUNT, LEDGER_REQUEST};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
 use rusqlite::types::Value;
@@ -132,6 +132,19 @@ pub(crate) fn ledger_request(c: &Connection, tenant: &str, id: Uuid, when: Reque
         c,
         "INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![now(), tenant, key, LEDGER_REQUEST, actor, json(&RequestRow { request, holds })?],
+    )?;
+    Ok(())
+}
+
+/// The count of an open request that the ledger has, after an erasure added to it.
+fn ledger_count(c: &Connection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+    exec(
+        c,
+        "INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail) \
+         SELECT ?3, r.tenant, r.id, ?4, r.actor, json_object('deleted', r.deleted) FROM mh_deletion_request r \
+          WHERE r.tenant = ?1 AND r.id = ?2 AND r.status <> 'completed' \
+            AND EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = ?1 AND l.memory_id = ?2 AND l.scope = 'request')",
+        params![tenant, request.to_string(), now(), LEDGER_COUNT],
     )?;
     Ok(())
 }
@@ -395,11 +408,18 @@ impl SqliteStore {
 
     pub(crate) fn deletion_add(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<DeletionRequest>> {
         // A sum in the database: two executions each add their own count, neither overwrites.
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         exec(
-            &self.conn(),
+            &tx,
             "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END, executions = executions + 1 WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
             params![tenant, id.to_string(), deleted as i64],
         )?;
+        if deleted > 0 {
+            ledger_count(&tx, tenant, id)?;
+        }
+        tx.commit()?;
+        drop(c);
         self.deletion_one(tenant, id)
     }
 
@@ -476,6 +496,7 @@ impl SqliteStore {
                 "UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN max(deleted, ?3) ELSE deleted + ?3 END WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
                 params![tenant, step.request.to_string(), done.deleted as i64],
             )?;
+            ledger_count(&tx, tenant, step.request)?;
         }
         tx.commit()?;
         Ok(done)
