@@ -611,6 +611,8 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
     }
     if args.enrich {
         cfg.enrich.enabled = true;
+        // A dataset is ingested by the session, and each is read as it comes (or by --enrich-chunk).
+        cfg.enrich.gather_tokens = 0;
         cfg.enrich.llm.model = args.enrich_model.clone();
         cfg.enrich.llm.api_key_env = Some(args.llm_key_env.clone());
         if let Some(b) = &args.llm_base_url {
@@ -1099,6 +1101,7 @@ mod tests {
     fn extraction_on_a_plan_has_its_own_settings() {
         let mut cfg = memhouse_core::Config::default();
         cfg.enrich.enabled = true;
+        cfg.enrich.gather_tokens = 0;
         let default = cfg.enrich.llm.extra.clone();
         choose_enrich_provider(&mut cfg.enrich.llm, "openai");
         assert_eq!(cfg.enrich.llm.extra, default);

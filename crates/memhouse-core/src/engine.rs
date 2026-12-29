@@ -2988,7 +2988,7 @@ pub fn user_words(content: &str) -> &str {
 
 /// Where the assistant's reply begins in a round's text: at its `assistant:`, whatever the
 /// case the role was sent in.
-pub fn reply_at(content: &str) -> Option<usize> {
+pub(crate) fn reply_at(content: &str) -> Option<usize> {
     const MARK: &str = "assistant:";
     if content.get(..MARK.len()).is_some_and(|c| c.eq_ignore_ascii_case(MARK)) {
         return Some(0);

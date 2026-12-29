@@ -425,9 +425,11 @@ results above are from before them.
 
 ### How much one extraction call reads (`--enrich-chunk`)
 
-Extraction makes one model call for each `ingest`. The benchmarks ingest whole sessions, while the
-Claude Code and Codex hooks send one turn at a time, so a turn is read without the ones before it
-and every call repeats the instructions (about 1,200 tokens). `--enrich-chunk rounds:<n>` or
+When this was measured, extraction made one model call for each `ingest`. The benchmarks ingest
+whole sessions, while the Claude Code and Codex hooks send one turn at a time, so a turn was read
+without the ones before it and every call repeated the instructions (about 1,200 tokens). Since then
+the service gathers a conversation's turns itself
+([`[enrich] gather_tokens`](configuration.md#enrich)); a benchmark run does not. `--enrich-chunk rounds:<n>` or
 `tokens:<n>` changes what one call reads; the stored rounds are the same in every run. Rounds of
 several days in one call are shown under a date line for each day.
 
@@ -1024,7 +1026,7 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 131 checks on Postgres (125 apply to Lite).
+`memhouse bench run --suite governance` runs 132 checks on Postgres (126 apply to Lite).
 A change is merged only when all of them pass in CI, with the real embedding model on both databases.
 [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),

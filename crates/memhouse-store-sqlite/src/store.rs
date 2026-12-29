@@ -615,11 +615,41 @@ impl Store for SqliteStore {
             )?;
         }
         if let Some((subject, session, rounds)) = &w.enrich {
-            exec(
-                &tx,
-                "INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids, run_after, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![w.tenant, subject, session, ids_json(rounds), now],
-            )?;
+            let new: Vec<&Memory> = w.records.iter().map(|r| &r.memory).filter(|m| rounds.contains(&m.id)).collect();
+            let after = |secs: u64| now.saturating_add(micros(secs as i64));
+            // The conversation's last job, if no worker has claimed it yet.
+            let waiting = match &w.gather {
+                Some(_) => first(
+                    &tx,
+                    "SELECT id, round_ids, enqueued_at FROM mh_enrich_job WHERE tenant = ?1 AND subject = ?2 AND session_id = ?3 \
+                     AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL ORDER BY id DESC LIMIT 1",
+                    params![w.tenant, subject, session],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                )?,
+                None => None,
+            };
+            let mut joined = false;
+            if let (Some(g), Some((job, ids, since))) = (&w.gather, &waiting) {
+                let there =
+                    rows(&tx, &format!("SELECT {COLS} FROM mh_memory m WHERE m.tenant = ?1 AND m.id IN (SELECT value FROM json_each(?2))"), params![w.tenant, ids], memory_of)?;
+                joined = g.joins(&there, &new);
+                if joined {
+                    let all: Vec<Uuid> = uuids(ids)?.into_iter().chain(rounds.iter().copied()).collect();
+                    let waited = (now - since).max(0) as u64 / 1_000_000;
+                    let due = after(g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), waited));
+                    exec(&tx, "UPDATE mh_enrich_job SET round_ids = ?2, run_after = ?3 WHERE id = ?1", params![job, ids_json(&all), due])?;
+                } else {
+                    // The next rounds do not go with it: nothing more joins it, so it is due.
+                    exec(&tx, "UPDATE mh_enrich_job SET run_after = min(run_after, ?2) WHERE id = ?1", params![job, now])?;
+                }
+            }
+            if !joined {
+                exec(
+                    &tx,
+                    "INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids, run_after, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
+                    params![w.tenant, subject, session, ids_json(rounds), now, after(w.gather.as_ref().map_or(0, |g| g.due_in(&new, 0)))],
+                )?;
+            }
         }
         if let Some(pid) = w.proposal {
             exec(
@@ -1576,10 +1606,12 @@ impl Store for SqliteStore {
 
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus> {
         let c = self.conn();
+        // Rounds that wait for more of their conversation (`gather_*`) are not late.
         let oldest: Option<i64> = first(
             &c,
-            "SELECT min(enqueued_at) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
-            params![tenant, subject],
+            "SELECT min(enqueued_at) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
+             AND NOT (status = 'pending' AND attempts = 0 AND error IS NULL AND run_after > ?3)",
+            params![tenant, subject, now()],
             |r| Ok(r.get(0)?),
         )?
         .flatten();

@@ -76,6 +76,7 @@ async fn an_erased_session_is_not_sent_again() {
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     let chat = Arc::new(AsksAgain { store: store.clone(), delete: Default::default(), sent: Default::default() });
@@ -102,6 +103,7 @@ async fn a_fact_is_not_stored_after_its_round_was_deleted_during_the_model_call(
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     cfg.governance.audit_reads = false;
@@ -169,6 +171,7 @@ async fn a_cached_extraction_goes_with_its_job_whenever_a_round_is_deleted() {
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.workers = 0;
     cfg.governance.audit_reads = false;
     let e = Engine::new(Arc::new(store.clone()), Arc::new(embedder), None, cfg);
@@ -225,6 +228,7 @@ async fn a_job_outlives_the_models_usage_limit() {
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.max_attempts = 1;
     let chat = Arc::new(OutOfReach(true.into()));
@@ -278,6 +282,7 @@ async fn a_replay_fails_on_a_paused_model_only_if_it_needs_the_model() {
     let mut cfg = Config::default();
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
+    // Gathering stays on, as it is by default: a replay does not wait for more rounds.
     cfg.enrich.enabled = true;
     let e = Engine::new(Arc::new(store), embedder, None, cfg).with_chat(Some(Arc::new(UsedUp)));
     let replay = |say: &str| {
@@ -291,4 +296,70 @@ async fn a_replay_fails_on_a_paused_model_only_if_it_needs_the_model() {
     replay("I moved to Lisbon.").await.unwrap();
     let err = replay("We adopted a kitten called Marzipan last weekend, and it sleeps all day.").await.unwrap_err();
     assert!(format!("{err:#}").contains("the model can't be called"), "{err:#}");
+}
+
+/// Turns that arrive one by one are read in one call: when the chunk is full, when the
+/// conversation has been quiet, or when the first of them has waited long enough (G14).
+#[tokio::test]
+async fn turns_of_a_conversation_are_read_together() {
+    let start = |tokens: usize, quiet: u64, max_wait: u64| async move {
+        let store = SqliteStore::in_memory("").unwrap();
+        let embedder = Arc::new(HashEmbedder::new(8));
+        store.migrate(8, &embedder.id).await.unwrap();
+        let mut cfg = Config::default();
+        cfg.memory.tenant = T.into();
+        cfg.embedding.dim = 8;
+        cfg.enrich.enabled = true;
+        cfg.enrich.min_user_chars = 1;
+        (cfg.enrich.gather_tokens, cfg.enrich.gather_quiet_secs, cfg.enrich.gather_max_wait_secs) = (tokens, quiet, max_wait);
+        let chat = Arc::new(DeletesDuringTheCall { store: store.clone(), delete: Mutex::new(vec![]), prompts: Mutex::new(vec![]) });
+        (Engine::new(Arc::new(store), embedder, None, cfg).with_chat(Some(chat.clone())), chat)
+    };
+    let turn = |e: &Engine, session: &'static str, text: String| {
+        let e = e.clone();
+        async move {
+            let messages = vec![Message { role: "user".into(), content: text, timestamp: None, id: None }];
+            e.ingest(IngestRequest { subject: Some(S.into()), session_id: Some(session.into()), messages, wait: true, ..Default::default() }).await.unwrap().ids[0]
+        }
+    };
+    let spend = Spend::default();
+
+    // Not full and not quiet: the turns wait in one job, and nothing is late.
+    let (e, chat) = start(100, 3600, 3600).await;
+    turn(&e, "s1", "We adopted a kitten.".into()).await;
+    turn(&e, "s1", "She is called Marzipan.".into()).await;
+    let st = e.store.enrich_status(T, Some(S)).await.unwrap();
+    assert_eq!((st.pending, st.oldest_pending_secs), (1, None));
+    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap());
+    // A turn that does not fit makes the chunk due, and starts the next one.
+    turn(&e, "s1", format!("The vet said this: {}", "word ".repeat(70))).await;
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap() && !e.enrich_once_for(T, S, &spend).await.unwrap());
+    let prompt = chat.prompts.lock().unwrap()[0].clone();
+    let at = |t: &str| prompt.find(t);
+    assert!(at("adopted a kitten.").unwrap() < at("called Marzipan.").unwrap() && at("The vet said").is_none(), "{prompt}");
+    // Claimed rounds are not joined, and one ingest that fills a chunk is due at once.
+    turn(&e, "s2", format!("I moved. {}", "word ".repeat(200))).await;
+    assert_eq!(e.store.enrich_status(T, Some(S)).await.unwrap().pending, 2);
+
+    // Quiet for long enough, or no waiting at all: due.
+    let (e, chat) = start(2000, 1, 3600).await;
+    turn(&e, "s1", "We adopted a kitten.".into()).await;
+    turn(&e, "s1", "She is called Marzipan.".into()).await;
+    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap());
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    assert_eq!(chat.prompts.lock().unwrap().len(), 1);
+    // A busy conversation does not push its first turn back for ever.
+    let (e, _) = start(2000, 3600, 1).await;
+    turn(&e, "s1", "We adopted a kitten.".into()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    turn(&e, "s1", "She is called Marzipan.".into()).await;
+    assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
+    assert_eq!(e.store.enrich_status(T, Some(S)).await.unwrap().pending, 0);
+    // Off: a call for every ingest.
+    let (e, chat) = start(0, 3600, 3600).await;
+    turn(&e, "s1", "We adopted a kitten.".into()).await;
+    turn(&e, "s1", "She is called Marzipan.".into()).await;
+    while e.enrich_once_for(T, S, &spend).await.unwrap() {}
+    assert_eq!(chat.prompts.lock().unwrap().len(), 2);
 }

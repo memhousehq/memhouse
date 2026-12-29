@@ -21,6 +21,7 @@ fn config() -> Config {
     cfg.memory.tenant = T.into();
     cfg.embedding.dim = 8;
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     cfg.governance.audit_reads = false;

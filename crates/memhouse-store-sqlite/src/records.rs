@@ -240,6 +240,22 @@ pub(crate) fn hand_on(c: &Connection, tenant: &str, ids: &str, erasing: Option<U
     Ok(())
 }
 
+/// Take erased rounds out of the extraction jobs no worker has claimed yet, so that the other
+/// rounds gathered in them (`[enrich] gather_tokens`) are still read. Run before the jobs that read,
+/// or are reading, one of `ids` are looked up and dropped; a job left with no round goes there.
+pub(crate) fn spare_waiting(c: &Connection, tenant: &str, ids: &str) -> anyhow::Result<()> {
+    exec(
+        c,
+        "UPDATE mh_enrich_job SET round_ids = (SELECT json_group_array(value) FROM (SELECT value FROM json_each(mh_enrich_job.round_ids) \
+           WHERE value NOT IN (SELECT value FROM json_each(?2)) ORDER BY key)) \
+         WHERE tenant = ?1 AND status = 'pending' AND attempts = 0 AND cache_key IS NULL \
+           AND EXISTS (SELECT 1 FROM json_each(round_ids) WHERE value IN (SELECT value FROM json_each(?2))) \
+           AND EXISTS (SELECT 1 FROM json_each(round_ids) WHERE value NOT IN (SELECT value FROM json_each(?2)))",
+        [tenant, ids],
+    )?;
+    Ok(())
+}
+
 /// Remove enrichment jobs and, with `purge`, the cached extraction of each.
 pub(crate) fn drop_jobs(c: &Connection, jobs: &[(i64, Option<String>)], purge: bool) -> anyhow::Result<()> {
     for (id, cache_key) in jobs {
@@ -496,6 +512,7 @@ impl SqliteStore {
         }
         // The jobs that read it go on both paths, as they did when the record was deleted; a
         // reset leaves their cached answers, like the vectors.
+        spare_waiting(c, tenant, &ids_json(&[id]))?;
         let jobs = rows(
             c,
             "SELECT j.id, j.cache_key FROM mh_enrich_job j WHERE j.tenant = ?1 AND j.subject = ?2 AND EXISTS (SELECT 1 FROM json_each(j.round_ids) WHERE value = ?3)",
@@ -637,6 +654,7 @@ impl SqliteStore {
         // The session jobs that read it or anything that went with it (a promotion may itself
         // be a round a job read), and the cached extraction of each.
         let read: Vec<Uuid> = std::iter::once(id).chain(gone.iter().copied().filter(|g| *g != id)).collect();
+        spare_waiting(c, tenant, &ids_json(&read))?;
         let jobs = rows(
             c,
             "SELECT j.id, j.cache_key FROM mh_enrich_job j WHERE j.tenant = ?1 AND EXISTS (SELECT 1 FROM json_each(j.round_ids) WHERE value IN (SELECT value FROM json_each(?2)))",
@@ -680,6 +698,7 @@ impl SqliteStore {
                     params![at, tenant, subject, id, actor, if purge_cache { "record" } else { "record-reset" }],
                 )?;
             }
+            spare_waiting(c, tenant, id_list.as_str())?;
             let jobs = rows(
                 c,
                 "SELECT j.id, j.cache_key FROM mh_enrich_job j WHERE j.tenant = ?1 AND j.subject = ?2 \

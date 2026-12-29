@@ -134,7 +134,9 @@ long answer, only the beginning is compared (`[memory] assistant_chars`).
 The hook opens the installation itself, as the file hooks do, and waits for the round to be stored
 (with `--url`, the server it names does the work; `MEMHOUSE_URL` in the environment is not read, so
 that a session's environment does not decide where its conversation goes). If that takes too long, the round stays in the durable queue
-and the next running `memhouse serve` or agent stores it. Extraction runs in `memhouse serve`.
+and the next running `memhouse serve` or agent stores it. Extraction runs in `memhouse serve`. It reads
+the turns of a conversation together, at about 2,000 tokens or after five quiet minutes
+([`gather_tokens`](configuration.md#enrich)); recall finds the turns themselves at once.
 
 ## Memories linked to files
 

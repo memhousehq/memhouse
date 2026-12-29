@@ -551,6 +551,7 @@ async fn write_stage_and_queues() {
         consolidates: vec![],
         audit: vec![audit("memory.write"), audit("memory.supersede")],
         enrich: Some((S.into(), "sess".into(), vec![new_fact.id])),
+        gather: None,
         enriches: None,
         outcome: json!({ "stored": 1 }),
         dead: None,

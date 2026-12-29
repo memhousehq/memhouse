@@ -156,6 +156,54 @@ impl Spend {
     }
 }
 
+/// About how many tokens of a round the extractor is shown: the user's text in full and the
+/// start of the reply ([`render`]).
+pub fn shown_tokens(content: &str, assistant_chars: usize) -> usize {
+    let reply = crate::engine::reply_at(content).map_or("", |p| &content[p..]);
+    let said = &content[..content.len() - reply.len()];
+    crate::pack::approx_tokens(said) + reply.chars().take(assistant_chars).count() / 4
+}
+
+/// How rounds that arrive one ingest at a time are read together (`[enrich] gather_*`). On LoCoMo,
+/// chunks of about 2,000 tokens gave better answers than one turn at a time, with a twentieth
+/// of the calls (docs/benchmarks.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gather {
+    pub tokens: usize,
+    pub quiet_secs: u64,
+    pub max_wait_secs: u64,
+    pub assistant_chars: usize,
+}
+
+impl Gather {
+    pub fn of(cfg: &crate::config::EnrichConfig) -> Option<Gather> {
+        let g = Gather { tokens: cfg.gather_tokens, quiet_secs: cfg.gather_quiet_secs, max_wait_secs: cfg.gather_max_wait_secs, assistant_chars: cfg.assistant_chars };
+        (g.tokens > 0).then_some(g)
+    }
+
+    fn size<'a>(&self, rounds: impl Iterator<Item = &'a Memory>) -> usize {
+        rounds.map(|r| shown_tokens(&r.content, self.assistant_chars)).sum()
+    }
+
+    /// Whether `new` rounds may join the job of `waiting` ones of the same conversation: there is
+    /// room, and they are the same people's to read. A fact may cite rounds of the whole job,
+    /// so rounds of another scope, user or label are never read with these.
+    pub fn joins(&self, waiting: &[Memory], new: &[&Memory]) -> bool {
+        let Some(first) = waiting.first() else { return false };
+        let alike = |r: &Memory| r.scope == first.scope && r.labels == first.labels && r.provenance.user == first.provenance.user;
+        waiting.iter().chain(new.iter().copied()).all(alike) && self.size(waiting.iter()) + self.size(new.iter().copied()) <= self.tokens
+    }
+
+    /// When a job of these rounds, queued `waited_secs` ago, is due, in seconds from now, if
+    /// nothing joins it: at once when it is full.
+    pub fn due_in(&self, rounds: &[&Memory], waited_secs: u64) -> u64 {
+        if self.size(rounds.iter().copied()) >= self.tokens {
+            return 0;
+        }
+        self.quiet_secs.min(self.max_wait_secs.saturating_sub(waited_secs))
+    }
+}
+
 /// A date as the extractor is given it.
 fn day_line(t: Option<DateTime<Utc>>) -> String {
     t.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into())
@@ -1175,6 +1223,32 @@ mod tests {
         // The cut is seen by the parser.
         assert!(!parse_answer("{\"facts\": [{\"text\": \"The user sold a bike\", \"rounds\": [1]}, {\"text\": \"The user mo").unwrap().1);
         assert!(parse_answer("{\"facts\": [{\"text\": \"The user sold a bike\", \"rounds\": [7]}]}").unwrap().1);
+    }
+
+    #[test]
+    fn rounds_are_gathered_up_to_a_size_and_only_with_their_like() {
+        let round = |text: &str| -> Memory {
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::now_v7(), "tenant": "t", "subject": "s", "kind": "episodic", "status": "committed", "content": text,
+                "valid_from": "2023-12-17T10:00:00Z", "source": "t", "confidence": 1.0, "created_at": "2023-12-17T10:00:00Z"
+            }))
+            .unwrap()
+        };
+        let cfg = crate::config::EnrichConfig { gather_tokens: 100, assistant_chars: 40, ..Default::default() };
+        let g = Gather::of(&cfg).unwrap();
+        assert_eq!(Gather::of(&crate::config::EnrichConfig { gather_tokens: 0, ..cfg }), None);
+        let (small, large) = (round(&format!("user: {}", "word ".repeat(20))), round(&format!("user: {}", "word ".repeat(200))));
+        assert!(g.joins(std::slice::from_ref(&small), &[&small]) && !g.joins(std::slice::from_ref(&small), &[&large]) && !g.joins(&[], &[&small]));
+        // Of a reply only what the extractor is shown counts.
+        let reply = round(&format!("user: Hi.\nassistant: {}", "é".repeat(5000)));
+        assert!(shown_tokens(&reply.content, 40) < 20 && g.joins(std::slice::from_ref(&small), &[&reply]));
+        for change in [|m: &mut Memory| m.scope.agent = Some("a".into()), |m: &mut Memory| m.labels = vec!["hr".into()], |m: &mut Memory| m.provenance.user = Some("u".into())] {
+            let mut other = small.clone();
+            change(&mut other);
+            assert!(!g.joins(std::slice::from_ref(&small), &[&other]));
+        }
+        // Full: at once. Else after the quiet time, and never past the longest wait.
+        assert_eq!((g.due_in(&[&large], 0), g.due_in(&[&small], 0), g.due_in(&[&small], 1700), g.due_in(&[&small], 9999)), (0, 300, 100, 0));
     }
 
     #[test]

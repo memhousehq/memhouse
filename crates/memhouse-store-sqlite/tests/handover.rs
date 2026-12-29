@@ -356,6 +356,7 @@ async fn facts_the_switch_falls_into_keep_their_extraction() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     let (e, old) = serving_as(&dir.path().join("m.db"), &[], Next::default(), cfg).await;
@@ -378,6 +379,7 @@ async fn what_was_erased_meanwhile_is_not_given_to_the_next_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     // Before the second try, and while it is under way.
@@ -416,6 +418,7 @@ async fn what_was_erased_meanwhile_is_not_given_to_the_classifier_again() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     for erased in [false, true] {

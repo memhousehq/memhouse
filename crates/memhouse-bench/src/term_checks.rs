@@ -75,6 +75,7 @@ impl ChatModel for Listening {
 
 fn extracting(c: &mut Config) {
     c.enrich.enabled = true;
+    c.enrich.gather_tokens = 0;
     c.enrich.escalate = false;
     c.enrich.min_user_chars = 1;
     c.enrich.workers = 0;

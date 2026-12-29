@@ -184,6 +184,8 @@ results with `rerank_skipped` set. The default covers one recall at a time on a 
 
 With `[enrich] enabled = true`, the insert stage of an ingested session also writes one row to
 `mh_enrich_job`, in the same transaction; nothing on the write or read path waits for an LLM.
+Turns that arrive one by one join the waiting row of their conversation, so one call reads about
+2,000 tokens of it (`gather_tokens`).
 Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
 
 1. **Workers** (`[enrich] workers`, default 8, in `memhouse serve` and `memhouse bench`) claim

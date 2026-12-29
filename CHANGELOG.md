@@ -304,6 +304,11 @@ path from 0.x data other than export and import.
 - Adapters for two more agent frameworks in the Python SDK, Pydantic AI
   (`memhouse[pydantic-ai]`) and LlamaIndex (`memhouse[llamaindex]`), beside the OpenAI
   Agents SDK and LangGraph ones (`docs/sdk.md`).
+- Background extraction reads the turns of a conversation together instead of making one model call
+  for every turn: up to about 2,000 tokens, or once the conversation has been quiet for five
+  minutes. On LoCoMo this gave 4 to 6 points more right answers with 114 calls instead of 2,977.
+  New settings: `[enrich] gather_tokens` (0 turns it off), `gather_quiet_secs`,
+  `gather_max_wait_secs`.
 - Background processing on your own subscription (`docs/subscriptions.md`): `memhouse enrich use
   chatgpt` runs enrichment on your ChatGPT plan through Sign in with ChatGPT, after asking for
   your consent to background use; `memhouse enrich use claude` sets up a Claude API key, which the

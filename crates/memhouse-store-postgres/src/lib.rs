@@ -2621,13 +2621,49 @@ impl Store for PgStore {
             anyhow::ensure!(n == 1, "signal {held} stopped being a held candidate while {by} was being written");
         }
         if let Some((subject, session, rounds)) = &w.enrich {
-            sqlx::query("INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids) VALUES ($1, $2, $3, $4)")
-                .bind(&w.tenant)
-                .bind(subject)
-                .bind(session)
-                .bind(rounds)
-                .execute(&mut *tx)
-                .await?;
+            let new: Vec<&Memory> = w.records.iter().map(|r| &r.memory).filter(|m| rounds.contains(&m.id)).collect();
+            // The conversation's last job, if no worker has claimed it yet. The lock makes a
+            // claim pass it over, or this insert see that it was claimed and start another.
+            let waiting: Option<(i64, Vec<Uuid>, f64)> = match &w.gather {
+                Some(_) => {
+                    sqlx::query_as(
+                        "SELECT id, round_ids, greatest(extract(epoch FROM now() - enqueued_at), 0)::float8 FROM mh_enrich_job \
+                         WHERE tenant = $1 AND subject = $2 AND session_id = $3 AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL \
+                         ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                    )
+                    .bind(&w.tenant)
+                    .bind(subject)
+                    .bind(session)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                None => None,
+            };
+            let mut joined = false;
+            if let (Some(g), Some((job, ids, waited))) = (&w.gather, &waiting) {
+                let rows = sqlx::query(trusted_sql!("SELECT {COLS} FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2)")).bind(&w.tenant).bind(ids).fetch_all(&mut *tx).await?;
+                let there: Vec<Memory> = rows.iter().map(row_to_memory).collect::<anyhow::Result<_>>()?;
+                joined = g.joins(&there, &new);
+                // Full, or the next rounds do not go with it: nothing more joins it, so it is due.
+                let due = if joined { g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), *waited as u64) } else { 0 };
+                sqlx::query("UPDATE mh_enrich_job SET round_ids = round_ids || $2::uuid[], run_after = CASE WHEN $4 THEN now() + make_interval(secs => $3) ELSE least(run_after, now()) END WHERE id = $1")
+                    .bind(job)
+                    .bind(if joined { rounds.as_slice() } else { &[] })
+                    .bind(due as f64)
+                    .bind(joined)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if !joined {
+                sqlx::query("INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids, run_after) VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))")
+                    .bind(&w.tenant)
+                    .bind(subject)
+                    .bind(session)
+                    .bind(rounds)
+                    .bind(w.gather.as_ref().map_or(0, |g| g.due_in(&new, 0)) as f64)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         if let Some(pid) = w.proposal {
             sqlx::query(
@@ -3986,8 +4022,10 @@ impl Store for PgStore {
         .bind(subject)
         .fetch_all(&self.pool)
         .await?;
+        // Rounds that wait for more of their conversation (`gather_*`) are not late.
         let oldest: Option<f64> = sqlx::query_scalar(
-            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
+            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
+             AND NOT (status = 'pending' AND attempts = 0 AND error IS NULL AND run_after > now())",
         )
         .bind(tenant)
         .bind(subject)

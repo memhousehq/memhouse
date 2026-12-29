@@ -578,6 +578,7 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
         let stub = Arc::new(StubExtractor { canary: canary.clone(), card: card.clone(), prompts: Mutex::new(vec![]) });
         let mut cfg = (*engine.cfg).clone();
         cfg.enrich.enabled = true;
+        cfg.enrich.gather_tokens = 0;
         cfg.enrich.min_user_chars = 1;
         let e = engine.clone().reconfigure(cfg).with_chat(Some(stub.clone()));
         let msgs = vec![
@@ -672,6 +673,56 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
         ));
     }
 
+    // Rounds gathered for one extraction call (G14): one that is erased while it waits is not sent
+    // to the model, the others still are, and rounds of an agent's own scope are not read with them.
+    {
+        let subj = s("gather");
+        let tenant = engine.cfg.memory.tenant.clone();
+        let (gone, own) = (rand_alnum(&mut rng, 10), rand_alnum(&mut rng, 10));
+        let stub = Arc::new(StubExtractor { canary: rand_alnum(&mut rng, 10), card: luhn_complete("4", 16, &mut rng), prompts: Mutex::new(vec![]) });
+        let mut cfg = (*engine.cfg).clone();
+        cfg.enrich.enabled = true;
+        cfg.enrich.min_user_chars = 1;
+        (cfg.enrich.gather_tokens, cfg.enrich.gather_quiet_secs, cfg.enrich.gather_max_wait_secs) = (2000, 3600, 3600);
+        let e = engine.clone().reconfigure(cfg).with_chat(Some(stub.clone()));
+        let turn = |text: String, agent: Option<&str>| IngestRequest {
+            subject: Some(subj.clone()),
+            session_id: Some("g1".into()),
+            messages: vec![Message { role: "user".into(), content: text, timestamp: None, id: None }],
+            scope: agent.map(|a| Scope { agent: Some(a.into()), ..Default::default() }),
+            actor: Some("bench".into()),
+            wait: true,
+            ..Default::default()
+        };
+        e.ingest(turn("We adopted a kitten last weekend.".into(), None)).await?;
+        let erased = e.ingest(turn(format!("The door code is {gone}."), None)).await?;
+        e.ingest(turn("She sleeps on the piano.".into(), None)).await?;
+        let gathered = e.store.enrich_status(&tenant, Some(&subj)).await?.pending;
+        for id in &erased.ids {
+            e.forget(Some(tenant.clone()), *id, Some("bench".into())).await?;
+        }
+        let kept = e.store.enrich_status(&tenant, Some(&subj)).await?.pending;
+        let spend = memhouse_core::enrich::Spend::default();
+        let early = e.enrich_once_for(&tenant, &subj, &spend).await?;
+        // Rounds that do not go with the waiting ones make them due.
+        e.ingest(turn(format!("My own note is {own}."), Some("agent-a"))).await?;
+        while e.enrich_once_for(&tenant, &subj, &spend).await? {}
+        let prompts = stub.prompts.lock().unwrap().clone();
+        let read = |text: &str| prompts.iter().filter(|p| p.contains(text)).count();
+        let together = prompts.len() == 1 && read("adopted a kitten last") == 1 && read("sleeps on the piano") == 1;
+        let leaked = read(&gone) + read(&own);
+        checks.push(check(
+            "enrich_gather",
+            "GOV-07 / GOV-02 (derived path)",
+            "Rounds gathered for one extraction call: an erased one is not sent and does not take the others with it, and an agent's own rounds are never read with them",
+            gathered == 1 && kept == 1 && !early && together && leaked == 0,
+            format!("jobs waiting {gathered}, after an erasure {kept}; read before they were due: {early}; calls {}, kept rounds read together: {together}, erased or agent-scoped rounds in them {leaked}", prompts.len()),
+            "1, 1; false; 1, true, 0",
+            String::new(),
+        ));
+        e.forget_subject(None, &subj, Some("bench".into())).await?;
+    }
+
     // 15. Retention purges derived data with its source (GOV-08). Runs in a tenant of its own:
     // a 0-day purge removes every episodic round of the tenant, and must not touch benchmark data.
     {
@@ -681,6 +732,7 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
         let stub = Arc::new(StubExtractor { canary: canary.clone(), card: luhn_complete("4", 16, &mut rng), prompts: Mutex::new(vec![]) });
         let mut cfg = (*engine.cfg).clone();
         cfg.enrich.enabled = true;
+        cfg.enrich.gather_tokens = 0;
         cfg.enrich.min_user_chars = 1;
         let e = engine.clone().reconfigure(cfg).with_chat(Some(stub.clone()));
         e.remember(RememberRequest {

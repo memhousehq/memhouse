@@ -723,10 +723,7 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
     if let Some(by) = chunk {
         let of = &engine.cfg.memory.tenant;
         let by_id: HashMap<_, _> = engine.store.get_many(of, &stored).await?.into_iter().map(|m| (m.id, m)).collect();
-        let shown = |m: &Memory| {
-            let reply = memhouse_core::engine::reply_at(&m.content).map_or(0, |p| m.content.len() - p);
-            memhouse_core::pack::approx_tokens(&m.content[..m.content.len() - reply]) + reply.min(engine.cfg.enrich.assistant_chars) / 4
-        };
+        let shown = |m: &Memory| memhouse_core::enrich::shown_tokens(&m.content, engine.cfg.enrich.assistant_chars);
         let sized: Vec<_> = stored.iter().filter_map(|id| by_id.get(id)).map(|m| (m.id, m.session_id.clone().unwrap_or_default(), shown(m))).collect();
         for (session, ids) in chunks(&sized, by) {
             engine.store.enrich_enqueue(of, subject, &session, &ids).await?;
@@ -1579,6 +1576,7 @@ mod tests {
         let mut e = engine(chat.clone()).await;
         let mut cfg = (*e.cfg).clone();
         cfg.enrich.enabled = true;
+        cfg.enrich.gather_tokens = 0;
         e.cfg = Arc::new(cfg);
         let e = e.with_chat(Some(chat));
         let messages = conversation(6).sessions[0].turns.iter().map(|t| Message { role: t.role.clone(), content: t.content.clone(), timestamp: None, id: None }).collect();

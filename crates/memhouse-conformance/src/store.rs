@@ -77,6 +77,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     let mut cfg = Config::default();
     cfg.memory.tenant = tenant.clone();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     cfg.governance.audit_reads = false;

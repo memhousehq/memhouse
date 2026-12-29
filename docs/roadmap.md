@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 131 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 132 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -1575,7 +1575,11 @@ which is named.
   one turn 80.1, one session 82.7, chunks of about 2,000 tokens **84.2** (repeated: 78.2 against
   84.6), 8,000 tokens 81.9, whole conversations 79.6; 2,000 tokens take 114 calls where one turn
   takes 2,977 ([benchmarks.md](benchmarks.md#how-much-one-extraction-call-reads---enrich-chunk)).
-  The product still makes one call for each `ingest`.
+- **Result (2026-12-29), rounds are gathered.** `[enrich] gather_tokens` (2,000), `gather_quiet_secs`
+  (300) and `gather_max_wait_secs` (1,800): the rounds of a conversation that arrive in several
+  ingests join one waiting job, on both stores and without a schema change. One larger ingest
+  is still read whole. An erased round leaves a waiting job without taking the others with it.
+  **Governance: 132 checks** (Lite 126 applicable), one new: `enrich_gather`.
 - **Result (2026-11-20), first session: what could be built and measured without a model key.**
   - **Corrections supersede what they correct.** A statement with a correction marker now
     supersedes the closest older record at cosine 0.6 (`[intake] marked_correction_threshold`;
