@@ -74,7 +74,7 @@ if runs binary; then
 fi
 
 if runs crates; then
-  # Packs the eight crates and builds each from its packed form, later ones against the
+  # Packs the nine crates and builds each from its packed form, later ones against the
   # earlier ones' packages: what `cargo publish --workspace` would upload, in its order.
   step "crates (cargo package, verified)"
   cargo package --workspace --exclude xtask --exclude memhouse-lite-python --exclude memhouse-lite-node --locked --allow-dirty

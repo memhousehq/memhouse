@@ -18,6 +18,8 @@
   prepared and pinned (TR-GW-05).
 - Managed equivalents that support protocol-level prepared statements in transaction mode are fine
   (for example a managed PgBouncer); poolers that don't are not supported.
+- The pooler needs at least **two server connections** per database: at its start a process holds one
+  for the migration lock and migrates on another. Processes that wait for the lock hold none.
 - `memhouse doctor` will detect a pooler in transaction mode without prepared-statement support
   and say so (G30), instead of failing with a cryptic error.
 
