@@ -2525,7 +2525,7 @@ one failure of the hosted checks; what changed:
 
 #### G21 — Packaging and release v1 (developer launch)
 
-- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release, the Homebrew tap, a Helm install on a clean cluster)
+- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release and the formula in the Homebrew tap)
 
 > `/goal Make MemHouse releasable: multi-arch non-root container images, a Helm chart, install script, Homebrew tap and crates.io, lockstep versioning with a changelog, a release pipeline from a signed tag that signs artefacts keylessly with checksums, SBOM and provenance and publishes through OIDC trusted publishing (no stored registry tokens), the homebrew-tap and website repositories, a docs site, and a scripted quickstart test that reaches first recall in under 10 minutes on a clean container. Log progress and results in docs/roadmap.md as its section 5 describes.`
 

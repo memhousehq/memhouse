@@ -278,7 +278,8 @@ memory without writing the glue.
 | [LlamaIndex](https://docs.llamaindex.ai/) | `memhouse.adapters.llamaindex` | `memhouse[llamaindex]` | `llama-index-core` 0.14.26 (`llama-index-workflows` 2.26.1) |
 
 ```bash
-uv add "./sdk/python[openai-agents]"      # or [langgraph], [pydantic-ai], [llamaindex], or several
+pip install "memhouse[openai-agents]"     # or [langgraph], [pydantic-ai], [llamaindex], or several
+uv add "./sdk/python[openai-agents]"      # the same from a checkout of this repository
 ```
 
 The frameworks need **Python 3.10 or newer**, and so do the adapters; the tested versions of
