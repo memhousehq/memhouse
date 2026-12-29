@@ -1414,6 +1414,7 @@ pub mod evidence {
         ("retention_resume", "TR-WF-02 (G22)"),
         ("restore_replay", "TR-WF-03 (G22)"),
         ("restore_keeps_erasures", "TR-WF-03 / GOV-09 (G39)"),
+        ("rls_partitions", "TR-DB-03 / TR-DB-04 (G39)"),
         ("rls_bypass", "TR-DB-03 (G22)"),
         ("episodic_partitions", "TR-DB-04 / GOV-06 (G22)"),
         ("audit_anchor", "GOV-12 (G22)"),

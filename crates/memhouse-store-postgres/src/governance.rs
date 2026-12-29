@@ -702,7 +702,17 @@ impl PgStore {
             // One transaction: either the table is partitioned with its indexes and triggers,
             // or it is as it was.
             let mut tx = self.pool.begin().await?;
+            // Locked before it is asked: a process that turns the policies on meanwhile waits, and
+            // then finds the new parent.
+            sqlx::raw_sql("LOCK TABLE mh_memory IN ACCESS EXCLUSIVE MODE").execute(&mut *tx).await?;
+            let secured = Self::memory_is_secured(&mut tx).await?;
             sqlx::raw_sql(PARTITION_DDL).execute(&mut *tx).await?;
+            if secured {
+                // The new parent is a table of its own: without this every row could be read
+                // through it until the policies are installed again, or for good where the option
+                // was turned off since (TR-DB-03).
+                self.rls_on(&mut tx, "mh_memory", RLS_USING).await?;
+            }
             sqlx::raw_sql(MEMORY_TRIGGERS_DDL).execute(&mut *tx).await?;
             // The triggers of v16 on the new parent, so no change is made without them.
             sqlx::raw_sql(crate::consolidation::SCHEMA_V16_DDL).execute(&mut *tx).await?;
@@ -741,10 +751,6 @@ impl PgStore {
         .await?;
         let mut tables: Vec<(String, &str)> = RLS_TABLES.iter().map(|t| (t.to_string(), RLS_USING)).collect();
         tables.extend(RLS_SERVICE_TABLES.iter().map(|t| (t.to_string(), RLS_SERVICE_USING)));
-        // A partition can be read by its own name: it carries the policy too.
-        for p in self.partitions().await? {
-            tables.push((p, RLS_USING));
-        }
         if self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
             tables.push(("mh_memory_rest".into(), RLS_USING));
         }
@@ -752,11 +758,23 @@ impl PgStore {
         for (table, using) in tables {
             self.rls_on(&mut c, &table, using).await?;
         }
+        // A partition can be read by its own name: it carries the policy too. Listed when the
+        // parent has it: one that another process makes from then on follows the parent. On the
+        // same connection: the pool may have no other.
+        for p in self.partitions_on(&mut c).await? {
+            self.rls_on(&mut c, &p, RLS_USING).await?;
+        }
         sqlx::query("INSERT INTO mh_meta (key, value) VALUES ('rls_version', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
             .bind(RLS_VERSION)
             .execute(&mut *c)
             .await?;
         Ok(())
+    }
+
+    /// Whether the memory table has row-level security, whatever this process's own option says:
+    /// turning the option off leaves the policies in place.
+    async fn memory_is_secured(c: &mut PgConnection) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT coalesce((SELECT relrowsecurity FROM pg_class WHERE oid = to_regclass('mh_memory')), false)").fetch_one(&mut *c).await?)
     }
 
     async fn rls_on(&self, c: &mut PgConnection, table: &str, using: &str) -> anyhow::Result<()> {
@@ -775,9 +793,17 @@ impl PgStore {
         if !self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(vec![]);
         }
+        self.partitions_on(&mut *self.pool.acquire().await?).await
+    }
+
+    /// `partitions`, for a caller that holds a connection already.
+    async fn partitions_on(&self, c: &mut PgConnection) -> anyhow::Result<Vec<String>> {
+        if !self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(vec![]);
+        }
         let mut names: Vec<String> =
             sqlx::query_scalar("SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = to_regclass('mh_memory')")
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *c)
                 .await?;
         names.retain(|n| partition_month(n).is_some());
         names.sort();
@@ -815,7 +841,8 @@ impl PgStore {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE TABLE {name} PARTITION OF mh_memory (PRIMARY KEY (id)) FOR VALUES IN ('{}')", m.format("%Y-%m-%d"))))
                     .execute(&mut *tx)
                     .await?;
-                if self.rls {
+                // As the parent has it: a partition can be read by its own name.
+                if Self::memory_is_secured(&mut tx).await? {
                     self.rls_on(&mut tx, &name, RLS_USING).await?;
                 }
             }
