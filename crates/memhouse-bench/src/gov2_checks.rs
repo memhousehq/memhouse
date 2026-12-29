@@ -20,6 +20,7 @@
 //!   re-applied, and nothing deleted comes back;
 //! - `restore_keeps_erasures` (TR-WF-03, G39): so do deletions a hold delays and those of queued
 //!   records;
+//! - `rls_partitions` (TR-DB-03, TR-DB-04, G39): the policies hold on a partitioned memory table;
 //! - `rls_bypass` (TR-DB-03): a direct connection reads nothing outside its session settings;
 //! - `episodic_partitions` (TR-DB-04): retention drops whole monthly partitions;
 //! - `audit_anchor` (GOV-12): anchors kept outside the database expose a rewritten log;
@@ -43,8 +44,8 @@ use uuid::Uuid;
 
 type Outcome = anyhow::Result<(bool, String, String)>;
 
-const ID: &str = "stub:g22";
-const DIM: usize = 64;
+pub(crate) const ID: &str = "stub:g22";
+pub(crate) const DIM: usize = 64;
 /// The tenant of a scratch engine (`stub_engine`).
 const T: &str = "default";
 
@@ -114,6 +115,12 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "TR-DB-03 (G22)",
             "With row-level security on, a direct connection reads no memory row without the session settings, only its tenant's and subject's with them, and cannot write another tenant's row or take the service scope",
             crate::gov2_ops_checks::rls_bypass(engine).await,
+        ),
+        (
+            "rls_partitions",
+            "TR-DB-03 / TR-DB-04 (G39)",
+            "With row-level security and monthly partitions both on, no row can be read past the policies through the converted table or a partition of any month, whichever option came first and whichever process made the partition, and the service works as before",
+            crate::gov2_ops_checks::rls_partitions(engine).await,
         ),
         (
             "episodic_partitions",
