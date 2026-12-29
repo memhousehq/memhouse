@@ -4368,7 +4368,8 @@ hosted checks; what changed:
     holds it may wait for). The holds had to come along: without them a restored database would carry
     out a deletion that a hold placed after the backup forbids. A record that was only queued gets a
     `memory` row when it is forgotten, by any scope, and is counted with its removal.
-  - The reviews found three ways a restore could still differ, all closed on both databases: a hold
+  - The reviews found four ways a restore could still differ, all closed on both databases: the queued
+    promotion of a forgotten record that a hold keeps came back; a hold
     released after the deletion had ended was active again; a record that another erasure or retention
     left to an open request was not in the ledger with it (every note is written there now, whoever
     makes it); and a ledger that ends right after an erasure had the count from before it (a third

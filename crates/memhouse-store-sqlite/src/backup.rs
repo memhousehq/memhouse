@@ -32,10 +32,11 @@ use memhouse_core::governance::{CountRow, KeptRow, LEDGER_COUNT, LEDGER_KEPT, LE
 pub use memhouse_core::governance::{LedgerEntry, Reapplied};
 
 /// What identifies a ledger row: the same deletion is applied once, whoever carries it.
-type LedgerKey = (i64, String, Option<String>, Option<String>, String);
+/// (With the detail: one record can be noted under two requests at one time.)
+type LedgerKey = (i64, String, Option<String>, Option<String>, String, Option<serde_json::Value>);
 
 fn key_of(e: &LedgerEntry) -> LedgerKey {
-    (us(e.at), e.tenant.clone(), e.subject.clone(), e.memory_id.map(|u| u.to_string()), e.scope.clone())
+    (us(e.at), e.tenant.clone(), e.subject.clone(), e.memory_id.map(|u| u.to_string()), e.scope.clone(), e.detail.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,10 +247,11 @@ impl SqliteStore {
     fn reapply(&self, entries: &[LedgerEntry], actor: &str, restore: Option<(&str, serde_json::Value)>) -> anyhow::Result<Reapplied> {
         let mut c = self.conn();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut known: HashSet<LedgerKey> =
-            rows(&tx, "SELECT at, tenant, subject, memory_id, scope FROM mh_deletion_ledger", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-                .into_iter()
-                .collect();
+        let mut known: HashSet<LedgerKey> = rows(&tx, "SELECT at, tenant, subject, memory_id, scope, detail FROM mh_deletion_ledger", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?.map(|d| crate::util::value(&d)).transpose()?))
+        })?
+        .into_iter()
+        .collect();
         let mut rep = Reapplied { given: entries.len() as u64, ..Default::default() };
         // In the order the deletions were made.
         let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();

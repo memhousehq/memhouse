@@ -145,14 +145,12 @@ const BELOW_SQL: &str = "(m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE
 fn note(c: &Connection, tenant: &str, insert: &str, params: impl rusqlite::Params) -> anyhow::Result<()> {
     let id = |r: &rusqlite::Row, n: usize| uuid_of(&r.get::<_, String>(n)?);
     let noted = rows(c, &format!("{insert} RETURNING request_id, memory_id, root_id"), params, |r| Ok((id(r, 0)?, id(r, 1)?, id(r, 2)?)))?;
-    let at = now();
-    for (n, (request, below, root)) in noted.iter().enumerate() {
-        // (Times that differ: a replay tells rows apart by them.)
+    for (request, below, root) in &noted {
         exec(
             c,
             "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
              SELECT ?1, m.tenant, m.subject, m.id, ?4, 'deletion', ?5 FROM mh_memory m WHERE m.tenant = ?2 AND m.id = ?3",
-            params![at + n as i64, tenant, below.to_string(), LEDGER_KEPT, json(&KeptRow { request: *request, root: *root })?],
+            params![now(), tenant, below.to_string(), LEDGER_KEPT, json(&KeptRow { request: *request, root: *root })?],
         )?;
     }
     for request in noted.iter().map(|n| n.0).collect::<std::collections::HashSet<_>>() {
