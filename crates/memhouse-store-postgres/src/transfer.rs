@@ -230,6 +230,8 @@ impl PgStore {
         let t = table(name)?;
         let cols = t.cols.iter().map(|(c, _)| format!("\"{c}\"")).collect::<Vec<_>>().join(", ");
         let mut tx = self.pool.begin().await?;
+        // The source's ledger comes along: the notes write no rows of their own here.
+        sqlx::query("SELECT set_config('memhouse.ledger_given', 'on', true)").execute(&mut *tx).await?;
         let mut n = 0;
         // Postgres takes at most 65,535 parameters in a statement.
         for chunk in rows.chunks((60_000 / t.cols.len()).clamp(1, 1000)) {

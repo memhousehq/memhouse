@@ -78,7 +78,7 @@ flowchart LR
 | Supersession keeps history | always on | — | `stale_facts` check |
 | Validity windows (`valid_to`, `as_of`) | always on | — | `validity` check |
 | Hard deletion including derived data | always on | — | `deletion`, `subject_erasure`, `enrich_deletion` checks |
-| Deletion ledger, re-applied after a restore before the database serves | always on | `[governance] restore_guard`; `memhouse restore` | `mh_deletion_ledger`; `restore_replay` check; `backup.restore` / `deletion.reapply` events |
+| Deletion ledger, re-applied after a restore before the database serves | always on | `[governance] restore_guard`; `memhouse restore` | `mh_deletion_ledger`; `restore_replay` and `restore_keeps_erasures` checks; `backup.restore` / `deletion.reapply` events |
 | Deletion workflow with a completion certificate and canary verification | always on | `memhouse deletion certificate <id>` | `deletion_certificate` and `deletion_count` checks; `deletion.certificate` events |
 | Legal hold: held data is exempt from retention and deletion until released | no hold | `memhouse hold add / list / release` | `legal_hold` and `held_descendant` checks; `hold.place` / `hold.release` / `deletion.held` events |
 | Hash-chained audit log of writes and deletions | always on | — | `audit_chain` check, `memhouse audit --verify` |
@@ -362,8 +362,7 @@ Once the request is completed, nothing more is erased for it.
 
 The count is added to the request in the transaction of each erasure, so a process that dies
 before the certificate loses nothing of it: the next pass adds what it still erases, and the
-certificate states both. One case is still counted afterwards: a forget by id of a record that
-was only queued, never stored; a process that dies right then certifies 0 records for it.
+certificate states both. That holds for a record that was only queued, never stored, too.
 What is counted is what the request matches: a fact derived from a match goes with it and is
 counted only if it matches too, or if a legal hold had kept it for the request.
 
@@ -472,7 +471,10 @@ memhouse hold release 0193a702-…
   a deletion meets a hold (`deletion.held`).
 
 Holds are kept in `mh_legal_hold` and move with `memhouse migrate`. A hold does not stop
-`memhouse restore` from re-applying deletions that were made before it could apply.
+`memhouse restore` from re-applying deletions that were made before it could apply. A deletion that a
+hold delays is in the deletion ledger with the holds it may wait for, so a database restored from an
+earlier backup still waits for them and then carries it out
+([operations.md](operations.md#re-applying-deletions-after-a-restore)).
 
 ## Retention
 
@@ -864,7 +866,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-129 checks pass on the current release on Postgres; on the Lite profile 124 apply and pass, and 5
+131 checks pass on the current release on Postgres; on the Lite profile 125 apply and pass, and 6
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -946,7 +948,9 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `retention_scopes` | thirteen records under a type rule and three scope rules are each kept or purged by the most specific rule that matches, with their derived facts; expired working memory is purged; one audit event per rule; the built-in default keeps episodic memory (GOV-06) |
 | `retention_resume` | a pass over 2,300 rounds stopped after its first batch is continued by a new process: every record removed and counted once, one ledger row per round, one `retention.purge` event with the total; two interrupted deletions are each finished with one certificate; one waiting for a clean probe erases a record left meanwhile and completes once; a recovery pass does nothing while another holds the lease (TR-WF-02) |
 | `restore_replay` | a copy of the database taken before a record is deleted, a subject erased and rounds purged is "restored": the restore guard refuses it, the data is back until the ledger is re-applied, then gone again; a second replay changes nothing; an unknown ledger row is refused whole; the audit chain verifies; the guard then accepts the database (TR-WF-03) |
+| `restore_keeps_erasures` | a backup is taken; then a forget by source is delayed by a hold two promotions down and by a second one placed later, a forget by id is delayed and finished, a hold that was there meanwhile is released after such a deletion has ended, a forget by source stops right after its first erasure and another before it, whose record a different erasure then takes, and six of seven queued writes are forgotten, one by id with the process stopped right after and one each by source, subject, user, agent and tenant; a queued promotion goes with the forget of a record that a hold keeps. In the restored backup the ledger brings back none of those queued records and leaves the seventh; the released hold is not active again; the two that stopped wait for their holds and then certify every record they took; the delayed deletion is `held` by both holds, survives a retention pass, and is finished and certified when they are released; the finished one has its certificate, in the restored chain (TR-WF-03, G39) |
 | `rls_bypass` | Postgres, with row-level security on: a direct connection as a role that does not own the tables reads 0 rows of every memory table without the session settings, only its tenant's and its subject's with them, cannot write another tenant's row, and cannot take the service scope; the service keeps working within its tenant, and so does the consolidation job, also as a role the policies bind (TR-DB-03) |
+| `rls_partitions` | Postgres: a database with row-level security is converted to monthly partitions, and its partitions are made, by a process with the option off (with it on, where the policies bind the login of the suite); a direct connection without a tenant reads 0 rows of the table and of each partition by its name, and with one only that tenant's; retention drops the month of one tenant and keeps the shared one; then all of `rls_bypass` on a partitioned table, with a service the policies bind (TR-DB-03, TR-DB-04, G39) |
 | `episodic_partitions` | Postgres: the memory table is converted in place with every record still there and recalled; rounds of three months land in three partitions; retention drops a due month whole with its derived fact, structured form and ledger rows, keeps the month that holds a row under legal hold until the hold is released, and purges rounds from before the conversion by row (TR-DB-04) |
 | `audit_anchor` | two anchors match an untouched log; after the end of the log is removed and the chain continued, the chain verifies and the later anchor does not; an anchor of another installation is not compared (GOV-12) |
 | `siem_export` | the events of 120 writes reach a syslog receiver as CEF and an OTLP collector as logs, each once, all within 60 seconds, without memory content; a second replica stands by; with the syslog receiver down its events wait and arrive when it is back; an event the collector refuses for good is skipped and named, and the events around it arrive (GOV-15) |

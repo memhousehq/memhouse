@@ -169,7 +169,9 @@ pub fn markdown(s: &Summary) -> String {
             let _ = writeln!(o, "| Type | n | {key} | {key2} | QA accuracy |\n|---|---|---|---|---|");
             for (t, ms) in &a.by_type {
                 let n = ms.get(key).map(|e| e.n).unwrap_or(0);
-                let qa = a.qa_by_type.get(t).map(pct).unwrap_or_else(|| "–".into());
+                // Questions without labelled evidence are answered too, but not scored for retrieval.
+                let own_n = |e: &Estimate| if e.n == n { String::new() } else { format!(" (n = {})", e.n) };
+                let qa = a.qa_by_type.get(t).map(|e| pct(e) + &own_n(e)).unwrap_or_else(|| "–".into());
                 let _ = writeln!(o, "| {t} | {n} | {} | {} | {qa} |", ms.get(key).map(pct).unwrap_or_default(), ms.get(key2).map(pct).unwrap_or_default());
             }
             if let Some(e) = a.qa_by_type.get("abstention") {
@@ -367,7 +369,7 @@ pub fn markdown(s: &Summary) -> String {
         );
         let sl = &a.search_latency;
         let el = &a.query_embed_latency;
-        let _ = writeln!(o, "| — of which SQL hybrid search (Postgres) | p50 {:.1} ms · p95 {:.1} ms · p99 {:.1} ms |", sl.p50_ms, sl.p95_ms, sl.p99_ms);
+        let _ = writeln!(o, "| — of which SQL hybrid search | p50 {:.1} ms · p95 {:.1} ms · p99 {:.1} ms |", sl.p50_ms, sl.p95_ms, sl.p99_ms);
         let _ = writeln!(o, "| — of which query embedding (CPU, shared with concurrent ingest) | p50 {:.1} ms · p95 {:.1} ms |", el.p50_ms, el.p95_ms);
         let _ = writeln!(
             o,
@@ -478,5 +480,20 @@ fn state(c: &crate::governance::Check) -> &'static str {
         (false, _) => "➖ n/a",
         (true, true) => "✅ pass",
         (true, false) => "❌ FAIL",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The published LoCoMo run with answers: a type whose questions are not all scored for retrieval
+    /// says over how many its answers count, and the others do not repeat their number.
+    #[test]
+    fn a_type_says_over_how_many_answers_it_counts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench-results/20261227-230012-a80751_locomo");
+        let summary: Summary = serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).unwrap()).unwrap();
+        let report = markdown(&summary);
+        assert!(report.contains("| open-domain | 92 |") && report.matches("(n = 96) |").count() == 1 && report.matches("(n = ").count() == 1, "{report}");
     }
 }

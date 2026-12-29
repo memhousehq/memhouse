@@ -529,7 +529,8 @@ then lost, is in neither the backup nor the file: the restore brings its data ba
 re-applies it. To keep that window small and known:
 
 - export the ledger more often than you back up, and right after every erasure request
-  (`memhouse backup <dir> --ledger-only` takes seconds; the file holds identifiers only), to
+  (`memhouse backup <dir> --ledger-only` takes seconds; the file holds identifiers, hashes, counts and
+  the reasons of holds, never memory content), to
   storage that does not fail with the database;
 - keep the audit events elsewhere as they are written ([SIEM export](#siem-export)): every
   deletion is an event (`memory.forget`, `subject.erase`, `retention.purge`,
@@ -542,9 +543,9 @@ re-applies it. To keep that window small and known:
 
 A ledger row says how it is re-applied: `memory` (a record with what was derived and promoted
 from it), `retention` (a record with its derived facts), `subject`, `tenant`, and `record`: one
-stored record exactly, and no stored record it led to. `record` rows are what a deletion writes
-when a legal hold cut its cascade short (part of a subject erased, a derived fact kept), so
-that a replay takes what went then and not what the hold kept; `record-reset` is the same for
+stored record exactly, and no stored record it led to. `record` rows are what the
+forget of a record that was only queued writes, and what a deletion writes when a legal hold cut
+its cascade short (part of a subject erased, a derived fact kept), so that a replay takes what went then and not what the hold kept; `record-reset` is the same for
 a reset that leaves the caches. What is still *queued* is another matter: a replay of a
 `record` row also takes the record's own queued copy out of its proposal and removes queued
 promotions of it, so those proposals do not survive a restore.
@@ -554,13 +555,33 @@ event was kept out of [consolidation](consolidation.md#rollback) because its sum
 `rolled_back`, `forgotten` or `refused`, because the model's answer was `unusable`, or that it was
 `allowed` again, and a replay sets the same mark.
 
+Three more kinds delete nothing either, and are about deletions a [legal hold](governance.md#legal-hold)
+delays. `kept` names a record that waits for the deletion, with the request it belongs to: one a hold kept below
+an erased one, one that another erasure or retention left there, or one derived from such a record since.
+`request` is a deletion request (its row's id is the request's, not a record's) with the tenant's holds
+since it was made, reasons included; it is written when a hold first delays the request, when what it
+deleted or what is held changes, when a hold is placed or released meanwhile, when it completes, and
+when a hold it was written with is released after that. `request-count` is what such a request had
+deleted after each erasure (its row's id is the request's too).
+A replay puts the request, its count, the kept records and those holds back, so the deletion waits for the same
+holds and is then carried out; a completed one comes back with its certificate, and the restored audit
+log gets its `deletion.certificate` event again. A build from before schema version 19 refuses a ledger
+with such rows whole: restore with this version or a later one.
+
 Legal holds do not stop a replay: the ledger says what was deleted, and a hold that the backup
 brought back is no reason to bring the data back with it. The restored database has the
-holds as they were when the backup was taken, so reconcile them with your hold history before
-serving, in both directions: a hold *placed* after the backup is missing (place it again), and
-a hold *released* after the backup is active again (release it again, or it keeps exempting
-its data from retention and deletion). `memhouse hold list` shows what the database has; the
-`hold.place` and `hold.release` events in your SIEM show what happened since.
+holds as they were when the backup was taken, and those a delayed deletion may wait for (the `request`
+rows above), as they were when the ledger was exported. Reconcile all of them with your hold history
+before serving, in this order:
+
+1. Place every hold again that is missing: one *placed* after the backup can be.
+2. Only then release what is active again: a hold *released* after the backup can be, and keeps
+   exempting its data from retention and deletion.
+
+The order matters. Releasing a hold carries out at once every deletion that waited for it, and a record
+that a missing hold should keep would go with them; not serving yet does not prevent that.
+`memhouse hold list` shows what the database has; the `hold.place` and `hold.release` events in your
+SIEM show what happened since.
 
 **The restore guard.** `memhouse serve` remembers, under `MEMHOUSE_HOME/state/`, the newest
 audit event of the database it serves (written at start, every minute, and at shutdown). When
@@ -632,12 +653,20 @@ What to know before turning it on:
   tenant it asks for. To hold a reporting role to one tenant, give it a policy of its own.
 - Each narrowed statement costs one more round trip to set the session, and one when the
   connection is released.
+- **With monthly partitions** (below) the two options can be turned on in either order. The
+  policies are on the table, on every partition by its own name and on each new month's. That holds
+  also where the option is off by now, or off in the process that converts the table or makes a
+  month's partition. **Upgrading:** before this release such a process left the converted table, or
+  the month's partition, without the policies, and an upgrade alone does not add them. If the two
+  options were ever used together, start this release once with `row_level_security` on: a start
+  with the option on installs what is missing.
 - Turning the option off again leaves the policies in place; remove them with
   `ALTER TABLE … DISABLE ROW LEVEL SECURITY` on the tables above.
 
 The governance check `rls_bypass` connects directly, as a role that does not own the tables,
 and finds no row without the settings, only the tenant's and the subject's with them, a
-refused write of another tenant's row, and no way into the service scope.
+refused write of another tenant's row, and no way into the service scope. `rls_partitions` does
+the same on a partitioned table, and reads its partitions by name.
 
 ## Monthly partitions for episodic memory
 

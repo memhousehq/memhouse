@@ -177,7 +177,9 @@ pub trait IntakeQueue: Send + Sync {
     async fn prune(&self, done_older_than_secs: u64) -> anyhow::Result<u64>;
     /// Drop unfinished proposals of a subject, a tenant, or by a user, agent or source (erasure,
     /// TR-WF-01). With `ForgetScope::Record` only that record leaves its proposal (the proposal
-    /// goes when it was the last). Returns how many proposals changed.
+    /// goes when it was the last). A record that was only queued leaves a `memory` row in the
+    /// deletion ledger, in every scope but subject and tenant, whose erasure has a row of its own:
+    /// a restore must not bring the queued copy back (TR-WF-03). Returns how many proposals changed.
     async fn discard(&self, tenant: &str, scope: ForgetScope, value: &str) -> anyhow::Result<u64>;
     /// `discard` for a deletion request: an error, having dropped nothing, once the request is
     /// completed (as `Store::erase_for`), decided in the transaction that drops them.
@@ -1033,10 +1035,11 @@ pub trait Store: Send + Sync {
     }
     /// Erase for a deletion request (G39): the erasure of `delete`, `delete_subject` or
     /// `erase_tenant`, which in the same transaction adds what it removed to the request's
-    /// count and notes under the request what a legal hold kept below it. `Erase::Pending` erases
-    /// nothing once the note is gone, decided in that transaction too, and `Erase::Record` nothing
-    /// if no record with the id matches the request (it may be another one with the id the
-    /// caller found, or gone: who took it noted what was left below it). An error, having erased
+    /// count and notes under the request what a legal hold kept below it. A forget by id takes the
+    /// record out of the store's own intake queue in that transaction too. Decided there as well:
+    /// `Erase::Pending` erases nothing once the note is gone, and `Erase::Record` nothing if no
+    /// record with the id matches the request (it may be another one with the id the caller
+    /// found, or gone: who took it noted what was left below it). An error, having erased
     /// nothing, once the request is completed: what matches it now was written since, and an
     /// execution that comes late must not take it. None, having done nothing, from a store that has
     /// no such erasure: the caller then uses the plain one.

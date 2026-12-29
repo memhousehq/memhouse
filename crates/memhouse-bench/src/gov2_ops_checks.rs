@@ -3,9 +3,9 @@
 //! restore, a direct connection, partitions, anchors, the SIEM export, the evidence bundle and
 //! the detection set. See `gov2_checks` for the list.
 
-use crate::gov2_checks::{chain_of_matches, derived, engine_on, events, forget_matches, ids_of, only_postgres, raw, record, remember, same, template, words, LINK_FORMS};
+use crate::gov2_checks::{chain_of_matches, derived, engine_on, events, forget_matches, ids_of, only_postgres, raw, record, remember, same, template, words, DIM, ID, LINK_FORMS};
 use crate::governance::Scratch;
-use crate::scratch::Sql;
+use crate::scratch::{open_store_with, Sql};
 use chrono::Utc;
 use memhouse_core::config::RedactAction;
 use memhouse_core::governance::*;
@@ -156,7 +156,7 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
         problems.push(format!("the restored audit chain: broken at {broken:?} of {n}; {restores} backup.restore events (2 expected), {reapplied} deletion.reapply events (4: a record, a subject, the retention rows, the rows of exact records)"));
     }
     // An unknown kind of deletion is refused whole, not skipped.
-    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into() };
+    let unknown = LedgerEntry { at: Utc::now(), tenant: T.into(), subject: None, memory_id: None, scope: "galaxy".into(), actor: "x".into(), detail: None };
     if r.store.ledger_apply(&[unknown], "cli", T, json!({})).await.is_ok() {
         problems.push("a ledger row of an unknown kind was accepted".into());
     }
@@ -169,6 +169,341 @@ async fn restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scr
         problems,
         format!("{given} ledger rows, {} known to the backup → {} re-applied, {} records removed; 0 on the second replay", rep.known, rep.applied, rep.records_removed),
         "the restored database is refused until the ledger is re-applied; the deleted record, the erased subject and the purged rounds with their fact are gone again; the audit chain verifies",
+    )
+}
+
+/// TR-WF-03 for what is not a plain erasure of a stored record: deletions a legal hold delays, and
+/// records that were only queued.
+pub(crate) async fn restore_keeps_erasures(base: &Engine) -> Outcome {
+    let live = Scratch::create(base, "g39live").await?;
+    let mut backup = None;
+    let result = delayed_restore_scenario(base, &live, &mut backup).await;
+    let dropped_backup = match backup {
+        Some(b) => b.drop().await,
+        None => Ok(()),
+    };
+    crate::gov2_checks::with_cleanup(result, [dropped_backup, live.drop().await])
+}
+
+/// A write as it waits in the queue: nothing of it is stored yet.
+fn queued(t: &Memory, subject: &str, source: &str, content: String) -> memhouse_core::intake::Proposal {
+    let row = record(t, subject, MemoryKind::Semantic, content, 0, |m| m.source = source.into());
+    memhouse_core::intake::Proposal {
+        id: Uuid::now_v7(),
+        tenant: T.into(),
+        subject: subject.into(),
+        actor: "bench".into(),
+        user: None,
+        source: source.into(),
+        op: memhouse_core::intake::Op::Remember,
+        entry: memhouse_core::intake::Entry::Commit,
+        records: vec![memhouse_core::intake::PendingRecord {
+            content_hash: row.content_hash,
+            memory: row.memory,
+            redactions: vec![],
+            focus: None,
+            structured: None,
+            code_refs: vec![],
+            refs_inherited: false,
+            refs_from: None,
+            chars: None,
+        }],
+        session_id: None,
+        enqueued_at: Utc::now(),
+    }
+}
+
+async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Option<Scratch>) -> Outcome {
+    let mut problems = vec![];
+    let e = engine_on(base, &live.url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+    // Two chains of promotions, each with its last record under a matter of its own.
+    let chain = |n: usize, subject: &str| {
+        let top = record(&t, subject, MemoryKind::Episodic, words("dr", n), 0, |m| m.source = format!("dr-import-{n}"));
+        let mid = record(&t, subject, MemoryKind::Semantic, words("dr", n + 1), 0, |m| m.metadata = from(top.memory.id));
+        let low = record(&t, subject, MemoryKind::Procedural, words("dr", n + 2), 0, |m| (m.source, m.metadata) = (format!("dr-matter-{n}"), from(mid.memory.id)));
+        [top, mid, low]
+    };
+    let (open, closed) = (chain(0, "dr:open"), chain(10, "dr:closed"));
+    let ids = |c: &[NewMemory; 3]| [c[0].memory.id, c[1].memory.id, c[2].memory.id];
+    let ([_, _, open_low], [closed_top, ..]) = (ids(&open), ids(&closed));
+    e.store.insert(&open).await?;
+    e.store.insert(&closed).await?;
+    // The same in a tenant that has no other deletion.
+    let (late, cut, handed) = ("dr-late", "dr-cut", "dr-handed");
+    let chain_of = |tenant: &str, n: usize| {
+        chain(n, "dr:alone").map(|mut m| {
+            m.memory.tenant = tenant.into();
+            m
+        })
+    };
+    let (of_late, of_cut, of_handed) = (chain_of(late, 20), chain_of(cut, 30), chain_of(handed, 40));
+    for c in [&of_late, &of_cut, &of_handed] {
+        e.store.insert(c).await?;
+    }
+    let by_id = queued(&t, "dr:queue", "dr-app", words("dr-queued", 0));
+    let by_source = queued(&t, "dr:queue", "dr-queue-import", words("dr-queued", 1));
+    let by_subject = queued(&t, "dr:queue-subject", "dr-app", words("dr-queued", 2));
+    let mut by_user = queued(&t, "dr:queue", "dr-app", words("dr-queued", 3));
+    by_user.user = Some("dr-user".into());
+    by_user.records[0].memory.scope.user = Some("dr-user".into());
+    let mut by_agent = queued(&t, "dr:queue", "dr-app", words("dr-queued", 4));
+    by_agent.records[0].memory.scope.agent = Some("dr-agent".into());
+    let mut by_tenant = queued(&t, "dr:queue", "dr-app", words("dr-queued", 5));
+    by_tenant.tenant = "dr-tenant".into();
+    by_tenant.records[0].memory.tenant = "dr-tenant".into();
+    let stays = queued(&t, "dr:queue", "dr-app", words("dr-queued", 6));
+    let writes = [&by_id, &by_source, &by_subject, &by_user, &by_agent, &by_tenant, &stays];
+    let queue_of = writes.map(|p| (p.tenant.clone(), p.records[0].memory.id));
+    let by_id_record = queue_of[0].1;
+    for p in writes {
+        e.intake.enqueue(p).await?;
+    }
+
+    // And a queued promotion of a record that a hold will keep.
+    let promoter = "dr-promoter";
+    let mut kept = record(&t, "dr:promoter", MemoryKind::Episodic, words("dr", 50), 0, |m| m.source = "dr-matter-50".into());
+    kept.memory.tenant = promoter.into();
+    let mut promotion = queued(&t, "dr:promoter", "dr-app", words("dr-queued", 7));
+    promotion.tenant = promoter.into();
+    promotion.records[0].memory.tenant = promoter.into();
+    promotion.records[0].memory.metadata = from(kept.memory.id);
+    let (kept_id, promotion_id) = (kept.memory.id, promotion.records[0].memory.id);
+    // (An import can bring a record that names the queued one as its source.)
+    let mut above = record(&t, "dr:promoter", MemoryKind::Semantic, words("dr", 51), 0, |m| {
+        m.source = "dr-matter-50".into();
+        m.metadata = from(promotion_id);
+    });
+    above.memory.tenant = promoter.into();
+    let above_id = above.memory.id;
+    e.store.insert(&[kept, above]).await?;
+    e.intake.enqueue(&promotion).await?;
+
+    // A record that retention took before the backup, and left what was promoted from it: one
+    // stored, with a fact derived from that one, and one still queued.
+    let left = "dr-left";
+    let mut old = record(&t, "dr:left", MemoryKind::Episodic, words("dr", 62), 40, |_| {});
+    old.memory.tenant = left.into();
+    let went = old.memory.id;
+    let of_left = |n: usize, metadata: serde_json::Value| {
+        let mut m = record(&t, "dr:left", MemoryKind::Semantic, words("dr", n), 0, |m| m.metadata = metadata);
+        m.memory.tenant = left.into();
+        m
+    };
+    let below = of_left(60, from(went));
+    let fact = of_left(61, json!({ "source_ids": [below.memory.id.to_string()] }));
+    let mut waiting = queued(&t, "dr:left", "dr-app", words("dr-queued", 8));
+    waiting.tenant = left.into();
+    waiting.records[0].memory.tenant = left.into();
+    waiting.records[0].memory.metadata = from(went);
+    let (below_id, fact_id, waiting_id) = (below.memory.id, fact.memory.id, waiting.records[0].memory.id);
+    e.store.insert(&[old, below, fact]).await?;
+    e.intake.enqueue(&waiting).await?;
+    e.store.purge_older_than(left, MemoryKind::Episodic, 30).await?;
+    if e.store.get(left, went).await?.is_some() || e.intake.pending(left, waiting_id).await?.is_none() {
+        problems.push("retention did not take the old record alone, without the queued promotion of it".into());
+    }
+
+    // The backup knows none of the holds, the requests or the deletions that follow.
+    *backup = Some(live.copy("bk").await?);
+    let backup = backup.as_ref().expect("made");
+
+    // One deletion waits for its hold, and for another that is placed later.
+    let first = e.hold_place(T, "source", "dr-matter-0", "matter 2026-51", "counsel").await?;
+    let waits = e.forget_by(ForgetRequest { source: Some("dr-import-0".into()), actor: Some("dpo".into()), ..Default::default() }).await?;
+    let second = e.hold_place(T, "subject", "dr:open", "matter 2026-52", "counsel").await?;
+    // The other is finished: its last record is reached only through what went before it.
+    let short = e.hold_place(T, "source", "dr-matter-10", "matter 2026-53", "counsel").await?;
+    let finished = e.forget_by(ForgetRequest { id: Some(closed_top), actor: Some("dpo".into()), ..Default::default() }).await?;
+    e.hold_release(T, short.id, "counsel").await?;
+    let (Some(waits_id), Some(finished_id)) = (waits.deletion_id, finished.deletion_id) else { anyhow::bail!("a forget answered without a deletion id") };
+    if (waits.deleted, waits.held, finished.deleted, finished.held) != (1, 1, 1, 1) || !ids_of(&e, "dr:closed").await?.is_empty() {
+        problems.push(format!("on the live database: ({}, {}) and ({}, {}) deleted and held ((1, 1) twice expected)", waits.deleted, waits.held, finished.deleted, finished.held));
+    }
+    // A hold that did not delay a deletion but was there meanwhile is released after its end.
+    let delays = e.hold_place(late, "source", "dr-matter-20", "matter 2026-54", "counsel").await?;
+    let outlives = e.hold_place(late, "subject", "dr:elsewhere", "matter 2026-55", "counsel").await?;
+    let ended = e.forget_by(ForgetRequest { tenant: Some(late.into()), id: Some(of_late[0].memory.id), actor: Some("dpo".into()), ..Default::default() }).await?;
+    e.hold_release(late, delays.id, "counsel").await?;
+    let Some(ended_id) = ended.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    if (ended.held, e.deletion(late, ended_id).await?.status) != (1, DeletionStatus::Completed) {
+        problems.push("a deletion delayed by one of two holds did not end with that hold".into());
+    }
+    e.hold_release(late, outlives.id, "counsel").await?;
+    // Two deletions whose process dies early: one right after the first erasure, which left a held
+    // record; one before it, and another erasure then takes what it matches and leaves the held one.
+    let started = |tenant: &str, scope: ForgetScope, value: String| DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: tenant.into(),
+        scope,
+        value,
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::minutes(30),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    let mut interrupted = vec![];
+    for (tenant, n, records) in [(cut, 30, &of_cut), (handed, 40, &of_handed)] {
+        let hold = e.hold_place(tenant, "source", &format!("dr-matter-{n}"), "matter 2026-56", "counsel").await?;
+        let d = started(tenant, ForgetScope::Source, format!("dr-import-{n}"));
+        e.store.deletion_put(&d).await?;
+        let top = records[0].memory.id;
+        if tenant == cut {
+            let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+            e.store.erase_for(tenant, Erase::Record(top), "dpo", &step).await?;
+        } else {
+            e.store.delete(tenant, top, "another").await?;
+        }
+        interrupted.push((tenant, d.id, hold.id, records[2].memory.id));
+    }
+    // A forget by id of a record under a hold takes the queued promotion of it, and leaves the record.
+    e.hold_place(promoter, "source", "dr-matter-50", "matter 2026-57", "counsel").await?;
+    e.forget_by(ForgetRequest { tenant: Some(promoter.into()), id: Some(kept_id), actor: Some("dpo".into()), ..Default::default() }).await?;
+    if e.intake.pending(promoter, promotion_id).await?.is_some() {
+        problems.push("the queued promotion of a forgotten record under a hold is still queued".into());
+    }
+    // A deletion of the record that is gone takes both promotions, and not the fact.
+    e.store.delete(left, went, "dpo").await?;
+    let live_left = (e.store.get(left, below_id).await?.is_some(), e.intake.pending(left, waiting_id).await?.is_some(), e.store.get(left, fact_id).await?.is_some());
+    // All queued writes but one are forgotten before they are stored: one by its id, where the
+    // process dies right after, and one by each other scope.
+    let died = started(T, ForgetScope::Record, by_id_record.to_string());
+    e.store.deletion_put(&died).await?;
+    let step = DeletionStep { request: died.id, scope: died.scope, value: &died.value };
+    e.store.erase_for(T, Erase::Record(by_id_record), "dpo", &step).await?;
+    e.resume_deletions(T).await?;
+    let certified = e.deletion(T, died.id).await?.certificate.map(|c| (c.verified, c.records_deleted));
+    if certified != Some((true, 1)) {
+        problems.push(format!("a queued record forgotten by id, the process stopped after it: certificate {certified:?} ((true, 1) expected)"));
+    }
+    let by = || ForgetRequest { actor: Some("dpo".into()), ..Default::default() };
+    for forget in [
+        ForgetRequest { source: Some("dr-queue-import".into()), ..by() },
+        ForgetRequest { subject: Some("dr:queue-subject".into()), ..by() },
+        ForgetRequest { user: Some("dr-user".into()), ..by() },
+        ForgetRequest { agent: Some("dr-agent".into()), ..by() },
+        ForgetRequest { tenant: Some("dr-tenant".into()), all: true, confirm: Some("dr-tenant".into()), ..by() },
+    ] {
+        e.forget_by(forget).await?;
+    }
+    let ledger = e.store.ledger_export().await?;
+
+    let r = engine_on(base, &backup.url, PgOptions::default(), |_| {}).await?;
+    r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
+    let again = r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
+    // One record noted under two requests at one time: two rows, not one row given twice.
+    let twin = |request: Uuid| LedgerEntry {
+        at: ledger[0].at,
+        tenant: T.into(),
+        subject: Some("dr:open".into()),
+        memory_id: Some(open_low),
+        scope: LEDGER_KEPT.into(),
+        actor: "deletion".into(),
+        detail: Some(json!({ "request": request, "root": open_low })),
+    };
+    let twins = [twin(Uuid::new_v4()), twin(Uuid::new_v4())];
+    let (first_time, second_time) = (r.store.ledger_apply(&twins, "cli", T, json!({})).await?.applied, r.store.ledger_apply(&twins, "cli", T, json!({})).await?.applied);
+    if (first_time, second_time) != (2, 0) {
+        problems.push(format!("one record noted under two requests at one time: {first_time} rows applied, then {second_time} (2, then 0)"));
+    }
+    let promoted = (r.intake.pending(promoter, promotion_id).await?.is_some(), r.store.get(promoter, kept_id).await?.is_some(), r.store.get(promoter, above_id).await?.is_some());
+    if promoted != (false, true, true) {
+        problems.push(format!(
+            "after the restore, the queued promotion of a forgotten record under a hold, the record, and a held record promoted from the queued one are there: {promoted:?} ((false, true, true) expected)"
+        ));
+    }
+    let same_left = (r.store.get(left, below_id).await?.is_some(), r.intake.pending(left, waiting_id).await?.is_some(), r.store.get(left, fact_id).await?.is_some());
+    if (live_left, same_left) != ((false, false, true), (false, false, true)) {
+        problems.push(format!(
+            "a deletion of a record that had gone: its stored promotion, its queued one and a fact of the stored one are there {live_left:?}, after the restore {same_left:?} ((false, false, true) twice expected)"
+        ));
+    }
+    // The queue: what was forgotten is gone from it, the last write is still there.
+    let mut in_queue = vec![];
+    for (tenant, id) in &queue_of {
+        in_queue.push(r.intake.pending(tenant, *id).await?.is_some());
+    }
+    if in_queue != [false, false, false, false, false, false, true] {
+        problems.push(format!("after the restore, in the queue (forgotten by id, source, subject, user, agent and tenant, untouched): {in_queue:?}, expected only the last"));
+    }
+    // A retention pass changes nothing: both holds are there, also the one placed later.
+    r.retention_run(Default::default()).await?;
+    let left = (ids_of(&r, "dr:open").await?, ids_of(&r, "dr:closed").await?.len());
+    let state = r.deletion(T, waits_id).await?;
+    let mut keeps = r.deletion_pending(T, waits_id, 10).await?.iter().flat_map(|p| p.holds.clone()).collect::<Vec<_>>();
+    keeps.sort();
+    let mut both = vec![first.id, second.id];
+    both.sort();
+    if left != (HashSet::from([open_low]), 0) || again.applied != 0 || (state.status, state.deleted, state.held) != (DeletionStatus::Held, 1, 1) || keeps != both {
+        problems.push(format!(
+            "after the restore: {} records of the delayed deletion left (the held one), {} of the finished one (0); the delayed one is {:?} with {} deleted and {} held (held, 1, 1) by {} holds (2); a second replay applied {} rows (0)",
+            left.0.len(),
+            left.1,
+            state.status,
+            state.deleted,
+            state.held,
+            keeps.len(),
+            again.applied
+        ));
+    }
+    // The finished one is known with its certificate, which the restored chain carries.
+    let done = r.deletion(T, finished_id).await?;
+    let checked = match &done.certificate {
+        Some(c) => Some((c.records_deleted, r.certificate_check(T, c).await?)),
+        None => None,
+    };
+    if checked != Some((1, (true, true))) || r.store.legal_hold_get(T, short.id).await?.is_none_or(|h| h.active()) {
+        problems.push(format!(
+            "after the restore the finished deletion is {:?} with (records, (hash, in the chain)) {checked:?}, expected (1, (true, true)), and its hold released",
+            done.status
+        ));
+    }
+    let active = r.store.legal_holds(late, true).await?.len();
+    if active != 0 || r.store.legal_hold_get(late, outlives.id).await?.is_none() {
+        problems.push(format!("after the restore {active} holds are active again that were released, one of them after the deletion had ended (0 expected, and that one known)"));
+    }
+    // The interrupted ones wait there for their holds too, and then count every record they took.
+    for (tenant, id, hold, low) in interrupted {
+        r.resume_deletions(tenant).await?;
+        let waits: Vec<Uuid> = r.deletion_pending(tenant, id, 10).await?.iter().map(|p| p.memory_id).collect();
+        let status = r.deletion(tenant, id).await?.status;
+        r.hold_release(tenant, hold, "counsel").await?;
+        let done = r.deletion(tenant, id).await?.certificate.map(|c| (c.verified, c.records_deleted));
+        // (Of a deletion by source: the record that matched, if it took that one, and the noted one.)
+        let counted = if tenant == cut { 2 } else { 1 };
+        if waits != [low] || status != DeletionStatus::Held || done != Some((true, counted)) || !r.list(Some(tenant.into()), None, None, 10, 0, true).await?.is_empty() {
+            problems.push(format!("{tenant}: an interrupted deletion is {status:?} after the restore with {} records noted (held, 1), certificate {done:?} after the release ((true, {counted}) expected)", waits.len()));
+        }
+    }
+    // The holds are released in the restored database: the deletion is carried out there.
+    r.hold_release(T, first.id, "counsel").await?;
+    let still = ids_of(&r, "dr:open").await?.len();
+    r.hold_release(T, second.id, "counsel").await?;
+    let done = r.deletion(T, waits_id).await?;
+    let gone = ids_of(&r, "dr:open").await?.is_empty();
+    let certified = done.certificate.as_ref().map(|c| (c.verified, c.records_deleted));
+    if still != 1 || !gone || certified != Some((true, 2)) {
+        problems.push(format!(
+            "the holds released in the restored database: {still} left after the first (1), all gone after the second: {gone}, certificate {certified:?} ((true, 2) expected)"
+        ));
+    }
+    let (n, broken) = r.store.audit_verify().await?;
+    if broken.is_some() {
+        problems.push(format!("the restored audit chain is broken at {broken:?} of {n}"));
+    }
+    verdict(
+        problems,
+        format!(
+            "{} ledger rows re-applied: 6 of 7 queued writes gone, 1 delayed deletion held by 2 holds and finished after their release, 1 finished deletion with its certificate",
+            ledger.len()
+        ),
+        "no queued record that was forgotten comes back; a deletion a hold delays waits in the restored database for the same holds, and is then carried out and certified",
     )
 }
 
@@ -186,6 +521,68 @@ async fn waits_for_a_lock<F: std::future::Future + Unpin>(watch: &mut sqlx::PgCo
         }
     }
     Ok(false)
+}
+
+/// A replay takes the row of a request it brings before the tenant's guard, as an erasure for that request
+/// does, and each guard once: also for two tenants that have the same one.
+pub(crate) async fn a_replay_takes_locks_in_one_order(e: &Engine, url: &str, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let (mut other, mut watch) = (sqlx::PgConnection::connect(url).await?, sqlx::PgConnection::connect(url).await?);
+    let twins = "SELECT min(t), max(t) FROM (SELECT 'twin-' || i AS t FROM generate_series(1, 400000) AS i) AS n GROUP BY hashtext(t) HAVING count(*) > 1 ORDER BY 1 LIMIT 1";
+    let (one, two): (String, String) = sqlx::query_as(twins).fetch_one(&mut watch).await?;
+    let request = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: two.clone(),
+        scope: ForgetScope::Source,
+        value: "twins".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&request).await?;
+    let row = |tenant: &str, id: Uuid, scope: &str, detail: Option<serde_json::Value>| LedgerEntry {
+        at: Utc::now(),
+        tenant: tenant.into(),
+        subject: None,
+        memory_id: Some(id),
+        scope: scope.into(),
+        actor: "dpo".into(),
+        detail,
+    };
+    for held_is_the_row in [true, false] {
+        let of_request = Some(serde_json::to_value(RequestRow { request: request.clone(), holds: vec![] })?);
+        let ledger = [row(&one, Uuid::new_v4(), "memory", None), row(&two, request.id, LEDGER_REQUEST, of_request)];
+        let mut tx = other.begin().await?;
+        let (what, waits_at) = if held_is_the_row {
+            sqlx::query("SELECT 1 FROM mh_deletion_request WHERE id = $1 FOR NO KEY UPDATE").bind(request.id).execute(&mut *tx).await?;
+            ("the request's row", "mh_deletion_request")
+        } else {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(&two).execute(&mut *tx).await?;
+            ("a guard two tenants have", "pg_advisory_xact_lock")
+        };
+        let replay = e.store.ledger_apply(&ledger, "cli", T, json!({}));
+        tokio::pin!(replay);
+        let waited = waits_for_a_lock(&mut watch, waits_at, &mut replay).await?;
+        // What it has of the guard while it waits: nothing, or whoever it waits for could not go on.
+        let has =
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid::int8 = 7270005 AND objid::int8 = hashtext($1)::int8 & 4294967295 AND granted AND pid <> $2";
+        let mine: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await?;
+        let guards: i64 = sqlx::query_scalar(has).bind(&two).bind(mine).fetch_one(&mut watch).await?;
+        tx.commit().await?;
+        let applied = if waited { replay.await?.applied } else { 0 };
+        if !waited || guards != 0 || applied != 2 {
+            problems.push(format!(
+                "a replay that needs {what}, which another transaction has: it waited {waited}, with {guards} guards in its hands (0), and applied {applied} rows (2)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Postgres runs an erasure for a request and its completion on two connections. Whichever comes
@@ -671,6 +1068,10 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
         }
     }
     e.store.insert(&others).await?;
+    // A ledger row that says a hold kept the record is no erasure of it.
+    let kept_row = "INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor, detail) VALUES ($1, 'listed', $2, 'kept', 'bench', $3)";
+    let kept_detail = json!({ "request": Uuid::new_v4(), "root": Uuid::new_v4() });
+    sqlx::query(kept_row).bind(T).bind(near_id).bind(&kept_detail).execute(&mut c).await?;
     // Written before the upgrade: the trigger for later ones was not there.
     let list = "INSERT INTO mh_meta (key, value) VALUES ($1, $2)";
     sqlx::query("ALTER TABLE mh_meta DISABLE TRIGGER mh_deletion_kept_list").execute(&mut c).await?;
@@ -778,6 +1179,7 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
     let reused = record(t, "listed-late", MemoryKind::Semantic, words("listed", 19), 0, |m| m.metadata = from(later_id));
     let (promoted_id, reused_id) = (later.memory.id, reused.memory.id);
     e.store.insert(&[late, later, reused]).await?;
+    sqlx::query(kept_row).bind(T).bind(late_id).bind(&kept_detail).execute(&mut c).await?;
     let mut tx = c.begin().await?;
     let ids = json!([late_id, promoted_id, reused_id, Uuid::new_v4()]).to_string();
     sqlx::query(list).bind(format!("state.deletion.kept.{T}.{late_root}")).bind(ids).execute(&mut *tx).await?;
@@ -818,14 +1220,143 @@ pub(crate) async fn kept_lists_are_taken_over(e: &Engine, url: &str, t: &Memory,
 pub(crate) async fn rls_bypass(base: &Engine) -> Outcome {
     only_postgres(base, "row-level security is a feature of the Postgres store; a Lite database is one file with one writer, opened by the service alone")?;
     let scratch = Scratch::create(base, "g22rls").await?;
-    let result = rls_scenario(base, &scratch.url).await;
+    let result = rls_scenario(base, &scratch.url, PgOptions { row_level_security: true, episodic_partitions: false }).await;
     scratch.drop().await?;
     result
 }
 
-async fn rls_scenario(base: &Engine, url: &str) -> Outcome {
+/// TR-DB-03 with TR-DB-04: the policies on a memory table that is partitioned by month.
+pub(crate) async fn rls_partitions(base: &Engine) -> Outcome {
+    only_postgres(base, "row-level security and monthly partitions are features of the Postgres store")?;
+    let order = Scratch::create(base, "g39order").await?;
+    let result = secured_partitions(base, &order.url).await;
+    crate::gov2_checks::with_cleanup(result, [order.drop().await])
+}
+
+/// Reads tables as a role that does not own them, on a connection of its own. A login that may
+/// create no role reads them itself, without the service scope, if the policies bind it.
+async fn probe(url: &str, tenant: &str, tables: &[String], bypass: bool) -> anyhow::Result<(Vec<(i64, i64)>, bool)> {
     use sqlx::Connection;
-    let options = PgOptions { row_level_security: true, episodic_partitions: false };
+    let mut c = sqlx::PgConnection::connect(url).await?;
+    let role = format!("mh_probe_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let other_role = match sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE {role} NOLOGIN"))).execute(&mut c).await {
+        Ok(_) => true,
+        Err(e) if bypass => anyhow::bail!("this login bypasses the policies and can create no role that they bind: {e}"),
+        Err(_) => false,
+    };
+    let read = async {
+        if other_role {
+            let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT {role} TO CURRENT_USER"))).execute(&mut c).await;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role}; SET ROLE {role}"))).execute(&mut c).await?;
+        }
+        // The service scope is the owner's: another role that names it gets nothing by it.
+        let scope = if other_role { "service" } else { "" };
+        sqlx::query("SELECT set_config('memhouse.scope', $1, false), set_config('memhouse.tenant', $2, false)").bind(scope).bind(tenant).execute(&mut c).await?;
+        let mut out = vec![];
+        for t in tables {
+            out.push(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT count(*), count(*) FILTER (WHERE tenant <> $1) FROM {t}"))).bind(tenant).fetch_one(&mut c).await?);
+        }
+        anyhow::Ok(out)
+    }
+    .await;
+    // The role must not outlive the reading, whatever came of it.
+    let dropped = match other_role {
+        true => sqlx::raw_sql(sqlx::AssertSqlSafe(format!("RESET ROLE; DROP OWNED BY {role}; DROP ROLE {role}"))).execute(&mut c).await.map(|_| ()),
+        false => Ok(()),
+    };
+    let _ = c.close().await;
+    let read = read?;
+    dropped.map_err(|e| anyhow::anyhow!("the probe role {role} could not be dropped: {e}"))?;
+    Ok((read, other_role))
+}
+
+async fn secured_partitions(base: &Engine, url: &str) -> Outcome {
+    let mut problems = vec![];
+    let e = engine_on(base, url, PgOptions { row_level_security: true, episodic_partitions: false }, |_| {}).await?;
+    let t = template(&e).await?;
+    let bypass = e.store.rls_status().await?.unwrap_or_default()["service_role_bypasses"] == true;
+    let rounds = |n: usize, tenant: &str, age: i64| -> Vec<NewMemory> {
+        (0..2).map(|i| record(&t, "rlsp:rounds", MemoryKind::Episodic, words(&format!("rlsp-{tenant}"), n + i), age, |m| m.tenant = tenant.into())).collect()
+    };
+    e.store.insert(&rounds(0, T, 0)).await?;
+    e.store.insert(&rounds(0, "other", 0)).await?;
+    drop(e);
+
+    // The table is converted, and the first partitions are made, by a process whose own option for
+    // the policies is off: they stay in place, so they must hold there too. (A login the policies
+    // bind reads nothing without the option, so there the process has it, and this part shows
+    // nothing about a process without it.)
+    let e = engine_on(base, url, PgOptions { row_level_security: !bypass, episodic_partitions: true }, |_| {}).await?;
+    // One month with rows of both tenants, one with this tenant's alone.
+    e.store.insert(&rounds(2, T, 70)).await?;
+    e.store.insert(&rounds(2, "other", 70)).await?;
+    e.store.insert(&rounds(4, T, 140)).await?;
+    let mut tables = vec!["mh_memory".to_string(), "mh_memory_rest".to_string()];
+    tables.extend(e.store.episodic_partitions().await?.unwrap_or_default());
+    if tables.len() != 4 {
+        problems.push(format!("rounds of two months are in {} partitions (2 expected)", tables.len() - 2));
+    }
+    let mut other_role = true;
+    // The template record is in the table too.
+    for (tenant, want) in [("", [0, 0, 0, 0]), (T, [7, 3, 2, 2]), ("other", [4, 2, 0, 2])] {
+        let got;
+        (got, other_role) = probe(url, tenant, &tables, bypass).await?;
+        if got.iter().map(|g| g.0).ne(want) || got.iter().any(|g| g.1 != 0) {
+            problems.push(format!("a direct connection for tenant {tenant:?} read {got:?} (rows, of another tenant) of {tables:?}; {want:?} and 0 expected"));
+        }
+    }
+    drop(e);
+
+    // Both options on: nothing is missing, and retention drops the month that is this tenant's
+    // alone and leaves the other tenant's rows in the month they share.
+    let both = PgOptions { row_level_security: true, episodic_partitions: true };
+    let e = engine_on(base, url, both, |_| {}).await?;
+    let status = e.store.rls_status().await?.unwrap_or_default();
+    if status["enabled_on_every_memory_table"] != true {
+        problems.push(format!("the policies are not on every memory table and partition: {}", status["tables"]));
+    }
+    let pass = e.store.purge(T, &PurgeSpec::older_than(MemoryKind::Episodic, 30)).await?;
+    let months = e.store.episodic_partitions().await?.unwrap_or_default();
+    let (left, _) = probe(url, "other", &["mh_memory".to_string()], bypass).await?;
+    if (pass.partitions_dropped, pass.records, months.len()) != (1, 4, 1) || left != [(4, 0)] {
+        problems.push(format!(
+            "retention under the policies: {} partitions dropped (1), {} records removed (4), {} partitions left (1), the other tenant has {left:?} (4 rows)",
+            pass.partitions_dropped,
+            pass.records,
+            months.len()
+        ));
+    }
+    drop(e);
+
+    // Everything `rls_bypass` asks of a plain table, of a partitioned one: a service the policies
+    // bind writes to partitions, makes them and drops them.
+    let whole = Scratch::create(base, "g39both").await?;
+    let result = async {
+        // The first start, which installs the policies, needs no more than one connection.
+        let first = open_store_with(&whole.url, 1, both).await?;
+        first.migrate(DIM, ID).await.map_err(|e| anyhow::anyhow!("a first start with a pool of one connection: {e:#}"))?;
+        drop(first);
+        rls_scenario(base, &whole.url, both).await
+    }
+    .await;
+    let (works, summary, detail) = crate::gov2_checks::with_cleanup(result, [whole.drop().await])?;
+    if !works {
+        problems.push(format!("the scenario of rls_bypass on a partitioned table: {detail}"));
+    }
+    let as_whom = match (bypass, other_role) {
+        (true, _) => "by a process without the option",
+        (false, true) => "by a process with the option (this login needs it)",
+        (false, false) => "by a process with the option (this login needs it, and reads as itself: it can create no other role)",
+    };
+    verdict(
+        problems,
+        format!("converted {as_whom}, with the policies on: 0 rows read without a tenant from the table and its {} partitions, each tenant only its own; 1 month dropped, the shared one kept; on a partitioned table, {summary}", tables.len() - 1),
+        &detail,
+    )
+}
+
+async fn rls_scenario(base: &Engine, url: &str, options: PgOptions) -> Outcome {
+    use sqlx::Connection;
     let e = engine_on(base, url, options, |_| {}).await?;
     let other = engine_on(base, url, options, |c| c.memory.tenant = "other".into()).await?;
     let mut problems = vec![];
