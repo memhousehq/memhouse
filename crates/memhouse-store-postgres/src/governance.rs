@@ -1099,17 +1099,19 @@ impl PgStore {
 
     /// The ledger rows of a deletion that `delete_in` carried out: one `memory` row, which a
     /// replay re-applies with the cascade, or, when a legal hold kept a dependent, a `record`
-    /// row for each id that went, which a replay re-applies exactly. Where the record itself had
-    /// gone earlier, each id that went gets a `memory` row of its own: what led from the record to
-    /// it may have gone with that earlier deletion, and a replay would no longer find the way.
+    /// row for each id that went, which a replay re-applies exactly. So too where the record itself
+    /// had gone earlier: what led from it to them may have gone with that deletion, and a cascade
+    /// from one of them would take what this one left. The record has its row there as well: its
+    /// queued promotions went, and a replay finds them by its id (TR-WF-03).
     pub(crate) async fn ledger_deleted(&self, tx: &mut PgConnection, tenant: &str, id: Uuid, d: &Deleted, actor: &str) -> anyhow::Result<()> {
         if d.kept_held || !d.ids.contains(&id) {
-            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, $5, $3 FROM unnest($4::uuid[]) AS t(i)")
+            let itself = Some(id).filter(|id| !d.ids.contains(id));
+            let ids: Vec<Uuid> = itself.into_iter().chain(d.ids.iter().copied()).collect();
+            sqlx::query("INSERT INTO mh_deletion_ledger (tenant, subject, memory_id, scope, actor) SELECT $1, $2, i, 'record', $3 FROM unnest($4::uuid[]) AS t(i)")
                 .bind(tenant)
                 .bind(&d.subject)
                 .bind(actor)
-                .bind(&d.ids)
-                .bind(if d.kept_held { "record" } else { "memory" })
+                .bind(&ids)
                 .execute(&mut *tx)
                 .await?;
         } else {

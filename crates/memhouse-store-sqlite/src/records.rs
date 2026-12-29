@@ -255,16 +255,17 @@ pub(crate) fn drop_jobs(c: &Connection, jobs: &[(i64, Option<String>)], purge: b
 /// The ledger rows of a single deletion (`delete_with`).
 pub(crate) fn ledger_deleted(c: &Connection, tenant: &str, id: Uuid, subject: &str, gone: &[Uuid], kept_held: bool, actor: &str) -> anyhow::Result<()> {
     // One `memory` row, which a replay re-applies with the cascade; or, when a legal hold
-    // kept a dependent, a `record` row for each id that went, re-applied exactly. Where the
-    // record itself had gone earlier, each id that went gets a `memory` row of its own: what led
-    // from the record to it may have gone with that deletion, and a replay would not find the way.
+    // kept a dependent, a `record` row for each id that went, re-applied exactly. So too where the
+    // record itself had gone earlier: what led from it to them may have gone with that deletion,
+    // and a cascade from one of them would take what this one left. The record has its row there as
+    // well: its queued promotions went, and a replay finds them by its id (TR-WF-03).
     let at = now();
     if kept_held || !gone.contains(&id) {
-        for g in gone {
+        for g in Some(&id).filter(|id| !gone.contains(id)).into_iter().chain(gone) {
             exec(
                 c,
-                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
-                params![at, tenant, subject, g.to_string(), actor, if kept_held { "record" } else { "memory" }],
+                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) VALUES (?1, ?2, ?3, ?4, 'record', ?5)",
+                params![at, tenant, subject, g.to_string(), actor],
             )?;
         }
     } else {
