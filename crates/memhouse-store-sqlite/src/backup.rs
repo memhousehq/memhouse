@@ -28,7 +28,7 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 pub const SNAPSHOT_FILE: &str = "memhouse.db";
 pub const LEDGER_FILE: &str = "deletion-ledger.jsonl";
 
-use memhouse_core::governance::{KeptRow, LEDGER_KEPT, LEDGER_REQUEST};
+use memhouse_core::governance::{CountRow, KeptRow, LEDGER_COUNT, LEDGER_KEPT, LEDGER_REQUEST};
 pub use memhouse_core::governance::{LedgerEntry, Reapplied};
 
 /// What identifies a ledger row: the same deletion is applied once, whoever carries it.
@@ -281,6 +281,16 @@ impl SqliteStore {
                     )?;
                     0
                 }
+                LEDGER_COUNT => {
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without its request", e.scope, e.at.to_rfc3339()))?;
+                    let CountRow { deleted } = e.detail_as()?;
+                    exec(
+                        &tx,
+                        "UPDATE mh_deletion_request SET deleted = max(deleted, ?3) WHERE tenant = ?1 AND id = ?2 AND status <> 'completed'",
+                        params![e.tenant, id.to_string(), deleted as i64],
+                    )?;
+                    0
+                }
                 LEDGER_REQUEST => {
                     request_holds = crate::governance::request_reapply(&tx, e)?;
                     0
@@ -334,7 +344,7 @@ impl SqliteStore {
                 // (`memory_id` of such a row is the request's.)
                 let detail = serde_json::json!({ "scope": e.scope, "request": e.memory_id, "holds": request_holds, "deleted_at": e.at, "deleted_by": e.actor, "records": 0 });
                 audit_in(&tx, actor, "deletion.reapply", &e.tenant, None, None, &detail)?;
-            } else if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
+            } else if e.scope == "retention" || e.scope == LEDGER_COUNT || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.as_str(), e.scope.as_str())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

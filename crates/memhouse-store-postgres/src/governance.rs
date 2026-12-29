@@ -15,7 +15,7 @@ use memhouse_core::governance::{
     AuditHead, Canary, CanaryReport, DeletionRequest, DeletionStatus, DeletionStep, Erase, Erasure, JobRun, LedgerEntry, LegalHold, PendingErasure, PurgeAge, PurgeOutcome,
     PurgeSpec, Reapplied, ScopeMatch, HELD_SQL, HOLDS_OF_SQL,
 };
-use memhouse_core::governance::{KeptRow, RequestRow, RequestRowWhen, LEDGER_KEPT, LEDGER_REQUEST};
+use memhouse_core::governance::{CountRow, KeptRow, RequestRow, RequestRowWhen, LEDGER_COUNT, LEDGER_KEPT, LEDGER_REQUEST};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::types::*;
 use sqlx::{PgConnection, Row};
@@ -581,6 +581,30 @@ CREATE OR REPLACE TRIGGER mh_deletion_unfinished BEFORE UPDATE ON mh_deletion_re
 pub(crate) const SCHEMA_V19_DDL: &str = r#"
 ALTER TABLE mh_deletion_ledger ADD COLUMN IF NOT EXISTS detail jsonb;
 CREATE INDEX IF NOT EXISTS mh_deletion_ledger_request_idx ON mh_deletion_ledger (tenant, memory_id) WHERE scope = 'request';
+-- Every record noted under a request goes to the ledger with the note, whoever writes it (`note_pending`,
+-- `mh_memory_pending_ad`, `mh_memory_pending_ai`), and so does the request, if the ledger has nothing of it
+-- yet: a backup taken before knows neither. The details are a `KeptRow` and a `RequestRow`: the
+-- columns have the names of their fields. (Not a note that comes with its row, in a
+-- replay or a migration. Times that differ: a replay tells rows apart by them.)
+CREATE OR REPLACE FUNCTION mh_deletion_pending_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF coalesce(current_setting('memhouse.ledger_given', true), '') <> '' THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail)
+    SELECT clock_timestamp() + row_number() OVER () * interval '1 microsecond', n.tenant, m.subject, m.id, 'kept', 'deletion',
+           jsonb_build_object('request', n.request_id, 'root', n.root_id)
+      FROM noted n JOIN mh_memory m ON m.tenant = n.tenant AND m.id = n.memory_id;
+  INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail)
+    SELECT clock_timestamp(), r.tenant, r.id, 'request', r.actor, jsonb_build_object('request', to_jsonb(r), 'holds', (
+             SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY h.placed_at, h.id), '[]') FROM mh_legal_hold h
+              WHERE h.tenant = r.tenant AND (h.released_at IS NULL OR h.released_at >= r.requested_at)))
+      FROM mh_deletion_request r WHERE r.id IN (SELECT request_id FROM noted)
+       AND NOT EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = r.tenant AND l.memory_id = r.id AND l.scope = 'request');
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER mh_deletion_pending_ledger AFTER INSERT ON mh_deletion_pending
+  REFERENCING NEW TABLE AS noted FOR EACH STATEMENT EXECUTE FUNCTION mh_deletion_pending_ledger();
 "#;
 
 /// Whether a deleted row `m` counts for a deletion request: it matches the request's scope
@@ -1634,32 +1658,17 @@ impl PgStore {
 
     async fn note_pending(&self, tx: &mut PgConnection, tenant: &str, request: Uuid, root: Uuid, held: &[Uuid]) -> anyhow::Result<()> {
         if !held.is_empty() {
-            let noted: Vec<Uuid> = sqlx::query_scalar(
+            // (In the ledger too, by `mh_deletion_pending_ledger`.)
+            sqlx::query(
                 "INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) SELECT $1, $2, i, $3, clock_timestamp() FROM unnest($4::uuid[]) AS t(i) \
-                 ON CONFLICT (request_id, memory_id) DO NOTHING RETURNING memory_id",
+                 ON CONFLICT (request_id, memory_id) DO NOTHING",
             )
             .bind(tenant)
             .bind(request)
             .bind(root)
             .bind(held)
-            .fetch_all(&mut *tx)
-            .await?;
-            if noted.is_empty() {
-                return Ok(());
-            }
-            // In the ledger too: a backup taken before this erasure knows neither the request nor
-            // what a hold kept of it (TR-WF-03).
-            sqlx::query(
-                "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail) \
-                 SELECT clock_timestamp(), $1, m.subject, m.id, $3, 'deletion', $4 FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2)",
-            )
-            .bind(tenant)
-            .bind(&noted)
-            .bind(LEDGER_KEPT)
-            .bind(serde_json::to_value(KeptRow { request, root })?)
             .execute(&mut *tx)
             .await?;
-            self.ledger_request(tx, tenant, request, RequestRowWhen::First, None).await?;
         }
         Ok(())
     }
@@ -1858,7 +1867,24 @@ impl PgStore {
                 .bind(n as i64)
                 .execute(&mut *tx)
                 .await?;
+            self.ledger_count(tx, tenant, request).await?;
         }
+        Ok(())
+    }
+
+    /// The count of an open request that the ledger has, after an erasure added to it.
+    async fn ledger_count(&self, tx: &mut PgConnection, tenant: &str, request: Uuid) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail) \
+             SELECT clock_timestamp(), r.tenant, r.id, $3, r.actor, jsonb_build_object('deleted', r.deleted) FROM mh_deletion_request r \
+              WHERE r.tenant = $1 AND r.id = $2 AND r.status <> 'completed' \
+                AND EXISTS (SELECT 1 FROM mh_deletion_ledger l WHERE l.tenant = $1 AND l.memory_id = $2 AND l.scope = 'request')",
+        )
+        .bind(tenant)
+        .bind(request)
+        .bind(LEDGER_COUNT)
+        .execute(&mut *tx)
+        .await?;
         Ok(())
     }
 
@@ -2002,13 +2028,18 @@ impl PgStore {
 
     pub(crate) async fn deletion_add(&self, tenant: &str, id: Uuid, deleted: u64) -> anyhow::Result<Option<DeletionRequest>> {
         // A sum in the database: two executions each add their own count, neither overwrites.
+        let mut tx = self.pool.begin().await?;
         let row =
             sqlx::query("UPDATE mh_deletion_request SET deleted = CASE WHEN scope = 'record' THEN greatest(deleted, $3) ELSE deleted + $3 END, executions = executions + 1 WHERE tenant = $1 AND id = $2 AND status <> 'completed' RETURNING *")
                 .bind(tenant)
                 .bind(id)
                 .bind(deleted as i64)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+        if deleted > 0 {
+            self.ledger_count(&mut tx, tenant, id).await?;
+        }
+        tx.commit().await?;
         match row {
             Some(r) => Ok(Some(deletion_of(&r)?)),
             // Completed meanwhile (or unknown): as it is.
@@ -2206,7 +2237,8 @@ impl PgStore {
         ordered.sort_by_key(|e| e.at);
         // Refused before anything is applied: an unknown kind of deletion left out would be an erasure undone.
         let known_scope = |s: &str| {
-            ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant", LEDGER_KEPT, LEDGER_REQUEST].contains(&s) || ledger_effect(s).is_some()
+            ["memory", "retention", "record", "record-reset", "subject", "subject-reset", "tenant", LEDGER_KEPT, LEDGER_REQUEST, LEDGER_COUNT].contains(&s)
+                || ledger_effect(s).is_some()
         };
         if let Some(e) = ordered.iter().find(|e| !known_scope(&e.scope)) {
             anyhow::bail!("unknown deletion-ledger scope {:?} (row of {}); nothing was applied", e.scope, e.at.to_rfc3339());
@@ -2233,7 +2265,9 @@ impl PgStore {
                 LEDGER_KEPT => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;
                     let row: KeptRow = e.detail_as()?;
-                    // (Only of a record the backup has: a note stands for one that is there.)
+                    // (Only of a record the backup has: a note stands for one that is there. Its
+                    // ledger row is this one.)
+                    sqlx::query("SELECT set_config('memhouse.ledger_given', 'on', true)").execute(&mut *tx).await?;
                     sqlx::query(
                         "INSERT INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) \
                          SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM mh_memory WHERE tenant = $1 AND id = $3) ON CONFLICT (request_id, memory_id) DO NOTHING",
@@ -2245,6 +2279,18 @@ impl PgStore {
                     .bind(e.at)
                     .execute(&mut *tx)
                     .await?;
+                    sqlx::query("SELECT set_config('memhouse.ledger_given', '', true)").execute(&mut *tx).await?;
+                    0
+                }
+                LEDGER_COUNT => {
+                    let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without its request", e.scope, e.at.to_rfc3339()))?;
+                    let CountRow { deleted } = e.detail_as()?;
+                    sqlx::query("UPDATE mh_deletion_request SET deleted = greatest(deleted, $3) WHERE tenant = $1 AND id = $2 AND status <> 'completed'")
+                        .bind(&e.tenant)
+                        .bind(id)
+                        .bind(deleted as i64)
+                        .execute(&mut *tx)
+                        .await?;
                     0
                 }
                 LEDGER_REQUEST => {
@@ -2305,7 +2351,7 @@ impl PgStore {
                 let detail = serde_json::json!({ "scope": e.scope, "request": e.memory_id, "holds": request_holds, "deleted_at": e.at, "deleted_by": e.actor, "records": 0 });
                 let a = AuditEntry { actor: actor.into(), action: "deletion.reapply".into(), subject: None, memory_id: None, detail };
                 self.audit_in(&mut tx, &e.tenant, &a).await?;
-            } else if e.scope == "retention" || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
+            } else if e.scope == "retention" || e.scope == LEDGER_COUNT || e.scope.starts_with("record") || ledger_effect(&e.scope).is_some() {
                 let t = retention.entry((e.tenant.clone(), e.scope.clone())).or_default();
                 *t = (t.0 + 1, t.1 + removed);
             } else {

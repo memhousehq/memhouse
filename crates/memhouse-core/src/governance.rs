@@ -244,17 +244,19 @@ pub struct LedgerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_id: Option<Uuid>,
     /// `memory`, `retention`, `record`, `record-reset`, `subject`, `subject-reset`, `tenant`, or
-    /// one of [`crate::consolidation::LEDGER_SCOPES`]; or [`LEDGER_KEPT`] and [`LEDGER_REQUEST`],
-    /// which delete nothing.
+    /// one of [`crate::consolidation::LEDGER_SCOPES`]; or [`LEDGER_KEPT`], [`LEDGER_REQUEST`]
+    /// and [`LEDGER_COUNT`], which delete nothing.
     pub scope: String,
     pub actor: String,
-    /// What the row needs beside its ids (G39): a [`KeptRow`] or a [`RequestRow`], else absent.
+    /// What the row needs beside its ids (G39): a [`KeptRow`], a [`RequestRow`] or a [`CountRow`], else absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
 }
 
-/// A ledger row for a record a legal hold kept below one that was erased for a deletion request
-/// (G39): `memory_id` is the record, `detail` a [`KeptRow`]. A replay notes it under the request.
+/// A ledger row for a record noted under a deletion request (G39), by whatever noted it: a legal hold
+/// kept it below one that was erased for the request, another erasure or retention left it there, or it
+/// was derived from a noted one. `memory_id` is the record, `detail` a [`KeptRow`]. A replay notes it
+/// under the request.
 pub const LEDGER_KEPT: &str = "kept";
 
 /// A ledger row for a deletion request a legal hold delays (G39): `memory_id` is the *request's*
@@ -262,6 +264,17 @@ pub const LEDGER_KEPT: &str = "kept";
 /// hold is placed or released while it is open, when it completes, and when a hold that its rows
 /// have as active is released after that; the newest one counts.
 pub const LEDGER_REQUEST: &str = "request";
+
+/// A ledger row for the count of such a request (G39): `memory_id` is the *request's* id, `detail` a
+/// [`CountRow`]. Written with each erasure that adds to it, or a database restored from a ledger that
+/// ends there would certify fewer records than went.
+pub const LEDGER_COUNT: &str = "request-count";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountRow {
+    /// Records deleted for the request until then.
+    pub deleted: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeptRow {

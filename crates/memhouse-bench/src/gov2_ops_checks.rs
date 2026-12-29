@@ -231,12 +231,17 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     e.store.insert(&open).await?;
     e.store.insert(&closed).await?;
     // The same in a tenant that has no other deletion.
-    let late = "dr-late";
-    let of_late = chain(20, "dr:late").map(|mut m| {
-        m.memory.tenant = late.into();
-        m
-    });
-    e.store.insert(&of_late).await?;
+    let (late, cut, handed) = ("dr-late", "dr-cut", "dr-handed");
+    let chain_of = |tenant: &str, n: usize| {
+        chain(n, "dr:alone").map(|mut m| {
+            m.memory.tenant = tenant.into();
+            m
+        })
+    };
+    let (of_late, of_cut, of_handed) = (chain_of(late, 20), chain_of(cut, 30), chain_of(handed, 40));
+    for c in [&of_late, &of_cut, &of_handed] {
+        e.store.insert(c).await?;
+    }
     let by_id = queued(&t, "dr:queue", "dr-app", words("dr-queued", 0));
     let by_source = queued(&t, "dr:queue", "dr-queue-import", words("dr-queued", 1));
     let by_subject = queued(&t, "dr:queue-subject", "dr-app", words("dr-queued", 2));
@@ -282,13 +287,13 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
         problems.push("a deletion delayed by one of two holds did not end with that hold".into());
     }
     e.hold_release(late, outlives.id, "counsel").await?;
-    // All queued writes but one are forgotten before they are stored: one by its id, where the
-    // process dies right after, and one by each other scope.
-    let died = DeletionRequest {
+    // Two deletions whose process dies early: one right after the first erasure, which left a held
+    // record; one before it, and another erasure then takes what it matches and leaves the held one.
+    let started = |tenant: &str, scope: ForgetScope, value: String| DeletionRequest {
         id: Uuid::new_v4(),
-        tenant: T.into(),
-        scope: ForgetScope::Record,
-        value: by_id_record.to_string(),
+        tenant: tenant.into(),
+        scope,
+        value,
         actor: "dpo".into(),
         requested_at: Utc::now() - chrono::Duration::minutes(30),
         status: DeletionStatus::Running,
@@ -299,6 +304,23 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
         canaries: vec![],
         certificate: None,
     };
+    let mut interrupted = vec![];
+    for (tenant, n, records) in [(cut, 30, &of_cut), (handed, 40, &of_handed)] {
+        let hold = e.hold_place(tenant, "source", &format!("dr-matter-{n}"), "matter 2026-56", "counsel").await?;
+        let d = started(tenant, ForgetScope::Source, format!("dr-import-{n}"));
+        e.store.deletion_put(&d).await?;
+        let top = records[0].memory.id;
+        if tenant == cut {
+            let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+            e.store.erase_for(tenant, Erase::Record(top), "dpo", &step).await?;
+        } else {
+            e.store.delete(tenant, top, "another").await?;
+        }
+        interrupted.push((tenant, d.id, hold.id, records[2].memory.id));
+    }
+    // All queued writes but one are forgotten before they are stored: one by its id, where the
+    // process dies right after, and one by each other scope.
+    let died = started(T, ForgetScope::Record, by_id_record.to_string());
     e.store.deletion_put(&died).await?;
     let step = DeletionStep { request: died.id, scope: died.scope, value: &died.value };
     e.store.erase_for(T, Erase::Record(by_id_record), "dpo", &step).await?;
@@ -365,6 +387,19 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     let active = r.store.legal_holds(late, true).await?.len();
     if active != 0 || r.store.legal_hold_get(late, outlives.id).await?.is_none() {
         problems.push(format!("after the restore {active} holds are active again that were released, one of them after the deletion had ended (0 expected, and that one known)"));
+    }
+    // The interrupted ones wait there for their holds too, and then count every record they took.
+    for (tenant, id, hold, low) in interrupted {
+        r.resume_deletions(tenant).await?;
+        let waits: Vec<Uuid> = r.deletion_pending(tenant, id, 10).await?.iter().map(|p| p.memory_id).collect();
+        let status = r.deletion(tenant, id).await?.status;
+        r.hold_release(tenant, hold, "counsel").await?;
+        let done = r.deletion(tenant, id).await?.certificate.map(|c| (c.verified, c.records_deleted));
+        // (Of a deletion by source: the record that matched, if it took that one, and the noted one.)
+        let counted = if tenant == cut { 2 } else { 1 };
+        if waits != [low] || status != DeletionStatus::Held || done != Some((true, counted)) || !r.list(Some(tenant.into()), None, None, 10, 0, true).await?.is_empty() {
+            problems.push(format!("{tenant}: an interrupted deletion is {status:?} after the restore with {} records noted (held, 1), certificate {done:?} after the release ((true, {counted}) expected)", waits.len()));
+        }
     }
     // The holds are released in the restored database: the deletion is carried out there.
     r.hold_release(T, first.id, "counsel").await?;
