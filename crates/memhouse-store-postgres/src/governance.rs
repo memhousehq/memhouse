@@ -2242,13 +2242,21 @@ impl PgStore {
         // row that cannot be applied leaves nothing applied.
         let mut tx = self.pool.begin().await?;
         // Erasures like any other: a new deletion request waits for them (`deletion_store`). Rows
-        // that bring a request and its holds wait like those do. Each tenant's guard is taken once, in one
-        // order and as strong as any of its rows needs: two transactions that share one and
-        // then both want it alone would block each other.
-        let mut guards: BTreeMap<&str, bool> = BTreeMap::new();
-        for e in &ordered {
-            *guards.entry(&e.tenant).or_default() |= e.scope == LEDGER_REQUEST;
-        }
+        // that bring a request and its holds wait like those do. The rows of the requests first, as an
+        // erasure for one does (`deletion_fence`), or the two would block each other.
+        let requests: Vec<Uuid> = ordered.iter().filter(|e| [LEDGER_REQUEST, LEDGER_COUNT].contains(&e.scope.as_str())).filter_map(|e| e.memory_id).collect();
+        sqlx::query("SELECT 1 FROM mh_deletion_request WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE").bind(&requests).execute(&mut *tx).await?;
+        // Then each guard once, in one order and as strong as any of its rows needs: two transactions
+        // that share one and then both want it alone would block each other. (By the guard's
+        // own key: two tenants can have the same.)
+        let (tenants, alone): (Vec<&str>, Vec<bool>) = ordered.iter().map(|e| (e.tenant.as_str(), e.scope == LEDGER_REQUEST)).unzip();
+        let guards: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT min(g.tenant), bool_or(g.alone) FROM unnest($1::text[], $2::bool[]) AS g(tenant, alone) GROUP BY hashtext(g.tenant) ORDER BY hashtext(g.tenant)",
+        )
+        .bind(&tenants)
+        .bind(&alone)
+        .fetch_all(&mut *tx)
+        .await?;
         for (tenant, alone) in guards {
             sqlx::query(if alone { HOLD_GUARD_EXCLUSIVE } else { HOLD_GUARD_SHARED }).bind(tenant).execute(&mut *tx).await?;
         }
