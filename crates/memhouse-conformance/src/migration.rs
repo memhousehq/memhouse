@@ -122,6 +122,31 @@ fn proposal(subject: &str, content: &str, at: DateTime<Utc>) -> Proposal {
     }
 }
 
+/// The subject of the extraction job that was claimed and put back before the migration.
+const RELEASED: &str = "user:released";
+
+/// Finish, on a migration's target, the job its source had claimed and put back, and say what is
+/// wrong with its lag. It is measured from when the job was first due, a time that only the job's
+/// JSON holds: read in another unit, it is off by decades. The bound is a day, so it says nothing
+/// about how fast the machine is.
+pub async fn finish_released(store: &dyn Store) -> anyhow::Result<Vec<String>> {
+    const DAY: f64 = 86_400.0;
+    let mut problems = vec![];
+    let mut lag = |when: &str, secs: Option<f64>| {
+        if !secs.is_some_and(|s| (0.0..DAY).contains(&s)) {
+            problems.push(format!("a job put back before the migration, {when}: a lag of {secs:?} seconds"));
+        }
+    };
+    lag("waiting", store.enrich_status(TENANT, Some(RELEASED)).await?.oldest_pending_secs);
+    let jobs = store.enrich_claim_for(TENANT, RELEASED, 1, 60).await?;
+    anyhow::ensure!(jobs.len() == 1, "the job put back before the migration was not claimed after it");
+    lag("claimed again", store.enrich_status(TENANT, Some(RELEASED)).await?.oldest_pending_secs);
+    store.enrich_finish(jobs[0].id, jobs[0].attempts, None, &EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() }).await?;
+    let done = store.migration_dump("enrich_job", None, 1000).await?.into_iter().find(|j| j["subject"] == RELEASED).unwrap_or_default();
+    lag("finished", done["outcome"]["lag_ms"].as_f64().filter(|_| done["status"] == "done").map(|ms| ms / 1000.0));
+    Ok(problems)
+}
+
 /// Fill an empty store (already migrated to [`DIM`] and [`EMBEDDER`]) with records in every
 /// state and of every shape, and everything that surrounds them: policies and policy specs with
 /// their approvals, principals, keys, a signing key, grants, links, evaluation suites and runs,
@@ -563,6 +588,12 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
             &EnrichOutcome { facts: 1, model: "small".into(), lag_ms: 41.5, tier: "small".into(), ..Default::default() },
         )
         .await?;
+
+    // One that a worker claimed and put back: it keeps the time it was first due.
+    store.enrich_enqueue(TENANT, RELEASED, "s-4", &[successor]).await?;
+    let released = store.enrich_claim_for(TENANT, RELEASED, 1, 60).await?;
+    anyhow::ensure!(released.len() == 1, "the job to put back was not claimed");
+    store.enrich_release(released[0].id, released[0].attempts, "the model is out of reach", 0).await?;
 
     // Economics (G25, schema v15): a tenant's budget, set and then changed; its period with a
     // settled call, a lapsed reservation and one still open; meter rows and a storage sample;

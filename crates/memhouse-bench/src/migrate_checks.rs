@@ -121,6 +121,13 @@ async fn fingerprint(url: &str) -> anyhow::Result<Fingerprint> {
     kit::fingerprint(store.as_ref()).await
 }
 
+/// Finish on the target at `url` the extraction job its source had put back; what is wrong with it.
+async fn finish_released(url: &str) -> anyhow::Result<Vec<String>> {
+    let store = open_store(url, 2, kit::PREFIX).await?;
+    store.migrate(kit::DIM, kit::EMBEDDER).await?;
+    kit::finish_released(store.as_ref()).await
+}
+
 /// What a migration does not carry (the caches, the idempotency keys), as the source holds it:
 /// a migration must leave that alone too. Compared only with the same store at another time.
 async fn left_behind(url: &str) -> anyhow::Result<String> {
@@ -162,6 +169,8 @@ async fn round_trip_check(engine: &Engine) -> Outcome {
         if start.records != end.records || start.records.len() != seeded.records {
             problems.push(format!("Lite → {} → Lite is not identical by record hashes ({} records at the start, {} at the end)", name(through), start.records.len(), end.records.len()));
         }
+        // (On a target that is no longer compared with anything.)
+        problems.extend(finish_released(&b).await?.into_iter().map(|p| format!("Lite → {}: {p}", name(through))));
         said.push(format!("Lite → {} → Lite: {} records identical by hash, {} table rows, vectors identical", name(through), end.records.len(), end.tables.values().map(Vec::len).sum::<usize>()));
 
         if home == Profile::Postgres {
@@ -212,6 +221,7 @@ async fn round_trip_check(engine: &Engine) -> Outcome {
             if start.records != end.records {
                 problems.push("Standard → Lite → Standard is not identical by record hashes".into());
             }
+            problems.extend(finish_released(&e).await?.into_iter().map(|p| format!("Standard → Lite: {p}")));
             said.push(format!(
                 "Standard → Lite → Standard: {} records identical by hash; a single-precision vector was rounded to half precision once (largest change of a component {gap:.6}) and then unchanged",
                 end.records.len()

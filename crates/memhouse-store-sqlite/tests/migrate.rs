@@ -4,7 +4,7 @@
 //! other side, nothing erased comes back, and a migration that does not verify says which
 //! record and which field. The same checks run across profiles in the governance suite.
 
-use memhouse_conformance::migration::{differences, fingerprint, seed, DIM, EMBEDDER, PREFIX, TENANT};
+use memhouse_conformance::migration::{differences, fingerprint, finish_released, seed, DIM, EMBEDDER, PREFIX, TENANT};
 use memhouse_core::migrate::{self, Marker, Options, Report, TargetState, VerificationFailed, AUDIT_ACTION};
 use memhouse_core::types::*;
 use memhouse_core::{IntakeQueue, Store};
@@ -106,7 +106,8 @@ async fn everything_moves_to_another_file_by_record_hash() {
         // The extraction job the tenant's budget had put back still waits on the target, with
         // its reason (schema v15).
         let jobs = target.enrich_status(TENANT, None).await.unwrap();
-        assert_eq!((jobs.pending, jobs.deferred), (1, 1));
+        assert_eq!((jobs.pending, jobs.deferred), (2, 1));
+        assert_eq!(finish_released(&target).await.unwrap(), Vec::<String>::new());
         // So do the tenant's budget, its spend of the period and the reservation in flight.
         let start = seeded.period_start;
         let budget = target.budget_get(TENANT).await.unwrap().unwrap();
@@ -157,8 +158,8 @@ async fn a_dry_run_reports_and_changes_nothing() {
     assert_eq!(plan.source.left_behind.values().sum::<u64>(), 3);
     // Queued work is named: it moves as it is.
     let q = &plan.source.queued;
-    assert_eq!((q.intake_pending, q.intake_leased, q.intake_dead, q.enrich_pending, q.enrich_leased), (1, 0, 1, 2, 0));
-    assert!(plan.attention.iter().any(|a| !a.blocking && a.text.contains("1 queued writes and 2 enrichment jobs")), "{:?}", plan.attention);
+    assert_eq!((q.intake_pending, q.intake_leased, q.intake_dead, q.enrich_pending, q.enrich_leased), (1, 0, 1, 3, 0));
+    assert!(plan.attention.iter().any(|a| !a.blocking && a.text.contains("1 queued writes and 3 enrichment jobs")), "{:?}", plan.attention);
     drop((source, lock));
     assert_eq!(sha256_file(&a).unwrap(), bytes);
 
@@ -405,8 +406,12 @@ async fn a_completed_migration_is_complete_only_while_the_source_is_what_was_ver
 /// A queued job that fails: its row changes in place, no row is added, no audit event is written.
 fn fail_a_queued_job(file: &Path) {
     let writer = rusqlite::Connection::open(file).unwrap();
-    let n =
-        writer.execute("UPDATE mh_enrich_job SET status = 'failed', error = 'the model is down', attempts = 3 WHERE status = 'pending' AND deferred_reason IS NULL", []).unwrap();
+    let n = writer
+        .execute(
+            "UPDATE mh_enrich_job SET status = 'failed', error = 'the model is down', attempts = 3 WHERE status = 'pending' AND deferred_reason IS NULL AND outcome IS NULL",
+            [],
+        )
+        .unwrap();
     assert_eq!(n, 1);
 }
 

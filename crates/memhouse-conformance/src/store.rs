@@ -2637,13 +2637,13 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             .await,
         );
+        // A tenant of its own: the kit's has policy layers by now.
+        let gather = format!("{t}-gather");
         r.outcome(
             "enrichment_rounds_are_gathered",
             "turns that arrive one by one wait in one extraction job until it is full or its conversation is quiet; a job that is due takes no more turns, is late only from then on, and one that still waits does not hold up a later one of its subject",
             async {
-                // A tenant of its own: the kit's has policy layers by now.
-                let tenant = format!("{t}-gather");
-                let t = tenant.as_str();
+                let (tenant, t) = (gather.clone(), gather.as_str());
                 let gathering = |quiet: u64| {
                     let mut cfg = (*e.cfg).clone();
                     cfg.memory.tenant = tenant.clone();
@@ -2669,17 +2669,24 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
                 let in_order = order == [("s-a".to_string(), 2), ("s-b".to_string(), 1)];
                 // Quiet for long enough, and no worker came: the next turn starts a job of its own.
                 let (quick, late) = (gathering(2), "kit:gather-late");
+                let began = std::time::Instant::now();
                 turn(quick.clone(), late, "s-a", "We adopted a kitten.".into()).await?;
                 tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
                 turn(quick, late, "s-a", "She sleeps on the piano.".into()).await?;
+                // The two seconds of gathering are not lag, before the claim or after it: the lag
+                // is at most the time that has passed less those two, however slow the machine is
+                // (and a tenth for two clocks). The time after them is.
+                let most = || began.elapsed().as_secs_f64() - 2.0 + 0.1;
                 let st = store.enrich_status(t, Some(late)).await?;
+                let (first_lag, first_most) = (st.oldest_pending_secs.unwrap_or(-1.0), most());
                 let claimed = store.enrich_claim_for(t, late, 1, 60).await?;
-                let running = store.enrich_status(t, Some(late)).await?.oldest_pending_secs;
-                // The two seconds of gathering are not lag, before the claim or after it.
-                let short = |lag: Option<f64>| lag.is_some_and(|l| (0.0..1.9).contains(&l));
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let running = store.enrich_status(t, Some(late)).await?.oldest_pending_secs.unwrap_or(-1.0);
+                let running_most = most();
+                let late_since_due = (0.0..=first_most).contains(&first_lag) && (first_lag + 0.4..=running_most).contains(&running);
                 let closed = st.pending == 2 && claimed.len() == 1 && claimed[0].round_ids.len() == 1;
-                Ok(unless(waits && in_order && closed && short(st.oldest_pending_secs) && short(running), || {
-                    format!("waits, and is not late: {waits}; jobs claimed after a full one behind them: {order:?}; a due job is closed: {closed} ({st:?}, claimed {claimed:?}); lag once claimed: {running:?}")
+                Ok(unless(waits && in_order && closed && late_since_due, || {
+                    format!("waits, and is not late: {waits}; jobs claimed after a full one behind them: {order:?}; a due job is closed: {closed} ({st:?}, claimed {claimed:?}); lag {first_lag} (at most {first_most}), and once claimed {running} (at most {running_most})")
                 }))
             }
             .await,
@@ -2776,7 +2783,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             .await,
         );
-        for tenant in [&other, &format!("{econ}-lapse"), &format!("{econ}-free"), &format!("{econ}-wake")] {
+        for tenant in [&gather, &other, &format!("{econ}-lapse"), &format!("{econ}-free"), &format!("{econ}-wake")] {
             let _ = e
                 .forget_by(ForgetRequest {
                     tenant: Some(tenant.to_string()),

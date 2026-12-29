@@ -342,22 +342,22 @@ async fn turns_of_a_conversation_are_read_together() {
     assert_eq!(e.store.enrich_status(T, Some(S)).await.unwrap().pending, 2);
 
     // Two ingests of several rounds each, none with a time: read in the order they came.
-    let (e, chat) = start(2000, 1, 3600).await;
+    // (The clock plays no part: a turn that does not fit makes them due.)
+    let (e, chat) = start(200, 3600, 3600).await;
     for pair in [["Alder is first.", "Birch is second."], ["Cedar is third.", "Dogwood is fourth."]] {
         let messages = pair.iter().map(|t| Message { role: "user".into(), content: t.to_string(), timestamp: None, id: None }).collect();
         e.ingest(IngestRequest { subject: Some(S.into()), session_id: Some("s1".into()), messages, wait: true, ..Default::default() }).await.unwrap();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap());
+    turn(&e, "s1", format!("Elder is fifth. {}", "word ".repeat(400))).await;
     assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
     let prompt = chat.prompts.lock().unwrap()[0].clone();
     let at: Vec<_> = ["Alder", "Birch", "Cedar", "Dogwood"].iter().map(|t| prompt.find(t).unwrap()).collect();
-    assert!(at.is_sorted() && prompt.contains("[round 4]"), "{prompt}");
+    assert!(at.is_sorted() && prompt.contains("[round 4]") && !prompt.contains("Elder"), "{prompt}");
 
     // Quiet for long enough, or no waiting at all: due.
     let (e, chat) = start(2000, 1, 3600).await;
     turn(&e, "s1", "We adopted a kitten.".into()).await;
-    turn(&e, "s1", "She is called Marzipan.".into()).await;
-    assert!(!e.enrich_once_for(T, S, &spend).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert!(e.enrich_once_for(T, S, &spend).await.unwrap());
     assert_eq!(chat.prompts.lock().unwrap().len(), 1);

@@ -511,8 +511,8 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `min_user_chars` | 40 | sessions with less user text are skipped without a call |
 | `max_attempts` | 4 | retries with backoff 2^attempt seconds, then `failed` |
 | `gather_tokens` | 2000 | rounds of one conversation that arrive in several ingests wait for each other and are read in one call, up to about this many tokens. 0 = every ingest is a call of its own. Only rounds with the same scope, labels and user are read together |
-| `gather_quiet_secs` | 300 | waiting rounds are read once their conversation has been quiet for this long, or earlier: when they fill `gather_tokens`, have waited `gather_max_wait_secs`, are followed by rounds that can't be read with them, or hold up a later chunk of the same subject. Until they are read their facts are missing, while the rounds themselves are recalled at once |
-| `gather_max_wait_secs` | 1800 | no round waits longer than this for others |
+| `gather_quiet_secs` | 300 | waiting rounds are due once their conversation has been quiet for this long, or earlier: when they fill `gather_tokens`, have waited `gather_max_wait_secs`, are followed by rounds that can't be read with them, or hold up a later chunk of the same subject. Due rounds are read when a worker is free to (with `workers = 0`, one of another process). Until then their facts are missing, while the rounds themselves are recalled at once |
+| `gather_max_wait_secs` | 1800 | rounds are due after this long at the latest, even in a busy conversation |
 | `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit). A limit of the process, kept in memory; a tenant's durable budget is [`[budgets]`](#budgets) |
 | `escalate` | false | extract a session again with `[enrich.large_llm]` when its extraction confidence is below `escalate_below` |
 | `large_llm` | `openai/gpt-4o-mini` through OpenRouter, 3000 tokens | an `LlmConfig` table: the larger model of the last extraction tier |

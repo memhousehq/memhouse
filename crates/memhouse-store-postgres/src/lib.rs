@@ -3967,7 +3967,7 @@ impl Store for PgStore {
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
-               outcome = coalesce(j.outcome, jsonb_build_object('due_at', extract(epoch FROM j.run_after))), \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM j.run_after) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
@@ -4001,7 +4001,7 @@ impl Store for PgStore {
     async fn enrich_claim_for(&self, tenant: &str, subject: &str, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
-               outcome = coalesce(j.outcome, jsonb_build_object('due_at', extract(epoch FROM j.run_after))), \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM j.run_after) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
@@ -4033,11 +4033,12 @@ impl Store for PgStore {
 
     async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
         // The lag is measured in the database so it is not skewed by the worker's clock, and from
-        // when the job was first due (kept by its first claim): gathering rounds is not lag.
+        // when the job was first due (kept by its first claim): gathering rounds is not lag. That
+        // time is in microseconds, as the SQLite store keeps it: a migration copies it as it is.
         sqlx::query(
             // The keys recorded when the answers were cached stand (there may be more than this one).
             "UPDATE mh_enrich_job SET status = 'done', finished_at = now(), locked_until = NULL, cache_key = coalesce(cache_key, $2), \
-             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb((extract(epoch FROM now()) - coalesce((outcome->>'due_at')::numeric, extract(epoch FROM enqueued_at))) * 1000)) \
+             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb((extract(epoch FROM now()) - coalesce((outcome->>'due_at')::numeric / 1000000, extract(epoch FROM enqueued_at))) * 1000)) \
              WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
@@ -4094,7 +4095,7 @@ impl Store for PgStore {
         // their job is due it is late from then on.
         let oldest: Option<f64> = sqlx::query_scalar(
             "SELECT (extract(epoch FROM now()) - min(CASE WHEN status = 'pending' AND attempts = 0 AND error IS NULL AND outcome IS NULL THEN extract(epoch FROM run_after) \
-               ELSE coalesce((outcome->>'due_at')::numeric, extract(epoch FROM enqueued_at)) END))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
+               ELSE coalesce((outcome->>'due_at')::numeric / 1000000, extract(epoch FROM enqueued_at)) END))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
              AND NOT (status = 'pending' AND attempts = 0 AND error IS NULL AND run_after > now())",
         )
         .bind(tenant)
