@@ -565,8 +565,12 @@ path from 0.x data other than export and import.
     it names, also when a hold delays what lies below it to a later pass (it counted one per pass).
   - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, and
     `IntakeQueue::discard_for`, each with a default that keeps the earlier behaviour.
-  - The governance suite has 129 checks (124 apply on Lite): `held_descendant` and `deletion_count` are
-    new.
+  - A restore keeps such deletions too (schema version 19): the deletion ledger carries a delayed request
+    with the holds it may wait for, and what they keep; and a record that was forgotten while it was only
+    queued no longer comes back with a backup taken before that. An older build refuses a ledger with the
+    new rows.
+  - The governance suite has 130 checks (125 apply on Lite): `held_descendant`, `deletion_count` and
+    `restore_keeps_erasures` are new.
 - Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
   have done with the tenant's recent writes and recalls, before it is approved. The open source build
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not
