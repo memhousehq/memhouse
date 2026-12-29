@@ -406,7 +406,7 @@ impl PgStore {
             } else {
                 sqlx::query("DELETE FROM mh_consolidation WHERE tenant = $1 AND summary_id = $2").bind(tenant).bind(id).execute(&mut *tx).await?;
             }
-            let Some(mut deleted) = self.delete_in(&mut tx, tenant, id, true, true).await? else { continue };
+            let Some(mut deleted) = self.delete_step(&mut tx, tenant, id, true, true, None, false).await? else { continue };
             // Exact rows: a replay after a restore removes these records and marks nothing. The
             // events of a rejected one have ledger rows of their own.
             deleted.kept_held = true;
@@ -433,7 +433,7 @@ impl PgStore {
             return Ok(Rollback::Held);
         }
         mark(&mut tx, tenant, id, KeepOut::RolledBack, Some(by), true).await?;
-        let Some(deleted) = self.delete_in(&mut tx, tenant, id, true, true).await? else { return Ok(Rollback::Held) };
+        let Some(deleted) = self.delete_step(&mut tx, tenant, id, true, true, None, false).await? else { return Ok(Rollback::Held) };
         self.ledger_deleted(&mut tx, tenant, id, &deleted, by).await?;
         let mut detail = audit.detail.clone();
         detail["source_ids"] = serde_json::json!(sources);

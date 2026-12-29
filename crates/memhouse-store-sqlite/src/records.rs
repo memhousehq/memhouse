@@ -2,11 +2,13 @@
 //! Writing and removing records inside a transaction the caller commits: one path for
 //! `insert`, `import_records` and `apply_intake`, and one cascade for every kind of deletion.
 
+use crate::governance::counts_for;
 use crate::util::*;
 use crate::vector::{to_bits, to_half};
 use crate::SqliteStore;
 use chrono::{DateTime, SubsecRound, Utc};
 use memhouse_core::format::RecordLine;
+use memhouse_core::governance::DeletionStep;
 use memhouse_core::types::*;
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
@@ -90,20 +92,128 @@ pub(crate) fn write_rows_of<'a>(lines: &'a [RecordLine], records: &'a [NewMemory
     lines.iter().zip(records).map(|(r, n)| WriteRow { r, embedding: n.embedding.as_deref(), alt: n.alt.as_ref().map(|(_, v)| v.as_slice()) }).collect()
 }
 
-/// The ids in one of the metadata lists a deletion follows (`source_ids`, `promoted_from`).
+/// The ids in one of the metadata links a deletion follows (`source_ids`, `promoted_from`): a list, the
+/// keys of an object or one string, as on Postgres (`mh_memory_links`).
 /// An id is indexed in the form a deletion looks it up by (`Uuid`'s lower-case text), however
 /// the metadata spells it.
-fn listed(metadata: &serde_json::Value, key: &str) -> Vec<String> {
+pub(crate) fn listed(metadata: &serde_json::Value, key: &str) -> Vec<String> {
     let canonical = |s: &str| Uuid::parse_str(s).map_or_else(|_| s.to_string(), |u| u.to_string());
-    metadata.get(key).and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(canonical)).collect()
+    match metadata.get(key) {
+        Some(serde_json::Value::Array(names)) => names.iter().filter_map(|v| v.as_str().map(canonical)).collect(),
+        Some(serde_json::Value::Object(names)) => names.keys().map(|k| canonical(k)).collect(),
+        Some(serde_json::Value::String(name)) => vec![canonical(name)],
+        _ => vec![],
+    }
 }
 
 /// Index the sources a record's metadata names (see `mh_source_ref`).
 pub(crate) fn index_sources(c: &Connection, tenant: &str, id: &str, metadata: &serde_json::Value) -> anyhow::Result<()> {
+    write_links(c, tenant, id, metadata)?;
+    inherit_notes(c, tenant, id)
+}
+
+pub(crate) fn write_links(c: &Connection, tenant: &str, id: &str, metadata: &serde_json::Value) -> anyhow::Result<()> {
     for (key, via) in [("source_ids", "source"), ("promoted_from", "promoted")] {
         for source in listed(metadata, key) {
             exec(c, "INSERT OR IGNORE INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, ?2, ?3, ?4)", params![id, tenant, source, via])?;
         }
+    }
+    Ok(())
+}
+
+/// What a step of a deletion goes on to from a record.
+#[derive(Clone, Copy)]
+pub(crate) struct Below {
+    /// What was derived from it (`source_ids`).
+    pub facts: bool,
+    /// What was promoted from it (`promoted_from`).
+    pub promotions: bool,
+    /// What an earlier erasure of it left under a legal hold (`mh_deletion_kept`). As on Postgres only
+    /// in the first step, and only of a forget that names the id: a record that goes for another reason
+    /// may have the id of the erased one by now, and what was kept below the first is not below it.
+    pub kept: bool,
+}
+
+/// `Below` over the alias `m`: `?1` is the tenant, `?2` a JSON list of ids, `?3` to `?5` the fields.
+const BELOW_SQL: &str = "(m.id IN (SELECT r.memory_id FROM mh_source_ref r WHERE r.tenant = ?1 AND r.source_id IN (SELECT value FROM json_each(?2)) \
+       AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted'))) \
+    OR (?5 AND m.id IN (SELECT k.memory_id FROM mh_deletion_kept k WHERE k.tenant = ?1 AND k.root_id IN (SELECT value FROM json_each(?2)) AND k.undecided = 0)))";
+
+/// What is derived or promoted from a noted record comes under the same notes, whoever writes it, and
+/// with it what names it already (an import brings records in any order). Another erasure may take the
+/// noted record while a hold keeps the new one: the note goes with its record, and the request would
+/// then be completed with the new one still there (GOV-09).
+fn inherit_notes(c: &Connection, tenant: &str, id: &str) -> anyhow::Result<()> {
+    let noted = first(
+        c,
+        "SELECT EXISTS (SELECT 1 FROM mh_source_ref r JOIN mh_deletion_pending p ON p.memory_id = r.source_id AND p.tenant = r.tenant WHERE r.memory_id = ?1 AND r.tenant = ?2) \
+             OR EXISTS (SELECT 1 FROM mh_source_ref r JOIN mh_deletion_kept k ON k.memory_id = r.source_id AND k.tenant = r.tenant WHERE r.memory_id = ?1 AND r.tenant = ?2 AND r.via = 'promoted')",
+        [id, tenant],
+        |r| Ok(r.get::<_, bool>(0)?),
+    )?;
+    if noted != Some(true) {
+        return Ok(());
+    }
+    let below = |promoted: &str| {
+        format!(
+            "WITH RECURSIVE below(id) AS (SELECT ?1 UNION SELECT r.memory_id FROM below b JOIN mh_source_ref r ON r.tenant = ?2 AND r.source_id = b.id {promoted}), \
+             named(id) AS (SELECT DISTINCT r.source_id FROM mh_source_ref r WHERE r.memory_id = ?1 AND r.tenant = ?2 {promoted})"
+        )
+    };
+    exec(
+        c,
+        &format!(
+            "{} INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) \
+             SELECT p.tenant, p.request_id, b.id, p.root_id, p.noted_at FROM below b JOIN named n JOIN mh_deletion_pending p ON p.memory_id = n.id AND p.tenant = ?2 WHERE p.memory_id <> b.id",
+            below("")
+        ),
+        [id, tenant],
+    )?;
+    exec(
+        c,
+        &format!(
+            "{} INSERT INTO mh_deletion_kept (tenant, root_id, memory_id, undecided) \
+             SELECT k.tenant, k.root_id, b.id, k.undecided FROM below b JOIN named n JOIN mh_deletion_kept k ON k.memory_id = n.id AND k.tenant = ?2 \
+              WHERE k.memory_id <> b.id AND k.root_id <> b.id \
+             ON CONFLICT (root_id, memory_id) DO UPDATE SET undecided = min(undecided, excluded.undecided)",
+            below("AND r.via = 'promoted'")
+        ),
+        [id, tenant],
+    )?;
+    Ok(())
+}
+
+/// Before the records `ids` go: the open requests that noted one of them, or that match one and wait for
+/// its hold, are handed what a deletion of it would reach below it (GOV-09). Another erasure or retention may take a record that such a request waits for, and
+/// what led from the request to what is left goes with it: the request would be completed with that
+/// still there. Not for `erasing`, the request the records go for, which notes what it leaves itself.
+/// (A trigger on Postgres, `mh_memory_pending_ad`. What goes too in the end loses its notes with it.)
+pub(crate) fn hand_on(c: &Connection, tenant: &str, ids: &str, erasing: Option<Uuid>) -> anyhow::Result<()> {
+    let erasing = erasing.map(|r| r.to_string());
+    let open = "SELECT 1 FROM mh_deletion_request WHERE tenant = ?1 AND status <> 'completed' AND id IS NOT ?2";
+    if first(c, open, params![tenant, erasing], |_| Ok(()))?.is_some() {
+        let matched: String = [ForgetScope::Record, ForgetScope::User, ForgetScope::Agent, ForgetScope::Source, ForgetScope::Untrusted]
+            .iter()
+            // (An erasure of a subject or of the tenant takes what matches it, and nothing below that.)
+            .map(|s| {
+                let cond = if *s == ForgetScope::Record { "m.id = lower(d.value)".to_string() } else { crate::governance::scope_condition(*s).replace("?2", "d.value") };
+                format!(" OR (d.scope = '{}' AND {cond})", s.as_str())
+            })
+            .collect();
+        exec(
+            c,
+            &format!(
+                "WITH RECURSIVE claim(request_id, id, root_id, noted_at) AS ( \
+                   SELECT p.request_id, p.memory_id, p.root_id, p.noted_at FROM mh_deletion_pending p WHERE p.tenant = ?1 AND p.memory_id IN (SELECT value FROM json_each(?2)) \
+                   UNION SELECT d.id, m.id, m.id, ?4 FROM mh_deletion_request d JOIN mh_memory m ON m.tenant = d.tenant \
+                     WHERE d.tenant = ?1 AND d.status <> 'completed' AND m.id IN (SELECT value FROM json_each(?2)) AND (0{matched})), \
+                 below(request_id, id, root_id, noted_at, facts) AS ( \
+                   SELECT request_id, id, root_id, noted_at, 1 FROM claim WHERE request_id IS NOT ?3 \
+                   UNION SELECT b.request_id, r.memory_id, b.root_id, b.noted_at, 0 FROM below b JOIN mh_source_ref r ON r.tenant = ?1 AND r.source_id = b.id AND (b.facts OR r.via = 'promoted')) \
+                 INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) SELECT ?1, request_id, id, root_id, noted_at FROM below WHERE NOT facts"
+            ),
+            params![tenant, ids, erasing, now()],
+        )?;
     }
     Ok(())
 }
@@ -141,6 +251,18 @@ pub(crate) fn ledger_deleted(c: &Connection, tenant: &str, id: Uuid, subject: &s
         )?;
     }
     Ok(())
+}
+
+/// What `delete_with` removed.
+pub(crate) struct Gone {
+    pub subject: String,
+    /// The ids that went: the record, if it was still there, and its dependents.
+    pub ids: Vec<Uuid>,
+    /// A dependent stayed because a legal hold matches it, or one that was kept below an earlier record
+    /// with this id was not followed: a replay re-applies what went record by record.
+    pub kept_held: bool,
+    /// How many of them count for the deletion request it was made for; 0 without one.
+    pub counted: u64,
 }
 
 impl SqliteStore {
@@ -272,28 +394,40 @@ impl SqliteStore {
 
     /// Delete the records that name any of `sources` in their metadata, with their cached
     /// vectors: derived facts (`source_ids`) when `facts`, and promotions (`promoted_from`)
-    /// when `promotions`. Returns the ids deleted.
-    pub(crate) fn delete_dependents(&self, c: &Connection, tenant: &str, sources: &[Uuid], facts: bool, promotions: bool, respect_holds: bool) -> anyhow::Result<Vec<Uuid>> {
+    /// when `promotions`. Returns the ids deleted, and how many count for the request `step`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_dependents(
+        &self,
+        c: &Connection,
+        tenant: &str,
+        sources: &[Uuid],
+        below: Below,
+        respect_holds: bool,
+        step: Option<&DeletionStep<'_>>,
+    ) -> anyhow::Result<(Vec<Uuid>, Vec<Uuid>)> {
         // With `respect_holds`, a dependent an active legal hold matches stays (GOV-09).
         let found = rows(
             c,
             &format!(
-                "SELECT DISTINCT m.id, m.content, m.alt_hash, m.metadata FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id \
-                 WHERE r.tenant = ?1 AND m.tenant = ?1 AND r.source_id IN (SELECT value FROM json_each(?2)) \
-                   AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted')) AND (NOT ?5 OR NOT {})",
+                "SELECT m.id, m.content, m.alt_hash, m.metadata FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} AND (NOT ?6 OR NOT {})",
                 memhouse_core::governance::HELD_SQL
             ),
-            params![tenant, ids_json(sources), facts, promotions, respect_holds],
+            params![tenant, ids_json(sources), below.facts, below.promotions, below.kept, respect_holds],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?)),
         )?;
         let mut ids = Vec::with_capacity(found.len());
+        let mut owed = vec![];
+        hand_on(c, tenant, &serde_json::Value::from(found.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string(), step.map(|s| s.request))?;
         for (id, content, alt_hash, metadata) in &found {
+            if counts_for(c, tenant, id, step)? {
+                owed.push(uuid_of(id)?);
+            }
             exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
             // Both cached vectors, as a direct deletion drops them.
             self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
             ids.push(uuid_of(id)?);
         }
-        Ok(ids)
+        Ok((ids, owed))
     }
 
     /// Delete one record with everything derived from it (see `Store::delete`), inside the
@@ -303,20 +437,16 @@ impl SqliteStore {
     /// already still has its remaining dependents removed (a deletion a hold interrupted is
     /// finished this way). Returns the record's subject and how many records went.
     pub(crate) fn delete_in(&self, c: &Connection, tenant: &str, id: Uuid, promotions: bool, respect_holds: bool) -> anyhow::Result<Option<(String, u64)>> {
-        Ok(self.delete_with(c, tenant, id, promotions, respect_holds)?.map(|(subject, ids, _)| (subject, ids.len() as u64)))
+        Ok(self.delete_with(c, tenant, id, promotions, respect_holds, None, true)?.map(|g| (g.subject, g.ids.len() as u64)))
     }
 
     /// The records that name any of `sources` and are under a legal hold (and so stay when
     /// they are deleted with regard to holds).
-    fn held_dependents(&self, c: &Connection, tenant: &str, sources: &[Uuid], facts: bool, promotions: bool) -> anyhow::Result<Vec<Uuid>> {
+    fn held_dependents(&self, c: &Connection, tenant: &str, sources: &[Uuid], below: Below) -> anyhow::Result<Vec<Uuid>> {
         rows(
             c,
-            &format!(
-                "SELECT DISTINCT m.id FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id WHERE r.tenant = ?1 AND m.tenant = ?1 \
-                 AND r.source_id IN (SELECT value FROM json_each(?2)) AND ((?3 AND r.via = 'source') OR (?4 AND r.via = 'promoted')) AND {}",
-                memhouse_core::governance::HELD_SQL
-            ),
-            params![tenant, ids_json(sources), facts, promotions],
+            &format!("SELECT m.id FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} AND {}", memhouse_core::governance::HELD_SQL),
+            params![tenant, ids_json(sources), below.facts, below.promotions, below.kept],
             |r| Ok(r.get::<_, String>(0)?),
         )?
         .iter()
@@ -334,6 +464,7 @@ impl SqliteStore {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))
         })?;
         let Some((subject, content, alt_hash, metadata)) = row else { return Ok(0) };
+        hand_on(c, tenant, &ids_json(&[id]), None)?;
         exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
         if purge_cache {
             self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
@@ -350,8 +481,21 @@ impl SqliteStore {
         Ok(1)
     }
 
-    /// `delete_in`, saying which ids went and whether a held dependent stayed.
-    pub(crate) fn delete_with(&self, c: &Connection, tenant: &str, id: Uuid, promotions: bool, respect_holds: bool) -> anyhow::Result<Option<(String, Vec<Uuid>, bool)>> {
+    /// `delete_in`, saying which ids went and whether a held dependent stayed. For a deletion
+    /// request (`step`, G39) it says how many of them count for it, and notes under it what a
+    /// hold kept below them.
+    /// `by_id` says that the forget names the record (see `Below::kept`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_with(
+        &self,
+        c: &Connection,
+        tenant: &str,
+        id: Uuid,
+        promotions: bool,
+        respect_holds: bool,
+        step: Option<&DeletionStep<'_>>,
+        by_id: bool,
+    ) -> anyhow::Result<Option<Gone>> {
         let ids = id.to_string();
         let row = first(
             c,
@@ -360,6 +504,7 @@ impl SqliteStore {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, bool>(3)?, r.get::<_, String>(4)?)),
         )?;
         let mut gone = vec![];
+        let mut counted = 0;
         let mut subject = None;
         match row {
             Some((_, _, _, true, _)) if respect_holds => return Ok(None),
@@ -368,6 +513,8 @@ impl SqliteStore {
                     // Only a replay of the ledger passes the holds by.
                     crate::consolidation::forgotten(c, tenant, id, !respect_holds)?;
                 }
+                counted += counts_for(c, tenant, &ids, step)? as u64;
+                hand_on(c, tenant, &ids_json(&[id]), step.map(|s| s.request))?;
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, ids.as_str()])?;
                 // Also drop the cached embeddings of this content (every representation goes, TR-WF-01).
                 self.purge_vectors(c, [(content.as_str(), metadata.as_str())], alt_hash.as_deref())?;
@@ -379,19 +526,25 @@ impl SqliteStore {
         // Facts derived from this record and records promoted from it (MEM-05) go with it, and
         // so does everything promoted from those in turn (a note promoted to a fact, the fact to
         // a procedure), with their cached vectors.
+        let first_step = Below { facts: true, promotions, kept: by_id && promotions };
+        let further = Below { facts: false, promotions: true, kept: false };
+        // One that the request asked for itself, and that goes here as a promotion of another, is followed
+        // like this one, with its facts: once it has gone, nothing else leads to them.
+        let of_owed = Below { facts: true, ..further };
+        let mut past_promotions = false;
         if subject.is_none() {
             subject = first(
                 c,
-                "SELECT m.subject FROM mh_source_ref r JOIN mh_memory m ON m.id = r.memory_id WHERE r.tenant = ?1 AND m.tenant = ?1 AND r.source_id = ?2 \
-                 AND (r.via = 'source' OR (?3 AND r.via = 'promoted')) LIMIT 1",
-                params![tenant, ids, promotions],
+                &format!("SELECT m.subject FROM mh_memory m WHERE m.tenant = ?1 AND {BELOW_SQL} LIMIT 1"),
+                params![tenant, ids_json(&[id]), first_step.facts, first_step.promotions, first_step.kept],
                 |r| Ok(r.get::<_, String>(0)?),
             )?;
         }
         let Some(subject) = subject else { return Ok(None) };
-        let mut held = if respect_holds { self.held_dependents(c, tenant, &[id], true, promotions)? } else { vec![] };
-        let mut kept_held = !held.is_empty();
-        let mut level = self.delete_dependents(c, tenant, &[id], true, promotions, respect_holds)?;
+        let mut held = if respect_holds { self.held_dependents(c, tenant, &[id], first_step)? } else { vec![] };
+        let mut kept: std::collections::BTreeSet<Uuid> = held.iter().copied().collect();
+        let (mut level, mut owed) = self.delete_dependents(c, tenant, &[id], first_step, respect_holds, step)?;
+        counted += owed.len() as u64;
         let mut seen: std::collections::HashSet<Uuid> = std::collections::HashSet::from([id]);
         loop {
             gone.extend(level.iter().copied());
@@ -402,18 +555,53 @@ impl SqliteStore {
             if frontier.is_empty() || !promotions {
                 break;
             }
-            held = if respect_holds { self.held_dependents(c, tenant, &frontier, false, true)? } else { vec![] };
+            let (asked, rest): (Vec<Uuid>, Vec<Uuid>) = frontier.into_iter().partition(|u| owed.contains(u));
+            held = vec![];
+            for (from, below) in [(&asked, of_owed), (&rest, further)] {
+                if respect_holds && !from.is_empty() {
+                    held.extend(self.held_dependents(c, tenant, from, below)?);
+                }
+            }
             // A record a hold keeps further down may lose its parents here, and with them
             // every link that leads to it from this record. It is linked to this record
             // itself, so that the deletion reaches it once its hold is released (GOV-09).
-            for kept in &held {
-                kept_held = true;
-                exec(c, "INSERT OR IGNORE INTO mh_source_ref (memory_id, tenant, source_id, via) VALUES (?1, ?2, ?3, 'promoted')", params![kept.to_string(), tenant, ids])?;
+            kept.extend(held.iter().copied());
+            (level, owed) = (vec![], vec![]);
+            for (from, below) in [(&asked, of_owed), (&rest, further)] {
+                if from.is_empty() {
+                    continue;
+                }
+                let (next, of_these) = self.delete_dependents(c, tenant, from, below, respect_holds, step)?;
+                past_promotions |= below.facts && !next.is_empty();
+                level.extend(next);
+                owed.extend(of_these);
             }
-            level = self.delete_dependents(c, tenant, &frontier, false, true, respect_holds)?;
+            counted += owed.len() as u64;
+        }
+        // Also those that name this record themselves: what is promoted from one of them later has no
+        // other way to it (`inherit_notes`).
+        for below in &kept {
+            // Found by its links just now, so there is nothing left to decide.
+            exec(c, "DELETE FROM mh_deletion_kept WHERE root_id = ?1 AND memory_id = ?2 AND undecided <> 0", params![ids, below.to_string()])?;
+            exec(c, "INSERT OR IGNORE INTO mh_deletion_kept (tenant, root_id, memory_id) VALUES (?1, ?2, ?3)", params![tenant, ids, below.to_string()])?;
+        }
+        if let Some(step) = step {
+            // By any forget, not only one by id: what a hold keeps here may match the request
+            // by no field of its own, and with this record goes what led to it (GOV-09). Also when
+            // nothing goes this time: an earlier version erased the record and noted nothing.
+            for below in &kept {
+                exec(
+                    c,
+                    "INSERT OR IGNORE INTO mh_deletion_pending (tenant, request_id, memory_id, root_id, noted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![tenant, step.request.to_string(), below.to_string(), ids, now()],
+                )?;
+            }
         }
         if gone.is_empty() {
             return Ok(None);
+        }
+        if step.is_some_and(|s| s.scope == ForgetScope::Record) {
+            counted = 1;
         }
         if promotions {
             // Promotions of this record, or of anything that went with it, that are still queued
@@ -430,7 +618,9 @@ impl SqliteStore {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         drop_jobs(c, &jobs, true)?;
-        Ok(Some((subject, gone, kept_held)))
+        // A replay of the ledger could not tell either: it re-applies this one record by record.
+        let not_followed = !by_id && first(c, "SELECT 1 FROM mh_deletion_kept WHERE tenant = ?1 AND root_id = ?2", [tenant, ids.as_str()], |_| Ok(()))?.is_some();
+        Ok(Some(Gone { subject, ids: gone, kept_held: !kept.is_empty() || not_followed || past_promotions, counted }))
     }
 
     /// Erase a subject (see `Store::delete_subject`), inside the caller's transaction. Records
@@ -452,6 +642,8 @@ impl SqliteStore {
                 self.purge_vectors(c, free.iter().map(|f| (f.1.as_str(), f.3.as_str())), free.iter().filter_map(|f| f.2.as_deref()))?;
             }
             let at = now();
+            let id_list = serde_json::Value::from(free.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string();
+            hand_on(c, tenant, &id_list, None)?;
             for (id, ..) in &free {
                 exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND id = ?2", [tenant, id.as_str()])?;
                 exec(
@@ -462,7 +654,6 @@ impl SqliteStore {
                     params![at, tenant, subject, id, actor, if purge_cache { "record" } else { "record-reset" }],
                 )?;
             }
-            let id_list = serde_json::Value::from(free.iter().map(|f| f.0.clone()).collect::<Vec<_>>()).to_string();
             let jobs = rows(
                 c,
                 "SELECT j.id, j.cache_key FROM mh_enrich_job j WHERE j.tenant = ?1 AND j.subject = ?2 \
@@ -494,6 +685,8 @@ impl SqliteStore {
             })?;
             self.purge_vectors(c, held.iter().map(|(t, _, m)| (t.as_str(), m.as_str())), held.iter().filter_map(|(_, h, _)| h.as_deref()))?;
         }
+        let going = rows(c, "SELECT id FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject], |r| Ok(r.get::<_, String>(0)?))?;
+        hand_on(c, tenant, &serde_json::Value::from(going).to_string(), None)?;
         let n = exec(c, "DELETE FROM mh_memory WHERE tenant = ?1 AND subject = ?2", params![tenant, subject])?;
         // Links held by the subject and links to it from others, and remembered responses.
         exec(c, "DELETE FROM mh_link WHERE tenant = ?1 AND (subject = ?2 OR linked_subject = ?2)", params![tenant, subject])?;
@@ -547,6 +740,9 @@ impl SqliteStore {
             "mh_budget_period",
             "mh_tenant_budget",
             "mh_consolidation",
+            // Notes of what a hold kept below an erased record: none is left to reach.
+            "mh_deletion_pending",
+            "mh_deletion_kept",
         ] {
             exec(c, &format!("DELETE FROM {table} WHERE tenant = ?1"), [tenant])?;
         }

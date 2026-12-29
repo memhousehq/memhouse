@@ -454,11 +454,11 @@ memhouse bench run --dataset locomo --qa --enrich --llm-base-url https://openrou
   --answer-model openai/gpt-4o-mini --judge-model openai/gpt-4o-mini --answer-prompt 3 --enrich-max-cost-usd 0.3 --max-cost-usd 2
 ```
 
-**Do summaries of old memories hurt?** With `--consolidate` a run asks every question twice: as
-usual, and again once every stored round counts as old and
+**What do summaries of old memories do to answers?** With `--consolidate` a run asks every question
+twice: as usual, and again once every stored round counts as old and
 [consolidation](consolidation.md) has summarised it. The report puts both side by side, with the
 questions that were answered right only without, and only with, summaries. The answers are paid
-for twice, and the summaries count against `--max-cost-usd` too. For LoCoMo that is about $1.60:
+for twice, and the summaries count against `--max-cost-usd` too. For LoCoMo that is about $1.80:
 
 ```bash
 memhouse bench run --dataset locomo --qa --enrich --consolidate --llm-base-url https://openrouter.ai/api/v1 \
@@ -480,11 +480,43 @@ price: `--answer-price` and `--judge-price` set one, for a provider that reports
 ends with an error first lets the other conversations stop at their next step and removes
 all of them, unless `--keep` is given; it names any that the store failed to remove.
 
-**What summaries do to answers is not measured yet.** The one paid run (LoCoMo, 24 December 2026,
-all 1,540 questions, $1.47) had an error that has been corrected since: it dropped the summaries
-together with the extracted facts before the answer model was called, so both of its rounds were
-answered without them. None of its figures are given here, and it has no directory in
-`bench-results/`. The run that replaces it will have both.
+**Result: more questions are answered right with summaries, from a longer context.** One paid run
+on LoCoMo (28 December 2026, all 1,540 questions, `gpt-4o-mini` answering and judging,
+`qwen3.7-flash` summarising, $1.79;
+`bench-results/20261227-230012-a80751_locomo`). The answer model was given a summary for every
+question. In brackets: 95% ranges.
+
+| | Without summaries | With summaries |
+|---|---|---|
+| Answers judged right | 83.8% [81.9, 85.5] | **88.1%** [86.4, 89.7] |
+| … single-hop (841) | 87.9% | 94.4% |
+| … multi-hop (282) | 81.9% | 84.4% |
+| … temporal (321) | 79.4% | 80.4% |
+| … open-domain (96) | 67.7% | 68.8% |
+| Session recall_all@5 / @10 | 79.8% / 87.2% | 80.9% / 88.2% |
+| Round recall_all@5 / @10 | 58.9% / 66.7% | 54.8% / 64.6% |
+| Round NDCG@10 | 63.0% | 57.2% |
+| Prompt tokens per question | 2,796 | 3,623 |
+
+The paired change is +4.3 points [+2.8, +5.9]: 110 questions were right only with summaries, 44
+only without. How to read it:
+
+- **It does not separate the summaries from the longer context.** With them the answer model read
+  about 30% more. A comparison at equal prompt length was not made.
+- The gain is mostly in single-hop questions. The other types changed little and were not tested
+  one by one.
+- Round-level ranking gets worse: a summary takes a place among the rounds and counts there as a
+  miss.
+- It is one run with one model. The range covers the choice of questions, not the variation from
+  run to run. It treats the questions as independent, though they come from only 10 conversations.
+- 315 summaries cover the 5,573 rounds that could be summarised; 24 were refused, and 309 rounds
+  stayed without one. No call failed.
+- The column without summaries is the LoCoMo score at the top of this page. The build (506ccfb) was
+  that of pull request 89 before its review;
+  [what the review changed](#why-the-locomo-score-was-measured-again) was not scored again.
+
+An earlier paid run (24 December 2026, $1.47) is not used: an error, corrected since, kept the
+summaries from the answer model.
 
 **Which extra excerpts help a count or a list?** A question such as "how many weddings did I
 attend" goes wrong when one instance is missing from the context. With `--evidence` a run
@@ -964,7 +996,7 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 127 checks on Postgres (122 apply to Lite).
+`memhouse bench run --suite governance` runs 129 checks on Postgres (124 apply to Lite).
 A change is merged only when all of them pass in CI, with the real embedding model on both databases.
 [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),
