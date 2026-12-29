@@ -43,7 +43,7 @@ Run `20261227-230012-a80751` · 2026-12-27 23:00 UTC · 2880 s wall time
 | Type | n | session/recall_all@5 | session/recall_all@10 | QA accuracy |
 |---|---|---|---|---|
 | multi-hop | 282 | 37.2 [31.6–42.9] | 55.3 [49.6–61.3] | 81.9 [77.0–86.5] |
-| open-domain | 92 | 47.8 [38.0–57.6] | 63.0 [53.3–71.7] | 67.7 [57.3–77.1] |
+| open-domain | 92 | 47.8 [38.0–57.6] | 63.0 [53.3–71.7] | 67.7 [57.3–77.1] (n = 96) |
 | single-hop | 841 | 92.7 [91.1–94.5] | 97.5 [96.4–98.6] | 87.9 [85.5–90.2] |
 | temporal | 321 | 92.2 [89.1–95.0] | 95.3 [92.8–97.5] | 79.4 [74.8–83.5] |
 
@@ -105,7 +105,7 @@ Per question: 2796 prompt + 84 completion tokens to the answer model, $0.00050 i
 | Metric | Value |
 |---|---|
 | Recall (end to end: query embedding + one SQL statement per probe) | p50 52.7 ms · p95 60.8 ms · p99 65.1 ms · n=1540 |
-| — of which SQL hybrid search (Postgres) | p50 4.8 ms · p95 8.2 ms · p99 9.3 ms |
+| — of which SQL hybrid search | p50 4.8 ms · p95 8.2 ms · p99 9.3 ms |
 | — of which query embedding (CPU, shared with concurrent ingest) | p50 44.3 ms · p95 50.4 ms |
 | Ingest | 5882 rounds, 75 rounds/s with 4 workers (includes embedding on CPU, cache hits for repeated sessions) |
 
