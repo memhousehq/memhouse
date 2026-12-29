@@ -63,7 +63,7 @@ async fn migrate_dry_run_then_migrate_then_switch_over() {
         "An estimate, extrapolated:".into(),
         "Audit chain of the source: intact".into(),
         "Target: empty".into(),
-        "queued writes and 2 enrichment jobs are not finished".into(),
+        "queued writes and 3 enrichment jobs are not finished".into(),
         "Left behind".into(),
     ] {
         assert!(stdout.contains(&expected), "the dry run does not say {expected:?}:\n{stdout}");
@@ -238,7 +238,7 @@ async fn a_queue_change_without_an_audit_event_after_a_migration_refuses_the_swi
         let job = store.enrich_claim_for("acme", "user:ada", 1, 0).await.unwrap().remove(0);
         store.enrich_fail(job.id, job.attempts, "the model is down", 1).await.unwrap();
         assert_eq!(store.audit_verify().await.unwrap(), events);
-        assert_eq!(store.enrich_status("acme", None).await.unwrap().pending, 0);
+        assert_eq!(store.enrich_status("acme", Some("user:ada")).await.unwrap().pending, 0);
     }
     let err = format!("{:#}", run(&request(Some(config.clone()))).await.unwrap_err());
     assert!(err.contains("the source has changed since"), "{err}");
