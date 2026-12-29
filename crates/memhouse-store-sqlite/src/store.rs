@@ -240,8 +240,9 @@ impl SqliteStore {
 fn due_before(c: &Connection, tenant: &str, subject: &str, job: i64) -> anyhow::Result<()> {
     exec(
         c,
-        "UPDATE mh_enrich_job SET run_after = min(run_after, (SELECT o.run_after FROM mh_enrich_job o WHERE o.id = ?3)) \
-         WHERE tenant = ?1 AND subject = ?2 AND id < ?3 AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL",
+        "UPDATE mh_enrich_job SET run_after = (SELECT o.run_after FROM mh_enrich_job o WHERE o.id = ?3) \
+         WHERE tenant = ?1 AND subject = ?2 AND id < ?3 AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL \
+           AND run_after > (SELECT o.run_after FROM mh_enrich_job o WHERE o.id = ?3)",
         params![tenant, subject, job],
     )?;
     Ok(())

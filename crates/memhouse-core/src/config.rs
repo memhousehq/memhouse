@@ -867,7 +867,7 @@ pub struct EnrichConfig {
     pub llm: LlmConfig,
     /// Characters of each assistant reply shown to the extractor (user text is sent in full).
     pub assistant_chars: usize,
-    /// Sessions whose user text is shorter than this are skipped without an LLM call.
+    /// A chunk (the rounds read in one call) with less user text than this is skipped without an LLM call.
     pub min_user_chars: usize,
     pub max_attempts: i32,
     /// Rounds of one conversation that arrive in several ingests (an agent's hook sends every

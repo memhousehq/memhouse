@@ -1771,7 +1771,7 @@ impl PgStore {
     /// A subject's jobs are read in order, so those that still gather rounds before `job` are due
     /// no later than it: one conversation's quiet time does not hold up another's full chunk. A
     /// job another ingest is adding to just then is passed over, so that neither waits for the
-    /// other; `gather_max_wait_secs` still holds for it.
+    /// other; a claim takes it all the same once `job` is due.
     async fn due_before(&self, tx: &mut sqlx::PgConnection, tenant: &str, subject: &str, job: i64) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE mh_enrich_job j SET run_after = o.run_after FROM mh_enrich_job o WHERE o.id = $3 AND j.run_after > o.run_after AND j.id IN \
@@ -3966,14 +3966,18 @@ impl Store for PgStore {
 
     // A claim keeps when the job was first due, which its lag is measured from. A job that was
     // tried or put back before that time was kept (by an older version) counts from its enqueueing.
+    // A job that still gathers is due as soon as a later one of its subject is, also when
+    // `due_before` had to pass it over: they are read in order.
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
-                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN j.run_after ELSE j.enqueued_at END) * 1000000)::bigint)), \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, now()) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
-               WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
+               WHERE ((c.status = 'pending' AND (c.run_after <= now() OR (c.attempts = 0 AND c.error IS NULL AND c.deferred_reason IS NULL AND EXISTS (SELECT 1 FROM mh_enrich_job n \
+                                 WHERE n.tenant = c.tenant AND n.subject = c.subject AND n.id > c.id AND n.status = 'pending' AND n.run_after <= now())))) \
+                      OR (c.status = 'running' AND c.locked_until < now())) \
                  AND position($3 in c.tenant) = 0 \
                  AND NOT EXISTS (SELECT 1 FROM mh_enrich_job o WHERE o.tenant = c.tenant AND o.subject = c.subject \
                                  AND o.status IN ('pending', 'running') AND o.id < c.id) \
@@ -4005,11 +4009,13 @@ impl Store for PgStore {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
-                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN j.run_after ELSE j.enqueued_at END) * 1000000)::bigint)), \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, now()) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
-                 AND ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
+                 AND ((c.status = 'pending' AND (c.run_after <= now() OR (c.attempts = 0 AND c.error IS NULL AND c.deferred_reason IS NULL AND EXISTS (SELECT 1 FROM mh_enrich_job n \
+                                 WHERE n.tenant = c.tenant AND n.subject = c.subject AND n.id > c.id AND n.status = 'pending' AND n.run_after <= now())))) \
+                      OR (c.status = 'running' AND c.locked_until < now())) \
                  AND NOT EXISTS (SELECT 1 FROM mh_enrich_job o WHERE o.tenant = c.tenant AND o.subject = c.subject \
                                  AND o.status IN ('pending', 'running') AND o.id < c.id) \
                ORDER BY c.id LIMIT $1 FOR UPDATE SKIP LOCKED) \

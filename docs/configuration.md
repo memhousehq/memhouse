@@ -510,9 +510,9 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `workers` | 8 | worker tasks in this process (`serve` and `bench`). Set 0 to queue jobs here and run workers in another process. |
 | `llm` | see below | an `LlmConfig` table |
 | `assistant_chars` | 300 | assistant text shown to the extractor; user text is sent in full |
-| `min_user_chars` | 40 | sessions with less user text are skipped without a call |
+| `min_user_chars` | 40 | a chunk of a session with less user text is skipped without a call, also when the session's chunks have more together |
 | `max_attempts` | 4 | retries with backoff 2^attempt seconds, then `failed` |
-| `gather_tokens` | 2000 | rounds of one conversation that arrive in several ingests wait for each other and are read in one call, up to about this many tokens. 0 = every ingest is a call of its own. Only rounds with the same scope, labels and user are read together |
+| `gather_tokens` | 2000 | rounds of one conversation (the same `session_id`; an ingest without one is a conversation of its own) that arrive in several ingests wait for each other and are read in one call, up to about this many tokens. 0 = every ingest is a call of its own. Only rounds with the same scope, labels and user are read together |
 | `gather_quiet_secs` | 300 | waiting rounds are due once their conversation has been quiet for this long, or earlier: when they fill `gather_tokens`, have waited `gather_max_wait_secs`, are followed by rounds that can't be read with them, or hold up a later chunk of the same subject. Due rounds are read when a worker is free to (with `workers = 0`, one of another process). Until then their facts are missing, while the rounds themselves are recalled at once |
 | `gather_max_wait_secs` | 1800 | rounds are due after this long at the latest, even in a busy conversation |
 | `max_cost_usd` | 0 | stop calling the LLM after this much spend per process (0 = no limit). A limit of the process, kept in memory; a tenant's durable budget is [`[budgets]`](#budgets) |
@@ -522,9 +522,9 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `large_max_share` | 0.3 | the largest share of a tenant's extracted sessions (per process) that may go to the large model; past it the small model's facts stand |
 | `categories` | false | ask the extractor what each fact is about, from a closed list of 20 (`place`, `book`, `pet`, …), and keep up to three as tags such as `about:place`, for `[memory] category_weight` and as filters (`tags`) of a recall. It changes the prompt, so sessions extracted before are not answered from the cache |
 
-Extraction is tiered too (ECON-04, SCALE-08). A session with less user text than
-`min_user_chars` is skipped by a rule, without a model. Every other session that arrives in one ingest is read as a
-whole by `[enrich.llm]`, however many turns it has; turns that arrive one by one are gathered into chunks
+Extraction is tiered too (ECON-04, SCALE-08). A chunk with less user text than
+`min_user_chars` is skipped by a rule, without a model, whatever the rest of its session holds. Every other session
+that arrives in one ingest is one chunk, read as a whole by `[enrich.llm]`, however many turns it has; turns that arrive one by one are gathered into chunks
 of `gather_tokens` ([why 2,000](benchmarks.md#how-much-one-extraction-call-reads---enrich-chunk)). That is one
 provider call unless the answer is in the cache (none) or an attempt fails and is retried. Each extracted fact gets a
 **confidence** from 0.3 to 0.95: the part of its content words found in the rounds it cites (a
