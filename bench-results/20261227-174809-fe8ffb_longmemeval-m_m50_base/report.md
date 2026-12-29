@@ -52,7 +52,7 @@ Run `20261227-174809-fe8ffb` · 2026-12-27 17:48 UTC · 337 s wall time
 | Metric | Value |
 |---|---|
 | Recall (end to end: query embedding + one SQL statement per probe) | p50 147.4 ms · p95 218.4 ms · p99 247.5 ms · n=50 |
-| — of which SQL hybrid search (Postgres) | p50 69.1 ms · p95 103.0 ms · p99 107.8 ms |
+| — of which SQL hybrid search | p50 69.1 ms · p95 103.0 ms · p99 107.8 ms |
 | — of which query embedding (CPU, shared with concurrent ingest) | p50 73.2 ms · p95 132.9 ms |
 | Ingest | 122503 rounds, 375 rounds/s with 1 workers (includes embedding on CPU, cache hits for repeated sessions) |
 

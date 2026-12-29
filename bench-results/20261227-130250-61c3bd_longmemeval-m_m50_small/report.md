@@ -52,7 +52,7 @@ Run `20261227-130250-61c3bd` · 2026-12-27 13:02 UTC · 301 s wall time
 | Metric | Value |
 |---|---|
 | Recall (end to end: query embedding + one SQL statement per probe) | p50 103.6 ms · p95 144.3 ms · p99 170.4 ms · n=50 |
-| — of which SQL hybrid search (Postgres) | p50 57.2 ms · p95 89.5 ms · p99 129.0 ms |
+| — of which SQL hybrid search | p50 57.2 ms · p95 89.5 ms · p99 129.0 ms |
 | — of which query embedding (CPU, shared with concurrent ingest) | p50 44.3 ms · p95 59.8 ms |
 | Ingest | 122503 rounds, 418 rounds/s with 1 workers (includes embedding on CPU, cache hits for repeated sessions) |
 
