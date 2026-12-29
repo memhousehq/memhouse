@@ -723,7 +723,7 @@ async fn replay(engine: &Engine, spec: &RunSpec, item: Item, subject: &str) -> a
     if let Some(by) = chunk {
         let of = &engine.cfg.memory.tenant;
         let by_id: HashMap<_, _> = engine.store.get_many(of, &stored).await?.into_iter().map(|m| (m.id, m)).collect();
-        let shown = |m: &Memory| memhouse_core::enrich::shown_tokens(&m.content, engine.cfg.enrich.assistant_chars);
+        let shown = |m: &Memory| memhouse_core::enrich::shown_tokens(m, engine.cfg.enrich.assistant_chars);
         let sized: Vec<_> = stored.iter().filter_map(|id| by_id.get(id)).map(|m| (m.id, m.session_id.clone().unwrap_or_default(), shown(m))).collect();
         for (session, ids) in chunks(&sized, by) {
             engine.store.enrich_enqueue(of, subject, &session, &ids).await?;

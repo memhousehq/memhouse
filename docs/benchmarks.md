@@ -442,8 +442,9 @@ The comparison was fixed on 28 December 2026, before any run:
 - **Questions:** all 1,540 of LoCoMo, answered and judged by `gpt-4o-mini`. As a check on
   conversations with an assistant: one turn, one session and `tokens:8000` on every eighth
   question of LongMemEval_S (63).
-- **Reported for each size:** calls, tokens, cost, facts, the share of the labelled evidence
-  messages that a fact cites (`facts/evidence_cited`), retrieval and right answers.
+- **Reported for each size:** calls, tokens, cost, facts, the share of a question's
+  labelled evidence messages that a fact cites, averaged over the questions
+  (`facts/evidence_cited`), retrieval and right answers.
 - **Rule:** a size is as good as one turn when the 95% interval of the paired difference in right
   answers lies above -2 points on LoCoMo. Of the sizes that are as good, the one with the fewest
   input tokens is proposed for the product. LongMemEval's 63 questions are too few to decide.

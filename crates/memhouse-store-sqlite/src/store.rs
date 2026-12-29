@@ -215,7 +215,8 @@ impl SqliteStore {
         for j in &jobs {
             exec(
                 &tx,
-                "UPDATE mh_enrich_job SET status = 'running', attempts = attempts + 1, locked_until = ?2, deferred_reason = NULL WHERE id = ?1",
+                "UPDATE mh_enrich_job SET status = 'running', attempts = attempts + 1, locked_until = ?2, deferred_reason = NULL, \
+                   outcome = coalesce(outcome, json_object('due_at', run_after)) WHERE id = ?1",
                 params![j.id, now.saturating_add(micros(lease_secs))],
             )?;
         }
@@ -230,6 +231,18 @@ impl SqliteStore {
         let mut found = st.query(params)?;
         scan(&mut found, &Probe::new(embedding), false, n)?.into_iter().map(|(id, sim)| Ok((uuid_of(&id)?, sim))).collect()
     }
+}
+
+/// A subject's jobs are read in order, so those that still gather rounds before `job` are due no
+/// later than it: one conversation's quiet time does not hold up another's full chunk.
+fn due_before(c: &Connection, tenant: &str, subject: &str, job: i64) -> anyhow::Result<()> {
+    exec(
+        c,
+        "UPDATE mh_enrich_job SET run_after = min(run_after, (SELECT o.run_after FROM mh_enrich_job o WHERE o.id = ?3)) \
+         WHERE tenant = ?1 AND subject = ?2 AND id < ?3 AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL",
+        params![tenant, subject, job],
+    )?;
+    Ok(())
 }
 
 // The statements of the policy and suite methods, on the caller's connection or transaction:
@@ -617,13 +630,14 @@ impl Store for SqliteStore {
         if let Some((subject, session, rounds)) = &w.enrich {
             let new: Vec<&Memory> = w.records.iter().map(|r| &r.memory).filter(|m| rounds.contains(&m.id)).collect();
             let after = |secs: u64| now.saturating_add(micros(secs as i64));
-            // The conversation's last job, if no worker has claimed it yet.
+            // The conversation's last job, if it still waits for more: a job that is due stays due,
+            // however late a worker comes.
             let waiting = match &w.gather {
                 Some(_) => first(
                     &tx,
                     "SELECT id, round_ids, enqueued_at FROM mh_enrich_job WHERE tenant = ?1 AND subject = ?2 AND session_id = ?3 \
-                     AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL ORDER BY id DESC LIMIT 1",
-                    params![w.tenant, subject, session],
+                     AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL AND run_after > ?4 ORDER BY id DESC LIMIT 1",
+                    params![w.tenant, subject, session, now],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
                 )?,
                 None => None,
@@ -637,11 +651,17 @@ impl Store for SqliteStore {
                     let all: Vec<Uuid> = uuids(ids)?.into_iter().chain(rounds.iter().copied()).collect();
                     let waited = (now - since).max(0) as u64 / 1_000_000;
                     let due = after(g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), waited));
-                    exec(&tx, "UPDATE mh_enrich_job SET round_ids = ?2, run_after = ?3 WHERE id = ?1", params![job, ids_json(&all), due])?;
+                    exec(
+                        &tx,
+                        "UPDATE mh_enrich_job SET round_ids = ?2, run_after = min(?3, coalesce((SELECT min(o.run_after) FROM mh_enrich_job o \
+                           WHERE o.tenant = ?4 AND o.subject = ?5 AND o.id > ?1 AND o.status = 'pending'), ?3)) WHERE id = ?1",
+                        params![job, ids_json(&all), due, w.tenant, subject],
+                    )?;
                 } else {
                     // The next rounds do not go with it: nothing more joins it, so it is due.
                     exec(&tx, "UPDATE mh_enrich_job SET run_after = min(run_after, ?2) WHERE id = ?1", params![job, now])?;
                 }
+                due_before(&tx, &w.tenant, subject, *job)?;
             }
             if !joined {
                 exec(
@@ -649,6 +669,7 @@ impl Store for SqliteStore {
                     "INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids, run_after, enqueued_at) VALUES (?1, ?2, ?3, ?4, ?6, ?5)",
                     params![w.tenant, subject, session, ids_json(rounds), now, after(w.gather.as_ref().map_or(0, |g| g.due_in(&new, 0)))],
                 )?;
+                due_before(&tx, &w.tenant, subject, tx.last_insert_rowid())?;
             }
         }
         if let Some(pid) = w.proposal {
@@ -1565,9 +1586,14 @@ impl Store for SqliteStore {
         let mut c = self.conn_relaxed();
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now();
-        // The lag is measured against the store's own enqueue time, not the worker's start.
-        let Some(enqueued) =
-            first(&tx, "SELECT enqueued_at FROM mh_enrich_job WHERE id = ?1 AND status = 'running' AND attempts = ?2", params![id, attempt], |r| Ok(r.get::<_, i64>(0)?))?
+        // The lag is measured from when the job was first due (kept by its first claim), not from the
+        // worker's start: gathering rounds is not lag.
+        let Some(enqueued) = first(
+            &tx,
+            "SELECT coalesce(json_extract(outcome, '$.due_at'), enqueued_at) FROM mh_enrich_job WHERE id = ?1 AND status = 'running' AND attempts = ?2",
+            params![id, attempt],
+            |r| Ok(r.get::<_, i64>(0)?),
+        )?
         else {
             return Ok(());
         };
@@ -1606,10 +1632,12 @@ impl Store for SqliteStore {
 
     async fn enrich_status(&self, tenant: &str, subject: Option<&str>) -> anyhow::Result<EnrichStatus> {
         let c = self.conn();
-        // Rounds that wait for more of their conversation (`gather_*`) are not late.
+        // Rounds that wait for more of their conversation (`gather_*`) are not late, and once
+        // their job is due it is late from then on.
         let oldest: Option<i64> = first(
             &c,
-            "SELECT min(enqueued_at) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
+            "SELECT min(CASE WHEN status = 'pending' AND attempts = 0 AND error IS NULL AND outcome IS NULL THEN run_after \
+               ELSE coalesce(json_extract(outcome, '$.due_at'), enqueued_at) END) FROM mh_enrich_job WHERE tenant = ?1 AND (?2 IS NULL OR subject = ?2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
              AND NOT (status = 'pending' AND attempts = 0 AND error IS NULL AND run_after > ?3)",
             params![tenant, subject, now()],
             |r| Ok(r.get(0)?),

@@ -250,7 +250,7 @@ pub fn markdown(s: &Summary) -> String {
             let _ = writeln!(o, "| Model | `{}` |", e.model);
             let _ = writeln!(
                 o,
-                "| Jobs (one per ingested session) | {} ({} LLM calls, {} from cache, {} skipped as too short, {} failed) |",
+                "| Jobs (one per ingested session, or per chunk with `--enrich-chunk`) | {} ({} LLM calls, {} from cache, {} skipped as too short, {} failed) |",
                 e.jobs, e.llm_calls, e.cached, e.skipped, e.failed
             );
             let _ = writeln!(o, "| Facts stored | {} |", e.facts);
@@ -259,7 +259,7 @@ pub fn markdown(s: &Summary) -> String {
             if read > 0 {
                 let _ = writeln!(
                     o,
-                    "| Tiers | rules only (skipped) {} · small model {} · large model {} ({:.1}% of the sessions a model read; {} more held back by the cap) |",
+                    "| Tiers | rules only (skipped) {} · small model {} · large model {} ({:.1}% of the jobs a model read; {} more held back by the cap) |",
                     t.rules,
                     t.small,
                     t.large,
@@ -268,7 +268,7 @@ pub fn markdown(s: &Summary) -> String {
                 );
                 let _ = writeln!(
                     o,
-                    "| Extraction calls per round | {:.3} needed ({} extractions, one per session and tier, over {} rounds); {} made in this run, the rest from the cache |",
+                    "| Extraction calls per round | {:.3} needed ({} extractions, one per job and tier, over {} rounds); {} made in this run, the rest from the cache |",
                     (read + t.large) as f64 / t.rounds.max(1) as f64,
                     read + t.large,
                     t.rounds,
@@ -276,7 +276,7 @@ pub fn markdown(s: &Summary) -> String {
                 );
                 let _ = writeln!(
                     o,
-                    "| Extraction confidence | mean {:.2}; below 0.5: {} · below 0.6: {} · below 0.7: {} sessions of {} |",
+                    "| Extraction confidence | mean {:.2}; below 0.5: {} · below 0.6: {} · below 0.7: {} jobs of {} |",
                     t.mean_confidence, t.below[0], t.below[1], t.below[2], read
                 );
             }

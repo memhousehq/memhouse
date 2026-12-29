@@ -8,7 +8,9 @@ REST and MCP API has its own version and stability policy ([docs/api-stability.m
 
 - Background extraction reads the turns of a conversation together instead of making one model call
   for every turn: up to about 2,000 tokens, or once the conversation has been quiet for five
-  minutes. On LoCoMo this gave 4 to 6 points more right answers with 114 calls instead of 2,977.
+  minutes. In a benchmark on LoCoMo, chunks of this size gave 4 to 6 points more right answers than
+  single turns, with 114 calls instead of 2,977; its chunks were cut from stored conversations,
+  also across sessions, without the waiting times.
   New settings: `[enrich] gather_tokens` (0 turns it off), `gather_quiet_secs`,
   `gather_max_wait_secs`.
 

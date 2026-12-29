@@ -156,12 +156,23 @@ impl Spend {
     }
 }
 
-/// About how many tokens of a round the extractor is shown: the user's text in full and the
-/// start of the reply ([`render`]).
-pub fn shown_tokens(content: &str, assistant_chars: usize) -> usize {
-    let reply = crate::engine::reply_at(content).map_or("", |p| &content[p..]);
-    let said = &content[..content.len() - reply.len()];
-    crate::pack::approx_tokens(said) + reply.chars().take(assistant_chars).count() / 4
+/// A round as the extractor is given it ([`render`]): what is shown in full, and the reply that
+/// is cut to `assistant_chars`.
+fn parts(r: &Memory) -> (&str, Option<&str>) {
+    match crate::engine::reply_at(&r.content) {
+        Some(p) if p > 0 => (&r.content[..p - 1], Some(&r.content[p..])),
+        // A round that is one `assistant:` message (a session that opens with a reply) is
+        // left as it has been shown since replies were kept whole: the extractions of
+        // the published benchmark runs are cached under those prompts.
+        Some(_) => (r.content.as_str(), None),
+        None => (crate::engine::vector_text(r), None),
+    }
+}
+
+/// About how many tokens of a round the extractor is shown.
+pub fn shown_tokens(r: &Memory, assistant_chars: usize) -> usize {
+    let (whole, reply) = parts(r);
+    crate::pack::approx_tokens(whole) + reply.map_or(0, |a| a.chars().take(assistant_chars).count() / 4)
 }
 
 /// How rounds that arrive one ingest at a time are read together (`[enrich] gather_*`). On LoCoMo,
@@ -182,7 +193,7 @@ impl Gather {
     }
 
     fn size<'a>(&self, rounds: impl Iterator<Item = &'a Memory>) -> usize {
-        rounds.map(|r| shown_tokens(&r.content, self.assistant_chars)).sum()
+        rounds.map(|r| shown_tokens(r, self.assistant_chars)).sum()
     }
 
     /// Whether `new` rounds may join the job of `waiting` ones of the same conversation: there is
@@ -190,7 +201,7 @@ impl Gather {
     /// so rounds of another scope, user or label are never read with these.
     pub fn joins(&self, waiting: &[Memory], new: &[&Memory]) -> bool {
         let Some(first) = waiting.first() else { return false };
-        let alike = |r: &Memory| r.scope == first.scope && r.labels == first.labels && r.provenance.user == first.provenance.user;
+        let alike = |r: &Memory| r.scope == first.scope && crate::intake::same_labels(&r.labels, &first.labels) && r.provenance.user == first.provenance.user;
         waiting.iter().chain(new.iter().copied()).all(alike) && self.size(waiting.iter()) + self.size(new.iter().copied()) <= self.tokens
     }
 
@@ -238,14 +249,7 @@ fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &st
             out.push_str(&format!("[Session date: {}]\n", day_line(r.occurred_at)));
         }
         out.push_str(&format!("[round {}]\n", i + 1));
-        let (user, assistant) = match crate::engine::reply_at(&r.content) {
-            Some(p) if p > 0 => (&r.content[..p - 1], Some(&r.content[p..])),
-            // A round that is one `assistant:` message (a session that opens with a reply) is
-            // left as it has been shown since replies were kept whole: the extractions of
-            // the published benchmark runs are cached under those prompts.
-            Some(_) => (r.content.as_str(), None),
-            None => (crate::engine::vector_text(r), None),
-        };
+        let (user, assistant) = parts(r);
         user_chars += user.chars().count();
         out.push_str(user.trim());
         if assistant.is_none() && user.len() < r.content.len() {
@@ -799,7 +803,10 @@ impl Engine {
         let model = chat.id();
         let mut rounds = self.store.get_many(&job.tenant, &job.round_ids).await?;
         rounds.retain(|m| m.status == MemoryStatus::Committed);
-        rounds.sort_by_key(|m| (m.occurred_at, m.metadata["round"].as_i64(), m.id));
+        // In the order they were said. Rounds of one time keep the order they were queued in: the
+        // numbers in their metadata start again with every ingest.
+        let place: std::collections::HashMap<_, _> = job.round_ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        rounds.sort_by_key(|m| (m.occurred_at, place.get(&m.id).copied()));
         let mut outcome = EnrichOutcome { model: model.clone(), ..Default::default() };
         if rounds.is_empty() {
             outcome.skipped = true;
@@ -961,10 +968,21 @@ impl Engine {
         let cfg = &self.cfg.enrich;
         let model = chat.id();
         let key = cache_key(&model, prompt);
+        // An answer cut at the token limit is kept for that limit only: with a higher one the
+        // session is read again.
+        let limit = if large { cfg.large_llm.max_tokens } else { cfg.llm.max_tokens };
+        let cut_key = cache_key(&format!("{model} cut at {limit}"), prompt);
         // An erasure removes a job with its rounds, and the cached answers the job names. A job
         // that is gone has no rounds left to read: its answer is neither kept nor used.
         const GONE: &str = "the session's rounds were deleted while it was being read: nothing extracted from them is kept";
-        if let Some(a) = self.store.llm_cache_get(&key).await? {
+        let (key, answer) = match self.store.llm_cache_get(&key).await? {
+            Some(a) => (key, Some(a)),
+            None => match self.store.llm_cache_get(&cut_key).await? {
+                Some(a) => (cut_key.clone(), Some(a)),
+                None => (key, None),
+            },
+        };
+        if let Some(a) = answer {
             // The answer an earlier job left is this job's too from here on.
             anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
             outcome.cached = true;
@@ -1018,7 +1036,8 @@ impl Engine {
         outcome.usage = usage;
         outcome.calls += 1;
         // Cache only answers that parse, so a malformed one is retried next time.
-        parse(&a)?;
+        let (_, complete) = parse_answer(&a)?;
+        let key = if complete { key } else { cut_key };
         anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
         Ok((key, a))
     }
@@ -1241,7 +1260,11 @@ mod tests {
         assert!(g.joins(std::slice::from_ref(&small), &[&small]) && !g.joins(std::slice::from_ref(&small), &[&large]) && !g.joins(&[], &[&small]));
         // Of a reply only what the extractor is shown counts.
         let reply = round(&format!("user: Hi.\nassistant: {}", "é".repeat(5000)));
-        assert!(shown_tokens(&reply.content, 40) < 20 && g.joins(std::slice::from_ref(&small), &[&reply]));
+        assert!(shown_tokens(&reply, 40) < 20 && g.joins(std::slice::from_ref(&small), &[&reply]));
+        // A round that is only a reply is shown whole, and counts whole.
+        assert!(shown_tokens(&round(&format!("assistant: {}", "word ".repeat(200))), 40) > 100);
+        let labelled = |l: [&str; 2]| Memory { labels: l.map(String::from).to_vec(), ..small.clone() };
+        assert!(g.joins(&[labelled(["hr", "private"])], &[&labelled(["private", "hr"])]));
         for change in [|m: &mut Memory| m.scope.agent = Some("a".into()), |m: &mut Memory| m.labels = vec!["hr".into()], |m: &mut Memory| m.provenance.user = Some("u".into())] {
             let mut other = small.clone();
             change(&mut other);

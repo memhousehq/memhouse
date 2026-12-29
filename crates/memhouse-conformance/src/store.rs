@@ -2638,6 +2638,53 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             .await,
         );
         r.outcome(
+            "enrichment_rounds_are_gathered",
+            "turns that arrive one by one wait in one extraction job until it is full or its conversation is quiet; a job that is due takes no more turns, is late only from then on, and one that still waits does not hold up a later one of its subject",
+            async {
+                // A tenant of its own: the kit's has policy layers by now.
+                let tenant = format!("{t}-gather");
+                let t = tenant.as_str();
+                let gathering = |quiet: u64| {
+                    let mut cfg = (*e.cfg).clone();
+                    cfg.memory.tenant = tenant.clone();
+                    (cfg.enrich.gather_tokens, cfg.enrich.gather_quiet_secs, cfg.enrich.gather_max_wait_secs) = (100, quiet, 3600);
+                    e.clone().reconfigure(cfg)
+                };
+                let turn = |e: Engine, subject: &'static str, session: &'static str, text: String| async move {
+                    let messages = vec![Message { role: "user".into(), content: text, timestamp: None, id: None }];
+                    e.ingest(IngestRequest { subject: Some(subject.into()), session_id: Some(session.into()), messages, actor: Some("conformance".into()), wait: true, ..Default::default() }).await
+                };
+                let done = EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() };
+                // A full chunk of one conversation, behind another that would wait for an hour.
+                let (slow, behind) = (gathering(3600), "kit:gather-behind");
+                turn(slow.clone(), behind, "s-a", "We adopted a kitten.".into()).await?;
+                turn(slow.clone(), behind, "s-a", "She sleeps on the piano.".into()).await?;
+                let waits = store.enrich_claim_for(t, behind, 1, 60).await?.is_empty() && store.enrich_status(t, Some(behind)).await?.oldest_pending_secs.is_none();
+                turn(slow, behind, "s-b", format!("I moved. {}", "word ".repeat(150))).await?;
+                let mut order = vec![];
+                while let Some(j) = store.enrich_claim_for(t, behind, 1, 60).await?.pop() {
+                    order.push((j.session_id.clone(), j.round_ids.len()));
+                    store.enrich_finish(j.id, j.attempts, None, &done).await?;
+                }
+                let in_order = order == [("s-a".to_string(), 2), ("s-b".to_string(), 1)];
+                // Quiet for long enough, and no worker came: the next turn starts a job of its own.
+                let (quick, late) = (gathering(2), "kit:gather-late");
+                turn(quick.clone(), late, "s-a", "We adopted a kitten.".into()).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+                turn(quick, late, "s-a", "She sleeps on the piano.".into()).await?;
+                let st = store.enrich_status(t, Some(late)).await?;
+                let claimed = store.enrich_claim_for(t, late, 1, 60).await?;
+                let running = store.enrich_status(t, Some(late)).await?.oldest_pending_secs;
+                // The two seconds of gathering are not lag, before the claim or after it.
+                let short = |lag: Option<f64>| lag.is_some_and(|l| (0.0..1.9).contains(&l));
+                let closed = st.pending == 2 && claimed.len() == 1 && claimed[0].round_ids.len() == 1;
+                Ok(unless(waits && in_order && closed && short(st.oldest_pending_secs) && short(running), || {
+                    format!("waits, and is not late: {waits}; jobs claimed after a full one behind them: {order:?}; a due job is closed: {closed} ({st:?}, claimed {claimed:?}); lag once claimed: {running:?}")
+                }))
+            }
+            .await,
+        );
+        r.outcome(
             "deferred_enrichment_job_waits",
             "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail or finish it, nor store what it extracted",
             async {

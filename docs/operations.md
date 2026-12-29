@@ -333,7 +333,8 @@ With `[enrich] enabled = true`, an ingest queues a job for its rounds. Workers i
 `memhouse serve` process with `workers > 0` drain the queue. Turns that arrive one by one, as an
 agent's hook sends them, join the job of their conversation while it waits: until it holds about
 `gather_tokens` (2,000), the conversation has been quiet for `gather_quiet_secs` (5 minutes), or
-`gather_max_wait_secs` (30 minutes) have passed. Waiting jobs count as `pending`, not as queue lag.
+`gather_max_wait_secs` (30 minutes) have passed. Waiting jobs count as `pending`, and queue
+lag is counted from when a job is due.
 
 ```mermaid
 sequenceDiagram
