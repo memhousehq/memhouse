@@ -35,6 +35,7 @@ pub mod promote;
 pub mod provider;
 pub mod query;
 pub mod reembed;
+pub mod relations;
 pub mod sharing;
 pub mod staleness;
 pub mod template_install;
