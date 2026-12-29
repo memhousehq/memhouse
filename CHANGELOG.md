@@ -4,12 +4,34 @@
 All notable changes to MemHouse. Versions follow [Semantic Versioning](https://semver.org/); the
 REST and MCP API has its own version and stability policy ([docs/api-stability.md](docs/api-stability.md)).
 
-## 2.0.0 (unreleased)
+## 2.0.0
 
 A new implementation in Rust on Postgres + pgvector. It replaces the Elixir implementation
 (0.x), which is archived, with its history, releases and issues, at
 [memhousehq/archive-memhouse](https://github.com/memhousehq/archive-memhouse); there is no upgrade
 path from 0.x data other than export and import.
+
+### In short
+
+- **Memory with rules.** Every write passes a gate (redaction, injection quarantine, duplicates,
+  corrections) and can be explained, audited, held for legal reasons and erased with a certificate.
+- **Two profiles, one engine.** `memhouse up --lite` runs on one SQLite file; Standard runs on
+  your own Postgres with pgvector. `memhouse migrate` moves between them.
+- **Reach it your way.** REST, MCP, a command line, an admin console, Python and TypeScript SDKs,
+  Lite embedded in a Python or Node.js process, and adapters for the OpenAI Agents SDK, LangGraph,
+  Pydantic AI and LlamaIndex.
+- **Templates** for support, sales, success, coding and personal use, as versioned, signed packages.
+- **Connectors** for HubSpot, Zendesk, Salesforce and Shopify, tested against mock accounts so
+  far, and importers from Mem0, Zep and chat logs.
+- **Install** with a script, Homebrew, a container image, a Helm chart, Cargo, PyPI or npm. Every
+  artefact is listed in signed checksums ([docs/install.md](docs/install.md)).
+
+**From a release candidate:** 2.0.0-rc.3 has schema version 12 and 2.0.0 has 19. The upgrade is
+automatic and only adds; Lite writes a copy of the file first. Take a backup before you upgrade
+Postgres. While a legal hold is active or a deletion request is open, stop every old process before
+the first new one starts ([docs/operations.md](docs/operations.md#upgrades)).
+
+### In detail
 
 - `occurred_from` and `occurred_to` on a recall look inside a period; the MCP `recall` tool takes
   them and `mode`, and tells an agent when to recall again (API 1.18.0).
@@ -144,7 +166,7 @@ path from 0.x data other than export and import.
   document, with lifecycle hooks that only call the API; MemHouse embedded in a Python or Node
   process (`bindings/python`, `bindings/node`): the whole REST API in process, with the same
   authentication, write gate and audit; adapters for the OpenAI Agents SDK and LangGraph. The
-  profile scenario gives the same outcomes through each. Packages are not published yet. See
+  profile scenario gives the same outcomes through each. See
   [docs/sdk.md](docs/sdk.md).
 - Admin console at `/` in both profiles, replacing the Memory Browser page: view, search, edit,
   supersede and delete memories; the explanation of a recall; the review queue with candidates
@@ -175,13 +197,13 @@ path from 0.x data other than export and import.
 - `memhouse bench`: LongMemEval, LoCoMo, LLM-judged QA with cost caps, and the governance suite.
 - The CLI stops quietly, with status 141, when the program reading its output exits early
   (`memhouse recall ... | head`).
-- Packaging and release (not yet published; the first release will be made by this pipeline):
+- Packaging and release:
   a container image that runs as an unprivileged user on a distroless base with no shell, a
   read-only root filesystem and its own health check; a Helm chart (`deploy/helm/memhouse`) for
   your own Postgres, which takes the database URL only from an existing Secret; `install.sh`,
   which installs a release binary only after its checksum, and with cosign its signature, has
   been verified; a Homebrew formula generated from the release's checksums; crates.io metadata
-  for the eight crates; one product version in lockstep across crates, SDKs, bindings and
+  for the nine crates; one product version in lockstep across crates, SDKs, bindings and
   chart (`cargo xtask version`); a release workflow that starts from a signed tag, signs
   keylessly with Sigstore, attests build provenance and a CycloneDX SBOM, and publishes
   through OIDC trusted publishing with no stored token; a documentation site built from
@@ -273,6 +295,9 @@ path from 0.x data other than export and import.
 - `memhouse bench run` counts recalls that were degraded, reports them, and refuses to score a
   run that has any (`--allow-degraded` scores them as they came back); the benchmark guard
   fails on such a run.
+- Fixed: several processes that start together on an empty Postgres, as the Helm chart's two replicas
+  do, wait for each other's schema migration. One of them could stop with a duplicate key error and
+  had to be started again.
 - The Helm chart writes whole numbers of a values file as integers, and documents
   `sslmode=verify-full`: without an `sslmode` the connection to Postgres is not verified.
 - Context providers (API 1.14.0, schema version 13; `docs/providers.md`): connectors that keep
