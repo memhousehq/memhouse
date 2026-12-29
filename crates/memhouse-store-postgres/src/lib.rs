@@ -2702,7 +2702,7 @@ impl Store for PgStore {
                 let there: Vec<Memory> = rows.iter().map(row_to_memory).collect::<anyhow::Result<_>>()?;
                 joined = g.joins(&there, &new);
                 // Full, or the next rounds do not go with it: nothing more joins it, so it is due.
-                let due = if joined { g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), *waited as u64) } else { 0 };
+                let due = if joined { g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), waited.ceil() as u64) } else { 0 };
                 sqlx::query(
                     "UPDATE mh_enrich_job SET round_ids = round_ids || $2::uuid[], run_after = least(now() + make_interval(secs => $3), \
                        (SELECT min(o.run_after) FROM mh_enrich_job o WHERE o.tenant = $4 AND o.subject = $5 AND o.id > $1 AND o.status = 'pending')) WHERE id = $1",
@@ -3964,10 +3964,13 @@ impl Store for PgStore {
             .await?)
     }
 
+    // A claim keeps when the job was first due, which its lag is measured from. A job that was
+    // tried or put back before that time was kept (by an older version) counts from its enqueueing.
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
-               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM j.run_after) * 1000000)::bigint)), \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN j.run_after ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
@@ -4001,7 +4004,8 @@ impl Store for PgStore {
     async fn enrich_claim_for(&self, tenant: &str, subject: &str, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
-               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM j.run_after) * 1000000)::bigint)), \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN j.run_after ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \

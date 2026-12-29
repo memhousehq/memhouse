@@ -213,10 +213,12 @@ impl SqliteStore {
             job_of,
         )?;
         for j in &jobs {
+            // When the job was first due, which its lag is measured from. One that was tried or put
+            // back before that time was kept (by an older version) counts from its enqueueing.
             exec(
                 &tx,
                 "UPDATE mh_enrich_job SET status = 'running', attempts = attempts + 1, locked_until = ?2, deferred_reason = NULL, \
-                   outcome = coalesce(outcome, json_object('due_at', run_after)) WHERE id = ?1",
+                   outcome = coalesce(outcome, json_object('due_at', CASE WHEN attempts = 0 AND error IS NULL AND deferred_reason IS NULL THEN run_after ELSE enqueued_at END)) WHERE id = ?1",
                 params![j.id, now.saturating_add(micros(lease_secs))],
             )?;
         }
@@ -649,7 +651,8 @@ impl Store for SqliteStore {
                 joined = g.joins(&there, &new);
                 if joined {
                     let all: Vec<Uuid> = uuids(ids)?.into_iter().chain(rounds.iter().copied()).collect();
-                    let waited = (now - since).max(0) as u64 / 1_000_000;
+                    // (A started second counts: no round waits longer than it may.)
+                    let waited = ((now - since).max(0) as u64).div_ceil(1_000_000);
                     let due = after(g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), waited));
                     exec(
                         &tx,

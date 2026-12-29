@@ -375,3 +375,23 @@ async fn turns_of_a_conversation_are_read_together() {
     while e.enrich_once_for(T, S, &spend).await.unwrap() {}
     assert_eq!(chat.prompts.lock().unwrap().len(), 2);
 }
+
+/// A job an older version tried and put back has no record of when it was first due: claimed
+/// again, its lag still counts from its enqueueing, not from the end of its last wait.
+#[tokio::test]
+async fn a_job_put_back_by_an_older_version_keeps_its_lag() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.db");
+    let store = SqliteStore::open(&file, "").unwrap();
+    store.migrate(8, "test").await.unwrap();
+    let id = store.enrich_enqueue(T, S, "s1", &[Uuid::now_v7()]).await.unwrap();
+    let job = store.enrich_claim_for(T, S, 1, 60).await.unwrap().remove(0);
+    store.enrich_release(id, job.attempts, "the model is out of reach", 0).await.unwrap();
+    let hour = 3_600_000_000_i64;
+    let n = rusqlite::Connection::open(&file).unwrap().execute("UPDATE mh_enrich_job SET outcome = NULL, enqueued_at = enqueued_at - ?1", [hour]).unwrap();
+    assert_eq!(n, 1);
+    let lag = || async { store.enrich_status(T, Some(S)).await.unwrap().oldest_pending_secs.unwrap() };
+    assert!(lag().await >= 3600.0);
+    assert_eq!(store.enrich_claim_for(T, S, 1, 60).await.unwrap().len(), 1);
+    assert!(lag().await >= 3600.0, "the claim took the wait before it off the lag");
+}
