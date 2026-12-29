@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **17** (`mh_meta.schema_version`). Version 1 to 16 databases upgrade in place on
+Schema version **18** (`mh_meta.schema_version`). Version 1 to 17 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -27,7 +27,9 @@ neither of them memory. Version 14 added [template installs](#template-install):
 table, which is not memory. Version 15 added the
 [usage meter and tenant budgets](#usage-meter-and-budgets): five new tables, none of them
 memory, and the reason an extraction job waits, one nullable column. Version 16 added the
-[consolidation links](#consolidation-links): one new table and two triggers.
+[consolidation links](#consolidation-links): one new table and two triggers. Version 17 added the
+[layer of a policy activation](#policy-layers), one column. Version 18 added what a legal hold keeps
+of a [deletion request](#legal-hold-deletion-request-job-run): one new table, which is not memory.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -272,6 +274,13 @@ move with `memhouse migrate`; job runs do not (an unfinished run is simply run a
   completion certificate (TR-WF-01). `status` is `running`, `held` (a legal hold keeps records
   back) or `completed`; a completed request is never changed. `canaries` are the ids and
   cached-vector keys sampled before the deletion; `certificate` is the certificate as JSON.
+- **Pending erasure** `{tenant, request_id, memory_id, root_id, noted_at}` (version 18, G39): a
+  record a legal hold kept when `root_id`, the record it was derived or promoted from, was
+  erased for the request. The request stays `held` while such a record is there and held, and
+  erases it once no hold keeps it. Which holds keep it is read from the holds, not stored. The
+  row goes with its record, whichever way that goes, and the rows of a request go when it
+  completes. It can't complete before: the database refuses it (on
+  Postgres a trigger, so also to a process of an earlier version during a rolling upgrade).
 - **Job run** `{id, tenant, job, state, started_at, updated_at, finished_at}`: a durable run of
   a background job (TR-WF-02). At most one unfinished run per tenant and job; `state` holds the
   records counted per step and the steps whose audit event is written.
@@ -484,6 +493,7 @@ before the upgrade.
 | Request key | `mh_request_key` |
 | Store metadata | `mh_meta`: `schema_version`, `embedder`, `embedding_dim`, `passage_prefix`, re-embedding state |
 | Not exported | `mh_embed_cache`, `mh_llm_cache`, `mh_enrich_job`, `mh_audit`, `mh_deletion_ledger` |
+| Pending erasures (v18, not exported) | `mh_deletion_pending` (primary key: request_id, memory_id) and `mh_deletion_kept` (primary key: root_id, memory_id): what a legal hold kept below an erased record, by request and by the record erased. On Postgres the second replaces the lists `state.deletion.kept.*` in `mh_meta` (a trigger takes in one that an earlier version still writes); before v18 Lite had them as links in `mh_source_ref`, which now holds only what the metadata names. A deletion follows a row of the second only when the forget names the erased record's id: a record that goes for another reason may have that id by now. A write puts the ids in `source_ids` and `promoted_from` in their canonical form, as a deletion looks for them, and the upgrade does so for stored ones, and Lite follows them in every form Postgres does (a list, one string, the keys of an object). A record derived or promoted from a noted one gets the notes of that one (on Postgres the trigger `mh_memory_pending_ai`), and so does what names it already. Both move with `memhouse migrate`. `undecided` marks one of which the upgrade could not tell whether the record is the one that was kept: no deletion follows it, and no request for the erased record is completed over it. A row goes with its record. No foreign key: with monthly partitions the memory table has no key to refer to |
 | Legal holds, deletion requests, job runs (v12, not exported) | `mh_legal_hold`, `mh_deletion_request`, `mh_job_run` (a partial unique index keeps one unfinished run per tenant and job) |
 | Monthly partitions (v12, optional) | with `[database] episodic_partitions`: `mh_memory` partitioned by list on `epart`; `mh_memory_rest` (the table as it was: rows without a month) and `mh_memory_e<YYYYMM>` per month of episodic memory, each with its own primary key on `id`. The foreign keys of `mh_structured`, `mh_code_ref` and `mh_link` are replaced by the trigger `mh_memory_children`, which deletes them with their record |
 | Row-level security (v12, optional) | with `[database] row_level_security`: the policy `mh_isolation`, enabled and forced, on `mh_memory` and its partitions, `mh_structured`, `mh_code_ref`, `mh_link`, `mh_recall`, `mh_intake`, `mh_request_key`, `mh_enrich_job` (tenant and subject from the session settings `memhouse.tenant` and `memhouse.subject`) and on `mh_embed_cache` and `mh_llm_cache` (the service scope only); the function `mh_rls_service()` |

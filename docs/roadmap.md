@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 127 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 129 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -467,7 +467,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early; usage meter and budgets built 23 December 2026)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
-- [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
+- [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits; started 27 December 2026)
 
 **F. Regulated**
 
@@ -3011,9 +3011,11 @@ hosted checks; what changed:
     labels its deletion counts as counts of a list and limits its isolation statement.
     Check scenarios strengthened; still 97. **Known limits, not changed (each needs
     a persisted structure or a change of the store interface):**
-    - a forget by source, user or agent does not come back for a record derived or promoted
+    - ~~a forget by source, user or agent does not come back for a record derived or promoted
       from what it deleted that a legal hold kept under another label
-      ([governance.md](governance.md#legal-hold)); a forget by id does;
+      ([governance.md](governance.md#legal-hold)); a forget by id does;~~ (settled by
+      [G39](#g39--erasure-that-survives-holds-restores-and-migration), 27 December 2026, except for
+      requests that were already `held` before schema version 18)
     - the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
       restore of a backup taken before that deletion does not bring it back;
     - a forget that removes a record still only queued writes no ledger row, so a backup
@@ -4330,13 +4332,55 @@ hosted checks; what changed:
   deletes, a completion result for tenant clean-up, row-level security together with monthly
   partitions).
 - **Deliverables:**
-  - [ ] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
+  - [x] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
   - [ ] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
   - [ ] certificate count written in the erasure transaction
   - [ ] row-level security and monthly partitions tested together
   - [ ] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
 - **Done when:** the new checks pass on both profiles and the limits are struck from G22's list.
 - **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
+- **Progress (2026-12-27):** started early, while the rest of G26 waits for the review of the dates in
+  extracted facts; nothing here depends on G26's results.
+  - Schema version 18 adds a table on both stores, `mh_deletion_pending`: a record a legal hold
+    kept below one that was erased for a request. It is written in the erasure's transaction, for a
+    forget by record, user, agent, source and untrusted source, counted under `held`, erased by the
+    hold's release or the next retention pass with its own cascade, and carried by
+    `memhouse migrate`. Which holds keep a record is read from the holds when asked, not stored: a
+    hold placed or released later is then never missing from the answer
+    (`memhouse deletion pending <id>`).
+  - The certificate's count is added in the transaction of each erasure (`Store::erase_for`; a store
+    without it keeps the earlier path). The box stays open: a forget by id of a record that was only
+    queued is still counted afterwards, and goes with the queue-only erasures of the ledger.
+  - From the review: a note goes with its record, so another record that an import brings under the same
+    id is not taken; the store completes no request while a noted record is there, held or not
+    (on Postgres a trigger, which binds a process of an earlier version too); and every transaction
+    that erases for a request locks its row first and stops if it is completed. So a completion and an
+    erasure take turns, and an execution that lost its lease long ago can't erase what was written since.
+    The lease alone could not promise that. What is queued is dropped under the same lock, a noted
+    record is erased only while its note is there, and a certificate that counts less than its request
+    does not complete it. On Postgres the ids kept below any erased record move from a list in
+    `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records. Lite has the table too,
+    and `memhouse migrate` carries it, so a forget repeated on the target still reaches those records.
+    The lists go in one transaction with the schema version, and a list that a process of an earlier
+    version still writes is taken into the table by a trigger, by the same rule. A record that may be another one with the
+    same id is marked `undecided` there: it is not erased with the root, and holds back the certificate. A hold's release now waits for an
+    erasure under way, as its placing did. A record derived or promoted from a noted one comes under
+    the same notes when it is written: another erasure may take the noted record, and its note, while a
+    hold keeps the new one. So does what names the new one already: an import brings records in any
+    order. On Postgres that erasure waits for a write under way. And before any erasure or retention
+    takes a record that another open request noted, or that matches that request and waits for its hold,
+    what is left of what its deletion would reach is noted under that request. A record that a forget
+    found by source, user or agent is erased only if the one under its id still matches. An erasure that
+    was under way when a request came could not know of it: on Postgres a new request now waits for
+    those to end, so each erasure either came before the request or notes what it leaves under it. What a
+    request noted is erased once its hold ends also while the policy can't be read, which only the
+    rest of the request needs. A completion waits for the erasures under way in the same way: one of
+    them may be handing the request what it leaves. And a match that goes as a promotion of another
+    match takes the facts derived from it along, as it would if it had come first.
+  - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
+    Postgres, 124 on Lite; `min_checks` is 129, set by hand.
+  - Next: the ledger rows for held descendants and queue-only erasures, then row-level security
+    together with monthly partitions.
 
 ### Stage F — Regulated
 
