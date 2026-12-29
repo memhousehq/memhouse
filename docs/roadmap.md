@@ -4392,7 +4392,8 @@ hosted checks; what changed:
     kind of row, `request-count`, has it after each).
   - A gap found on the way, closed: a held record that was erased later through the note of a forget
     by id left one ledger row for the record first forgotten; a replay found no way from it to a
-    record two promotions down. Each record that goes that way has a row of its own now.
+    record two promotions down. Each record that goes that way has a row of its own now, and so
+    has the forgotten one: a replay takes exactly what went, with its queued promotions.
   - New check `restore_keeps_erasures`, on both profiles: 130 on Postgres, 125 on Lite.
   - Next: row-level security together with monthly partitions, and lease fencing in the deletes.
 

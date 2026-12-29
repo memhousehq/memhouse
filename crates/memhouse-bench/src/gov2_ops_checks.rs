@@ -280,6 +280,31 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     e.store.insert(&[kept, above]).await?;
     e.intake.enqueue(&promotion).await?;
 
+    // A record that retention took before the backup, and left what was promoted from it: one
+    // stored, with a fact derived from that one, and one still queued.
+    let left = "dr-left";
+    let mut old = record(&t, "dr:left", MemoryKind::Episodic, words("dr", 62), 40, |_| {});
+    old.memory.tenant = left.into();
+    let went = old.memory.id;
+    let of_left = |n: usize, metadata: serde_json::Value| {
+        let mut m = record(&t, "dr:left", MemoryKind::Semantic, words("dr", n), 0, |m| m.metadata = metadata);
+        m.memory.tenant = left.into();
+        m
+    };
+    let below = of_left(60, from(went));
+    let fact = of_left(61, json!({ "source_ids": [below.memory.id.to_string()] }));
+    let mut waiting = queued(&t, "dr:left", "dr-app", words("dr-queued", 8));
+    waiting.tenant = left.into();
+    waiting.records[0].memory.tenant = left.into();
+    waiting.records[0].memory.metadata = from(went);
+    let (below_id, fact_id, waiting_id) = (below.memory.id, fact.memory.id, waiting.records[0].memory.id);
+    e.store.insert(&[old, below, fact]).await?;
+    e.intake.enqueue(&waiting).await?;
+    e.store.purge_older_than(left, MemoryKind::Episodic, 30).await?;
+    if e.store.get(left, went).await?.is_some() || e.intake.pending(left, waiting_id).await?.is_none() {
+        problems.push("retention did not take the old record alone, without the queued promotion of it".into());
+    }
+
     // The backup knows none of the holds, the requests or the deletions that follow.
     *backup = Some(live.copy("bk").await?);
     let backup = backup.as_ref().expect("made");
@@ -343,6 +368,9 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     if e.intake.pending(promoter, promotion_id).await?.is_some() {
         problems.push("the queued promotion of a forgotten record under a hold is still queued".into());
     }
+    // A deletion of the record that is gone takes both promotions, and not the fact.
+    e.store.delete(left, went, "dpo").await?;
+    let live_left = (e.store.get(left, below_id).await?.is_some(), e.intake.pending(left, waiting_id).await?.is_some(), e.store.get(left, fact_id).await?.is_some());
     // All queued writes but one are forgotten before they are stored: one by its id, where the
     // process dies right after, and one by each other scope.
     let died = started(T, ForgetScope::Record, by_id_record.to_string());
@@ -388,6 +416,12 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     if promoted != (false, true, true) {
         problems.push(format!(
             "after the restore, the queued promotion of a forgotten record under a hold, the record, and a held record promoted from the queued one are there: {promoted:?} ((false, true, true) expected)"
+        ));
+    }
+    let same_left = (r.store.get(left, below_id).await?.is_some(), r.intake.pending(left, waiting_id).await?.is_some(), r.store.get(left, fact_id).await?.is_some());
+    if (live_left, same_left) != ((false, false, true), (false, false, true)) {
+        problems.push(format!(
+            "a deletion of a record that had gone: its stored promotion, its queued one and a fact of the stored one are there {live_left:?}, after the restore {same_left:?} ((false, false, true) twice expected)"
         ));
     }
     // The queue: what was forgotten is gone from it, the last write is still there.
