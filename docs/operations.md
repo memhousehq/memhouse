@@ -147,7 +147,7 @@ memhouse doctor
 
 ## Container image
 
-`ghcr.io/memhousehq/memhouse` (published for the pre-release as `2.0.0-rc.3`), for `linux/amd64` and `linux/arm64`, or
+`ghcr.io/memhousehq/memhouse`, for `linux/amd64` and `linux/arm64`, or
 `docker build -t memhouse .` from a checkout. It runs as the unprivileged user 65532, has no
 shell, writes only to `/data` and `/tmp`, answers `GET /health`, carries its own health check
 (`memhouse health`) and stops cleanly on SIGTERM. The [install guide](install.md#container-image)
@@ -171,7 +171,7 @@ services:
     environment: { POSTGRES_USER: memhouse, POSTGRES_PASSWORD: change-me, POSTGRES_DB: memhouse }
     volumes: [pgdata:/var/lib/postgresql/data]
   memhouse:
-    image: ghcr.io/memhousehq/memhouse:2.0.0-rc.3     # or `build: .` from a checkout
+    image: ghcr.io/memhousehq/memhouse:2.0.0     # or `build: .` from a checkout
     depends_on: [db]
     ports: ["127.0.0.1:7077:7077"]
     read_only: true
@@ -210,7 +210,9 @@ Then:
   ([TLS to the database](#tls-to-the-database)).
 - Keep `max_connections` × number of instances below the database's connection limit, or put
   PgBouncer in transaction mode in front of it. While `[embedding.next]` is set, count it twice
-  per instance.
+  per instance. PgBouncer's pool needs at least two server connections: while an instance prepares
+  the schema at its start, it holds one for the lock and works on another. Instances that wait
+  for it hold none ([schema.md](schema.md)).
 - **Data residency:** with the default local embedding model, conversation text never leaves your
   network. Only enrichment (if you turn it on) sends text to the LLM endpoint you configure. Point
   it at a regional or self-hosted endpoint to keep data in region.

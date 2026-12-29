@@ -6,7 +6,7 @@
 | Version | 2.2 (the public edition of development plan v2) |
 | Date | 13 November 2026; progress as of 29 December 2026 |
 | Progress | 23 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
-| Product version | 2.0.0, not released yet; the pre-release 2.0.0-rc.3 is published (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
+| Product version | 2.0.0 (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
 starts with a `/goal` line that can be pasted as is. Goals run in order: each one assumes the
@@ -2525,7 +2525,7 @@ one failure of the hosted checks; what changed:
 
 #### G21 — Packaging and release v1 (developer launch)
 
-- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release, the Homebrew tap, a Helm install on a clean cluster)
+- [ ] **Done** (built 27 November 2026; the workflow has run from signed tags and published 2.0.0-rc.3 on 30 November 2026; still open: the 2.0.0 release and the formula in the Homebrew tap)
 
 > `/goal Make MemHouse releasable: multi-arch non-root container images, a Helm chart, install script, Homebrew tap and crates.io, lockstep versioning with a changelog, a release pipeline from a signed tag that signs artefacts keylessly with checksums, SBOM and provenance and publishes through OIDC trusted publishing (no stored registry tokens), the homebrew-tap and website repositories, a docs site, and a scripted quickstart test that reaches first recall in under 10 minutes on a clean container. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -2537,7 +2537,7 @@ one failure of the hosted checks; what changed:
   - [ ] `Dockerfile`, `deploy/helm/memhouse`, `install.sh`, Homebrew formula — split into the four boxes below; open until the last two are closed
     - [x] `Dockerfile`: built for `linux/arm64` and checked with `scripts/container-test.sh` (non-root, no shell, read-only root filesystem, Lite, two replicas on one Postgres)
     - [x] `install.sh`: checksum and signature verified before anything is installed; tested against a made-up release (`scripts/install-test.sh`)
-    - [ ] `deploy/helm/memhouse`: written, linted, rendered and held to its schema (`scripts/helm-check.sh`); **not yet installed on a cluster**, which is DEP-05's test. Remains: an install on a clean cluster from [install.md](install.md#kubernetes-helm) alone, by the maintainer or a session with a cluster
+    - [x] `deploy/helm/memhouse`: written, linted, rendered and held to its schema (`scripts/helm-check.sh`); ~~**not yet installed on a cluster**, which is DEP-05's test~~ installed on a clean cluster from [install.md](install.md#kubernetes-helm) on 29 December 2026 (result below)
     - [ ] Homebrew formula: the template and its generator (`packaging/homebrew`, `scripts/release/homebrew.sh`); the tap repository, `brew audit` and `brew test` on the first real formula are the maintainer's
   - [x] docs site built from `docs/` (`cargo xtask site`, built in hosted CI's `packaging checks` job and by the release; publishing it, on GitHub Pages or on the website, is in the one-time setup)
   - [ ] package names reserved on the registries the release publishes to (crates.io `memhouse*`, PyPI, npm); trademark question revisited before the announcement (moved from G09) — the maintainer's, with the exact steps per registry in [release.md](release.md#one-time-setup). Nothing was reserved, registered or published by this session. The packages of 2.0.0-rc.3 are published under these names (30 November 2026); no outcome of the trademark question is recorded here
@@ -2555,6 +2555,28 @@ one failure of the hosted checks; what changed:
 rc.1 failed while assembling, before anything was published; rc.2 published in part; rc.3
 published everything a pre-release publishes, with checksums, signatures, provenance and SBOMs.
 Statements below that it has not run describe 27 November.
+
+**Progress (2026-12-29):** the preparation of 2.0.0.
+
+- **Helm on a clean cluster (DEP-05).** The steps of [install.md](install.md#kubernetes-helm) on a
+  single-node k3s (Kubernetes 1.34.3), with Postgres 17 in the cluster and a namespace that enforces
+  the `restricted` Pod Security Standard: both pods ready after 6 seconds,
+  `helm test` passed, a memory written through the service, still recalled after a rolling `helm upgrade`,
+  and a request without a key refused. The model came from a mirror (`HF_ENDPOINT`),
+  since the pods had no way out. Not tried: a managed cluster, an Ingress, arm64.
+  Known: during a rolling restart 1 of 150 requests through the service was refused, in the moment a
+  stopped pod is still listed; a client should retry.
+- **Found and fixed by it:** nothing kept two processes from migrating an empty Postgres at the same
+  time, and one of the two pods stopped with a duplicate key and was restarted. Of 24 processes
+  started in groups of four, 9 failed before the fix and none after it. Migrations now take
+  turns, and `schema_upgrade` starts four at once.
+- **Homebrew.** With Homebrew 7 on Linux x86_64, from a local tap: the formula of 2.0.0-rc.3
+  installs and passes `brew test`; the one the template makes for 2.0.0 passes `brew style` and
+  `brew audit --strict`, after a redundant `version` line was removed. The tap is still to be made.
+- **The completeness check** (`scripts/release/complete.sh`) did not know the ninth crate,
+  `memhouse-providers`; a release would have passed without it.
+- **Paid guard tiers.** T3 was measured on 28 December 2026 (83.8, `facts-v5`), and what was merged since
+  changes deletion and governance only. T4 was not run: it needs the maintainer's approval.
 
 **Progress (2026-11-27):** the in-repository part is built. The goal is **not done**: its
 "Done when" asks for a release dry run from a signed tag with signatures, and signatures come

@@ -34,7 +34,7 @@ for t in $TARGETS; do want "memhouse-$V-$t.tar.gz"; done
 want install.sh
 want memhouse.rb
 want RELEASE_NOTES.md
-for c in core store-postgres store-sqlite models conformance server bench cli; do want "memhouse-$c-$V.crate"; done
+for c in core store-postgres store-sqlite models conformance providers server bench cli; do want "memhouse-$c-$V.crate"; done
 want "memhouse-$PV.tar.gz"
 want "memhouse-$PV-py3-none-any.whl"
 want "memhouse-sdk-$V.tgz"

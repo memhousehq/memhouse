@@ -821,10 +821,10 @@ docker run --rm -p 7077:7077 \
   -e MEMHOUSE_BIND=0.0.0.0:7077 \
   -e MEMHOUSE_API_KEY=$(openssl rand -hex 24) \
   -e MEMHOUSE_ENRICH=1 -e OPENAI_API_KEY=$OPENROUTER_KEY \
-  ghcr.io/memhousehq/memhouse:2.0.0-rc.3 serve
+  ghcr.io/memhousehq/memhouse:2.0.0 serve
 ```
 
-(2.0.0-rc.3 is a pre-release; [install.md](install.md#container-image) has the image's tags and how to verify it.)
+([install.md](install.md#container-image) has the image's tags and how to verify it.)
 
 ## Templates
 

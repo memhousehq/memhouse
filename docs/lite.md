@@ -133,11 +133,10 @@ main()
   still being processed then is answered as `candidate` and finished the same way, so an
   answer of `candidate` after a wait that long is not yet the outcome.
 
-**Building.** From release 2.0.0 the libraries are `memhouse-lite` on PyPI and
+**Installing.** The libraries are `memhouse-lite` on PyPI and
 `@memhouse/lite` on npm, built by the release pipeline for Linux (x86_64 and arm64) and macOS
-on Apple silicon ([install guide](install.md#sdks-and-embedded-bindings)). Until that release
-is out, install the pre-release (`pip install memhouse-lite==2.0.0rc3`,
-`npm install @memhouse/lite@next`) or build them from a checkout:
+on Apple silicon ([install guide](install.md#sdks-and-embedded-bindings)): `pip install memhouse-lite`,
+`npm install @memhouse/lite`. To build them from a checkout instead:
 
 ```bash
 (cd bindings/python && ./test.sh && uvx maturin build)         # a wheel in target/wheels/ (CPython 3.9+, stable ABI)

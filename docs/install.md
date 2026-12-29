@@ -5,18 +5,6 @@ Every way to get MemHouse: the install script, Homebrew, the container image, th
 Cargo, and a build from source. How to check what you downloaded is in
 [supply chain](security/supply-chain.md); how releases are made is in [release.md](release.md).
 
-> **Status (30 November 2026).** Version 2.0.0 is not released yet; the commands below are
-> written for it. Its release candidate 2.0.0-rc.3 is published as a pre-release: a GitHub
-> pre-release with the binary archives, `install.sh`, the Homebrew formula and the signed
-> checksums; the crates on crates.io; `memhouse` and `memhouse-lite` on PyPI; `@memhouse/sdk`
-> and `@memhouse/lite` on npm under the `next` tag; and the container image and the Helm chart
-> tagged `2.0.0-rc.3`. The install script's `releases/latest` link and the image's `latest`
-> tag follow stable releases only, so until 2.0.0 is out they have nothing to install, and the
-> Homebrew tap does not exist yet. To run MemHouse before then, download `install.sh` from the
-> [pre-release](https://github.com/memhousehq/memhouse/releases/tag/v2.0.0-rc.3) and run
-> `sh install.sh --version 2.0.0-rc.3`, build from source ([below](#from-source)), or build the
-> image yourself (`docker build -t memhouse .`).
-
 ## Contents
 
 - [Platforms](#platforms)
@@ -47,13 +35,6 @@ release pipeline fails if a binary asks for a newer glibc than 2.39.
 ```bash
 curl -fsSLO https://github.com/memhousehq/memhouse/releases/latest/download/install.sh &&
   sh install.sh
-```
-
-Until 2.0.0 is released, that link has nothing to download. Install the pre-release by name:
-
-```bash
-curl -fsSLO https://github.com/memhousehq/memhouse/releases/download/v2.0.0-rc.3/install.sh &&
-  sh install.sh --version 2.0.0-rc.3
 ```
 
 The script is short and meant to be read before it is run. It:
@@ -182,8 +163,9 @@ The chart [`deploy/helm/memhouse`](../deploy/helm/memhouse) runs `memhouse serve
 Deployment against a Postgres you provide. It creates no database and stores no secret.
 
 > The chart is linted, rendered and checked against its schema on every change
-> (`scripts/helm-check.sh`), and its image is tested as two replicas on one Postgres. It has
-> not yet been installed on a cluster by the project: treat the first install as a test.
+> (`scripts/helm-check.sh`), and its image is tested as two replicas on one Postgres. It was
+> installed with these steps on a single-node Kubernetes 1.34 (k3s) for 2.0.0, in a namespace that
+> enforces the `restricted` Pod Security Standard. It has not been tried on a managed cluster.
 
 **1. The database.** Postgres 16 or newer with pgvector, reachable from the cluster. Create the
 extension once, as a superuser, so the application's user need not be one:
@@ -282,9 +264,6 @@ See the [developer guide](development.md#build).
 | TypeScript SDK | npm `@memhouse/sdk` | `npm install @memhouse/sdk` |
 | Lite embedded in Python | PyPI `memhouse-lite` (wheels for the three platforms above, CPython 3.9+) | `pip install memhouse-lite` |
 | Lite embedded in Node.js | npm `@memhouse/lite` (one package holding the addon of each platform) | `npm install @memhouse/lite` |
-
-Until 2.0.0 is released, name the pre-release: `memhouse==2.0.0rc3` and `memhouse-lite==2.0.0rc3`
-on PyPI, `@memhouse/sdk@next` and `@memhouse/lite@next` on npm.
 
 They carry the product version and are described in [sdk.md](sdk.md) and
 [lite.md](lite.md#embedded-python-and-node).
