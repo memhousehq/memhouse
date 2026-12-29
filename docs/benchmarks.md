@@ -895,7 +895,7 @@ sessions better, but was not shown to find more evidence, and costs more.** The 
 |---|---|---|---|---|
 | Session recall_all@5 | 77.1 | 79.2 | +2.1 [0.0 to 6.2] | 1 / 0 |
 | Session recall_all@10 | 89.6 | 91.7 | +2.1 [0.0 to 6.2] | 1 / 0 |
-| Session NDCG@10 | 82.3 | 85.9 | +3.6 [1.2 to 6.4] | 15 / 4 |
+| Session NDCG@10 | 82.3 | 85.9 | +3.6 [1.2 to 6.5] | 15 / 4 |
 | Round recall_all@10 | 77.1 | 79.2 | +2.1 [0.0 to 6.2] | 1 / 0 |
 | Round recall_all@50 | 83.3 | 83.3 | 0.0 [−6.2 to 6.2] | 1 / 1 |
 | Round NDCG@10 | 64.2 | 66.8 | +2.6 [−0.1 to 5.5] | 15 / 10 |
@@ -910,15 +910,24 @@ sessions better, but was not shown to find more evidence, and costs more.** The 
 - **Ranking:** only the gain at session level has a range that excludes zero.
 - **The ranges** are paired: the 48 differences resampled 10,000 times, with no correction for
   looking at several metrics. The sample is small, so a difference of a few points in recall
-  could be missed.
+  could be missed. The figures of each question are in
+  [`paired.csv`](../bench-results/20261227-174809-fe8ffb_longmemeval-m_m50_base/paired.csv), and the
+  last command below prints this table's quality rows from them.
+- **The ingest speeds in the two reports leave out the embedding of the rounds.** A run before each
+  one had computed the vectors, and none was added to the cache during the measured runs. (The
+  reports do not count cache hits; this was read from the database afterwards.) The runs before
+  them stored 20 (small) and 7 (base) rounds a second with 4 workers, embedding included.
 - **Compare these runs with each other only.** They use the full-precision `bge-small-en-v1.5`; the
   published LongMemEval_M figures use the quantized one. Another job on the laptop overlapped
   the first seconds of the `bge-small` run.
 
 ```bash
-# once with --concurrency 4 to compute the vectors, then this; [memory] recall_timeout_ms = 0
+# in the configuration, for every run below: [embedding] max_length = 256 (the default is 512)
+# and [memory] recall_timeout_ms = 0
+# each model once with --concurrency 4, which computes the vectors, then once as here
 memhouse bench run --dataset longmemeval-m --stride 10 --concurrency 1 --embedding-model bge-small-en-v1.5 --label m50-small
 memhouse bench run --dataset longmemeval-m --stride 10 --concurrency 1 --embedding-model bge-base-en-v1.5 --label m50-base   # with [embedding] dim = 768
+scripts/paired_ranges.py small base < bench-results/20261227-174809-fe8ffb_longmemeval-m_m50_base/paired.csv
 ```
 
 ## Lite profile
