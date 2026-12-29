@@ -23,8 +23,10 @@ path from 0.x data other than export and import.
 - **Templates** for support, sales, success, coding and personal use, as versioned, signed packages.
 - **Connectors** for HubSpot, Zendesk, Salesforce and Shopify, tested against mock accounts so
   far, and importers from Mem0, Zep and chat logs.
-- **Install** with a script, Homebrew, a container image, a Helm chart, Cargo, PyPI or npm. Every
-  artefact is listed in signed checksums ([docs/install.md](docs/install.md)).
+- **Install** with a script, Homebrew, a container image, a Helm chart, Cargo, PyPI or npm. The
+  release's files are listed in signed checksums, and the image and the chart are signed by digest
+  ([docs/install.md](docs/install.md),
+  [docs/security/supply-chain.md](docs/security/supply-chain.md#the-container-image)).
 
 **From a release candidate:** 2.0.0-rc.3 has schema version 12 and 2.0.0 has 19. The upgrade is
 automatic and only adds; Lite writes a copy of the file first. Take a backup before you upgrade

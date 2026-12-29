@@ -2437,13 +2437,31 @@ impl Store for PgStore {
     async fn migrate(&self, dim: usize, embedder_id: &str) -> anyhow::Result<()> {
         // One process at a time: `IF NOT EXISTS` does not stop two that start together on an empty
         // database from creating the same table (DEP-05, DEP-08). The lock has a connection of its
-        // own, so it takes none the migration needs, and it is a transaction's, so it also holds
-        // behind a pooler that shares sessions. The transaction keeps no snapshot and writes nothing.
+        // own, so it takes none of this process's pool, and it is a transaction's, so it also holds
+        // behind a pooler that shares sessions. A process that waits asks again in a new
+        // transaction and holds none in between: behind a pooler, any number of them leaves the
+        // migration its server connection (ADR 0006). The transaction writes nothing.
         let mut guard = sqlx::PgConnection::connect_with(&self.pool.connect_options()).await?;
-        sqlx::raw_sql("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = 0; SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0")
+        let mut waiting = false;
+        loop {
+            // No time limit of the server's may end the transaction, and the lock, under the
+            // migration. PostgreSQL knows `transaction_timeout` from version 17.
+            sqlx::raw_sql(
+                "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0; \
+                 SELECT set_config('transaction_timeout', '0', true) WHERE current_setting('server_version_num')::int >= 170000",
+            )
             .execute(&mut guard)
             .await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(7270010)").execute(&mut guard).await?;
+            if sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(7270010)").fetch_one(&mut guard).await? {
+                break;
+            }
+            sqlx::raw_sql("ROLLBACK").execute(&mut guard).await?;
+            if !waiting {
+                tracing::info!("another process is preparing the database schema; waiting for it");
+                waiting = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         let migrated = self.migrate_alone(dim, embedder_id).await;
         // The lock ends with the connection in any case; a failure to close it changes nothing.
         let _ = sqlx::raw_sql("COMMIT").execute(&mut guard).await;

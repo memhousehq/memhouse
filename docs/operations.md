@@ -210,7 +210,9 @@ Then:
   ([TLS to the database](#tls-to-the-database)).
 - Keep `max_connections` × number of instances below the database's connection limit, or put
   PgBouncer in transaction mode in front of it. While `[embedding.next]` is set, count it twice
-  per instance.
+  per instance. PgBouncer's pool needs at least two server connections: while an instance prepares
+  the schema at its start, it holds one for the lock and works on another. Instances that wait
+  for it hold none ([schema.md](schema.md)).
 - **Data residency:** with the default local embedding model, conversation text never leaves your
   network. Only enrichment (if you turn it on) sends text to the LLM endpoint you configure. Point
   it at a regional or self-hosted endpoint to keep data in region.
