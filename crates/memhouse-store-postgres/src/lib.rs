@@ -3972,7 +3972,8 @@ impl Store for PgStore {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
-                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, now()) ELSE j.enqueued_at END) * 1000000)::bigint)), \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, (SELECT min(n.run_after) FROM mh_enrich_job n \
+                   WHERE n.tenant = j.tenant AND n.subject = j.subject AND n.id > j.id AND n.status = 'pending')) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE ((c.status = 'pending' AND (c.run_after <= now() OR (c.attempts = 0 AND c.error IS NULL AND c.deferred_reason IS NULL AND EXISTS (SELECT 1 FROM mh_enrich_job n \
@@ -4009,7 +4010,8 @@ impl Store for PgStore {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
                outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
-                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, now()) ELSE j.enqueued_at END) * 1000000)::bigint)), \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, (SELECT min(n.run_after) FROM mh_enrich_job n \
+                   WHERE n.tenant = j.tenant AND n.subject = j.subject AND n.id > j.id AND n.status = 'pending')) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
