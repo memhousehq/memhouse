@@ -4,8 +4,8 @@
 | Field | Value |
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
-| Date | 13 November 2026; progress as of 23 December 2026 |
-| Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Date | 13 November 2026; progress as of 29 December 2026 |
+| Progress | 23 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0, not released yet; the pre-release 2.0.0-rc.3 is published (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -467,7 +467,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early; usage meter and budgets built 23 December 2026)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
-- [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits; started 27 December 2026)
+- [x] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (29 December 2026; added 28 November 2026, from G22's known limits)
 
 **F. Regulated**
 
@@ -4317,7 +4317,7 @@ hosted checks; what changed:
 
 #### G39 — Erasure that survives holds, restores and migration
 
-- [ ] **Done**
+- [x] **Done** (29 December 2026)
 
 > `/goal Close the erasure gaps G22 recorded as known limits: persist a continuation on each deletion request so that records held at the time are erased when their hold is released, extend the erasure ledger so a restore or a profile migration replays it (including a forget of a record that was only queued), and write the certificate's count in the erasure transaction. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -4406,7 +4406,20 @@ hosted checks; what changed:
     request is open a late step does no harm, since it erases what was asked for and counts it in the
     same transaction. One step is only checked just before it, not within: the removal of queued
     writes by source, user or agent. (A tenant's clean-up already answers whether it is complete.)
-  - Before the goal is closed: guard tier 1, on the machine with the benchmark data.
+- **Result (2026-12-29):** done, ahead of the rest of G26. A deletion that a legal hold delays is finished
+  when the hold is released, for a forget by record, user, agent, source and untrusted source. A
+  restore or a migration brings the open requests, their holds and what they keep. A record forgotten
+  while it was queued stays forgotten after a restore. The certificate counts what each erasure took,
+  also when the process stopped right after one.
+  - Schema versions 18 and 19, expand-only. Four new governance checks: 131 on Postgres, 125 on Lite,
+    all passing.
+  - Guard tier 1 passed on the machine with the benchmark data, on a copy of the benchmark database:
+    all 131 checks and all 35 metrics within their limits. The recall figures of LongMemEval and LoCoMo
+    are those of the baseline. Search p50 was 12.5 ms on LongMemEval (baseline 9.7, limit 14.7) and
+    11.6 ms on LoCoMo (baseline 9.0, limit 14.0). `main` was not run beside it, so this run does not
+    say whether the difference comes from these changes or from the machine.
+  - Left as it is: a request that was already `held` before schema version 18 is finished only as far as
+    the old lists lead, and one whose records they leave undecided stays open.
 
 ### Stage F — Regulated
 
