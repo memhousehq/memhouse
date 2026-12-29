@@ -377,7 +377,7 @@ async fn a_restore_removes_a_record_deleted_while_queued_and_one_dated_after_its
     assert!(!store.delete(T, forgotten.memory.id, "ada").await.unwrap(), "it was only queued");
     assert!(store.delete(T, dated_ahead.memory.id, "ada").await.unwrap());
     let ledger = store.ledger().unwrap();
-    assert_eq!(ledger.iter().map(|e| (e.scope.as_str(), e.memory_id)).collect::<Vec<_>>(), [("memory", Some(forgotten.memory.id)), ("memory", Some(dated_ahead.memory.id))]);
+    assert_eq!(ledger.iter().map(|e| (e.scope.as_str(), e.memory_id)).collect::<Vec<_>>(), [("record", Some(forgotten.memory.id)), ("memory", Some(dated_ahead.memory.id))]);
     drop(store);
 
     let from = manifest.verified_snapshot(&dir).unwrap();

@@ -1780,10 +1780,12 @@ impl PgStore {
         Ok((subjects.len() + promoted.len()) as u64)
     }
 
-    /// The ledger rows of queued records that were discarded and never stored.
+    /// The ledger rows of queued records that were discarded and never stored: exact ones, since a
+    /// discard erases nothing stored. (An import can bring a record that names one of these as its
+    /// source; a replay leaves it, as the discard did.)
     pub(crate) async fn ledger_discarded(&self, tx: &mut PgConnection, tenant: &str, subject: &str, ids: &[Uuid]) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT clock_timestamp(), $1, $2, i, 'memory', 'intake.discard' FROM unnest($3::uuid[]) AS t(i) \
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT clock_timestamp(), $1, $2, i, 'record', 'intake.discard' FROM unnest($3::uuid[]) AS t(i) \
              WHERE NOT EXISTS (SELECT 1 FROM mh_memory m WHERE m.tenant = $1 AND m.id = i)",
         )
         .bind(tenant)
@@ -2239,6 +2241,17 @@ impl PgStore {
         // of the sessions: a restored database is never left with half its deletions, and a
         // row that cannot be applied leaves nothing applied.
         let mut tx = self.pool.begin().await?;
+        // Erasures like any other: a new deletion request waits for them (`deletion_store`). Rows
+        // that bring a request and its holds wait like those do. Each tenant's guard is taken once, in one
+        // order and as strong as any of its rows needs: two transactions that share one and
+        // then both want it alone would block each other.
+        let mut guards: BTreeMap<&str, bool> = BTreeMap::new();
+        for e in &ordered {
+            *guards.entry(&e.tenant).or_default() |= e.scope == LEDGER_REQUEST;
+        }
+        for (tenant, alone) in guards {
+            sqlx::query(if alone { HOLD_GUARD_EXCLUSIVE } else { HOLD_GUARD_SHARED }).bind(tenant).execute(&mut *tx).await?;
+        }
         // Retention writes a row per record: one event per tenant says how many, not one each.
         // (By the row's own scope: an exact `record` or `record-reset` row is not a retention purge.)
         let mut retention: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
@@ -2249,10 +2262,6 @@ impl PgStore {
                 continue;
             }
             let mut request_holds = vec![];
-            // An erasure like any other: a new deletion request waits for it (`deletion_store`). A row
-            // that brings a request and its holds waits like those do.
-            let guard = if e.scope == LEDGER_REQUEST { HOLD_GUARD_EXCLUSIVE } else { HOLD_GUARD_SHARED };
-            sqlx::query(guard).bind(&e.tenant).execute(&mut *tx).await?;
             let removed = match e.scope.as_str() {
                 LEDGER_KEPT => {
                     let id = e.memory_id.ok_or_else(|| anyhow::anyhow!("a `{}` ledger row of {} without a memory id", e.scope, e.at.to_rfc3339()))?;

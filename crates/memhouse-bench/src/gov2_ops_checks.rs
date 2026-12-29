@@ -270,7 +270,14 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     promotion.records[0].memory.tenant = promoter.into();
     promotion.records[0].memory.metadata = from(kept.memory.id);
     let (kept_id, promotion_id) = (kept.memory.id, promotion.records[0].memory.id);
-    e.store.insert(&[kept]).await?;
+    // (An import can bring a record that names the queued one as its source.)
+    let mut above = record(&t, "dr:promoter", MemoryKind::Semantic, words("dr", 51), 0, |m| {
+        m.source = "dr-matter-50".into();
+        m.metadata = from(promotion_id);
+    });
+    above.memory.tenant = promoter.into();
+    let above_id = above.memory.id;
+    e.store.insert(&[kept, above]).await?;
     e.intake.enqueue(&promotion).await?;
 
     // The backup knows none of the holds, the requests or the deletions that follow.
@@ -377,9 +384,11 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     if (first_time, second_time) != (2, 0) {
         problems.push(format!("one record noted under two requests at one time: {first_time} rows applied, then {second_time} (2, then 0)"));
     }
-    let promoted = (r.intake.pending(promoter, promotion_id).await?.is_some(), r.store.get(promoter, kept_id).await?.is_some());
-    if promoted != (false, true) {
-        problems.push(format!("after the restore, the queued promotion of a forgotten record under a hold and the record are there: {promoted:?} ((false, true) expected)"));
+    let promoted = (r.intake.pending(promoter, promotion_id).await?.is_some(), r.store.get(promoter, kept_id).await?.is_some(), r.store.get(promoter, above_id).await?.is_some());
+    if promoted != (false, true, true) {
+        problems.push(format!(
+            "after the restore, the queued promotion of a forgotten record under a hold, the record, and a held record promoted from the queued one are there: {promoted:?} ((false, true, true) expected)"
+        ));
     }
     // The queue: what was forgotten is gone from it, the last write is still there.
     let mut in_queue = vec![];
