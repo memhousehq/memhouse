@@ -130,6 +130,21 @@ BEGIN
 END $$;
 "#;
 
+/// Take erased rounds out of the extraction jobs no worker has claimed yet, so that the other
+/// rounds gathered in them (`[enrich] gather_tokens`) are still read. Run before the statement that
+/// removes the jobs which read, or are reading, one of `ids`; a job left with no round goes there.
+async fn spare_waiting(tx: &mut sqlx::PgConnection, tenant: &str, ids: &[Uuid]) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE mh_enrich_job SET round_ids = ARRAY(SELECT r FROM unnest(round_ids) WITH ORDINALITY u(r, n) WHERE r <> ALL($2::uuid[]) ORDER BY n) \
+         WHERE tenant = $1 AND round_ids && $2::uuid[] AND NOT round_ids <@ $2::uuid[] AND status = 'pending' AND attempts = 0 AND cache_key IS NULL",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// The tables row-level security covers (TR-DB-03): every table that holds memory content or
 /// what is derived from it, by tenant and subject.
 pub(crate) const RLS_TABLES: [&str; 9] = ["mh_memory", "mh_structured", "mh_code_ref", "mh_link", "mh_recall", "mh_intake", "mh_request_key", "mh_enrich_job", "mh_consolidation"];
@@ -1068,6 +1083,7 @@ impl PgStore {
         if !read.contains(&id) {
             read.push(id);
         }
+        spare_waiting(tx, tenant, &read).await?;
         sqlx::query(
             "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND round_ids && $2::uuid[] RETURNING cache_key) \
              DELETE FROM mh_llm_cache c USING j WHERE c.key = ANY(string_to_array(j.cache_key, ','))",
@@ -1098,6 +1114,7 @@ impl PgStore {
         }
         // The jobs that read it go on both paths, as they did when the record was deleted; a
         // reset leaves their cached answers, like the vectors.
+        spare_waiting(tx, tenant, &[id]).await?;
         sqlx::query(
             "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND round_ids @> ARRAY[$2]::uuid[] RETURNING cache_key) \
              DELETE FROM mh_llm_cache c USING j WHERE $3 AND c.key = ANY(string_to_array(j.cache_key, ','))",
@@ -1183,6 +1200,7 @@ impl PgStore {
                     .bind(subject)
                     .fetch_all(&mut *tx)
                     .await?;
+            spare_waiting(tx, tenant, &ids).await?;
             sqlx::query(
                 "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND subject = $2 AND round_ids && $3::uuid[] RETURNING cache_key) \
                  DELETE FROM mh_llm_cache c USING j WHERE $4 AND c.key = ANY(string_to_array(j.cache_key, ','))",
@@ -1224,6 +1242,7 @@ impl PgStore {
             let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mh_memory WHERE tenant = $1 AND subject = $2").bind(tenant).bind(subject).fetch_one(&mut *tx).await?;
             if left > 0 {
                 // The subject's links, remembered responses and explanations stay with what is held.
+                spare_waiting(tx, tenant, &gone).await?;
                 sqlx::query(
                     "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND subject = $2 AND round_ids && $3::uuid[] RETURNING cache_key) \
                      DELETE FROM mh_llm_cache c USING j WHERE $4 AND c.key = ANY(string_to_array(j.cache_key, ','))",
@@ -1379,12 +1398,14 @@ impl PgStore {
         self.purge_part_vectors(tx, &parts).await?;
         let fact_rows: Vec<(Uuid, String)> = fact_rows.into_iter().map(|(id, subject, ..)| (id, subject)).collect();
         let facts = fact_rows.len() as i64;
+        let read: Vec<Uuid> = ids.iter().copied().chain(fact_rows.iter().map(|(i, _)| *i)).collect();
+        spare_waiting(tx, tenant, &read).await?;
         sqlx::query(
             "WITH j AS (DELETE FROM mh_enrich_job WHERE tenant = $1 AND round_ids && $2::uuid[] RETURNING cache_key) \
              DELETE FROM mh_llm_cache c USING j WHERE c.key = ANY(string_to_array(j.cache_key, ','))",
         )
         .bind(tenant)
-        .bind(ids.iter().copied().chain(fact_rows.iter().map(|(i, _)| *i)).collect::<Vec<Uuid>>())
+        .bind(&read)
         .execute(&mut *tx)
         .await?;
         let (mut ledger_subjects, mut ledger_ids) = (subjects.to_vec(), ids.to_vec());

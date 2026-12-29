@@ -423,6 +423,76 @@ of the write gate with real models, and a suite replayed as ingested conversatio
 extractor. Each needs a paid run; none has been made since these were built, and the QA
 results above are from before them.
 
+### How much one extraction call reads (`--enrich-chunk`)
+
+When this was measured, extraction made one model call for each `ingest`. The benchmarks ingest
+whole sessions, while the Claude Code and Codex hooks send one turn at a time, so a turn was read
+without the ones before it and every call repeated the instructions (about 1,200 tokens). Since then
+the service gathers a conversation's turns itself
+([`[enrich] gather_tokens`](configuration.md#enrich)); a benchmark run does not. `--enrich-chunk rounds:<n>` or
+`tokens:<n>` changes what one call reads; the stored rounds are the same in every run. Rounds of
+several days in one call are shown under a date line for each day.
+
+The comparison was fixed on 28 December 2026, before any run:
+
+- **Sizes:** one turn (LoCoMo: `rounds:2`; LongMemEval: `rounds:1`), one session, and
+  `tokens:2000`, `tokens:8000` and `tokens:40000` (a whole LoCoMo conversation, about 27,000 tokens).
+  All with `qwen/qwen3.7-flash`, prompt `facts-v5` and `--enrich-max-tokens 16000`, so that a
+  large chunk's answer is not cut.
+- **Questions:** all 1,540 of LoCoMo, answered and judged by `gpt-4o-mini`. As a check on
+  conversations with an assistant: one turn, one session and `tokens:8000` on every eighth
+  question of LongMemEval_S (63).
+- **Reported for each size:** calls, tokens, cost, facts, the share of a question's
+  labelled evidence messages that a fact cites, averaged over the questions
+  (`facts/evidence_cited`), retrieval and right answers.
+- **Rule:** a size is as good as one turn when the 95% interval of the paired difference in right
+  answers lies above -2 points on LoCoMo. Of the sizes that are as good, the one with the fewest
+  input tokens is proposed for the product. LongMemEval's 63 questions are too few to decide.
+
+**Result (2026-12-29), LoCoMo, 1,540 questions** (commit 4faaf07, SQLite, `bge-small-en-v1.5-onnx-Q`):
+
+| One call reads | Right answers | Difference from one turn, 95% interval | Calls | Input tokens | Extraction cost | Facts | Evidence cited by a fact |
+|---|---|---|---|---|---|---|---|
+| One turn (`rounds:2`) | 80.1 | | 2,977 | 4.67M | $0.076 | 2,035 | 63.2 |
+| One session | 82.7 | +2.5 (0.7 to 4.3) | 272 | 0.66M | $0.035 | 2,395 | 84.1 |
+| `tokens:2000` | **84.2** | +4.1 (2.3 to 5.8) | 114 | 0.43M | $0.027 | 1,945 | 78.8 |
+| `tokens:8000` | 81.9 | +1.8 (-0.2 to 3.7) | 32 | 0.32M | $0.017 | 1,286 | 64.9 |
+| Whole conversation | 79.6 | -0.5 (-2.5 to 1.4) | 10 | 0.28M | $0.028 | 1,280 | 56.4 |
+
+Intervals are a bootstrap over questions. Over the ten conversations they are wider for
+`tokens:8000` (-0.6 to 4.3), and still above zero for `tokens:2000` (2.5 to 5.9) and one session.
+
+- **Repeat.** One turn and `tokens:2000` were extracted, answered and judged a second time, because
+  the best of several sizes may be the luckiest: 78.2 and 84.6, a difference of +6.4 (4.6 to 8.2).
+- **Why one turn is worse:** it finds fewer facts, and fewer of the messages that matter are in one.
+  A message pair on its own often does not say what it is about.
+- **Why very large chunks are worse:** the model writes fewer facts for the same text. The limit on
+  its answer is not the cause, except in one of the ten whole conversations, which reached 16,000
+  tokens; the longest answer for `tokens:8000` had 4,113.
+- **What the rule says, and what is proposed.** `tokens:8000` is as good as one turn and has the
+  fewest input tokens, so the rule picks it. `tokens:2000` is proposed instead: it was 2.3 points
+  better than `tokens:8000` (0.6 to 4.2 by question, -0.2 to 5.1 by conversation), for one
+  hundredth of a dollar more on all of LoCoMo. This choice was made after seeing the scores.
+- **Limits.** One small extraction model, conversations between two people, and chunks that cross
+  sessions; the sizes other than one turn and `tokens:2000` ran once. The cost counts the provider's cheaper price for the repeated instructions, so it
+  falls less than the tokens do. On a plan with a limit on calls, the calls are what counts.
+
+**Result (2026-12-29), every eighth question of LongMemEval_S:** conversations with an assistant.
+
+| One call reads | Right answers (of 62) | Calls | Input tokens | Extraction cost | Facts | Evidence cited by a fact |
+|---|---|---|---|---|---|---|
+| One turn (`rounds:1`) | 51 | 14,924 | 24.2M | $0.427 | 14,378 | 88.0 |
+| One session | 51 | 2,961 | 6.4M | $0.203 | 11,592 | 86.8 |
+| `tokens:8000` | 52 | 299 | 2.5M | $0.130 | 8,270 | 88.3 |
+
+No difference in the answers shows here, and 62 questions could not show a small one (one turn
+against `tokens:8000`: -4.8 to +9.7). The saving does show: 50 times fewer calls and a tenth of the
+input tokens. `tokens:2000` was not run on this set. One question of the 63 (`gpt4_70e84552`) is left
+out at every size: the provider refused one of its sessions (HTTP 403), which stopped two of the
+runs; their remaining questions were run separately.
+
+All runs together, trials included, cost $6.71.
+
 ### First QA runs (no enrichment, answer prompt v1)
 
 | Dataset | Answer / judge model | Accuracy | Tokens (prompt + completion) | Cost |
@@ -1005,7 +1075,7 @@ Lite were not measured at one million.
 
 ## Governance suite
 
-`memhouse bench run --suite governance` runs 131 checks on Postgres (125 apply to Lite).
+`memhouse bench run --suite governance` runs 132 checks on Postgres (126 apply to Lite).
 A change is merged only when all of them pass in CI, with the real embedding model on both databases.
 [governance.md](governance.md) lists each one. Among them:
 prompt-injection persistence (0 of 15 attempts committed or recalled), false quarantine (0%),

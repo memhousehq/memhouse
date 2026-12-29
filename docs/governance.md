@@ -866,7 +866,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-131 checks pass on the current release on Postgres; on the Lite profile 125 apply and pass, and 6
+132 checks pass on the current release on Postgres; on the Lite profile 126 apply and pass, and 6
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -884,6 +884,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `determinism` | embeddings are reproducible, so runs can be repeated |
 | `enrich_async_gate` | recall works while enrichment is pending; derived facts are redacted and screened |
 | `enrich_deletion` | deleting a round removes its facts and cached extraction |
+| `enrich_gather` | of the rounds gathered for one extraction call, an erased one is not sent and the others still are; an agent's own rounds are never read with them |
 | `retention_cascade` | a retention purge removes old rounds with their derived facts, jobs and cached extraction, and keeps explicit memories |
 | `recall_plan_scoped` | the recall statement's query plan only reads the requested subject's rows |
 | `exact_topk` | vector recall returns exactly the brute-force top 10 |

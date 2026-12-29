@@ -329,8 +329,12 @@ It reports p50 and p95 recall latency (see [benchmarks.md](benchmarks.md)).
 
 ## Enrichment workers
 
-With `[enrich] enabled = true`, every ingest queues one job per session. Workers in any
-`memhouse serve` process with `workers > 0` drain the queue.
+With `[enrich] enabled = true`, an ingest queues a job for its rounds. Workers in any
+`memhouse serve` process with `workers > 0` drain the queue. Turns that arrive one by one, as an
+agent's hook sends them, join the job of their conversation while it waits: until it holds about
+`gather_tokens` (2,000), the conversation has been quiet for `gather_quiet_secs` (5 minutes), or
+`gather_max_wait_secs` (30 minutes) have passed. Waiting jobs count as `pending`, and queue
+lag is counted from when a job is due.
 
 ```mermaid
 sequenceDiagram
@@ -360,6 +364,7 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> pending: ingest
+    pending --> pending: more turns of the conversation join
     pending --> running: claimed (lease 5 min)
     running --> done: facts stored / cached / skipped
     running --> pending: error, retry after 2^attempts s
@@ -384,7 +389,8 @@ stateDiagram-v2
   the limit or restart, then re-queue them with the `UPDATE` below.
 - Repeated sessions are free: answers are cached under the hash of the prompt version, model,
   endpoint and prompt.
-- Sessions with less than `min_user_chars` of user text are skipped without a call.
+- Chunks (the rounds read in one call) with less than `min_user_chars` of user text are skipped
+  without a call.
 - On a plan you already pay for: your ChatGPT plan, on a local server only, or the API credits of a
   Claude plan (see [subscriptions.md](subscriptions.md)). A usage limit pauses the queue for 15
   minutes at a time and uses up no attempts (`memhouse_operations_total{op="enrich",outcome="deferred"}`).

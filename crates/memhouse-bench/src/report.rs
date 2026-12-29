@@ -48,6 +48,9 @@ pub struct RunConfig {
     pub answer_instructions: Option<String>,
     #[serde(default)]
     pub enrich_model: Option<String>,
+    /// What one extraction call read, when not one session (`--enrich-chunk`).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub enrich_chunk: Option<String>,
     pub host: String,
 }
 
@@ -106,7 +109,10 @@ pub fn markdown(s: &Summary) -> String {
             o,
             "| Answer model | `{m}` (top {} rounds{}, answer prompt v{}{}{}) |",
             c.answer_k.unwrap_or(0),
-            c.enrich_model.as_ref().map(|e| format!(" + facts from `{e}`")).unwrap_or_default(),
+            c.enrich_model
+                .as_ref()
+                .map(|e| format!(" + facts from `{e}`{}", c.enrich_chunk.as_ref().map(|k| format!(" in chunks of {k}")).unwrap_or_default()))
+                .unwrap_or_default(),
             c.answer_prompt.unwrap_or(1),
             c.answer_instructions.as_ref().map(|h| format!(", instructions on trial {h}")).unwrap_or_default(),
             c.answer_steps.map(|n| format!(", up to {n} turns of further searches{}", if c.search_first { ", at least one" } else { "" })).unwrap_or_default()
@@ -244,7 +250,7 @@ pub fn markdown(s: &Summary) -> String {
             let _ = writeln!(o, "| Model | `{}` |", e.model);
             let _ = writeln!(
                 o,
-                "| Jobs (one per ingested session) | {} ({} LLM calls, {} from cache, {} skipped as too short, {} failed) |",
+                "| Jobs (one per ingested session, or per chunk with `--enrich-chunk`) | {} ({} LLM calls, {} from cache, {} skipped as too short, {} failed) |",
                 e.jobs, e.llm_calls, e.cached, e.skipped, e.failed
             );
             let _ = writeln!(o, "| Facts stored | {} |", e.facts);
@@ -253,7 +259,7 @@ pub fn markdown(s: &Summary) -> String {
             if read > 0 {
                 let _ = writeln!(
                     o,
-                    "| Tiers | rules only (skipped) {} · small model {} · large model {} ({:.1}% of the sessions a model read; {} more held back by the cap) |",
+                    "| Tiers | rules only (skipped) {} · small model {} · large model {} ({:.1}% of the jobs a model read; {} more held back by the cap) |",
                     t.rules,
                     t.small,
                     t.large,
@@ -262,7 +268,7 @@ pub fn markdown(s: &Summary) -> String {
                 );
                 let _ = writeln!(
                     o,
-                    "| Extraction calls per round | {:.3} needed ({} extractions, one per session and tier, over {} rounds); {} made in this run, the rest from the cache |",
+                    "| Extraction calls per round | {:.3} needed ({} extractions, one per job and tier, over {} rounds); {} made in this run, the rest from the cache |",
                     (read + t.large) as f64 / t.rounds.max(1) as f64,
                     read + t.large,
                     t.rounds,
@@ -270,7 +276,7 @@ pub fn markdown(s: &Summary) -> String {
                 );
                 let _ = writeln!(
                     o,
-                    "| Extraction confidence | mean {:.2}; below 0.5: {} · below 0.6: {} · below 0.7: {} sessions of {} |",
+                    "| Extraction confidence | mean {:.2}; below 0.5: {} · below 0.6: {} · below 0.7: {} jobs of {} |",
                     t.mean_confidence, t.below[0], t.below[1], t.below[2], read
                 );
             }

@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 131 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 132 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -1570,6 +1570,16 @@ which is named.
   - [x] tiered classifier for the write gate: rules, small model, large model within a per-tenant cap (`[intake] classifier = "tiered"`; added 20 November 2026, ECON-04 names the gate's confidence; not yet run with real models)
 - **Done when:** LongMemEval_S QA (T4, with approval) ≥ 86.0 with preference ≥ 80; LoCoMo QA (T3) ≥ 84.5; large-model calls ≤ 30% of writes.
 - **Guard:** T2 per change, T3 at the end. **Depends on:** G13, G36. **Milestone:** engine complete.
+- **Result (2026-12-29), how much one extraction call reads.** `memhouse bench run --enrich-chunk`
+  compares one turn (what the coding hooks send), one session and larger chunks. LoCoMo answers:
+  one turn 80.1, one session 82.7, chunks of about 2,000 tokens **84.2** (repeated: 78.2 against
+  84.6), 8,000 tokens 81.9, whole conversations 79.6; 2,000 tokens take 114 calls where one turn
+  takes 2,977 ([benchmarks.md](benchmarks.md#how-much-one-extraction-call-reads---enrich-chunk)).
+- **Result (2026-12-29), rounds are gathered.** `[enrich] gather_tokens` (2,000), `gather_quiet_secs`
+  (300) and `gather_max_wait_secs` (1,800): the rounds of a conversation that arrive in several
+  ingests join one waiting job, on both stores and without a schema change. One larger ingest
+  is still read whole. An erased round leaves a waiting job without taking the others with it.
+  **Governance: 132 checks** (Lite 126 applicable), one new: `enrich_gather`.
 - **Result (2026-11-20), first session: what could be built and measured without a model key.**
   - **Corrections supersede what they correct.** A statement with a correction marker now
     supersedes the closest older record at cosine 0.6 (`[intake] marked_correction_threshold`;

@@ -4,7 +4,7 @@
 //! Row-level security and monthly partitions belong to the Postgres store: one file with one
 //! writer has neither a second connection to defend against nor partitions to drop.
 
-use crate::records::{audit_in, drop_jobs, Below};
+use crate::records::{audit_in, drop_jobs, spare_waiting, Below};
 use crate::util::*;
 use crate::SqliteStore;
 use chrono::Utc;
@@ -298,6 +298,7 @@ impl SqliteStore {
             let subjects: HashSet<&str> = batch.iter().map(|b| b.1.as_str()).collect();
             // The jobs that read a purged record or a fact that went with it.
             let read_list = ids_json(&ids.iter().chain(fact_ids.iter()).copied().collect::<Vec<Uuid>>());
+            spare_waiting(&tx, tenant, &read_list)?;
             for subject in subjects {
                 let jobs = rows(
                     &tx,

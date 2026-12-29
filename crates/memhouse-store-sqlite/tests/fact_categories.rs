@@ -43,6 +43,7 @@ async fn engine(path: &std::path::Path, categories: bool, weight: f32) -> (Engin
     cfg.embedding.dim = 8;
     cfg.memory.tenant = T.into();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 5;
     cfg.enrich.categories = categories;
     cfg.memory.category_weight = weight;

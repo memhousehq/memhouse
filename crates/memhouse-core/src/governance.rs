@@ -1330,6 +1330,7 @@ pub mod evidence {
         ("determinism", "Strategy 7.1"),
         ("enrich_async_gate", "QUAL-02 / GOV-05 (derived path)"),
         ("enrich_deletion", "GOV-07 / TR-WF-01 (derived path)"),
+        ("enrich_gather", "GOV-07 / GOV-02 (derived path)"),
         ("retention_cascade", "GOV-08 / TR-WF-01 (derived path)"),
         ("recall_plan_scoped", "TR-RQ-01 / SCALE-04"),
         ("exact_topk", "TR-RQ-02 / SCALE-03"),

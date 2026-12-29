@@ -294,6 +294,9 @@ pub struct IntakeWrite {
     pub audit: Vec<AuditEntry>,
     /// Queue enrichment for these rounds: (subject, session id, round ids).
     pub enrich: Option<(String, String, Vec<Uuid>)>,
+    /// With `enrich`: the rounds may join a job of their conversation that still waits
+    /// ([`crate::enrich::Gather`]). A store that does not gather queues a job for them, as without it.
+    pub gather: Option<crate::enrich::Gather>,
     /// The enrichment job these facts come from, and the attempt that holds it: nothing is
     /// written, and the write answers false, once another worker has claimed the job.
     pub enriches: Option<(i64, i32)>,
@@ -1052,6 +1055,8 @@ impl Engine {
             supersede,
             confirm,
             audit,
+            // An evaluation replays whole conversations and waits for their facts.
+            gather: enrich.as_ref().and_then(|_| crate::enrich::Gather::of(&self.cfg.enrich)).filter(|_| !crate::economics::is_scratch(&p.tenant)),
             enrich,
             enriches: None,
             outcome: outcome.clone(),

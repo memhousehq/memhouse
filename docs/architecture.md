@@ -184,6 +184,8 @@ results with `rerank_skipped` set. The default covers one recall at a time on a 
 
 With `[enrich] enabled = true`, the insert stage of an ingested session also writes one row to
 `mh_enrich_job`, in the same transaction; nothing on the write or read path waits for an LLM.
+Turns that arrive one by one join the waiting row of their conversation, so one call reads about
+2,000 tokens of it (`gather_tokens`).
 Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
 
 1. **Workers** (`[enrich] workers`, default 8, in `memhouse serve` and `memhouse bench`) claim
@@ -194,7 +196,7 @@ Enrichment is a later stage of the write pipeline, run by the same `JobRunner`.
 2. **Extraction:** the session's committed rounds go to a small chat model (default
    `qwen/qwen3.7-flash` on OpenRouter, about $0.00008 per session; any OpenAI-compatible endpoint
    works, including a local Ollama). User text is sent in full and assistant replies are cut to
-   `assistant_chars` (300). Sessions with less than `min_user_chars` of user text are skipped
+   `assistant_chars` (300). Chunks with less than `min_user_chars` of user text are skipped
    without a call. The model returns short, self-contained facts (events, facts, preferences,
    plans), each with the rounds it came from. A fact about an event says when in its text, as
    an absolute date worked out from the time its round was said ("on 14 July 2023", never

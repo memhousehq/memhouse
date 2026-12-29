@@ -77,6 +77,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     let mut cfg = Config::default();
     cfg.memory.tenant = tenant.clone();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.workers = 0;
     cfg.governance.audit_reads = false;
@@ -2636,6 +2637,60 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             .await,
         );
+        // A tenant of its own: the kit's has policy layers by now.
+        let gather = format!("{t}-gather");
+        r.outcome(
+            "enrichment_rounds_are_gathered",
+            "turns that arrive one by one wait in one extraction job until it is full or its conversation is quiet; a job that is due takes no more turns, is late only from then on, and one that still waits does not hold up a later one of its subject",
+            async {
+                let (tenant, t) = (gather.clone(), gather.as_str());
+                let gathering = |quiet: u64| {
+                    let mut cfg = (*e.cfg).clone();
+                    cfg.memory.tenant = tenant.clone();
+                    (cfg.enrich.gather_tokens, cfg.enrich.gather_quiet_secs, cfg.enrich.gather_max_wait_secs) = (100, quiet, 3600);
+                    e.clone().reconfigure(cfg)
+                };
+                let turn = |e: Engine, subject: &'static str, session: &'static str, text: String| async move {
+                    let messages = vec![Message { role: "user".into(), content: text, timestamp: None, id: None }];
+                    e.ingest(IngestRequest { subject: Some(subject.into()), session_id: Some(session.into()), messages, actor: Some("conformance".into()), wait: true, ..Default::default() }).await
+                };
+                let done = EnrichOutcome { skipped: true, tier: "rules".into(), ..Default::default() };
+                // A full chunk of one conversation, behind another that would wait for an hour.
+                let (slow, behind) = (gathering(3600), "kit:gather-behind");
+                turn(slow.clone(), behind, "s-a", "We adopted a kitten.".into()).await?;
+                turn(slow.clone(), behind, "s-a", "She sleeps on the piano.".into()).await?;
+                let waits = store.enrich_claim_for(t, behind, 1, 60).await?.is_empty() && store.enrich_status(t, Some(behind)).await?.oldest_pending_secs.is_none();
+                turn(slow, behind, "s-b", format!("I moved. {}", "word ".repeat(150))).await?;
+                let mut order = vec![];
+                while let Some(j) = store.enrich_claim_for(t, behind, 1, 60).await?.pop() {
+                    order.push((j.session_id.clone(), j.round_ids.len()));
+                    store.enrich_finish(j.id, j.attempts, None, &done).await?;
+                }
+                let in_order = order == [("s-a".to_string(), 2), ("s-b".to_string(), 1)];
+                // Quiet for long enough, and no worker came: the next turn starts a job of its own.
+                let (quick, late) = (gathering(2), "kit:gather-late");
+                let began = std::time::Instant::now();
+                turn(quick.clone(), late, "s-a", "We adopted a kitten.".into()).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+                turn(quick, late, "s-a", "She sleeps on the piano.".into()).await?;
+                // The two seconds of gathering are not lag, before the claim or after it: the lag
+                // is at most the time that has passed less those two, however slow the machine is
+                // (and a tenth for two clocks). The time after them is.
+                let most = || began.elapsed().as_secs_f64() - 2.0 + 0.1;
+                let st = store.enrich_status(t, Some(late)).await?;
+                let (first_lag, first_most) = (st.oldest_pending_secs.unwrap_or(-1.0), most());
+                let claimed = store.enrich_claim_for(t, late, 1, 60).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let running = store.enrich_status(t, Some(late)).await?.oldest_pending_secs.unwrap_or(-1.0);
+                let running_most = most();
+                let late_since_due = (0.0..=first_most).contains(&first_lag) && (first_lag + 0.4..=running_most).contains(&running);
+                let closed = st.pending == 2 && claimed.len() == 1 && claimed[0].round_ids.len() == 1;
+                Ok(unless(waits && in_order && closed && late_since_due, || {
+                    format!("waits, and is not late: {waits}; jobs claimed after a full one behind them: {order:?}; a due job is closed: {closed} ({st:?}, claimed {claimed:?}); lag {first_lag} (at most {first_most}), and once claimed {running} (at most {running_most})")
+                }))
+            }
+            .await,
+        );
         r.outcome(
             "deferred_enrichment_job_waits",
             "an extraction job put back to wait is not a failed attempt, carries its reason, is counted as deferred and not as pending, is not claimed before its time, and is claimed again once it is due; a worker that lost its claim can neither put the job back nor fail or finish it, nor store what it extracted",
@@ -2728,7 +2783,7 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }
             .await,
         );
-        for tenant in [&other, &format!("{econ}-lapse"), &format!("{econ}-free"), &format!("{econ}-wake")] {
+        for tenant in [&gather, &other, &format!("{econ}-lapse"), &format!("{econ}-free"), &format!("{econ}-wake")] {
             let _ = e
                 .forget_by(ForgetRequest {
                     tenant: Some(tenant.to_string()),

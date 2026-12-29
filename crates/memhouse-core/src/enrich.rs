@@ -159,6 +159,70 @@ impl Spend {
     }
 }
 
+/// A round as the extractor is given it ([`render`]): what is shown in full, and the reply that
+/// is cut to `assistant_chars`.
+fn parts(r: &Memory) -> (&str, Option<&str>) {
+    match crate::engine::reply_at(&r.content) {
+        Some(p) if p > 0 => (&r.content[..p - 1], Some(&r.content[p..])),
+        // A round that is one `assistant:` message (a session that opens with a reply) is
+        // left as it has been shown since replies were kept whole: the extractions of
+        // the published benchmark runs are cached under those prompts.
+        Some(_) => (r.content.as_str(), None),
+        None => (crate::engine::vector_text(r), None),
+    }
+}
+
+/// About how many tokens of a round the extractor is shown.
+pub fn shown_tokens(r: &Memory, assistant_chars: usize) -> usize {
+    let (whole, reply) = parts(r);
+    crate::pack::approx_tokens(whole) + reply.map_or(0, |a| a.chars().take(assistant_chars).count() / 4)
+}
+
+/// How rounds that arrive one ingest at a time are read together (`[enrich] gather_*`). On LoCoMo,
+/// chunks of about 2,000 tokens gave better answers than one turn at a time, with a twentieth
+/// of the calls (docs/benchmarks.md).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gather {
+    pub tokens: usize,
+    pub quiet_secs: u64,
+    pub max_wait_secs: u64,
+    pub assistant_chars: usize,
+}
+
+impl Gather {
+    pub fn of(cfg: &crate::config::EnrichConfig) -> Option<Gather> {
+        let g = Gather { tokens: cfg.gather_tokens, quiet_secs: cfg.gather_quiet_secs, max_wait_secs: cfg.gather_max_wait_secs, assistant_chars: cfg.assistant_chars };
+        (g.tokens > 0).then_some(g)
+    }
+
+    fn size<'a>(&self, rounds: impl Iterator<Item = &'a Memory>) -> usize {
+        rounds.map(|r| shown_tokens(r, self.assistant_chars)).sum()
+    }
+
+    /// Whether `new` rounds may join the job of `waiting` ones of the same conversation: there is
+    /// room, and they are the same people's to read. A fact may cite rounds of the whole job,
+    /// so rounds of another scope, user or label are never read with these.
+    pub fn joins(&self, waiting: &[Memory], new: &[&Memory]) -> bool {
+        let Some(first) = waiting.first() else { return false };
+        let alike = |r: &Memory| r.scope == first.scope && crate::intake::same_labels(&r.labels, &first.labels) && r.provenance.user == first.provenance.user;
+        waiting.iter().chain(new.iter().copied()).all(alike) && self.size(waiting.iter()) + self.size(new.iter().copied()) <= self.tokens
+    }
+
+    /// When a job of these rounds, queued `waited_secs` ago, is due, in seconds from now, if
+    /// nothing joins it: at once when it is full.
+    pub fn due_in(&self, rounds: &[&Memory], waited_secs: u64) -> u64 {
+        if self.size(rounds.iter().copied()) >= self.tokens {
+            return 0;
+        }
+        self.quiet_secs.min(self.max_wait_secs.saturating_sub(waited_secs))
+    }
+}
+
+/// A date as the extractor is given it.
+fn day_line(t: Option<DateTime<Utc>>) -> String {
+    t.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into())
+}
+
 /// Render a session for the extractor: rounds numbered from 1, user text in full, assistant
 /// replies cut to `assistant_chars`. Returns the text and the total user characters.
 ///
@@ -179,16 +243,16 @@ impl Spend {
 fn render(rounds: &[Memory], assistant_chars: usize, dates: impl Fn(&Memory, &str) -> Vec<crate::query::EventDate>) -> (String, usize) {
     let mut out = String::new();
     let mut user_chars = 0;
+    // Rounds of several days read together: each day opens with its own date line, since a
+    // relative phrase counts from the day it was said. Rounds of one day are shown as before.
+    let day = |r: &Memory| r.occurred_at.map(|t| t.date_naive());
+    let many_days = rounds.iter().any(|r| day(r) != day(&rounds[0]));
     for (i, r) in rounds.iter().enumerate() {
+        if many_days && (i == 0 || day(r) != day(&rounds[i - 1])) {
+            out.push_str(&format!("[Session date: {}]\n", day_line(r.occurred_at)));
+        }
         out.push_str(&format!("[round {}]\n", i + 1));
-        let (user, assistant) = match crate::engine::reply_at(&r.content) {
-            Some(p) if p > 0 => (&r.content[..p - 1], Some(&r.content[p..])),
-            // A round that is one `assistant:` message (a session that opens with a reply) is
-            // left as it has been shown since replies were kept whole: the extractions of
-            // the published benchmark runs are cached under those prompts.
-            Some(_) => (r.content.as_str(), None),
-            None => (crate::engine::vector_text(r), None),
-        };
+        let (user, assistant) = parts(r);
         user_chars += user.chars().count();
         out.push_str(user.trim());
         if assistant.is_none() && user.len() < r.content.len() {
@@ -742,7 +806,10 @@ impl Engine {
         let model = chat.id();
         let mut rounds = self.store.get_many(&job.tenant, &job.round_ids).await?;
         rounds.retain(|m| m.status == MemoryStatus::Committed);
-        rounds.sort_by_key(|m| (m.occurred_at, m.metadata["round"].as_i64(), m.id));
+        // In the order they were said. Rounds of one time keep the order they were queued in: the
+        // numbers in their metadata start again with every ingest.
+        let place: std::collections::HashMap<_, _> = job.round_ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        rounds.sort_by_key(|m| (m.occurred_at, place.get(&m.id).copied()));
         let mut outcome = EnrichOutcome { model: model.clone(), ..Default::default() };
         if rounds.is_empty() {
             outcome.skipped = true;
@@ -768,7 +835,8 @@ impl Engine {
             crate::metrics::inc("memhouse_enrich_tier_total", &[("tier", "rules")], 1.0);
             return Ok((None, outcome));
         }
-        let date_line = session_time.map(|t| t.format("%Y-%m-%d (%A)").to_string()).unwrap_or_else(|| "unknown".into());
+        let days: std::collections::HashSet<_> = rounds.iter().map(|r| r.occurred_at.map(|t| t.date_naive())).collect();
+        let date_line = if days.len() > 1 { "given above the rounds of each day, and it holds for those rounds".to_string() } else { day_line(session_time) };
         // With one language the prompt is unchanged, so what was extracted before stays cached.
         let any_language = if self.languages.packs().len() > 1 { ANY_LANGUAGE } else { "" };
         // They help a fact keep a name; the session is extracted without them when they cannot be read.
@@ -905,10 +973,21 @@ impl Engine {
         let cfg = &self.cfg.enrich;
         let model = chat.id();
         let key = cache_key(&model, prompt);
+        // An answer cut at the token limit is kept for that limit only: with a higher one the
+        // session is read again.
+        let limit = if large { cfg.large_llm.max_tokens } else { cfg.llm.max_tokens };
+        let cut_key = cache_key(&format!("{model} cut at {limit}"), prompt);
         // An erasure removes a job with its rounds, and the cached answers the job names. A job
         // that is gone has no rounds left to read: its answer is neither kept nor used.
         const GONE: &str = "the session's rounds were deleted while it was being read: nothing extracted from them is kept";
-        if let Some(a) = self.store.llm_cache_get(&key).await? {
+        let (key, answer) = match self.store.llm_cache_get(&key).await? {
+            Some(a) => (key, Some(a)),
+            None => match self.store.llm_cache_get(&cut_key).await? {
+                Some(a) => (cut_key.clone(), Some(a)),
+                None => (key, None),
+            },
+        };
+        if let Some(a) = answer {
             // The answer an earlier job left is this job's too from here on.
             anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
             outcome.cached = true;
@@ -962,7 +1041,8 @@ impl Engine {
         outcome.usage = usage;
         outcome.calls += 1;
         // Cache only answers that parse, so a malformed one is retried next time.
-        parse(&a)?;
+        let (_, complete) = parse_answer(&a)?;
+        let key = if complete { key } else { cut_key };
         anyhow::ensure!(self.store.llm_cache_put_for(job.id, &key, &model, &a).await?, GONE);
         Ok((key, a))
     }
@@ -1045,7 +1125,8 @@ impl Engine {
                 kind,
                 status: MemoryStatus::Candidate,
                 content,
-                session_id: Some(job.session_id.clone()),
+                // The conversation it was said in: a job may hold rounds of several.
+                session_id: src.first().and_then(|r| r.session_id.clone()).or_else(|| Some(job.session_id.clone())),
                 turn_ref: Some(refs.join(",")).filter(|r| !r.is_empty()),
                 occurred_at: when,
                 valid_from: when.unwrap_or(now),
@@ -1169,6 +1250,36 @@ mod tests {
     }
 
     #[test]
+    fn rounds_are_gathered_up_to_a_size_and_only_with_their_like() {
+        let round = |text: &str| -> Memory {
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::now_v7(), "tenant": "t", "subject": "s", "kind": "episodic", "status": "committed", "content": text,
+                "valid_from": "2023-12-17T10:00:00Z", "source": "t", "confidence": 1.0, "created_at": "2023-12-17T10:00:00Z"
+            }))
+            .unwrap()
+        };
+        let cfg = crate::config::EnrichConfig { gather_tokens: 100, assistant_chars: 40, ..Default::default() };
+        let g = Gather::of(&cfg).unwrap();
+        assert_eq!(Gather::of(&crate::config::EnrichConfig { gather_tokens: 0, ..cfg }), None);
+        let (small, large) = (round(&format!("user: {}", "word ".repeat(20))), round(&format!("user: {}", "word ".repeat(200))));
+        assert!(g.joins(std::slice::from_ref(&small), &[&small]) && !g.joins(std::slice::from_ref(&small), &[&large]) && !g.joins(&[], &[&small]));
+        // Of a reply only what the extractor is shown counts.
+        let reply = round(&format!("user: Hi.\nassistant: {}", "é".repeat(5000)));
+        assert!(shown_tokens(&reply, 40) < 20 && g.joins(std::slice::from_ref(&small), &[&reply]));
+        // A round that is only a reply is shown whole, and counts whole.
+        assert!(shown_tokens(&round(&format!("assistant: {}", "word ".repeat(200))), 40) > 100);
+        let labelled = |l: [&str; 2]| Memory { labels: l.map(String::from).to_vec(), ..small.clone() };
+        assert!(g.joins(&[labelled(["hr", "private"])], &[&labelled(["private", "hr"])]));
+        for change in [|m: &mut Memory| m.scope.agent = Some("a".into()), |m: &mut Memory| m.labels = vec!["hr".into()], |m: &mut Memory| m.provenance.user = Some("u".into())] {
+            let mut other = small.clone();
+            change(&mut other);
+            assert!(!g.joins(std::slice::from_ref(&small), &[&other]));
+        }
+        // Full: at once. Else after the quiet time, and never past the longest wait.
+        assert_eq!((g.due_in(&[&large], 0), g.due_in(&[&small], 0), g.due_in(&[&small], 1700), g.due_in(&[&small], 9999)), (0, 300, 100, 0));
+    }
+
+    #[test]
     fn the_large_tier_keeps_to_the_tenants_share() {
         let s = Spend::default();
         for session in ["s1", "s2", "s3"] {
@@ -1207,6 +1318,14 @@ mod tests {
             "[round 1]\nuser: My son fell off his bike last Thursday.\nassistant: Oh no!\n(dates: \"last thursday\" = 2023-12-14 (Thu))\n[round 2]\nuser: I like tea.\n"
         );
         assert_eq!(user_chars, "user: My son fell off his bike last Thursday.".len() + "user: I like tea.".len());
+        // Rounds of several days: each day has its own date line, and one day needs none.
+        let mut later = round("user: I sold the bike yesterday.");
+        later.occurred_at = Some("2023-12-20T10:00:00Z".parse().unwrap());
+        let (text, _) = render(&[round("user: I like tea."), round("user: And jam."), later], 300, resolve);
+        assert_eq!(
+            text,
+            "[Session date: 2023-12-17 (Sunday)]\n[round 1]\nuser: I like tea.\n[round 2]\nuser: And jam.\n[Session date: 2023-12-20 (Wednesday)]\n[round 3]\nuser: I sold the bike yesterday.\n(dates: \"yesterday\" = 2023-12-19 (Tue))\n"
+        );
         // What a term is looked for in has neither the marks nor the speakers.
         let talk = [round("user: My round trip.\nassistant: Dates: none."), round("Red Desk: hello")];
         assert_eq!(said(&talk, 300), "My round trip.\nDates: none.\n.\nhello\n.\n");

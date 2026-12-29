@@ -70,6 +70,7 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
 
 fn enriching(c: &mut Config) {
     c.enrich.enabled = true;
+    c.enrich.gather_tokens = 0;
     c.enrich.min_user_chars = 1;
     c.enrich.workers = 0;
     c.enrich.max_cost_usd = 0.0;

@@ -133,6 +133,7 @@ fn at(day: &str) -> DateTime<Utc> {
 fn extracting(base: &Engine, script: Vec<(String, serde_json::Value)>) -> Engine {
     let mut cfg = (*base.cfg).clone();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.escalate = false;
     cfg.enrich.max_cost_usd = 0.0;

@@ -6,6 +6,13 @@ REST and MCP API has its own version and stability policy ([docs/api-stability.m
 
 ## Unreleased
 
+- Background extraction reads the turns of a conversation together instead of making one model call
+  for every turn: up to about 2,000 tokens, or once the conversation has been quiet for five
+  minutes. In a benchmark on LoCoMo, chunks of this size gave 4 to 6 points more right answers than
+  single turns, with 114 calls instead of 2,977; its chunks were cut from stored conversations,
+  also across sessions, without the waiting times.
+  New settings: `[enrich] gather_tokens` (0 turns it off), `gather_quiet_secs`,
+  `gather_max_wait_secs`.
 - **What a fact is about.** With `[enrich] categories` the extractor names it from a closed list of
   20 categories, kept as tags such as `about:place`. With `[memory] category_weight` a question that
   names a category ("which cities has she visited") gets one more search over the facts with its tag.

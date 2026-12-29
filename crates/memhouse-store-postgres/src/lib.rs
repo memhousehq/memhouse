@@ -1768,6 +1768,24 @@ impl PgStore {
         Ok(inserted)
     }
 
+    /// A subject's jobs are read in order, so those that still gather rounds before `job` are due
+    /// no later than it: one conversation's quiet time does not hold up another's full chunk. A
+    /// job another ingest is adding to just then is passed over, so that neither waits for the
+    /// other; a claim takes it all the same once `job` is due.
+    async fn due_before(&self, tx: &mut sqlx::PgConnection, tenant: &str, subject: &str, job: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE mh_enrich_job j SET run_after = o.run_after FROM mh_enrich_job o WHERE o.id = $3 AND j.run_after > o.run_after AND j.id IN \
+               (SELECT c.id FROM mh_enrich_job c WHERE c.tenant = $1 AND c.subject = $2 AND c.id < $3 AND c.status = 'pending' AND c.attempts = 0 \
+                  AND c.deferred_reason IS NULL AND c.error IS NULL FOR UPDATE SKIP LOCKED)",
+        )
+        .bind(tenant)
+        .bind(subject)
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
+        Ok(())
+    }
+
     /// One audit event inside the caller's transaction (the chain lock is held until it commits).
     async fn audit_in(&self, tx: &mut sqlx::PgConnection, tenant: &str, a: &memhouse_core::intake::AuditEntry) -> anyhow::Result<()> {
         let (actor, action, subject, memory_id) = (a.actor.as_str(), a.action.as_str(), a.subject.as_deref(), a.memory_id);
@@ -2659,13 +2677,58 @@ impl Store for PgStore {
             anyhow::ensure!(n == 1, "signal {held} stopped being a held candidate while {by} was being written");
         }
         if let Some((subject, session, rounds)) = &w.enrich {
-            sqlx::query("INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids) VALUES ($1, $2, $3, $4)")
+            let new: Vec<&Memory> = w.records.iter().map(|r| &r.memory).filter(|m| rounds.contains(&m.id)).collect();
+            // The conversation's last job, if it still waits for more: a job that is due stays due,
+            // however late a worker comes. The lock makes a
+            // claim pass it over, or this insert see that it was claimed and start another.
+            let waiting: Option<(i64, Vec<Uuid>, f64)> = match &w.gather {
+                Some(_) => {
+                    sqlx::query_as(
+                        "SELECT id, round_ids, greatest(extract(epoch FROM now() - enqueued_at), 0)::float8 FROM mh_enrich_job \
+                         WHERE tenant = $1 AND subject = $2 AND session_id = $3 AND status = 'pending' AND attempts = 0 AND deferred_reason IS NULL AND error IS NULL \
+                           AND run_after > now() ORDER BY id DESC LIMIT 1 FOR UPDATE",
+                    )
+                    .bind(&w.tenant)
+                    .bind(subject)
+                    .bind(session)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
+                None => None,
+            };
+            let mut joined = false;
+            if let (Some(g), Some((job, ids, waited))) = (&w.gather, &waiting) {
+                let rows = sqlx::query(trusted_sql!("SELECT {COLS} FROM mh_memory m WHERE m.tenant = $1 AND m.id = ANY($2)")).bind(&w.tenant).bind(ids).fetch_all(&mut *tx).await?;
+                let there: Vec<Memory> = rows.iter().map(row_to_memory).collect::<anyhow::Result<_>>()?;
+                joined = g.joins(&there, &new);
+                // Full, or the next rounds do not go with it: nothing more joins it, so it is due.
+                let due = if joined { g.due_in(&there.iter().chain(new.iter().copied()).collect::<Vec<_>>(), waited.ceil() as u64) } else { 0 };
+                sqlx::query(
+                    "UPDATE mh_enrich_job SET round_ids = round_ids || $2::uuid[], run_after = least(now() + make_interval(secs => $3), \
+                       (SELECT min(o.run_after) FROM mh_enrich_job o WHERE o.tenant = $4 AND o.subject = $5 AND o.id > $1 AND o.status = 'pending')) WHERE id = $1",
+                )
+                .bind(job)
+                .bind(if joined { rounds.as_slice() } else { &[] })
+                .bind(due as f64)
+                .bind(&w.tenant)
+                .bind(subject)
+                .execute(&mut *tx)
+                .await?;
+                self.due_before(&mut tx, &w.tenant, subject, *job).await?;
+            }
+            if !joined {
+                let job: i64 = sqlx::query_scalar(
+                    "INSERT INTO mh_enrich_job (tenant, subject, session_id, round_ids, run_after) VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5)) RETURNING id",
+                )
                 .bind(&w.tenant)
                 .bind(subject)
                 .bind(session)
                 .bind(rounds)
-                .execute(&mut *tx)
+                .bind(w.gather.as_ref().map_or(0, |g| g.due_in(&new, 0)) as f64)
+                .fetch_one(&mut *tx)
                 .await?;
+                self.due_before(&mut tx, &w.tenant, subject, job).await?;
+            }
         }
         if let Some(pid) = w.proposal {
             sqlx::query(
@@ -3901,12 +3964,21 @@ impl Store for PgStore {
             .await?)
     }
 
+    // A claim keeps when the job was first due, which its lag is measured from. A job that was
+    // tried or put back before that time was kept (by an older version) counts from its enqueueing.
+    // A job that still gathers is due as soon as a later one of its subject is, also when
+    // `due_before` had to pass it over: they are read in order.
     async fn enrich_claim(&self, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, (SELECT min(n.run_after) FROM mh_enrich_job n \
+                   WHERE n.tenant = j.tenant AND n.subject = j.subject AND n.id > j.id AND n.status = 'pending')) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
-               WHERE ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
+               WHERE ((c.status = 'pending' AND (c.run_after <= now() OR (c.attempts = 0 AND c.error IS NULL AND c.deferred_reason IS NULL AND EXISTS (SELECT 1 FROM mh_enrich_job n \
+                                 WHERE n.tenant = c.tenant AND n.subject = c.subject AND n.id > c.id AND n.status = 'pending' AND n.run_after <= now())))) \
+                      OR (c.status = 'running' AND c.locked_until < now())) \
                  AND position($3 in c.tenant) = 0 \
                  AND NOT EXISTS (SELECT 1 FROM mh_enrich_job o WHERE o.tenant = c.tenant AND o.subject = c.subject \
                                  AND o.status IN ('pending', 'running') AND o.id < c.id) \
@@ -3937,10 +4009,15 @@ impl Store for PgStore {
     async fn enrich_claim_for(&self, tenant: &str, subject: &str, limit: usize, lease_secs: i64) -> anyhow::Result<Vec<EnrichJob>> {
         let rows = sqlx::query(
             "UPDATE mh_enrich_job j SET status = 'running', attempts = j.attempts + 1, deferred_reason = NULL, \
+               outcome = coalesce(j.outcome, jsonb_build_object('due_at', (extract(epoch FROM \
+                 CASE WHEN j.attempts = 0 AND j.error IS NULL AND j.deferred_reason IS NULL THEN least(j.run_after, (SELECT min(n.run_after) FROM mh_enrich_job n \
+                   WHERE n.tenant = j.tenant AND n.subject = j.subject AND n.id > j.id AND n.status = 'pending')) ELSE j.enqueued_at END) * 1000000)::bigint)), \
                locked_until = now() + make_interval(secs => $2) \
              WHERE j.id IN (SELECT c.id FROM mh_enrich_job c \
                WHERE c.tenant = $3 AND c.subject = $4 \
-                 AND ((c.status = 'pending' AND c.run_after <= now()) OR (c.status = 'running' AND c.locked_until < now())) \
+                 AND ((c.status = 'pending' AND (c.run_after <= now() OR (c.attempts = 0 AND c.error IS NULL AND c.deferred_reason IS NULL AND EXISTS (SELECT 1 FROM mh_enrich_job n \
+                                 WHERE n.tenant = c.tenant AND n.subject = c.subject AND n.id > c.id AND n.status = 'pending' AND n.run_after <= now())))) \
+                      OR (c.status = 'running' AND c.locked_until < now())) \
                  AND NOT EXISTS (SELECT 1 FROM mh_enrich_job o WHERE o.tenant = c.tenant AND o.subject = c.subject \
                                  AND o.status IN ('pending', 'running') AND o.id < c.id) \
                ORDER BY c.id LIMIT $1 FOR UPDATE SKIP LOCKED) \
@@ -3967,11 +4044,13 @@ impl Store for PgStore {
     }
 
     async fn enrich_finish(&self, id: i64, attempt: i32, cache_key: Option<&str>, outcome: &EnrichOutcome) -> anyhow::Result<()> {
-        // The lag is measured in the database so it is not skewed by the worker's clock.
+        // The lag is measured in the database so it is not skewed by the worker's clock, and from
+        // when the job was first due (kept by its first claim): gathering rounds is not lag. That
+        // time is in microseconds, as the SQLite store keeps it: a migration copies it as it is.
         sqlx::query(
             // The keys recorded when the answers were cached stand (there may be more than this one).
             "UPDATE mh_enrich_job SET status = 'done', finished_at = now(), locked_until = NULL, cache_key = coalesce(cache_key, $2), \
-             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb(extract(epoch FROM now() - enqueued_at) * 1000)) \
+             outcome = jsonb_set($3::jsonb, '{lag_ms}', to_jsonb((extract(epoch FROM now()) - coalesce((outcome->>'due_at')::numeric / 1000000, extract(epoch FROM enqueued_at))) * 1000)) \
              WHERE id = $1 AND status = 'running' AND attempts = $4",
         )
         .bind(id)
@@ -4024,8 +4103,12 @@ impl Store for PgStore {
         .bind(subject)
         .fetch_all(&self.pool)
         .await?;
+        // Rounds that wait for more of their conversation (`gather_*`) are not late, and once
+        // their job is due it is late from then on.
         let oldest: Option<f64> = sqlx::query_scalar(
-            "SELECT extract(epoch FROM now() - min(enqueued_at))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL",
+            "SELECT (extract(epoch FROM now()) - min(CASE WHEN status = 'pending' AND attempts = 0 AND error IS NULL AND outcome IS NULL THEN extract(epoch FROM run_after) \
+               ELSE coalesce((outcome->>'due_at')::numeric / 1000000, extract(epoch FROM enqueued_at)) END))::float8 FROM mh_enrich_job WHERE tenant = $1 AND ($2::text IS NULL OR subject = $2) AND status IN ('pending', 'running') AND deferred_reason IS NULL \
+             AND NOT (status = 'pending' AND attempts = 0 AND error IS NULL AND run_after > now())",
         )
         .bind(tenant)
         .bind(subject)

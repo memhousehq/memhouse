@@ -221,6 +221,7 @@ async fn extraction_tiers(base: &Engine, subject: &str) -> Outcome {
     );
     let mut cfg = (*base.cfg).clone();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     cfg.enrich.escalate = true;
     // The fixture's own threshold and share, whatever the operator has configured.
@@ -423,6 +424,7 @@ async fn ingested_replay(base: &Engine) -> Outcome {
     }
     let mut cfg = (*base.cfg).clone();
     cfg.enrich.enabled = true;
+    cfg.enrich.gather_tokens = 0;
     cfg.enrich.min_user_chars = 1;
     // Stand-in models only: no escalation and no large client from the operator's settings.
     cfg.enrich.escalate = false;

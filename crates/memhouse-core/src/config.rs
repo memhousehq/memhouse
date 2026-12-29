@@ -867,9 +867,17 @@ pub struct EnrichConfig {
     pub llm: LlmConfig,
     /// Characters of each assistant reply shown to the extractor (user text is sent in full).
     pub assistant_chars: usize,
-    /// Sessions whose user text is shorter than this are skipped without an LLM call.
+    /// A chunk (the rounds read in one call) with less user text than this is skipped without an LLM call.
     pub min_user_chars: usize,
     pub max_attempts: i32,
+    /// Rounds of one conversation that arrive in several ingests (an agent's hook sends every
+    /// turn) wait for each other and are read in one call, up to about this many tokens;
+    /// 0 = every ingest is a call of its own. An ingest that is larger is read at once, whole.
+    pub gather_tokens: usize,
+    /// Rounds that wait are read once their conversation has been quiet for this long.
+    pub gather_quiet_secs: u64,
+    /// No round waits longer than this for others, however busy its conversation is.
+    pub gather_max_wait_secs: u64,
     /// Stop calling the LLM once this process has spent this much (USD); 0 = no limit.
     pub max_cost_usd: f64,
     /// Extract again with `large_llm` when a session's extraction confidence is below
@@ -906,6 +914,9 @@ impl Default for EnrichConfig {
             assistant_chars: 300,
             min_user_chars: 40,
             max_attempts: 4,
+            gather_tokens: 2000,
+            gather_quiet_secs: 300,
+            gather_max_wait_secs: 1800,
             max_cost_usd: 0.0,
             escalate: false,
             large_llm: LlmConfig { base_url: "https://openrouter.ai/api/v1".into(), model: "openai/gpt-4o-mini".into(), max_tokens: 3000, ..LlmConfig::default() },
@@ -1364,6 +1375,12 @@ impl Config {
         ] {
             anyhow::ensure!(v.is_finite() && (0.0..=1.0).contains(&v), "{name} must be a fraction from 0 to 1, not {v}");
         }
+        // A year: far beyond any use, and safe to add to a time in both stores.
+        let year = 366 * 86_400;
+        anyhow::ensure!(
+            self.enrich.gather_quiet_secs <= year && self.enrich.gather_max_wait_secs <= year,
+            "enrich.gather_quiet_secs and enrich.gather_max_wait_secs are at most a year ({year} seconds)"
+        );
         let b = &self.budgets;
         anyhow::ensure!(b.spend_usd.is_finite() && b.spend_usd >= 0.0, "budgets.spend_usd is 0 (no limit) or an amount in USD, not {}", b.spend_usd);
         anyhow::ensure!(b.unpriced_call_usd.is_finite() && b.unpriced_call_usd > 0.0, "budgets.unpriced_call_usd is more than 0: a call without a price is never free");
