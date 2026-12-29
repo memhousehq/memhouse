@@ -244,6 +244,8 @@ Two kinds of list appear:
 | | `between` | patterns, whole | two groups: "between (A) and (B)" |
 | | `clause`, `lead`, `article` | patterns | words that join clauses; question words; leading articles, also dropped from the name of a term (one that ends with an apostrophe or a hyphen, such as `l['’]`, is joined to its noun) |
 | | `list` | patterns | a question that contains one asks for a count or a list ("how many", "in total"). They are joined as `\b(?:a\|b)\b`, so a match begins and ends at a word: `how many\?` never matches at the end of a question, `how many` does. `^` ties a pattern to the start of the question, where a word such as "which" is not a relative pronoun |
+| | `category` | templates | a question that contains one asks for things of a category ("which cities"). Placeholder: `{category}` |
+| `[query.categories]` | `place`, `book`, `film`, … | patterns | the words that name each category of an extracted fact ([`[enrich] categories`](configuration.md#enrich)); a pack may leave any out |
 | `[injection]` | `override`, `role_hijack`, `system_prompt`, `memory_directive`, `tool_directive` | patterns, whole | |
 
 Statement markers are joined as `\b(?:a|b|c)\b` and read in this order: speculation,

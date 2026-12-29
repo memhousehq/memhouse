@@ -4,6 +4,7 @@
 pub mod access;
 pub mod admin;
 pub mod caller;
+pub mod category;
 pub mod classify;
 pub mod commitment;
 pub mod config;

@@ -102,6 +102,25 @@
           },
           "type": "array"
         },
+        "categories": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default": {},
+          "description": "Patterns: the words that name each category of an extracted fact, by the category's\nEnglish name (`place`, `book`, …).",
+          "type": "object"
+        },
+        "category": {
+          "default": [],
+          "description": "Templates: a question that contains one asks for things of a category (\"which cities\").\nPlaceholder: `{category}`, any of the category's patterns in `categories`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "clause": {
           "default": [],
           "description": "Patterns: words that join two clauses (\"when\", \"before\", \"after\").",
@@ -538,6 +557,8 @@
       "default": {
         "article": [],
         "between": [],
+        "categories": {},
+        "category": [],
         "clause": [],
         "lead": [],
         "list": [],

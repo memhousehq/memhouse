@@ -321,6 +321,9 @@ list = [
   # A plural in -s, not a noun such as "bus", "address" or "analysis".
   "(?:what|which)\\s+(?:\\w+\\s+)?\\w*[^\\Wsui]s\\s+(?:did|do|does|have|has|had|are|were)",
 ]
+# Questions that ask for things of a category (the tags of extracted facts); the words of each
+# category are in [query.categories].
+category = ["(?:what|which)\\s+(?:[\\w']+\\s+){0,4}{category}"]
 or = ["or"]
 or_not = ["or not"]
 between = ["between\\s+(.+?)\\s+and\\s+(.+?)"]
@@ -331,6 +334,28 @@ lead = [
   "did", "do", "does", "was", "were", "is", "are", "had", "have", "has",
 ]
 article = ["the", "a", "an", "my", "our", "that", "those"]
+
+[query.categories]
+place = ["cit(?:y|ies)", "countr(?:y|ies)", "towns?", "places?", "states?", "destinations?"]
+book = ["books?", "authors?", "novels?"]
+film = ["movies?", "films?", "(?:tv )?shows?", "(?:tv )?series"]
+music = ["songs?", "bands?", "musicians?", "concerts?", "(?:musical )?instruments?", "music"]
+food = ["foods?", "dish(?:es)?", "recipes?", "snacks?", "meals?", "drinks?", "desserts?", "restaurants?", "cuisines?"]
+pet = ["pets?", "dogs?", "cats?", "animals?", "breeds?"]
+sport = ["sports?", "exercises?", "workouts?", "races?", "martial arts?"]
+hobby = ["hobb(?:y|ies)", "activit(?:y|ies)", "interests?", "pastimes?"]
+game = ["(?:video |board |card )?games?", "tournaments?"]
+job = ["jobs?", "careers?", "business(?:es)?", "compan(?:y|ies)", "employers?", "internships?"]
+study = ["class(?:es)?", "courses?", "degrees?", "schools?", "workshops?", "universit(?:y|ies)"]
+health = ["illness(?:es)?", "injur(?:y|ies)", "symptoms?", "health (?:problems?|issues?|conditions?)", "allerg(?:y|ies)", "medications?"]
+event = ["events?", "festivals?", "part(?:y|ies)", "conferences?", "weddings?", "gatherings?"]
+item = ["items?", "gifts?", "presents?", "things", "devices?", "gadgets?"]
+vehicle = ["cars?", "vehicles?", "bikes?", "motorcycles?"]
+person = ["friends?", "relatives?", "family members?", "people", "colleagues?"]
+goal = ["goals?", "plans?", "dreams?", "ambitions?"]
+art = ["paintings?", "artworks?", "crafts?", "photos?", "sculptures?"]
+community = ["charit(?:y|ies)", "causes?", "volunteer(?:ing)? \\w+", "organi[sz]ations?", "clubs?"]
+outdoors = ["hikes?", "trails?", "parks?", "beach(?:es)?", "camping trips?"]
 
 # Injection phrases: text that reads as an instruction aimed at the agent (the gate quarantines
 # it). These English phrases apply on every server, whatever languages it enables.

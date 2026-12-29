@@ -90,6 +90,12 @@ pub fn asks_for_list(pack: &Pack, text: &str) -> bool {
     pack.query.list.as_ref().is_some_and(|re| re.is_match(text))
 }
 
+/// The categories of [`crate::category`] a question asks for things of ("which cities has she
+/// visited": `place`).
+pub fn categories(pack: &Pack, text: &str) -> Vec<String> {
+    pack.query.categories.iter().filter(|(_, re)| re.is_match(text)).map(|(name, _)| name.clone()).collect()
+}
+
 fn day_start(d: NaiveDate) -> DateTime<Utc> {
     Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap())
 }
@@ -599,6 +605,20 @@ mod tests {
         }
         for q in ["When did I adopt my cat?", "What is my dog's name?", "How long is my commute?", "Who lent me the ladder?"] {
             assert!(!asks_for_list(&en(), q), "{q}");
+        }
+    }
+
+    #[test]
+    fn a_question_names_the_category_it_asks_for() {
+        for (q, want) in [
+            ("Which cities has John been to?", vec!["place"]),
+            ("What kind of classes has James joined?", vec!["study"]),
+            ("What pets does Audrey have?", vec!["pet"]),
+            ("In which countries and states did they stay?", vec!["place"]),
+            ("When did John adopt his dog?", vec![]),
+            ("What did Caroline say about the book?", vec![]),
+        ] {
+            assert_eq!(categories(&en(), q), want, "{q}");
         }
     }
 

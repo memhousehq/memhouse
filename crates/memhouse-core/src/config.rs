@@ -893,6 +893,10 @@ pub struct EnrichConfig {
     /// The largest share of a tenant's extracted sessions that may go to the large model
     /// (ECON-04: 0.3). Past it the small model's facts stand.
     pub large_max_share: f32,
+    /// Ask the extractor what each fact is about, from a closed list, and keep it as tags such as
+    /// `about:place`, which `[memory] category_weight` reads. It changes the prompt: sessions
+    /// extracted before are not answered from the cache.
+    pub categories: bool,
 }
 
 impl Default for EnrichConfig {
@@ -918,6 +922,7 @@ impl Default for EnrichConfig {
             large_llm: LlmConfig { base_url: "https://openrouter.ai/api/v1".into(), model: "openai/gpt-4o-mini".into(), max_tokens: 3000, ..LlmConfig::default() },
             escalate_below: 0.6,
             large_max_share: 0.3,
+            categories: false,
         }
     }
 }
@@ -1107,6 +1112,10 @@ pub struct MemoryConfig {
     /// only when the caller names no `k`, needs `query_analysis`, and never passes 200 in all.
     /// 0 = off.
     pub list_extra: usize,
+    /// RRF weight of the probe over the extracted facts about a category the question names
+    /// ("which cities has she visited"). Needs facts with categories (`[enrich] categories`) and
+    /// `query_analysis`. 0 = off.
+    pub category_weight: f32,
     /// Lifetime of working memory when the write gives no `expires_at` (MEM-01).
     pub working_ttl_secs: u64,
     /// RRF weight of each sub-query probe (0 = off: on LongMemEval they added noise).
@@ -1157,6 +1166,7 @@ impl Default for MemoryConfig {
             window_top: 3,
             window_top_weight: 1.0,
             list_extra: 0,
+            category_weight: 0.0,
             working_ttl_secs: 86_400,
             subquery_weight: 0.0,
             template: None,

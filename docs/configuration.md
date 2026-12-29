@@ -110,6 +110,7 @@ window_weight = 0.15
 window_top = 3
 window_top_weight = 1.0
 list_extra = 0                         # more memories for a count or list question (0 = off)
+category_weight = 0.0                  # weight of the probe over facts about a category the question names (0 = off)
 context_whole_rounds = 3
 working_ttl_secs = 86400               # working memory lives this long after its session's last write
 working_cache_secs = 5                 # a session's working memory is cached this long (0 = off)
@@ -375,6 +376,7 @@ restart, and can only tighten governance.
 | `window_weight` | 0.15 | fusion weight of every in-window hit |
 | `window_top`, `window_top_weight` | 3, 1.0 | extra weight for the top N in-window hits |
 | `list_extra` | 0 | memories returned beyond `default_k` when the question asks for a count or a list ("how many weddings did I attend"), as the question's [language pack](languages.md#the-pack-format) reads it. Applies only when the request names no `k` and the question is analysed (`query_analysis`, which `analyze` on the request overrides either way), and stops at 200 in all; a `token_budget` still caps the answer. 5 or 10 with `default_k = 10` bring more of the evidence, but answers did not get better with the one model tried: [the numbers](benchmarks.md#counts-and-lists) |
+| `category_weight` | 0.0 | fusion weight of one more probe, over the extracted facts about a category the question names ("which cities has she visited" reads the facts tagged `about:place`), as the question's [language pack](languages.md#the-pack-format) reads it. Needs facts with categories ([`[enrich] categories`](#enrich)) and `query_analysis`; not run when the request filters by `tags`. Only the English pack names categories so far, and the gain is not measured yet: 0 leaves it off |
 | `working_ttl_secs` | 86400 | lifetime of `working` memory written without `expires_at`; in a session, counted from the session's last working-memory write ([memory types](memory-types.md#working-memory-and-sessions)) |
 | `working_cache_secs` | 5 | seconds a session's working memory is served from the process's cache before it is read from the database again (PERF-05). Changes made through the same process show at once, through another process within this time; 0 turns the cache off |
 | `working_cache_sessions` | 1000 | sessions kept in the cache; the least recently used is evicted |
@@ -518,6 +520,7 @@ and [operations.md](operations.md#enrichment-workers) for running it.
 | `large_llm` | `openai/gpt-4o-mini` through OpenRouter, 3000 tokens | an `LlmConfig` table: the larger model of the last extraction tier |
 | `escalate_below` | 0.6 | extraction confidence below which a session goes to the large model |
 | `large_max_share` | 0.3 | the largest share of a tenant's extracted sessions (per process) that may go to the large model; past it the small model's facts stand |
+| `categories` | false | ask the extractor what each fact is about, from a closed list of 20 (`place`, `book`, `pet`, …), and keep up to three as tags such as `about:place`, for `[memory] category_weight` and as filters (`tags`) of a recall. It changes the prompt, so sessions extracted before are not answered from the cache |
 
 Extraction is tiered too (ECON-04, SCALE-08). A session with less user text than
 `min_user_chars` is skipped by a rule, without a model. Every other session that arrives in one ingest is read as a
