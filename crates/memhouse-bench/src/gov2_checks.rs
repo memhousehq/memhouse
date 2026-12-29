@@ -1356,6 +1356,7 @@ async fn deletion_count(base: &Engine, url: String) -> Outcome {
     }
     if !e.is_lite() {
         crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::a_replay_takes_locks_in_one_order(&e, &url, &mut problems).await?;
         crate::gov2_ops_checks::a_new_descendant_and_an_erasure_take_turns(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::hold_ends_during_an_erasure(&e, &url, &t, &mut problems).await?;
         crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;

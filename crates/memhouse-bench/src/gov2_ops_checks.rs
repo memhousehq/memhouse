@@ -489,6 +489,68 @@ async fn waits_for_a_lock<F: std::future::Future + Unpin>(watch: &mut sqlx::PgCo
     Ok(false)
 }
 
+/// A replay takes the row of a request it brings before the tenant's guard, as an erasure for that request
+/// does, and each guard once: also for two tenants that have the same one.
+pub(crate) async fn a_replay_takes_locks_in_one_order(e: &Engine, url: &str, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    use sqlx::Connection;
+    let (mut other, mut watch) = (sqlx::PgConnection::connect(url).await?, sqlx::PgConnection::connect(url).await?);
+    let twins = "SELECT min(t), max(t) FROM (SELECT 'twin-' || i AS t FROM generate_series(1, 400000) AS i) AS n GROUP BY hashtext(t) HAVING count(*) > 1 ORDER BY 1 LIMIT 1";
+    let (one, two): (String, String) = sqlx::query_as(twins).fetch_one(&mut watch).await?;
+    let request = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: two.clone(),
+        scope: ForgetScope::Source,
+        value: "twins".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&request).await?;
+    let row = |tenant: &str, id: Uuid, scope: &str, detail: Option<serde_json::Value>| LedgerEntry {
+        at: Utc::now(),
+        tenant: tenant.into(),
+        subject: None,
+        memory_id: Some(id),
+        scope: scope.into(),
+        actor: "dpo".into(),
+        detail,
+    };
+    for held_is_the_row in [true, false] {
+        let of_request = Some(serde_json::to_value(RequestRow { request: request.clone(), holds: vec![] })?);
+        let ledger = [row(&one, Uuid::new_v4(), "memory", None), row(&two, request.id, LEDGER_REQUEST, of_request)];
+        let mut tx = other.begin().await?;
+        let (what, waits_at) = if held_is_the_row {
+            sqlx::query("SELECT 1 FROM mh_deletion_request WHERE id = $1 FOR NO KEY UPDATE").bind(request.id).execute(&mut *tx).await?;
+            ("the request's row", "mh_deletion_request")
+        } else {
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(7270005, hashtext($1))").bind(&two).execute(&mut *tx).await?;
+            ("a guard two tenants have", "pg_advisory_xact_lock")
+        };
+        let replay = e.store.ledger_apply(&ledger, "cli", T, json!({}));
+        tokio::pin!(replay);
+        let waited = waits_for_a_lock(&mut watch, waits_at, &mut replay).await?;
+        // What it has of the guard while it waits: nothing, or whoever it waits for could not go on.
+        let has =
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid::int8 = 7270005 AND objid::int8 = hashtext($1)::int8 & 4294967295 AND granted AND pid <> $2";
+        let mine: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *tx).await?;
+        let guards: i64 = sqlx::query_scalar(has).bind(&two).bind(mine).fetch_one(&mut watch).await?;
+        tx.commit().await?;
+        let applied = if waited { replay.await?.applied } else { 0 };
+        if !waited || guards != 0 || applied != 2 {
+            problems.push(format!(
+                "a replay that needs {what}, which another transaction has: it waited {waited}, with {guards} guards in its hands (0), and applied {applied} rows (2)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Postgres runs an erasure for a request and its completion on two connections. Whichever comes
 /// first, the other waits for it: no completion misses a record being noted, and nothing is erased
 /// or noted for a request being completed. (Lite has one writer at a time.)
