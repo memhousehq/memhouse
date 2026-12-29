@@ -106,6 +106,20 @@ async fn a_question_that_names_a_category_finds_its_facts() {
     }
 }
 
+/// A stored replay stands for this engine only with the same settings: they are not in the policy.
+#[tokio::test]
+async fn the_settings_are_in_the_evaluation_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memhouse.db");
+    let mut seen = vec![];
+    for (categories, weight) in [(false, 0.0), (true, 0.0), (true, 0.5), (true, 1.0), (false, 1.0)] {
+        seen.push(engine(&path, categories, weight).await.0.fingerprint());
+    }
+    // Off, it is what an engine without the feature stored.
+    assert_eq!(seen[0].categories, "");
+    assert!((0..seen.len()).all(|i| !seen[i + 1..].contains(&seen[i])), "{seen:?}");
+}
+
 #[tokio::test]
 async fn switched_off_the_prompt_has_no_categories_and_a_fact_no_tags() {
     let dir = tempfile::tempdir().unwrap();

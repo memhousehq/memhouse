@@ -293,8 +293,9 @@ What to know before relying on it:
 
 Every replay is kept in `mh_eval_run` with the suite's hash, the policy version it ran under,
 why it ran (`manual`, `policy_change`, `model_change`), whether a gate passed with it, and the
-engine's fingerprint (version, embedder, classifier, reranker, and a hash of the `[intake]`
-settings, whose thresholds change what is stored without changing the policy).
+engine's fingerprint (version, embedder, classifier, reranker, a hash of the `[intake]`
+settings, whose thresholds change what is stored without changing the policy, and the settings
+of [fact categories](configuration.md#enrich) when they are on).
 
 ## The regression gate
 

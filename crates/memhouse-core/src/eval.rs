@@ -443,6 +443,10 @@ pub struct Fingerprint {
     /// `correction_threshold` change what a replay stores without changing the policy.
     #[serde(default)]
     pub intake: String,
+    /// The settings of fact categories (G26), which are not in the policy either and change what
+    /// is extracted and found. Empty with both off, and for a replay stored before they existed.
+    #[serde(default)]
+    pub categories: String,
     /// How replays are scored ([`SCORING`]): metrics of two versions are not comparable. 0
     /// for a replay stored before it was recorded.
     #[serde(default)]
@@ -839,6 +843,10 @@ impl Engine {
             ),
             reranker: self.reranker.as_ref().filter(|_| self.cfg.rerank.enabled).map(|_| self.cfg.rerank.model.clone()),
             intake: crate::engine::content_hash(&serde_json::to_string(&self.cfg.intake).unwrap_or_default())[..12].to_string(),
+            categories: match (self.cfg.enrich.categories, self.cfg.memory.category_weight) {
+                (false, w) if w <= 0.0 => String::new(),
+                (extracted, w) => format!("extracted={extracted} weight={w}"),
+            },
             scoring: SCORING,
         }
     }

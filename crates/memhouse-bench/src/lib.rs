@@ -796,7 +796,9 @@ pub async fn run_to(args: RunArgs, mut cfg: Config, quiet: bool) -> anyhow::Resu
             keyword_weight: cfg.memory.keyword_weight,
             vector_weight: cfg.memory.vector_weight,
             query_analysis: cfg.memory.query_analysis.then(|| {
-                format!("window w={}, top {} +{}, sub-query w={}", cfg.memory.window_weight, cfg.memory.window_top, cfg.memory.window_top_weight, cfg.memory.subquery_weight)
+                let m = &cfg.memory;
+                let categories = if m.category_weight > 0.0 { format!(", categories w={}", m.category_weight) } else { String::new() };
+                format!("window w={}, top {} +{}, sub-query w={}{categories}", m.window_weight, m.window_top, m.window_top_weight, m.subquery_weight)
             }),
             concurrency: args.concurrency,
             selection: format!(

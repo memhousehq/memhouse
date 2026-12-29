@@ -964,6 +964,9 @@ impl Pack {
         let article = c.patterns("query.article", &q.article);
         let list = c.word_group("query.list", &q.list);
         let mut categories = vec![];
+        // The templates are checked once, with a word in place of a category's: their errors do
+        // not wait for a category, nor come back with each.
+        let sound = c.templates("query.category", &q.category, &["category"], &HashMap::from([("category", "x".to_string())])).is_some();
         for (name, words) in &q.categories {
             let at = format!("query.categories.{name}");
             if !crate::category::is_known(name) {
@@ -971,6 +974,9 @@ impl Pack {
                 continue;
             }
             let fill = HashMap::from([("category", c.patterns(&at, words).join("|"))]);
+            if !sound {
+                continue;
+            }
             if let Some(t) = c.templates("query.category", &q.category, &["category"], &fill) {
                 categories.push((name.clone(), t.re));
             }
@@ -1382,6 +1388,10 @@ mod tests {
         assert!(Pack::parse(&minimal("").replace("\"xx\"", "\"English\""), "x.toml").unwrap_err().to_string().contains("not a language code"));
         let e = Pack::parse(&minimal("[time]\nago = [\"{num} {weekday} ago\"]\nnumbers = { one = 1 }"), "x.toml").unwrap_err();
         assert!(e.to_string().contains("{weekday} is not a placeholder of this list"), "{e}");
+        // Also where the pack names no category yet.
+        let e = Pack::parse(&minimal("[query]\ncategory = [\"which {bogus}\"]"), "x.toml").unwrap_err();
+        assert!(e.to_string().contains("query.category[0]: {bogus} is not a placeholder of this list"), "{e}");
+        assert!(Pack::parse(&minimal("[query]\ncategory = [\"which {category}\"]"), "x.toml").is_ok());
         let e = Pack::parse(&minimal("[time]\nweekdays = [[\"monday\"]]"), "x.toml").unwrap_err();
         assert!(e.to_string().contains("there are 7 weekdays"), "{e}");
     }
