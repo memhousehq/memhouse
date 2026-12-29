@@ -178,7 +178,7 @@ pub const TABLES: &[Table] = &[
     },
     Table {
         name: "deletion_ledger",
-        cols: &[("id", Int), ("at", Time), ("tenant", Text), ("subject", Text), ("memory_id", Uuid), ("scope", Text), ("actor", Text)],
+        cols: &[("id", Int), ("at", Time), ("tenant", Text), ("subject", Text), ("memory_id", Uuid), ("scope", Text), ("actor", Text), ("detail", Json)],
         key: &["id"],
         serial: true,
     },
@@ -221,6 +221,16 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: false,
     },
+    // What a legal hold kept of a request that is still open (G39): the target carries it out.
+    Table {
+        name: "deletion_pending",
+        cols: &[("tenant", Text), ("request_id", Uuid), ("memory_id", Uuid), ("root_id", Uuid), ("noted_at", Time)],
+        key: &["request_id", "memory_id"],
+        serial: false,
+    },
+    // What leads from an erased record to one a hold kept below it (G39): a forget of the erased
+    // one, repeated on the target, reaches it. One that is `undecided` stays so there.
+    Table { name: "deletion_kept", cols: &[("tenant", Text), ("root_id", Uuid), ("memory_id", Uuid), ("undecided", Bool)], key: &["root_id", "memory_id"], serial: false },
     // Context providers and their external-id map (G23): a provider keeps syncing on the
     // target from the cursor it had, and a deleted object stays deleted. A lease is not moved:
     // a sync that was under way is simply started again.

@@ -4,8 +4,8 @@
 | Field | Value |
 |---|---|
 | Version | 2.2 (the public edition of development plan v2) |
-| Date | 13 November 2026; progress as of 23 December 2026 |
-| Progress | 22 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
+| Date | 13 November 2026; progress as of 29 December 2026 |
+| Progress | 23 of 38 goals done; G12 built and waiting for its latency check; G14 partly built, waiting for its paid runs ([goal tracker](#goal-tracker)) |
 | Product version | 2.0.0, not released yet; the pre-release 2.0.0-rc.3 is published (the Rust + Postgres implementation; the Elixir 0.x line is archived as `memhousehq/archive-memhouse`) |
 
 This plan is a **sequence of goals**. Each goal is sized for one or a few Claude Code sessions and
@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 127 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 131 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -95,8 +95,9 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
   real provider's cost reporting was exercised ([economics.md](economics.md));
 - consolidation of old events (G25 part 2, schema v16; off by default): a scheduled, batched job
   that writes summaries linked to their sources, with their access, which go when a source goes or
-  changes and can be rolled back (`memhouse consolidate`). What a real model's
-  summaries do to the accuracy of answers is not measured yet ([benchmarks.md](benchmarks.md));
+  changes and can be rolled back (`memhouse consolidate`). With a real
+  model's summaries LoCoMo answers went from 83.8% to 88.1% right, in one run and with about 30%
+  more prompt text ([benchmarks.md](benchmarks.md));
 - taxonomic memory in use (G25 part 3): a term an administrator approved is matched by name in
   questions, in the subject and the org partition, and given to fact extraction for the sessions
   that name it, without labelled or scoped ones. What a glossary does to a real model's
@@ -466,7 +467,7 @@ One box per goal, ticked when the goal is done ([section 5](#5-how-to-run-a-goal
 - [ ] [G24 — Templates as packages; policies II](#g24--templates-as-packages-policies-ii)
 - [ ] [G25 — Economics, consolidation and re-embedding](#g25--economics-consolidation-and-re-embedding) (re-embedding done early; usage meter and budgets built 23 December 2026)
 - [ ] [G26 — Quality iteration II](#g26--quality-iteration-ii)
-- [ ] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (added 28 November 2026, from G22's known limits)
+- [x] [G39 — Erasure that survives holds, restores and migration](#g39--erasure-that-survives-holds-restores-and-migration) (29 December 2026; added 28 November 2026, from G22's known limits)
 
 **F. Regulated**
 
@@ -3010,13 +3011,15 @@ hosted checks; what changed:
     labels its deletion counts as counts of a list and limits its isolation statement.
     Check scenarios strengthened; still 97. **Known limits, not changed (each needs
     a persisted structure or a change of the store interface):**
-    - a forget by source, user or agent does not come back for a record derived or promoted
+    - ~~a forget by source, user or agent does not come back for a record derived or promoted
       from what it deleted that a legal hold kept under another label
-      ([governance.md](governance.md#legal-hold)); a forget by id does;
-    - the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
-      restore of a backup taken before that deletion does not bring it back;
-    - a forget that removes a record still only queued writes no ledger row, so a backup
-      taken before it brings the queued record back on restore;
+      ([governance.md](governance.md#legal-hold)); a forget by id does;~~ (settled by
+      [G39](#g39--erasure-that-survives-holds-restores-and-migration), 27 December 2026, except for
+      requests that were already `held` before schema version 18)
+    - ~~the note of held descendants kept by a deletion on Postgres is not in the ledger, so a
+      restore of a backup taken before that deletion does not bring it back;~~ (G39)
+    - ~~a forget that removes a record still only queued writes no ledger row, so a backup
+      taken before it brings the queued record back on restore;~~ (G39)
     - an exact ledger replay removes queued promotions of the record also where the live
       operation (a retention purge) left them to be stored as a rejected stub;
     - a strict write to a partitioned table does not look an id up over every partition (an
@@ -3967,7 +3970,7 @@ hosted checks; what changed:
   - [x] consolidation job with a provenance-preserving summary and rollback (22 December 2026, part 2; MEM-06, ECON-05)
   - [x] added: `mh_consolidation` (schema v16) with the triggers that withdraw a summary when a source changes; `[consolidation]`; `memhouse consolidate run | status | rollback | allow`; three Prometheus series; four governance checks (`consolidation_keeps_access`, `consolidation_rollback_exact`, `consolidation_follows_deletion`, `consolidation_once`) and four cases in the store conformance kit (22 December 2026)
   - [x] added: what a real model's summaries do to answers: `memhouse bench run --consolidate`, which asks every question with and without them (built 22 December 2026, corrected 24 December 2026)
-  - [ ] added: that benchmark run with a real model on LoCoMo (the run of 24 December 2026 did not give the summaries to the answer model, so its answers do not count)
+  - [x] added: that benchmark run with a real model on LoCoMo (28 December 2026; the run of 24 December 2026 did not give the summaries to the answer model, so its answers do not count)
   - [x] taxonomic memory in use: terms matched exactly in questions and offered to extraction (moved from G11, which stores taxonomic memory as candidates that only an administrator approves, MEM-03's acceptance test) (22 December 2026, part 3; MEM-03)
   - [x] added: `metadata.memhouse_term_names_v16`, a term's names worked out on write from a structured record or a definition, in every built-in language (`relations.defines` in the packs); the `terms` probe of `search_many`; two governance checks (`terms_only_when_approved`, `terms_keep_access`) and one case in the store conformance kit (22 December 2026)
   - [x] `memhouse reembed` in place: staged columns, resumable backfill while serving, one-transaction cut-over, abort, old-model processes refused; governance check `reembed` (done early, 2 November 2026, at the user's request)
@@ -4245,6 +4248,20 @@ hosted checks; what changed:
   - **Not shown.** The build was of 22 December, before the review changed how summaries are marked,
     stored and withdrawn (the prompt is the same). Other datasets and models; the recall of what
     only a summary still holds, because the summarised rounds stay searchable.
+- **Result (2026-12-28): the summary run repeated on LoCoMo (MEM-06, QUAL-05).** The goal is not
+  done.
+  - **Measured.** One paid run with the corrected benchmark: all 1,540 questions, each answered with
+    and without summaries, and the answer model was given a summary for every one. Answers judged
+    right: 83.8% without, 88.1% with, a paired change of +4.3 points [+2.8, +5.9]; 110 right only
+    with, 44 only without. Accuracy did not fall, so the 2 points QUAL-05 allows are kept on this suite
+    (measured as judged accuracy, not as F1). Session recall_all@5 79.8% to 80.9%, round
+    recall_all@10 66.7% to 64.6%. $1.79 in all, $0.02 of it for the summaries. The table is in
+    [benchmarks.md](benchmarks.md).
+  - **Decision: consolidation stays off by default.** One run on one dataset does not justify a
+    paid model call by default.
+  - **Not shown.** Whether the summaries or the 30% longer prompt make the difference; other
+    datasets and models; the variation between runs; the recall of what only a summary still holds,
+    because the summarised rounds stay searchable.
 
 #### G26 — Quality iteration II
 
@@ -4259,7 +4276,7 @@ hosted checks; what changed:
   - [ ] results with confidence intervals and cost in `docs/benchmarks.md`
   - [ ] entity and category tags on extracted facts, with one tag probe in recall when a question names a category, in every language pack (moved here from G38's analysis, 28 November 2026: the largest lever on LoCoMo multi-hop retrieval)
   - [ ] evidence expansion for list and count questions (a question-shape rule in the language packs; neighbour rounds and session facts within the token budget), and the multi-session answer accuracy on LongMemEval_S back to 81.0 or better (moved from G38, 28 November 2026, which left it at 73.6)
-  - [ ] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures)
+  - [x] an optional larger embedder measured on LongMemEval_M (from G38's analysis: 54 of 144 round-level failures are candidate failures) ([results](benchmarks.md#a-larger-embedding-model-on-longmemeval_m), 27 December 2026)
 - **Done when:** results are published in `docs/benchmarks.md` with CIs and cost; no T3 metric is below its baseline; enrichment costs under $0.0002 per session; the gap to the best published LongMemEval and LoCoMo scores is closed, or the Result records why it remains.
 - **Guard:** T2 per change, T3 at the end; T4 with approval. **Depends on:** G25.
 - **Progress (2026-12-23):** started while G25's last pull requests are in review. The
@@ -4287,6 +4304,12 @@ hosted checks; what changed:
   process does not know, or that governance now forbids, runs without that setting and keeps its other
   limits (POL-04), except its retention, for which governance's runs meanwhile. A team's or an agent's layer
   is merged over what is kept. It was set aside whole before ([policy.md](policy.md#when-governance-changes)).
+  **Larger embedder (27 December 2026):** `bge-base-en-v1.5` against `bge-small-en-v1.5` on every
+  tenth question of LongMemEval_M (48 scored) ranks better (session NDCG@10 85.9 against 82.3,
+  paired 95% range of the difference +1.2 to +6.4), but recall differs by one question, and the
+  candidate failures it was meant to repair stay: all evidence rounds are in the top 50 for 83.3%
+  with either. A recall takes 147 ms instead of 104 (p50) and the database is 2.5 times as large, so the
+  default stays and the larger model is an option.
 
 - **Progress (2026-12-27): why the gap to the best published score remains so far.** Recall can look
   inside a period of event time, and the benchmark can let the answer model search again, run on a
@@ -4313,7 +4336,7 @@ hosted checks; what changed:
 
 #### G39 — Erasure that survives holds, restores and migration
 
-- [ ] **Done**
+- [x] **Done** (29 December 2026)
 
 > `/goal Close the erasure gaps G22 recorded as known limits: persist a continuation on each deletion request so that records held at the time are erased when their hold is released, extend the erasure ledger so a restore or a profile migration replays it (including a forget of a record that was only queued), and write the certificate's count in the erasure transaction. Log progress and results in docs/roadmap.md as its section 5 describes.`
 
@@ -4328,13 +4351,94 @@ hosted checks; what changed:
   deletes, a completion result for tenant clean-up, row-level security together with monthly
   partitions).
 - **Deliverables:**
-  - [ ] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
-  - [ ] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
-  - [ ] certificate count written in the erasure transaction
-  - [ ] row-level security and monthly partitions tested together
-  - [ ] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
+  - [x] a persisted continuation per deletion request (what is still held, by which hold), completed by hold release or the next retention pass, on both stores
+  - [x] ledger format extension: held descendants and queue-only erasures; replayed by `memhouse restore` and carried by `memhouse migrate`; expand-only
+  - [x] certificate count written in the erasure transaction
+  - [x] row-level security and monthly partitions tested together
+  - [x] governance checks: a held dependent is gone after release for a forget by source, user and agent; a restore from before the deletion does not bring back a queued record; a crash between erasure and certificate leaves the right count
 - **Done when:** the new checks pass on both profiles and the limits are struck from G22's list.
 - **Guard:** T1. **Depends on:** G26. **Milestone:** regulated-ready Standard.
+- **Progress (2026-12-27):** started early, while the rest of G26 waits for the review of the dates in
+  extracted facts; nothing here depends on G26's results.
+  - Schema version 18 adds a table on both stores, `mh_deletion_pending`: a record a legal hold
+    kept below one that was erased for a request. It is written in the erasure's transaction, for a
+    forget by record, user, agent, source and untrusted source, counted under `held`, erased by the
+    hold's release or the next retention pass with its own cascade, and carried by
+    `memhouse migrate`. Which holds keep a record is read from the holds when asked, not stored: a
+    hold placed or released later is then never missing from the answer
+    (`memhouse deletion pending <id>`).
+  - The certificate's count is added in the transaction of each erasure (`Store::erase_for`; a store
+    without it keeps the earlier path).
+  - From the review: a note goes with its record, so another record that an import brings under the same
+    id is not taken; the store completes no request while a noted record is there, held or not
+    (on Postgres a trigger, which binds a process of an earlier version too); and every transaction
+    that erases for a request locks its row first and stops if it is completed. So a completion and an
+    erasure take turns, and an execution that lost its lease long ago can't erase what was written since.
+    The lease alone could not promise that. What is queued is dropped under the same lock, a noted
+    record is erased only while its note is there, and a certificate that counts less than its request
+    does not complete it. On Postgres the ids kept below any erased record move from a list in
+    `mh_meta` to a table, `mh_deletion_kept`, whose rows go with their records. Lite has the table too,
+    and `memhouse migrate` carries it, so a forget repeated on the target still reaches those records.
+    The lists go in one transaction with the schema version, and a list that a process of an earlier
+    version still writes is taken into the table by a trigger, by the same rule. A record that may be another one with the
+    same id is marked `undecided` there: it is not erased with the root, and holds back the certificate. A hold's release now waits for an
+    erasure under way, as its placing did. A record derived or promoted from a noted one comes under
+    the same notes when it is written: another erasure may take the noted record, and its note, while a
+    hold keeps the new one. So does what names the new one already: an import brings records in any
+    order. On Postgres that erasure waits for a write under way. And before any erasure or retention
+    takes a record that another open request noted, or that matches that request and waits for its hold,
+    what is left of what its deletion would reach is noted under that request. A record that a forget
+    found by source, user or agent is erased only if the one under its id still matches. An erasure that
+    was under way when a request came could not know of it: on Postgres a new request now waits for
+    those to end, so each erasure either came before the request or notes what it leaves under it. What a
+    request noted is erased once its hold ends also while the policy can't be read, which only the
+    rest of the request needs. A completion waits for the erasures under way in the same way: one of
+    them may be handing the request what it leaves. And a match that goes as a promotion of another
+    match takes the facts derived from it along, as it would if it had come first.
+  - New governance checks `held_descendant` and `deletion_count`, on both profiles: 129 checks on
+    Postgres, 124 on Lite; `min_checks` is 129, set by hand.
+  - Schema version 19 adds one column to the ledger, `detail`, and two kinds of row that delete
+    nothing: `kept` (a held record below an erased one) and `request` (a delayed request with the
+    holds it may wait for). The holds had to come along: without them a restored database would carry
+    out a deletion that a hold placed after the backup forbids. A record that was only queued gets a
+    `record` row (it alone, nothing stored goes with it) when it is forgotten, by any scope, and is
+    counted with its removal.
+  - The reviews found four ways a restore could still differ, all closed on both databases: the queued
+    promotion of a forgotten record that a hold keeps came back; a hold
+    released after the deletion had ended was active again; a record that another erasure or retention
+    left to an open request was not in the ledger with it (every note is written there now, whoever
+    makes it); and a ledger that ends right after an erasure had the count from before it (a third
+    kind of row, `request-count`, has it after each).
+  - A gap found on the way, closed: a held record that was erased later through the note of a forget
+    by id left one ledger row for the record first forgotten; a replay found no way from it to a
+    record two promotions down. Each record that goes that way has a row of its own now, and so
+    has the forgotten one: a replay takes exactly what went, with its queued promotions.
+  - New check `restore_keeps_erasures`, on both profiles: 130 on Postgres, 125 on Lite.
+  - Row-level security with monthly partitions, tested together (`rls_partitions`, Postgres: 131 checks
+    there, 125 on Lite). Two ways past the policies were found and closed. The option off in a process
+    leaves the policies in place, but such a process converted the memory table to a new parent
+    without them, and made a month's partition without them. Then every row could be read through the
+    table, or the month's by the partition's name. Both now follow the table, not the option. The
+    check fails without the fix where the suite's login is not bound by the policies, as in CI; a
+    login that is bound needs the option on, so there it does not show this.
+  - Lease fencing in the deletes is settled by the request's own row (see the review above): while the
+    request is open a late step does no harm, since it erases what was asked for and counts it in the
+    same transaction. One step is only checked just before it, not within: the removal of queued
+    writes by source, user or agent. (A tenant's clean-up already answers whether it is complete.)
+- **Result (2026-12-29):** done, ahead of the rest of G26. A deletion that a legal hold delays is finished
+  when the hold is released, for a forget by record, user, agent, source and untrusted source. A
+  restore or a migration brings the open requests, their holds and what they keep. A record forgotten
+  while it was queued stays forgotten after a restore. The certificate counts what each erasure took,
+  also when the process stopped right after one.
+  - Schema versions 18 and 19, expand-only. Four new governance checks: 131 on Postgres, 125 on Lite,
+    all passing.
+  - Guard tier 1 passed on the machine with the benchmark data, on a copy of the benchmark database:
+    all 131 checks and all 35 metrics within their limits. The recall figures of LongMemEval and LoCoMo
+    are those of the baseline. Search p50 was 12.5 ms on LongMemEval (baseline 9.7, limit 14.7) and
+    11.6 ms on LoCoMo (baseline 9.0, limit 14.0). `main` was not run beside it, so this run does not
+    say whether the difference comes from these changes or from the machine.
+  - Left as it is: a request that was already `held` before schema version 18 is finished only as far as
+    the old lists lead, and one whose records they leave undecided stays open.
 
 ### Stage F — Regulated
 

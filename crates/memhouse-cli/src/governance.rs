@@ -43,6 +43,13 @@ pub enum DeletionCmd {
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
+    /// List the records a legal hold keeps from a request although it reached them only
+    /// through another record, with the holds that keep each
+    Pending {
+        id: String,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// List deletion requests, newest first
     List {
         /// Only requests in this state: running, held or completed
@@ -147,7 +154,7 @@ pub async fn deletion(eng: &Engine, cmd: DeletionCmd) -> anyhow::Result<()> {
                     serde_json::to_string(&cert.canaries_found)?
                 ),
                 (None, DeletionStatus::Held) => anyhow::bail!(
-                    "deletion {id} is not complete: {} records are kept by a legal hold ({} deleted so far). It completes, and gets its certificate, when the hold is released",
+                    "deletion {id} is not complete: {} records are kept by a legal hold ({} deleted so far). It completes, and gets its certificate, when the hold is released; `memhouse deletion pending {id}` lists those it reached through another record",
                     d.held,
                     d.deleted
                 ),
@@ -174,6 +181,16 @@ pub async fn deletion(eng: &Engine, cmd: DeletionCmd) -> anyhow::Result<()> {
                     "✓ hash covers the certificate; the audit log has its `deletion.certificate` event; {} canaries, none found. (The log's own integrity is checked by `memhouse audit --verify`.)",
                     cert.canaries_checked
                 );
+            }
+        }
+        DeletionCmd::Pending { id, limit } => {
+            let d = eng.deletion(&tenant, uuid::Uuid::parse_str(&id)?).await?;
+            let list = eng.deletion_pending(&tenant, d.id, limit).await?;
+            println!("deletion {} ({} {}) is {}: {} deleted, {} held", d.id, d.scope.as_str(), d.value, d.status.as_str(), d.deleted, d.held);
+            for p in list {
+                let holds = p.holds.iter().map(|h| h.to_string()).collect::<Vec<_>>().join(", ");
+                let state = if holds.is_empty() { "free: erased by the next retention pass".into() } else { format!("kept by hold {holds}") };
+                println!("  {}  reached from {} on {}  {state}", p.memory_id, p.root_id, p.noted_at.format("%Y-%m-%d"));
             }
         }
         DeletionCmd::List { status, limit } => {

@@ -4,6 +4,10 @@
 //!
 //! - `legal_hold` (GOV-09): held data survives retention and every forget scope; the deletion
 //!   it kept back is carried out, with its certificate, when the hold is released;
+//! - `held_descendant` (GOV-09, G39): what a hold keeps below a record erased by source, user
+//!   or agent is noted under the request, and is erased when the hold is released;
+//! - `deletion_count` (TR-WF-01, G39): a process that dies between an erasure and its
+//!   certificate leaves the right count;
 //! - `source_purge` (GOV-10): a purge by source removes every descendant; writes from a source
 //!   that is not trusted are held as candidates and purged in bulk;
 //! - `deletion_certificate` (GOV-07, TR-WF-01): a deletion across every representation ends in
@@ -14,6 +18,9 @@
 //!   resume without duplicate effects;
 //! - `restore_replay` (TR-WF-03): a restored database is refused until the deletion ledger is
 //!   re-applied, and nothing deleted comes back;
+//! - `restore_keeps_erasures` (TR-WF-03, G39): so do deletions a hold delays and those of queued
+//!   records;
+//! - `rls_partitions` (TR-DB-03, TR-DB-04, G39): the policies hold on a partitioned memory table;
 //! - `rls_bypass` (TR-DB-03): a direct connection reads nothing outside its session settings;
 //! - `episodic_partitions` (TR-DB-04): retention drops whole monthly partitions;
 //! - `audit_anchor` (GOV-12): anchors kept outside the database expose a rewritten log;
@@ -27,6 +34,7 @@ use crate::scratch::{open_store_with, postgres_only, Db, Sql};
 use chrono::Utc;
 use memhouse_core::engine::content_hash;
 use memhouse_core::governance::*;
+use memhouse_core::policy::{PolicyActivation, PolicyCommit, PolicyProposal, PolicySource, PolicySpecRecord};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine};
 use memhouse_store_postgres::PgOptions;
@@ -36,8 +44,8 @@ use uuid::Uuid;
 
 type Outcome = anyhow::Result<(bool, String, String)>;
 
-const ID: &str = "stub:g22";
-const DIM: usize = 64;
+pub(crate) const ID: &str = "stub:g22";
+pub(crate) const DIM: usize = 64;
 /// The tenant of a scratch engine (`stub_engine`).
 const T: &str = "default";
 
@@ -53,6 +61,18 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             "GOV-09 (G22)",
             "Data under a legal hold survives retention and a forget by record, subject, user and source; the deletions it kept back are carried out, each with its certificate, when the hold is released",
             scratched(engine, "hold", legal_hold).await,
+        ),
+        (
+            "held_descendant",
+            "GOV-09 (G39)",
+            "A record a legal hold keeps, reached by a forget by source, user or agent only through a record it was derived or promoted from, is counted as held, shown with its hold, and erased with the request when the last hold is released",
+            scratched(engine, "below", held_descendant).await,
+        ),
+        (
+            "deletion_count",
+            "TR-WF-01 (G39)",
+            "A process that dies after an erasure and before the certificate leaves the request with what was erased: the certificate that follows counts every record once, for a forget by record, source, subject and tenant",
+            scratched(engine, "count", deletion_count).await,
         ),
         (
             "source_purge",
@@ -85,10 +105,22 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
             crate::gov2_ops_checks::restore_replay(engine).await,
         ),
         (
+            "restore_keeps_erasures",
+            "TR-WF-03 / GOV-09 (G39)",
+            "A restore from before the deletions does not bring back a record forgotten while it was only queued, and a deletion that a legal hold delays waits there for the same holds and is carried out when they are released",
+            crate::gov2_ops_checks::restore_keeps_erasures(engine).await,
+        ),
+        (
             "rls_bypass",
             "TR-DB-03 (G22)",
             "With row-level security on, a direct connection reads no memory row without the session settings, only its tenant's and subject's with them, and cannot write another tenant's row or take the service scope",
             crate::gov2_ops_checks::rls_bypass(engine).await,
+        ),
+        (
+            "rls_partitions",
+            "TR-DB-03 / TR-DB-04 (G39)",
+            "With row-level security and monthly partitions both on, no row can be read past the policies through the converted table or a partition of any month, whichever option came first and whichever process made the partition, and the service works as before",
+            crate::gov2_ops_checks::rls_partitions(engine).await,
         ),
         (
             "episodic_partitions",
@@ -404,10 +436,10 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
     if failed_chain.is_some()
         || resumed_chain.len() != 1
         || !ids_of(&e, chain).await?.is_empty()
-        || !chain_done.as_ref().is_some_and(|d| d.status == DeletionStatus::Completed && d.deleted == 2 && d.certificate.as_ref().is_some_and(|c| c.verified))
+        || !chain_done.as_ref().is_some_and(|d| d.status == DeletionStatus::Completed && d.deleted == 1 && d.certificate.as_ref().is_some_and(|c| c.verified))
     {
         problems.push(format!(
-            "after the release of a hold two promotions down: {} records left (none expected), the request is {:?} with {:?} executions counted (completed, 2)",
+            "after the release of a hold two promotions down: {} records left (none expected), the request is {:?} with {:?} counted (completed, 1: the record it names)",
             ids_of(&e, chain).await?.len(),
             chain_done.as_ref().map(|d| d.status),
             chain_done.as_ref().map(|d| d.deleted)
@@ -504,6 +536,835 @@ async fn legal_hold(base: &Engine, url: String) -> Outcome {
             "3 holds, 5 held deletions, 2 held rounds past retention → 0 deleted while held; {completed} carried out {secs:.1} s after release, {verified} certificates verified; a hold two promotions down kept its record within reach"
         ),
         "held records survive forget by record, subject, user and source and the retention pass; release carries the deletions out within seconds (target: 24 hours)",
+    )
+}
+
+/// GOV-09 below the records a forget matches: by source, user and agent alike, a held record
+/// that was derived or promoted from a match stays within reach of the request.
+async fn held_descendant(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let mut problems = vec![];
+    let mut erased = 0;
+    // First, while no other request is open: a pass goes through all of them.
+    noted_without_a_policy(base, &e, &url, &t, &mut problems).await?;
+    for scope in ["source", "user", "agent"] {
+        let subject = format!("below:{scope}");
+        let named = format!("{scope}:gone");
+        let matches = |m: &mut Memory| match scope {
+            "source" => m.source = named.clone(),
+            "user" => m.provenance.user = Some(named.clone()),
+            _ => m.provenance.agent = Some(named.clone()),
+        };
+        // `top` matches the forget. Below it, none matching: a derived fact and a promotion
+        // that two holds keep, and a promotion of each kind further down.
+        let (first, second) = (format!("{scope}-matter-1"), format!("{scope}-matter-2"));
+        let top = record(&t, &subject, MemoryKind::Episodic, words(scope, 0), 0, |m| matches(m));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let mut fact = derived(&t, &subject, top.memory.id, words(scope, 1));
+        (fact.memory.source, fact.memory.provenance.user, fact.memory.provenance.agent) = (first.clone(), None, None);
+        let note = record(&t, &subject, MemoryKind::Semantic, words(scope, 2), 0, |m| (m.source, m.metadata) = (first.clone(), from(top.memory.id)));
+        let free = record(&t, &subject, MemoryKind::Procedural, words(scope, 3), 0, |m| m.metadata = from(note.memory.id));
+        let low = record(&t, &subject, MemoryKind::Procedural, words(scope, 4), 0, |m| (m.source, m.metadata) = (second.clone(), from(note.memory.id)));
+        let other = record(&t, &subject, MemoryKind::Semantic, words(scope, 5), 0, |_| {});
+        let (top_id, low_id, other_id) = (top.memory.id, low.memory.id, other.memory.id);
+        let below = HashSet::from([fact.memory.id, note.memory.id, low_id]);
+        e.store.insert(&[top, fact, note, free, low, other]).await?;
+        let h_first = e.hold_place(T, "source", &first, "matter 2026-41", "counsel").await?;
+        let h_second = e.hold_place(T, "source", &second, "matter 2026-42", "counsel").await?;
+
+        let cut = e
+            .forget_by(forget(|r| match scope {
+                "source" => r.source = Some(named.clone()),
+                "user" => r.user = Some(named.clone()),
+                _ => r.agent = Some(named.clone()),
+            }))
+            .await?;
+        let Some(request) = cut.deletion_id else { anyhow::bail!("a forget by {scope} answered without a deletion id") };
+        let left = ids_of(&e, &subject).await?;
+        let kept: HashSet<Uuid> = below.iter().copied().chain([other_id]).collect();
+        let pending = e.deletion_pending(T, request, 10).await?;
+        let shown = pending.iter().all(|p| p.root_id == top_id && p.holds == [if p.memory_id == low_id { h_second.id } else { h_first.id }]);
+        let state = e.deletion(T, request).await?;
+        if (cut.deleted, cut.held) != (1, 3)
+            || left != kept
+            || state.status != DeletionStatus::Held
+            || !shown
+            || pending.iter().map(|p| p.memory_id).collect::<HashSet<_>>() != below
+        {
+            problems.push(format!(
+                "by {scope}: ({}, {}) deleted and held ((1, 3) expected), {} records left (4), the request is {:?} (held) with {} pending (3, each under its hold: {shown})",
+                cut.deleted,
+                cut.held,
+                left.len(),
+                state.status,
+                pending.len()
+            ));
+        }
+        // A process that saw nothing held any more (a hold was released and another placed
+        // meanwhile, or it is of a version that knows no noted records) can't complete it.
+        if !completion_refused(&e, request, 3).await? {
+            problems.push(format!("by {scope}: completed with 3 held records noted"));
+        }
+        // One noted record goes another way, and an import brings another record under its id: that
+        // one is nothing the request reached.
+        if scope == "source" {
+            reused_id(&e, &t, &mut problems).await?;
+            named_id_comes_back(&e, &t, &mut problems).await?;
+            match_below_a_match(&e, &t, &mut problems).await?;
+        }
+        // One of the two holds is released: what the other keeps stays, and the request with it.
+        let (_, resumed, failed) = e.hold_release(T, h_first.id, "counsel").await?;
+        let half = e.deletion(T, request).await?;
+        let left = ids_of(&e, &subject).await?;
+        if failed.is_some() || resumed.len() != 1 || left != HashSet::from([low_id, other_id]) || (half.status, half.deleted, half.held) != (DeletionStatus::Held, 3, 1) {
+            problems.push(format!(
+                "by {scope}, one of two holds released: {} records left (2 expected), the request is {:?} with {} deleted and {} held (held, 3, 1), failed: {failed:?}",
+                left.len(),
+                half.status,
+                half.deleted,
+                half.held
+            ));
+        }
+        // The other is released while nobody carries deletions out: the next retention pass does.
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_second.id, "counsel", &entry).await?;
+        // The noted record blocks the completion while it is there, not only while it is held.
+        if !completion_refused(&e, request, 1).await? {
+            problems.push(format!("by {scope}: completed with a noted record that no hold keeps still there"));
+        }
+        let pass = e.retention_run(Default::default()).await?;
+        let done = e.deletion(T, request).await?;
+        let left = ids_of(&e, &subject).await?;
+        if left != HashSet::from([other_id])
+            || pass.deletions_completed != 1
+            || done.status != DeletionStatus::Completed
+            || !done.certificate.as_ref().is_some_and(|c| c.verified && c.records_deleted == 4)
+            || !e.deletion_pending(T, request, 10).await?.is_empty()
+        {
+            problems.push(format!(
+                "by {scope}, every hold released: {} records left (the unrelated one), {} deletions completed (1), the request is {:?} with certificate {:?} ((true, 4) expected)",
+                left.len(),
+                pass.deletions_completed,
+                done.status,
+                done.certificate.as_ref().map(|c| (c.verified, c.records_deleted))
+            ));
+        }
+        erased += done.deleted;
+    }
+    // While a hold keeps the noted record, one more is promoted from it, under a hold of its own, and has one below it. The
+    // noted one then goes another way, with its note: the new one stays within reach of the request, or
+    // of a forget by the id of the first record where no request asked.
+    for by_request in [true, false] {
+        let subject = format!("later:{by_request}");
+        let (old, new) = (format!("{subject}:matter-1"), format!("{subject}:matter-2"));
+        let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+        let first = record(&t, &subject, MemoryKind::Episodic, words("later", 0), 0, |m| m.source = format!("{subject}:gone"));
+        let first_id = first.memory.id;
+        let noted = record(&t, &subject, MemoryKind::Semantic, words("later", 1), 0, |m| (m.source, m.metadata) = (old.clone(), from(first_id)));
+        let noted_id = noted.memory.id;
+        let later =
+            record(&t, &subject, MemoryKind::Procedural, words("later", 2), 0, |m| (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": noted_id.to_string() })));
+        let later_id = later.memory.id;
+        // And one below that, which is there first: an import brings records in any order. (Their links are
+        // one string and the keys of an object: a deletion follows those as it does a list.)
+        let last = record(&t, &subject, MemoryKind::Procedural, words("later", 3), 0, |m| {
+            (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": { later_id.to_string(): true } }))
+        });
+        let last_id = last.memory.id;
+        e.store.insert(&[first, noted]).await?;
+        let h_old = e.hold_place(T, "source", &old, "matter 2026-45", "counsel").await?;
+        let h_new = e.hold_place(T, "source", &new, "matter 2026-46", "counsel").await?;
+        let request = if by_request {
+            e.forget_by(forget(|r| r.source = Some(format!("{subject}:gone")))).await?.deletion_id
+        } else {
+            e.store.delete(T, first_id, "bench").await?;
+            None
+        };
+        e.store.insert(&[last]).await?;
+        e.store.insert(&[later]).await?;
+        let entry = |a: &str| memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: a.into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_old.id, "counsel", &entry("hold.release")).await?;
+        e.store.delete(T, noted_id, "bench").await?;
+        let left = ids_of(&e, &subject).await?;
+        let refused = match request {
+            Some(id) => completion_refused(&e, id, 2).await?,
+            None => true,
+        };
+        e.store.legal_hold_release(T, h_new.id, "counsel", &entry("hold.release")).await?;
+        if by_request {
+            e.retention_run(Default::default()).await?;
+        } else {
+            e.store.delete(T, first_id, "bench").await?;
+        }
+        let done = match request {
+            Some(id) => e.deletion(T, id).await?.status == DeletionStatus::Completed,
+            None => true,
+        };
+        let after = ids_of(&e, &subject).await?;
+        if by_request != request.is_some() || left != HashSet::from([later_id, last_id]) || !refused || !after.is_empty() || !done {
+            problems.push(format!(
+                "a record promoted from a noted one that then went another way (request: {by_request}): {} left under their hold (2), completion refused {refused}; released, {} left (0), completed {done}",
+                left.len(),
+                after.len()
+            ));
+        }
+    }
+    // Another erasure takes a record that a request waits for, noted under it or matching it itself, and what
+    // was derived from it: a promotion of that, under a hold of its own, stays within reach of the request.
+    for (noted, whole_subject) in [(true, false), (true, true), (false, false), (false, true)] {
+        let subject = format!("overtaken:{noted}:{whole_subject}");
+        let (gone, new) = (format!("{subject}:gone"), format!("{subject}:matter-2"));
+        let first = record(&t, &subject, MemoryKind::Episodic, words(&subject, 0), 0, |m| m.source = gone.clone());
+        let first_id = first.memory.id;
+        let waits = record(&t, &subject, MemoryKind::Semantic, words(&subject, 1), 0, |m| {
+            m.provenance.user = Some(subject.clone());
+            (m.source, m.metadata) = if noted { (format!("{subject}:own"), json!({ "promoted_from": [first_id.to_string()] })) } else { (gone.clone(), json!({})) };
+        });
+        let waits_id = waits.memory.id;
+        let mut fact = derived(&t, &subject, waits_id, words(&subject, 2));
+        (fact.memory.source, fact.memory.provenance.user, fact.memory.provenance.agent) = (format!("{subject}:own"), None, None);
+        let low = record(&t, &format!("{subject}:low"), MemoryKind::Procedural, words(&subject, 3), 0, |m| {
+            (m.source, m.metadata) = (new.clone(), json!({ "promoted_from": [fact.memory.id.to_string()] }))
+        });
+        let low_id = low.memory.id;
+        e.store.insert(&[first, waits, fact]).await?;
+        let h_old = e.hold_place(T, "user", &subject, "matter 2026-56", "counsel").await?;
+        let h_new = e.hold_place(T, "source", &new, "matter 2026-57", "counsel").await?;
+        let Some(request) = e.forget_by(forget(|r| r.source = Some(gone.clone()))).await?.deletion_id else { anyhow::bail!("a forget by source answered without a deletion id") };
+        e.store.insert(&[low]).await?;
+        let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+        e.store.legal_hold_release(T, h_old.id, "counsel", &entry).await?;
+        if whole_subject {
+            e.store.delete_subject(T, &subject, "bench", true).await?;
+        } else {
+            e.store.delete(T, waits_id, "bench").await?;
+        }
+        let above = ids_of(&e, &subject).await?.len();
+        let low_of = format!("{subject}:low");
+        let kept = ids_of(&e, &low_of).await?;
+        let refused = completion_refused(&e, request, 1).await?;
+        e.store.legal_hold_release(T, h_new.id, "counsel", &entry).await?;
+        e.retention_run(Default::default()).await?;
+        let (done, left) = (e.deletion(T, request).await?.status, ids_of(&e, &low_of).await?.len());
+        if above != 0 || kept != HashSet::from([low_id]) || !refused || done != DeletionStatus::Completed || left != 0 {
+            problems.push(format!(
+                "a record the request waited for (noted: {noted}) went with an erasure of its own (of the subject: {whole_subject}): {above} left of it (0), {} below under a hold (1), completion refused {refused}; released, {done:?} with {left} left (0)",
+                kept.len()
+            ));
+        }
+    }
+    // The id of an erased record is another one's by now, and a hold keeps that one below a second
+    // erased record: a forget of the second doesn't go on to what was kept below the first.
+    let from = |id: Uuid| json!({ "promoted_from": [id.to_string()] });
+    let top = record(&t, "twice", MemoryKind::Episodic, words("twice", 0), 0, |_| {});
+    let top_id = top.memory.id;
+    let mid = record(&t, "twice", MemoryKind::Semantic, words("twice", 1), 0, |m| m.metadata = from(top_id));
+    let low = record(&t, "twice", MemoryKind::Procedural, words("twice", 2), 0, |m| (m.source, m.metadata) = ("twice-low".into(), from(mid.memory.id)));
+    let low_id = low.memory.id;
+    e.store.insert(&[top, mid, low]).await?;
+    let h_low = e.hold_place(T, "source", "twice-low", "matter 2026-50", "counsel").await?;
+    e.store.delete(T, top_id, "bench").await?;
+    let second = record(&t, "twice", MemoryKind::Episodic, words("twice", 3), 0, |_| {});
+    let second_id = second.memory.id;
+    let again = record(&t, "twice", MemoryKind::Semantic, words("twice", 4), 0, |m| (m.id, m.source, m.metadata) = (top_id, "twice-again".into(), from(second_id)));
+    e.store.insert(&[second, again]).await?;
+    e.hold_place(T, "source", "twice-again", "matter 2026-51", "counsel").await?;
+    e.store.delete(T, second_id, "bench").await?;
+    e.hold_release(T, h_low.id, "counsel").await?;
+    e.store.delete(T, second_id, "bench").await?;
+    let left = ids_of(&e, "twice").await?;
+    if left != HashSet::from([top_id, low_id]) {
+        problems.push(format!("a forget above a record that has the id of an erased one: {} records left (that one and what was kept below the erased one)", left.len()));
+    }
+    // Nor does an erasure that comes to such a record on another way: by its source, or because a hold ended.
+    for noted in [true, false] {
+        let (s, source) = (format!("reused:{noted}"), format!("reused-source:{noted}"));
+        let (low_source, new_source) = (format!("{source}:low"), format!("{source}:new"));
+        let top = record(&t, &s, MemoryKind::Episodic, words(&s, 0), 0, |_| {});
+        let top_id = top.memory.id;
+        let mid = record(&t, &s, MemoryKind::Semantic, words(&s, 2), 0, |m| m.metadata = from(top_id));
+        // (It names only a record that goes too: to one with the id itself any erasure of that id leads.)
+        let below = record(&t, &s, MemoryKind::Procedural, words(&s, 3), 0, |m| (m.source, m.metadata) = (low_source.clone(), from(mid.memory.id)));
+        let below_id = below.memory.id;
+        e.store.insert(&[top, mid, below]).await?;
+        let h_low = e.hold_place(T, "source", &low_source, "matter 2026-52", "counsel").await?;
+        e.store.delete(T, top_id, "bench").await?;
+        let parent = record(&t, &s, MemoryKind::Episodic, words(&s, 4), 0, |m| m.source = source.clone());
+        let new = record(&t, &s, MemoryKind::Semantic, words(&s, 5), 0, |m| {
+            (m.id, m.source) = (top_id, if noted { new_source.clone() } else { source.clone() });
+            m.metadata = if noted { from(parent.memory.id) } else { json!({}) };
+        });
+        e.store.insert(&[parent, new]).await?;
+        let h_new = e.hold_place(T, "source", &new_source, "matter 2026-53", "counsel").await?;
+        e.hold_release(T, h_low.id, "counsel").await?;
+        let request = e.forget_by(forget(|r| r.source = Some(source.clone()))).await?.deletion_id;
+        e.hold_release(T, h_new.id, "counsel").await?;
+        let done = match request {
+            Some(id) => e.deletion(T, id).await?.status,
+            None => anyhow::bail!("a forget by source answered without a deletion id"),
+        };
+        let left = ids_of(&e, &s).await?;
+        if done != DeletionStatus::Completed || left != HashSet::from([below_id]) {
+            problems.push(format!(
+                "a forget by source that comes to a record with the id of an erased one (noted under a hold: {noted}): {done:?}, {} records left (the one kept below the erased one)",
+                left.len()
+            ));
+        }
+    }
+    // It was undecided whether a record came from the erased one, and an import then brings what lies between:
+    // the record is within reach of a forget of the erased one from then on, whatever goes meanwhile.
+    let [root, near, between, far] = [0, 1, 2, 3].map(|n| record(&t, "decided", MemoryKind::Semantic, words("decided", n), 0, |m| m.source = format!("decided-{n}")));
+    let (root_id, near_id, between_id, far_id) = (root.memory.id, near.memory.id, between.memory.id, far.memory.id);
+    let named = |mut r: NewMemory, of: Uuid| {
+        r.memory.metadata = from(of);
+        r
+    };
+    e.store.insert(&[root, named(near, root_id), named(far, between_id)]).await?;
+    let h_near = e.hold_place(T, "source", "decided-1", "matter 2026-54", "counsel").await?;
+    let h_far = e.hold_place(T, "source", "decided-3", "matter 2026-55", "counsel").await?;
+    e.store.delete(T, root_id, "bench").await?;
+    e.store.migration_load("deletion_kept", &[json!({ "tenant": T, "root_id": root_id, "memory_id": far_id, "undecided": true })]).await?;
+    e.store.insert(&[named(between, near_id)]).await?;
+    e.hold_release(T, h_near.id, "counsel").await?;
+    e.store.delete(T, near_id, "bench").await?;
+    let kept = ids_of(&e, "decided").await?;
+    e.hold_release(T, h_far.id, "counsel").await?;
+    e.store.delete(T, root_id, "bench").await?;
+    let left = ids_of(&e, "decided").await?.len();
+    if kept != HashSet::from([far_id]) || left != 0 {
+        problems.push(format!(
+            "a record of undecided origin, whose origin an import then shows: {} kept under its hold (1), {left} left after a forget of the erased record (0)",
+            kept.len()
+        ));
+    }
+    // The record a request found by its scope was replaced under its id before the erasure came to it: the
+    // new one does not match, and neither it nor what a hold keeps below it is the request's.
+    for scope in [ForgetScope::Source, ForgetScope::User, ForgetScope::Agent, ForgetScope::Untrusted] {
+        let subject = format!("replaced:{}", scope.as_str());
+        let new = record(&t, &subject, MemoryKind::Semantic, words(&subject, 0), 0, |_| {});
+        let new_id = new.memory.id;
+        let low = record(&t, &subject, MemoryKind::Semantic, words(&subject, 1), 0, |m| (m.source, m.metadata) = (subject.clone(), from(new_id)));
+        e.store.insert(&[new, low]).await?;
+        let hold = e.hold_place(T, "source", &subject, "matter 2026-58", "counsel").await?;
+        let d = memhouse_core::governance::DeletionRequest {
+            id: Uuid::new_v4(),
+            tenant: T.into(),
+            scope,
+            value: format!("{subject}:gone"),
+            actor: "dpo".into(),
+            requested_at: Utc::now(),
+            status: DeletionStatus::Running,
+            completed_at: None,
+            deleted: 0,
+            held: 0,
+            executions: 0,
+            canaries: vec![],
+            certificate: None,
+        };
+        e.store.deletion_put(&d).await?;
+        let step = memhouse_core::governance::DeletionStep { request: d.id, scope, value: &d.value };
+        let done = e.store.erase_for(T, Erase::Record(new_id), "dpo", &step).await?;
+        let (left, noted) = (ids_of(&e, &subject).await?.len(), e.deletion_pending(T, d.id, 10).await?.len());
+        if done.is_none_or(|d| d.deleted != 0) || left != 2 || noted != 0 {
+            problems.push(format!("a record that took the id of one found by {}: {left} of it and what is below it left (2), {noted} noted (0)", scope.as_str()));
+        }
+        // The same if that one has gone in turn: what still names the id is not the request's either.
+        let gone_id = Uuid::new_v4();
+        let other = format!("{subject}:after");
+        let [held, free] = [(0, subject.clone()), (1, other.clone())]
+            .map(|(n, source)| record(&t, &other, MemoryKind::Semantic, words(&other, n), 0, |m| (m.source, m.metadata) = (source, from(gone_id))));
+        e.store.insert(&[held, free]).await?;
+        let done = e.store.erase_for(T, Erase::Record(gone_id), "dpo", &step).await?;
+        let (left, noted) = (ids_of(&e, &other).await?.len(), e.deletion_pending(T, d.id, 10).await?.len());
+        if done.is_none_or(|d| d.deleted != 0) || left != 2 || noted != 0 {
+            problems.push(format!("an id found by {} that no record has any more: {left} records that name it left (2), {noted} noted (0)", scope.as_str()));
+        }
+        e.hold_release(T, hold.id, "counsel").await?;
+    }
+    // A writer may spell the id of a source in any form an id is read in.
+    for (n, form) in
+        [|id: Uuid| id.braced().to_string(), |id: Uuid| id.simple().to_string(), |id: Uuid| id.urn().to_string(), |id: Uuid| id.to_string().to_uppercase()].into_iter().enumerate()
+    {
+        let source = e.remember(remember("spelled", &format!("The source is {}", words("spelled", n)))).await?.id;
+        let mut r = remember("spelled", &format!("It follows that {}", words("follows", n)));
+        r.metadata = Some(json!({ "source_ids": [form(source)] }));
+        e.remember(r).await?;
+        e.store.delete(T, source, "bench").await?;
+        let left = ids_of(&e, "spelled").await?.len();
+        if left != 0 {
+            problems.push(format!("a record that names its source as {}: {left} records left after a forget of the source (0)", form(source)));
+        }
+    }
+    // An earlier version erased the record and noted nothing: the request it left open notes the held
+    // record below it when it goes on, though it erases nothing now, and is not completed before.
+    let root = Uuid::new_v4();
+    let below = record(&t, "before:notes", MemoryKind::Semantic, words("before-notes", 0), 0, |m| {
+        (m.source, m.metadata) = ("before-matter".into(), json!({ "promoted_from": [root.to_string()] }));
+    });
+    let below_id = below.memory.id;
+    e.store.insert(&[below]).await?;
+    let hold = e.hold_place(T, "source", "before-matter", "matter 2026-48", "counsel").await?;
+    let d = memhouse_core::governance::DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Record,
+        value: root.to_string(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Held,
+        completed_at: None,
+        deleted: 1,
+        held: 1,
+        executions: 1,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+    e.store.erase_for(T, Erase::Record(root), "dpo", &step).await?;
+    let refused = completion_refused(&e, d.id, 1).await?;
+    e.hold_release(T, hold.id, "counsel").await?;
+    let done = e.deletion(T, d.id).await?;
+    let (status, counts) = (done.status, done.certificate.as_ref().map(|c| c.records_deleted));
+    if !refused || status != DeletionStatus::Completed || counts != Some(1) || e.store.get(T, below_id).await?.is_some() {
+        problems.push(format!(
+            "a request an earlier version left open: its completion before the hold ended was refused {refused}, afterwards it is {status:?} with {counts:?} records certified (1)"
+        ));
+    }
+    // A forget by id counts one, also when what a hold kept below the record goes in a later pass.
+    let root = record(&t, "in:passes", MemoryKind::Semantic, words("in-passes", 0), 0, |_| {});
+    let root_id = root.memory.id;
+    let below = record(&t, "in:passes", MemoryKind::Semantic, words("in-passes", 1), 0, |m| {
+        (m.source, m.metadata) = ("passes-matter".into(), json!({ "promoted_from": [root_id.to_string()] }));
+    });
+    e.store.insert(&[root, below]).await?;
+    let hold = e.hold_place(T, "source", "passes-matter", "matter 2026-49", "counsel").await?;
+    let cut = e.forget_by(forget(|r| r.id = Some(root_id))).await?;
+    let Some(request) = cut.deletion_id else { anyhow::bail!("a forget by id answered without a deletion id") };
+    e.hold_release(T, hold.id, "counsel").await?;
+    let done = e.deletion(T, request).await?;
+    let counts = done.certificate.as_ref().map(|c| c.records_deleted);
+    let left = ids_of(&e, "in:passes").await?.len();
+    if (cut.deleted, cut.held, done.status, done.deleted, counts, left) != (1, 1, DeletionStatus::Completed, 1, Some(1), 0) {
+        problems.push(format!(
+            "a forget by id in two passes: ({}, {}) deleted and held first (1, 1), then {:?} with {} counted (1), {counts:?} certified (1) and {left} records left (0)",
+            cut.deleted, cut.held, done.status, done.deleted
+        ));
+    }
+    verdict(
+        problems,
+        format!("3 forgets, each with 3 held records below the one it matches → {erased} of 12 records erased and counted"),
+        "each held record was noted with its hold, stayed while a hold kept it, and went with its request when the last hold was released; an unrelated record of the subject stayed",
+    )
+}
+
+/// Whether the store refuses to complete a request, and says nothing of it in the audit log.
+async fn completion_refused(e: &Engine, request: Uuid, noted: usize) -> anyhow::Result<bool> {
+    let state = e.deletion(T, request).await?;
+    let early = memhouse_core::governance::DeletionRequest { status: DeletionStatus::Completed, completed_at: Some(Utc::now()), held: 0, ..state.clone() };
+    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.early".into(), subject: None, memory_id: None, detail: json!({}) };
+    e.store.deletion_record(&early, &entry).await?;
+    let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.early");
+    Ok(e.deletion(T, request).await?.status == state.status && !said && e.deletion_pending(T, request, 10).await?.len() == noted)
+}
+
+/// Two held records are noted under a request. One goes by a forget of its own, and another record
+/// is written under its id: neither the request nor a second forget of the record above takes that one.
+async fn reused_id(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let subject = "below:reused";
+    let top = record(t, subject, MemoryKind::Episodic, words("reused", 0), 0, |m| m.source = "reused:gone".into());
+    let from = json!({ "promoted_from": [top.memory.id.to_string()] });
+    let own = record(t, subject, MemoryKind::Semantic, words("reused", 1), 0, |m| (m.source, m.metadata) = ("reused-matter-1".into(), from.clone()));
+    let other = record(t, subject, MemoryKind::Semantic, words("reused", 2), 0, |m| (m.source, m.metadata) = ("reused-matter-2".into(), from.clone()));
+    let (top_id, own_id, other_id) = (top.memory.id, own.memory.id, other.memory.id);
+    e.store.insert(&[top, own, other]).await?;
+    let h_own = e.hold_place(T, "source", "reused-matter-1", "matter 2026-43", "counsel").await?;
+    let h_other = e.hold_place(T, "source", "reused-matter-2", "matter 2026-44", "counsel").await?;
+    let Some(request) = e.forget_by(forget(|r| r.source = Some("reused:gone".into()))).await?.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+    e.store.legal_hold_release(T, h_own.id, "counsel", &entry).await?;
+    e.store.delete(T, own_id, "bench").await?;
+    e.store.insert(&[record(t, subject, MemoryKind::Semantic, words("reused", 3), 0, |m| m.id = own_id)]).await?;
+    // An execution that read the note before the record went erases by it only now.
+    let step = DeletionStep { request, scope: ForgetScope::Source, value: "reused:gone" };
+    let late = e.store.erase_for(T, Erase::Pending(own_id), "bench", &step).await?.map(|x| x.deleted);
+    // And the record above, long gone, is forgotten by its id.
+    e.store.delete(T, top_id, "bench").await?;
+    if late != Some(0) || ids_of(e, subject).await? != HashSet::from([own_id, other_id]) {
+        problems.push(format!("another record under the id of one that was noted: an erasure by the old note took {late:?} (0), or a second forget of the record above took it"));
+    }
+    e.hold_release(T, h_other.id, "counsel").await?;
+    let left = ids_of(e, subject).await?;
+    let state = e.deletion(T, request).await?;
+    if left != HashSet::from([own_id]) || (state.status, state.deleted) != (DeletionStatus::Completed, 2) || left.contains(&other_id) {
+        problems.push(format!(
+            "another record under the id of one that was noted and had gone: there {}, {} records left (1), the request {:?} with {} deleted (completed, 2)",
+            left.contains(&own_id),
+            left.len(),
+            state.status,
+            state.deleted
+        ));
+    }
+    Ok(())
+}
+
+/// A forget by id asks for whatever has that id: while its request is open, because a hold keeps what
+/// was promoted from the record, an import that brings the id back brings nothing back for good.
+async fn named_id_comes_back(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let subject = "below:back";
+    let top = record(t, subject, MemoryKind::Episodic, words("back", 0), 0, |_| {});
+    let below = record(t, subject, MemoryKind::Semantic, words("back", 1), 0, |m| {
+        (m.source, m.metadata) = ("back-matter".into(), json!({ "promoted_from": [top.memory.id.to_string()] }));
+    });
+    let (top_id, below_id, again) = (top.memory.id, below.memory.id, record(t, subject, MemoryKind::Episodic, words("back", 0), 0, |m| m.id = top.memory.id));
+    e.store.insert(&[top, below]).await?;
+    let hold = e.hold_place(T, "source", "back-matter", "matter 2026-64", "counsel").await?;
+    let Some(request) = e.forget_by(forget(|r| r.id = Some(top_id))).await?.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    let first = ids_of(e, subject).await?;
+    e.store.insert(&[again]).await?;
+    e.resume_deletions(T).await?;
+    let (second, open) = (ids_of(e, subject).await?, e.deletion(T, request).await?);
+    e.hold_release(T, hold.id, "counsel").await?;
+    let (left, state) = (ids_of(e, subject).await?.len(), e.deletion(T, request).await?);
+    let held = HashSet::from([below_id]);
+    if first != held || second != held || open.status != DeletionStatus::Held || left != 0 || (state.status, state.deleted) != (DeletionStatus::Completed, 1) {
+        problems.push(format!(
+            "a record imported again under the id that an open request names: it went {}, the request was {:?}; after the hold {left} records left (0), {:?} with {} deleted (completed, 1)",
+            !second.contains(&top_id),
+            open.status,
+            state.status,
+            state.deleted
+        ));
+    }
+    Ok(())
+}
+
+/// The forms of a link that a cascade follows: a list of ids, the keys of an object, one string.
+pub(crate) const LINK_FORMS: [fn(String) -> serde_json::Value; 3] = [|id| json!([id]), |id| json!({ id: true }), |id| json!(id)];
+
+/// Two records of the source `<name>:gone`, the second promoted from the first, and a fact of another
+/// source derived from the second, which it names in the given form.
+pub(crate) fn chain_of_matches(t: &Memory, name: &str, form: usize) -> [NewMemory; 3] {
+    let first = record(t, name, MemoryKind::Episodic, words(name, 0), 0, |m| m.source = format!("{name}:gone"));
+    let second = record(t, name, MemoryKind::Semantic, words(name, 1), 0, |m| {
+        (m.source, m.metadata) = (format!("{name}:gone"), json!({ "promoted_from": [first.memory.id.to_string()] }));
+    });
+    let mut fact = derived(t, name, second.memory.id, words(name, 2));
+    fact.memory.source = name.into();
+    fact.memory.metadata["source_ids"] = LINK_FORMS[form](second.memory.id.to_string());
+    [first, second, fact]
+}
+
+/// A forget of the source, stopped before its certificate. The first match is erased before the second is
+/// come to, as in a batch of both.
+pub(crate) async fn forget_matches(e: &Engine, name: &str, matches: [Uuid; 2]) -> anyhow::Result<Uuid> {
+    let d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Source,
+        value: format!("{name}:gone"),
+        actor: "dpo".into(),
+        requested_at: Utc::now() - chrono::Duration::minutes(30),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 0,
+        held: 0,
+        executions: 0,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    let step = DeletionStep { request: d.id, scope: d.scope, value: &d.value };
+    for id in matches {
+        e.store.erase_for(T, Erase::Record(id), "dpo", &step).await?;
+    }
+    Ok(d.id)
+}
+
+/// Two matches of one request, the second promoted from the first and so erased with it. What was derived
+/// from the second goes too, or is noted while a hold keeps it, and a replay of the ledger takes it as well.
+async fn match_below_a_match(e: &Engine, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    for (n, held) in [(0, false), (0, true), (1, false), (2, false)] {
+        let name = format!("chain-{held}-{n}");
+        let [first, second, fact] = chain_of_matches(t, &name, n);
+        let (first_id, second_id, fact_id) = (first.memory.id, second.memory.id, fact.memory.id);
+        e.store.insert(&[first, second, fact]).await?;
+        let hold = if held { Some(e.hold_place(T, "source", &name, "matter 2026-61", "counsel").await?) } else { None };
+        let request = forget_matches(e, &name, [first_id, second_id]).await?;
+        let noted: Vec<Uuid> = e.deletion_pending(T, request, 10).await?.iter().map(|p| p.memory_id).collect();
+        let left = ids_of(e, &name).await?;
+        let expected = if held { HashSet::from([fact_id]) } else { HashSet::new() };
+        if left != expected || noted != expected.iter().copied().collect::<Vec<_>>() {
+            problems.push(format!(
+                "a match erased with another match (its fact held: {held}, link form {n}): {} records left, {} noted ({} each)",
+                left.len(),
+                noted.len(),
+                expected.len()
+            ));
+        }
+        let rows = e.store.ledger_export().await?;
+        let exact: HashSet<Uuid> = rows.iter().filter(|l| l.scope == "record").filter_map(|l| l.memory_id).collect();
+        if !held && ![first_id, second_id, fact_id].iter().all(|id| exact.contains(id)) {
+            problems.push(format!("a match erased with another match (link form {n}): the ledger does not name each record that went, and a replay would leave the fact"));
+        }
+        if let Some(hold) = hold {
+            e.hold_release(T, hold.id, "counsel").await?;
+        }
+        e.resume_deletions_all(T).await?;
+        let after = e.deletion(T, request).await?;
+        if !ids_of(e, &name).await?.is_empty() || (after.status, after.deleted) != (DeletionStatus::Completed, 2 + held as u64) {
+            problems.push(format!("a match erased with another match (its fact held: {held}): in the end {:?} with {} deleted", after.status, after.deleted));
+        }
+    }
+    Ok(())
+}
+
+/// Where policies are kept can't be reached.
+struct NoPolicies;
+
+#[async_trait::async_trait]
+impl PolicySource for NoPolicies {
+    async fn propose(&self, _: &PolicyProposal) -> anyhow::Result<PolicySpecRecord> {
+        anyhow::bail!("no policies")
+    }
+    async fn spec(&self, _: &str, _: u32) -> anyhow::Result<Option<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn specs(&self, _: &str) -> anyhow::Result<Vec<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn commit(&self, _: &PolicyCommit) -> anyhow::Result<bool> {
+        anyhow::bail!("no policies")
+    }
+    async fn active(&self, _: &str) -> anyhow::Result<Option<PolicySpecRecord>> {
+        anyhow::bail!("no policies")
+    }
+    async fn active_layers_at(&self, _: &str) -> anyhow::Result<Vec<(i64, PolicySpecRecord)>> {
+        anyhow::bail!("no policies")
+    }
+    async fn history_in(&self, _: &str, _: &str, _: usize) -> anyhow::Result<Vec<PolicyActivation>> {
+        anyhow::bail!("no policies")
+    }
+}
+
+/// What a request noted is erased once its hold ends, by the release and by retention, also while the
+/// tenant's policy can't be read, which the rest of the request needs: that stays open.
+async fn noted_without_a_policy(base: &Engine, e: &Engine, url: &str, t: &Memory, problems: &mut Vec<String>) -> anyhow::Result<()> {
+    let mut blind = engine_on(base, url, PgOptions::default(), |_| {}).await?;
+    blind.policy_source = std::sync::Arc::new(NoPolicies);
+    for by_release in [true, false] {
+        let name = format!("blind-{by_release}");
+        let top = record(t, &name, MemoryKind::Episodic, words(&name, 0), 0, |m| {
+            (m.source, m.status, m.metadata) = (format!("{name}:gone"), MemoryStatus::Candidate, json!({ "held": "untrusted_source" }));
+        });
+        let low = record(t, &name, MemoryKind::Semantic, words(&name, 1), 0, |m| (m.source, m.metadata) = (name.clone(), json!({ "promoted_from": [top.memory.id.to_string()] })));
+        let low_id = low.memory.id;
+        e.store.insert(&[top, low]).await?;
+        let hold = e.hold_place(T, "source", &name, "matter 2026-59", "counsel").await?;
+        let Some(request) = e.forget_by(forget(|r| r.untrusted = Some(format!("{name}:gone")))).await?.deletion_id else {
+            anyhow::bail!("a forget of an untrusted source answered without a deletion id")
+        };
+        let noted = e.deletion_pending(T, request, 10).await?.len();
+        // What keeps the restore guard's state is told of an erasure, whatever failed beside it.
+        let mut told = Box::pin(blind.deleted.notified());
+        told.as_mut().enable();
+        let said = if by_release {
+            blind.hold_release(T, hold.id, "counsel").await?.2.is_some()
+        } else {
+            let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+            e.store.legal_hold_release(T, hold.id, "counsel", &entry).await?;
+            blind.retention_run(RetentionLimits::default()).await.is_err()
+        };
+        let there = e.store.get(T, low_id).await?.is_some();
+        if tokio::time::timeout(std::time::Duration::ZERO, told).await.is_err() {
+            problems.push(format!("a noted record was erased (by a release: {by_release}) while the policy can't be read, and the restore guard was not told"));
+        }
+        let open = e.deletion(T, request).await?.status != DeletionStatus::Completed;
+        e.resume_deletions_all(T).await?;
+        let d = e.deletion(T, request).await?;
+        if noted != 1 || !said || there || !open || (d.status, d.deleted) != (DeletionStatus::Completed, 2) {
+            problems.push(format!(
+                "a hold ended (by a release: {by_release}) while the policy can't be read: {noted} noted before (1), the failure was said {said}, the noted record is there {there} (false), the request stayed open {open}, and then {:?} with {} deleted (2)",
+                d.status, d.deleted
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// TR-WF-01: the count is part of the erasure. Each request is left as a process that died
+/// right after an erasure leaves it, and is then carried on by the recovery pass.
+async fn deletion_count(base: &Engine, url: String) -> Outcome {
+    let e = engine_on(base, &url, PgOptions::default(), |_| {}).await?;
+    let t = template(&e).await?;
+    let mut problems = vec![];
+    let mut counts = vec![];
+    let mut last = None;
+    let s = "count:subject";
+    let mut rows: Vec<NewMemory> = (0..4).map(|i| record(&t, "count:source", MemoryKind::Semantic, words("counted", i), 0, |m| m.source = "count-import".into())).collect();
+    let by_source: Vec<Uuid> = rows.iter().map(|r| r.memory.id).collect();
+    // Goes with the first and is not counted: it does not match the source itself.
+    let mut fact = derived(&t, "count:source", by_source[0], words("counted-fact", 0));
+    fact.memory.source = "another".into();
+    rows.push(fact);
+    rows.extend((0..3).map(|i| record(&t, s, MemoryKind::Semantic, words("counted-subject", i), 0, |_| {})));
+    let lone = record(&t, "count:lone", MemoryKind::Semantic, words("counted-lone", 0), 0, |_| {});
+    let lone_id = lone.memory.id;
+    rows.push(lone);
+    rows.extend((0..2).map(|i| record(&t, "count:rest", MemoryKind::Semantic, words("counted-rest", i), 0, |_| {})));
+    e.store.insert(&rows).await?;
+    // The tenant's comes last: it takes what is left, the template record too.
+    for (scope, value, erase, want) in [
+        (ForgetScope::Record, lone_id.to_string(), vec![Erase::Record(lone_id)], 1),
+        // Died half-way: two of the four are gone.
+        (ForgetScope::Source, "count-import".to_string(), vec![Erase::Record(by_source[0]), Erase::Record(by_source[1])], 4),
+        (ForgetScope::Subject, s.to_string(), vec![Erase::Subject(s)], 3),
+        (ForgetScope::Tenant, T.to_string(), vec![Erase::Tenant], 3),
+    ] {
+        let d = DeletionRequest {
+            id: Uuid::new_v4(),
+            tenant: T.into(),
+            scope,
+            value: value.clone(),
+            actor: "dpo".into(),
+            requested_at: Utc::now() - chrono::Duration::minutes(30),
+            status: DeletionStatus::Running,
+            completed_at: None,
+            deleted: 0,
+            held: 0,
+            executions: 0,
+            canaries: e.store.canaries(T, scope, &value, CANARIES).await?,
+            certificate: None,
+        };
+        e.store.deletion_put(&d).await?;
+        let step = DeletionStep { request: d.id, scope, value: &value };
+        for what in erase {
+            anyhow::ensure!(e.store.erase_for(T, what, "dpo", &step).await?.is_some(), "the store does not erase for a request");
+        }
+        // Here the process dies: nothing after the erasure ran.
+        let resumed = e.resume_deletions(T).await?;
+        let done = e.deletion(T, d.id).await?;
+        let certified = done.certificate.as_ref().filter(|c| c.verified).map(|c| c.records_deleted);
+        if resumed.len() != 1 || done.status != DeletionStatus::Completed || certified != Some(want) {
+            problems.push(format!("by {}: {:?} with {certified:?} records certified ({want} expected), {} deletions carried on (1)", scope.as_str(), done.status, resumed.len()));
+        }
+        counts.push(format!("{} {}", scope.as_str(), certified.unwrap_or(0)));
+        // An execution that was stopped before the end of another goes on now. What it finds was
+        // written after the request was completed, and stays.
+        let mut late = record(&t, "count:source", MemoryKind::Semantic, words("counted-late", counts.len()), 0, |_| {});
+        match scope {
+            ForgetScope::Source => late.memory.source = value.clone(),
+            ForgetScope::Subject => late.memory.subject = value.clone(),
+            _ => {}
+        }
+        let late_id = late.memory.id;
+        e.store.insert(&[late]).await?;
+        let what = match scope {
+            ForgetScope::Subject => Erase::Subject(&value),
+            ForgetScope::Tenant => Erase::Tenant,
+            _ => Erase::Record(late_id),
+        };
+        let refused = e.store.erase_for(T, what, "dpo", &step).await.is_err();
+        if !refused || e.store.get(T, late_id).await?.is_none() {
+            problems.push(format!("by {}: a late execution of the completed request was refused: {refused}; the record written since is gone or was not refused", scope.as_str()));
+        }
+        // Nor does it drop what was queued since: here a write that each of the four scopes matches.
+        let queue = e.store.intake_queue().ok_or_else(|| anyhow::anyhow!("the store has no queue"))?;
+        let mut waiting =
+            record(&t, s, MemoryKind::Semantic, words("counted-queued", counts.len()), 0, |m| (m.source, m.status) = ("count-import".into(), MemoryStatus::Candidate));
+        if scope == ForgetScope::Record {
+            waiting.memory.id = lone_id;
+        }
+        let queued_id = waiting.memory.id;
+        let proposal = memhouse_core::intake::Proposal {
+            id: queued_id,
+            tenant: T.into(),
+            subject: s.into(),
+            actor: "agent:late".into(),
+            user: None,
+            source: "count-import".into(),
+            op: memhouse_core::intake::Op::Remember,
+            entry: memhouse_core::intake::Entry::Commit,
+            records: vec![memhouse_core::intake::PendingRecord {
+                content_hash: waiting.content_hash.clone(),
+                memory: waiting.memory,
+                redactions: vec![],
+                focus: None,
+                structured: None,
+                code_refs: vec![],
+                refs_inherited: false,
+                refs_from: None,
+                chars: None,
+            }],
+            session_id: None,
+            enqueued_at: Utc::now(),
+        };
+        queue.enqueue(&proposal).await?;
+        let before = queue.pending(T, queued_id).await?;
+        let refused = queue.discard_for(T, scope, &value, d.id).await.is_err();
+        let after = queue.pending(T, queued_id).await?;
+        if !refused || before.is_none() || json!(before) != json!(after) || !queue.unfinished(queued_id).await? {
+            problems.push(format!(
+                "by {}: a late execution of the completed request was refused the queue: {refused}; the write queued since is there {} and unchanged {}",
+                scope.as_str(),
+                after.is_some(),
+                json!(before) == json!(after)
+            ));
+        }
+        if queue.discard(T, scope, &value).await? != 1 {
+            problems.push(format!("by {}: the queued write is not one the scope matches, so its refusal shows nothing", scope.as_str()));
+        }
+        e.store.delete(T, late_id, "bench").await?;
+        last = done.certificate;
+    }
+    // Another execution counts an erasure after a certificate was made up: a certificate that says
+    // less than its request does not complete it, one that says the same does.
+    let Some(cert) = last else { anyhow::bail!("no certificate was issued") };
+    let mut d = DeletionRequest {
+        id: Uuid::new_v4(),
+        tenant: T.into(),
+        scope: ForgetScope::Source,
+        value: "count-late".into(),
+        actor: "dpo".into(),
+        requested_at: Utc::now(),
+        status: DeletionStatus::Running,
+        completed_at: None,
+        deleted: 2,
+        held: 0,
+        executions: 1,
+        canaries: vec![],
+        certificate: None,
+    };
+    e.store.deletion_put(&d).await?;
+    e.store.deletion_progress(T, d.id, 1).await?;
+    d.status = DeletionStatus::Completed;
+    d.completed_at = Some(Utc::now());
+    let entry = memhouse_core::intake::AuditEntry { actor: "bench".into(), action: "deletion.short".into(), subject: None, memory_id: None, detail: json!({}) };
+    // Either number alone is enough to refuse it.
+    for (deleted, executions, want) in [(2, 2, DeletionStatus::Running), (3, 1, DeletionStatus::Running), (3, 2, DeletionStatus::Completed)] {
+        d.certificate = Some(memhouse_core::governance::DeletionCertificate { request_id: d.id, records_deleted: deleted, executions, ..cert.clone() });
+        (d.deleted, d.executions) = (deleted, executions);
+        e.store.deletion_record(&d, &entry).await?;
+        let status = e.deletion(T, d.id).await?.status;
+        let said = e.store.audit_log(T, 1).await?.first().is_some_and(|a| a.action == "deletion.short");
+        if status != want || said != (want == DeletionStatus::Completed) {
+            problems.push(format!(
+                "a certificate of {deleted} records and {executions} executions for a request that counts 3 and 2: {status:?} ({want:?} expected), its event written: {said}"
+            ));
+        }
+    }
+    if !e.is_lite() {
+        crate::gov2_ops_checks::completion_and_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::a_replay_takes_locks_in_one_order(&e, &url, &mut problems).await?;
+        crate::gov2_ops_checks::a_new_descendant_and_an_erasure_take_turns(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::hold_ends_during_an_erasure(&e, &url, &t, &mut problems).await?;
+        crate::gov2_ops_checks::kept_lists_are_taken_over(&e, &url, &t, &mut problems).await?;
+    }
+    verdict(
+        problems,
+        format!("records certified after a stop between the erasure and the certificate: {}", counts.join(", ")),
+        "every certificate counts what was erased before the stop and after it, each record once; an execution that comes after the completion erases nothing",
     )
 }
 
@@ -884,8 +1745,22 @@ async fn retention_resume(base: &Engine, url: String) -> Outcome {
         e.store.insert(chunk).await?;
     }
     e.store.insert(&facts).await?;
+    // A deletion whose hold has ended does not wait for a pass that comes to its end.
+    let freed = record(&t, "resume:freed", MemoryKind::Semantic, words("freed", 0), 0, |m| m.source = "resume:freed".into());
+    e.store.insert(&[freed]).await?;
+    let hold = e.hold_place(T, "source", "resume:freed", "matter 2026-62", "counsel").await?;
+    let Some(waiting) = e.forget_by(forget(|r| r.source = Some("resume:freed".into()))).await?.deletion_id else { anyhow::bail!("a forget answered without a deletion id") };
+    let entry = memhouse_core::intake::AuditEntry { actor: "counsel".into(), action: "hold.release".into(), subject: None, memory_id: None, detail: json!({}) };
+    e.store.legal_hold_release(T, hold.id, "counsel", &entry).await?;
     // The pass is stopped after one batch of its rule: what a killed worker leaves.
     let first = e.retention_run(RetentionLimits { max_batches: Some(1) }).await?;
+    let status = e.deletion(T, waiting).await?.status;
+    if status != DeletionStatus::Completed || first.deletions_completed != 1 {
+        problems.push(format!(
+            "a deletion whose hold has ended is {status:?} after a retention pass that stopped at its limit, and the pass reports {} completed (1)",
+            first.deletions_completed
+        ));
+    }
     let mid = ids_of(&e, s).await?.len();
     // (Counted in the store: a listing is capped.)
     let stored_mid = e.store.forget_count(T, ForgetScope::Subject, s).await? as usize;

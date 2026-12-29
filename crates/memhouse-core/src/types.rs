@@ -1014,13 +1014,15 @@ pub struct ForgetResult {
     pub value: String,
     /// Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted
     /// under `held`, not here). Facts derived from them are deleted too and are not counted
-    /// unless they match themselves.
+    /// unless they match themselves, or a hold kept them back and ended before the request did:
+    /// then they count when they are deleted. A forget by id counts one in all.
     pub deleted: u64,
     #[serde(default)]
     pub dry_run: bool,
-    /// Records the request matches that a legal hold keeps (GOV-09). The request stays open
-    /// while any hold that applies to them is active, and they are deleted when the last one
-    /// is released.
+    /// Records the request matches that a legal hold keeps (GOV-09), and those a hold keeps among
+    /// what was derived or promoted from the records it erased (a dry run erases nothing, so it
+    /// counts only those that match). The request stays open while any hold that applies to them
+    /// is active, and they are deleted when the last one is released.
     #[serde(default)]
     pub held: u64,
     /// The deletion request (absent for a dry run): `memhouse deletion certificate <id>` prints

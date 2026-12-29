@@ -555,6 +555,27 @@ path from 0.x data other than export and import.
   - `memhouse_server::Extension`, `memhouse_cli::Extra` and `memhouse_core::policy::PolicyLayers`
     let a program built on these crates add routes, a command and the merging of layers.
   - The governance suite has 127 checks (122 apply on Lite): `policy_layers_fail_closed` is new.
+- A deletion that a legal hold delays now reaches everything below what it erased (G39, schema
+  version 18): a derived or promoted record that a hold keeps is noted under the request, whether the
+  forget was by record, source, user or agent, counted under `held`, and erased once no hold keeps it.
+  Before, only a forget by record came back for it. `memhouse deletion pending <id>` lists such
+  records with their holds.
+  - A certificate's `records_deleted` is counted in the transaction of each erasure: a process that
+    dies before the certificate no longer leaves it too low. A forget by record counts one, the record
+    it names, also when a hold delays what lies below it to a later pass (it counted one per pass).
+  - For stores of other vendors: `Store::erase_for`, `deletion_held` and `deletion_pending`, and
+    `IntakeQueue::discard_for`, each with a default that keeps the earlier behaviour.
+  - A restore keeps such deletions too (schema version 19): the deletion ledger carries a delayed request
+    with the holds it may wait for, and what they keep; and a record that was forgotten while it was only
+    queued no longer comes back with a backup taken before that. An older build refuses a ledger with the
+    new rows.
+  - Row-level security and monthly partitions work together, in either order: a process with the
+    option off no longer converts the memory table, or makes a month's partition, without the policies
+    the database has.
+  - A deletion worker that was stopped for a long time and goes on after another has completed the
+    request erases nothing more: records written since stay.
+  - The governance suite has 131 checks (125 apply on Lite): `held_descendant`, `deletion_count`,
+    `restore_keeps_erasures` and `rls_partitions` are new.
 - Policy dry run (POL-05), a commercial feature in [`ee/`](ee/docs/policy-dry-run.md): what a policy would
   have done with the tenant's recent writes and recalls, before it is approved. The open source build
   has the seams for it: `memhouse_core::preview` (the write gate and a recall under a policy that is not

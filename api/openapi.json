@@ -1446,7 +1446,7 @@
       "ForgetResult": {
         "properties": {
           "deleted": {
-            "description": "Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted\nunder `held`, not here). Facts derived from them are deleted too and are not counted\nunless they match themselves.",
+            "description": "Records deleted (or, with `dry_run`, that would be: a match a legal hold keeps is counted\nunder `held`, not here). Facts derived from them are deleted too and are not counted\nunless they match themselves, or a hold kept them back and ended before the request did:\nthen they count when they are deleted. A forget by id counts one in all.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1465,7 +1465,7 @@
           },
           "held": {
             "default": 0,
-            "description": "Records the request matches that a legal hold keeps (GOV-09). The request stays open\nwhile any hold that applies to them is active, and they are deleted when the last one\nis released.",
+            "description": "Records the request matches that a legal hold keeps (GOV-09), and those a hold keeps among\nwhat was derived or promoted from the records it erased (a dry run erases nothing, so it\ncounts only those that match). The request stays open while any hold that applies to them\nis active, and they are deleted when the last one is released.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

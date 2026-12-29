@@ -76,7 +76,7 @@ replace the defaults without touching the engine.
 | `core/src/commitment.rs` | commitments held until fulfilled (TPL-02, TR-TPL-05): what a writer may state and what is the server's in `metadata.commitment`, the gate's hold, the changes (fulfil, expire, reopen, accept) each with its audit event, the engine's settle operation for a connector event and the expiry pass ([policy.md](policy.md#commitments-held-until-fulfilled)) |
 | `core/src/working.rs` | the session cache of working memory |
 | `core/src/preference.rs`, `promote.rs`, `sharing.rs` | scope-ordered preferences, promotion between types, grants between agents |
-| `bench/src/governance.rs` | the governance suite (127 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
+| `bench/src/governance.rs` | the governance suite (131 checks); the Governance II checks (legal hold, source purge, certificates, retention, restore, row-level security, partitions, anchors, SIEM, evidence, detection: `gov2_checks.rs`, `gov2_ops_checks.rs`) and the API, identity, intake, schema, telemetry, policy, memory-type, packing, evaluation, language, tier, conformance, migration, embedded-transport and coding-template checks are in `*_checks.rs` next to it |
 | `core/src/staleness.rs` | git-aware staleness: the rules for a file seen changed, deleted or renamed (one pure function every store applies), the git blob hash, file-touched recall and revalidation |
 | `server/src/hook.rs`, `cli/src/hook.rs` | the harness hook adapters (`memhouse hook file-opened`, `file-edited`, `post-commit`) and their installers ([coding.md](coding.md)) |
 | `store-sqlite/src/*.rs` | the Lite profile's store: schema, FTS5 and the exact half-precision vector scan, the queues, migrations with a pre-upgrade copy, backup and restore ([lite.md](lite.md)) |
@@ -313,8 +313,9 @@ Then wire it into `memhouse_server::build_engine` (selected by the URL scheme, f
 run the governance suite against it. **The suite is the acceptance test for a store:** every
 check that applies to it must pass (a check of something only another store has says so and is
 reported not applicable). The [store conformance kit](conformance.md) covers the obligations up
-to G21; those of Governance II above are checked by the suite's `legal_hold`, `source_purge`,
-`deletion_certificate`, `retention_scopes`, `retention_resume` and `restore_replay`.
+to G21; those of Governance II above are checked by the suite's `legal_hold`, `held_descendant`,
+`deletion_count`, `source_purge`, `deletion_certificate`, `retention_scopes`, `retention_resume`,
+`restore_replay` and `restore_keeps_erasures`.
 
 ### Add a context provider
 
