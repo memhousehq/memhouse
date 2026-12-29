@@ -572,10 +572,16 @@ Legal holds do not stop a replay: the ledger says what was deleted, and a hold t
 brought back is no reason to bring the data back with it. The restored database has the
 holds as they were when the backup was taken, and those a delayed deletion may wait for (the `request`
 rows above), as they were when the ledger was exported. Reconcile all of them with your hold history
-before serving, in both directions: a hold *placed* after the backup can be missing (place it again), and
-a hold *released* after the backup can be active again (release it again, or it keeps exempting
-its data from retention and deletion). `memhouse hold list` shows what the database has; the
-`hold.place` and `hold.release` events in your SIEM show what happened since.
+before serving, in this order:
+
+1. Place every hold again that is missing: one *placed* after the backup can be.
+2. Only then release what is active again: a hold *released* after the backup can be, and keeps
+   exempting its data from retention and deletion.
+
+The order matters. Releasing a hold carries out at once every deletion that waited for it, and a record
+that a missing hold should keep would go with them; not serving yet does not prevent that.
+`memhouse hold list` shows what the database has; the `hold.place` and `hold.release` events in your
+SIEM show what happened since.
 
 **The restore guard.** `memhouse serve` remembers, under `MEMHOUSE_HOME/state/`, the newest
 audit event of the database it serves (written at start, every minute, and at shutdown). When

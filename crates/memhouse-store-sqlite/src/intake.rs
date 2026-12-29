@@ -23,20 +23,23 @@ fn proposal_of(payload: &str) -> anyhow::Result<Proposal> {
 }
 
 /// Queued (or set-aside) proposals that promote any of `gone`: they go with their sources
-/// (MEM-05), so none is readable by its id or written later. Returns how many were removed.
-pub(crate) fn drop_promotions_of(c: &Connection, tenant: &str, gone: &HashSet<Uuid>) -> anyhow::Result<u64> {
-    let queued = rows(c, "SELECT seq, payload FROM mh_intake WHERE tenant = ?1 AND payload IS NOT NULL", [tenant], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-    let mut n = 0;
-    for (seq, payload) in queued {
+/// (MEM-05), so none is readable by its id or written later. Returns the subject and the records of each.
+pub(crate) fn drop_promotions_of(c: &Connection, tenant: &str, gone: &HashSet<Uuid>) -> anyhow::Result<Vec<(String, Vec<Uuid>)>> {
+    let queued = rows(c, "SELECT seq, payload, subject, record_ids FROM mh_intake WHERE tenant = ?1 AND payload IS NOT NULL", [tenant], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })?;
+    let mut dropped = vec![];
+    for (seq, payload, subject, ids) in queued {
         let payload = value(&payload)?;
         let promotes = payload["records"].as_array().into_iter().flatten().any(|r| {
             r["memory"]["metadata"]["promoted_from"].as_array().into_iter().flatten().any(|s| s.as_str().and_then(|s| Uuid::parse_str(s).ok()).is_some_and(|u| gone.contains(&u)))
         });
         if promotes {
-            n += exec(c, "DELETE FROM mh_intake WHERE seq = ?1", [seq])?;
+            exec(c, "DELETE FROM mh_intake WHERE seq = ?1", [seq])?;
+            dropped.push((subject, uuids(&ids)?));
         }
     }
-    Ok(n)
+    Ok(dropped)
 }
 
 /// Take one record out of every proposal that still holds it with its content (queued, running
@@ -83,8 +86,13 @@ pub(crate) fn discard_record(c: &Connection, tenant: &str, id: Uuid) -> anyhow::
     }
     // A promotion of this record that is still queued (or set aside with its content)
     // goes with it (MEM-05): it is no longer readable by its id, and never written.
+    // Each with a ledger row of its own: this record may stay under a legal hold, and then no
+    // row of it would take the promotion from a restored queue.
     let promoted = drop_promotions_of(c, tenant, &HashSet::from([id]))?;
-    Ok(n + promoted)
+    for (subject, ids) in &promoted {
+        ledger_discarded(c, tenant, subject, ids)?;
+    }
+    Ok(n + promoted.len() as u64)
 }
 
 /// The ledger rows of queued records that were discarded and never stored.

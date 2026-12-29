@@ -261,6 +261,18 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
         e.intake.enqueue(p).await?;
     }
 
+    // And a queued promotion of a record that a hold will keep.
+    let promoter = "dr-promoter";
+    let mut kept = record(&t, "dr:promoter", MemoryKind::Episodic, words("dr", 50), 0, |m| m.source = "dr-matter-50".into());
+    kept.memory.tenant = promoter.into();
+    let mut promotion = queued(&t, "dr:promoter", "dr-app", words("dr-queued", 7));
+    promotion.tenant = promoter.into();
+    promotion.records[0].memory.tenant = promoter.into();
+    promotion.records[0].memory.metadata = from(kept.memory.id);
+    let (kept_id, promotion_id) = (kept.memory.id, promotion.records[0].memory.id);
+    e.store.insert(&[kept]).await?;
+    e.intake.enqueue(&promotion).await?;
+
     // The backup knows none of the holds, the requests or the deletions that follow.
     *backup = Some(live.copy("bk").await?);
     let backup = backup.as_ref().expect("made");
@@ -318,6 +330,12 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
         }
         interrupted.push((tenant, d.id, hold.id, records[2].memory.id));
     }
+    // A forget by id of a record under a hold takes the queued promotion of it, and leaves the record.
+    e.hold_place(promoter, "source", "dr-matter-50", "matter 2026-57", "counsel").await?;
+    e.forget_by(ForgetRequest { tenant: Some(promoter.into()), id: Some(kept_id), actor: Some("dpo".into()), ..Default::default() }).await?;
+    if e.intake.pending(promoter, promotion_id).await?.is_some() {
+        problems.push("the queued promotion of a forgotten record under a hold is still queued".into());
+    }
     // All queued writes but one are forgotten before they are stored: one by its id, where the
     // process dies right after, and one by each other scope.
     let died = started(T, ForgetScope::Record, by_id_record.to_string());
@@ -344,6 +362,25 @@ async fn delayed_restore_scenario(base: &Engine, live: &Scratch, backup: &mut Op
     let r = engine_on(base, &backup.url, PgOptions::default(), |_| {}).await?;
     r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
     let again = r.store.ledger_apply(&ledger, "cli", T, json!({ "ledger_given": true })).await?;
+    // One record noted under two requests at one time: two rows, not one row given twice.
+    let twin = |request: Uuid| LedgerEntry {
+        at: ledger[0].at,
+        tenant: T.into(),
+        subject: Some("dr:open".into()),
+        memory_id: Some(open_low),
+        scope: LEDGER_KEPT.into(),
+        actor: "deletion".into(),
+        detail: Some(json!({ "request": request, "root": open_low })),
+    };
+    let twins = [twin(Uuid::new_v4()), twin(Uuid::new_v4())];
+    let (first_time, second_time) = (r.store.ledger_apply(&twins, "cli", T, json!({})).await?.applied, r.store.ledger_apply(&twins, "cli", T, json!({})).await?.applied);
+    if (first_time, second_time) != (2, 0) {
+        problems.push(format!("one record noted under two requests at one time: {first_time} rows applied, then {second_time} (2, then 0)"));
+    }
+    let promoted = (r.intake.pending(promoter, promotion_id).await?.is_some(), r.store.get(promoter, kept_id).await?.is_some());
+    if promoted != (false, true) {
+        problems.push(format!("after the restore, the queued promotion of a forgotten record under a hold and the record are there: {promoted:?} ((false, true) expected)"));
+    }
     // The queue: what was forgotten is gone from it, the last write is still there.
     let mut in_queue = vec![];
     for (tenant, id) in &queue_of {

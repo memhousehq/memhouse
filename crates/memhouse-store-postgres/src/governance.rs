@@ -585,14 +585,14 @@ CREATE INDEX IF NOT EXISTS mh_deletion_ledger_request_idx ON mh_deletion_ledger 
 -- `mh_memory_pending_ad`, `mh_memory_pending_ai`), and so does the request, if the ledger has nothing of it
 -- yet: a backup taken before knows neither. The details are a `KeptRow` and a `RequestRow`: the
 -- columns have the names of their fields. (Not a note that comes with its row, in a
--- replay or a migration. Times that differ: a replay tells rows apart by them.)
+-- replay or a migration.)
 CREATE OR REPLACE FUNCTION mh_deletion_pending_ledger() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF coalesce(current_setting('memhouse.ledger_given', true), '') <> '' THEN
     RETURN NULL;
   END IF;
   INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor, detail)
-    SELECT clock_timestamp() + row_number() OVER () * interval '1 microsecond', n.tenant, m.subject, m.id, 'kept', 'deletion',
+    SELECT clock_timestamp(), n.tenant, m.subject, m.id, 'kept', 'deletion',
            jsonb_build_object('request', n.request_id, 'root', n.root_id)
       FROM noted n JOIN mh_memory m ON m.tenant = n.tenant AND m.id = n.memory_id;
   INSERT INTO mh_deletion_ledger (at, tenant, memory_id, scope, actor, detail)
@@ -1763,16 +1763,21 @@ impl PgStore {
         sqlx::query("DELETE FROM mh_intake WHERE tenant = $1 AND cardinality(record_ids) = 0 AND status IN ('pending', 'running', 'dead')").bind(tenant).execute(&mut *tx).await?;
         // A promotion of this record that is still queued (or set aside with its content)
         // goes with it (MEM-05): it is no longer readable by its id, and never written.
-        let promoted = sqlx::query(
+        // Each with a ledger row of its own: this record may stay under a legal hold, and then no
+        // row of it would take the promotion from a restored queue.
+        let promoted: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
             "DELETE FROM mh_intake WHERE tenant = $1 AND payload IS NOT NULL \
-             AND jsonb_path_exists(payload, '$.records[*].memory.metadata.promoted_from[*] ? (@ == $id)', jsonb_build_object('id', $2::text))",
+             AND jsonb_path_exists(payload, '$.records[*].memory.metadata.promoted_from[*] ? (@ == $id)', jsonb_build_object('id', $2::text)) \
+             RETURNING subject, record_ids",
         )
         .bind(tenant)
         .bind(id.to_string())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        Ok(subjects.len() as u64 + promoted)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (subject, ids) in &promoted {
+            self.ledger_discarded(tx, tenant, subject, ids).await?;
+        }
+        Ok((subjects.len() + promoted.len()) as u64)
     }
 
     /// The ledger rows of queued records that were discarded and never stored.
@@ -2215,8 +2220,9 @@ impl PgStore {
     /// data back with it.
     pub(crate) async fn ledger_replay(&self, entries: &[LedgerEntry], actor: &str, tenant: &str, mut detail: serde_json::Value) -> anyhow::Result<Reapplied> {
         anyhow::ensure!(detail.is_object() || detail.is_null(), "the detail of a restore is a JSON object");
-        type Key = (i64, String, Option<String>, Option<Uuid>, String);
-        let key = |e: &LedgerEntry| -> Key { (e.at.timestamp_micros(), e.tenant.clone(), e.subject.clone(), e.memory_id, e.scope.clone()) };
+        // The detail is part of it: one record can be noted under two requests at one time.
+        type Key = (i64, String, Option<String>, Option<Uuid>, String, Option<serde_json::Value>);
+        let key = |e: &LedgerEntry| -> Key { (e.at.timestamp_micros(), e.tenant.clone(), e.subject.clone(), e.memory_id, e.scope.clone(), e.detail.clone()) };
         let mut known: HashSet<Key> = self.ledger().await?.iter().map(key).collect();
         let mut rep = Reapplied { given: entries.len() as u64, ..Default::default() };
         let mut ordered: Vec<&LedgerEntry> = entries.iter().collect();
