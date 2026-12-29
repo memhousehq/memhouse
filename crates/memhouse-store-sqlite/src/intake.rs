@@ -95,12 +95,14 @@ pub(crate) fn discard_record(c: &Connection, tenant: &str, id: Uuid) -> anyhow::
     Ok(n + promoted.len() as u64)
 }
 
-/// The ledger rows of queued records that were discarded and never stored.
+/// The ledger rows of queued records that were discarded and never stored: exact ones, since a
+/// discard erases nothing stored. (An import can bring a record that names one of these as its
+/// source; a replay leaves it, as the discard did.)
 fn ledger_discarded(c: &Connection, tenant: &str, subject: &str, ids: &[Uuid]) -> anyhow::Result<()> {
     for id in ids {
         exec(
             c,
-            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT ?1, ?2, ?3, ?4, 'memory', 'intake.discard' \
+            "INSERT INTO mh_deletion_ledger (at, tenant, subject, memory_id, scope, actor) SELECT ?1, ?2, ?3, ?4, 'record', 'intake.discard' \
              WHERE NOT EXISTS (SELECT 1 FROM mh_memory WHERE tenant = ?2 AND id = ?4)",
             params![now(), tenant, subject, id.to_string()],
         )?;

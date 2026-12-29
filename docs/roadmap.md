@@ -4367,7 +4367,8 @@ hosted checks; what changed:
     nothing: `kept` (a held record below an erased one) and `request` (a delayed request with the
     holds it may wait for). The holds had to come along: without them a restored database would carry
     out a deletion that a hold placed after the backup forbids. A record that was only queued gets a
-    `memory` row when it is forgotten, by any scope, and is counted with its removal.
+    `record` row (it alone, nothing stored goes with it) when it is forgotten, by any scope, and is
+    counted with its removal.
   - The reviews found four ways a restore could still differ, all closed on both databases: the queued
     promotion of a forgotten record that a hold keeps came back; a hold
     released after the deletion had ended was active again; a record that another erasure or retention

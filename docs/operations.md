@@ -543,9 +543,9 @@ re-applies it. To keep that window small and known:
 
 A ledger row says how it is re-applied: `memory` (a record with what was derived and promoted
 from it), `retention` (a record with its derived facts), `subject`, `tenant`, and `record`: one
-stored record exactly, and no stored record it led to. `record` rows are what a deletion writes
-when a legal hold cut its cascade short (part of a subject erased, a derived fact kept), so
-that a replay takes what went then and not what the hold kept; `record-reset` is the same for
+stored record exactly, and no stored record it led to. `record` rows are what the
+forget of a record that was only queued writes, and what a deletion writes when a legal hold cut
+its cascade short (part of a subject erased, a derived fact kept), so that a replay takes what went then and not what the hold kept; `record-reset` is the same for
 a reset that leaves the caches. What is still *queued* is another matter: a replay of a
 `record` row also takes the record's own queued copy out of its proposal and removes queued
 promotions of it, so those proposals do not survive a restore.
