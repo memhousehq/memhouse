@@ -1569,6 +1569,12 @@ which is named.
   - [x] tiered classifier for the write gate: rules, small model, large model within a per-tenant cap (`[intake] classifier = "tiered"`; added 20 November 2026, ECON-04 names the gate's confidence; not yet run with real models)
 - **Done when:** LongMemEval_S QA (T4, with approval) ≥ 86.0 with preference ≥ 80; LoCoMo QA (T3) ≥ 84.5; large-model calls ≤ 30% of writes.
 - **Guard:** T2 per change, T3 at the end. **Depends on:** G13, G36. **Milestone:** engine complete.
+- **Result (2026-12-29), how much one extraction call reads.** `memhouse bench run --enrich-chunk`
+  compares one turn (what the coding hooks send), one session and larger chunks. LoCoMo answers:
+  one turn 80.1, one session 82.7, chunks of about 2,000 tokens **84.2** (repeated: 78.2 against
+  84.6), 8,000 tokens 81.9, whole conversations 79.6; 2,000 tokens take 114 calls where one turn
+  takes 2,977 ([benchmarks.md](benchmarks.md#how-much-one-extraction-call-reads---enrich-chunk)).
+  The product still makes one call for each `ingest`.
 - **Result (2026-11-20), first session: what could be built and measured without a model key.**
   - **Corrections supersede what they correct.** A statement with a correction marker now
     supersedes the closest older record at cosine 0.6 (`[intake] marked_correction_threshold`;
