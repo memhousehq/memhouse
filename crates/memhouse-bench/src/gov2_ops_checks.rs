@@ -3,9 +3,9 @@
 //! restore, a direct connection, partitions, anchors, the SIEM export, the evidence bundle and
 //! the detection set. See `gov2_checks` for the list.
 
-use crate::gov2_checks::{chain_of_matches, derived, engine_on, events, forget_matches, ids_of, only_postgres, raw, record, remember, same, template, words, LINK_FORMS};
+use crate::gov2_checks::{chain_of_matches, derived, engine_on, events, forget_matches, ids_of, only_postgres, raw, record, remember, same, template, words, DIM, ID, LINK_FORMS};
 use crate::governance::Scratch;
-use crate::scratch::Sql;
+use crate::scratch::{open_store_with, Sql};
 use chrono::Utc;
 use memhouse_core::config::RedactAction;
 use memhouse_core::governance::*;
@@ -1331,7 +1331,14 @@ async fn secured_partitions(base: &Engine, url: &str) -> Outcome {
     // Everything `rls_bypass` asks of a plain table, of a partitioned one: a service the policies
     // bind writes to partitions, makes them and drops them.
     let whole = Scratch::create(base, "g39both").await?;
-    let result = rls_scenario(base, &whole.url, both).await;
+    let result = async {
+        // The first start, which installs the policies, needs no more than one connection.
+        let first = open_store_with(&whole.url, 1, both).await?;
+        first.migrate(DIM, ID).await.map_err(|e| anyhow::anyhow!("a first start with a pool of one connection: {e:#}"))?;
+        drop(first);
+        rls_scenario(base, &whole.url, both).await
+    }
+    .await;
     let (works, summary, detail) = crate::gov2_checks::with_cleanup(result, [whole.drop().await])?;
     if !works {
         problems.push(format!("the scenario of rls_bypass on a partitioned table: {detail}"));

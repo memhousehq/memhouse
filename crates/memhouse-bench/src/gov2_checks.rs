@@ -44,8 +44,8 @@ use uuid::Uuid;
 
 type Outcome = anyhow::Result<(bool, String, String)>;
 
-const ID: &str = "stub:g22";
-const DIM: usize = 64;
+pub(crate) const ID: &str = "stub:g22";
+pub(crate) const DIM: usize = 64;
 /// The tenant of a scratch engine (`stub_engine`).
 const T: &str = "default";
 

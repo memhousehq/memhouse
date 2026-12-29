@@ -759,8 +759,9 @@ impl PgStore {
             self.rls_on(&mut c, &table, using).await?;
         }
         // A partition can be read by its own name: it carries the policy too. Listed when the
-        // parent has it: one that another process makes from then on follows the parent.
-        for p in self.partitions().await? {
+        // parent has it: one that another process makes from then on follows the parent. On the
+        // same connection: the pool may have no other.
+        for p in self.partitions_on(&mut c).await? {
             self.rls_on(&mut c, &p, RLS_USING).await?;
         }
         sqlx::query("INSERT INTO mh_meta (key, value) VALUES ('rls_version', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
@@ -792,9 +793,17 @@ impl PgStore {
         if !self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(vec![]);
         }
+        self.partitions_on(&mut *self.pool.acquire().await?).await
+    }
+
+    /// `partitions`, for a caller that holds a connection already.
+    async fn partitions_on(&self, c: &mut PgConnection) -> anyhow::Result<Vec<String>> {
+        if !self.partitioned.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(vec![]);
+        }
         let mut names: Vec<String> =
             sqlx::query_scalar("SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = to_regclass('mh_memory')")
-                .fetch_all(&self.pool)
+                .fetch_all(&mut *c)
                 .await?;
         names.retain(|n| partition_month(n).is_some());
         names.sort();
