@@ -367,20 +367,8 @@ impl Engine {
 
     /// Link `subject` to another subject (ACC-06), held in `subject`'s own partition.
     pub async fn link(&self, tenant: Option<String>, subject: &str, linked_subject: &str, link_type: &str, memory_id: Option<Uuid>, actor: &str) -> anyhow::Result<Link> {
-        let tenant = self.tenant(&tenant);
-        anyhow::ensure!(subject != linked_subject, "a link joins two different subjects");
-        let link = Link {
-            tenant: tenant.clone(),
-            subject: subject.into(),
-            linked_subject: linked_subject.into(),
-            link_type: link_type.into(),
-            memory_id,
-            created_by: actor.into(),
-            created_at: Utc::now(),
-        };
-        self.store.link_put(&link).await?;
-        self.store.audit(actor, "subject.link", &tenant, Some(subject), memory_id, serde_json::json!({ "linked_subject": linked_subject, "link_type": link_type })).await?;
-        Ok(link)
+        let req = crate::links::LinkRequest { subject: subject.into(), linked_subject: linked_subject.into(), link_type: link_type.into(), memory_id };
+        self.link_create(&self.tenant(&tenant), &req, actor).await
     }
 
     /// The same engine under another configuration (policy, authenticator and authorizer rebuilt).

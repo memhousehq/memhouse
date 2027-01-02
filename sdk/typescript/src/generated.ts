@@ -952,6 +952,68 @@ export interface LegacyDeleted {
 }
 
 /**
+ * A reference from one subject to another (ACC-06), stored with the subject that holds it.
+ * A caller sees it only if it may read both subjects.
+ */
+export interface Link {
+  created_at: string;
+  created_by: string;
+  link_type: string;
+  linked_subject: string;
+  /**
+   * The record that justifies the link, if any; deleting it deletes the link.
+   */
+  memory_id?: string | null;
+  subject: string;
+  tenant: string;
+}
+
+/**
+ * The answer to `GET /v1/subjects/{subject}/links`.
+ */
+export interface LinkList {
+  /**
+   * The links the caller may follow, by linked subject and type. Others are left out without a
+   * word about them.
+   */
+  links: Link[];
+}
+
+/**
+ * The answer to `POST /v1/links/remove`.
+ */
+export interface LinkRemoved {
+  /**
+   * Whether there was such a link.
+   */
+  removed: boolean;
+}
+
+/**
+ * Link a subject to another (`POST /v1/links`), or name the link to remove
+ * (`POST /v1/links/remove`).
+ */
+export interface LinkRequest {
+  /**
+   * What the other one is to it, such as `newborn`: lower-case letters, digits and `_`.
+   */
+  link_type: string;
+  /**
+   * The subject it leads to.
+   */
+  linked_subject: string;
+  /**
+   * The record of `subject` that justifies the link: deleting it deletes the link. Not used
+   * when a link is removed.
+   */
+  memory_id?: string | null;
+  /**
+   * The subject that holds the link.
+   */
+  subject: string;
+}
+
+/**
  * A memory linked to a file, with the state of that link (TPL-05).
  */
 export interface LinkedMemory {
@@ -3616,6 +3678,38 @@ export abstract class GeneratedClient {
   }
 
   /**
+   * Link a subject to another.
+   *
+   * The link is held by `subject`. Needs `memory:write` for it and `memory:read` for `linked_subject`, and under `access.authorizer = "rebac"` the relationships that give both. One that exists is returned as it is. Audited as `subject.link`.
+   *
+   * `POST /v1/links`. Stability: preview.
+   *
+   * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+   * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
+   */
+  createLink(body: LinkRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<Link> {
+    return this.call("POST", "/v1/links", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
+  }
+
+  /**
+   * Remove a link.
+   *
+   * Needs what making it needs. `409` while records of `subject` are under a legal hold. Audited as `subject.unlink`.
+   *
+   * `POST /v1/links/remove`. Stability: preview.
+   *
+   * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+   * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
+   */
+  removeLink(body: LinkRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<LinkRemoved> {
+    return this.call("POST", "/v1/links/remove", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
+  }
+
+  /**
    * Deprecated: use GET /v1/subjects/{subject}/memories.
    *
    * Offset paging over every subject; returns a bare array.
@@ -4182,6 +4276,22 @@ export abstract class GeneratedClient {
    */
   eraseSubjectLegacy(subject: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<LegacyDeleted> {
     return this.call("DELETE", `/v1/subjects/${encodeURIComponent(String(subject))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
+  }
+
+  /**
+   * The links of a subject.
+   *
+   * The links from this subject to others that the caller may follow (ACC-06): those to subjects it may read. Others are left out, and the answer doesn't say that there are any. A link gives no access; ask for the linked subject's memory like for any other's. Needs `memory:read`.
+   *
+   * `GET /v1/subjects/{subject}/links`. Stability: preview.
+   *
+   * - `subject`: The subject that holds the links.
+   * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+   */
+  listLinks(subject: string, options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<LinkList> {
+    return this.call("GET", `/v1/subjects/${encodeURIComponent(String(subject))}/links`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**

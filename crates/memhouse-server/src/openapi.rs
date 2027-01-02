@@ -4,6 +4,7 @@
 //! check that keeps v1 compatible (QUAL-09). Published at `/v1/openapi.json` and in `api/`.
 
 use memhouse_core::error::ErrorBody;
+use memhouse_core::links::{LinkList, LinkRemoved, LinkRequest};
 use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipPage, RelationshipRequest, RelationshipsEnded};
 use memhouse_core::types::*;
 use schemars::generate::SchemaSettings;
@@ -147,6 +148,10 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let grant_list = s(g.subschema_for::<Vec<Grant>>());
     let grant_req = s(g.subschema_for::<GrantRequest>());
     let grant_revoked = s(g.subschema_for::<GrantRevoked>());
+    let link = s(g.subschema_for::<Link>());
+    let link_list = s(g.subschema_for::<LinkList>());
+    let link_req = s(g.subschema_for::<LinkRequest>());
+    let link_removed = s(g.subschema_for::<LinkRemoved>());
     let relationship = s(g.subschema_for::<Relationship>());
     let relationship_page = s(g.subschema_for::<RelationshipPage>());
     let relationship_req = s(g.subschema_for::<RelationshipRequest>());
@@ -454,6 +459,51 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             params: vec![path_param("id", "The grant's id.")],
             idempotent: false,
             errors: &[400, 401, 404, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/subjects/{subject}/links",
+            id: "listLinks",
+            summary: "The links of a subject",
+            description: "The links from this subject to others that the caller may follow (ACC-06): those to subjects it may read. Others are left out, and the answer doesn't say that there are any. A link gives no access; ask for the linked subject's memory like for any other's. Needs `memory:read`.",
+            tag: "memory",
+            stability: Preview,
+            body: None,
+            ok: link_list,
+            params: vec![path_param("subject", "The subject that holds the links.")],
+            idempotent: false,
+            errors: &[400, 401, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/links",
+            id: "createLink",
+            summary: "Link a subject to another",
+            description: "The link is held by `subject`. Needs `memory:write` for it and `memory:read` for `linked_subject`, and under `access.authorizer = \"rebac\"` the relationships that give both. One that exists is returned as it is. Audited as `subject.link`.",
+            tag: "memory",
+            stability: Preview,
+            body: Some(link_req.clone()),
+            ok: link,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 404, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/links/remove",
+            id: "removeLink",
+            summary: "Remove a link",
+            description: "Needs what making it needs. `409` while records of `subject` are under a legal hold. Audited as `subject.unlink`.",
+            tag: "memory",
+            stability: Preview,
+            body: Some(link_req),
+            ok: link_removed,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 409, 500],
             open: false,
         },
         Op {

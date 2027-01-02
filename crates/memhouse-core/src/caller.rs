@@ -14,6 +14,7 @@ use crate::config::Admission;
 use crate::engine::{Engine, Entry, Page};
 use crate::error;
 use crate::identity::{perm, CredentialCommit, Identity, PrincipalKind, TokenResponse, Via};
+use crate::links::{LinkList, LinkRemoved, LinkRequest};
 use crate::policy::{Approver, HeldTeam, Partition, TypeGate};
 use crate::policy::{
     CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget, PolicyValidation, RollbackRequest,
@@ -238,6 +239,11 @@ impl Caller {
 
     /// A record the caller may see, or `not_found` (a hidden record is never confirmed to exist).
     async fn visible(&self, op: Operation, id: Uuid) -> anyhow::Result<(Memory, Decision)> {
+        self.visible_as(op, id, true).await
+    }
+
+    /// `audited`: whether a denial is one of a request, or only of something that is left out.
+    async fn visible_as(&self, op: Operation, id: Uuid, audited: bool) -> anyhow::Result<(Memory, Decision)> {
         let missing = || error::not_found(format!("memory {id} not found"));
         // Permission first, so a credential that may not do this learns nothing about the id.
         self.decide(&AccessRequest::new(op)).await?;
@@ -256,7 +262,9 @@ impl Caller {
         }
         let d = self.ask(&req).await;
         if !d.allowed {
-            self.denied(&req, &d).await;
+            if audited {
+                self.denied(&req, &d).await;
+            }
             // Missing permission is no secret; subject, label, kind and scope rules are.
             return Err(if d.rule == "permission" || d.rule == UNDECIDED { Self::refused(&d) } else { missing() });
         }
@@ -427,6 +435,56 @@ impl Caller {
     pub async fn relationship_end(&self, filter: &RelationshipFilter) -> anyhow::Result<RelationshipsEnded> {
         self.decide(&AccessRequest::new(Operation::RelationshipManage)).await?;
         self.engine.relationship_end(self.tenant(), filter, self.who.id()).await
+    }
+
+    /// Link a subject to another (ACC-06): needs writing of the first and reading of the second.
+    pub async fn link_create(&self, req: &LinkRequest) -> anyhow::Result<Link> {
+        self.may_link(req).await?;
+        if let Some(id) = req.memory_id {
+            let (m, _) = self.visible(Operation::Get, id).await?;
+            if m.subject != req.subject {
+                return Err(error::invalid(format!("record {id} is not one of {}", req.subject)));
+            }
+        }
+        self.engine.link_create(self.tenant(), req, self.who.id()).await
+    }
+
+    /// Remove a link: needs what making it needs, so the answer tells nobody of a link they could
+    /// not see.
+    pub async fn link_remove(&self, req: &LinkRequest) -> anyhow::Result<LinkRemoved> {
+        self.may_link(req).await?;
+        self.engine.link_remove(self.tenant(), req, self.who.id()).await
+    }
+
+    async fn may_link(&self, req: &LinkRequest) -> anyhow::Result<()> {
+        self.decide(&AccessRequest::new(Operation::Remember).subject(&req.subject)).await?;
+        self.decide(&AccessRequest::new(Operation::List).subject(&req.linked_subject)).await?;
+        Ok(())
+    }
+
+    /// The links of a subject that the caller may follow: those to subjects it may read, and whose
+    /// record, if they have one, it may read.
+    pub async fn links(&self, subject: &str) -> anyhow::Result<LinkList> {
+        self.decide(&AccessRequest::new(Operation::List).subject(subject)).await?;
+        let mut links = vec![];
+        for link in self.engine.store.links(self.tenant(), subject).await? {
+            let d = self.ask(&AccessRequest::new(Operation::List).subject(&link.linked_subject)).await;
+            if d.rule == UNDECIDED {
+                return Err(Self::refused(&d));
+            }
+            if !d.allowed {
+                continue;
+            }
+            if let Some(id) = link.memory_id {
+                match self.visible_as(Operation::Get, id, false).await {
+                    Ok(_) => {}
+                    Err(e) if error::code_of(&e) == error::ErrorCode::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            links.push(link);
+        }
+        Ok(LinkList { links })
     }
 
     pub async fn revise(&self, mut req: ReviseRequest) -> anyhow::Result<RememberResult> {

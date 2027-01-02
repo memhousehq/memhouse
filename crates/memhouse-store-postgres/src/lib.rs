@@ -4569,6 +4569,66 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn link_create(&self, l: &Link, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<Link> {
+        let mut tx = self.pool.begin().await?;
+        // An erasure of a subject takes its lock before it removes the links of and to it. In one
+        // order, so that two links in opposite directions don't wait for each other.
+        let mut both = [&l.subject, &l.linked_subject];
+        both.sort();
+        for subject in both {
+            sqlx::query(SUBJECT_LOCK_SQL).bind(&l.tenant).bind(subject).execute(&mut *tx).await?;
+        }
+        let new = sqlx::query(
+            "INSERT INTO mh_link (tenant, subject, linked_subject, link_type, memory_id, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&l.tenant)
+        .bind(&l.subject)
+        .bind(&l.linked_subject)
+        .bind(&l.link_type)
+        .bind(l.memory_id)
+        .bind(&l.created_by)
+        .bind(l.created_at)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if !new {
+            let row = sqlx::query(
+                "SELECT tenant, subject, linked_subject, link_type, memory_id, created_by, created_at FROM mh_link \
+                 WHERE tenant = $1 AND subject = $2 AND linked_subject = $3 AND link_type = $4",
+            )
+            .bind(&l.tenant)
+            .bind(&l.subject)
+            .bind(&l.linked_subject)
+            .bind(&l.link_type)
+            .fetch_one(&mut *tx)
+            .await?;
+            return row_to_link(&row);
+        }
+        self.audit_in(&mut tx, &l.tenant, audit).await?;
+        tx.commit().await?;
+        Ok(l.clone())
+    }
+
+    async fn link_delete(&self, tenant: &str, subject: &str, linked_subject: &str, link_type: &str, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let gone = sqlx::query("DELETE FROM mh_link WHERE tenant = $1 AND subject = $2 AND linked_subject = $3 AND link_type = $4")
+            .bind(tenant)
+            .bind(subject)
+            .bind(linked_subject)
+            .bind(link_type)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if gone {
+            self.audit_in(&mut tx, tenant, audit).await?;
+            tx.commit().await?;
+        }
+        Ok(gone)
+    }
+
     async fn links(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<Link>> {
         self.export_links(tenant, Some(subject)).await
     }

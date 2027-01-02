@@ -26,7 +26,7 @@ added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipe
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server; 1.19 as preview [relationships](#relationships): `GET` and `POST /v1/relationships`, `POST /v1/relationships/end` the `relationship:manage` permission, the headers `x-memhouse-purpose` and `x-memhouse-relationships`, and `purpose` and `relationships` in a recall's explanation). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server; 1.19 as preview [relationships](#relationships): `GET` and `POST /v1/relationships`, `POST /v1/relationships/end` the `relationship:manage` permission, the headers `x-memhouse-purpose` and `x-memhouse-relationships`, `purpose` and `relationships` in a recall's explanation, and [links between subjects](#links-between-subjects): `POST /v1/links`, `POST /v1/links/remove` and `GET /v1/subjects/{subject}/links`). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -44,6 +44,7 @@ run to run.
 - [Labels and review](#labels-and-review): relabel, the review queue, commit or reject a candidate, rephrase and approve
 - [Memory types](#memory-types): promote, preferences by scope, grants between agents
 - [Relationships](#relationships): who stands in which relation to which subject
+- [Links between subjects](#links-between-subjects)
 - [Code](#code): memories linked to files, staleness, file-touched recall, revalidation
 - [Identity](#identity): who am I, agent tokens, the console session, principals and keys
 - [Policies](#policies): validate, propose, diff, approve, roll back; [templates](#templates): list, install, upgrade, roll back
@@ -959,6 +960,25 @@ Two headers, on any call, matter where relationships decide:
 A call that no relationship allows is a `403`, like any other refusal. The explanation of a recall
 (`GET /v1/recalls/{id}/explanation`) shows in `relationships` the chain that allowed it. If the relationships can't be read, the call is
 a `503` and nothing is served.
+
+## Links between subjects
+
+API 1.19, preview. A link says that one subject belongs with another: a mother and her newborn, a
+company and its subsidiary (ACC-06). It is held by one of them and leads to the other; the other
+direction is a link of its own.
+
+| Call | Needs | Returns |
+|---|---|---|
+| `GET /v1/subjects/{subject}/links` | `memory:read` | `{"links": [...]}` |
+| `POST /v1/links` `{"subject", "linked_subject", "link_type", "memory_id"?}` | `memory:write` for `subject`, `memory:read` for `linked_subject` | the `Link`; one that exists is returned as it is |
+| `POST /v1/links/remove` `{"subject", "linked_subject", "link_type"}` | as for making it | `{"removed"}`; `409` while the subject has records under a legal hold |
+
+**A link gives no access.** To follow one, ask for the linked subject's memory: that request is
+decided like any other, by the caller's subject patterns and, where they decide, by
+[relationships](#relationships). The list holds only links to subjects the caller may read, and says
+nothing about others. A link with a `memory_id` is justified by that record of `subject`: it is shown
+only to those who may read the record, and is deleted with it. Erasing either subject deletes the
+link. Changes are audited (`subject.link`, `subject.unlink`).
 
 ## Code
 

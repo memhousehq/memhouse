@@ -13,6 +13,9 @@ REST and MCP API has its own version and stability policy ([docs/api-stability.m
   it acts for, and an ended one stops counting in every process within about a second
   ([docs/governance.md](docs/governance.md#access-by-relationship)). Off by default, and a preview.
   The database schema is version 20; it upgrades in place.
+- **Links between subjects**, such as a mother and her newborn, can be made, listed and removed
+  through the API ([docs/api.md](docs/api.md#links-between-subjects)). A link gives no access, and
+  only those who may read both subjects see it. A preview.
 - Background extraction reads the turns of a conversation together instead of making one model call
   for every turn: up to about 2,000 tokens, or once the conversation has been quiet for five
   minutes. In a benchmark on LoCoMo, chunks of this size gave 4 to 6 points more right answers than

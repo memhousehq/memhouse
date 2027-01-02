@@ -2195,6 +2195,42 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    async fn link_create(&self, l: &Link, audit: &AuditEntry) -> anyhow::Result<Link> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = first(
+            &tx,
+            "SELECT tenant, subject, linked_subject, link_type, memory_id, created_by, created_at FROM mh_link \
+             WHERE tenant = ?1 AND subject = ?2 AND linked_subject = ?3 AND link_type = ?4",
+            params![l.tenant, l.subject, l.linked_subject, l.link_type],
+            link_of,
+        )?;
+        if let Some(stored) = stored {
+            return Ok(stored);
+        }
+        exec(
+            &tx,
+            "INSERT INTO mh_link (tenant, subject, linked_subject, link_type, memory_id, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![l.tenant, l.subject, l.linked_subject, l.link_type, l.memory_id.map(|u| u.to_string()), l.created_by, us(l.created_at)],
+        )?;
+        audit_in(&tx, &audit.actor, &audit.action, &l.tenant, audit.subject.as_deref(), audit.memory_id, &audit.detail)?;
+        tx.commit()?;
+        Ok(l.clone())
+    }
+
+    async fn link_delete(&self, tenant: &str, subject: &str, linked_subject: &str, link_type: &str, audit: &AuditEntry) -> anyhow::Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let gone =
+            exec(&tx, "DELETE FROM mh_link WHERE tenant = ?1 AND subject = ?2 AND linked_subject = ?3 AND link_type = ?4", params![tenant, subject, linked_subject, link_type])?
+                > 0;
+        if gone {
+            audit_in(&tx, &audit.actor, &audit.action, tenant, audit.subject.as_deref(), audit.memory_id, &audit.detail)?;
+            tx.commit()?;
+        }
+        Ok(gone)
+    }
+
     async fn links(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<Link>> {
         self.export_links(tenant, Some(subject)).await
     }

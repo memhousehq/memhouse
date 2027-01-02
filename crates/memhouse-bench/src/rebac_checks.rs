@@ -7,7 +7,9 @@
 //!   the user it acts for (ACC-01, ACC-09, SCALE-04, TR-AZ-04);
 //! - `relationship_revocation`: a relationship ended in one process stops counting in the other
 //!   within 5 seconds, and an uncached decision takes 5 ms or less at p95 (ACC-03, GOV-14,
-//!   TR-AZ-02, TR-GW-04).
+//!   TR-AZ-02, TR-GW-04);
+//! - `subject_links`: a link between two subjects gives no access and shows itself only to those who
+//!   may read both (ACC-06).
 
 use crate::governance::{check, errored, stub_engine, Check, Scratch};
 use memhouse_core::access::{AccessRequest, Operation};
@@ -15,6 +17,7 @@ use memhouse_core::caller::Caller;
 use memhouse_core::config::AuthorizerKind;
 use memhouse_core::error::{code_of, ErrorCode};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
+use memhouse_core::links::LinkRequest;
 use memhouse_core::relations::{RelationshipFilter, RelationshipRequest, Right};
 use memhouse_core::types::*;
 use memhouse_core::Engine;
@@ -44,6 +47,7 @@ pub(crate) async fn run(base: &Engine) -> Vec<Check> {
             "An ended relationship stops counting in every process within 5 s (p99); a decision that is not cached takes 5 ms or less (p95)",
             "≤ 5 s, ≤ 5 ms",
         ),
+        ("subject_links", "ACC-06 (G27)", "A link between subjects gives no access, and is shown, made and removed only by those who may read or write both ends", "all"),
     ];
     let results = match scenarios(base).await {
         Ok(r) => r,
@@ -71,7 +75,7 @@ async fn scenarios(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
         };
         let a = node(stub_engine(base, &scratch.url, "stub:t", 64, "", true).await?);
         let b = node(stub_engine(base, &scratch.url, "stub:t", 64, "", false).await?);
-        Ok::<_, anyhow::Error>(vec![access(&a).await, revocation(&a, &b).await])
+        Ok::<_, anyhow::Error>(vec![access(&a).await, revocation(&a, &b).await, links(&a).await])
     }
     .await;
     scratch.drop().await?;
@@ -212,6 +216,83 @@ async fn access(e: &Engine) -> Outcome {
     referred.relationships_at = u64::MAX >> 1;
     let unknown = referred.recall(RecallRequest { subject: Some("patient:1".into()), query: "Chartmarker".into(), ..Default::default() }).await;
     case("a change that is not known", code(&unknown) == Some(ErrorCode::Unavailable), format!("{:?}", code(&unknown)));
+    Ok((wrong.is_empty(), format!("{}/{cases} cases", cases - wrong.len()), if wrong.is_empty() { "as the relationships say".into() } else { wrong.join("; ") }))
+}
+
+async fn links(e: &Engine) -> Outcome {
+    let root = admin(e);
+    let mut cases = 0;
+    let mut wrong: Vec<String> = vec![];
+    let mut case = |name: &str, ok: bool, got: String| {
+        cases += 1;
+        if !ok {
+            wrong.push(format!("{name}: {got}"));
+        }
+    };
+    let (mother, child, other) = ("patient:mother", "patient:child", "patient:other");
+    let to = |subject: &str, linked: &str, memory_id: Option<Uuid>| LinkRequest { subject: subject.into(), linked_subject: linked.into(), link_type: "newborn".into(), memory_id };
+    let mut ids = vec![];
+    for s in [mother, child, other] {
+        ids.push(root.remember(RememberRequest { subject: Some(s.into()), content: format!("Linkmarker record of {s}"), wait: true, ..Default::default() }).await?.id);
+    }
+    let secret = root
+        .remember(RememberRequest { subject: Some(mother.into()), content: "Linkmarker sealed matter".into(), labels: vec!["sealed".into()], wait: true, ..Default::default() })
+        .await?
+        .id;
+    let mut mia = who(e, PrincipalKind::User, "user:mia", Some("user:mia")).await?;
+    mia.who.principal.denied_labels = vec!["sealed".into()];
+    let recalls = || mia.recall(RecallRequest { subject: Some(child.into()), query: "Linkmarker".into(), ..Default::default() });
+    root.relationship_create(&link("user:mia", "treats", mother)).await?;
+
+    let first = root.link_create(&to(mother, child, Some(ids[0]))).await?;
+    root.link_create(&LinkRequest { link_type: "sealed_case".into(), ..to(mother, other, Some(secret)) }).await?;
+    let all = root.links(mother).await?.links;
+    case("who may read both subjects sees the link", all.len() == 2 && all.contains(&first), format!("{all:?}"));
+    let again = root.link_create(&to(mother, child, None)).await?;
+    case("the same link again is the stored one", again == first && root.links(mother).await?.links.len() == 2, format!("{again:?}"));
+
+    // A relationship to one end only.
+    let got = mia.links(mother).await.map(|l| l.links);
+    case("a link to a subject without a relationship is left out", got.as_ref().is_ok_and(|l| l.is_empty()), format!("{got:?}"));
+    let got = recalls().await.map(|r| r.hits.len());
+    case("a link gives no access", code(&got) == Some(ErrorCode::Forbidden), format!("{got:?}"));
+    let got = mia.link_create(&to(mother, other, None)).await;
+    case("a link to a subject that can't be read is not made", code(&got) == Some(ErrorCode::Forbidden), format!("{got:?}"));
+    let got = (mia.link_remove(&to(mother, child, None)).await, mia.link_remove(&to(mother, "patient:nobody", None)).await);
+    case("nor removed, whether it exists or not", code(&got.0) == Some(ErrorCode::Forbidden) && code(&got.1) == Some(ErrorCode::Forbidden), format!("{got:?}"));
+
+    // Reading of the other end is enough to see the link and to make one from the first.
+    root.relationship_create(&link("user:mia", "reviews", child)).await?;
+    root.relationship_create(&link("user:mia", "reviews", other)).await?;
+    let got = mia.links(mother).await.map(|l| l.links);
+    case("with a relationship to both it is shown, without the one a sealed record justifies", got.as_ref().is_ok_and(|l| *l == [first.clone()]), format!("{got:?}"));
+    let got = recalls().await.map(|r| r.hits.len());
+    case("and can be followed", got.as_ref().is_ok_and(|n| *n > 0), format!("{got:?}"));
+    let got = mia.link_create(&to(child, mother, None)).await;
+    case("a subject that may only be read gets no link", code(&got) == Some(ErrorCode::Forbidden), format!("{got:?}"));
+    let got = (mia.link_create(&to(mother, other, Some(ids[1]))).await, mia.link_create(&to(mother, other, Some(secret))).await);
+    case(
+        "the record that justifies it is the subject's, and one the caller may read",
+        code(&got.0) == Some(ErrorCode::InvalidRequest) && code(&got.1) == Some(ErrorCode::NotFound),
+        format!("{got:?}"),
+    );
+
+    // GOV-09: what a legal hold covers keeps its links.
+    let hold = e.hold_place(TENANT, "subject", mother, "matter 2027-1", "counsel").await?;
+    let got = root.link_remove(&to(mother, child, None)).await;
+    case("the links of a subject under a legal hold stay", code(&got) == Some(ErrorCode::Conflict), format!("{got:?}"));
+    e.hold_release(TENANT, hold.id, "counsel").await?;
+
+    // Removal, by hand and with the record that justified it.
+    let got = (mia.link_remove(&to(mother, child, None)).await?, mia.link_remove(&to(mother, child, None)).await?);
+    case("it is removed once", got.0.removed && !got.1.removed, format!("{got:?}"));
+    root.link_create(&to(mother, child, Some(ids[0]))).await?;
+    root.forget(ForgetRequest { id: Some(ids[0]), ..Default::default() }).await?;
+    let left = root.links(mother).await?.links;
+    case("the link goes with its record", left.iter().all(|l| l.linked_subject != child), format!("{left:?}"));
+    let events = e.store.audit_log(TENANT, 1000).await?;
+    let logged = |action: &str| events.iter().filter(|ev| ev.action == action && ev.subject.as_deref() == Some(mother)).count();
+    case("every change is audited once", (logged("subject.link"), logged("subject.unlink")) == (3, 1), format!("{} and {}", logged("subject.link"), logged("subject.unlink")));
     Ok((wrong.is_empty(), format!("{}/{cases} cases", cases - wrong.len()), if wrong.is_empty() { "as the relationships say".into() } else { wrong.join("; ") }))
 }
 

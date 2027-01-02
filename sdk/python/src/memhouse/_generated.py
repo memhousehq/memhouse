@@ -821,6 +821,60 @@ class LegacyDeleted(_LegacyDeletedRequired, total=False):
     subject: Optional[str]
 
 
+class _LinkRequired(TypedDict):
+    created_at: str
+    created_by: str
+    link_type: str
+    linked_subject: str
+    subject: str
+    tenant: str
+
+
+class Link(_LinkRequired, total=False):
+    """A reference from one subject to another (ACC-06), stored with the subject that holds it.
+    A caller sees it only if it may read both subjects.
+    """
+
+    # The record that justifies the link, if any; deleting it deletes the link.
+    memory_id: Optional[str]
+
+
+class LinkList(TypedDict):
+    """The answer to `GET /v1/subjects/{subject}/links`."""
+
+    # The links the caller may follow, by linked subject and type. Others are left out without a
+    # word about them.
+    links: List[Link]
+
+
+class LinkRemoved(TypedDict):
+    """The answer to `POST /v1/links/remove`."""
+
+    # Whether there was such a link.
+    removed: bool
+
+
+class _LinkRequestRequired(TypedDict):
+    # What the other one is to it, such as `newborn`: lower-case letters, digits and `_`.
+    link_type: str
+
+    # The subject it leads to.
+    linked_subject: str
+
+    # The subject that holds the link.
+    subject: str
+
+
+class LinkRequest(_LinkRequestRequired, total=False):
+    """Link a subject to another (`POST /v1/links`), or name the link to remove
+    (`POST /v1/links/remove`).
+    """
+
+    # The record of `subject` that justifies the link: deleting it deletes the link. Not used
+    # when a link is removed.
+    memory_id: Optional[str]
+
+
 class LinkedMemory(TypedDict):
     """A memory linked to a file, with the state of that link (TPL-05)."""
 
@@ -3070,6 +3124,34 @@ class GeneratedClient:
         """
         return self._call("POST", "/v1/labels", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
+    def create_link(self, body: LinkRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> Link:
+        """Link a subject to another.
+
+        The link is held by `subject`. Needs `memory:write` for it and `memory:read` for `linked_subject`, and under `access.authorizer = "rebac"` the relationships that give both. One that exists is returned as it is. Audited as `subject.link`.
+
+        `POST /v1/links`. Stability: preview.
+
+        - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+        - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
+        """
+        return self._call("POST", "/v1/links", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
+
+    def remove_link(self, body: LinkRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> LinkRemoved:
+        """Remove a link.
+
+        Needs what making it needs. `409` while records of `subject` are under a legal hold. Audited as `subject.unlink`.
+
+        `POST /v1/links/remove`. Stability: preview.
+
+        - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+        - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
+        """
+        return self._call("POST", "/v1/links/remove", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
+
     def list_memories_legacy(self, *, subject: Optional[str] = None, kind: Optional[str] = None, limit: Optional[int] = None, offset: Optional[int] = None, all: Optional[bool] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[Memory]:
         """Deprecated: use GET /v1/subjects/{subject}/memories.
 
@@ -3565,6 +3647,20 @@ class GeneratedClient:
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
         return self._call("DELETE", "/v1/subjects/" + _segment(subject), headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
+
+    def list_links(self, subject: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> LinkList:
+        """The links of a subject.
+
+        The links from this subject to others that the caller may follow (ACC-06): those to subjects it may read. Others are left out, and the answer doesn't say that there are any. A link gives no access; ask for the linked subject's memory like for any other's. Needs `memory:read`.
+
+        `GET /v1/subjects/{subject}/links`. Stability: preview.
+
+        - `subject`: The subject that holds the links.
+        - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
+        """
+        return self._call("GET", "/v1/subjects/" + _segment(subject) + "/links", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
     def list_memories(self, subject: str, *, kinds: Optional[str] = None, include_inactive: Optional[bool] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> MemoryPage:
         """List a subject's memories, newest first.

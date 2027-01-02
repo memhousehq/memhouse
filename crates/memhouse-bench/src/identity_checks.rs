@@ -242,6 +242,7 @@ async fn routes(api: &mut Api, keys: &Keys, db: &Db) -> anyhow::Result<Outcome> 
             "/v1/grants" => json!({"grantor": "agent:a", "grantee": "agent:trusted"}),
             "/v1/relationships" => json!({"source": "user:ana", "relation": "treats", "object": "customer:1"}),
             "/v1/relationships/end" => json!({"source": "user:ana"}),
+            "/v1/links" | "/v1/links/remove" => json!({"subject": "customer:1", "linked_subject": "customer:2", "link_type": "subsidiary"}),
             "/v1/principals/{id}" => json!({}),
             "/v1/keys" => json!({"principal": "agent:a"}),
             _ => return None,

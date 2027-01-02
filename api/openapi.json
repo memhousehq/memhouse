@@ -2057,6 +2057,109 @@
         ],
         "type": "object"
       },
+      "Link": {
+        "additionalProperties": false,
+        "description": "A reference from one subject to another (ACC-06), stored with the subject that holds it.\nA caller sees it only if it may read both subjects.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "link_type": {
+            "type": "string"
+          },
+          "linked_subject": {
+            "type": "string"
+          },
+          "memory_id": {
+            "description": "The record that justifies the link, if any; deleting it deletes the link.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tenant",
+          "subject",
+          "linked_subject",
+          "link_type",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "LinkList": {
+        "description": "The answer to `GET /v1/subjects/{subject}/links`.",
+        "properties": {
+          "links": {
+            "description": "The links the caller may follow, by linked subject and type. Others are left out without a\nword about them.",
+            "items": {
+              "$ref": "#/components/schemas/Link"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "links"
+        ],
+        "type": "object"
+      },
+      "LinkRemoved": {
+        "description": "The answer to `POST /v1/links/remove`.",
+        "properties": {
+          "removed": {
+            "description": "Whether there was such a link.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "type": "object"
+      },
+      "LinkRequest": {
+        "additionalProperties": false,
+        "description": "Link a subject to another (`POST /v1/links`), or name the link to remove\n(`POST /v1/links/remove`).",
+        "properties": {
+          "link_type": {
+            "description": "What the other one is to it, such as `newborn`: lower-case letters, digits and `_`.",
+            "type": "string"
+          },
+          "linked_subject": {
+            "description": "The subject it leads to.",
+            "type": "string"
+          },
+          "memory_id": {
+            "description": "The record of `subject` that justifies the link: deleting it deletes the link. Not used\nwhen a link is removed.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "The subject that holds the link.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "subject",
+          "linked_subject",
+          "link_type"
+        ],
+        "type": "object"
+      },
       "LinkedMemory": {
         "description": "A memory linked to a file, with the state of that link (TPL-05).",
         "properties": {
@@ -9438,6 +9541,238 @@
         "x-stability": "stable"
       }
     },
+    "/v1/links": {
+      "post": {
+        "description": "The link is held by `subject`. Needs `memory:write` for it and `memory:read` for `linked_subject`, and under `access.authorizer = \"rebac\"` the relationships that give both. One that exists is returned as it is. Audited as `subject.link`.",
+        "operationId": "createLink",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Link"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Not found (`not_found`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Link a subject to another",
+        "tags": [
+          "memory"
+        ],
+        "x-stability": "preview"
+      }
+    },
+    "/v1/links/remove": {
+      "post": {
+        "description": "Needs what making it needs. `409` while records of `subject` are under a legal hold. Audited as `subject.unlink`.",
+        "operationId": "removeLink",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
+            "$ref": "#/components/parameters/Actor"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkRemoved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Conflict with the stored state (`conflict`)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Remove a link",
+        "tags": [
+          "memory"
+        ],
+        "x-stability": "preview"
+      }
+    },
     "/v1/memories": {
       "get": {
         "deprecated": true,
@@ -13271,6 +13606,108 @@
         "x-stability": "deprecated",
         "x-successor": "/v1/forget",
         "x-sunset": "2027-11-02"
+      }
+    },
+    "/v1/subjects/{subject}/links": {
+      "get": {
+        "description": "The links from this subject to others that the caller may follow (ACC-06): those to subjects it may read. Others are left out, and the answer doesn't say that there are any. A link gives no access; ask for the linked subject's memory like for any other's. Needs `memory:read`.",
+        "operationId": "listLinks",
+        "parameters": [
+          {
+            "description": "The subject that holds the links.",
+            "in": "path",
+            "name": "subject",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkList"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Invalid request (`invalid_request`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Missing, wrong, expired or revoked key or token (`unauthorized`)."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "The caller may not do this (`forbidden`): a missing permission, another tenant, subject, label, user or scope."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Internal failure (`internal`)."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Nothing was done: a dependency (the intake queue, the database) is down for now (`unavailable`), for a write that could not be queued or a credential that could not be checked. Retry after `Retry-After` seconds, a write with the same idempotency key.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "The links of a subject",
+        "tags": [
+          "memory"
+        ],
+        "x-stability": "preview"
       }
     },
     "/v1/subjects/{subject}/memories": {
