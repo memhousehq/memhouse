@@ -1070,6 +1070,8 @@ async fn relationships(e: &Engine) -> Outcome {
     let root = admin(e);
     let subj = "customer:related";
     a.remember(write(subj, &format!("Relatedmarker fact: {}", words("related", 1)), MemoryKind::Semantic)).await?;
+    // No write of this check is under way any more when the memory is compared.
+    anyhow::ensure!(e.settle_subject(None, subj, Duration::from_secs(30)).await?, "the write is still under way after 30 s");
     let memory = || async { Ok::<_, anyhow::Error>(serde_json::to_string(&e.store.export_records(TENANT, None, None, 10_000).await?)?) };
     let before = memory().await?;
     let ask = |source: &str, relation: &str, object: &str| RelationshipRequest { source: source.into(), relation: relation.into(), object: object.into(), ..Default::default() };
