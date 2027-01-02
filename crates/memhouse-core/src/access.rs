@@ -51,6 +51,8 @@ pub enum Operation {
     Promote,
     /// Create, list or revoke grants between agents (INT-06).
     GrantManage,
+    /// Record, list or end relationships between principals and subjects (ACC-01).
+    RelationshipManage,
     /// Report what files of a repository were seen as: marks the memories linked to them
     /// stale, or no longer stale (TPL-04).
     CodeObserve,
@@ -198,6 +200,7 @@ impl ScopeAuthorizer {
             // Staleness decides what default recall returns, so marking and clearing it is a write.
             Operation::Remember | Operation::Revise | Operation::Ingest | Operation::Promote | Operation::CodeObserve | Operation::Revalidate => perm::WRITE,
             Operation::GrantManage => perm::GRANT,
+            Operation::RelationshipManage => perm::RELATIONSHIP,
             Operation::Forget(ForgetScope::Record) => perm::FORGET,
             Operation::Forget(ForgetScope::User) if own(&who.user) => perm::FORGET,
             Operation::Forget(ForgetScope::Agent) if who.principal.kind == PrincipalKind::Agent && own(&Some(who.principal.id.clone())) => perm::FORGET,
@@ -430,5 +433,8 @@ mod tests {
         // Grants are an admin's to manage.
         assert_eq!(decide(&agent, AccessRequest::new(Operation::GrantManage)).await.rule, "permission");
         assert!(decide(&admin, AccessRequest::new(Operation::GrantManage)).await.allowed);
+        // So are relationships.
+        assert_eq!(decide(&agent, AccessRequest::new(Operation::RelationshipManage)).await.rule, "permission");
+        assert!(decide(&admin, AccessRequest::new(Operation::RelationshipManage)).await.allowed);
     }
 }

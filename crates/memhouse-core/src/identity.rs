@@ -48,10 +48,12 @@ pub mod perm {
     pub const POLICY_APPROVE: &str = "policy:approve";
     /// Create, list and revoke grants between agents (INT-06).
     pub const GRANT: &str = "grant:manage";
+    /// Record, list and end relationships between principals and subjects (ACC-01).
+    pub const RELATIONSHIP: &str = "relationship:manage";
     /// Create, change, disable and list principals and their API keys (PROF-09 console, G20).
     /// A key made with it carries at most the permissions of the credential that made it.
     pub const PRINCIPAL: &str = "principal:manage";
-    pub const ALL: [&str; 14] = [READ, WRITE, FORGET, ERASE, LABEL, REVIEW, TOKEN, OPS, AUDIT, POLICY_READ, POLICY_PROPOSE, POLICY_APPROVE, GRANT, PRINCIPAL];
+    pub const ALL: [&str; 15] = [READ, WRITE, FORGET, ERASE, LABEL, REVIEW, TOKEN, OPS, AUDIT, POLICY_READ, POLICY_PROPOSE, POLICY_APPROVE, GRANT, RELATIONSHIP, PRINCIPAL];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

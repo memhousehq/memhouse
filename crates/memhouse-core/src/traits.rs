@@ -369,6 +369,53 @@ pub trait Store: Send + Sync {
     async fn grant_revoke(&self, _tenant: &str, _id: Uuid, _audit: &crate::intake::AuditEntry) -> anyhow::Result<bool> {
         anyhow::bail!("this store has no grants")
     }
+    // Relationships between principals and subjects (ACC-01).
+    /// Store a relationship and its audit event in one transaction, as the tenant's next change,
+    /// whose number is returned and added to the event's detail as `changed`. Changes of one
+    /// tenant are numbered in the order they are committed.
+    async fn relationship_put(&self, _r: &crate::relations::Relationship, _audit: &crate::intake::AuditEntry) -> anyhow::Result<u64> {
+        anyhow::bail!("this store has no relationships")
+    }
+    /// A tenant's relationships that match the filter, newest first by id, after `cursor`.
+    /// Without `ended`, only those that were not ended (their validity may be over all the same).
+    async fn relationships(
+        &self,
+        _tenant: &str,
+        _filter: &crate::relations::RelationshipFilter,
+        _ended: bool,
+        _cursor: Option<Uuid>,
+        _limit: usize,
+    ) -> anyhow::Result<Vec<crate::relations::Relationship>> {
+        Ok(vec![])
+    }
+    /// End every relationship that matches and was not ended, now, as one change, with one audit
+    /// event (its detail gets `ended`, their number, and `changed`). Nothing is written if none
+    /// matches.
+    async fn relationships_end(
+        &self,
+        _tenant: &str,
+        _filter: &crate::relations::RelationshipFilter,
+        _audit: &crate::intake::AuditEntry,
+    ) -> anyhow::Result<crate::relations::RelationshipsEnded> {
+        anyhow::bail!("this store has no relationships")
+    }
+    /// What `relations::evaluate` needs to decide about one principal and one subject at a moment:
+    /// every relationship that holds then, apart from its purpose, and is a membership the
+    /// principal's groups are found by, or leads from the principal or one of those groups to the
+    /// subject. It may return others too. Groups are followed for `relations::MAX_MEMBERSHIPS`.
+    async fn relationships_reaching(
+        &self,
+        _tenant: &str,
+        _principal: &str,
+        _subject: &str,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<crate::relations::Relationship>> {
+        anyhow::bail!("this store has no relationships")
+    }
+    /// The number of the tenant's newest change of relationships; 0 before the first (TR-AZ-03).
+    async fn relationships_changed(&self, _tenant: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("this store has no relationships")
+    }
     /// A promotion whose text and scope equal an existing promoted record's: add its sources,
     /// their kinds and labels to that record, with the `memory.promote` event, in one
     /// transaction that also checks the sources are still stored. False if `id` is not a

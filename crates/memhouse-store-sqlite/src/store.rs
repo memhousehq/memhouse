@@ -14,6 +14,7 @@ use memhouse_core::format::{PolicyLine, RecordLine};
 use memhouse_core::identity::{ApiKey, Principal, PrincipalKind, Session};
 use memhouse_core::intake::AuditEntry;
 use memhouse_core::policy::{PolicyActivation, PolicySpecRecord, SpecStatus};
+use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipsEnded, MAX_MEMBERSHIPS, MEMBER};
 use memhouse_core::types::*;
 use memhouse_core::Store;
 use rusqlite::types::Value;
@@ -429,6 +430,47 @@ macro_rules! not_for_now {
         "NOT (status = 'rejected' AND json_extract(metadata, '$.rejected_for') IS NOT NULL AND EXISTS (\
                SELECT 1 FROM mh_audit a INDEXED BY mh_audit_reject_idx WHERE a.tenant = m.tenant AND a.action = 'memory.reject' AND a.memory_id = m.id AND instr(a.detail, '\"rejected_for\":') > 0))"
     };
+}
+
+/// The parameters 1 to 6 of every statement on the relationships a filter names.
+/// Only the named fields, so that an index can serve them: `? IS NULL OR …` reads every
+/// relationship of the tenant.
+fn relationship_match(f: &RelationshipFilter) -> String {
+    let mut sql = "tenant = ?1".to_string();
+    for (named, one) in [
+        (f.id.is_some(), " AND id = ?2"),
+        (f.source.is_some(), " AND source = ?3"),
+        (f.relation.is_some(), " AND relation = ?4"),
+        (f.object.is_some(), " AND object = ?5"),
+        (f.consent.is_some(), " AND consent = ?6"),
+    ] {
+        if named {
+            sql.push_str(one);
+        }
+    }
+    sql
+}
+
+fn relationship_change(c: &Connection, tenant: &str) -> anyhow::Result<u64> {
+    Ok(first(c, "SELECT coalesce(max(changed), 0) FROM mh_relationship WHERE tenant = ?1", [tenant], |r| Ok(r.get::<_, i64>(0)?))?.unwrap_or(0) as u64)
+}
+
+fn relationship(r: &rusqlite::Row) -> anyhow::Result<Relationship> {
+    Ok(Relationship {
+        id: uuid_of(&r.get::<_, String>("id")?)?,
+        tenant: r.get("tenant")?,
+        source: r.get("source")?,
+        relation: r.get("relation")?,
+        object: r.get("object")?,
+        valid_from: at(r.get("valid_from")?),
+        valid_to: opt_at(r, "valid_to")?,
+        purpose: r.get("purpose")?,
+        consent: r.get("consent")?,
+        created_by: r.get("created_by")?,
+        created_at: at(r.get("created_at")?),
+        ended_at: opt_at(r, "ended_at")?,
+        changed: r.get::<_, i64>("changed")? as u64,
+    })
 }
 
 #[async_trait]
@@ -1425,6 +1467,94 @@ impl Store for SqliteStore {
         audit_in(&tx, &audit.actor, &audit.action, tenant, audit.subject.as_deref(), audit.memory_id, &audit.detail)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    async fn relationship_put(&self, r: &Relationship, audit: &AuditEntry) -> anyhow::Result<u64> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = relationship_change(&tx, &r.tenant)? + 1;
+        exec(
+            &tx,
+            "INSERT INTO mh_relationship (id, tenant, source, relation, object, valid_from, valid_to, purpose, consent, created_by, created_at, ended_at, changed) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                r.id.to_string(),
+                r.tenant,
+                r.source,
+                r.relation,
+                r.object,
+                us(r.valid_from),
+                r.valid_to.map(us),
+                r.purpose,
+                r.consent,
+                r.created_by,
+                us(r.created_at),
+                r.ended_at.map(us),
+                changed as i64
+            ],
+        )?;
+        let mut detail = audit.detail.clone();
+        detail["changed"] = changed.into();
+        audit_in(&tx, &audit.actor, &audit.action, &r.tenant, audit.subject.as_deref(), audit.memory_id, &detail)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    async fn relationships(&self, tenant: &str, f: &RelationshipFilter, ended: bool, cursor: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Relationship>> {
+        rows(
+            &self.conn(),
+            &format!(
+                "SELECT * FROM mh_relationship WHERE {}{}{} ORDER BY id DESC LIMIT ?8",
+                relationship_match(f),
+                if ended { "" } else { " AND ended_at IS NULL" },
+                if cursor.is_some() { " AND id < ?7" } else { "" }
+            ),
+            params![tenant, f.id.map(|i| i.to_string()), f.source, f.relation, f.object, f.consent, cursor.map(|i| i.to_string()), lim(limit)],
+            relationship,
+        )
+    }
+
+    async fn relationships_end(&self, tenant: &str, f: &RelationshipFilter, audit: &AuditEntry) -> anyhow::Result<RelationshipsEnded> {
+        let mut c = self.conn();
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = relationship_change(&tx, tenant)?;
+        let n = exec(
+            &tx,
+            &format!("UPDATE mh_relationship SET ended_at = ?7, changed = ?8 WHERE {} AND ended_at IS NULL", relationship_match(f)),
+            params![tenant, f.id.map(|i| i.to_string()), f.source, f.relation, f.object, f.consent, now(), (before + 1) as i64],
+        )? as u64;
+        if n == 0 {
+            return Ok(RelationshipsEnded { ended: 0, changed: before });
+        }
+        let mut detail = audit.detail.clone();
+        detail["ended"] = n.into();
+        detail["changed"] = (before + 1).into();
+        audit_in(&tx, &audit.actor, &audit.action, tenant, audit.subject.as_deref(), audit.memory_id, &detail)?;
+        tx.commit()?;
+        Ok(RelationshipsEnded { ended: n, changed: before + 1 })
+    }
+
+    async fn relationships_reaching(&self, tenant: &str, principal: &str, subject: &str, when: DateTime<Utc>) -> anyhow::Result<Vec<Relationship>> {
+        rows(
+            &self.conn(),
+            "WITH RECURSIVE held(name, depth) AS ( \
+               SELECT ?2, 0 UNION \
+               SELECT r.object, h.depth + 1 FROM held h CROSS JOIN mh_relationship r INDEXED BY mh_relationship_source_idx \
+                 ON r.tenant = ?1 AND r.source = h.name AND r.relation = ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
+                 WHERE h.depth < ?6), \
+             groups(name) AS (SELECT DISTINCT name FROM held) \
+             SELECT r.* FROM groups g CROSS JOIN mh_relationship r INDEXED BY mh_relationship_source_idx \
+               ON r.tenant = ?1 AND r.source = g.name AND r.relation = ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
+             UNION ALL \
+             SELECT r.* FROM groups g CROSS JOIN mh_relationship r INDEXED BY mh_relationship_pair_idx \
+               ON r.tenant = ?1 AND r.source = g.name AND r.object = ?3 AND r.relation <> ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4)",
+            params![tenant, principal, subject, us(when), MEMBER, MAX_MEMBERSHIPS as i64],
+            relationship,
+        )
+    }
+
+    async fn relationships_changed(&self, tenant: &str) -> anyhow::Result<u64> {
+        relationship_change(&self.conn(), tenant)
     }
 
     async fn promotion_merge(&self, tenant: &str, id: Uuid, sources: &[Uuid], kinds: &[String], labels: &[String], audit: &AuditEntry) -> anyhow::Result<bool> {

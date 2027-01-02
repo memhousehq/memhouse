@@ -1370,6 +1370,7 @@ pub mod evidence {
         ("scope_inheritance", "MEM-04"),
         ("promotion", "MEM-05"),
         ("agent_grants", "INT-06"),
+        ("relationships", "ACC-01 / ACC-02 (G27)"),
         ("partitions", "ACC-10"),
         ("ranking_weights", "HYB-05"),
         ("packing_dedup", "ECON-03"),

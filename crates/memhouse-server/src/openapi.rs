@@ -4,13 +4,14 @@
 //! check that keeps v1 compatible (QUAL-09). Published at `/v1/openapi.json` and in `api/`.
 
 use memhouse_core::error::ErrorBody;
+use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipPage, RelationshipRequest, RelationshipsEnded};
 use memhouse_core::types::*;
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 /// The API version, separate from the crate version. Minor and patch releases only add.
-pub const API_VERSION: &str = "1.18.0";
+pub const API_VERSION: &str = "1.19.0";
 
 /// Routes kept from before v1, with the route that replaces each. They answer as before and add
 /// `Deprecation`, `Sunset` and `Link` headers; they are removed no earlier than [`SUNSET`].
@@ -146,6 +147,11 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
     let grant_list = s(g.subschema_for::<Vec<Grant>>());
     let grant_req = s(g.subschema_for::<GrantRequest>());
     let grant_revoked = s(g.subschema_for::<GrantRevoked>());
+    let relationship = s(g.subschema_for::<Relationship>());
+    let relationship_page = s(g.subschema_for::<RelationshipPage>());
+    let relationship_req = s(g.subschema_for::<RelationshipRequest>());
+    let relationship_filter = s(g.subschema_for::<RelationshipFilter>());
+    let relationships_ended = s(g.subschema_for::<RelationshipsEnded>());
     let explanation = s(g.subschema_for::<RecallExplanation>());
     use memhouse_core::policy as pol;
     let policy_status = s(g.subschema_for::<pol::PolicyStatus>());
@@ -448,6 +454,60 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             params: vec![path_param("id", "The grant's id.")],
             idempotent: false,
             errors: &[400, 401, 404, 500],
+            open: false,
+        },
+        Op {
+            method: "get",
+            path: "/v1/relationships",
+            id: "listRelationships",
+            summary: "Relationships between principals and subjects",
+            description: "The tenant's relationships that match every filter given, newest first (ACC-01). Keyset-paged: pass `next_cursor` back as `cursor`. Needs `relationship:manage`.",
+            tag: "identity",
+            stability: Preview,
+            body: None,
+            ok: relationship_page,
+            params: vec![
+                query_param("id", "Only this relationship.", json!({"type": "string", "format": "uuid"})),
+                query_param("source", "Only those of this principal or group.", json!({"type": "string"})),
+                query_param("relation", "Only this relation.", json!({"type": "string"})),
+                query_param("object", "Only those to this group or subject.", json!({"type": "string"})),
+                query_param("consent", "Only those that rest on this consent.", json!({"type": "string"})),
+                query_param("include_ended", "Also relationships that were ended.", json!({"type": "boolean"})),
+                query_param("limit", "1 to 1000 (default 50).", json!({"type": "integer", "minimum": 1, "maximum": 1000})),
+                query_param("cursor", "`next_cursor` of the previous page.", json!({"type": "string", "format": "uuid"})),
+            ],
+            idempotent: false,
+            errors: &[400, 401, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/relationships",
+            id: "createRelationship",
+            summary: "Record a relationship",
+            description: "`member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02), and no request is decided by relationships yet. Audited as `relationship.create`. Needs `relationship:manage`.",
+            tag: "identity",
+            stability: Preview,
+            body: Some(relationship_req),
+            ok: relationship,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 500],
+            open: false,
+        },
+        Op {
+            method: "post",
+            path: "/v1/relationships/end",
+            id: "endRelationships",
+            summary: "End relationships",
+            description: "Ends, now, every relationship that matches every field given: one by its `id`, those of a `source` or to an `object`, or those that rest on a `consent` that was withdrawn. At least one of these four is needed. They stay listed with `include_ended`. Ending what has ended does nothing. Audited as `relationship.end`. Needs `relationship:manage`.",
+            tag: "identity",
+            stability: Preview,
+            body: Some(relationship_filter),
+            ok: relationships_ended,
+            params: vec![],
+            idempotent: false,
+            errors: &[400, 401, 500],
             open: false,
         },
         Op {

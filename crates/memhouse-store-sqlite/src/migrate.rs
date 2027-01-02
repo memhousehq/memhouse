@@ -29,6 +29,7 @@ pub(crate) const STEPS: &[Step] = &[
     Step { to: 17, what: "policy layers", run: add_policy_layers },
     Step { to: 18, what: "what a legal hold keeps of a deletion request", run: add_deletion_pending },
     Step { to: 19, what: "the detail of a deletion-ledger row", run: add_ledger_detail },
+    Step { to: 20, what: "relationships between principals and subjects", run: add_relationships },
 ];
 
 /// The oldest version the steps start from.
@@ -179,6 +180,12 @@ fn add_ledger_detail(c: &Connection) -> anyhow::Result<()> {
     if !has_column(c, "mh_deletion_ledger", "detail")? {
         exec(c, "ALTER TABLE mh_deletion_ledger ADD COLUMN detail TEXT", [])?;
     }
+    Ok(())
+}
+
+/// Version 20 (G27, ACC-01): one new table, which starts empty; `schema::DDL`, run after the
+/// steps, creates it.
+fn add_relationships(_: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
