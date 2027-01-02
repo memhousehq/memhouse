@@ -4521,8 +4521,8 @@ hosted checks; what changed:
     (`MEMHOUSE_REBAC_CASES=10000000 cargo test --release -p memhouse-store-sqlite --test rebac`, 23 s).
   - Governance: 135 checks (Lite 129 applicable), two new. `relationship_access`: 20 of 20 cases.
     `relationship_revocation`, among 50,000 relationships in a debug build: 200 ended in one process
-    stop counting in another within 979 ms (Postgres) and 998 ms (Lite) at p99; an uncached decision
-    takes 0.63 ms and 0.18 ms at p95. The first measurement missed the limit (29 ms on Postgres, 163
+    stop counting in another within 1 s at p99 on both databases, in each of five runs; an uncached
+    decision takes up to 1.0 ms (Postgres) and 0.3 ms (Lite) at p95. The first measurement missed the limit (29 ms on Postgres, 163
     ms on Lite): the queries read all of the tenant's relationships, and now start from the names.
   - Open: links (ACC-06), the guard with ReBAC on, queries across subjects.
 - **Progress (2027-01-02, third part):** [links between subjects](api.md#links-between-subjects) through

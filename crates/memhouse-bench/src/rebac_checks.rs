@@ -363,17 +363,29 @@ async fn revocation(a: &Engine, b: &Engine) -> Outcome {
             let before = ask(&b).await;
             admin(&a).relationship_end(&RelationshipFilter { id: Some(id), ..Default::default() }).await?;
             let ended = Instant::now();
-            let here = ask(&a).await;
-            while ended.elapsed() < LIMIT * 2 {
-                let asked = Instant::now();
-                if !ask(&b).await {
-                    // It has to stay so.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    return anyhow::Ok((before, here, (!ask(&b).await).then(|| asked.duration_since(ended))));
+            // The other process is asked from this moment on, whatever this one is busy with.
+            let there = async {
+                // The last answer that still allowed it, and the first that did not.
+                let (mut last, mut refused) = (Duration::ZERO, false);
+                while ended.elapsed() < LIMIT * 2 {
+                    if ask(&b).await {
+                        // After a refusal it has to stay refused.
+                        if refused {
+                            return None;
+                        }
+                        last = ended.elapsed();
+                    } else if refused {
+                        return Some(last);
+                    } else {
+                        refused = true;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Ok((before, here, None))
+                None
+            };
+            let (here, after) = tokio::join!(ask(&a), there);
+            anyhow::Ok((before, here, after))
         }));
     }
     let (mut took, mut never, mut lost, mut still_here) = (vec![], 0, 0, 0);
