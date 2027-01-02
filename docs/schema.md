@@ -5,7 +5,7 @@ This is the data model every MemHouse store holds, independent of how a store la
 (TR-CORE-04). The Postgres store maps it to the tables at the end; the [Lite store](lite.md) maps
 the same model to SQLite. Exports carry exactly this model ([Memory Format v2](memory-format.md)).
 
-Schema version **19** (`mh_meta.schema_version`). Version 1 to 18 databases upgrade in place on
+Schema version **20** (`mh_meta.schema_version`). Version 1 to 19 databases upgrade in place on
 start-up; see [Upgrading from v1](#upgrading-from-v1). Version 3 added the identity tables
 (principals, API keys, token signing keys), version 4 the recall explanations, version 5 the
 policy specs and their activations, version 6 the write pipeline's intake queue, version 7
@@ -31,7 +31,8 @@ memory, and the reason an extraction job waits, one nullable column. Version 16 
 [layer of a policy activation](#policy-layers), one column. Version 18 added what a legal hold keeps
 of a [deletion request](#legal-hold-deletion-request-job-run): one new table, which is not memory.
 Version 19 added the detail of a [deletion-ledger row](operations.md#re-applying-deletions-after-a-restore): one nullable
-column and an index.
+column and an index. Version 20 added the [relationships](api.md#relationships) between principals and
+subjects: one new table, which is not memory and is not exported.
 
 A stored path that has no such form is left as it is. With `\` read as `/`, that is a path
 with a `..` segment (`../x`, `src/../a.rs`), a path with nothing but empty and `.` segments
@@ -509,6 +510,7 @@ before the upgrade.
 | Intake queue (v6, not exported) | `mh_intake` (the proposal's id, a `seq` for per-subject order, tenant, subject, record ids, writer, user, source and scope for erasure, `status` `pending`, `running`, `done` or `dead`, attempts, lease, the redacted proposal as JSON until it is stored, its outcome, error, embedder with the same guard trigger as `mh_memory`); erased with the subject or tenant, by user, agent or source, pruned after `intake.keep_done_secs` |
 | Evaluation (v8, not exported) | `mh_eval_suite` (tenant, name, hash, the suite as JSON, who added it) and `mh_eval_run` (id, tenant, suite, suite hash, policy version, trigger, the run as JSON: counts, metrics, per-conversation counts, record outcomes, engine fingerprint); erased with the tenant ([evaluation.md](evaluation.md)) |
 | Grants (v7, not exported) | `mh_grant` (id, tenant, grantor and grantee agents, subject pattern, kinds, who created it, expiry, revocation); erased with the tenant. v7 also adds two partial indexes on `mh_memory`: on `metadata -> 'promoted_from'` (what was promoted from a record) and on `(tenant, subject, scope_session)` (a session's records) |
+| Relationships (v20, not exported) | `mh_relationship` (id, tenant, source, relation, object, validity, purpose, consent, who recorded it and when, `ended_at`, and `changed`: the number of the tenant's change that made or ended it, given under a lock of the tenant); rows are ended, never changed otherwise; erased with the tenant |
 | Console sessions (v11, not exported, not migrated) | `mh_session` (sha256 of the session secret, tenant, principal, the key that opened it, a check value for a bootstrap key, created, expires, last seen); deleted at logout, at expiry, by the retention pass and with the tenant |
 | Identity (v3, not exported) | `mh_principal` (kind, tenant, subjects, kinds, denied labels, org, team, `can_commit`, `act_as`), `mh_api_key` (sha256 of the secret, permissions, expiry, revocation), `mh_signing_key` (token signing secrets) |
 

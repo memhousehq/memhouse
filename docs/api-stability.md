@@ -6,7 +6,7 @@ that describes them. It is requirement QUAL-09. In short: within a major version
 correct client relies on is removed or changed. A breaking change needs a new major version, and
 the previous major version keeps working for at least 12 months.
 
-The current version is **v1**, `1.18.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
+The current version is **v1**, `1.19.0`. v1 was frozen on 2026-11-02 (`1.0.0`); 1.1 added
 principals, agent tokens, `/v1/whoami`, `/v1/tokens`, `/v1/review`, `/v1/labels` and the
 `forbidden` error code; 1.2 added `recall_id`, `/v1/recalls/{id}/explanation` and `/metrics`
 (preview); 1.3 added the policy operations under `/v1/policies`; 1.4 made admission asynchronous
@@ -53,7 +53,9 @@ unless a tenant has a budget or a quota), and `ranking.list_extra` in policy spe
 (off unless a policy or the configuration sets it); 1.18 added `occurred_from` and `occurred_to` on a
 recall, those two and `mode` as arguments of the MCP `recall` tool, and the error code
 `budget_exceeded` (`429`), which no route of the open source server answers: an extension of the
-server does, for a request that needs a model when the tenant's model budget is used up. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+server does, for a request that needs a model when the tenant's model budget is used up; 1.19 added, as preview, the
+[relationships](api.md#relationships) (`GET` and `POST /v1/relationships`, `POST /v1/relationships/end`)
+and the `relationship:manage` permission. Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

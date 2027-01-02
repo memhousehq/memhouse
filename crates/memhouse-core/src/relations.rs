@@ -13,8 +13,13 @@
 //! store only has to return a superset of the tuples that can matter. It is checked against a
 //! second, deliberately naive evaluator in the tests below.
 
-use chrono::{DateTime, Utc};
+use crate::engine::Engine;
+use crate::error;
+use crate::intake::AuditEntry;
+use chrono::{DateTime, SubsecRound, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
@@ -25,8 +30,9 @@ pub const MEMBER: &str = "member";
 /// three). The limit bounds the work of one decision; what lies beyond it is denied.
 pub const MAX_MEMBERSHIPS: usize = 8;
 
-/// One relationship tuple.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One relationship tuple. It is never changed after it was made, only ended: what was true when
+/// a decision was made can be read later (TR-AZ-04).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Relationship {
     pub id: Uuid,
     pub tenant: String,
@@ -45,11 +51,22 @@ pub struct Relationship {
     /// The consent it rests on. Withdrawing the consent ends every relationship that names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    /// Since when it is ended, whatever its validity says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// The tenant's change of relationships that made or ended it: 1, 2, 3 and so on.
+    pub changed: u64,
 }
 
 impl Relationship {
     fn holds(&self, ask: &Ask<'_>) -> bool {
-        self.tenant == ask.tenant && self.valid_from <= ask.at && self.valid_to.is_none_or(|t| ask.at < t) && self.purpose.as_deref().is_none_or(|p| ask.purpose == Some(p))
+        self.tenant == ask.tenant
+            && self.ended_at.is_none()
+            && self.valid_from <= ask.at
+            && self.valid_to.is_none_or(|t| ask.at < t)
+            && self.purpose.as_deref().is_none_or(|p| ask.purpose == Some(p))
     }
 }
 
@@ -135,6 +152,140 @@ pub fn evaluate(tuples: &[Relationship], relations: &Relations, ask: &Ask<'_>) -
     None
 }
 
+/// Record a relationship (`POST /v1/relationships`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelationshipRequest {
+    /// A principal's id or a group's name.
+    pub source: String,
+    /// `member`, or what the source is to the subject: lower-case letters, digits and `_`.
+    pub relation: String,
+    /// The group (for `member`) or the subject.
+    pub object: String,
+    /// Defaults to now.
+    #[serde(default)]
+    pub valid_from: Option<DateTime<Utc>>,
+    /// The first moment it no longer holds; absent for no end.
+    #[serde(default)]
+    pub valid_to: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub consent: Option<String>,
+}
+
+/// Which relationships: those that match every field given.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RelationshipFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
+}
+
+/// A page of a tenant's relationships, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RelationshipPage {
+    pub relationships: Vec<Relationship>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<Uuid>,
+}
+
+/// What ending relationships did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RelationshipsEnded {
+    /// How many were ended by this call; one that had been ended before is not counted.
+    pub ended: u64,
+    /// The tenant's newest change of relationships, this one included.
+    pub changed: u64,
+}
+
+/// A name in a tuple: some text on one line, without the `*` that patterns use elsewhere.
+fn name(field: &str, v: &str) -> anyhow::Result<()> {
+    if v.is_empty() || v.trim() != v || v.chars().count() > 200 || v.contains('*') || v.chars().any(char::is_control) {
+        return Err(error::invalid(format!("{field} is 1 to 200 characters on one line, without '*' and without spaces around it")));
+    }
+    Ok(())
+}
+
+impl Engine {
+    /// Record a relationship (audited as `relationship.create`). No memory record is written
+    /// (ACC-02).
+    pub async fn relationship_create(&self, tenant: &str, req: &RelationshipRequest, by: &str) -> anyhow::Result<Relationship> {
+        name("source", &req.source)?;
+        name("object", &req.object)?;
+        for (field, v) in [("purpose", &req.purpose), ("consent", &req.consent)] {
+            if let Some(v) = v {
+                name(field, v)?;
+            }
+        }
+        let letter = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        if req.relation.is_empty() || req.relation.len() > 64 || !req.relation.chars().all(letter) {
+            return Err(error::invalid("relation is 1 to 64 lower-case letters, digits and '_'"));
+        }
+        if req.relation == MEMBER && req.source == req.object {
+            return Err(error::invalid("a group is not a member of itself"));
+        }
+        // Both stores keep microseconds.
+        let now = Utc::now().trunc_subsecs(6);
+        let valid_from = req.valid_from.map_or(now, |t| t.trunc_subsecs(6));
+        let valid_to = req.valid_to.map(|t| t.trunc_subsecs(6));
+        if valid_to.is_some_and(|t| t <= valid_from) {
+            return Err(error::invalid("valid_to is not after valid_from"));
+        }
+        let mut r = Relationship {
+            id: Uuid::now_v7(),
+            tenant: tenant.to_string(),
+            source: req.source.clone(),
+            relation: req.relation.clone(),
+            object: req.object.clone(),
+            valid_from,
+            valid_to,
+            purpose: req.purpose.clone(),
+            consent: req.consent.clone(),
+            created_by: by.to_string(),
+            created_at: now,
+            ended_at: None,
+            changed: 0,
+        };
+        let detail = json!({
+            "relationship": r.id, "source": r.source, "relation": r.relation, "object": r.object,
+            "valid_from": r.valid_from, "valid_to": r.valid_to, "purpose": r.purpose, "consent": r.consent,
+        });
+        let subject = (r.relation != MEMBER).then(|| r.object.clone());
+        let audit = AuditEntry { actor: by.to_string(), action: "relationship.create".into(), subject, memory_id: None, detail };
+        r.changed = self.store.relationship_put(&r, &audit).await?;
+        Ok(r)
+    }
+
+    /// A page of a tenant's relationships, newest first; ended ones only if asked for.
+    pub async fn relationship_list(&self, tenant: &str, filter: &RelationshipFilter, ended: bool, limit: usize, cursor: Option<Uuid>) -> anyhow::Result<RelationshipPage> {
+        let limit = limit.clamp(1, 1000);
+        let mut relationships = self.store.relationships(tenant, filter, ended, cursor, limit + 1).await?;
+        let more = relationships.len() > limit;
+        relationships.truncate(limit);
+        let next_cursor = relationships.last().filter(|_| more).map(|r| r.id);
+        Ok(RelationshipPage { relationships, next_cursor })
+    }
+
+    /// End every relationship that matches, now (audited as `relationship.end`): one by its id,
+    /// those of a source or an object, or those that rest on a consent that was withdrawn.
+    pub async fn relationship_end(&self, tenant: &str, filter: &RelationshipFilter, by: &str) -> anyhow::Result<RelationshipsEnded> {
+        if filter.id.is_none() && filter.source.is_none() && filter.object.is_none() && filter.consent.is_none() {
+            return Err(error::invalid("name an id, a source, an object or a consent: a relation alone would end it for everybody"));
+        }
+        let audit = AuditEntry { actor: by.to_string(), action: "relationship.end".into(), subject: None, memory_id: None, detail: json!({ "match": filter }) };
+        self.store.relationships_end(tenant, filter, &audit).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +307,10 @@ mod tests {
             valid_to: None,
             purpose: None,
             consent: None,
+            created_by: "admin".into(),
+            created_at: t0(),
+            ended_at: None,
+            changed: 0,
         }
     }
 
@@ -223,7 +378,7 @@ mod tests {
     /// shares no code with the evaluator, the checks of a tuple included.
     fn reference(ts: &[Relationship], relations: &Relations, a: &Ask<'_>) -> bool {
         let live = |t: &Relationship| {
-            if t.tenant != a.tenant || a.at < t.valid_from {
+            if t.tenant != a.tenant || t.ended_at.is_some() || a.at < t.valid_from {
                 return false;
             }
             if let Some(end) = t.valid_to {
@@ -283,6 +438,7 @@ mod tests {
                     if rng.random_bool(0.05) {
                         t.tenant = "other".into();
                     }
+                    t.ended_at = rng.random_bool(0.05).then(t0);
                     t.valid_from = t0() + Duration::hours(rng.random_range(0..4));
                     t.valid_to = rng.random_bool(0.4).then(|| t0() + Duration::hours(rng.random_range(2..9)));
                     t.purpose = purposes[rng.random_range(0..purposes.len())].map(String::from);

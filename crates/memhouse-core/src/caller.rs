@@ -18,6 +18,7 @@ use crate::policy::{Approver, HeldTeam, Partition, TypeGate};
 use crate::policy::{
     CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpec, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyTarget, PolicyValidation, RollbackRequest,
 };
+use crate::relations::{Relationship, RelationshipFilter, RelationshipPage, RelationshipRequest, RelationshipsEnded};
 use crate::types::*;
 use serde_json::json;
 use uuid::Uuid;
@@ -390,6 +391,22 @@ impl Caller {
     pub async fn grant_revoke(&self, id: Uuid) -> anyhow::Result<()> {
         self.decide(&AccessRequest::new(Operation::GrantManage)).await?;
         self.engine.grant_revoke(self.tenant(), id, self.who.id()).await
+    }
+
+    /// Record a relationship between a principal or group and a group or subject (ACC-01).
+    pub async fn relationship_create(&self, req: &RelationshipRequest) -> anyhow::Result<Relationship> {
+        self.decide(&AccessRequest::new(Operation::RelationshipManage)).await?;
+        self.engine.relationship_create(self.tenant(), req, self.who.id()).await
+    }
+
+    pub async fn relationships(&self, filter: &RelationshipFilter, ended: bool, limit: usize, cursor: Option<Uuid>) -> anyhow::Result<RelationshipPage> {
+        self.decide(&AccessRequest::new(Operation::RelationshipManage)).await?;
+        self.engine.relationship_list(self.tenant(), filter, ended, limit, cursor).await
+    }
+
+    pub async fn relationship_end(&self, filter: &RelationshipFilter) -> anyhow::Result<RelationshipsEnded> {
+        self.decide(&AccessRequest::new(Operation::RelationshipManage)).await?;
+        self.engine.relationship_end(self.tenant(), filter, self.who.id()).await
     }
 
     pub async fn revise(&self, mut req: ReviseRequest) -> anyhow::Result<RememberResult> {

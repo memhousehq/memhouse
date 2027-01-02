@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
 use memhouse_core::engine::recalls_erased_key;
 use memhouse_core::format::{PolicyLine, RecordLine};
+use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipsEnded, MAX_MEMBERSHIPS, MEMBER};
 use memhouse_core::types::*;
 use memhouse_core::Store;
 use sha2::{Digest, Sha256};
@@ -528,6 +529,30 @@ CREATE TABLE IF NOT EXISTS mh_grant (
 CREATE INDEX IF NOT EXISTS mh_grant_grantee_idx ON mh_grant (tenant, grantee) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS mh_memory_promoted_idx ON mh_memory USING gin ((metadata -> 'promoted_from')) WHERE metadata ? 'promoted_from';
 CREATE INDEX IF NOT EXISTS mh_memory_session_idx ON mh_memory (tenant, subject, scope_session) WHERE scope_session IS NOT NULL;
+"#;
+
+/// v20 (G27): relationships between principals, groups and subjects (ACC-01).
+const SCHEMA_V20_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS mh_relationship (
+  id         uuid PRIMARY KEY,
+  tenant     text NOT NULL,
+  source     text NOT NULL,
+  relation   text NOT NULL,
+  object     text NOT NULL,
+  valid_from timestamptz NOT NULL,
+  valid_to   timestamptz,
+  purpose    text,
+  consent    text,
+  created_by text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  ended_at   timestamptz,
+  changed    bigint NOT NULL,
+  CHECK (valid_to > valid_from)
+);
+CREATE INDEX IF NOT EXISTS mh_relationship_source_idx ON mh_relationship (tenant, source, relation) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_object_idx ON mh_relationship (tenant, object) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_consent_idx ON mh_relationship (tenant, consent) WHERE ended_at IS NULL AND consent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_changed_idx ON mh_relationship (tenant, changed);
 "#;
 
 const SCHEMA_V5_DDL: &str = r#"
@@ -2416,6 +2441,8 @@ impl PgStore {
         sqlx::raw_sql(governance::SCHEMA_V18_HANDOFF).execute(&self.pool).await?;
         // v19 (G39): what a ledger row needs beside its ids.
         sqlx::raw_sql(governance::SCHEMA_V19_DDL).execute(&self.pool).await?;
+        // v20 (G27): relationships between principals and subjects.
+        sqlx::raw_sql(SCHEMA_V20_DDL).execute(&self.pool).await?;
         // Row-level security, where the configuration asks for it (G22).
         self.rls_install().await?;
         for (k, v) in [
@@ -2448,6 +2475,37 @@ impl PgStore {
         *self.embedder_config.lock().unwrap() = Some(config);
         Ok(())
     }
+}
+
+/// The parameters 1 to 6 of every statement on the relationships a filter names.
+const RELATIONSHIP_MATCH: &str = "tenant = $1 AND ($2::uuid IS NULL OR id = $2) AND ($3::text IS NULL OR source = $3) AND ($4::text IS NULL OR relation = $4) \
+     AND ($5::text IS NULL OR object = $5) AND ($6::text IS NULL OR consent = $6)";
+const RELATIONSHIP_CHANGE: &str = "SELECT coalesce(max(changed), 0) FROM mh_relationship WHERE tenant = $1";
+
+/// The tenant's newest change of relationships, with the tenant's changes locked until the
+/// transaction ends: they are numbered in the order they are committed. Taken before the audit
+/// chain's lock.
+async fn relationship_change(tx: &mut sqlx::PgConnection, tenant: &str) -> anyhow::Result<i64> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mh_relationship:' || $1, 0))").bind(tenant).execute(&mut *tx).await?;
+    Ok(sqlx::query_scalar(RELATIONSHIP_CHANGE).bind(tenant).fetch_one(&mut *tx).await?)
+}
+
+fn relationship(r: &sqlx::postgres::PgRow) -> anyhow::Result<Relationship> {
+    Ok(Relationship {
+        id: r.try_get("id")?,
+        tenant: r.try_get("tenant")?,
+        source: r.try_get("source")?,
+        relation: r.try_get("relation")?,
+        object: r.try_get("object")?,
+        valid_from: r.try_get("valid_from")?,
+        valid_to: r.try_get("valid_to")?,
+        purpose: r.try_get("purpose")?,
+        consent: r.try_get("consent")?,
+        created_by: r.try_get("created_by")?,
+        created_at: r.try_get("created_at")?,
+        ended_at: r.try_get("ended_at")?,
+        changed: r.try_get::<i64, _>("changed")? as u64,
+    })
 }
 
 #[async_trait]
@@ -4628,6 +4686,103 @@ impl Store for PgStore {
         self.audit_in(&mut tx, &g.tenant, audit).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn relationship_put(&self, r: &Relationship, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let changed = relationship_change(&mut tx, &r.tenant).await? + 1;
+        sqlx::query(
+            "INSERT INTO mh_relationship (id, tenant, source, relation, object, valid_from, valid_to, purpose, consent, created_by, created_at, ended_at, changed) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+        )
+        .bind(r.id)
+        .bind(&r.tenant)
+        .bind(&r.source)
+        .bind(&r.relation)
+        .bind(&r.object)
+        .bind(r.valid_from)
+        .bind(r.valid_to)
+        .bind(&r.purpose)
+        .bind(&r.consent)
+        .bind(&r.created_by)
+        .bind(r.created_at)
+        .bind(r.ended_at)
+        .bind(changed)
+        .execute(&mut *tx)
+        .await?;
+        let mut audit = audit.clone();
+        audit.detail["changed"] = changed.into();
+        self.audit_in(&mut tx, &r.tenant, &audit).await?;
+        tx.commit().await?;
+        Ok(changed as u64)
+    }
+
+    async fn relationships(&self, tenant: &str, f: &RelationshipFilter, ended: bool, cursor: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Relationship>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT * FROM mh_relationship WHERE {RELATIONSHIP_MATCH} AND ($7 OR ended_at IS NULL) AND ($8::uuid IS NULL OR id < $8) ORDER BY id DESC LIMIT $9"
+        )))
+        .bind(tenant)
+        .bind(f.id)
+        .bind(&f.source)
+        .bind(&f.relation)
+        .bind(&f.object)
+        .bind(&f.consent)
+        .bind(ended)
+        .bind(cursor)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(relationship).collect()
+    }
+
+    async fn relationships_end(&self, tenant: &str, f: &RelationshipFilter, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<RelationshipsEnded> {
+        let mut tx = self.pool.begin().await?;
+        let before = relationship_change(&mut tx, tenant).await?;
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE mh_relationship SET ended_at = now(), changed = $7 WHERE {RELATIONSHIP_MATCH} AND ended_at IS NULL")))
+            .bind(tenant)
+            .bind(f.id)
+            .bind(&f.source)
+            .bind(&f.relation)
+            .bind(&f.object)
+            .bind(&f.consent)
+            .bind(before + 1)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Ok(RelationshipsEnded { ended: 0, changed: before as u64 });
+        }
+        let mut audit = audit.clone();
+        audit.detail["ended"] = n.into();
+        audit.detail["changed"] = (before + 1).into();
+        self.audit_in(&mut tx, tenant, &audit).await?;
+        tx.commit().await?;
+        Ok(RelationshipsEnded { ended: n, changed: before as u64 + 1 })
+    }
+
+    async fn relationships_reaching(&self, tenant: &str, principal: &str, subject: &str, at: DateTime<Utc>) -> anyhow::Result<Vec<Relationship>> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE held(name, depth) AS ( \
+               SELECT $2::text, 0 UNION \
+               SELECT r.object, h.depth + 1 FROM held h JOIN mh_relationship r ON r.tenant = $1 AND r.source = h.name AND r.relation = $5 \
+                 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) WHERE h.depth < $6) \
+             SELECT r.* FROM mh_relationship r WHERE r.tenant = $1 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) \
+               AND r.source IN (SELECT name FROM held) AND (r.relation = $5 OR r.object = $3)",
+        )
+        .bind(tenant)
+        .bind(principal)
+        .bind(subject)
+        .bind(at)
+        .bind(MEMBER)
+        .bind(MAX_MEMBERSHIPS as i32)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(relationship).collect()
+    }
+
+    async fn relationships_changed(&self, tenant: &str) -> anyhow::Result<u64> {
+        let n: i64 = sqlx::query_scalar(RELATIONSHIP_CHANGE).bind(tenant).fetch_one(&self.pool).await?;
+        Ok(n as u64)
     }
 
     async fn promotion_merge(

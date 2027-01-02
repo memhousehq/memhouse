@@ -343,6 +343,28 @@ pub async fn seed(store: &dyn Store) -> anyhow::Result<Seeded> {
     store.grant_put(&revoked, &audit("grant.create", None)).await?;
     store.grant_revoke(TENANT, revoked.id, &audit("grant.revoke", None)).await?;
 
+    // Relationships between principals and subjects (one ended).
+    for (relation, object, consent) in [("member", "team:1", None), ("treats", "user:ana", Some("consent-1"))] {
+        let r = memhouse_core::relations::Relationship {
+            id: Uuid::now_v7(),
+            tenant: TENANT.into(),
+            source: "agent-1".into(),
+            relation: relation.into(),
+            object: object.into(),
+            valid_from: t(70),
+            valid_to: Some(now + Duration::days(7)),
+            purpose: consent.map(|_| "referral".into()),
+            consent: consent.map(String::from),
+            created_by: "admin-1".into(),
+            created_at: t(70),
+            ended_at: None,
+            changed: 0,
+        };
+        store.relationship_put(&r, &audit("relationship.create", None)).await?;
+    }
+    let withdrawn = memhouse_core::relations::RelationshipFilter { consent: Some("consent-1".into()), ..Default::default() };
+    store.relationships_end(TENANT, &withdrawn, &audit("relationship.end", None)).await?;
+
     // Evaluation suites and runs.
     store
         .eval_suite_put(&StoredSuite {

@@ -56,6 +56,131 @@ async fn store_status(store: &dyn Store, tenant: &str, id: Uuid) -> anyhow::Resu
 
 /// The store contract. Give the kit a **fresh, empty store** (a test database): it migrates it
 /// for a 64-dimension stand-in embedder and writes into tenants of its own.
+/// ACC-01: see the check `relationships_decide_alike`.
+async fn relationships(store: &Arc<dyn Store>, tenant: &str) -> anyhow::Result<Option<String>> {
+    use memhouse_core::relations::{evaluate, Ask, Relations, Relationship, RelationshipFilter, Right, MAX_MEMBERSHIPS, MEMBER};
+    let tenant = format!("{tenant}-relationships");
+    let t0 = chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap_or_default();
+    let hours = |h: u64| t0 + chrono::Duration::hours(h as i64);
+    let audit = |action: &str| memhouse_core::intake::AuditEntry { actor: "kit".into(), action: action.into(), subject: None, memory_id: None, detail: serde_json::json!({}) };
+    let tuple = |tenant: &str, source: String, relation: &str, object: String| Relationship {
+        id: Uuid::now_v7(),
+        tenant: tenant.into(),
+        source,
+        relation: relation.into(),
+        object,
+        valid_from: t0,
+        valid_to: None,
+        purpose: None,
+        consent: None,
+        created_by: "kit".into(),
+        created_at: t0,
+        ended_at: None,
+        changed: 0,
+    };
+    // Fixed cases that look like chance: every run is the same.
+    let mut state = 27u64;
+    let mut pick = |n: u64| {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut all = vec![];
+    for n in 0..90u64 {
+        let source = if pick(2) == 0 { format!("user:{}", pick(6)) } else { format!("team:{}", pick(8)) };
+        let mut r = if pick(3) > 0 {
+            tuple(&tenant, source, MEMBER, format!("team:{}", pick(8)))
+        } else {
+            tuple(&tenant, source, ["treats", "reviews"][pick(2) as usize], format!("kit:{}", pick(4)))
+        };
+        r.valid_from = hours(pick(4));
+        r.valid_to = (pick(2) == 0).then(|| r.valid_from + chrono::Duration::hours(1 + pick(5) as i64));
+        r.purpose = (pick(4) == 0).then(|| "referral".to_string());
+        r.consent = (n % 9 == 0).then(|| "consent:1".to_string());
+        all.push(r);
+    }
+    // A chain as long as one may be, and one that is a membership longer.
+    for (who, length) in [("user:far", MAX_MEMBERSHIPS), ("user:too-far", MAX_MEMBERSHIPS + 1)] {
+        let mut at = who.to_string();
+        for n in 1..=length {
+            let group = format!("{who}/{n}");
+            all.push(tuple(&tenant, at, MEMBER, group.clone()));
+            at = group;
+        }
+        all.push(tuple(&tenant, at, "treats", "kit:0".into()));
+    }
+    let mut puts = vec![];
+    for r in &all {
+        let (store, r, audit) = (store.clone(), r.clone(), audit("relationship.create"));
+        puts.push(tokio::spawn(async move { store.relationship_put(&r, &audit).await }));
+    }
+    let mut numbers = vec![];
+    for (r, p) in all.iter_mut().zip(puts) {
+        r.changed = p.await??;
+        numbers.push(r.changed);
+    }
+    numbers.sort_unstable();
+    let numbered = numbers.iter().copied().eq(1..=all.len() as u64) && store.relationships_changed(&tenant).await? == all.len() as u64;
+    let other = tuple(&format!("{tenant}-other"), "user:stranger".into(), "treats", "kit:0".into());
+    let others_first = store.relationship_put(&other, &audit("relationship.create")).await?;
+
+    let relations = Relations([("treats".to_string(), Right::Write), ("reviews".to_string(), Right::Read)].into());
+    let (mut wrong, mut allowed, mut asked) = (vec![], 0, 0);
+    let who: Vec<String> = (0..6).map(|n| format!("user:{n}")).chain(["user:far", "user:too-far", "user:stranger"].map(String::from)).collect();
+    for round in 0..2 {
+        for principal in &who {
+            for subject in (0..4).map(|n| format!("kit:{n}")) {
+                for at in (0..10).step_by(3).map(hours) {
+                    let found = store.relationships_reaching(&tenant, principal, &subject, at).await?;
+                    for (right, purpose) in [(Right::Read, None), (Right::Write, None), (Right::Read, Some("referral"))] {
+                        let ask = Ask { tenant: &tenant, principal, subject: &subject, right, purpose, at };
+                        let (got, expected) = (evaluate(&found, &relations, &ask), evaluate(&all, &relations, &ask));
+                        asked += 1;
+                        allowed += usize::from(expected.is_some());
+                        if got != expected {
+                            wrong.push(format!("round {round}: {ask:?}: {got:?}, not {expected:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        if round == 0 {
+            // The withdrawal of a consent: every relationship that names it, as one change.
+            let withdrawn = RelationshipFilter { consent: Some("consent:1".into()), ..Default::default() };
+            let before = all.len() as u64;
+            let (one, two) =
+                (store.relationships_end(&tenant, &withdrawn, &audit("relationship.end")).await?, store.relationships_end(&tenant, &withdrawn, &audit("relationship.end")).await?);
+            if (one.ended, one.changed, two.ended, two.changed) != (10, before + 1, 0, before + 1) {
+                wrong.push(format!("the consent's end: {one:?}, then {two:?}"));
+            }
+            for r in all.iter_mut().filter(|r| r.consent.is_some()) {
+                r.ended_at = Some(t0);
+            }
+        }
+    }
+    let active = store.relationships(&tenant, &Default::default(), false, None, 1000).await?;
+    let every = store.relationships(&tenant, &Default::default(), true, None, 1000).await?;
+    let page = store.relationships(&tenant, &Default::default(), true, every.get(4).map(|r| r.id), 5).await?;
+    let listed = every.len() == all.len()
+        && active.len() == all.len() - 10
+        && active.iter().all(|r| r.ended_at.is_none())
+        && every.windows(2).all(|w| w[0].id > w[1].id)
+        && page == every[5..10]
+        && every.iter().filter(|r| r.ended_at.is_some()).all(|r| r.changed == all.len() as u64 + 1);
+    let whole = every.iter().all(|r| all.iter().any(|a| a.id == r.id && (r.ended_at.is_some() || a == r)));
+    let events = store.audit_log(&tenant, 1000).await?;
+    let ends: Vec<_> = events.iter().filter(|e| e.action == "relationship.end").map(|e| (e.detail["ended"].as_u64(), e.detail["changed"].as_u64())).collect();
+    let audited =
+        events.iter().filter(|e| e.action == "relationship.create" && e.detail["changed"].is_u64()).count() == all.len() && ends == [(Some(10), Some(all.len() as u64 + 1))];
+    let ok = wrong.is_empty() && numbered && others_first == 1 && listed && whole && audited && allowed * 20 > asked;
+    wrong.truncate(3);
+    Ok(unless(ok, || {
+        format!(
+            "{allowed} of {asked} allowed; numbered: {numbered}, the other tenant's first: {others_first}, listed: {listed}, as stored: {whole}, audited: {audited}; {}",
+            wrong.join("; ")
+        )
+    }))
+}
+
 pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
     let embedder = Arc::new(HashEmbedder::new(DIM));
     let mut r = Report::new("store", "store under test");
@@ -1366,6 +1491,11 @@ pub async fn run_store_kit(store: Arc<dyn Store>) -> Report {
             }))
         }
         .await,
+    );
+    r.outcome(
+        "relationships_decide_alike",
+        "the relationships a store returns for one principal and one subject lead to the decision that all of them lead to; changes sent at once are numbered one after the other; ended ones, and another tenant's, are not returned; what matches is ended as one audited change",
+        relationships(&store, &tenant).await,
     );
     r.outcome(
         "limits_of_each_search",

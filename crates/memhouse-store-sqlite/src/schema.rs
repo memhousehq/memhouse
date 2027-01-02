@@ -367,6 +367,28 @@ CREATE TABLE IF NOT EXISTS mh_grant (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mh_grant_grantee_idx ON mh_grant (tenant, grantee) WHERE revoked_at IS NULL;
 
+-- Relationships between principals, groups and subjects (G27, ACC-01).
+CREATE TABLE IF NOT EXISTS mh_relationship (
+  id         TEXT PRIMARY KEY,
+  tenant     TEXT NOT NULL,
+  source     TEXT NOT NULL,
+  relation   TEXT NOT NULL,
+  object     TEXT NOT NULL,
+  valid_from INTEGER NOT NULL,
+  valid_to   INTEGER,
+  purpose    TEXT,
+  consent    TEXT,
+  created_by TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  ended_at   INTEGER,
+  changed    INTEGER NOT NULL,
+  CHECK (valid_to IS NULL OR valid_to > valid_from)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS mh_relationship_source_idx ON mh_relationship (tenant, source, relation) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_object_idx ON mh_relationship (tenant, object) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_consent_idx ON mh_relationship (tenant, consent) WHERE ended_at IS NULL AND consent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mh_relationship_changed_idx ON mh_relationship (tenant, changed);
+
 CREATE TABLE IF NOT EXISTS mh_eval_suite (
   tenant     TEXT NOT NULL,
   name       TEXT NOT NULL,

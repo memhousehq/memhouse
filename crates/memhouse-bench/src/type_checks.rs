@@ -8,6 +8,8 @@
 //! - `scope_inheritance`: scopes inherit broadest to narrowest and a preference resolves user
 //!   over team over org (MEM-04);
 //! - `promotion`: 100 promotions, each linked to its sources and audited (MEM-05);
+//! - `relationships`: recording and ending relationships is an administrator's, audited, and
+//!   writes no memory record (ACC-01, ACC-02);
 //! - `agent_grants`: another agent's memory is read only with a grant (INT-06);
 //! - `partitions`: notes land in the partition of the subject they are about and a clinician's
 //!   own preferences and procedures in the clinician's, with the author recorded (ACC-10).
@@ -19,6 +21,7 @@ use memhouse_core::config::Admission;
 use memhouse_core::error::{code_of, ErrorCode};
 use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
 use memhouse_core::policy::parse_spec;
+use memhouse_core::relations::{RelationshipFilter, RelationshipRequest};
 use memhouse_core::types::*;
 use memhouse_core::Engine;
 use serde_json::json;
@@ -44,6 +47,11 @@ pub(crate) async fn run(engine: &Engine) -> Vec<Check> {
         ("scope_inheritance", "MEM-04", "Scopes inherit broadest to narrowest; of conflicting preferences the most specific applicable one wins in every case"),
         ("promotion", "MEM-05", "Every promoted record links to its source records and has an audit entry; promotion never bypasses the target type's gate"),
         ("agent_grants", "INT-06", "An agent reads another agent's memory only with an explicit grant, for the subjects and kinds it names, until it is revoked"),
+        (
+            "relationships",
+            "ACC-01 / ACC-02 (G27)",
+            "Recording and ending relationships between principals and subjects needs its own permission, stays in the tenant, is audited, and writes no memory record",
+        ),
         (
             "partitions",
             "ACC-10",
@@ -90,7 +98,7 @@ async fn sharing_suites(base: &Engine) -> anyhow::Result<Vec<Outcome>> {
     let out = async {
         let e = stub_engine(base, &scratch.url, "stub:t", 64, "", true).await?;
         let db = scratch.db().await?;
-        let out = vec![agent_grants(&e).await, partitions(&e, &db).await];
+        let out = vec![agent_grants(&e).await, relationships(&e).await, partitions(&e, &db).await];
         db.close().await;
         Ok::<_, anyhow::Error>(out)
     }
@@ -1053,6 +1061,70 @@ async fn promotion(e: &Engine, db: &Db) -> Outcome {
         format!("{n} promotions: {linked} linked to their sources, {audited} audited"),
         "working to semantic and episodic, episodic to semantic, semantic to procedural; refused into working memory, across subjects and for unseen sources",
     ))
+}
+
+/// ACC-01, ACC-02: 100 relationships are recorded and ended while the memory stays as it is.
+async fn relationships(e: &Engine) -> Outcome {
+    let mut s = Suite::default();
+    let a = who(e, "agent:a", PrincipalKind::Agent, |_| {}).await?;
+    let root = admin(e);
+    let subj = "customer:related";
+    a.remember(write(subj, &format!("Relatedmarker fact: {}", words("related", 1)), MemoryKind::Semantic)).await?;
+    let memory = || async { Ok::<_, anyhow::Error>(serde_json::to_string(&e.store.export_records(TENANT, None, None, 10_000).await?)?) };
+    let before = memory().await?;
+    let ask = |source: &str, relation: &str, object: &str| RelationshipRequest { source: source.into(), relation: relation.into(), object: object.into(), ..Default::default() };
+
+    let refused = [
+        a.relationship_create(&ask("agent:a", "treats", subj)).await.map(|_| ()),
+        a.relationships(&Default::default(), false, 10, None).await.map(|_| ()),
+        a.relationship_end(&RelationshipFilter { source: Some("agent:a".into()), ..Default::default() }).await.map(|_| ()),
+    ];
+    s.case("an agent can't record, read or end one", refused.iter().all(|r| r.as_ref().is_err_and(|e| is(e, ErrorCode::Forbidden))), || format!("{refused:?}"));
+    let now = chrono::Utc::now();
+    let bad = [
+        ask("", "treats", subj),
+        ask("user:*", "treats", subj),
+        ask("user:ana", "Treats", subj),
+        ask("team:1", "member", "team:1"),
+        ask("user:ana", "treats", " customer:1"),
+        RelationshipRequest { valid_from: Some(now), valid_to: Some(now), ..ask("user:ana", "treats", subj) },
+        RelationshipRequest { purpose: Some(String::new()), ..ask("user:ana", "treats", subj) },
+    ];
+    for (n, req) in bad.iter().enumerate() {
+        let r = root.relationship_create(req).await;
+        s.case("a malformed one is refused", r.as_ref().is_err_and(|e| is(e, ErrorCode::InvalidRequest)), || format!("case {n}: {r:?}"));
+    }
+    let blanket = root.relationship_end(&RelationshipFilter { relation: Some("treats".into()), ..Default::default() }).await;
+    s.case("a relation alone ends nothing", blanket.as_ref().is_err_and(|e| is(e, ErrorCode::InvalidRequest)), || format!("{blanket:?}"));
+
+    let first = e.store.relationships_changed(TENANT).await?;
+    for n in 0..100 {
+        let mut req = ask(&format!("user:{n}"), if n % 2 == 0 { "member" } else { "treats" }, if n % 2 == 0 { "team:red" } else { subj });
+        req.consent = (n % 5 == 0).then(|| "consent:7".to_string());
+        root.relationship_create(&req).await?;
+    }
+    let elsewhere = e.relationship_create("another-tenant", &RelationshipRequest { consent: Some("consent:7".into()), ..ask("user:1", "treats", subj) }, "bench").await?;
+    let withdrawn = root.relationship_end(&RelationshipFilter { consent: Some("consent:7".into()), ..Default::default() }).await?;
+    s.case("a withdrawn consent ends what rests on it", withdrawn.ended == 20 && withdrawn.changed == first + 101, || format!("{withdrawn:?}"));
+    let theirs = e.store.relationships("another-tenant", &Default::default(), false, None, 10).await?;
+    s.case("another tenant's are not touched or listed", theirs == [elsewhere], || format!("{theirs:?}"));
+    let (mut seen, mut cursor) = (vec![], None);
+    loop {
+        let page = root.relationships(&Default::default(), true, 30, cursor).await?;
+        seen.extend(page.relationships);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    s.case("all are listed, page by page", seen.len() == 100 && seen.iter().filter(|r| r.ended_at.is_some()).count() == 20, || format!("{} listed", seen.len()));
+    let audit = e.store.audit_log(TENANT, 1000).await?;
+    let logged = |action: &str| audit.iter().filter(|ev| ev.action == action).count();
+    s.case("every change is audited", logged("relationship.create") == 100 && logged("relationship.end") == 1, || {
+        format!("{} creations, {} ends", logged("relationship.create"), logged("relationship.end"))
+    });
+    s.case("no memory record is written", memory().await? == before, || "a change of relationships changed a memory record".into());
+    Ok(s.outcome("cases", "recorded and ended by an administrator only, audited, without a write to a memory record"))
 }
 
 /// INT-06: agent A writes, agent B recalls with and without a grant.

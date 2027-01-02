@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 132 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 133 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -4484,10 +4484,28 @@ hosted checks; what changed:
   **SCALE-04**, **GOV-02**, **GOV-14**, **TR-AZ-01**, **TR-AZ-02**, **TR-AZ-03**, **TR-AZ-04**,
   **TR-GW-04**, **TR-RQ-04**.
 - **Deliverables:**
-  - [ ] relationship store and change stream; `RebacAuthorizer`
-  - [ ] differential test: the engine's decisions equal a brute-force reference on 10 million generated cases
+  - [x] relationship store (split from the line below on 2 January 2027)
+  - [ ] ~~relationship store and~~ change stream; `RebacAuthorizer`
+  - [ ] differential test: the engine's decisions equal a brute-force reference on 10 million generated cases (the evaluator's do, 2 January 2027; open: the same through the authorizer)
 - **Done when:** a revocation probe sees denial within 5 s p99; authorization p95 ≤ 10 ms; the guard passes with ReBAC on.
 - **Guard:** T1. **Depends on:** G26.
+- **Progress (2027-01-02):** started while G26 waits for its paid runs (decided by the user that day).
+  The [relationships](api.md#relationships) are stored on both databases (`mh_relationship`, schema 20) and
+  kept through `/v1/relationships` (API 1.19, preview; permission `relationship:manage`); no request is
+  decided by them yet.
+  - A tuple is never changed, only ended. `member` puts a principal or a group into a group and gives
+    nothing; what another relation gives is for the authorizer's configuration to name, and a relation
+    it doesn't name gives nothing. A chain has at most 8 memberships.
+  - `memhouse_core::relations::evaluate` decides and returns the chain of tuples (TR-AZ-04). It is the
+    only evaluator: a store returns the tuples that can matter, so Postgres and Lite decide alike
+    (`relationships_decide_alike` in the store kit). It agrees with a second, naive evaluator on 10
+    million generated cases
+    (`MEMHOUSE_REBAC_CASES=10000000 cargo test --release -p memhouse-core relations`: 19 s;
+    20,000 cases in every test run).
+  - Each change of a tenant has a number, given in the order of the commits, which the change stream
+    and the consistency token will use (TR-AZ-03).
+  - Governance: 133 checks (Lite 127 applicable), one new: `relationships` (ACC-02: no memory record
+    is written).
 
 #### G28 — Access Policy Decision Register
 

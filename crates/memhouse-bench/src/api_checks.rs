@@ -451,6 +451,21 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
     expect(rv.status == 200 && rv.body["revoked"] == gr.body["id"], format!("revoke: {} {}", rv.status, rv.body));
     let rv = api.call("DELETE", "/v1/grants/{id}", &format!("/v1/grants/{grant_id}"), None, &[]).await?;
     expect(rv.status == 404, format!("revoke twice: {}", rv.status));
+    // Relationships between principals and subjects (G27, API 1.19).
+    let rel =
+        api.post("/v1/relationships", json!({"source": "user:gov-api", "relation": "treats", "object": "customer:gov-api", "purpose": "referral", "consent": "gov-api-1"})).await?;
+    let as_asked = |r: &serde_json::Value| r["source"] == "user:gov-api" && r["relation"] == "treats" && r["object"] == "customer:gov-api" && r["consent"] == "gov-api-1";
+    expect(rel.status == 200 && as_asked(&rel.body) && rel.body["purpose"] == "referral" && rel.body["changed"].is_u64(), format!("relationship: {} {}", rel.status, rel.body));
+    let listed = api.call("GET", "/v1/relationships", "/v1/relationships?source=user%3Agov-api&limit=5", None, &[]).await?;
+    let found = |v: &serde_json::Value| v["relationships"].as_array().is_some_and(|a| a.iter().any(|r| r["id"] == rel.body["id"] && as_asked(r)));
+    expect(listed.status == 200 && found(&listed.body), format!("relationships: {} {}", listed.status, listed.body));
+    let ended = api.post("/v1/relationships/end", json!({"consent": "gov-api-1"})).await?;
+    expect(ended.status == 200 && ended.body["ended"] == 1, format!("end: {} {}", ended.status, ended.body));
+    let gone = api.call("GET", "/v1/relationships", "/v1/relationships?source=user%3Agov-api", None, &[]).await?;
+    let kept = api.call("GET", "/v1/relationships", "/v1/relationships?source=user%3Agov-api&include_ended=true", None, &[]).await?;
+    expect(!found(&gone.body) && found(&kept.body), format!("after the end: {}, ended ones included: {}", gone.body, kept.body));
+    let bad = api.post("/v1/relationships/end", json!({"relation": "treats"})).await?;
+    expect(bad.status == 400, format!("end by a relation alone: {}", bad.status));
     // The admin console (G20, API 1.10): the session, the review queue, principals and keys,
     // evaluation and the profile advisor. Their rules are checked in `console_checks`.
     let login = api.call("POST", "/v1/session", "/v1/session", None, &[]).await?;

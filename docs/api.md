@@ -20,13 +20,13 @@ flowchart LR
     E --> R[Hybrid recall] --> P
 ```
 
-This is **API v1**, version `1.18.0` (1.1 added principals, agent tokens, review and labels; 1.2
+This is **API v1**, version `1.19.0` (1.1 added principals, agent tokens, review and labels; 1.2
 added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipeline: `wait`,
 `include_candidates`, exact recall, `degraded` and the `unavailable` code; 1.5 memory types:
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server; 1.19 as preview [relationships](#relationships): `GET` and `POST /v1/relationships`, `POST /v1/relationships/end` and the `relationship:manage` permission). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -43,6 +43,7 @@ run to run.
 - [Reading records](#reading-records): get, list
 - [Labels and review](#labels-and-review): relabel, the review queue, commit or reject a candidate, rephrase and approve
 - [Memory types](#memory-types): promote, preferences by scope, grants between agents
+- [Relationships](#relationships): who stands in which relation to which subject
 - [Code](#code): memories linked to files, staleness, file-touched recall, revalidation
 - [Identity](#identity): who am I, agent tokens, the console session, principals and keys
 - [Policies](#policies): validate, propose, diff, approve, roll back; [templates](#templates): list, install, upgrade, roll back
@@ -82,7 +83,7 @@ agent token opens none. A refused credential gets `401` with the reason
 the permission (`memory:read` for recall, get and list; `memory:write` for remember, revise and
 ingest; `memory:forget`; `memory:erase` for forgetting a subject, source, someone else's records
 or the tenant; `memory:label`; `memory:review`; `token:issue`; `ops:read`; `audit:read`; the
-`policy:*` permissions; `grant:manage`; `principal:manage`). The
+`policy:*` permissions; `grant:manage`; `relationship:manage`; `principal:manage`). The
 subject must match the principal's subjects, and the kinds and labels must be allowed. A refusal
 is `403 forbidden` with the rule that refused it, audited as `access.denied`. A record the caller
 may not see answers `404`. See [governance.md](governance.md#access-control) for the full rules.
@@ -912,6 +913,40 @@ A grant lets `grantee` read (recall, get, list, preferences) the records scoped 
 or promote them. `grant:manage` is a permission of admins.
 
 ---
+
+## Relationships
+
+API 1.19, preview. A relationship says that a principal, or a group of principals, stands in a
+relation to a subject. **No request is decided by relationships yet**: until the authorizer that
+reads them is there, access stays with the [roles and subject patterns](#conventions) of a
+principal, and these routes only keep the record.
+
+| Call | Needs | Returns |
+|---|---|---|
+| `POST /v1/relationships` `{"source", "relation", "object", "valid_from"?, "valid_to"?, "purpose"?, "consent"?}` | `relationship:manage` | the `Relationship`, with its `id` |
+| `GET /v1/relationships?id=&source=&relation=&object=&consent=&include_ended=&limit=&cursor=` | `relationship:manage` | `{"relationships": [...], "next_cursor"?}`, newest first |
+| `POST /v1/relationships/end` `{"id"?, "source"?, "relation"?, "object"?, "consent"?}` | `relationship:manage` | `{"ended", "changed"}`; `400` if none of `id`, `source`, `object` and `consent` is given |
+
+There are two sorts:
+
+- **`member`** puts a principal or a group into a group: `user:ana` is a member of `team:red`, and
+  `team:red` of `ward:3`. Groups are names; they are not created anywhere else. A membership gives
+  nothing by itself. A chain may have 8 of them.
+- **Every other relation** (`treats`, `reviews`: lower-case letters, digits and `_`) leads from a
+  principal or a group to a subject.
+
+A relationship holds from `valid_from` (now, if absent) until just before `valid_to`. With a
+`purpose` it holds only for a request made for that purpose, and `consent` names the consent it rests
+on: when the consent is withdrawn, `POST /v1/relationships/end` with that `consent` ends everything
+that rests on it. Relationships are never changed, only ended, and ended ones stay listed with
+`include_ended`. Recording the same one twice makes two, and ending one of them by its `id` leaves
+the other: end by `source`, `relation` and `object` to be sure.
+
+`changed` numbers a tenant's changes of relationships, in the order in which they were made. Both
+changes are audited (`relationship.create`, `relationship.end`), and neither writes a memory record.
+`relationship:manage` is a permission of admins. An API key carries the permissions it was made with:
+for these routes, [make a new one](#principals-and-keys). Relationships are erased with their tenant.
+Erasing a subject does not end its relationships; end them by `object`.
 
 ## Code
 

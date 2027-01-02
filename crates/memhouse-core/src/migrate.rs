@@ -164,6 +164,27 @@ pub const TABLES: &[Table] = &[
         key: &["id"],
         serial: false,
     },
+    // Relationships between principals and subjects (G27), ended ones included.
+    Table {
+        name: "relationship",
+        cols: &[
+            ("id", Uuid),
+            ("tenant", Text),
+            ("source", Text),
+            ("relation", Text),
+            ("object", Text),
+            ("valid_from", Time),
+            ("valid_to", Time),
+            ("purpose", Text),
+            ("consent", Text),
+            ("created_by", Text),
+            ("created_at", Time),
+            ("ended_at", Time),
+            ("changed", Int),
+        ],
+        key: &["id"],
+        serial: false,
+    },
     Table {
         name: "eval_suite",
         cols: &[("tenant", Text), ("name", Text), ("hash", Text), ("suite", Json), ("created_by", Text), ("created_at", Time)],

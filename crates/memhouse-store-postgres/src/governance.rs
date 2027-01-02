@@ -1286,6 +1286,7 @@ impl PgStore {
             "mh_intake",
             "mh_link",
             "mh_grant",
+            "mh_relationship",
             "mh_eval_suite",
             "mh_eval_run",
             "mh_request_key",

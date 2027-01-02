@@ -23,6 +23,7 @@ use memhouse_core::caller::Caller;
 use memhouse_core::error::{self, ErrorBody, ErrorCode};
 use memhouse_core::identity::Identity;
 use memhouse_core::policy::{CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation, RollbackRequest};
+use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipPage, RelationshipRequest, RelationshipsEnded};
 use memhouse_core::types::*;
 use memhouse_core::{Config, Engine, Store};
 use memhouse_store_postgres::PgStore;
@@ -374,6 +375,8 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/subjects/{subject}/preferences", get(preferences))
         .route("/v1/grants", get(grants).post(grant_create))
         .route("/v1/grants/{id}", axum::routing::delete(grant_revoke))
+        .route("/v1/relationships", get(relationships).post(relationship_create))
+        .route("/v1/relationships/end", post(relationship_end))
         .route("/v1/tokens", post(issue_token))
         .route("/v1/whoami", get(whoami))
         // The admin console (G20): sessions, the review queue, principals and keys,
@@ -676,6 +679,31 @@ async fn grant_create(Who(c): Who, Body(req): Body<GrantRequest>) -> ApiResult<G
 async fn grant_revoke(Who(c): Who, PathParam(id): PathParam<Uuid>) -> ApiResult<openapi::GrantRevoked> {
     c.grant_revoke(id).await?;
     Ok(Json(openapi::GrantRevoked { revoked: id }))
+}
+
+#[derive(Deserialize)]
+struct RelationshipParams {
+    id: Option<Uuid>,
+    source: Option<String>,
+    relation: Option<String>,
+    object: Option<String>,
+    consent: Option<String>,
+    include_ended: Option<bool>,
+    limit: Option<usize>,
+    cursor: Option<Uuid>,
+}
+
+async fn relationships(Who(c): Who, QueryParams(p): QueryParams<RelationshipParams>) -> ApiResult<RelationshipPage> {
+    let filter = RelationshipFilter { id: p.id, source: p.source, relation: p.relation, object: p.object, consent: p.consent };
+    Ok(Json(c.relationships(&filter, p.include_ended.unwrap_or(false), p.limit.unwrap_or(50), p.cursor).await?))
+}
+
+async fn relationship_create(Who(c): Who, Body(req): Body<RelationshipRequest>) -> ApiResult<Relationship> {
+    Ok(Json(c.relationship_create(&req).await?))
+}
+
+async fn relationship_end(Who(c): Who, Body(filter): Body<RelationshipFilter>) -> ApiResult<RelationshipsEnded> {
+    Ok(Json(c.relationship_end(&filter).await?))
 }
 
 async fn relabel(Who(c): Who, Body(req): Body<RelabelRequest>) -> ApiResult<Memory> {

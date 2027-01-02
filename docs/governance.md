@@ -702,7 +702,7 @@ flowchart LR
 **Keys.** `memhouse key create <principal>` prints a key once; only a hash of its secret is
 stored. A key carries permissions (`memory:read`, `memory:write`, `memory:forget`,
 `memory:erase`, `memory:label`, `memory:review`, `token:issue`, `ops:read`, `audit:read`,
-`policy:read`, `policy:propose`, `policy:approve`, `grant:manage`, `principal:manage`) within
+`policy:read`, `policy:propose`, `policy:approve`, `grant:manage`, `relationship:manage`, `principal:manage`) within
 what the principal's kind allows. A key without permissions is refused everywhere. `memhouse key
 rotate` issues a replacement and lets the old key work for a grace period; `memhouse key revoke`
 ends it. Revocations and disabled principals take effect within 5 seconds.
@@ -866,7 +866,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-132 checks pass on the current release on Postgres; on the Lite profile 126 apply and pass, and 6
+133 checks pass on the current release on Postgres; on the Lite profile 127 apply and pass, and 6
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -905,6 +905,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `scope_inheritance` | 20 preferences set at org, team and user level in every order resolve to the most specific one for every reader; readers inherit broader scopes only; no deduplication across scopes |
 | `promotion` | 100 promotions each link to their sources and have an audit entry; promotion into working memory, across subjects or of unseen records is refused; the target type's gate still applies |
 | `agent_grants` | an agent reads another agent's memory only with a grant covering the subject and kind, read-only, until revoked or expired |
+| `relationships` | recording, listing and ending [relationships](api.md#relationships) between principals and subjects needs `relationship:manage`, stays within the tenant and is audited; 100 recorded and 20 ended ones leave every memory record as it was |
 | `ranking_weights` | on a controlled set, changing the relevance, recency, confidence or validity weight in the policy changes the order as specified (HYB-05) |
 | `packing_dedup` | over a corpus seeded with duplicates, no two returned memories reach the configured cosine or text-overlap threshold, and the freed places are filled (ECON-03) |
 | `token_budget` | 500 recalls with budgets from 200 to 8,000 tokens: none over its budget, in the hits or in the plain, markdown or xml block (PERF-06) |
@@ -1013,7 +1014,8 @@ reviewers don't have to find them:
 
 - **Access is by role and attributes, not relationships.** A principal may use the subjects its
   patterns match. Relationship-based access (who is this clinician's patient, ACC-01..ACC-06,
-  D-01..D-07) arrives in G27, behind the same `Authorizer` seam.
+  D-01..D-07) arrives in G27, behind the same `Authorizer` seam. The [relationships](api.md#relationships)
+  themselves can be recorded already; no request is decided by them yet.
 - **Context providers are tested against mock accounts only.** The connectors for HubSpot,
   Zendesk, Salesforce and Shopify were written from the vendors' public API documentation and
   have not been run against real accounts. The controls around them (principal, gate, erasure,
