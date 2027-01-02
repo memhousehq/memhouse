@@ -1546,9 +1546,8 @@ impl Store for SqliteStore {
              SELECT r.* FROM groups g CROSS JOIN mh_relationship r INDEXED BY mh_relationship_source_idx \
                ON r.tenant = ?1 AND r.source = g.name AND r.relation = ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
              UNION ALL \
-             SELECT r.* FROM mh_relationship r INDEXED BY mh_relationship_object_idx \
-               WHERE r.tenant = ?1 AND r.object = ?3 AND r.relation <> ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
-                 AND r.source IN (SELECT name FROM groups)",
+             SELECT r.* FROM groups g CROSS JOIN mh_relationship r INDEXED BY mh_relationship_pair_idx \
+               ON r.tenant = ?1 AND r.source = g.name AND r.object = ?3 AND r.relation <> ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4)",
             params![tenant, principal, subject, us(when), MEMBER, MAX_MEMBERSHIPS as i64],
             relationship,
         )
