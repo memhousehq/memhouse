@@ -553,6 +553,7 @@ CREATE INDEX IF NOT EXISTS mh_relationship_source_idx ON mh_relationship (tenant
 CREATE INDEX IF NOT EXISTS mh_relationship_object_idx ON mh_relationship (tenant, object) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS mh_relationship_consent_idx ON mh_relationship (tenant, consent) WHERE ended_at IS NULL AND consent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mh_relationship_changed_idx ON mh_relationship (tenant, changed);
+CREATE INDEX IF NOT EXISTS mh_relationship_page_idx ON mh_relationship (tenant, id);
 "#;
 
 const SCHEMA_V5_DDL: &str = r#"
@@ -2478,9 +2479,25 @@ impl PgStore {
 }
 
 /// The parameters 1 to 6 of every statement on the relationships a filter names.
-const RELATIONSHIP_MATCH: &str = "tenant = $1 AND ($2::uuid IS NULL OR id = $2) AND ($3::text IS NULL OR source = $3) AND ($4::text IS NULL OR relation = $4) \
-     AND ($5::text IS NULL OR object = $5) AND ($6::text IS NULL OR consent = $6)";
 const RELATIONSHIP_CHANGE: &str = "SELECT coalesce(max(changed), 0) FROM mh_relationship WHERE tenant = $1";
+
+/// Only the named fields, so that an index can serve them: `? IS NULL OR …` reads every
+/// relationship of the tenant.
+fn relationship_match(f: &RelationshipFilter) -> String {
+    let mut sql = "tenant = $1".to_string();
+    for (named, one) in [
+        (f.id.is_some(), " AND id = $2"),
+        (f.source.is_some(), " AND source = $3"),
+        (f.relation.is_some(), " AND relation = $4"),
+        (f.object.is_some(), " AND object = $5"),
+        (f.consent.is_some(), " AND consent = $6"),
+    ] {
+        if named {
+            sql.push_str(one);
+        }
+    }
+    sql
+}
 
 /// The tenant's newest change of relationships, with the tenant's changes locked until the
 /// transaction ends: they are numbered in the order they are committed. Taken before the audit
@@ -4690,6 +4707,9 @@ impl Store for PgStore {
 
     async fn relationship_put(&self, r: &Relationship, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
+        // As every other write of the tenant: an erasure of the tenant waits for this one and
+        // removes it, or this one comes after it.
+        sqlx::query(governance::TENANT_ERASE_SHARED).bind(&r.tenant).execute(&mut *tx).await?;
         let changed = relationship_change(&mut tx, &r.tenant).await? + 1;
         sqlx::query(
             "INSERT INTO mh_relationship (id, tenant, source, relation, object, valid_from, valid_to, purpose, consent, created_by, created_at, ended_at, changed) \
@@ -4719,7 +4739,10 @@ impl Store for PgStore {
 
     async fn relationships(&self, tenant: &str, f: &RelationshipFilter, ended: bool, cursor: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Relationship>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT * FROM mh_relationship WHERE {RELATIONSHIP_MATCH} AND ($7 OR ended_at IS NULL) AND ($8::uuid IS NULL OR id < $8) ORDER BY id DESC LIMIT $9"
+            "SELECT * FROM mh_relationship WHERE {}{}{} ORDER BY id DESC LIMIT $8",
+            relationship_match(f),
+            if ended { "" } else { " AND ended_at IS NULL" },
+            if cursor.is_some() { " AND id < $7" } else { "" }
         )))
         .bind(tenant)
         .bind(f.id)
@@ -4727,7 +4750,6 @@ impl Store for PgStore {
         .bind(&f.relation)
         .bind(&f.object)
         .bind(&f.consent)
-        .bind(ended)
         .bind(cursor)
         .bind(limit as i64)
         .fetch_all(&self.pool)
@@ -4738,7 +4760,7 @@ impl Store for PgStore {
     async fn relationships_end(&self, tenant: &str, f: &RelationshipFilter, audit: &memhouse_core::intake::AuditEntry) -> anyhow::Result<RelationshipsEnded> {
         let mut tx = self.pool.begin().await?;
         let before = relationship_change(&mut tx, tenant).await?;
-        let n = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE mh_relationship SET ended_at = now(), changed = $7 WHERE {RELATIONSHIP_MATCH} AND ended_at IS NULL")))
+        let n = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE mh_relationship SET ended_at = now(), changed = $7 WHERE {} AND ended_at IS NULL", relationship_match(f))))
             .bind(tenant)
             .bind(f.id)
             .bind(&f.source)
@@ -4762,12 +4784,21 @@ impl Store for PgStore {
 
     async fn relationships_reaching(&self, tenant: &str, principal: &str, subject: &str, at: DateTime<Utc>) -> anyhow::Result<Vec<Relationship>> {
         let rows = sqlx::query(
+            // `OFFSET 0` keeps every look a lookup by name in an index, also while the table has no
+            // statistics yet: a join was planned as a read of all the tenant's relationships.
             "WITH RECURSIVE held(name, depth) AS ( \
                SELECT $2::text, 0 UNION \
-               SELECT r.object, h.depth + 1 FROM held h JOIN mh_relationship r ON r.tenant = $1 AND r.source = h.name AND r.relation = $5 \
-                 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) WHERE h.depth < $6) \
-             SELECT r.* FROM mh_relationship r WHERE r.tenant = $1 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) \
-               AND r.source IN (SELECT name FROM held) AND (r.relation = $5 OR r.object = $3)",
+               SELECT m.object, h.depth + 1 FROM held h CROSS JOIN LATERAL ( \
+                 SELECT r.object FROM mh_relationship r WHERE r.tenant = $1 AND r.source = h.name AND r.relation = $5 \
+                   AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) OFFSET 0) m WHERE h.depth < $6), \
+             groups AS MATERIALIZED (SELECT DISTINCT name FROM held) \
+             SELECT m.* FROM groups g CROSS JOIN LATERAL ( \
+               SELECT r.* FROM mh_relationship r WHERE r.tenant = $1 AND r.source = g.name AND r.relation = $5 \
+                 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) OFFSET 0) m \
+             UNION ALL \
+             SELECT m.* FROM groups g CROSS JOIN LATERAL ( \
+               SELECT r.* FROM mh_relationship r WHERE r.tenant = $1 AND r.source = g.name AND r.object = $3 AND r.relation <> $5 \
+                 AND r.ended_at IS NULL AND r.valid_from <= $4 AND (r.valid_to IS NULL OR r.valid_to > $4) OFFSET 0) m",
         )
         .bind(tenant)
         .bind(principal)

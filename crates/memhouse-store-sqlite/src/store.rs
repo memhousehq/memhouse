@@ -433,8 +433,23 @@ macro_rules! not_for_now {
 }
 
 /// The parameters 1 to 6 of every statement on the relationships a filter names.
-const RELATIONSHIP_MATCH: &str = "tenant = ?1 AND (?2 IS NULL OR id = ?2) AND (?3 IS NULL OR source = ?3) AND (?4 IS NULL OR relation = ?4) \
-     AND (?5 IS NULL OR object = ?5) AND (?6 IS NULL OR consent = ?6)";
+/// Only the named fields, so that an index can serve them: `? IS NULL OR …` reads every
+/// relationship of the tenant.
+fn relationship_match(f: &RelationshipFilter) -> String {
+    let mut sql = "tenant = ?1".to_string();
+    for (named, one) in [
+        (f.id.is_some(), " AND id = ?2"),
+        (f.source.is_some(), " AND source = ?3"),
+        (f.relation.is_some(), " AND relation = ?4"),
+        (f.object.is_some(), " AND object = ?5"),
+        (f.consent.is_some(), " AND consent = ?6"),
+    ] {
+        if named {
+            sql.push_str(one);
+        }
+    }
+    sql
+}
 
 fn relationship_change(c: &Connection, tenant: &str) -> anyhow::Result<u64> {
     Ok(first(c, "SELECT coalesce(max(changed), 0) FROM mh_relationship WHERE tenant = ?1", [tenant], |r| Ok(r.get::<_, i64>(0)?))?.unwrap_or(0) as u64)
@@ -1488,8 +1503,13 @@ impl Store for SqliteStore {
     async fn relationships(&self, tenant: &str, f: &RelationshipFilter, ended: bool, cursor: Option<Uuid>, limit: usize) -> anyhow::Result<Vec<Relationship>> {
         rows(
             &self.conn(),
-            &format!("SELECT * FROM mh_relationship WHERE {RELATIONSHIP_MATCH} AND (?7 OR ended_at IS NULL) AND (?8 IS NULL OR id < ?8) ORDER BY id DESC LIMIT ?9"),
-            params![tenant, f.id.map(|i| i.to_string()), f.source, f.relation, f.object, f.consent, ended, cursor.map(|i| i.to_string()), lim(limit)],
+            &format!(
+                "SELECT * FROM mh_relationship WHERE {}{}{} ORDER BY id DESC LIMIT ?8",
+                relationship_match(f),
+                if ended { "" } else { " AND ended_at IS NULL" },
+                if cursor.is_some() { " AND id < ?7" } else { "" }
+            ),
+            params![tenant, f.id.map(|i| i.to_string()), f.source, f.relation, f.object, f.consent, cursor.map(|i| i.to_string()), lim(limit)],
             relationship,
         )
     }
@@ -1500,7 +1520,7 @@ impl Store for SqliteStore {
         let before = relationship_change(&tx, tenant)?;
         let n = exec(
             &tx,
-            &format!("UPDATE mh_relationship SET ended_at = ?7, changed = ?8 WHERE {RELATIONSHIP_MATCH} AND ended_at IS NULL"),
+            &format!("UPDATE mh_relationship SET ended_at = ?7, changed = ?8 WHERE {} AND ended_at IS NULL", relationship_match(f)),
             params![tenant, f.id.map(|i| i.to_string()), f.source, f.relation, f.object, f.consent, now(), (before + 1) as i64],
         )? as u64;
         if n == 0 {
@@ -1519,10 +1539,16 @@ impl Store for SqliteStore {
             &self.conn(),
             "WITH RECURSIVE held(name, depth) AS ( \
                SELECT ?2, 0 UNION \
-               SELECT r.object, h.depth + 1 FROM held h JOIN mh_relationship r ON r.tenant = ?1 AND r.source = h.name AND r.relation = ?5 \
-                 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) WHERE h.depth < ?6) \
-             SELECT * FROM mh_relationship WHERE tenant = ?1 AND ended_at IS NULL AND valid_from <= ?4 AND (valid_to IS NULL OR valid_to > ?4) \
-               AND source IN (SELECT name FROM held) AND (relation = ?5 OR object = ?3)",
+               SELECT r.object, h.depth + 1 FROM held h CROSS JOIN mh_relationship r INDEXED BY mh_relationship_source_idx \
+                 ON r.tenant = ?1 AND r.source = h.name AND r.relation = ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
+                 WHERE h.depth < ?6), \
+             groups(name) AS (SELECT DISTINCT name FROM held) \
+             SELECT r.* FROM groups g CROSS JOIN mh_relationship r INDEXED BY mh_relationship_source_idx \
+               ON r.tenant = ?1 AND r.source = g.name AND r.relation = ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
+             UNION ALL \
+             SELECT r.* FROM mh_relationship r INDEXED BY mh_relationship_object_idx \
+               WHERE r.tenant = ?1 AND r.object = ?3 AND r.relation <> ?5 AND r.ended_at IS NULL AND r.valid_from <= ?4 AND (r.valid_to IS NULL OR r.valid_to > ?4) \
+                 AND r.source IN (SELECT name FROM groups)",
             params![tenant, principal, subject, us(when), MEMBER, MAX_MEMBERSHIPS as i64],
             relationship,
         )

@@ -166,7 +166,9 @@ async fn relationships(store: &Arc<dyn Store>, tenant: &str) -> anyhow::Result<O
         && every.windows(2).all(|w| w[0].id > w[1].id)
         && page == every[5..10]
         && every.iter().filter(|r| r.ended_at.is_some()).all(|r| r.changed == all.len() as u64 + 1);
-    let whole = every.iter().all(|r| all.iter().any(|a| a.id == r.id && (r.ended_at.is_some() || a == r)));
+    // An end changes these two fields and no other.
+    let but_its_end = |r: &Relationship| Relationship { ended_at: None, changed: 0, ..r.clone() };
+    let whole = every.iter().all(|r| all.iter().any(|a| if r.ended_at.is_some() { a.ended_at.is_some() && but_its_end(a) == but_its_end(r) } else { a == r }));
     let events = store.audit_log(&tenant, 1000).await?;
     let ends: Vec<_> = events.iter().filter(|e| e.action == "relationship.end").map(|e| (e.detail["ended"].as_u64(), e.detail["changed"].as_u64())).collect();
     let audited =

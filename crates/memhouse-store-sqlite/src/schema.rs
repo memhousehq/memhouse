@@ -388,6 +388,7 @@ CREATE INDEX IF NOT EXISTS mh_relationship_source_idx ON mh_relationship (tenant
 CREATE INDEX IF NOT EXISTS mh_relationship_object_idx ON mh_relationship (tenant, object) WHERE ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS mh_relationship_consent_idx ON mh_relationship (tenant, consent) WHERE ended_at IS NULL AND consent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS mh_relationship_changed_idx ON mh_relationship (tenant, changed);
+CREATE INDEX IF NOT EXISTS mh_relationship_page_idx ON mh_relationship (tenant, id);
 
 CREATE TABLE IF NOT EXISTS mh_eval_suite (
   tenant     TEXT NOT NULL,

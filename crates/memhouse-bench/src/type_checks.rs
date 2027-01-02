@@ -19,7 +19,7 @@ use crate::scratch::{Db, Sql};
 use memhouse_core::caller::Caller;
 use memhouse_core::config::Admission;
 use memhouse_core::error::{code_of, ErrorCode};
-use memhouse_core::identity::{Identity, Principal, PrincipalKind, Via};
+use memhouse_core::identity::{perm, Identity, Principal, PrincipalKind, Via};
 use memhouse_core::policy::parse_spec;
 use memhouse_core::relations::{RelationshipFilter, RelationshipRequest};
 use memhouse_core::types::*;
@@ -1080,6 +1080,23 @@ async fn relationships(e: &Engine) -> Outcome {
         a.relationship_end(&RelationshipFilter { source: Some("agent:a".into()), ..Default::default() }).await.map(|_| ()),
     ];
     s.case("an agent can't record, read or end one", refused.iter().all(|r| r.as_ref().is_err_and(|e| is(e, ErrorCode::Forbidden))), || format!("{refused:?}"));
+    // The permission decides, not that the caller is an administrator.
+    let holding = |f: fn(&&&str) -> bool| {
+        let mut c = admin(e);
+        c.who.scopes = perm::ALL.iter().filter(f).map(|p| p.to_string()).collect();
+        c
+    };
+    let (without, only) = (holding(|p| **p != perm::RELATIONSHIP), holding(|p| **p == perm::RELATIONSHIP));
+    let refused = [
+        without.relationship_create(&ask("agent:a", "treats", subj)).await.map(|_| ()),
+        without.relationships(&Default::default(), false, 10, None).await.map(|_| ()),
+        without.relationship_end(&RelationshipFilter { source: Some("agent:a".into()), ..Default::default() }).await.map(|_| ()),
+    ];
+    s.case("an administrator's key with every other permission can't either", refused.iter().all(|r| r.as_ref().is_err_and(|e| is(e, ErrorCode::Forbidden))), || {
+        format!("{refused:?}")
+    });
+    let listed = only.relationships(&Default::default(), false, 10, None).await;
+    s.case("a key with this permission alone can", listed.is_ok(), || format!("{listed:?}"));
     let now = chrono::Utc::now();
     let bad = [
         ask("", "treats", subj),
