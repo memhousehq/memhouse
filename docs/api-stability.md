@@ -55,7 +55,8 @@ recall, those two and `mode` as arguments of the MCP `recall` tool, and the erro
 `budget_exceeded` (`429`), which no route of the open source server answers: an extension of the
 server does, for a request that needs a model when the tenant's model budget is used up; 1.19 added, as preview, the
 [relationships](api.md#relationships) (`GET` and `POST /v1/relationships`, `POST /v1/relationships/end`)
-and the `relationship:manage` permission. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+the `relationship:manage` permission, the headers `x-memhouse-purpose` and `x-memhouse-relationships`,
+and `purpose` and `relationships` in a recall's explanation. Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

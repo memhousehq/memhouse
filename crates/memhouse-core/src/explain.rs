@@ -143,6 +143,8 @@ mod tests {
             user: None,
             policy_version: "p".into(),
             authorizer: "scope".into(),
+            purpose: None,
+            relationships: vec![],
             query: "q".into(),
             k: 3,
             kinds: Some(vec![MemoryKind::Semantic]),

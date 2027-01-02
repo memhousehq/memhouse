@@ -1698,6 +1698,7 @@ dependencies = [
  "libc",
  "memhouse-conformance",
  "memhouse-core",
+ "rand 0.10.5",
  "rusqlite",
  "serde",
  "serde_json",

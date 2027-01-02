@@ -284,6 +284,7 @@ async fn evidence_write(engine: &Engine, dir: &Path, suite_report: Option<&Path>
         "access.json",
         json!({
             "admission": cfg.access.admission, "token_ttl_secs": cfg.access.token_ttl_secs,
+            "authorizer": cfg.access.authorizer, "relationships": cfg.access.relationships,
             "bootstrap_keys_configured": cfg.server.api_keys.len(),
             "principals": principals.iter().map(|p| json!({
                 "id": p.id, "kind": p.kind, "subjects": p.subjects, "kinds": p.kinds, "denied_labels": p.denied_labels,

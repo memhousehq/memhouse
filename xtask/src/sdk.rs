@@ -462,7 +462,7 @@ fn python(version: &str, schemas: &[(&String, &Value)], ops: &[Op]) -> String {
     out.push_str("\n\ndef _segment(value: Any) -> str:\n    \"\"\"A path parameter, percent-encoded.\"\"\"\n    return _quote(str(value), safe=\"\")\n");
     out.push_str("\n\nclass GeneratedClient:\n");
     out.push_str("    \"\"\"One method per operation of the API. A subclass provides `_call`, which sends the request.\"\"\"\n\n");
-    out.push_str("    def _call(\n        self,\n        method: str,\n        path: str,\n        query: Optional[Dict[str, Any]] = None,\n        body: Any = None,\n        headers: Optional[Dict[str, Optional[str]]] = None,\n        text: bool = False,\n    ) -> Any:\n");
+    out.push_str("    def _call(\n        self,\n        method: str,\n        path: str,\n        query: Optional[Dict[str, Any]] = None,\n        body: Any = None,\n        headers: Optional[Dict[str, Union[str, int, None]]] = None,\n        text: bool = False,\n    ) -> Any:\n");
     out.push_str("        raise NotImplementedError\n");
     for op in ops {
         let mut args = vec!["self".to_string()];
@@ -660,7 +660,7 @@ fn typescript(version: &str, schemas: &[(&String, &Value)], ops: &[Op]) -> Strin
     }
 
     out.push_str("\n/** What a generated method hands to the transport. */\n");
-    out.push_str("export interface CallOptions {\n  query?: Record<string, string | number | boolean | null | undefined>;\n  body?: unknown;\n  headers?: Record<string, string | null | undefined>;\n  /** The response is text, not JSON. */\n  text?: boolean;\n}\n");
+    out.push_str("export interface CallOptions {\n  query?: Record<string, string | number | boolean | null | undefined>;\n  body?: unknown;\n  headers?: Record<string, string | number | null | undefined>;\n  /** The response is text, not JSON. */\n  text?: boolean;\n}\n");
     out.push_str("\n/** One method per operation of the API. A subclass provides `call`, which sends the request. */\n");
     out.push_str("export abstract class GeneratedClient {\n");
     out.push_str("  protected abstract call<T>(method: string, path: string, options?: CallOptions): Promise<T>;\n");

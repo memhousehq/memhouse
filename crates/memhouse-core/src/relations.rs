@@ -215,6 +215,13 @@ fn name(field: &str, v: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn relation_name(v: &str) -> anyhow::Result<()> {
+    if v.is_empty() || v.len() > 64 || !v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err(error::invalid(format!("a relation is 1 to 64 lower-case letters, digits and '_', not {v:?}")));
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Record a relationship (audited as `relationship.create`). No memory record is written
     /// (ACC-02).
@@ -226,10 +233,7 @@ impl Engine {
                 name(field, v)?;
             }
         }
-        let letter = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
-        if req.relation.is_empty() || req.relation.len() > 64 || !req.relation.chars().all(letter) {
-            return Err(error::invalid("relation is 1 to 64 lower-case letters, digits and '_'"));
-        }
+        relation_name(&req.relation)?;
         if req.relation == MEMBER && req.source == req.object {
             return Err(error::invalid("a group is not a member of itself"));
         }
@@ -262,6 +266,7 @@ impl Engine {
         let subject = (r.relation != MEMBER).then(|| r.object.clone());
         let audit = AuditEntry { actor: by.to_string(), action: "relationship.create".into(), subject, memory_id: None, detail };
         r.changed = self.store.relationship_put(&r, &audit).await?;
+        self.authorizer.relationships_changed(tenant);
         Ok(r)
     }
 
@@ -282,7 +287,9 @@ impl Engine {
             return Err(error::invalid("name an id, a source, an object or a consent: a relation alone would end it for everybody"));
         }
         let audit = AuditEntry { actor: by.to_string(), action: "relationship.end".into(), subject: None, memory_id: None, detail: json!({ "match": filter }) };
-        self.store.relationships_end(tenant, filter, &audit).await
+        let done = self.store.relationships_end(tenant, filter, &audit).await?;
+        self.authorizer.relationships_changed(tenant);
+        Ok(done)
     }
 }
 

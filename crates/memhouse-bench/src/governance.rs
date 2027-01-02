@@ -1164,6 +1164,9 @@ pub async fn run(engine: &Engine, run_id: &str) -> anyhow::Result<GovernanceRepo
     // agents and partitions (G11).
     checks.extend(crate::type_checks::run(engine).await);
 
+    // Access by relationship, its revocation and its latency (G27).
+    checks.extend(crate::rebac_checks::run(engine).await);
+
     // 54–56. Ranking by policy weights, near-duplicate removal and the token budget (G12).
     checks.extend(crate::pack_checks::run(engine).await);
 

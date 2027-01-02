@@ -44,6 +44,13 @@ test("the client's user is sent unless the call names another", async () => {
   assert.equal(sent.requests[0].headers["x-memhouse-actor"], "support-bot");
 });
 
+test("a call states its purpose and the change it must know", async () => {
+  const [mh, sent] = client([{ hits: [] }]);
+  await mh.recall({ subject: "patient:1", query: "allergies" }, { purpose: "treatment", relationships: 7 });
+  const { headers } = sent.requests[0];
+  assert.deepEqual([headers["x-memhouse-purpose"], headers["x-memhouse-relationships"]], ["treatment", "7"]);
+});
+
 test("a text answer is returned as text", async () => {
   const [mh, sent] = client(["memhouse_up 1\n"]);
   assert.equal(await mh.metrics(), "memhouse_up 1\n");

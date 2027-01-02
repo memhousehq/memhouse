@@ -68,7 +68,7 @@ obligations below.
 
 | Gap | Today | Goal |
 |---|---|---|
-| Access by role and attributes only | subject patterns, not relationships | G27 (ReBAC) |
+| Access by role and attributes only, by default | subject patterns; relationships decide where `[access] authorizer = "rebac"` is set (preview) | G27, G28 |
 | Operator paths (CLI, benchmark) bypass the authorizer | they hold the database credentials anyway; row-level security is a second line for the service's own sessions ([operations](../operations.md#row-level-security)) | — |
 
 Closed since this page was written: a limit on how long explanations are kept (G08; one setting for

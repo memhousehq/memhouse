@@ -34,6 +34,7 @@ pub mod preview;
 pub mod promote;
 pub mod provider;
 pub mod query;
+pub mod rebac;
 pub mod reembed;
 pub mod relations;
 pub mod sharing;

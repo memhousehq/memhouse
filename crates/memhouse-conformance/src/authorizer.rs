@@ -161,6 +161,7 @@ mod tests {
                 kinds: vec![],
                 propose_only: false,
                 shared_agents: vec![],
+                relationships: vec![],
             }
         }
     }

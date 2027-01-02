@@ -316,7 +316,10 @@ pub(crate) async fn cors(State(st): State<AppState>, req: Request, next: Next) -
     h.append(header::VARY, HeaderValue::from_static("Origin"));
     if preflight {
         h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE"));
-        h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type, idempotency-key, x-api-key, x-memhouse-user"));
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, idempotency-key, x-api-key, x-memhouse-user, x-memhouse-purpose, x-memhouse-relationships"),
+        );
         h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     }
     resp

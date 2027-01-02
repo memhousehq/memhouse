@@ -237,12 +237,33 @@ fn extended(engine: Engine) -> Engine {
 /// operation is authorized (security baseline rule 1).
 pub struct Who(pub Caller);
 
+/// What the caller needs the access for (ACC-01), and the change of relationships that a decision
+/// must know (TR-AZ-03).
+const PURPOSE_HEADER: &str = "x-memhouse-purpose";
+const RELATIONSHIPS_HEADER: &str = "x-memhouse-relationships";
+
+/// A header's text, without spaces around it; an empty one counts as absent. One that can't be read
+/// is refused: a stated limit is never dropped in silence.
+fn stated<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
+    let Some(v) = headers.get(name) else { return Ok(None) };
+    let v = v.to_str().map_err(|_| ApiError(error::invalid(format!("{name} must be visible ASCII"))))?.trim();
+    Ok(Some(v).filter(|v| !v.is_empty()))
+}
+
 impl FromRequestParts<AppState> for Who {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut axum::http::request::Parts, st: &AppState) -> Result<Self, Self::Rejection> {
         let id = parts.extensions.get::<Identity>().cloned().ok_or_else(|| ApiError(error::unauthorized("not authenticated")))?;
-        Ok(Who(st.engine.caller(id)))
+        let mut caller = st.engine.caller(id);
+        caller.purpose = stated(&parts.headers, PURPOSE_HEADER)?.map(String::from);
+        if caller.purpose.as_ref().is_some_and(|p| p.chars().count() > 200) {
+            return Err(ApiError(error::invalid(format!("{PURPOSE_HEADER} is at most 200 characters"))));
+        }
+        if let Some(n) = stated(&parts.headers, RELATIONSHIPS_HEADER)? {
+            caller.relationships_at = n.parse().map_err(|_| ApiError(error::invalid(format!("{RELATIONSHIPS_HEADER} is the `changed` number of a relationship"))))?;
+        }
+        Ok(Who(caller))
     }
 }
 

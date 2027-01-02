@@ -5,7 +5,7 @@
 //! and agent, its scope filter and its denied labels. Values the caller supplied for those are
 //! checked, never trusted (GOV-02). A denial is audited (`access.denied`) and fails closed.
 
-use crate::access::{AccessRequest, Decision, Operation};
+use crate::access::{AccessRequest, Decision, Operation, UNDECIDED};
 use crate::admin::{
     AdvisorReport, EvalRunInfo, EvalSuiteInfo, EvalTrend, KeyCreated, KeyInfo, KeyRequest, KeyRevoked, KeyRotateRequest, PrincipalInfo, PrincipalRequest, SessionClosed,
     SessionInfo,
@@ -26,6 +26,10 @@ use uuid::Uuid;
 pub struct Caller {
     pub engine: Engine,
     pub who: Identity,
+    /// What the caller says it needs the access for; see [`AccessRequest::purpose`].
+    pub purpose: Option<String>,
+    /// See [`AccessRequest::relationships_at`].
+    pub relationships_at: u64,
 }
 
 /// How a write of a kind enters under a policy (MEM-01): the type's gate decides who commits,
@@ -79,17 +83,33 @@ impl Caller {
         &self.who.principal.tenant
     }
 
+    /// The authorizer's decision, with what the caller stated for the whole call.
+    async fn ask(&self, req: &AccessRequest) -> Decision {
+        let req = AccessRequest { purpose: self.purpose.clone(), relationships_at: self.relationships_at, ..req.clone() };
+        self.engine.authorizer.authorize(&self.who, &req).await
+    }
+
+    /// The error of a denial. One that could not be decided is no refusal: it can be tried again.
+    fn refused(d: &Decision) -> anyhow::Error {
+        let why = d.reasons.join("; ");
+        if d.rule == UNDECIDED {
+            error::unavailable(why)
+        } else {
+            error::forbidden(why)
+        }
+    }
+
     /// Ask the authorizer; audit and refuse a denial.
     #[tracing::instrument(name = "memhouse.authorize", skip_all, fields(memhouse.principal = %self.who.id(), memhouse.op = tracing::field::Empty, memhouse.rule = tracing::field::Empty, memhouse.allowed = tracing::field::Empty))]
     pub async fn decide(&self, req: &AccessRequest) -> anyhow::Result<Decision> {
-        let d = self.engine.authorizer.authorize(&self.who, req).await;
+        let d = self.ask(req).await;
         let span = tracing::Span::current();
         span.record("memhouse.op", req.op.map(|o| o.name()).unwrap_or_default().as_str());
         span.record("memhouse.rule", d.rule.as_str());
         span.record("memhouse.allowed", d.allowed);
         if !d.allowed {
             self.denied(req, &d).await;
-            return Err(error::forbidden(d.reasons.join("; ")));
+            return Err(Self::refused(&d));
         }
         self.with_policy(req, d).await
     }
@@ -234,11 +254,11 @@ impl Caller {
                 s.agent = None;
             }
         }
-        let d = self.engine.authorizer.authorize(&self.who, &req).await;
+        let d = self.ask(&req).await;
         if !d.allowed {
             self.denied(&req, &d).await;
             // Missing permission is no secret; subject, label, kind and scope rules are.
-            return Err(if d.rule == "permission" { error::forbidden(d.reasons.join("; ")) } else { missing() });
+            return Err(if d.rule == "permission" || d.rule == UNDECIDED { Self::refused(&d) } else { missing() });
         }
         let mut d = self.with_policy(&AccessRequest::new(op), d).await?;
         d.shared_agents = shared;
@@ -483,7 +503,7 @@ impl Caller {
             let mut a = AccessRequest::new(Operation::Recall).subject(o);
             a.kinds = asked_kinds.clone().unwrap_or_default();
             a.scope = asked_scope.clone();
-            let mut od = self.engine.authorizer.authorize(&self.who, &a).await;
+            let mut od = self.ask(&a).await;
             if od.allowed && od.tenant == d.tenant {
                 self.with_grants(&mut od, o).await?;
                 org.push(crate::engine::OrgRead {
@@ -506,6 +526,8 @@ impl Caller {
             user: self.who.user.clone(),
             denied_labels: d.denied_labels,
             authorizer: self.engine.authorizer.name().into(),
+            purpose: self.purpose.clone(),
+            relationships: d.relationships,
             shared_agents: d.shared_agents,
             org: Some(org),
         };
@@ -523,7 +545,7 @@ impl Caller {
         let mut d = self.decide(&a).await?;
         self.with_grants(&mut d, &subject).await?;
         // Not a refusal when it is missing, so nothing is audited as one: the read still answers.
-        let mark = self.engine.authorizer.authorize(&self.who, &AccessRequest::new(Operation::CodeObserve).subject(&subject).tenant(&req.tenant)).await.allowed;
+        let mark = self.ask(&AccessRequest::new(Operation::CodeObserve).subject(&subject).tenant(&req.tenant)).await.allowed;
         req.tenant = Some(d.tenant.clone());
         req.subject = Some(subject);
         req.actor = Some(self.who.id().into());
@@ -532,6 +554,8 @@ impl Caller {
             user: self.who.user.clone(),
             denied_labels: d.denied_labels.clone(),
             authorizer: self.engine.authorizer.name().into(),
+            purpose: self.purpose.clone(),
+            relationships: d.relationships.clone(),
             shared_agents: d.shared_agents.clone(),
             org: Some(vec![]),
         };
@@ -549,7 +573,7 @@ impl Caller {
         }
         let why = json!({ "event": "files.changed", "reason": req.reason });
         let changes = self.engine.files_observed(&d.tenant, &subject, &req.files, self.who.id(), why).await?;
-        let read = self.engine.authorizer.authorize(&self.who, &AccessRequest::new(Operation::Recall).subject(&subject)).await;
+        let read = self.ask(&AccessRequest::new(Operation::Recall).subject(&subject)).await;
         if !read.allowed || changes.is_empty() {
             return Ok(FilesChangedResult::default());
         }
@@ -588,6 +612,10 @@ impl Caller {
         let missing = || error::not_found(format!("recall {id} not found"));
         let record = self.engine.recall_record(self.tenant(), id).await?.ok_or_else(missing)?;
         if record.principal != self.who.id() && !auditor {
+            return Err(missing());
+        }
+        // Whoever may no longer recall about the subject doesn't read there what it once recalled.
+        if !auditor && !self.ask(&AccessRequest::new(Operation::Recall).subject(&record.subject)).await.allowed {
             return Err(missing());
         }
         self.engine.explain(record, auditor).await
@@ -803,7 +831,7 @@ impl Caller {
             }
             who.principal = p;
         }
-        Ok(self.engine.caller(who))
+        Ok(Caller { engine: self.engine.clone(), who, purpose: self.purpose.clone(), relationships_at: self.relationships_at })
     }
 
     async fn settle_batch(
